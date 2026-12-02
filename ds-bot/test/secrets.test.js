@@ -430,6 +430,27 @@ test('the Inbox hides a legacy private group request whose Session no longer exi
     b2: [{ id: 'stale-request', roomId: 'r1', sessionId: 'g-old', status: 'pending' }],
   }
   assert.equal((await bench.view()).inbox.items.some(item => item.ref === 'stale-request'), false)
+  assert.equal((await bench.call('secret-cancel', { requestId: 'stale-request' })).ok, false)
+})
+
+test('a private request survives a group member part switch and resumes the same work', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const room = rt.roomOf('r1')
+  room.segments = { b2: [{ sessionId: 'g-b2' }] }
+  room.sessions.b2 = 'g-b2-part2'
+  await rt.save()
+  assert.equal(rt.groupOwners.has('g-b2'), false)
+  assert.equal((await bench.view()).inbox.items.some(item => item.ref === request.id), true)
+  const saved = await bench.call('secret-set', { requestId: request.id, value: fresh(), scope: 'bot' })
+  assert.equal(saved.ok, true, saved.error?.message)
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2-part2', work.workId]])
+  assert.equal(db.getWork(work.workId).sessionId, 'g-b2-part2')
 })
 
 test('group secret requests never fall back to a foreground work or expose non-vault delivery', async (t) => {
@@ -457,7 +478,7 @@ test('group secret requests never fall back to a foreground work or expose non-v
   const [request] = (await bench.view()).secretRequests.b2
   delete rt.roomOf('r1').sessions.b2
   rt.groupOwners.delete('g-b2')
-  assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, true)
+  assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, false)
   assert.deepEqual(bench.delivered, [])
 })
 

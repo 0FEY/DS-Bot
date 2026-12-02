@@ -1473,6 +1473,7 @@ export function install(rt) {
     }
     const segments = room.segments?.[botId] ?? []
     const segIds = segments.map(segment => segment?.sessionId).filter(Boolean)
+    rt.cancelGroupSecretRequests?.(room.id, botId, sessionId === undefined ? segIds : [...segIds, sessionId])
     for (const segId of segIds) {
       delete state.switching[segId]
       rt.renewMemory?.(segId)
@@ -1489,7 +1490,6 @@ export function install(rt) {
     if (state.views !== undefined) delete state.views[sessionId]
     if (state.closedCards !== undefined) delete state.closedCards[sessionId]
     if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sessionId]
-    rt.cancelGroupSecretRequests?.(room.id, botId, sessionId)
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)
     rt.renewMemory?.(sessionId)
@@ -1507,7 +1507,7 @@ export function install(rt) {
   const retireGroupSession = (room, botId) => {
     const sessionId = room.sessions?.[botId]
     if (sessionId === undefined) return
-    rt.cancelGroupSecretRequests?.(room.id, botId, sessionId)
+    rt.cancelGroupSecretRequests?.(room.id, botId, [sessionId, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
     delete room.sessions[botId]
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)

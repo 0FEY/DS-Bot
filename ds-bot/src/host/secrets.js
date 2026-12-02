@@ -8,6 +8,7 @@ import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { carryPrefixReusableCompaction } from './cache-prefix.js'
+import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { cleanPassphrase, decryptSecrets, encryptSecrets, isEncryptedSecretsFile, passphraseFromEnv } from './secrets-crypto.js'
 import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js'
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
@@ -762,13 +763,15 @@ export function install(rt) {
           : groupKeyReady('The key you requested privately is ready.')
         wait = db?.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
       }
-      const owner = group ? rt.groupOwners.get(request.sessionId) : undefined
-      if (!group || (owner?.roomId === request.roomId && owner.botId === botId)) {
+      const sessionId = group ? groupSecretSession(botId, request) : undefined
+      if (!group || sessionId !== undefined) {
+        const work = wait === undefined ? undefined : db.getWork(wait.workId)
+        if (work !== undefined && work.sessionId !== sessionId) db.rebindSession(work.workId, sessionId)
         await rt.deliver({
           toId: botId,
           role: 'secret',
           text,
-          ...(group ? { sessionId: request.sessionId, roomId: request.roomId, work: wait?.workId } : {}),
+          ...(group ? { sessionId, roomId: request.roomId, work: wait?.workId } : {}),
           ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
         })
         delivered = true
@@ -829,15 +832,24 @@ export function install(rt) {
   ].join(' ')
   const groupKeyReady = lead => savedNote('<NAME>', `${lead} Replace <NAME> below with the name you requested; do not reveal the name or purpose in the group.`)
 
+  function groupSecretSession(botId, request) {
+    const room = rt.roomOf(request.roomId)
+    if (!room?.members.includes(botId)) return undefined
+    const sessionId = rt.own(room.sessions, botId)
+    if (rt.groupOwners.get(sessionId)?.roomId !== room.id) return undefined
+    if (sessionId === request.sessionId
+      || rt.own(room.segments, botId)?.some(part => part.sessionId === request.sessionId)) return sessionId
+  }
+
   function settle(botId, request, status) {
     request.status = status
     request.settledAt = Date.now()
     if (status === 'saved' || status === 'allowed') request.scope = secrets.get(request.name)?.scope ?? 'all'
   }
 
-  function cancelGroupSecretRequests(roomId, botId, sessionId) {
+  function cancelGroupSecretRequests(roomId, botId, sessionIds) {
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
-      if (request.roomId !== roomId || request.sessionId !== sessionId || request.status !== 'pending') continue
+      if (request.roomId !== roomId || !sessionIds.includes(request.sessionId) || request.status !== 'pending') continue
       settle(botId, request, 'canceled')
       cancelCoordSecretWait(request.id, 'group_session_removed')
     }
@@ -896,6 +908,16 @@ export function install(rt) {
     const found = findRequest(String(id ?? ''))
     if (found === undefined) throw new Error('This request is gone')
     if (found.request.status !== 'pending') throw new Error('This request was already answered')
+    if (found.request.roomId !== undefined) {
+      const { botId, request } = found
+      const db = existingWritableCoordDb()
+      const wait = db?.listWaits({ kind: 'secret', targetId: `secret:${request.id}`, limit: 1 })[0]
+      const work = wait === undefined ? undefined : db.getWork(wait.workId)
+      if (groupSecretSession(botId, request) === undefined
+        || (wait !== undefined && (wait.status !== 'open' || !work || TERMINAL_WORK_STATUSES.has(work.status)))) {
+        throw new Error('The group work for this request is gone')
+      }
+    }
     return found
   }
 
@@ -1701,6 +1723,7 @@ export function install(rt) {
     prepareSecretEnvForSession,
     secretEnvForSession: sessionId => resolveEnv(() => botForSecretSession(sessionId)),
     secretEndpoint,
+    groupSecretSession,
     cancelGroupSecretRequests,
     forgetBotSecrets,
     loadSecrets,

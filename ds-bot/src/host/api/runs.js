@@ -574,14 +574,16 @@ export function createRunCoordinator(rt, auth) {
   const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
   const awaitsGroupSecretReply = ({ run }) => run.target.kind === 'group'
     && run.pendingAction?.kind === 'secret'
-    && rt.groupOwners.get(run.pendingAction.sessionId)?.roomId === run.target.id
+    && rt.groupSecretSession(run.pendingAction.botId, {
+      roomId: run.target.id, sessionId: run.pendingAction.sessionId,
+    }) !== undefined
   const pendingGroupSecrets = function* (roomId) {
     for (const [sessionId, owner] of rt.groupOwners) {
       if (owner.roomId !== roomId) continue
       const requests = rt.own(state.secretRequests, owner.botId)
       if (!Array.isArray(requests)) continue
       for (const request of requests) {
-        if (request?.status === 'pending' && request.roomId === roomId && request.sessionId === sessionId) {
+        if (request?.status === 'pending' && request.roomId === roomId && rt.groupSecretSession(owner.botId, request) === sessionId) {
           yield { request, botId: owner.botId, sessionId }
         }
       }
@@ -1166,7 +1168,8 @@ export function createRunCoordinator(rt, auth) {
         if (source.role === 'secret') {
           for (const tracker of activeGroupTrackers(rt.groupOwners.get(sid)?.roomId)) {
             const action = tracker.run.pendingAction
-            if (action?.kind === 'secret' && action.sessionId === sid && source.idempotencyKey === `secret:${action.actionId}`) {
+            if (action?.kind === 'secret' && source.idempotencyKey === `secret:${action.actionId}`
+              && rt.groupSecretSession(action.botId, { roomId: tracker.run.target.id, sessionId: action.sessionId }) === sid) {
               clearWaitingHuman(tracker)
             }
           }

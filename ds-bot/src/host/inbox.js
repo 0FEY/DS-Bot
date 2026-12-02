@@ -98,11 +98,12 @@ export function install(rt) {
     }
 
     // Requests a Bot made through a card: a secret, a connector, an email to send.
-    const pending = (map, each) => {
+    const pending = (map, each, sessionOf = (_botId, request) => request.sessionId) => {
       for (const [botId, list] of Object.entries(map ?? {})) {
         for (const request of Array.isArray(list) ? list : []) {
           if (request?.status !== 'pending' || request.id === undefined || request.id === '') continue
-          if (request.sessionId !== undefined && archived(request.sessionId)) continue
+          const sessionId = sessionOf(botId, request)
+          if (sessionId !== undefined && archived(sessionId)) continue
           each(botId, request)
         }
       }
@@ -112,13 +113,10 @@ export function install(rt) {
       return [{ ...owner, botId, sessionId: request.sessionId }, task(owner)]
     }
     pending(state.secretRequests, (botId, request) => {
-      if (request.roomId !== undefined) {
-        const owner = rt.groupOwners.get(request.sessionId)
-        if (owner?.roomId !== request.roomId || owner.botId !== botId) return
-      }
+      if (request.roomId !== undefined && rt.groupSecretSession(botId, request) === undefined) return
       const [place, extra] = request.roomId === undefined ? requestPlace(botId, request) : [{ botId }, {}]
       add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'fill' ? 'fill' : 'allow', ...extra })
-    })
+    }, (botId, request) => request.roomId === undefined ? request.sessionId : rt.groupSecretSession(botId, request))
     pending(state.connectorRequests, (botId, request) => {
       const [place, extra] = requestPlace(botId, request)
       add('connector', request.id, request.askedAt, place, { text: clip(request.name || request.connectorId), connectorId: String(request.connectorId ?? ''), ...extra })
