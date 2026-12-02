@@ -334,6 +334,16 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     folderPick: () => call('folder-pick'),
     folderList: (path, options) => call('folder-list', { path: path ?? '', ...(options?.includeHidden ? { includeHidden: true } : {}) }),
     folderMkdir: (path, name) => call('folder-mkdir', { path: path ?? '', name: name ?? '' }),
+    openExternalUrl: (url) => {
+      const target = typeof url === 'string' ? url.trim() : ''
+      if (!/^https?:\/\//i.test(target)) return
+      if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {
+        return window.dsBotApp.openExternal(target)
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(target, '_blank', 'noopener,noreferrer')
+      }
+    },
     setTeamWorkspace: path => after(call('team-workspace', { path })),
     deleteBot: id => after(call('delete-bot', { id })),
     releasePrivate: id => after(call('private-release', { id })),

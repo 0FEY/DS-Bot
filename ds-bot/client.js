@@ -3031,7 +3031,33 @@ var init_zh = __esm({
       "Unified": "合并",
       "Webhook event": "Webhook 事件",
       "Wrap": "换行",
-      "… ({count} chars total)": "…（共 {count} 个字符）"
+      "… ({count} chars total)": "…（共 {count} 个字符）",
+      "Recording dictation": "正在录音听写",
+      "Cancel dictation": "取消听写",
+      "Transcribing…": "正在转写…",
+      "Voice settings": "语音设置",
+      "Still uploading…": "正在上传附件…",
+      "Remove or retry failed attachments": "请先移除或重试上传失败的附件",
+      "Too many images (max {count})": "图片数量超出上限（最多 {count} 张）",
+      "Images too large (max {size} total)": "图片总大小超出上限（最多 {size}）",
+      "Folders cannot be attached as files": "不能直接将文件夹作为附件发送",
+      "Drop to reference file": "松手以引用文件",
+      "Switch model": "切换模型",
+      "Choose model and thinking level": "选择模型与思考深度",
+      "Attach files to this message": "为这条消息添加附件",
+      "Share feedback about this session…": "写下你对这次会话的反馈…",
+      "Feedback recorded": "已记录反馈",
+      "Send now": "立即发送",
+      "Queue for next turn": "加入下一轮排队",
+      "Press {shortcut} to steer queued messages": "按 {shortcut} 插话发送排队消息",
+      "Waiting to continue": "等待继续",
+      "Pause goal": "暂停目标",
+      "Resume goal": "恢复目标",
+      "Clear goal": "清除目标",
+      "Context usage: {pct}%": "上下文占用：{pct}%",
+      "Context usage": "上下文占用",
+      "Context": "上下文",
+      "Free": "剩余"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -3141,7 +3167,6 @@ var init_zh = __esm({
     ];
     HOST_ZH = {
       "The Server address must start with ws:// or wss://": "服务器地址必须以 ws:// 或 wss:// 开头",
-      "Turn on phone access first": "请先打开手机访问",
       "This phone is not paired": "这台手机没有配对",
       "Another dsh has this Bot team open, so phones connect to that one": "另一个 dsh 打开了这个 Bot 团队，手机会连到那一个",
       "This dsh runs on a Node without WebSocket": "这个 dsh 用的 Node 不支持 WebSocket",
@@ -3459,6 +3484,78 @@ var init_zh = __esm({
       "Saved but currently unavailable": "已保存但当前不可用",
       "Currently unavailable": "当前不可用",
       "Settings changed elsewhere. Discard your changes and try again.": "设置已在别处更改。请放弃当前修改后重试。",
+      "Auto review rejected": "自动审查已拒绝",
+      "Waiting for answer": "等待回答",
+      "Pending answer": "待回答",
+      "Timed out": "已超时",
+      "Answered": "已回答",
+      "{count} questions": "{count} 个问题",
+      "exit null": "退出码 null",
+      "Terminal send": "发送终端输入",
+      "Terminal read": "读取终端",
+      "Terminals": "终端列表",
+      "Terminal signal": "发送终端信号",
+      "Close terminal": "关闭终端",
+      "Search sessions": "搜索会话",
+      "Search events": "搜索事件",
+      "Session trace": "会话追踪",
+      "Event trace": "事件追踪",
+      "Read event": "读取事件",
+      "Session query": "会话查询",
+      "Create schedule": "创建定时任务",
+      "Schedules": "定时任务列表",
+      "View schedule": "查看定时任务",
+      "Edit schedule": "编辑定时任务",
+      "Update schedule": "更新定时任务",
+      "Delete schedule": "删除定时任务",
+      "Create goal": "创建目标",
+      "Update goal": "更新目标",
+      "Ralph loop": "Ralph 循环",
+      "Workflow": "工作流",
+      "Create team task": "创建团队任务",
+      "Team task": "团队任务",
+      "Update team task": "更新团队任务",
+      "Team tasks": "团队任务列表",
+      "Define plugin": "定义插件",
+      "Run plugin": "运行插件",
+      "Stop plugin": "停止插件",
+      "Undefine plugin": "移除插件定义",
+      "Inspect plugins": "检查插件",
+      "Inspect query": "检查查询",
+      "Inspect self": "检查自身",
+      "Propose action": "建议操作",
+      "Create worktree": "创建 Worktree",
+      "Load dependencies": "加载依赖",
+      "Loaded": "已加载",
+      "1 step": "1 个步骤",
+      "1 tool call": "1 次工具调用",
+      "{count} tool calls": "{count} 次工具调用",
+      "1 tool": "1 个工具",
+      "Working…": "执行中…",
+      "Message subagent": "发消息给子 Agent",
+      "Take my time": "暂停倒计时",
+      "Open in panel": "在右侧面板打开",
+      "Query": "查询",
+      "Sequence": "序号",
+      "Types": "类型",
+      "Limit": "上限",
+      "Max iterations": "最大轮次",
+      "Operation": "操作",
+      "Symbol": "符号",
+      "Branch": "分支",
+      "Base": "基准",
+      "Dependencies": "依赖",
+      "Signal": "信号",
+      "Size": "大小",
+      "Lines": "行数",
+      "Session": "会话",
+      "ID": "ID",
+      "Schedule": "计划",
+      "Task": "任务",
+      "Title": "标题",
+      "Owner": "负责人",
+      "Plugin": "插件",
+      "Path": "路径",
       "Fit to width": "适应宽度",
       "Interactive mode enabled: local scripts run in an isolated sandbox": "已启用交互模式：本地脚本在隔离沙箱中运行",
       "Disable interactive scripts": "关闭交互脚本",
@@ -3481,7 +3578,6 @@ var init_zh = __esm({
       "Show hidden files": "显示隐藏文件",
       "Hide hidden": "隐藏项",
       "New folder": "新建文件夹",
-      Path: "路径",
       "New folder name": "新文件夹名称"
     };
     Object.assign(ZH, HOST_ZH);
@@ -6892,7 +6988,104 @@ var init_ja = __esm({
       "Unified": "統合",
       "Webhook event": "Webhook イベント",
       "Wrap": "折り返し",
-      "… ({count} chars total)": "…（合計 {count} 文字）"
+      "… ({count} chars total)": "…（合計 {count} 文字）",
+      "Recording dictation": "音声入力を録音中",
+      "Cancel dictation": "音声入力をキャンセル",
+      "Transcribing…": "文字起こし中…",
+      "Voice settings": "音声設定",
+      "Still uploading…": "アップロード中…",
+      "Remove or retry failed attachments": "失敗した添付ファイルを削除または再試行してください",
+      "Too many images (max {count})": "画像が多すぎます（最大 {count} 枚）",
+      "Images too large (max {size} total)": "画像の合計サイズが大きすぎます（最大 {size}）",
+      "Folders cannot be attached as files": "フォルダーは添付できません",
+      "Drop to reference file": "ドロップしてファイルを参照",
+      "Switch model": "モデルを切り替え",
+      "Choose model and thinking level": "モデルと思考レベルを選択",
+      "Attach files to this message": "このメッセージにファイルを添付",
+      "Share feedback about this session…": "このセッションのフィードバックを入力…",
+      "Feedback recorded": "フィードバックを記録しました",
+      "Send now": "今すぐ送信",
+      "Queue for next turn": "次のターンにキュー",
+      "Press {shortcut} to steer queued messages": "{shortcut} でキュー中のメッセージを割り込み送信",
+      "Waiting to continue": "続行待ち",
+      "Pause goal": "目標を一時停止",
+      "Resume goal": "目標を再開",
+      "Clear goal": "目標をクリア",
+      "Context usage: {pct}%": "コンテキスト使用率: {pct}%",
+      "Context usage": "コンテキスト使用状況",
+      "Context": "コンテキスト",
+      "Free": "空き",
+      "Auto review rejected": "自動レビューで拒否されました",
+      "Waiting for answer": "回答待ち",
+      "Pending answer": "未回答",
+      "Timed out": "タイムアウト",
+      "Answered": "回答済み",
+      "{count} questions": "{count} 件の質問",
+      "exit null": "終了コード null",
+      "Terminal send": "ターミナル送信",
+      "Terminal read": "ターミナル読取",
+      "Terminals": "ターミナル一覧",
+      "Terminal signal": "ターミナルシグナル",
+      "Close terminal": "ターミナルを閉じる",
+      "Search sessions": "セッション検索",
+      "Search events": "イベント検索",
+      "Session trace": "セッショントレース",
+      "Event trace": "イベントトレース",
+      "Read event": "イベント読取",
+      "Session query": "セッション照会",
+      "Create schedule": "スケジュール作成",
+      "Schedules": "スケジュール一覧",
+      "View schedule": "スケジュール表示",
+      "Edit schedule": "スケジュール編集",
+      "Update schedule": "スケジュール更新",
+      "Delete schedule": "スケジュール削除",
+      "Create goal": "ゴール作成",
+      "Update goal": "ゴール更新",
+      "Ralph loop": "Ralph ループ",
+      "Workflow": "ワークフロー",
+      "Create team task": "チームタスク作成",
+      "Team task": "チームタスク",
+      "Update team task": "チームタスク更新",
+      "Team tasks": "チームタスク一覧",
+      "Define plugin": "プラグイン定義",
+      "Run plugin": "プラグイン実行",
+      "Stop plugin": "プラグイン停止",
+      "Undefine plugin": "プラグイン定義解除",
+      "Inspect plugins": "プラグイン検査",
+      "Inspect query": "クエリ検査",
+      "Inspect self": "自己検査",
+      "Propose action": "アクション提案",
+      "Create worktree": "Worktree 作成",
+      "Load dependencies": "依存関係を読み込み",
+      "Loaded": "読み込み済み",
+      "1 step": "1 ステップ",
+      "1 tool call": "1 件のツール呼び出し",
+      "{count} tool calls": "{count} 件のツール呼び出し",
+      "1 tool": "1 ツール",
+      "Working…": "実行中…",
+      "Message subagent": "サブエージェントに送信",
+      "Take my time": "カウントダウンを一時停止",
+      "Open in panel": "右パネルで開く",
+      "Query": "クエリ",
+      "Sequence": "シーケンス",
+      "Types": "種別",
+      "Limit": "上限",
+      "Max iterations": "最大反復数",
+      "Operation": "操作",
+      "Symbol": "シンボル",
+      "Branch": "ブランチ",
+      "Base": "ベース",
+      "Dependencies": "依存関係",
+      "Signal": "シグナル",
+      "Size": "サイズ",
+      "Lines": "行数",
+      "Session": "セッション",
+      "ID": "ID",
+      "Schedule": "スケジュール",
+      "Task": "タスク",
+      "Title": "タイトル",
+      "Owner": "担当",
+      "Plugin": "プラグイン"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10961,7 +11154,104 @@ var init_ko = __esm({
       "Unified": "통합",
       "Webhook event": "Webhook 이벤트",
       "Wrap": "줄 바꿈",
-      "… ({count} chars total)": "… (총 {count}자)"
+      "… ({count} chars total)": "… (총 {count}자)",
+      "Recording dictation": "음성 받아쓰기 녹음 중",
+      "Cancel dictation": "받아쓰기 취소",
+      "Transcribing…": "변환 중…",
+      "Voice settings": "음성 설정",
+      "Still uploading…": "업로드 중…",
+      "Remove or retry failed attachments": "실패한 첨부 파일을 제거하거나 다시 시도하세요",
+      "Too many images (max {count})": "이미지가 너무 많습니다 (최대 {count}개)",
+      "Images too large (max {size} total)": "이미지 총 크기가 너무 큽니다 (최대 {size})",
+      "Folders cannot be attached as files": "폴더는 파일로 첨부할 수 없습니다",
+      "Drop to reference file": "파일을 참조하려면 놓으세요",
+      "Switch model": "모델 전환",
+      "Choose model and thinking level": "모델 및 추론 수준 선택",
+      "Attach files to this message": "이 메시지에 파일 첨부",
+      "Share feedback about this session…": "이 세션에 대한 피드백을 남겨 주세요…",
+      "Feedback recorded": "피드백이 기록되었습니다",
+      "Send now": "지금 보내기",
+      "Queue for next turn": "다음 턴 대기열에 추가",
+      "Press {shortcut} to steer queued messages": "{shortcut}를 눌러 대기 중인 메시지 끼워 보내기",
+      "Waiting to continue": "계속 대기 중",
+      "Pause goal": "목표 일시 중지",
+      "Resume goal": "목표 재개",
+      "Clear goal": "목표 지우기",
+      "Context usage: {pct}%": "컨텍스트 사용량: {pct}%",
+      "Context usage": "컨텍스트 사용량",
+      "Context": "컨텍스트",
+      "Free": "여유",
+      "Auto review rejected": "자동 검토에서 거부됨",
+      "Waiting for answer": "답변 대기 중",
+      "Pending answer": "답변 보류 중",
+      "Timed out": "시간 초과",
+      "Answered": "답변됨",
+      "{count} questions": "질문 {count}개",
+      "exit null": "종료 코드 null",
+      "Terminal send": "터미널 입력 전송",
+      "Terminal read": "터미널 읽기",
+      "Terminals": "터미널 목록",
+      "Terminal signal": "터미널 시그널",
+      "Close terminal": "터미널 닫기",
+      "Search sessions": "세션 검색",
+      "Search events": "이벤트 검색",
+      "Session trace": "세션 추적",
+      "Event trace": "이벤트 추적",
+      "Read event": "이벤트 읽기",
+      "Session query": "세션 조회",
+      "Create schedule": "일정 생성",
+      "Schedules": "일정 목록",
+      "View schedule": "일정 보기",
+      "Edit schedule": "일정 편집",
+      "Update schedule": "일정 업데이트",
+      "Delete schedule": "일정 삭제",
+      "Create goal": "목표 생성",
+      "Update goal": "목표 업데이트",
+      "Ralph loop": "Ralph 루프",
+      "Workflow": "워크플로",
+      "Create team task": "팀 작업 생성",
+      "Team task": "팀 작업",
+      "Update team task": "팀 작업 업데이트",
+      "Team tasks": "팀 작업 목록",
+      "Define plugin": "플러그인 정의",
+      "Run plugin": "플러그인 실행",
+      "Stop plugin": "플러그인 중지",
+      "Undefine plugin": "플러그인 정의 해제",
+      "Inspect plugins": "플러그인 검사",
+      "Inspect query": "쿼리 검사",
+      "Inspect self": "자체 검사",
+      "Propose action": "작업 제안",
+      "Create worktree": "Worktree 생성",
+      "Load dependencies": "의존성 불러오기",
+      "Loaded": "로드됨",
+      "1 step": "1단계",
+      "1 tool call": "도구 호출 1회",
+      "{count} tool calls": "도구 호출 {count}회",
+      "1 tool": "도구 1개",
+      "Working…": "작업 중…",
+      "Message subagent": "서브에이전트에게 메시지 보내기",
+      "Take my time": "카운트다운 일시정지",
+      "Open in panel": "오른쪽 패널에서 열기",
+      "Query": "쿼리",
+      "Sequence": "순번",
+      "Types": "유형",
+      "Limit": "제한",
+      "Max iterations": "최대 반복",
+      "Operation": "작업",
+      "Symbol": "심볼",
+      "Branch": "브랜치",
+      "Base": "기준",
+      "Dependencies": "의존성",
+      "Signal": "시그널",
+      "Size": "크기",
+      "Lines": "줄 수",
+      "Session": "세션",
+      "ID": "ID",
+      "Schedule": "일정",
+      "Task": "작업",
+      "Title": "제목",
+      "Owner": "담당자",
+      "Plugin": "플러그인"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -15031,7 +15321,104 @@ var init_es = __esm({
       "Unified": "Unificado",
       "Webhook event": "Evento de webhook",
       "Wrap": "Ajustar",
-      "… ({count} chars total)": "… ({count} caracteres en total)"
+      "… ({count} chars total)": "… ({count} caracteres en total)",
+      "Recording dictation": "Grabando dictado",
+      "Cancel dictation": "Cancelar dictado",
+      "Transcribing…": "Transcribiendo…",
+      "Voice settings": "Ajustes de voz",
+      "Still uploading…": "Subiendo todavía…",
+      "Remove or retry failed attachments": "Elimina o reintenta los adjuntos fallidos",
+      "Too many images (max {count})": "Demasiadas imágenes (máx. {count})",
+      "Images too large (max {size} total)": "Imágenes demasiado grandes (máx. {size} en total)",
+      "Folders cannot be attached as files": "No se pueden adjuntar carpetas como archivos",
+      "Drop to reference file": "Suelta para referenciar el archivo",
+      "Switch model": "Cambiar modelo",
+      "Choose model and thinking level": "Elegir modelo y nivel de razonamiento",
+      "Attach files to this message": "Adjuntar archivos a este mensaje",
+      "Share feedback about this session…": "Comparte comentarios sobre esta sesión…",
+      "Feedback recorded": "Comentarios registrados",
+      "Send now": "Enviar ahora",
+      "Queue for next turn": "Encolar para el siguiente turno",
+      "Press {shortcut} to steer queued messages": "Pulsa {shortcut} para enviar ahora los mensajes en cola",
+      "Waiting to continue": "Esperando para continuar",
+      "Pause goal": "Pausar objetivo",
+      "Resume goal": "Reanudar objetivo",
+      "Clear goal": "Borrar objetivo",
+      "Context usage: {pct}%": "Uso de contexto: {pct}%",
+      "Context usage": "Uso de contexto",
+      "Context": "Contexto",
+      "Free": "Libre",
+      "Auto review rejected": "Rechazado por revisión automática",
+      "Waiting for answer": "Esperando respuesta",
+      "Pending answer": "Respuesta pendiente",
+      "Timed out": "Tiempo agotado",
+      "Answered": "Respondido",
+      "{count} questions": "{count} preguntas",
+      "exit null": "salida null",
+      "Terminal send": "Enviar a terminal",
+      "Terminal read": "Leer terminal",
+      "Terminals": "Terminales",
+      "Terminal signal": "Señal de terminal",
+      "Close terminal": "Cerrar terminal",
+      "Search sessions": "Buscar sesiones",
+      "Search events": "Buscar eventos",
+      "Session trace": "Traza de sesión",
+      "Event trace": "Traza de evento",
+      "Read event": "Leer evento",
+      "Session query": "Consulta de sesión",
+      "Create schedule": "Crear programación",
+      "Schedules": "Programaciones",
+      "View schedule": "Ver programación",
+      "Edit schedule": "Editar programación",
+      "Update schedule": "Actualizar programación",
+      "Delete schedule": "Eliminar programación",
+      "Create goal": "Crear objetivo",
+      "Update goal": "Actualizar objetivo",
+      "Ralph loop": "Bucle Ralph",
+      "Workflow": "Flujo de trabajo",
+      "Create team task": "Crear tarea de equipo",
+      "Team task": "Tarea de equipo",
+      "Update team task": "Actualizar tarea de equipo",
+      "Team tasks": "Tareas de equipo",
+      "Define plugin": "Definir plugin",
+      "Run plugin": "Ejecutar plugin",
+      "Stop plugin": "Detener plugin",
+      "Undefine plugin": "Quitar plugin",
+      "Inspect plugins": "Inspeccionar plugins",
+      "Inspect query": "Inspeccionar consulta",
+      "Inspect self": "Autoinspección",
+      "Propose action": "Proponer acción",
+      "Create worktree": "Crear worktree",
+      "Load dependencies": "Cargar dependencias",
+      "Loaded": "Cargado",
+      "1 step": "1 paso",
+      "1 tool call": "1 llamada de herramienta",
+      "{count} tool calls": "{count} llamadas de herramienta",
+      "1 tool": "1 herramienta",
+      "Working…": "Trabajando…",
+      "Message subagent": "Mensaje al subagente",
+      "Take my time": "Pausar cuenta atrás",
+      "Open in panel": "Abrir en el panel",
+      "Query": "Consulta",
+      "Sequence": "Secuencia",
+      "Types": "Tipos",
+      "Limit": "Límite",
+      "Max iterations": "Máx. iteraciones",
+      "Operation": "Operación",
+      "Symbol": "Símbolo",
+      "Branch": "Rama",
+      "Base": "Base",
+      "Dependencies": "Dependencias",
+      "Signal": "Señal",
+      "Size": "Tamaño",
+      "Lines": "Líneas",
+      "Session": "Sesión",
+      "ID": "ID",
+      "Schedule": "Programación",
+      "Task": "Tarea",
+      "Title": "Título",
+      "Owner": "Responsable",
+      "Plugin": "Plugin"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -19057,7 +19444,104 @@ var init_fr = __esm({
       "Unified": "Unifié",
       "Webhook event": "Événement webhook",
       "Wrap": "Retour à la ligne",
-      "… ({count} chars total)": "… ({count} caractères au total)"
+      "… ({count} chars total)": "… ({count} caractères au total)",
+      "Recording dictation": "Dictée en cours",
+      "Cancel dictation": "Annuler la dictée",
+      "Transcribing…": "Transcription…",
+      "Voice settings": "Paramètres vocaux",
+      "Still uploading…": "Envoi en cours…",
+      "Remove or retry failed attachments": "Supprimez ou réessayez les pièces jointes en échec",
+      "Too many images (max {count})": "Trop d’images (max {count})",
+      "Images too large (max {size} total)": "Images trop volumineuses (max {size} au total)",
+      "Folders cannot be attached as files": "Les dossiers ne peuvent pas être joints comme fichiers",
+      "Drop to reference file": "Déposez pour référencer le fichier",
+      "Switch model": "Changer de modèle",
+      "Choose model and thinking level": "Choisir le modèle et le niveau de réflexion",
+      "Attach files to this message": "Joindre des fichiers à ce message",
+      "Share feedback about this session…": "Partagez vos retours sur cette session…",
+      "Feedback recorded": "Retour enregistré",
+      "Send now": "Envoyer maintenant",
+      "Queue for next turn": "Mettre en file pour le tour suivant",
+      "Press {shortcut} to steer queued messages": "Appuyez sur {shortcut} pour envoyer les messages en file",
+      "Waiting to continue": "En attente de reprise",
+      "Pause goal": "Mettre l’objectif en pause",
+      "Resume goal": "Reprendre l’objectif",
+      "Clear goal": "Effacer l’objectif",
+      "Context usage: {pct}%": "Utilisation du contexte : {pct}%",
+      "Context usage": "Utilisation du contexte",
+      "Context": "Contexte",
+      "Free": "Libre",
+      "Auto review rejected": "Rejeté par l’examen automatique",
+      "Waiting for answer": "En attente de réponse",
+      "Pending answer": "Réponse en attente",
+      "Timed out": "Expiré",
+      "Answered": "Répondu",
+      "{count} questions": "{count} questions",
+      "exit null": "sortie null",
+      "Terminal send": "Envoyer au terminal",
+      "Terminal read": "Lire le terminal",
+      "Terminals": "Terminaux",
+      "Terminal signal": "Signal terminal",
+      "Close terminal": "Fermer le terminal",
+      "Search sessions": "Rechercher des sessions",
+      "Search events": "Rechercher des événements",
+      "Session trace": "Trace de session",
+      "Event trace": "Trace d’événement",
+      "Read event": "Lire l’événement",
+      "Session query": "Requête de session",
+      "Create schedule": "Créer une planification",
+      "Schedules": "Planifications",
+      "View schedule": "Voir la planification",
+      "Edit schedule": "Modifier la planification",
+      "Update schedule": "Mettre à jour la planification",
+      "Delete schedule": "Supprimer la planification",
+      "Create goal": "Créer un objectif",
+      "Update goal": "Mettre à jour l’objectif",
+      "Ralph loop": "Boucle Ralph",
+      "Workflow": "Workflow",
+      "Create team task": "Créer une tâche d’équipe",
+      "Team task": "Tâche d’équipe",
+      "Update team task": "Mettre à jour la tâche d’équipe",
+      "Team tasks": "Tâches d’équipe",
+      "Define plugin": "Définir le plugin",
+      "Run plugin": "Exécuter le plugin",
+      "Stop plugin": "Arrêter le plugin",
+      "Undefine plugin": "Retirer le plugin",
+      "Inspect plugins": "Inspecter les plugins",
+      "Inspect query": "Inspecter la requête",
+      "Inspect self": "Auto-inspection",
+      "Propose action": "Proposer une action",
+      "Create worktree": "Créer un worktree",
+      "Load dependencies": "Charger les dépendances",
+      "Loaded": "Chargé",
+      "1 step": "1 étape",
+      "1 tool call": "1 appel d’outil",
+      "{count} tool calls": "{count} appels d’outils",
+      "1 tool": "1 outil",
+      "Working…": "En cours…",
+      "Message subagent": "Message au sous-agent",
+      "Take my time": "Mettre le compte à rebours en pause",
+      "Open in panel": "Ouvrir dans le panneau",
+      "Query": "Requête",
+      "Sequence": "Séquence",
+      "Types": "Types",
+      "Limit": "Limite",
+      "Max iterations": "Itérations max.",
+      "Operation": "Opération",
+      "Symbol": "Symbole",
+      "Branch": "Branche",
+      "Base": "Base",
+      "Dependencies": "Dépendances",
+      "Signal": "Signal",
+      "Size": "Taille",
+      "Lines": "Lignes",
+      "Session": "Session",
+      "ID": "ID",
+      "Schedule": "Planification",
+      "Task": "Tâche",
+      "Title": "Titre",
+      "Owner": "Responsable",
+      "Plugin": "Plugin"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -23126,7 +23610,104 @@ var init_de = __esm({
       "Unified": "Vereinigt",
       "Webhook event": "Webhook-Ereignis",
       "Wrap": "Umbruch",
-      "… ({count} chars total)": "… ({count} Zeichen insgesamt)"
+      "… ({count} chars total)": "… ({count} Zeichen insgesamt)",
+      "Recording dictation": "Diktat wird aufgenommen",
+      "Cancel dictation": "Diktat abbrechen",
+      "Transcribing…": "Wird transkribiert…",
+      "Voice settings": "Spracheinstellungen",
+      "Still uploading…": "Wird noch hochgeladen…",
+      "Remove or retry failed attachments": "Fehlgeschlagene Anhänge entfernen oder erneut versuchen",
+      "Too many images (max {count})": "Zu viele Bilder (max. {count})",
+      "Images too large (max {size} total)": "Bilder insgesamt zu groß (max. {size})",
+      "Folders cannot be attached as files": "Ordner können nicht als Dateien angehängt werden",
+      "Drop to reference file": "Ablegen, um Datei zu referenzieren",
+      "Switch model": "Modell wechseln",
+      "Choose model and thinking level": "Modell und Denkintensität wählen",
+      "Attach files to this message": "Dateien an diese Nachricht anhängen",
+      "Share feedback about this session…": "Feedback zu dieser Sitzung teilen…",
+      "Feedback recorded": "Feedback gespeichert",
+      "Send now": "Jetzt senden",
+      "Queue for next turn": "Für nächsten Zug einreihen",
+      "Press {shortcut} to steer queued messages": "{shortcut} drücken, um eingereihte Nachrichten sofort zu senden",
+      "Waiting to continue": "Wartet auf Fortsetzung",
+      "Pause goal": "Ziel pausieren",
+      "Resume goal": "Ziel fortsetzen",
+      "Clear goal": "Ziel löschen",
+      "Context usage: {pct}%": "Kontextnutzung: {pct}%",
+      "Context usage": "Kontextnutzung",
+      "Context": "Kontext",
+      "Free": "Frei",
+      "Auto review rejected": "Durch automatische Prüfung abgelehnt",
+      "Waiting for answer": "Warte auf Antwort",
+      "Pending answer": "Antwort ausstehend",
+      "Timed out": "Zeitüberschreitung",
+      "Answered": "Beantwortet",
+      "{count} questions": "{count} Fragen",
+      "exit null": "Exit-Code null",
+      "Terminal send": "An Terminal senden",
+      "Terminal read": "Terminal lesen",
+      "Terminals": "Terminals",
+      "Terminal signal": "Terminal-Signal",
+      "Close terminal": "Terminal schließen",
+      "Search sessions": "Sitzungen durchsuchen",
+      "Search events": "Ereignisse durchsuchen",
+      "Session trace": "Sitzungsverlauf",
+      "Event trace": "Ereignisverlauf",
+      "Read event": "Ereignis lesen",
+      "Session query": "Sitzungsabfrage",
+      "Create schedule": "Zeitplan erstellen",
+      "Schedules": "Zeitpläne",
+      "View schedule": "Zeitplan anzeigen",
+      "Edit schedule": "Zeitplan bearbeiten",
+      "Update schedule": "Zeitplan aktualisieren",
+      "Delete schedule": "Zeitplan löschen",
+      "Create goal": "Ziel erstellen",
+      "Update goal": "Ziel aktualisieren",
+      "Ralph loop": "Ralph-Schleife",
+      "Workflow": "Workflow",
+      "Create team task": "Teamaufgabe erstellen",
+      "Team task": "Teamaufgabe",
+      "Update team task": "Teamaufgabe aktualisieren",
+      "Team tasks": "Teamaufgaben",
+      "Define plugin": "Plugin definieren",
+      "Run plugin": "Plugin ausführen",
+      "Stop plugin": "Plugin stoppen",
+      "Undefine plugin": "Plugin entfernen",
+      "Inspect plugins": "Plugins prüfen",
+      "Inspect query": "Abfrage prüfen",
+      "Inspect self": "Selbstprüfung",
+      "Propose action": "Aktion vorschlagen",
+      "Create worktree": "Worktree erstellen",
+      "Load dependencies": "Abhängigkeiten laden",
+      "Loaded": "Geladen",
+      "1 step": "1 Schritt",
+      "1 tool call": "1 Tool-Aufruf",
+      "{count} tool calls": "{count} Tool-Aufrufe",
+      "1 tool": "1 Tool",
+      "Working…": "Arbeitet…",
+      "Message subagent": "Nachricht an Subagent",
+      "Take my time": "Countdown pausieren",
+      "Open in panel": "Im Panel öffnen",
+      "Query": "Abfrage",
+      "Sequence": "Sequenz",
+      "Types": "Typen",
+      "Limit": "Limit",
+      "Max iterations": "Max. Durchläufe",
+      "Operation": "Vorgang",
+      "Symbol": "Symbol",
+      "Branch": "Branch",
+      "Base": "Basis",
+      "Dependencies": "Abhängigkeiten",
+      "Signal": "Signal",
+      "Size": "Größe",
+      "Lines": "Zeilen",
+      "Session": "Sitzung",
+      "ID": "ID",
+      "Schedule": "Zeitplan",
+      "Task": "Aufgabe",
+      "Title": "Titel",
+      "Owner": "Zuständig",
+      "Plugin": "Plugin"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -32751,6 +33332,16 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     folderPick: () => call2("folder-pick"),
     folderList: (path2, options) => call2("folder-list", { path: path2 ?? "", ...options?.includeHidden ? { includeHidden: true } : {} }),
     folderMkdir: (path2, name) => call2("folder-mkdir", { path: path2 ?? "", name: name ?? "" }),
+    openExternalUrl: (url) => {
+      const target = typeof url === "string" ? url.trim() : "";
+      if (!/^https?:\/\//i.test(target)) return;
+      if (typeof window !== "undefined" && typeof window.dsBotApp?.openExternal === "function") {
+        return window.dsBotApp.openExternal(target);
+      }
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(target, "_blank", "noopener,noreferrer");
+      }
+    },
     setTeamWorkspace: (path2) => after(call2("team-workspace", { path: path2 })),
     deleteBot: (id) => after(call2("delete-bot", { id })),
     releasePrivate: (id) => after(call2("private-release", { id })),
@@ -37125,6 +37716,27 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 }
 body[data-bt-room] .bt-voice{display:none!important}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
+.bt-mic-note-action{display:inline-flex;align-items:center;gap:8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--bt-card);color:var(--bt-ink);box-shadow:inset 0 0 0 .5px var(--bt-line-2),var(--bt-glass-shadow);pointer-events:auto;z-index:12}
+.bt-mic-note-btn{height:24px;padding:0 9px;border:0;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font:inherit;font-size:11.5px;line-height:24px;font-weight:500;cursor:pointer;white-space:nowrap}
+.bt-mic-note-btn:hover{opacity:.9}
+.bt-mic-note-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-mic-note-x{width:22px;height:22px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-3);cursor:pointer}
+.bt-mic-note-x:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-mic-note-x svg{width:12px;height:12px}
+.bt-rec-bar{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 4px 0 9px;border-radius:999px;background:var(--bt-danger-soft);box-shadow:inset 0 0 0 .5px var(--bt-danger);color:var(--bt-ink);flex:none}
+.bt-rec-dot{width:7px;height:7px;border-radius:50%;background:var(--bt-danger);flex:none;animation:bt-rec-blink 1.1s ease-in-out infinite}
+@keyframes bt-rec-blink{0%,100%{opacity:1}50%{opacity:.3}}
+@media (prefers-reduced-motion:reduce){.bt-rec-dot{animation:none}}
+.bt-rec-wave{display:inline-flex;align-items:center;gap:2px;height:14px}
+.bt-rec-wave i{display:block;width:2px;height:14px;border-radius:999px;background:var(--bt-danger);transform:scaleY(var(--rec-lvl,.3));transition:transform .08s linear}
+.bt-rec-time{font-size:11.5px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--bt-ink-2);min-width:28px;text-align:center}
+.bt-rec-cancel,.bt-rec-done{width:24px;height:24px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease}
+.bt-rec-cancel{background:none;color:var(--bt-ink-2)}
+.bt-rec-cancel:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-rec-done{background:var(--bt-danger);color:var(--bt-accent-ink)}
+.bt-rec-done:hover{opacity:.9}
+.bt-rec-cancel:focus-visible,.bt-rec-done:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-rec-cancel svg,.bt-rec-done svg{width:12px;height:12px}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
 /* A steering message the Bot has not read yet shows a small unread label under
@@ -38871,7 +39483,7 @@ var CHANGES_CSS = `
 .bt-changes-del{color:var(--bt-danger);font-variant-numeric:tabular-nums}
 .bt-changes-files{display:flex;flex-wrap:wrap;gap:2px 8px;min-width:0;color:var(--bt-ink-2)}
 .bt-changes-file{font-family:var(--bt-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
-.bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:5px;background:none;color:inherit;text-align:left;cursor:pointer}
+.bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:6px;background:none;color:inherit;text-align:left;cursor:pointer}
 .bt-changes-file-btn:hover{background:var(--bt-hover);color:var(--bt-accent)}
 .bt-changes-file-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-changes-more{font-family:inherit}
@@ -39423,7 +40035,7 @@ function CellEmpty({ className }) {
   return (0, import_react8.createElement)("span", { ref, className, hidden: true, "data-bt-empty": true });
 }
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/ui.js
+// node_modules/deep-view/src/react/ui.js
 var import_react9 = require("react");
 var FallbackMarkdown = ({ text }) => (0, import_react9.createElement)("span", null, String(text ?? ""));
 var ViewUi = (0, import_react9.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
@@ -39490,7 +40102,7 @@ function useOptionKeys(count, onPick, ownRef) {
   return count > 0 && listening2 <= 1;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/core/formula.js
+// node_modules/deep-view/src/core/formula.js
 var FUNCTIONS = {
   min: { args: [1, Infinity], run: (...values) => Math.min(...values.map(num)) },
   max: { args: [1, Infinity], run: (...values) => Math.max(...values.map(num)) },
@@ -39771,7 +40383,7 @@ function evaluate(tree, lookup) {
   }
 }
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/core/views.js
+// node_modules/deep-view/src/core/views.js
 var LAYOUT = ["stack", "row"];
 var DISPLAY = ["text", "metric", "table", "chart", "progress", "callout", "sources", "html"];
 var INPUT_TYPES = ["slider", "choice", "toggle", "number"];
@@ -40403,7 +41015,7 @@ function validateForm(node, values) {
   return { fields };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/chart.js
+// node_modules/deep-view/src/react/chart.js
 var import_react10 = require("react");
 var PALETTE = ["var(--dv-accent)", "var(--dv-ink-tangerine)", "var(--dv-ink-green)", "var(--dv-ink-violet)", "var(--dv-ink-sky)", "var(--dv-ink-rose)", "var(--dv-ink-yellow)", "var(--dv-ink-cyan)", "var(--dv-ink-magenta)"];
 var colorAt = (index) => PALETTE[index % PALETTE.length];
@@ -40842,7 +41454,7 @@ var CHART_CSS = `
 @media (prefers-reduced-motion:reduce){.dv-chart-mark,.dv-chart-dot{transition:none}.dv-chart-tip{animation:none}}
 `;
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/frame.js
+// node_modules/deep-view/src/react/frame.js
 var import_react11 = require("react");
 var THEME_VARS = [
   ["--view-ink", "--bt-ink", "--dv-ink"],
@@ -40924,7 +41536,7 @@ var HTML_CSS = `
 .dv-view-frame-stopped{margin:0;font-size:13px;line-height:18px;color:var(--dv-ink-2)}
 `;
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/card.js
+// node_modules/deep-view/src/react/card.js
 var import_react12 = require("react");
 var mdLabels2 = (ui) => ({ code: { copyLabel: ui.t("Copy"), copiedLabel: ui.t("Copied") }, footnotes: ui.t("Footnotes") });
 var TONES2 = ["good", "warn", "bad"];
@@ -41666,7 +42278,7 @@ ${CHART_CSS}
 ${HTML_CSS}
 `;
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/styles.js
+// node_modules/deep-view/src/react/styles.js
 var THEME_CSS = `
 body{
 --dv-ink:var(--dsw-alias-label-primary);
@@ -41764,7 +42376,7 @@ button.dv-q-opt:active{background:var(--dv-active)}
 @media (prefers-reduced-motion:reduce){.dv-q,.dv-view-bare,.dv-q-submit,.dv-menu,.dv-q-check{animation:none}}
 `;
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/index.js
+// node_modules/deep-view/src/react/index.js
 var DEEP_VIEW_CSS = THEME_CSS + QUESTION_CSS + WIDGET_CSS;
 
 // src/shared/im-platforms.js
@@ -41876,6 +42488,7 @@ var isImeComposing = (event) => Boolean(
 function insertComposerNewline(event, inputActions) {
   if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || isImeComposing(event) || event.getModifierState?.("AltGraph")) return false;
   const target = event.target;
+  if (typeof target?.tagName === "string" && target.tagName.toUpperCase() === "TEXTAREA") return false;
   if (typeof target?.closest !== "function" || !target.closest("[data-bt-composer] [data-bt-composer-input]")) return false;
   if (target.closest("[data-bt-composing]")) return false;
   if (target.ownerDocument?.querySelector('[role="listbox"]')) return false;
@@ -43598,7 +44211,7 @@ var COMPUTER_CSS = `
 @media (max-width:768px){.bt-sel.bt-level-pick{width:100%;min-width:0;max-width:100%}}
 `;
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/core/reply.js
+// node_modules/deep-view/src/core/reply.js
 var REPLY_KIND = "user-question-reply";
 var REPLY_SOURCE_KIND = "deep-view-reply";
 function viewCardText(args) {
@@ -45540,11 +46153,25 @@ var modelMenuLabel = (bot) => t("Model for {name}", { name: bot.name });
 function ModelMenu(props) {
   return props.inline ? (0, import_react25.createElement)(InlineModelMenu, props) : (0, import_react25.createElement)(PopupModelMenu, props);
 }
-function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef }) {
+function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef, openRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align);
   const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel });
   const { manage, hasEfforts } = picker;
   const hasModels = picker.models.length > 0;
+  (0, import_react25.useEffect)(() => {
+    if (!openRef) return void 0;
+    openRef.current = () => {
+      if (disabled) return;
+      button.current?.focus?.();
+      if (!isOpen) {
+        picker.opened();
+        open();
+      }
+    };
+    return () => {
+      openRef.current = void 0;
+    };
+  }, [openRef, disabled, isOpen, picker, open, button]);
   (0, import_react25.useLayoutEffect)(() => {
     if (!wide || typeof ResizeObserver !== "function") return;
     const provider = button.current?.querySelector(".bt-model-provider");
@@ -63959,7 +64586,7 @@ var GROUP_SETTINGS_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-gs-pick{animation:none}}
 `;
 
-// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/qrcode-generator/dist/qrcode.mjs
+// node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode = function(typeNumber, errorCorrectionLevel) {
   const PAD0 = 236;
   const PAD1 = 17;
@@ -78884,7 +79511,24 @@ function useDictation(onText) {
     }
   };
   const stop = () => recognition.current?.stop();
-  return { listening: listening2, note, start, stop };
+  const cancel = () => {
+    const engine = recognition.current;
+    recognition.current = null;
+    setListening(false);
+    try {
+      engine?.abort?.();
+    } catch {
+    }
+  };
+  return { listening: listening2, note, start, stop, cancel };
+}
+var WAVE_BARS = 5;
+var DEFAULT_LEVELS = [0.22, 0.36, 0.28, 0.4, 0.24];
+function formatDictationTime(seconds) {
+  const safe2 = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe2 / 60);
+  const s = safe2 % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voiceChat = true, disabled = false }) {
   const enterToSend = useRoster((state) => sendsOnEnter(state.prefs));
@@ -78893,7 +79537,10 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     syncHostAncestors(composerRoot.current);
     const root = composerRoot.current?.closest("[data-bt-composer]");
     if (enterToSend || !inputActions || !root) return void 0;
-    const onKey = (event) => insertComposerNewline(event, inputActions);
+    const onKey = (event) => {
+      if (typeof event?.target?.tagName === "string" && event.target.tagName.toUpperCase() === "TEXTAREA") return;
+      insertComposerNewline(event, inputActions);
+    };
     root.addEventListener("keydown", onKey, true);
     return () => root.removeEventListener("keydown", onKey, true);
   }, [enterToSend, inputActions]);
@@ -78903,6 +79550,9 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   const [hostListening, setHostListening] = (0, import_react88.useState)(false);
   const [hostBusy, setHostBusy] = (0, import_react88.useState)(false);
   const [hostNote, setHostNote] = (0, import_react88.useState)("");
+  const [missingModel, setMissingModel] = (0, import_react88.useState)(false);
+  const [elapsedSec, setElapsedSec] = (0, import_react88.useState)(0);
+  const [levels, setLevels] = (0, import_react88.useState)(DEFAULT_LEVELS);
   const hostCapture = (0, import_react88.useRef)(void 0);
   const hostCatalog = (0, import_react88.useRef)(void 0);
   const hostAbort = (0, import_react88.useRef)(void 0);
@@ -78943,6 +79593,53 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     const timer2 = setTimeout(() => setHostNote(""), 2600);
     return () => clearTimeout(timer2);
   }, [hostNote]);
+  const listening2 = dictation.listening || hostListening;
+  const cancelDictationRef = (0, import_react88.useRef)(null);
+  cancelDictationRef.current = () => {
+    if (dictation.listening) dictation.cancel();
+    if (hostListening || hostCapture.current) cancelHostDictation();
+  };
+  (0, import_react88.useEffect)(() => {
+    if (!listening2) {
+      setElapsedSec(0);
+      setLevels(DEFAULT_LEVELS);
+      return void 0;
+    }
+    const startedAt = Date.now();
+    setElapsedSec(0);
+    const tickSec = setInterval(() => {
+      if (mounted2.current) setElapsedSec(Math.floor((Date.now() - startedAt) / 1e3));
+    }, 500);
+    let rafId = 0;
+    let lastSampleAt = 0;
+    const sampleWave = (now2) => {
+      if (now2 - lastSampleAt >= 90) {
+        lastSampleAt = now2;
+        const raw = typeof hostCapture.current?.level === "function" ? hostCapture.current.level() : 0.28 + Math.abs(Math.sin(now2 / 260)) * 0.42;
+        const clamped = Math.max(0.15, Math.min(1, raw));
+        setLevels((prev) => [...prev.slice(1 - WAVE_BARS), clamped]);
+      }
+      if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(sampleWave);
+    };
+    if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(sampleWave);
+    const onKeyDown = (event) => {
+      if (event?.key !== "Escape") return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      cancelDictationRef.current?.();
+    };
+    const onBlur = () => {
+      cancelDictationRef.current?.();
+    };
+    window.addEventListener?.("keydown", onKeyDown, true);
+    window.addEventListener?.("blur", onBlur);
+    return () => {
+      clearInterval(tickSec);
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      window.removeEventListener?.("keydown", onKeyDown, true);
+      window.removeEventListener?.("blur", onBlur);
+    };
+  }, [listening2]);
   const finishHostDictation = (limitReached = false) => {
     clearHostTimer();
     const cap = hostCapture.current;
@@ -78985,6 +79682,7 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   };
   const toggleMic = () => {
     if (hostBusy) return;
+    setMissingModel(false);
     if (dictation.listening) {
       dictation.stop();
       return;
@@ -79007,7 +79705,7 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
           dictation.start();
           return;
         }
-        setHostNote(t("Voice input needs its speech model"));
+        setMissingModel(true);
         return;
       }
       const cap = await openCapture();
@@ -79030,10 +79728,25 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
       if (mounted2.current && hostGen.current === gen) setHostBusy(false);
     });
   };
+  const finishDictation = () => {
+    if (dictation.listening) {
+      dictation.stop();
+      return;
+    }
+    if (hostListening && hostCapture.current) finishHostDictation(false);
+  };
+  const cancelDictation = () => {
+    cancelDictationRef.current?.();
+  };
   const openVoiceChat = () => {
+    setMissingModel(false);
     if (dictation.listening) dictation.stop();
     if (hostListening || hostBusy || hostCapture.current || hostAbort.current) cancelHostDictation();
     actions.openVoice(sessionId);
+  };
+  const openVoiceSettings = () => {
+    setMissingModel(false);
+    actions.openSettings?.("deepseek-services");
   };
   const quote = useUi((state) => state.quote?.sessionId === sessionId ? state.quote : null);
   (0, import_react88.useEffect)(() => {
@@ -79060,18 +79773,51 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   }, [quote?.token]);
   if (sessionId === void 0) return null;
   const pluginMic = typeof actions.hasPluginMic === "function" ? actions.hasPluginMic() : actions.speech() !== void 0;
-  const listening2 = dictation.listening || hostListening;
   const note = hostNote || dictation.note;
+  const canOpenSettings = typeof actions?.openSettings === "function";
   return (0, import_react88.createElement)(
     import_react88.Fragment,
     null,
-    pluginMic ? voiceChat ? null : (0, import_react88.createElement)("span", { ref: composerRoot, hidden: true }) : (0, import_react88.createElement)("button", {
+    pluginMic ? voiceChat ? null : (0, import_react88.createElement)("span", { ref: composerRoot, hidden: true }) : listening2 ? (0, import_react88.createElement)(
+      "div",
+      {
+        ref: voiceChat ? void 0 : composerRoot,
+        className: "bt-rec-bar",
+        role: "status",
+        "aria-live": "polite",
+        "aria-label": t("Recording dictation")
+      },
+      (0, import_react88.createElement)("span", { className: "bt-rec-dot", "aria-hidden": true }),
+      (0, import_react88.createElement)(
+        "span",
+        { className: "bt-rec-wave", "aria-hidden": true },
+        levels.map((lvl, index) => (0, import_react88.createElement)("i", { key: index, style: { "--rec-lvl": lvl } }))
+      ),
+      (0, import_react88.createElement)("span", { className: "bt-rec-time" }, formatDictationTime(elapsedSec)),
+      (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-rec-cancel",
+        "aria-label": t("Cancel dictation"),
+        title: t("Cancel dictation"),
+        onMouseDown: keepComposerFocus,
+        onClick: cancelDictation
+      }, (0, import_react88.createElement)(CloseIcon)),
+      (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-rec-done",
+        "aria-label": t("Stop dictation"),
+        title: t("Stop dictation"),
+        onMouseDown: keepComposerFocus,
+        onClick: finishDictation
+      }, (0, import_react88.createElement)(CheckIcon))
+    ) : (0, import_react88.createElement)("button", {
       ref: voiceChat ? void 0 : composerRoot,
       type: "button",
       className: "bt-mic",
-      "aria-label": listening2 ? t("Stop dictation") : t("Dictate"),
-      "aria-pressed": listening2,
-      title: listening2 ? t("Stop dictation") : t("Dictate"),
+      "aria-label": hostBusy ? t("Transcribing…") : t("Dictate"),
+      "aria-pressed": false,
+      title: hostBusy ? t("Transcribing…") : t("Dictate"),
+      "aria-busy": hostBusy || void 0,
       disabled: disabled || hostBusy,
       onMouseDown: keepComposerFocus,
       onClick: toggleMic
@@ -79082,11 +79828,27 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
       className: "bt-voice",
       "aria-label": t("Start voice chat"),
       title: t("Voice chat"),
-      disabled,
+      disabled: disabled || listening2,
       onMouseDown: keepComposerFocus,
       onClick: openVoiceChat
     }, (0, import_react88.createElement)(WaveIcon, { size: 18 })) : null,
-    note ? (0, import_react88.createElement)("span", { className: "bt-mic-note", role: "status" }, note) : null
+    missingModel ? (0, import_react88.createElement)(
+      "div",
+      { className: "bt-mic-note bt-mic-note-action", role: "status" },
+      (0, import_react88.createElement)("span", null, t("Voice input needs its speech model")),
+      canOpenSettings ? (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-mic-note-btn",
+        onClick: openVoiceSettings
+      }, t("Voice settings")) : null,
+      (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-mic-note-x",
+        "aria-label": t("Dismiss"),
+        onClick: () => setMissingModel(false)
+      }, (0, import_react88.createElement)(CloseIcon))
+    ) : null,
+    !missingModel && note ? (0, import_react88.createElement)("span", { className: "bt-mic-note", role: "status" }, note) : null
   );
 }
 var MAX_MENU_MARKS = 200;
@@ -79761,25 +80523,54 @@ function SideEntry({ chatId, sessionId, entry, actions }) {
     )
   );
 }
+var SIDE_INPUT_MAX_HEIGHT = 160;
 function SideChatView({ subject, chat, roster, actions }) {
   const scroll = (0, import_react89.useRef)(null);
-  const [draft, setDraft] = (0, import_react89.useState)("");
+  const inputRef = (0, import_react89.useRef)(null);
+  const composingRef = (0, import_react89.useRef)(false);
+  const compositionEndAtRef = (0, import_react89.useRef)(0);
+  const draftKey = chat?.id ? `side:${chat.id}` : "";
+  const [draft, setDraft] = (0, import_react89.useState)(() => draftKey ? readDraftText(draftKey) : "");
   const [fail2, setFail] = (0, import_react89.useState)(null);
+  const prevDraftKeyRef = (0, import_react89.useRef)(draftKey);
   const entries2 = Array.isArray(chat?.entries) ? chat.entries : [];
   const busy = entries2.some((entry) => entry?.status === "answering");
   const last = entries2.at(-1);
+  (0, import_react89.useEffect)(() => {
+    if (prevDraftKeyRef.current === draftKey) return;
+    prevDraftKeyRef.current = draftKey;
+    setDraft(draftKey ? readDraftText(draftKey) : "");
+    setFail(null);
+  }, [draftKey]);
+  (0, import_react89.useLayoutEffect)(() => {
+    const node = inputRef.current;
+    if (!node || !node.style) return;
+    node.style.height = "auto";
+    const nextH = Math.min(node.scrollHeight || 0, SIDE_INPUT_MAX_HEIGHT);
+    if (nextH > 0) node.style.height = `${nextH}px`;
+  }, [draft, draftKey]);
   (0, import_react89.useEffect)(() => {
     const node = scroll.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [chat?.id, entries2.length, last?.status]);
   if (!chat) return null;
+  const updateDraft = (next) => {
+    setDraft(next);
+    if (draftKey) keepDraftText({ chatId: draftKey, part: draftKey, text: next });
+  };
+  const isComposing = (event) => isImeComposing(event) || composingRef.current || compositionEndAtRef.current > 0 && Date.now() - compositionEndAtRef.current < 50;
   const ask = () => {
     const text = draft.trim();
     if (text === "" || busy || typeof actions?.askSide !== "function") return;
-    setDraft("");
+    const targetDraftKey = draftKey;
+    updateDraft("");
     setFail(null);
     Promise.resolve(actions.askSide(subject, chat.id, text)).catch((error) => {
-      setDraft((value) => value === "" ? text : value);
+      setDraft((value) => {
+        const restored = value === "" ? text : value;
+        if (targetDraftKey && restored === text) keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text });
+        return restored;
+      });
       setFail(hostText(error?.message ?? ""));
     });
   };
@@ -79796,6 +80587,7 @@ function SideChatView({ subject, chat, roster, actions }) {
       "div",
       { className: "bt-side-form" },
       (0, import_react89.createElement)("textarea", {
+        ref: inputRef,
         className: "bt-side-input",
         rows: 1,
         value: draft,
@@ -79803,11 +80595,30 @@ function SideChatView({ subject, chat, roster, actions }) {
         placeholder: t("Ask about the work so far"),
         "aria-label": t("Ask about the work so far"),
         onChange: (event) => {
-          setDraft(event.target.value);
+          updateDraft(event.target.value);
           if (fail2 !== null) setFail(null);
         },
+        onCompositionStart: () => {
+          composingRef.current = true;
+          compositionEndAtRef.current = 0;
+        },
+        onCompositionEnd: () => {
+          composingRef.current = false;
+          compositionEndAtRef.current = Date.now();
+        },
+        onKeyUp: (event) => {
+          if (event?.key === "Enter") compositionEndAtRef.current = 0;
+        },
+        onBlur: () => {
+          composingRef.current = false;
+          compositionEndAtRef.current = 0;
+        },
         onKeyDown: (event) => {
-          if (event.key !== "Enter" || !sendsOnEnter(roster?.prefs) || event.shiftKey || event.nativeEvent?.isComposing || event.keyCode === 229) return;
+          if (isComposing(event)) return;
+          const plainEnter = event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
+          const modEnter = event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+          const mode = submitModeForKey({ running: false, enterToSend: sendsOnEnter(roster?.prefs), plainEnter, modEnter });
+          if (mode === null) return;
           event.preventDefault();
           ask();
         }
@@ -79887,7 +80698,7 @@ var SIDE_CSS = `
 .bt-side-form>.bt-side-fail{flex-basis:100%}
 .bt-side-send{width:36px;height:36px;border-radius:50%;corner-shape:round;border:0;background:var(--bt-accent);color:var(--bt-accent-ink);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
 .bt-side-send:disabled{opacity:.3;cursor:default}
-.bt-side-input{display:block;flex:1;min-width:0;box-sizing:border-box;min-height:36px;max-height:120px;padding:8px 12px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:19px;resize:none;outline:none;field-sizing:content}
+.bt-side-input{display:block;flex:1;min-width:0;box-sizing:border-box;min-height:36px;max-height:160px;overflow-y:auto;padding:8px 12px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:19px;resize:none;outline:none;field-sizing:content}
 .bt-side-input::placeholder{color:var(--bt-ink-3)}
 .bt-side-input:focus{border-color:var(--bt-accent)}
 .bt-side-input:disabled{opacity:.6}
@@ -86708,6 +87519,16 @@ function apply(ctx) {
       else if (roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId);
     },
     renameAgentSession: (agentId, sessionId, title) => after(call("agent-rename", { agentId, sessionId, title })),
+    forkSession: async (sessionId, options = {}) => {
+      const res = await after(call("session-fork", {
+        sessionId,
+        ...Number.isInteger(options?.seq) && options.seq > 0 ? { seq: options.seq } : {},
+        ...typeof options?.title === "string" && options.title.trim() !== "" ? { title: options.title.trim() } : {}
+      }));
+      const forkedId = res?.sessionId;
+      if (typeof forkedId === "string" && forkedId !== "") actions.openAgentSession(forkedId);
+      return forkedId;
+    },
     // Removing the Agent archives every Session it owns; one of them may fill the
     // main view, and it must not stay there wearing the Bot surface afterwards.
     removeAgent: async (agentId) => {

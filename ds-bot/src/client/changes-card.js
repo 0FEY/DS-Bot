@@ -62,7 +62,7 @@ export const CHANGES_CSS = `
 .bt-changes-del{color:var(--bt-danger);font-variant-numeric:tabular-nums}
 .bt-changes-files{display:flex;flex-wrap:wrap;gap:2px 8px;min-width:0;color:var(--bt-ink-2)}
 .bt-changes-file{font-family:var(--bt-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
-.bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:5px;background:none;color:inherit;text-align:left;cursor:pointer}
+.bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:6px;background:none;color:inherit;text-align:left;cursor:pointer}
 .bt-changes-file-btn:hover{background:var(--bt-hover);color:var(--bt-accent)}
 .bt-changes-file-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-changes-more{font-family:inherit}

@@ -351,7 +351,7 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
         },
         h('span', { className: 'bt-rec-dot', 'aria-hidden': true }),
         h('span', { className: 'bt-rec-wave', 'aria-hidden': true },
-          levels.map((lvl, index) => h('i', { key: index, style: { '--bt-lvl': lvl } }))),
+          levels.map((lvl, index) => h('i', { key: index, style: { '--rec-lvl': lvl } }))),
         h('span', { className: 'bt-rec-time' }, formatDictationTime(elapsedSec)),
         h('button', {
           type: 'button',

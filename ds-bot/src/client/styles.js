@@ -1802,7 +1802,7 @@ body[data-bt-room] .bt-voice{display:none!important}
 @keyframes bt-rec-blink{0%,100%{opacity:1}50%{opacity:.3}}
 @media (prefers-reduced-motion:reduce){.bt-rec-dot{animation:none}}
 .bt-rec-wave{display:inline-flex;align-items:center;gap:2px;height:14px}
-.bt-rec-wave i{display:block;width:2px;height:14px;border-radius:999px;background:var(--bt-danger);transform:scaleY(var(--bt-lvl,.3));transition:transform .08s linear}
+.bt-rec-wave i{display:block;width:2px;height:14px;border-radius:999px;background:var(--bt-danger);transform:scaleY(var(--rec-lvl,.3));transition:transform .08s linear}
 .bt-rec-time{font-size:11.5px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--bt-ink-2);min-width:28px;text-align:center}
 .bt-rec-cancel,.bt-rec-done{width:24px;height:24px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease}
 .bt-rec-cancel{background:none;color:var(--bt-ink-2)}

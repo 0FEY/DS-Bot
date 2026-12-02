@@ -3474,7 +3474,6 @@ const HOST_ZH = {
   'Propose action': '建议操作',
   'Create worktree': '创建 Worktree',
   'Load dependencies': '加载依赖',
-  'Instructions': '说明',
   'Loaded': '已加载',
   '1 step': '1 个步骤',
   '1 tool call': '1 次工具调用',
@@ -3495,7 +3494,6 @@ const HOST_ZH = {
   'Base': '基准',
   'Dependencies': '依赖',
   'Signal': '信号',
-  'Input': '输入',
   'Size': '大小',
   'Lines': '行数',
   'Session': '会话',
@@ -3528,7 +3526,6 @@ const HOST_ZH = {
   'Show hidden files': '显示隐藏文件',
   'Hide hidden': '隐藏项',
   'New folder': '新建文件夹',
-  Path: '路径',
   'New folder name': '新文件夹名称',
 }
 Object.assign(ZH, HOST_ZH)

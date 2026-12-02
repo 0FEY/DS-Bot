@@ -32,7 +32,8 @@ import {
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { registry } from '../../../ds-bot/src/client/themes.js'
 import { activityTime, mergeActivityTime } from '../../../ds-bot/src/shared/conversation-order.js'
-import { openFeed, uploadAttachment as uploadAttachmentHttp } from './api.js'
+import { openFeed } from './api.js'
+import { uploadAttachment as uploadAttachmentHttp } from './upload.js'
 import { createDesktopAccountBridge, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
 
 export { publishDesktopAccountState, subscribeDesktopAccountState }

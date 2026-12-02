@@ -49,7 +49,7 @@ export const TEAM_ENDPOINTS = new Set([
   'set-main', 'set-prefs', 'side-ask', 'side-cancel',
   'side-close', 'side-new', 'stage-file', 'stage-image',
   'state', 'stop-agent', 'stop-chat', 'stop-member-work',
-  'stop-room-work', 'task-cancel', 'task-note', 'team-workspace',
+  'stop-room-work', 'stop-subagent', 'task-cancel', 'task-note', 'team-workspace',
   'thinking', 'update-bot', 'update-check', 'update-install',
   'update-room', 'usage', 'usage-summary', 'view-reply',
 ])

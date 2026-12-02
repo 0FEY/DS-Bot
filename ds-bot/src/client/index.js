@@ -683,6 +683,16 @@ export function apply(ctx) {
       else if (roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
     },
     renameAgentSession: (agentId, sessionId, title) => after(call('agent-rename', { agentId, sessionId, title })),
+    forkSession: async (sessionId, options = {}) => {
+      const res = await after(call('session-fork', {
+        sessionId,
+        ...(Number.isInteger(options?.seq) && options.seq > 0 ? { seq: options.seq } : {}),
+        ...(typeof options?.title === 'string' && options.title.trim() !== '' ? { title: options.title.trim() } : {}),
+      }))
+      const forkedId = res?.sessionId
+      if (typeof forkedId === 'string' && forkedId !== '') actions.openAgentSession(forkedId)
+      return forkedId
+    },
     // Removing the Agent archives every Session it owns; one of them may fill the
     // main view, and it must not stay there wearing the Bot surface afterwards.
     removeAgent: async (agentId) => {
