@@ -1194,3 +1194,115 @@ test('session-files scans both primary working folder and extra project folders 
     'extra project match survives even when primary has >200 matches',
   )
 })
+
+test('Batch 3 host: Chinese command aliases, todos/goal/context projections, session-feedback, and binary POST /api/bot/upload', async (t) => {
+  const h = makeHarness()
+  t.after(h.stop)
+  await h.rt.load()
+
+  // 1. session-commands exposes localized Chinese aliases and session-command-run canonicalizes them.
+  const cmdsRes = await h.call('session-commands', { sessionId: 'classic-1', wake: true })
+  assert.equal(cmdsRes.body.ok, true)
+  const planCmd = cmdsRes.body.value.commands.find(c => c.name === 'plan')
+  const compactCmd = cmdsRes.body.value.commands.find(c => c.name === 'compact')
+  const permCmd = cmdsRes.body.value.commands.find(c => c.name === 'permission')
+  assert.ok(planCmd.aliases.includes('计划'), 'plan command exposes /计划 alias')
+  assert.ok(compactCmd.aliases.includes('压缩'), 'compact command exposes /压缩 alias')
+  assert.ok(permCmd.aliases.includes('权限'), 'permission command exposes /权限 alias')
+
+  const zhPlan = await h.call('session-command-run', { sessionId: 'classic-1', line: '/计划 on' })
+  assert.equal(zhPlan.body.ok, true)
+  assert.equal(zhPlan.body.value.matched, true)
+  assert.equal(h.executedCommands.at(-1).line, '/plan on', 'host canonicalizes /计划 on -> /plan on')
+
+  const zhCompact = await h.call('session-command-run', { sessionId: 'classic-1', line: '/压缩' })
+  assert.equal(zhCompact.body.ok, true)
+  assert.equal(h.executedCommands.at(-1).line, '/compact', 'host canonicalizes /压缩 -> /compact')
+
+  // 2. session-controls surfaces todos, goal, contextPressure, and contextBreakdown from projections.
+  const projectionsSvc = h.ctx.get('sessionProjections')
+  const origSnapshot = projectionsSvc.snapshot
+  projectionsSvc.snapshot = (session) => {
+    const base = origSnapshot(session)
+    return {
+      ...base,
+      values: {
+        ...base.values,
+        todos: [{ content: 'Ship batch 3', status: 'in_progress' }],
+        goal: { goal: { id: 'g1', objective: 'Verify parity', phase: 'active' }, roundsStarted: 2 },
+        contextPressure: { pressureTokens: 64000, projectedTokens: 64000, contextWindow: 128000 },
+        contextBreakdown: { systemTokens: 4000, toolsTokens: 12000, messageTokens: 48000 },
+      },
+    }
+  }
+  const controlsRes = await h.call('session-controls', { sessionId: 'classic-1' })
+  assert.equal(controlsRes.body.ok, true)
+  assert.equal(controlsRes.body.value.todos.length, 1)
+  assert.equal(controlsRes.body.value.todos[0].content, 'Ship batch 3')
+  assert.equal(controlsRes.body.value.goal.objective, 'Verify parity')
+  assert.equal(controlsRes.body.value.goal.phase, 'active')
+  assert.equal(controlsRes.body.value.contextPressure.pressureTokens, 64000)
+  assert.equal(controlsRes.body.value.contextPressure.contextWindow, 128000)
+  assert.equal(controlsRes.body.value.contextBreakdown.systemTokens, 4000)
+  assert.equal(controlsRes.body.value.contextBreakdown.toolsTokens, 12000)
+
+  // 3. session-feedback records feedback through sessionFeedback service (falling back to /feedback).
+  const feedbackRecords = []
+  const origGet = h.ctx.get.bind(h.ctx)
+  h.ctx.get = (name) => (name === 'sessionFeedback'
+    ? { record: async (args) => { feedbackRecords.push(args); return { ok: true } } }
+    : origGet(name))
+  const fbRes = await h.call('session-feedback', { sessionId: 'classic-1', category: 'bug', text: 'Works great' })
+  assert.equal(fbRes.body.ok, true)
+  assert.equal(feedbackRecords.length, 1)
+  assert.equal(feedbackRecords[0].sessionId, 'classic-1')
+
+  // 4. Binary streaming upload route POST /api/bot/upload streams directly into fileUploads.uploadStream
+  // when X-Session-Id is owned and reuses the receiptId on command-run without re-uploading.
+  const uploadRoute = h.routes['/api/bot/upload']
+  assert.ok(uploadRoute, 'POST /api/bot/upload route is registered')
+  assert.equal(uploadRoute.requestBody, 'streaming', 'upload route uses streaming request body')
+
+  const beforeUploads = h.uploadedFiles.length
+  const payload = new TextEncoder().encode('streamed binary payload')
+  const streamRes = await uploadRoute.fetch(new Request('http://localhost/api/bot/upload', {
+    method: 'POST',
+    headers: {
+      'x-file-name': encodeURIComponent('report 报告.txt'),
+      'x-upload-kind': 'file',
+      'x-media-type': 'text/plain',
+      'x-session-id': 'classic-1',
+    },
+    body: payload,
+  }))
+  const streamBody = await streamRes.json()
+  assert.equal(streamBody.ok, true)
+  assert.equal(typeof streamBody.value.id, 'string')
+  assert.equal(h.uploadedFiles.length, beforeUploads + 1, 'streaming upload writes straight to fileUploads.uploadStream')
+  assert.equal(h.uploadedFiles.at(-1).name, 'report 报告.txt')
+  assert.equal(h.uploadedFiles.at(-1).sessionId, 'classic-1')
+
+  // Claiming that pre-uploaded file on the same session reuses receiptId without a second uploadStream call.
+  const cmdWithStreamed = await h.call('session-command-run', {
+    sessionId: 'classic-1',
+    line: '/attach-cmd note',
+    files: [streamBody.value.id],
+  })
+  assert.equal(cmdWithStreamed.body.ok, true)
+  assert.equal(h.uploadedFiles.length, beforeUploads + 1, 'claiming pre-uploaded receipt reuses it without re-uploading')
+  assert.equal(h.executedCommands.at(-1).submittedAttachments.length, 1)
+
+  // Binary image upload also works through POST /api/bot/upload.
+  const imgRes = await uploadRoute.fetch(new Request('http://localhost/api/bot/upload', {
+    method: 'POST',
+    headers: {
+      'x-file-name': encodeURIComponent('snap.png'),
+      'x-upload-kind': 'image',
+      'x-media-type': 'image/png',
+    },
+    body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+  }))
+  const imgBody = await imgRes.json()
+  assert.equal(imgBody.ok, true)
+  assert.equal(typeof imgBody.value.id, 'string')
+})

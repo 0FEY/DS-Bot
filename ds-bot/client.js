@@ -2986,7 +2986,33 @@ var init_zh = __esm({
       "A delay must be at most 2147483647 ms": "等待时间最长 2147483647 毫秒",
       "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待",
       "Custom…": "自定义…",
-      "Choose a context window": "选择上下文窗口"
+      "Choose a context window": "选择上下文窗口",
+      "Recording dictation": "正在录音听写",
+      "Cancel dictation": "取消听写",
+      "Transcribing…": "正在转写…",
+      "Voice settings": "语音设置",
+      "Still uploading…": "正在上传附件…",
+      "Remove or retry failed attachments": "请先移除或重试上传失败的附件",
+      "Too many images (max {count})": "图片数量超出上限（最多 {count} 张）",
+      "Images too large (max {size} total)": "图片总大小超出上限（最多 {size}）",
+      "Folders cannot be attached as files": "不能直接将文件夹作为附件发送",
+      "Drop to reference file": "松手以引用文件",
+      "Switch model": "切换模型",
+      "Choose model and thinking level": "选择模型与思考深度",
+      "Attach files to this message": "为这条消息添加附件",
+      "Share feedback about this session…": "写下你对这次会话的反馈…",
+      "Feedback recorded": "已记录反馈",
+      "Send now": "立即发送",
+      "Queue for next turn": "加入下一轮排队",
+      "Press {shortcut} to steer queued messages": "按 {shortcut} 插话发送排队消息",
+      "Waiting to continue": "等待继续",
+      "Pause goal": "暂停目标",
+      "Resume goal": "恢复目标",
+      "Clear goal": "清除目标",
+      "Context usage: {pct}%": "上下文占用：{pct}%",
+      "Context usage": "上下文占用",
+      "Context": "上下文",
+      "Free": "剩余"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -6754,7 +6780,33 @@ var init_ja = __esm({
       "Engine diagnostics": "エンジン診断",
       "Credential name": "認証情報名",
       "Custom endpoint": "カスタムエンドポイント",
-      "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください"
+      "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください",
+      "Recording dictation": "音声入力を録音中",
+      "Cancel dictation": "音声入力をキャンセル",
+      "Transcribing…": "文字起こし中…",
+      "Voice settings": "音声設定",
+      "Still uploading…": "アップロード中…",
+      "Remove or retry failed attachments": "失敗した添付ファイルを削除または再試行してください",
+      "Too many images (max {count})": "画像が多すぎます（最大 {count} 枚）",
+      "Images too large (max {size} total)": "画像の合計サイズが大きすぎます（最大 {size}）",
+      "Folders cannot be attached as files": "フォルダーは添付できません",
+      "Drop to reference file": "ドロップしてファイルを参照",
+      "Switch model": "モデルを切り替え",
+      "Choose model and thinking level": "モデルと思考レベルを選択",
+      "Attach files to this message": "このメッセージにファイルを添付",
+      "Share feedback about this session…": "このセッションのフィードバックを入力…",
+      "Feedback recorded": "フィードバックを記録しました",
+      "Send now": "今すぐ送信",
+      "Queue for next turn": "次のターンにキュー",
+      "Press {shortcut} to steer queued messages": "{shortcut} でキュー中のメッセージを割り込み送信",
+      "Waiting to continue": "続行待ち",
+      "Pause goal": "目標を一時停止",
+      "Resume goal": "目標を再開",
+      "Clear goal": "目標をクリア",
+      "Context usage: {pct}%": "コンテキスト使用率: {pct}%",
+      "Context usage": "コンテキスト使用状況",
+      "Context": "コンテキスト",
+      "Free": "空き"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10754,7 +10806,33 @@ var init_ko = __esm({
       "Engine diagnostics": "엔진 진단",
       "Credential name": "자격 증명 이름",
       "Custom endpoint": "사용자 지정 엔드포인트",
-      "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요"
+      "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요",
+      "Recording dictation": "음성 받아쓰기 녹음 중",
+      "Cancel dictation": "받아쓰기 취소",
+      "Transcribing…": "변환 중…",
+      "Voice settings": "음성 설정",
+      "Still uploading…": "업로드 중…",
+      "Remove or retry failed attachments": "실패한 첨부 파일을 제거하거나 다시 시도하세요",
+      "Too many images (max {count})": "이미지가 너무 많습니다 (최대 {count}개)",
+      "Images too large (max {size} total)": "이미지 총 크기가 너무 큽니다 (최대 {size})",
+      "Folders cannot be attached as files": "폴더는 파일로 첨부할 수 없습니다",
+      "Drop to reference file": "파일을 참조하려면 놓으세요",
+      "Switch model": "모델 전환",
+      "Choose model and thinking level": "모델 및 추론 수준 선택",
+      "Attach files to this message": "이 메시지에 파일 첨부",
+      "Share feedback about this session…": "이 세션에 대한 피드백을 남겨 주세요…",
+      "Feedback recorded": "피드백이 기록되었습니다",
+      "Send now": "지금 보내기",
+      "Queue for next turn": "다음 턴 대기열에 추가",
+      "Press {shortcut} to steer queued messages": "{shortcut}를 눌러 대기 중인 메시지 끼워 보내기",
+      "Waiting to continue": "계속 대기 중",
+      "Pause goal": "목표 일시 중지",
+      "Resume goal": "목표 재개",
+      "Clear goal": "목표 지우기",
+      "Context usage: {pct}%": "컨텍스트 사용량: {pct}%",
+      "Context usage": "컨텍스트 사용량",
+      "Context": "컨텍스트",
+      "Free": "여유"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -14755,7 +14833,33 @@ var init_es = __esm({
       "Engine diagnostics": "Diagnóstico del motor",
       "Credential name": "Nombre de credencial",
       "Custom endpoint": "Endpoint personalizado",
-      "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos"
+      "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos",
+      "Recording dictation": "Grabando dictado",
+      "Cancel dictation": "Cancelar dictado",
+      "Transcribing…": "Transcribiendo…",
+      "Voice settings": "Ajustes de voz",
+      "Still uploading…": "Subiendo todavía…",
+      "Remove or retry failed attachments": "Elimina o reintenta los adjuntos fallidos",
+      "Too many images (max {count})": "Demasiadas imágenes (máx. {count})",
+      "Images too large (max {size} total)": "Imágenes demasiado grandes (máx. {size} en total)",
+      "Folders cannot be attached as files": "No se pueden adjuntar carpetas como archivos",
+      "Drop to reference file": "Suelta para referenciar el archivo",
+      "Switch model": "Cambiar modelo",
+      "Choose model and thinking level": "Elegir modelo y nivel de razonamiento",
+      "Attach files to this message": "Adjuntar archivos a este mensaje",
+      "Share feedback about this session…": "Comparte comentarios sobre esta sesión…",
+      "Feedback recorded": "Comentarios registrados",
+      "Send now": "Enviar ahora",
+      "Queue for next turn": "Encolar para el siguiente turno",
+      "Press {shortcut} to steer queued messages": "Pulsa {shortcut} para enviar ahora los mensajes en cola",
+      "Waiting to continue": "Esperando para continuar",
+      "Pause goal": "Pausar objetivo",
+      "Resume goal": "Reanudar objetivo",
+      "Clear goal": "Borrar objetivo",
+      "Context usage: {pct}%": "Uso de contexto: {pct}%",
+      "Context usage": "Uso de contexto",
+      "Context": "Contexto",
+      "Free": "Libre"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -18712,7 +18816,33 @@ var init_fr = __esm({
       "Engine diagnostics": "Diagnostics du moteur",
       "Credential name": "Nom de l’identifiant",
       "Custom endpoint": "Point de terminaison personnalisé",
-      "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores"
+      "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores",
+      "Recording dictation": "Dictée en cours",
+      "Cancel dictation": "Annuler la dictée",
+      "Transcribing…": "Transcription…",
+      "Voice settings": "Paramètres vocaux",
+      "Still uploading…": "Envoi en cours…",
+      "Remove or retry failed attachments": "Supprimez ou réessayez les pièces jointes en échec",
+      "Too many images (max {count})": "Trop d’images (max {count})",
+      "Images too large (max {size} total)": "Images trop volumineuses (max {size} au total)",
+      "Folders cannot be attached as files": "Les dossiers ne peuvent pas être joints comme fichiers",
+      "Drop to reference file": "Déposez pour référencer le fichier",
+      "Switch model": "Changer de modèle",
+      "Choose model and thinking level": "Choisir le modèle et le niveau de réflexion",
+      "Attach files to this message": "Joindre des fichiers à ce message",
+      "Share feedback about this session…": "Partagez vos retours sur cette session…",
+      "Feedback recorded": "Retour enregistré",
+      "Send now": "Envoyer maintenant",
+      "Queue for next turn": "Mettre en file pour le tour suivant",
+      "Press {shortcut} to steer queued messages": "Appuyez sur {shortcut} pour envoyer les messages en file",
+      "Waiting to continue": "En attente de reprise",
+      "Pause goal": "Mettre l’objectif en pause",
+      "Resume goal": "Reprendre l’objectif",
+      "Clear goal": "Effacer l’objectif",
+      "Context usage: {pct}%": "Utilisation du contexte : {pct}%",
+      "Context usage": "Utilisation du contexte",
+      "Context": "Contexte",
+      "Free": "Libre"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -22712,7 +22842,33 @@ var init_de = __esm({
       "Engine diagnostics": "Engine-Diagnose",
       "Credential name": "Name der Zugangsdaten",
       "Custom endpoint": "Benutzerdefinierter Endpunkt",
-      "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben"
+      "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben",
+      "Recording dictation": "Diktat wird aufgenommen",
+      "Cancel dictation": "Diktat abbrechen",
+      "Transcribing…": "Wird transkribiert…",
+      "Voice settings": "Spracheinstellungen",
+      "Still uploading…": "Wird noch hochgeladen…",
+      "Remove or retry failed attachments": "Fehlgeschlagene Anhänge entfernen oder erneut versuchen",
+      "Too many images (max {count})": "Zu viele Bilder (max. {count})",
+      "Images too large (max {size} total)": "Bilder insgesamt zu groß (max. {size})",
+      "Folders cannot be attached as files": "Ordner können nicht als Dateien angehängt werden",
+      "Drop to reference file": "Ablegen, um Datei zu referenzieren",
+      "Switch model": "Modell wechseln",
+      "Choose model and thinking level": "Modell und Denkintensität wählen",
+      "Attach files to this message": "Dateien an diese Nachricht anhängen",
+      "Share feedback about this session…": "Feedback zu dieser Sitzung teilen…",
+      "Feedback recorded": "Feedback gespeichert",
+      "Send now": "Jetzt senden",
+      "Queue for next turn": "Für nächsten Zug einreihen",
+      "Press {shortcut} to steer queued messages": "{shortcut} drücken, um eingereihte Nachrichten sofort zu senden",
+      "Waiting to continue": "Wartet auf Fortsetzung",
+      "Pause goal": "Ziel pausieren",
+      "Resume goal": "Ziel fortsetzen",
+      "Clear goal": "Ziel löschen",
+      "Context usage: {pct}%": "Kontextnutzung: {pct}%",
+      "Context usage": "Kontextnutzung",
+      "Context": "Kontext",
+      "Free": "Frei"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -36705,6 +36861,27 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 }
 body[data-bt-room] .bt-voice{display:none!important}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
+.bt-mic-note-action{display:inline-flex;align-items:center;gap:8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--bt-card);color:var(--bt-ink);box-shadow:inset 0 0 0 .5px var(--bt-line-2),var(--bt-glass-shadow);pointer-events:auto;z-index:12}
+.bt-mic-note-btn{height:24px;padding:0 9px;border:0;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font:inherit;font-size:11.5px;line-height:24px;font-weight:500;cursor:pointer;white-space:nowrap}
+.bt-mic-note-btn:hover{opacity:.9}
+.bt-mic-note-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-mic-note-x{width:22px;height:22px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-3);cursor:pointer}
+.bt-mic-note-x:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-mic-note-x svg{width:12px;height:12px}
+.bt-rec-bar{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 4px 0 9px;border-radius:999px;background:var(--bt-danger-soft);box-shadow:inset 0 0 0 .5px var(--bt-danger);color:var(--bt-ink);flex:none}
+.bt-rec-dot{width:7px;height:7px;border-radius:50%;background:var(--bt-danger);flex:none;animation:bt-rec-blink 1.1s ease-in-out infinite}
+@keyframes bt-rec-blink{0%,100%{opacity:1}50%{opacity:.3}}
+@media (prefers-reduced-motion:reduce){.bt-rec-dot{animation:none}}
+.bt-rec-wave{display:inline-flex;align-items:center;gap:2px;height:14px}
+.bt-rec-wave i{display:block;width:2px;height:14px;border-radius:999px;background:var(--bt-danger);transform:scaleY(var(--bt-lvl,.3));transition:transform .08s linear}
+.bt-rec-time{font-size:11.5px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--bt-ink-2);min-width:28px;text-align:center}
+.bt-rec-cancel,.bt-rec-done{width:24px;height:24px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease}
+.bt-rec-cancel{background:none;color:var(--bt-ink-2)}
+.bt-rec-cancel:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-rec-done{background:var(--bt-danger);color:var(--bt-accent-ink)}
+.bt-rec-done:hover{opacity:.9}
+.bt-rec-cancel:focus-visible,.bt-rec-done:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-rec-cancel svg,.bt-rec-done svg{width:12px;height:12px}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
 /* A steering message the Bot has not read yet shows a small unread label under
@@ -41432,6 +41609,7 @@ var isImeComposing = (event) => Boolean(
 function insertComposerNewline(event, inputActions) {
   if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || isImeComposing(event) || event.getModifierState?.("AltGraph")) return false;
   const target = event.target;
+  if (typeof target?.tagName === "string" && target.tagName.toUpperCase() === "TEXTAREA") return false;
   if (typeof target?.closest !== "function" || !target.closest("[data-bt-composer] [data-bt-composer-input]")) return false;
   if (target.closest("[data-bt-composing]")) return false;
   if (target.ownerDocument?.querySelector('[role="listbox"]')) return false;
@@ -45096,11 +45274,25 @@ var modelMenuLabel = (bot) => t("Model for {name}", { name: bot.name });
 function ModelMenu(props) {
   return props.inline ? (0, import_react25.createElement)(InlineModelMenu, props) : (0, import_react25.createElement)(PopupModelMenu, props);
 }
-function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef }) {
+function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef, openRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align);
   const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel });
   const { manage, hasEfforts } = picker;
   const hasModels = picker.models.length > 0;
+  (0, import_react25.useEffect)(() => {
+    if (!openRef) return void 0;
+    openRef.current = () => {
+      if (disabled) return;
+      button.current?.focus?.();
+      if (!isOpen) {
+        picker.opened();
+        open();
+      }
+    };
+    return () => {
+      openRef.current = void 0;
+    };
+  }, [openRef, disabled, isOpen, picker, open, button]);
   (0, import_react25.useLayoutEffect)(() => {
     if (!wide || typeof ResizeObserver !== "function") return;
     const provider = button.current?.querySelector(".bt-model-provider");
@@ -78289,7 +78481,24 @@ function useDictation(onText) {
     }
   };
   const stop = () => recognition.current?.stop();
-  return { listening: listening2, note, start, stop };
+  const cancel = () => {
+    const engine = recognition.current;
+    recognition.current = null;
+    setListening(false);
+    try {
+      engine?.abort?.();
+    } catch {
+    }
+  };
+  return { listening: listening2, note, start, stop, cancel };
+}
+var WAVE_BARS = 5;
+var DEFAULT_LEVELS = [0.22, 0.36, 0.28, 0.4, 0.24];
+function formatDictationTime(seconds) {
+  const safe2 = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe2 / 60);
+  const s = safe2 % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voiceChat = true, disabled = false }) {
   const enterToSend = useRoster((state) => sendsOnEnter(state.prefs));
@@ -78298,7 +78507,10 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     syncHostAncestors(composerRoot.current);
     const root = composerRoot.current?.closest("[data-bt-composer]");
     if (enterToSend || !inputActions || !root) return void 0;
-    const onKey = (event) => insertComposerNewline(event, inputActions);
+    const onKey = (event) => {
+      if (typeof event?.target?.tagName === "string" && event.target.tagName.toUpperCase() === "TEXTAREA") return;
+      insertComposerNewline(event, inputActions);
+    };
     root.addEventListener("keydown", onKey, true);
     return () => root.removeEventListener("keydown", onKey, true);
   }, [enterToSend, inputActions]);
@@ -78308,6 +78520,9 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   const [hostListening, setHostListening] = (0, import_react88.useState)(false);
   const [hostBusy, setHostBusy] = (0, import_react88.useState)(false);
   const [hostNote, setHostNote] = (0, import_react88.useState)("");
+  const [missingModel, setMissingModel] = (0, import_react88.useState)(false);
+  const [elapsedSec, setElapsedSec] = (0, import_react88.useState)(0);
+  const [levels, setLevels] = (0, import_react88.useState)(DEFAULT_LEVELS);
   const hostCapture = (0, import_react88.useRef)(void 0);
   const hostCatalog = (0, import_react88.useRef)(void 0);
   const hostAbort = (0, import_react88.useRef)(void 0);
@@ -78348,6 +78563,53 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     const timer2 = setTimeout(() => setHostNote(""), 2600);
     return () => clearTimeout(timer2);
   }, [hostNote]);
+  const listening2 = dictation.listening || hostListening;
+  const cancelDictationRef = (0, import_react88.useRef)(null);
+  cancelDictationRef.current = () => {
+    if (dictation.listening) dictation.cancel();
+    if (hostListening || hostCapture.current) cancelHostDictation();
+  };
+  (0, import_react88.useEffect)(() => {
+    if (!listening2) {
+      setElapsedSec(0);
+      setLevels(DEFAULT_LEVELS);
+      return void 0;
+    }
+    const startedAt = Date.now();
+    setElapsedSec(0);
+    const tickSec = setInterval(() => {
+      if (mounted2.current) setElapsedSec(Math.floor((Date.now() - startedAt) / 1e3));
+    }, 500);
+    let rafId = 0;
+    let lastSampleAt = 0;
+    const sampleWave = (now2) => {
+      if (now2 - lastSampleAt >= 90) {
+        lastSampleAt = now2;
+        const raw = typeof hostCapture.current?.level === "function" ? hostCapture.current.level() : 0.28 + Math.abs(Math.sin(now2 / 260)) * 0.42;
+        const clamped = Math.max(0.15, Math.min(1, raw));
+        setLevels((prev) => [...prev.slice(1 - WAVE_BARS), clamped]);
+      }
+      if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(sampleWave);
+    };
+    if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(sampleWave);
+    const onKeyDown = (event) => {
+      if (event?.key !== "Escape") return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      cancelDictationRef.current?.();
+    };
+    const onBlur = () => {
+      cancelDictationRef.current?.();
+    };
+    window.addEventListener?.("keydown", onKeyDown, true);
+    window.addEventListener?.("blur", onBlur);
+    return () => {
+      clearInterval(tickSec);
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      window.removeEventListener?.("keydown", onKeyDown, true);
+      window.removeEventListener?.("blur", onBlur);
+    };
+  }, [listening2]);
   const finishHostDictation = (limitReached = false) => {
     clearHostTimer();
     const cap = hostCapture.current;
@@ -78390,6 +78652,7 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   };
   const toggleMic = () => {
     if (hostBusy) return;
+    setMissingModel(false);
     if (dictation.listening) {
       dictation.stop();
       return;
@@ -78412,7 +78675,7 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
           dictation.start();
           return;
         }
-        setHostNote(t("Voice input needs its speech model"));
+        setMissingModel(true);
         return;
       }
       const cap = await openCapture();
@@ -78435,10 +78698,25 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
       if (mounted2.current && hostGen.current === gen) setHostBusy(false);
     });
   };
+  const finishDictation = () => {
+    if (dictation.listening) {
+      dictation.stop();
+      return;
+    }
+    if (hostListening && hostCapture.current) finishHostDictation(false);
+  };
+  const cancelDictation = () => {
+    cancelDictationRef.current?.();
+  };
   const openVoiceChat = () => {
+    setMissingModel(false);
     if (dictation.listening) dictation.stop();
     if (hostListening || hostBusy || hostCapture.current || hostAbort.current) cancelHostDictation();
     actions.openVoice(sessionId);
+  };
+  const openVoiceSettings = () => {
+    setMissingModel(false);
+    actions.openSettings?.("deepseek-services");
   };
   const quote = useUi((state) => state.quote?.sessionId === sessionId ? state.quote : null);
   (0, import_react88.useEffect)(() => {
@@ -78465,18 +78743,51 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   }, [quote?.token]);
   if (sessionId === void 0) return null;
   const pluginMic = typeof actions.hasPluginMic === "function" ? actions.hasPluginMic() : actions.speech() !== void 0;
-  const listening2 = dictation.listening || hostListening;
   const note = hostNote || dictation.note;
+  const canOpenSettings = typeof actions?.openSettings === "function";
   return (0, import_react88.createElement)(
     import_react88.Fragment,
     null,
-    pluginMic ? voiceChat ? null : (0, import_react88.createElement)("span", { ref: composerRoot, hidden: true }) : (0, import_react88.createElement)("button", {
+    pluginMic ? voiceChat ? null : (0, import_react88.createElement)("span", { ref: composerRoot, hidden: true }) : listening2 ? (0, import_react88.createElement)(
+      "div",
+      {
+        ref: voiceChat ? void 0 : composerRoot,
+        className: "bt-rec-bar",
+        role: "status",
+        "aria-live": "polite",
+        "aria-label": t("Recording dictation")
+      },
+      (0, import_react88.createElement)("span", { className: "bt-rec-dot", "aria-hidden": true }),
+      (0, import_react88.createElement)(
+        "span",
+        { className: "bt-rec-wave", "aria-hidden": true },
+        levels.map((lvl, index) => (0, import_react88.createElement)("i", { key: index, style: { "--bt-lvl": lvl } }))
+      ),
+      (0, import_react88.createElement)("span", { className: "bt-rec-time" }, formatDictationTime(elapsedSec)),
+      (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-rec-cancel",
+        "aria-label": t("Cancel dictation"),
+        title: t("Cancel dictation"),
+        onMouseDown: keepComposerFocus,
+        onClick: cancelDictation
+      }, (0, import_react88.createElement)(CloseIcon)),
+      (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-rec-done",
+        "aria-label": t("Stop dictation"),
+        title: t("Stop dictation"),
+        onMouseDown: keepComposerFocus,
+        onClick: finishDictation
+      }, (0, import_react88.createElement)(CheckIcon))
+    ) : (0, import_react88.createElement)("button", {
       ref: voiceChat ? void 0 : composerRoot,
       type: "button",
       className: "bt-mic",
-      "aria-label": listening2 ? t("Stop dictation") : t("Dictate"),
-      "aria-pressed": listening2,
-      title: listening2 ? t("Stop dictation") : t("Dictate"),
+      "aria-label": hostBusy ? t("Transcribing…") : t("Dictate"),
+      "aria-pressed": false,
+      title: hostBusy ? t("Transcribing…") : t("Dictate"),
+      "aria-busy": hostBusy || void 0,
       disabled: disabled || hostBusy,
       onMouseDown: keepComposerFocus,
       onClick: toggleMic
@@ -78487,11 +78798,27 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
       className: "bt-voice",
       "aria-label": t("Start voice chat"),
       title: t("Voice chat"),
-      disabled,
+      disabled: disabled || listening2,
       onMouseDown: keepComposerFocus,
       onClick: openVoiceChat
     }, (0, import_react88.createElement)(WaveIcon, { size: 18 })) : null,
-    note ? (0, import_react88.createElement)("span", { className: "bt-mic-note", role: "status" }, note) : null
+    missingModel ? (0, import_react88.createElement)(
+      "div",
+      { className: "bt-mic-note bt-mic-note-action", role: "status" },
+      (0, import_react88.createElement)("span", null, t("Voice input needs its speech model")),
+      canOpenSettings ? (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-mic-note-btn",
+        onClick: openVoiceSettings
+      }, t("Voice settings")) : null,
+      (0, import_react88.createElement)("button", {
+        type: "button",
+        className: "bt-mic-note-x",
+        "aria-label": t("Dismiss"),
+        onClick: () => setMissingModel(false)
+      }, (0, import_react88.createElement)(CloseIcon))
+    ) : null,
+    !missingModel && note ? (0, import_react88.createElement)("span", { className: "bt-mic-note", role: "status" }, note) : null
   );
 }
 var MAX_MENU_MARKS = 200;
@@ -79166,25 +79493,54 @@ function SideEntry({ chatId, sessionId, entry, actions }) {
     )
   );
 }
+var SIDE_INPUT_MAX_HEIGHT = 160;
 function SideChatView({ subject, chat, roster, actions }) {
   const scroll = (0, import_react89.useRef)(null);
-  const [draft, setDraft] = (0, import_react89.useState)("");
+  const inputRef = (0, import_react89.useRef)(null);
+  const composingRef = (0, import_react89.useRef)(false);
+  const compositionEndAtRef = (0, import_react89.useRef)(0);
+  const draftKey = chat?.id ? `side:${chat.id}` : "";
+  const [draft, setDraft] = (0, import_react89.useState)(() => draftKey ? readDraftText(draftKey) : "");
   const [fail2, setFail] = (0, import_react89.useState)(null);
+  const prevDraftKeyRef = (0, import_react89.useRef)(draftKey);
   const entries2 = Array.isArray(chat?.entries) ? chat.entries : [];
   const busy = entries2.some((entry) => entry?.status === "answering");
   const last = entries2.at(-1);
+  (0, import_react89.useEffect)(() => {
+    if (prevDraftKeyRef.current === draftKey) return;
+    prevDraftKeyRef.current = draftKey;
+    setDraft(draftKey ? readDraftText(draftKey) : "");
+    setFail(null);
+  }, [draftKey]);
+  (0, import_react89.useLayoutEffect)(() => {
+    const node = inputRef.current;
+    if (!node || !node.style) return;
+    node.style.height = "auto";
+    const nextH = Math.min(node.scrollHeight || 0, SIDE_INPUT_MAX_HEIGHT);
+    if (nextH > 0) node.style.height = `${nextH}px`;
+  }, [draft, draftKey]);
   (0, import_react89.useEffect)(() => {
     const node = scroll.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [chat?.id, entries2.length, last?.status]);
   if (!chat) return null;
+  const updateDraft = (next) => {
+    setDraft(next);
+    if (draftKey) keepDraftText({ chatId: draftKey, part: draftKey, text: next });
+  };
+  const isComposing = (event) => isImeComposing(event) || composingRef.current || compositionEndAtRef.current > 0 && Date.now() - compositionEndAtRef.current < 50;
   const ask = () => {
     const text = draft.trim();
     if (text === "" || busy || typeof actions?.askSide !== "function") return;
-    setDraft("");
+    const targetDraftKey = draftKey;
+    updateDraft("");
     setFail(null);
     Promise.resolve(actions.askSide(subject, chat.id, text)).catch((error) => {
-      setDraft((value) => value === "" ? text : value);
+      setDraft((value) => {
+        const restored = value === "" ? text : value;
+        if (targetDraftKey && restored === text) keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text });
+        return restored;
+      });
       setFail(hostText(error?.message ?? ""));
     });
   };
@@ -79201,6 +79557,7 @@ function SideChatView({ subject, chat, roster, actions }) {
       "div",
       { className: "bt-side-form" },
       (0, import_react89.createElement)("textarea", {
+        ref: inputRef,
         className: "bt-side-input",
         rows: 1,
         value: draft,
@@ -79208,11 +79565,30 @@ function SideChatView({ subject, chat, roster, actions }) {
         placeholder: t("Ask about the work so far"),
         "aria-label": t("Ask about the work so far"),
         onChange: (event) => {
-          setDraft(event.target.value);
+          updateDraft(event.target.value);
           if (fail2 !== null) setFail(null);
         },
+        onCompositionStart: () => {
+          composingRef.current = true;
+          compositionEndAtRef.current = 0;
+        },
+        onCompositionEnd: () => {
+          composingRef.current = false;
+          compositionEndAtRef.current = Date.now();
+        },
+        onKeyUp: (event) => {
+          if (event?.key === "Enter") compositionEndAtRef.current = 0;
+        },
+        onBlur: () => {
+          composingRef.current = false;
+          compositionEndAtRef.current = 0;
+        },
         onKeyDown: (event) => {
-          if (event.key !== "Enter" || !sendsOnEnter(roster?.prefs) || event.shiftKey || event.nativeEvent?.isComposing || event.keyCode === 229) return;
+          if (isComposing(event)) return;
+          const plainEnter = event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
+          const modEnter = event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+          const mode = submitModeForKey({ running: false, enterToSend: sendsOnEnter(roster?.prefs), plainEnter, modEnter });
+          if (mode === null) return;
           event.preventDefault();
           ask();
         }
@@ -79292,7 +79668,7 @@ var SIDE_CSS = `
 .bt-side-form>.bt-side-fail{flex-basis:100%}
 .bt-side-send{width:36px;height:36px;border-radius:50%;corner-shape:round;border:0;background:var(--bt-accent);color:var(--bt-accent-ink);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
 .bt-side-send:disabled{opacity:.3;cursor:default}
-.bt-side-input{display:block;flex:1;min-width:0;box-sizing:border-box;min-height:36px;max-height:120px;padding:8px 12px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:19px;resize:none;outline:none;field-sizing:content}
+.bt-side-input{display:block;flex:1;min-width:0;box-sizing:border-box;min-height:36px;max-height:160px;overflow-y:auto;padding:8px 12px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:19px;resize:none;outline:none;field-sizing:content}
 .bt-side-input::placeholder{color:var(--bt-ink-3)}
 .bt-side-input:focus{border-color:var(--bt-accent)}
 .bt-side-input:disabled{opacity:.6}

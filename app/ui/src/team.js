@@ -31,7 +31,7 @@ import {
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { registry } from '../../../ds-bot/src/client/themes.js'
 import { activityTime, mergeActivityTime } from '../../../ds-bot/src/shared/conversation-order.js'
-import { openFeed } from './api.js'
+import { openFeed, uploadAttachment as uploadAttachmentHttp } from './api.js'
 import { createDesktopAccountBridge, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
 
 export { publishDesktopAccountState, subscribeDesktopAccountState }
@@ -729,6 +729,12 @@ export function createTeam() {
     })),
     sessionSkills: sessionId => call('session-skills', { sessionId }),
     sessionFiles: (sessionId, query = '') => call('session-files', { sessionId, query }),
+    recordSessionFeedback: (sessionId, { text, category } = {}) => after(call('session-feedback', {
+      sessionId,
+      ...(typeof text === 'string' && text.trim() !== '' ? { text: text.trim() } : {}),
+      ...(typeof category === 'string' && category !== '' ? { category } : {}),
+    })),
+    uploadAttachment: (file, opts) => uploadAttachmentHttp(file, opts),
     answerUserQuestion: (sessionId, requestId, answers) => after(call('session-question-answer', { sessionId, requestId, answers })),
     dismissUserQuestion: (sessionId, requestId) => after(call('session-question-dismiss', { sessionId, requestId })),
     updateSessionQueue: (sessionId, itemId, action) => after(call('session-queue-update', { sessionId, itemId, action })),

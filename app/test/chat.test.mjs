@@ -655,8 +655,12 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-thumb').length, 1)
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-chip').length, 1)
 
-    // Attachment-only send is enabled even with empty text; failure restores both attachments cleanly!
+    // Attachment-only send is gated while uploading, then enabled once staged; failure restores both attachments cleanly!
     failSendOnce = true
+    assert.equal(sendButton(tree).props.disabled, true, 'send is gated while attachments are uploading')
+    await tick()
+    await tick()
+    tree = dm.render()
     assert.equal(sendButton(tree).props.disabled, false)
     sendButton(tree).props.onClick()
     await tick()
@@ -802,6 +806,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
       clipboardData: { items: [{ kind: 'file', getAsFile: () => imageFile }], getData: () => '' },
       preventDefault() {},
     })
+    await tick()
+    await tick()
     tree = inst.render()
     assert.equal(createdUrls.length, 1)
     sendButton(tree).props.onClick()
@@ -845,11 +851,15 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     // Send 1 file-only message and 1 image-only message (both with empty text '').
     let tree = room.rowsOf().tree
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [fileA], value: '' } })
+    await tick()
+    await tick()
     sendButton(room.rowsOf().tree).props.onClick()
     await tick()
     await tick()
     tree = room.rowsOf().tree
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [imgA], value: '' } })
+    await tick()
+    await tick()
     sendButton(room.rowsOf().tree).props.onClick()
     await tick()
     await tick()
@@ -896,6 +906,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     await tick()
     const fastImg = { name: 'fast-sse.png', type: 'image/png', size: 4, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }
     all(fast.render(), n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [fastImg], value: '' } })
+    await tick()
+    await tick()
     sendButton(fast.render()).props.onClick()
     await tick()
     // SSE echoes the image BEFORE fastResolve() and WITHOUT any intermediate fast.render()!
