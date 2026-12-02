@@ -144,9 +144,11 @@ test('resolveMcpPresetCommand falls back from npx to bundled or system pnpm', ()
 
   const withBundledPnpm = resolveMcpPresetCommand(
     { transport: 'stdio', packageSpec: '@playwright/mcp@latest', args: [] },
-    { probe: bin => bin === '/opt/app/pnpm', pnpmPath: '/opt/app/pnpm' },
+    { probe: bin => bin === '/opt/app/pnpm', pnpmPath: '/opt/app/pnpm', env: { PATH: '/usr/bin:/bin' }, platform: 'linux', extraPathDirs: [] },
   )
-  assert.deepEqual(withBundledPnpm, { command: '/opt/app/pnpm', args: ['dlx', '@playwright/mcp@latest'] })
+  // Every runner shape carries the augmented child PATH since #2406; with no extra
+  // dirs it is exactly the parent's PATH.
+  assert.deepEqual(withBundledPnpm, { command: '/opt/app/pnpm', args: ['dlx', '@playwright/mcp@latest'], env: { PATH: '/usr/bin:/bin' } })
 
   assert.throws(() => resolveMcpPresetCommand(
     { transport: 'stdio', packageSpec: '@playwright/mcp@latest', args: [] },
@@ -1089,11 +1091,14 @@ test('resolveMcpPresetCommand uses desktop bundled packageManager when npx/pnpm 
       probe: bin => bin === '/app/DS Bot',
       pnpmPath: undefined,
       packageManager: pm,
+      env: { PATH: '/usr/bin:/bin' },
+      platform: 'linux',
+      extraPathDirs: [],
     },
   )
   assert.equal(cmd.command, '/app/DS Bot')
   assert.deepEqual(cmd.args, ['--expose-internals', '/app/resources/pnpm.cjs', 'dlx', '@playwright/mcp@latest', '--isolated'])
-  assert.deepEqual(cmd.env, { ELECTRON_RUN_AS_NODE: '1' })
+  assert.deepEqual(cmd.env, { PATH: '/usr/bin:/bin', ELECTRON_RUN_AS_NODE: '1' })
 })
 
 test('catalog rejects third-party registry resolving to private IP via dnsLookup', async () => {

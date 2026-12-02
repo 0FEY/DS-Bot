@@ -29,7 +29,7 @@ test('start() and prepare() log per-step timings to main.log', async () => {
   await waitFor(() => window() !== undefined, 'finish prepare()')
   // Flush the log buffer via will-quit after checking startup lines, or inspect after quit.
   trayMenu().at(-1).click()
-  await waitFor(() => state.quits > 0, 'end the app')
+  await waitFor(() => state.tray.destroyed === true, 'end the app')
   const log = readFileSync(join(paths.userData, 'logs', 'main.log'), 'utf8')
   for (const step of ['whenReady', 'shell.install', 'setMenu', 'startWindow.open', 'hostPort', 'loadModules', 'handleIpc']) {
     assert.match(log, new RegExp(`DS Bot: startup: ${step.replace('.', '\\.')} took \\d+ ms`, 'u'), `missing timing log for ${step}`)

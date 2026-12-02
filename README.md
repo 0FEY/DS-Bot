@@ -4,7 +4,7 @@
 
 English | [中文](README.zh.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md) · [Contributing](CONTRIBUTING.md)
 
-![version](https://img.shields.io/badge/version-v0.4.3-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
+![version](https://img.shields.io/badge/version-v0.4.5-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
 
 DS Bot is an open-source project built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), available as a standalone desktop app or as a DSH plugin. It turns DSH into a team of long-lived bots that you create, talk to and work with.
 
@@ -84,7 +84,7 @@ The same local gateway serves versioned `/v1/*` REST + SSE endpoints, Streamable
 
 Each bot is a long-lived identity with one continuous conversation—no session lists or manual session switching. When context fills up, DS Bot condenses or moves to a fresh part automatically while earlier history stays readable and searchable. Each bot keeps its own saved profile (model, thinking level, instructions, working folder and permission preset), separate from the host's DSH installation profile.
 
-Each bot can have its own working folder and permission preset — just tell the bot when you want to switch folders. A bot that looks after several projects can also get extra folders and work in all of them at once. Your foreground chat stays responsive while a bot works: slow shell commands move to background jobs automatically, and a bot can launch background tasks or hand an in-flight turn to the background when you send a new message. Track progress, answer approvals, send follow-ups or stop tasks from the header island, inspect task transcripts in the details **Tasks** tab, manage them on mobile, or type `/side` to ask a side question. Bots also maintain long-term memory, render interactive charts/tables/forms in replies, run scheduled tasks, and can be organized into collapsible sidebar sections.
+Each bot can have its own working folder and permission preset — just tell the bot when you want to switch folders. A bot that looks after several projects can also get extra folders and work in all of them at once. Slow shell commands move to native background jobs automatically, new messages queue or steer cleanly while a bot is busy, and you can delegate parallel work across multiple bots or type `/side` to ask a side question. Bots also maintain long-term memory, render interactive charts/tables/forms in replies, run scheduled tasks, and can be organized into collapsible sidebar sections.
 
 ![Bot details: model, memory, usage](docs/images/details.png)
 
@@ -108,7 +108,7 @@ Members mentioned together run in parallel, report progress, and share a group m
 
 Each Bot has a separate conversation in each group, apart from its own chat with you. If the same Bots work in Project A and Project B, each group's messages and in-group handoffs are recorded in that group's own history.
 
-A private note (`note_bot`) goes to the recipient's own chat context rather than being posted to a group. Notes about both projects can land in that same chat; they're not separated by project or by sender. A note doesn't wake the recipient or require a reply. A Bot can't send one directly from a group conversation, but a background task started in a group can. Private task assignments made outside a group can also run in the recipient's own chat; they aren't routed by project.
+A private note (`note_bot`) goes to the recipient's own chat context rather than being posted to a group. Notes about both projects can land in that same chat; they're not separated by project or by sender. A note doesn't wake the recipient or require a reply. A Bot can't send one directly from a group conversation. Private task assignments made outside a group can also run in the recipient's own chat; they aren't routed by project.
 
 Separate group histories don't mean fully separate context. A Bot's first turn in a new group conversation includes a brief from its own chat. If a recent private note about Project A is in that brief, the Bot can see it in Project B without the note appearing in Project B's group history.
 
