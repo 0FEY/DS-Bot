@@ -975,9 +975,10 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     return callback
   }
   sandbox.clearTimeout = timer => { cursorTimers.delete(timer); clearTimeout(timer) }
-  let holdTraceReload = false
+  let holdTrace = () => false
   let finishTraceReload
-  sandbox.__testCall = async (endpoint, payload) => {
+  let traceSignal
+  sandbox.__testCall = async (endpoint, payload, signal) => {
     calls.push([endpoint, plain(payload)])
     if (endpoint === 'session-subagents') return { sessionId: 'agent-s1', descendants: [
       { id: 'child', parentId: 'agent-s1', depth: 1, title: 'Inspect', mode: 'continuable', status: 'running', transcriptAvailable: true },
@@ -985,10 +986,14 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
       { id: 'external', parentId: 'agent-s1', depth: 1, external: true, transcriptAvailable: false },
     ] }
     if (endpoint === 'session-trace') {
-      const step = { turn: 1, step: 1 }
-      const result = { sessionId: 'agent-s1', steps: [step], nextBeforeSeq: payload.beforeSeq ? null : 16, selected: step,
-        prompt: { header: { model: 'mock' }, omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
-      if (holdTraceReload && payload.step) return new Promise(resolve => { finishTraceReload = () => resolve(result) })
+      const steps = [{ turn: 1, step: 1 }, { turn: 2, step: 1 }]
+      const selected = steps.find(step => step.turn === (payload.turn ?? (payload.beforeSeq ? 1 : 2)))
+      const result = { sessionId: 'agent-s1', steps, nextBeforeSeq: payload.beforeSeq ? null : 16, selected,
+        prompt: { header: { model: `turn-${selected.turn}` }, omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
+      if (holdTrace(payload)) return new Promise(resolve => {
+        traceSignal = signal
+        finishTraceReload = () => resolve(result)
+      })
       return result
     }
     return defaultCall()
@@ -1094,11 +1099,14 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.ok(all(tree, n => n.type === 'p' && /omitted/.test(n.props.children[0])).length)
 
     const tracePanel = () => all(tree, n => n.props?.className === 'dsb-classic-trace')[0]
-    all(tracePanel(), n => n.type === 'select')[0].props.onChange({ target: { value: '1:1' } })
+    const stepSelector = () => all(tracePanel(), n => n.type === 'select')[0]
+    const loadingTrace = () => all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length
+    const hasModel = model => all(tracePanel(), n => n.type === 'pre' && n.props.children[0] === JSON.stringify({ model }, null, 2)).length
+    stepSelector().props.onChange({ target: { value: '2:1' } })
     view.render()
     await tick()
     tree = view.render()
-    holdTraceReload = true
+    holdTrace = payload => payload.turn === 2
     sse.get('agent-s1').push('frame', {
       type: 'snapshot', header: { id: 'agent-s1', cwd: '/tmp/project-alpha' },
       records: [], cursor: 2, hasMore: false, activeAttempt: null,
@@ -1115,13 +1123,38 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.ok(all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length)
     assert.ok(all(tracePanel(), n => n.type === 'summary' && n.props.children[0] === 'Request configuration').length,
       'the recorded configuration stays mounted while refreshing the selected step')
-    holdTraceReload = false
+    assert.equal(hasModel('turn-2'), 1)
+    const finishOldTurn = finishTraceReload
+    const oldTurnSignal = traceSignal
+    selectTab('Conversation')
+    tree = view.render()
+    assert.equal(oldTurnSignal.aborted, true)
+    holdTrace = payload => payload.turn === 1 || payload.beforeSeq === 16
+    selectTab('Prompt trace')
+    view.render()
+    await tick()
+    tree = view.render()
+    stepSelector().props.onChange({ target: { value: '1:1' } })
+    tree = view.render()
+    assert.equal(stepSelector().props.value, '1:1')
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-2'), 0)
+    assert.equal(hasModel('turn-1'), 0)
     finishTraceReload()
     await tick()
     tree = view.render()
+    assert.equal(hasModel('turn-1'), 1)
+    finishOldTurn()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-2'), 0, 'an aborted response cannot overwrite the selected step')
+    assert.equal(hasModel('turn-1'), 1)
 
     all(tree, n => n.type === 'button' && n.props.children[0] === 'Older steps')[0].props.onClick()
-    view.render()
+    tree = view.render()
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 0, 'changing pages also hides the previous prompt')
+    finishTraceReload()
     await tick()
     assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1', beforeSeq: 16 }])
     tree = view.render()

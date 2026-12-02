@@ -111,7 +111,7 @@ export function ClassicPromptTrace({ sessionId, data, active, panelProps }) {
       ...(beforeSeq === undefined ? {} : { beforeSeq }),
     }, request.signal).then(value => {
       if (request.signal.aborted || value?.sessionId !== sessionId) return
-      setTrace(value)
+      setTrace({ value, beforeSeq, choice })
       setPending(false)
     }, () => {
       if (request.signal.aborted) return
@@ -122,7 +122,11 @@ export function ClassicPromptTrace({ sessionId, data, active, panelProps }) {
   }, [active, sessionId, choice, beforeSeq, liveCursor, refresh])
 
   const pageTo = seq => { setChoice(null); setBeforeSeq(seq) }
-  const { steps = [], nextBeforeSeq, selected, prompt } = trace ?? {}
+  const { steps = [], nextBeforeSeq, selected, prompt } = trace?.value ?? {}
+  const matchesSelection = trace?.beforeSeq === beforeSeq && (choice
+    ? selected && stepKey(selected) === stepKey(choice)
+    : trace?.choice === null)
+  const loading = pending || !matchesSelection
   const labelOf = step => t('Turn {turn} · Step {step}', { turn: step.turn, step: step.step })
   return h('section', { ...panelProps, hidden: !active, tabIndex: 0, className: 'dsb-classic-trace' },
     h('div', { className: 'dsb-classic-trace-inner' },
@@ -136,16 +140,16 @@ export function ClassicPromptTrace({ sessionId, data, active, panelProps }) {
             const step = steps.find(row => stepKey(row) === event.target.value)
             setChoice(step ? { turn: step.turn, step: step.step } : null)
           },
-        }, h('option', { value: '' }, selected && !choice ? labelOf(selected) : t('Latest step')),
+        }, h('option', { value: '' }, selected && !choice && matchesSelection ? labelOf(selected) : t('Latest step')),
         [...steps].reverse().map(step => h('option', { key: stepKey(step), value: stepKey(step) }, labelOf(step))))) : null,
         beforeSeq !== undefined ? h('button', { type: 'button', disabled: pending, onClick: () => pageTo(undefined) }, t('Newest steps')) : null,
         nextBeforeSeq != null ? h('button', { type: 'button', disabled: pending, onClick: () => pageTo(nextBeforeSeq) }, t('Older steps')) : null) : null,
       error ? h('p', { role: 'alert' }, t('Couldn’t load the prompt trace.'), ' ',
         h('button', { type: 'button', onClick: () => setRefresh(n => n + 1) }, t('Retry')))
-        : pending ? h('p', { role: 'status' }, t('Loading…'))
+        : loading ? h('p', { role: 'status' }, t('Loading…'))
           : !selected ? h('p', null, t('No model steps recorded yet.'))
             : !prompt ? h('p', null, t('This step’s prompt has not been recorded yet.')) : null,
-      !error && selected && prompt ? h(RecordedPrompt, { key: stepKey(selected), prompt }) : null))
+      !error && matchesSelection && selected && prompt ? h(RecordedPrompt, { key: stepKey(selected), prompt }) : null))
 }
 
 function RecordedPrompt({ prompt }) {
