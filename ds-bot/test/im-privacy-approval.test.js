@@ -385,20 +385,40 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   assert.ok(!scrubbedRaw.includes(LEGACY_CANARY))
   assert.ok(!scrubbedRaw.includes(V042_CANARY))
   assert.ok(!scrubbedRaw.includes(V042_UNPRIV_CANARY))
+  assert.equal(JSON.parse(scrubbedRaw).privacyCardsScrubbed, true, 'persistRuntime must write privacyCardsScrubbed flag')
 
-  s2.fake.sent.length = 0
-  s2.prompts.length = 0
+  // Verify post-upgrade normal (non-privacy) approval cards survive a restart with their text intact.
+  await s2.close()
+  const postUpgradeParsed = JSON.parse(readFileSync(runtimePath, 'utf8'))
+  assert.equal(postUpgradeParsed.privacyCardsScrubbed, true, 'closed runtime file keeps privacyCardsScrubbed flag')
+  postUpgradeParsed.cards['a:post-upgrade-normal-1'] = [{ chatKey: 'dm-u1', binding: 'bot:a', numbered: true, messageId: '202', text: 'Chief wants to run echo post-upgrade-ok' }]
+  writeFileSync(runtimePath, JSON.stringify(postUpgradeParsed))
 
-  // Both direct callback `a:<legacyId>:allow` and numeric reply against the reloaded legacy `a:` card are hard-rejected.
-  await s2.fake.handlers.onAction({
+  const s3 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
+  t.after(async () => { await s3.close() })
+  await waitFor(() => s3.fake.handlers !== null, { label: 's3 IM adapter connected' })
+  await s3.rt.save()
+  await s3.flush()
+  const normalEdit = s3.fake.edited.find(e => e.messageId === '202')
+  assert.ok(normalEdit, 'post-upgrade normal approval card receives settled edit')
+  assert.match(normalEdit.text, /echo post-upgrade-ok/, 'post-upgrade normal approval card text must survive restart')
+
+  s3.fake.sent.length = 0
+  s3.prompts.length = 0
+  let s3AnswerCalls = 0
+  const realS3Answer = s3.rt.answerApproval
+  s3.rt.answerApproval = (...args) => { s3AnswerCalls += 1; return realS3Answer(...args) }
+
+  // Direct callback `a:<legacyId>:allow` against the reloaded legacy `a:` card is hard-rejected.
+  await s3.fake.handlers.onAction({
     chat: { key: 'dm-u1', kind: 'direct', title: 'U1' },
     sender: { id: 'u1', name: 'U1' },
     data: `a:${legacyId}:allow`,
     messageId: 99,
   })
-  await s2.flush()
-  assert.equal(answerApprovalCalls, 0, 'legacy a:<privacyId> callback must never call rt.answerApproval')
-  assert.match(s2.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+  await s3.flush()
+  assert.equal(s3AnswerCalls, 0, 'legacy a:<privacyId> callback must never call rt.answerApproval')
+  assert.match(s3.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
 })
 
 test('fast desktop settlement while IM notice send is in-flight still edits the IM card once messageId arrives', async (t) => {
