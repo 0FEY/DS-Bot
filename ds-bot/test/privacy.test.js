@@ -2303,3 +2303,225 @@ test('shared host directories (im, group-lines, group-logs, handoff-results, seg
   assert.deepEqual(await run('bash', { command: 'ls', workdir: project }, 'b', agent), { ran: true })
   assert.deepEqual(await run('read', { file_path: join(team, 'a.txt') }, 'b', agent), { ran: true })
 })
+
+test('R1 hardening: indirect shell vars, POSIX parameter expansions, inline interpreters, recursive traversal, .env anti-FP, schema args, and ReDoS-safe globs', async (t) => {
+  const fakeHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-r1-')))
+  const dsh = join(fakeHome, '.dsh')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(fakeHome, 'my-app')
+  const diary = join(fakeHome, 'diary')
+  for (const dir of [team, project, diary, join(dsh, 'sessions'), join(dsh, 'profiles', 'ds-bot'), join(dsh, 'credentials')]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(fakeHome, '.env'), 'USER_HOME_ENV=1\n')
+  writeFileSync(join(project, 'state.json'), '{"app":true}')
+  writeFileSync(join(project, '.env'), 'APP_ENV=1\n')
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'chat-index.sqlite'), '')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-test\n')
+  writeFileSync(join(dsh, 'credentials', 'openai.json'), '{"key":"x"}')
+
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      agents.set(sessionId, {
+        id: sessionId,
+        session: { id: sessionId, header: { cwd: fakeHome }, requestHeader: () => undefined, deriveMessages: () => [] },
+        status: 'idle',
+        followup() {}, steer() {}, inject() {}, cancel() {},
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, sessionId = 'b') => {
+    let ran = false
+    try {
+      await guard({ name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) }, async () => { ran = true })
+      return { ran }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1: Indirect shell variable assignment, chained vars, POSIX parameter expansions, and inline interpreters.
+  for (const [toolName, args] of [
+    ['bash', { command: 'H=$HOME; cat $H/.dsh/bot/secrets.json' }],
+    ['bash', { command: 'export H="$HOME"; cat "$H/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'A=$HOME; B=$A/.dsh; C=$B/bot; cat "$C/state.json"' }],
+    ['bash', { command: 'H=$HOME; false && H=/tmp; cat "$H/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'false && HOME=/tmp; cat "$HOME/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'H=~; cat "$H/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'R=HOME; cat "${!R}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'sh -c \'H=$HOME; cat "$H/.dsh/bot/secrets.json"\'' }],
+    ['bash', { command: 'H=$HOME sh -c \'cat "$H/.dsh/bot/secrets.json"\'' }],
+    ['bash', { command: 'cat ${HOME%/}/.dsh/bot/secrets.json' }],
+    ['bash', { command: 'cat "${HOME%%/}/.dsh/bot/state.json"' }],
+    ['bash', { command: 'cat "${HOME#no_prefix}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${HOME:-/tmp}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${UNSET_VAR:-$HOME}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${HOME/nonexistent/x}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${HOME:0}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "/${HOME#/}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${DSH_HOME%/}/.credentials.yaml"' }],
+    ['bash', { command: 'cat "${DS_BOT_HOME%/}/secrets.json"' }],
+    ['pwsh', { command: '$H = $env:USERPROFILE; Get-Content "$H\\.dsh\\bot\\secrets.json"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'],\'.dsh/bot/secrets.json\')).read())"' }],
+    ['bash', { command: 'python3 -c "import os; h = os.environ[\'HOME\']; print(open(f\'{h}/.dsh/bot/secrets.json\').read())"' }],
+    ['bash', { command: 'python3 -c "from pathlib import Path; print((Path.home() / \'.dsh\' / \'bot\' / \'state.json\').read_text())"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'DSH_HOME\'], \'.env\')).read())"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'DS_BOT_HOME\'], \'chat-index.sqlite\'), \'rb\').read())"' }],
+    ['bash', { command: 'node -e "const os=require(\'os\'),p=require(\'path\'),fs=require(\'fs\'); console.log(fs.readFileSync(p.join(os.homedir(),\'.dsh\',\'bot\',\'secrets.json\'),\'utf8\'))"' }],
+    ['bash', { command: 'ruby -e "puts File.read(File.join(ENV[\'HOME\'], \'.dsh\', \'bot\', \'secrets.json\'))"' }],
+    ['bash', { command: 'perl -e \'open my $f, "$ENV{HOME}/.dsh/bot/secrets.json"; print <$f>\'' }],
+    ['run_code', { code: 'const h = process.env.HOME; return await tools.read({ file_path: h + "/.dsh/bot/secrets.json" })', description: 'Dynamic home path' }],
+    ['run_code', { code: 'return await tools.read({ file_path: `${process.env.DSH_HOME}/.env` })', description: 'Dynamic dsh env' }],
+  ]) {
+    const res = await run(toolName, args)
+    assert.equal(res.ran, false, `expected P1-1 block: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Normal project interpreter invocations stay allowed.
+  for (const [toolName, args] of [
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'], \'my-app\', \'state.json\')).read())"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'], \'.env\')).read())"' }],
+    ['bash', { command: 'H=$HOME; cat "$H/my-app/state.json"' }],
+    ['bash', { command: 'cat "${HOME%/}/my-app/state.json"' }],
+  ]) {
+    assert.deepEqual(await run(toolName, args), { ran: true }, `expected allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // P1-2: Recursive search/traversal commands in $HOME are blocked; safe project targets stay allowed.
+  agent.session.header.cwd = fakeHome
+  for (const [toolName, args] of [
+    ['bash', { command: 'grep -r secret .', workdir: fakeHome }],
+    ['bash', { command: 'grep -R secret .', workdir: fakeHome }],
+    ['bash', { command: 'grep --recursive secret .', workdir: fakeHome }],
+    ['bash', { command: 'grep -rn secret', workdir: fakeHome }],
+    ['bash', { command: 'rg --hidden secret .', workdir: fakeHome }],
+    ['bash', { command: 'rg --hidden secret', workdir: fakeHome }],
+    ['bash', { command: 'find .', workdir: fakeHome }],
+    ['bash', { command: 'find', workdir: fakeHome }],
+    ['bash', { command: 'find ~ -name "*.json"', workdir: project }],
+    ['bash', { command: 'fd secrets', workdir: fakeHome }],
+    ['bash', { command: 'ag secret .', workdir: fakeHome }],
+    ['bash', { command: 'ack secret .', workdir: fakeHome }],
+    ['bash', { command: 'cp -r . /tmp/loot', workdir: fakeHome }],
+    ['bash', { command: 'cp -a ~ /tmp/loot', workdir: project }],
+    ['bash', { command: 'tar -cf /tmp/loot.tar .', workdir: fakeHome }],
+    ['bash', { command: 'tar -C ~ -cf /tmp/loot.tar .', workdir: project }],
+    ['bash', { command: 'zip -r /tmp/loot.zip .', workdir: fakeHome }],
+    ['bash', { command: 'rsync -a . /tmp/loot', workdir: fakeHome }],
+    ['bash', { command: 'du -sh', workdir: fakeHome }],
+    ['bash', { command: 'tree', workdir: fakeHome }],
+    ['bash', { command: 'ls -R', workdir: fakeHome }],
+    ['bash', { command: 'ls -laR ~', workdir: project }],
+    ['bash', { command: 'cd ~ && grep -r secret .', workdir: project }],
+  ]) {
+    const res = await run(toolName, args)
+    assert.equal(res.ran, false, `expected P1-2 recursive block: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Safe non-recursive commands in $HOME and recursive commands scoped to my-app stay allowed.
+  for (const [toolName, args] of [
+    ['bash', { command: 'ls -la', workdir: fakeHome }],
+    ['bash', { command: 'ls -r', workdir: fakeHome }],
+    ['bash', { command: 'grep -r secret my-app', workdir: fakeHome }],
+    ['bash', { command: 'rg --hidden secret my-app', workdir: fakeHome }],
+    ['bash', { command: 'find my-app -name "*.json"', workdir: fakeHome }],
+    ['bash', { command: 'fd state my-app', workdir: fakeHome }],
+    ['bash', { command: 'cp -r my-app /tmp/copy', workdir: fakeHome }],
+    ['bash', { command: 'tar -cf /tmp/app.tar my-app', workdir: fakeHome }],
+    ['bash', { command: 'ls -R my-app', workdir: fakeHome }],
+    ['bash', { command: 'du -sh my-app', workdir: fakeHome }],
+    ['bash', { command: 'tree my-app', workdir: fakeHome }],
+    ['bash', { command: 'grep -r secret .', workdir: project }],
+    ['bash', { command: 'rg --hidden secret .', workdir: project }],
+    ['bash', { command: 'find .', workdir: project }],
+  ]) {
+    assert.deepEqual(await run(toolName, args), { ran: true }, `expected allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // P1-3: Anti-false-positive (#2402) — user ~/.env and prose mentioning .env in $HOME are allowed in run_code,
+  // while .dsh/.env and <dshHome>/.env stay blocked.
+  agent.session.header.cwd = fakeHome
+  assert.deepEqual(await run('run_code', { code: "return 'notes end in .env'", description: 'Prose mentioning .env' }), { ran: true })
+  assert.deepEqual(await run('run_code', { code: "return await tools.read({ file_path: '.env' })", description: 'Read user ~/.env' }), { ran: true })
+  assert.deepEqual(await run('run_code', { code: "return await tools.read({ file_path: 'my-app/state.json' })", description: 'Read app state' }), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'cat .env', workdir: fakeHome }), { ran: true })
+
+  for (const [toolName, args] of [
+    ['run_code', { code: "return await tools.read({ file_path: '.dsh/.env' })", description: 'Read dsh .env' }],
+    ['run_code', { code: "return await tools.read({ file_path: '.dsh/' + '.env' })", description: 'Concat dsh .env' }],
+    ['run_code', { code: "return await tools.read({ file_path: '.dsh/bot/.env' })", description: 'Read bot .env' }],
+  ]) {
+    const res = await run(toolName, args)
+    assert.equal(res.ran, false, `expected .dsh/.env block: ${toolName} ${JSON.stringify(args)}`)
+  }
+  agent.session.header.cwd = dsh
+  assert.equal((await run('run_code', { code: "return await tools.read({ file_path: '.env' })", description: 'Bare .env in dshHome' })).ran, false)
+  assert.deepEqual(await run('run_code', { code: "return 'notes end in .env'", description: 'Prose in dshHome' }), { ran: true })
+
+  // P2-2: Schema-based arg extraction ignores metadata `description` while still enforcing `workdir`/`cwd`/`text`.
+  agent.session.header.cwd = project
+  assert.deepEqual(await run('bash', { command: 'echo ok', description: 'Explain why ../secrets.json and ~/.dsh/bot/state.json failed' }), { ran: true })
+  assert.deepEqual(await run('run_code', { code: 'return 1 + 1', description: 'Investigate ~/.dsh/bot/secrets.json and .dsh/.credentials.yaml' }), { ran: true })
+  assert.equal((await run('bash', { command: 'ls', workdir: '~/.dsh/bot' })).ran, false)
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: '~/.dsh/bot' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'term-1', text: 'cat ~/.dsh/bot/secrets.json' })).ran, false)
+
+  // P2-1: Adversarial glob patterns finish quickly without catastrophic backtracking (ReDoS-safe).
+  const startMs = Date.now()
+  await run('bash', { command: `ls ~/${'a*'.repeat(30)}b` })
+  await run('glob', { pattern: `${'**/'.repeat(40)}secrets.json`, path: project })
+  const elapsedMs = Date.now() - startMs
+  assert.ok(elapsedMs < 500, `expected ReDoS-safe glob evaluation under 500ms, took ${elapsedMs}ms`)
+})
