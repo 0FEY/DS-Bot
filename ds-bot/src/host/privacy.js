@@ -549,8 +549,10 @@ export function install(rt) {
       seen.add(parent)
       const owner = rt.selfOf(parent)
       if (owner !== undefined) return owner
-      const agent = await rt.resolveAgent(parent).catch(() => undefined)
-      parent = agent?.session?.header?.parentSession
+      const header = rt.readSessionHeader !== undefined
+        ? await rt.readSessionHeader(parent).catch(() => undefined)
+        : (await rt.resolveAgent(parent).catch(() => undefined))?.session?.header
+      parent = header?.parentSession
     }
     return undefined
   }
@@ -951,8 +953,10 @@ export function install(rt) {
     const seen = new Set([id])
     let current = id
     for (;;) {
-      const agent = await rt.resolveAgent(current).catch(() => undefined)
-      const parent = agent?.session?.header?.parentSession
+      const header = rt.readSessionHeader !== undefined
+        ? await rt.readSessionHeader(current).catch(() => undefined)
+        : (await rt.resolveAgent(current).catch(() => undefined))?.session?.header
+      const parent = header?.parentSession
       if (parent === undefined || seen.has(parent)) return undefined
       const owner = bots.find(bot => owns(parent, bot))
       if (owner) return owner

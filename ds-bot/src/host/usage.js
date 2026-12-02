@@ -1286,6 +1286,13 @@ export function install(rt) {
   // A request listener that rewrites a request starts it over, so the same usage chunk
   // can pass here twice; it counts once.
   const counted = new WeakSet()
+  // Handoff notes and steward decisions keep their own wire `purpose` so gateways
+  // that intercept compaction checkpoints never reject them (#2884), while still
+  // metering under `'compaction'` ("Compaction and handoff") without tagging
+  // conversation-faithful notes as `ownRequest` (which would bypass `images.js`).
+  const meterKindOf = (tag, purpose) => (
+    tag?.kind ?? (purpose === 'handoff' || purpose === 'steward' ? 'compaction' : (purpose ?? 'other'))
+  )
   // A Session's own requests are in its log; every other request is metered here.
   ctx.on('llm/stream', (options, next) => {
     const tag = tags.get(options.messages)
@@ -1307,7 +1314,7 @@ export function install(rt) {
             time: Date.now(),
             provider: options.provider ?? '',
             model: options.model ?? '',
-            kind: tag?.kind ?? options.purpose ?? 'other',
+            kind: meterKindOf(tag, options.purpose),
             ...tokensOf(usage),
           }
           try { target.add(row) } catch (error) { rt.warn('ds-bot: usage could not record a call: %s', error) }
@@ -1326,7 +1333,7 @@ export function install(rt) {
         activeMeters.delete(entry)
         if (!flushed && usage !== undefined) {
           flushed = true
-          record({ sessionId: tag?.sessionId ?? logicalSessionId, kind: tag?.kind ?? options.purpose ?? 'other', provider: options.provider, model: options.model, usage })
+          record({ sessionId: tag?.sessionId ?? logicalSessionId, kind: meterKindOf(tag, options.purpose), provider: options.provider, model: options.model, usage })
         }
       }
     })()

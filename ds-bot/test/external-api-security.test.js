@@ -7,6 +7,7 @@ import { request } from 'node:http'
 import { createRuntime } from '../index.js'
 import { isLoopbackHost } from '../src/host/api/auth.js'
 import { homeLock } from '../src/host/home-lock.js'
+import { adapters } from '../src/host/im/platforms/index.js'
 import { fakeContext } from './fake-ctx.js'
 
 function startHost(home, state) {
@@ -443,22 +444,50 @@ test('API turns do not leak to IM outbound and tag apiVia instead of imVia', asy
   assert.equal(rt.apiViaView().b1?.[2], 'Claude Code')
 })
 
-test('API group runs queue behind existing IM work without clearing its origin', async t => {
+test('API group runs queue behind existing IM work without clearing its origin', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-group-origin-'))
+  const telegram = adapters.telegram
+  let imHandlers
+  adapters.telegram = {
+    check: async () => ({ account: { id: 'fixture', name: 'Fixture' } }),
+    connect: (_fields, _env, handlers) => {
+      imHandlers = handlers
+      return { send: async () => ({}), stop() {} }
+    },
+  }
+  t.after(() => { adapters.telegram = telegram })
   const { ctx, rt } = startHost(home, {
     version: 1, mainBotIds: ['b1'], bots: { b1: { id: 'b1', name: 'Chief', createdAt: 1 } },
     rooms: { r1: { id: 'r1', name: 'Group', members: ['b1'], sessionId: 'r1' } },
     exchanges: [], exchangeTurns: {}, revision: 1,
   })
+  ctx.sessionTitle = { rename: async () => {} }
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   await rt.load()
+  const bridge = await rt.imEndpoint('im-add', { platform: 'telegram', botId: 'b1', fields: { token: 'fixture' } })
+  const conn = rt.state.im.connections[bridge.id]
+  conn.paired = [{ id: 'reader', at: 1 }]
+  const chat = { key: 'group-chat', kind: 'group', title: 'Group' }
+  conn.chats[chat.key] = { ...chat, target: { roomId: 'r1' }, at: 1 }
+  await rt.save()
+  await imHandlers.onMessage({ chat, sender: { id: 'reader', name: 'Reader' }, text: 'Existing IM work', mentioned: true })
+  const origin = rt.captureImOrigin('r1')
+  assert.equal(origin?.chatKey, chat.key)
   let busy = true
-  let cleared = 0
   let prompted = 0
   rt.roomActive = () => busy
-  rt.clearImOrigin = () => { assert.equal(busy, false); cleared += 1 }
+  const submitted = Promise.withResolvers()
+  const admit = Promise.withResolvers()
+  const admitted = Promise.withResolvers()
+  t.after(admit.resolve)
   const prompt = ctx.sessionController.prompt
-  ctx.sessionController.prompt = async args => { prompted += 1; return prompt(args) }
+  ctx.sessionController.prompt = async args => {
+    prompted += 1
+    submitted.resolve()
+    await admit.promise
+    await prompt(args)
+    admitted.resolve()
+  }
   const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await rt.apiEndpoint('api-token-create', { name: 'Group API', scopes: ['read', 'message'], targetScope: 'all_public' })
   const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
@@ -467,7 +496,7 @@ test('API group runs queue behind existing IM work without clearing its origin',
   })
   assert.equal(response.status, 202)
   assert.equal((await response.json()).status, 'queued')
-  assert.equal(cleared, 0)
+  assert.deepEqual(rt.captureImOrigin('r1'), origin)
   assert.equal(prompted, 0)
   const cancelled = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -478,8 +507,11 @@ test('API group runs queue behind existing IM work without clearing its origin',
     method: 'POST', headers: { Authorization: `Bearer ${token}` },
   })).status, 200)
   busy = false
-  await new Promise(resolve => setTimeout(resolve, 180))
-  assert.equal(cleared, 1)
+  await submitted.promise
+  assert.deepEqual(rt.captureImOrigin('r1'), origin)
+  admit.resolve()
+  await admitted.promise
+  assert.equal(rt.captureImOrigin('r1'), undefined)
   assert.equal(prompted, 1)
 })
 

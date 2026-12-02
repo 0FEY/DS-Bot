@@ -65,7 +65,7 @@ async function bootRealBot(t, { contextWindow = 50_000, defaultMaxTokens = 4_000
       }
     }
     async *stream(req) {
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const sys = req.system ?? ''
         const kind = sys.includes('context steward') ? 'steward' : 'compaction'
         calls.push({ kind, messages: req.messages })

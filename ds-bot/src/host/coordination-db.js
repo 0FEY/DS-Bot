@@ -420,6 +420,7 @@ export function openCoordinationDb({
   now = Date.now,
   idGenerator = randomUUID,
   onWarn,
+  onWorkSettled,
 } = {}) {
   const dbPath = explicitPath ?? (home ? join(home, 'coordination.sqlite') : undefined)
   if (!dbPath) {
@@ -903,22 +904,43 @@ export function openCoordinationDb({
     ),
   }
 
+  const workSettledListeners = new Set()
+  if (typeof onWorkSettled === 'function') workSettledListeners.add(onWorkSettled)
+  let txSettledEvents = []
+  const flushSettledEvents = (events) => {
+    for (const ev of events) {
+      for (const listener of workSettledListeners) {
+        try {
+          listener(ev)
+        } catch (error) {
+          onWarn?.('ds-bot: coordination work settled listener failed: %s', error?.message ?? error)
+        }
+      }
+    }
+  }
+
   function transaction(fn) {
     ensureWritable()
     if (txDepth === 0) {
       db.exec('BEGIN IMMEDIATE')
       txDepth = 1
+      txSettledEvents = []
       try {
         const result = fn()
         db.exec('COMMIT')
         txDepth = 0
+        const committed = txSettledEvents
+        txSettledEvents = []
+        if (committed.length > 0) flushSettledEvents(committed)
         return result
       } catch (error) {
+        txSettledEvents = []
         try { db.exec('ROLLBACK') } finally { txDepth = 0 }
         throw error
       }
     }
     const sp = `sp_${txDepth}`
+    const settledMark = txSettledEvents.length
     db.exec(`SAVEPOINT ${sp}`)
     txDepth += 1
     try {
@@ -927,6 +949,7 @@ export function openCoordinationDb({
       txDepth -= 1
       return result
     } catch (error) {
+      txSettledEvents.length = settledMark
       try {
         db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
         db.exec(`RELEASE SAVEPOINT ${sp}`)
@@ -2623,16 +2646,26 @@ export function openCoordinationDb({
         settledCalls.push(mapCall(stmt.getCall.get(call.call_id)))
       }
 
-      return {
+      const settledWork = mapWork(stmt.getWork.get(workId))
+      const settledResult = {
         settled: true,
         alreadyTerminal: false,
         conflict: false,
-        work: mapWork(stmt.getWork.get(workId)),
+        work: settledWork,
         settledCalls,
         wokenParents,
         satisfiedParents,
         wokenAskers,
       }
+      txSettledEvents.push({
+        outcome,
+        ...settledResult,
+        ...(summary !== undefined ? { summary } : {}),
+        ...(error !== undefined ? { error } : {}),
+        notifyParents,
+        ...(suppressParentBotId !== undefined ? { suppressParentBotId } : {}),
+      })
+      return settledResult
     })
   }
 
@@ -2764,7 +2797,7 @@ export function openCoordinationDb({
         stmt.cancelStaleRequiredCallWaits.run(ts, ts, target.work_id)
         const openReqWaits = stmt.countOpenRequiredWaits.get(target.work_id).n
         const shouldQueue = openReqWaits === 0
-          || (blockingRequiredWaitsFor(target) === 0
+          || ((target.kind === 'foreground' || blockingRequiredWaitsFor(target) === 0)
             && stmt.hasUnreadWakingAfter.get(target.work_id, 0) !== undefined)
         if (shouldQueue) {
           markQueued.run(ts, target.work_id)
@@ -3732,12 +3765,16 @@ export function openCoordinationDb({
     if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapCall)
   }
-  function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, limit = 200 } = {}) {
+  function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, noteGeneration, limit = 200 } = {}) {
     ensureOpen()
     const where = ['work_id = ?', 'seq > ?']
     const args = [workId, Math.max(0, Math.trunc(afterSeq))]
     if (unreadOnly) where.push('read_at IS NULL')
     if (!includeNotes) where.push("kind <> 'note'")
+    if (noteGeneration !== undefined) {
+      where.push("(kind <> 'note' OR json_extract(payload_json, '$.foregroundGeneration') = ?)")
+      args.push(noteGeneration)
+    }
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
@@ -3787,6 +3824,7 @@ export function openCoordinationDb({
     if (closed) return
     closed = true
     db.close()
+    workSettledListeners.clear()
   }
 
   return {
@@ -3796,6 +3834,11 @@ export function openCoordinationDb({
     schemaVersion,
     transaction,
     close,
+    onWorkSettled(listener) {
+      if (typeof listener !== 'function') return () => {}
+      workSettledListeners.add(listener)
+      return () => workSettledListeners.delete(listener)
+    },
     ensureForegroundWork,
     createWork,
     rebindSession,
@@ -3876,7 +3919,12 @@ export function install(rt) {
       return null
     }
     try {
-      handle = openCoordinationDb({ path: dbPath, readonly: isReadOnly, onWarn: rt.warn })
+      handle = openCoordinationDb({
+        path: dbPath,
+        readonly: isReadOnly,
+        onWarn: rt.warn,
+        onWorkSettled: payload => rt.emitWorkSettled?.(payload),
+      })
       lastError = null
       lastErrorIsReadOnly = null
     } catch (error) {
