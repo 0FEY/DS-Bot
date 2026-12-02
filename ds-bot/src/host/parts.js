@@ -4401,7 +4401,9 @@ export function install(rt) {
       startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], runtimeLost: true, hard: true })
       return undefined
     }
-    if (code !== OVERFLOW && code !== REQUEST_TOO_LARGE && code !== 'INVALID_REQUEST') return next()
+    const normalizedCode = payload.failure === undefined || payload.failure === null ? code : normalizeFailureCode(payload.failure)
+    if (code !== OVERFLOW && code !== REQUEST_TOO_LARGE && code !== 'INVALID_REQUEST'
+      && normalizedCode !== OVERFLOW && normalizedCode !== REQUEST_TOO_LARGE) return next()
     await rt.load()
     const { agent } = payload
     if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure)) return next()

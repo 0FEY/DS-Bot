@@ -122,4 +122,43 @@ test('turnFailure classifies common 400/413/404 provider errors into specific co
     message: 'Rate limit exceeded: 10000 tokens per minute',
   })
   assert.equal(rateLimitTokens.code, 'INVALID_REQUEST')
+
+  // Output-limit config errors mentioning maximum context length must stay INVALID_REQUEST, not CONTEXT_WINDOW_EXCEEDED.
+  const maxTokensErr = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '400 max_tokens is too large: maximum context length is 128000 tokens',
+  })
+  assert.equal(maxTokensErr.code, 'INVALID_REQUEST')
+  const maxCompletionErr = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '400 max_completion_tokens exceeds maximum context length',
+  })
+  assert.equal(maxCompletionErr.code, 'INVALID_REQUEST')
+  // Real OpenAI overflow mentioning completion tokens in the breakdown still classifies as CONTEXT_WINDOW_EXCEEDED.
+  const realOpenAiOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens (125000 in the messages, 5000 in the completion).",
+  })
+  assert.equal(realOpenAiOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+
+  // Auth-shaped HTTP_401 / HTTP_403 / UNKNOWN+401 normalize to AUTH and blank provider text (except 403 content policy).
+  const http401 = turnFailure({ code: 'HTTP_401', message: '401 invalid key sk-secret-abc' })
+  assert.equal(http401.code, 'AUTH')
+  assert.equal(http401.status, 401)
+  assert.equal(http401.message, '')
+
+  const unknown403 = turnFailure({ code: 'UNKNOWN', status: 403, message: 'Forbidden for key sk-secret-xyz' })
+  assert.equal(unknown403.code, 'AUTH')
+  assert.equal(unknown403.message, '')
+
+  const http403Policy = turnFailure({ code: 'HTTP_403', message: '403 content_policy_violation: blocked' })
+  assert.equal(http403Policy.code, 'CONTENT_POLICY')
+  assert.match(http403Policy.message, /content_policy_violation/)
+
+  const http402 = turnFailure({ code: 'HTTP_402', message: 'Payment required' })
+  assert.equal(http402.code, 'QUOTA')
+  assert.equal(http402.status, 402)
 })

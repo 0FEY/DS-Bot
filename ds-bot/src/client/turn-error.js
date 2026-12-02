@@ -2,7 +2,7 @@ import { createElement as h, useEffect, useMemo, useState, useSyncExternalStore 
 import { currentPart, isHiddenTurn } from './text.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { ModelKeyCard, manageModels } from './model-menu.js'
-import { extractProviderReason, knownFailure, shouldShowProviderReason } from './diagnostics.js'
+import { extractProviderReason, isAuthLikeFailure, knownFailure, shouldShowProviderReason } from './diagnostics.js'
 import { hostText, t } from './i18n.js'
 import { useRosterPick } from './memo.js'
 
@@ -190,8 +190,8 @@ export function failureFacts(data, blocked) {
   if (status !== undefined) facts.push(['HTTP status', t('HTTP status'), String(status)])
   const requestId = data.requestId ?? blocked?.requestId
   if (requestId) facts.push(['Request ID', t('Request ID'), requestId])
-  // DSH already blanks an AUTH message; it never shows here either way.
-  if (data.code !== 'AUTH' && data.message) facts.push(['Message', t('Provider message'), data.message])
+  // DSH already blanks an AUTH message; auth-shaped statuses never show here either way.
+  if (!isAuthLikeFailure(data.code, status) && data.message) facts.push(['Message', t('Provider message'), data.message])
   return facts
 }
 
@@ -232,8 +232,9 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   const [joining, setJoining] = useState(null)
   const blocked = bot?.blocked?.code === data.code ? bot.blocked : undefined
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster)
-  const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status: data.status ?? blocked?.status })
-  const reason = shouldShowProviderReason(data.code) ? extractProviderReason(data.message, data.code) : ''
+  const status = data.status ?? blocked?.status
+  const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status })
+  const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : ''
   const facts = failureFacts(data, blocked)
   const current = bot !== undefined && currentPart(bot) === sessionId && !later
   // The key route never takes the account's credential, so a sign-in alone leaves the Bot

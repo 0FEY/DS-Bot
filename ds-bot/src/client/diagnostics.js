@@ -153,11 +153,19 @@ const pickJsonReason = (value, depth = 0) => {
   return ''
 }
 
+// Auth-shaped failures (exact AUTH, HTTP_401/403, or non-policy 401/403 status)
+// must never surface raw provider messages because providers may echo API keys.
+export function isAuthLikeFailure(code, status) {
+  if (code === 'AUTH' || code === 'HTTP_401' || code === 'HTTP_403') return true
+  if (code === 'CONTENT_POLICY' || code === 'CONTENT_REFUSED') return false
+  return status === 401 || status === 403
+}
+
 // Extracts a concise, human-readable reason from a raw provider error message
 // (unwrapping JSON bodies, HTML gateway pages, and leading status prefixes).
-// Returns '' for AUTH errors (providers may echo API keys) and uninformative noise.
-export function extractProviderReason(raw, code) {
-  if (code === 'AUTH' || typeof raw !== 'string') return ''
+// Returns '' for auth-shaped errors (providers may echo API keys) and uninformative noise.
+export function extractProviderReason(raw, code, status) {
+  if (isAuthLikeFailure(code, status) || typeof raw !== 'string') return ''
   let text = raw.trim()
   if (text === '') return ''
   // Strip repeated leading failure-code or HTTP-status wrappers, e.g. "INVALID_REQUEST 400: ..." or "400: {...}".
@@ -197,8 +205,8 @@ export function extractProviderReason(raw, code) {
 }
 
 // Whether showing the extracted provider reason directly in the UI clarifies the error.
-export function shouldShowProviderReason(code) {
-  if (code === 'AUTH') return false
+export function shouldShowProviderReason(code, status) {
+  if (isAuthLikeFailure(code, status)) return false
   if (typeof code !== 'string' || code === '') return true
   if (DETAIL_BEARING_CODES.has(code) || /^HTTP_\d{3}$/.test(code)) return true
   return !Object.hasOwn(FAILURES, code)
@@ -212,7 +220,8 @@ export function failureLabel(code, message) {
 }
 
 export function failureLabelWithStatus(code, status, message) {
-  const base = knownFailure(code) ?? (extractProviderReason(message, code) || message || code || t('Unknown error'))
+  const safeMessage = isAuthLikeFailure(code, status) ? '' : message
+  const base = knownFailure(code) ?? (extractProviderReason(safeMessage, code, status) || safeMessage || code || t('Unknown error'))
   if (status === undefined || status === null || status === '') return base
   const codeText = String(status)
   return base.includes(`(${codeText})`) ? base : `${base} (${codeText})`

@@ -24346,8 +24346,13 @@ var pickJsonReason = (value, depth = 0) => {
   if (type !== "" && !/^(?:error|invalid_request_error)$/i.test(type)) return type;
   return "";
 };
-function extractProviderReason(raw, code) {
-  if (code === "AUTH" || typeof raw !== "string") return "";
+function isAuthLikeFailure(code, status) {
+  if (code === "AUTH" || code === "HTTP_401" || code === "HTTP_403") return true;
+  if (code === "CONTENT_POLICY" || code === "CONTENT_REFUSED") return false;
+  return status === 401 || status === 403;
+}
+function extractProviderReason(raw, code, status) {
+  if (isAuthLikeFailure(code, status) || typeof raw !== "string") return "";
   let text = raw.trim();
   if (text === "") return "";
   text = text.replace(/^[A-Z][A-Z0-9_]{2,}(?:\s+\d{3})?\s*:\s*/, "");
@@ -24380,8 +24385,8 @@ function extractProviderReason(raw, code) {
   if (text === "" || GENERIC_NOISE_MESSAGE.test(text) || /^\d{3}\s+status\s+code\b(?:\s*\(no body\))?$/i.test(text)) return "";
   return text.length > PROVIDER_REASON_MAX ? `${text.slice(0, PROVIDER_REASON_MAX - 1).trimEnd()}…` : text;
 }
-function shouldShowProviderReason(code) {
-  if (code === "AUTH") return false;
+function shouldShowProviderReason(code, status) {
+  if (isAuthLikeFailure(code, status)) return false;
   if (typeof code !== "string" || code === "") return true;
   if (DETAIL_BEARING_CODES.has(code) || /^HTTP_\d{3}$/.test(code)) return true;
   return !Object.hasOwn(FAILURES, code);
@@ -24391,7 +24396,8 @@ function failureLabel(code, message) {
   return knownFailure(code) ?? (message || code || t("Unknown error"));
 }
 function failureLabelWithStatus(code, status, message) {
-  const base = knownFailure(code) ?? (extractProviderReason(message, code) || message || code || t("Unknown error"));
+  const safeMessage = isAuthLikeFailure(code, status) ? "" : message;
+  const base = knownFailure(code) ?? (extractProviderReason(safeMessage, code, status) || safeMessage || code || t("Unknown error"));
   if (status === void 0 || status === null || status === "") return base;
   const codeText = String(status);
   return base.includes(`(${codeText})`) ? base : `${base} (${codeText})`;
@@ -51791,7 +51797,7 @@ function failureFacts(data, blocked) {
   if (status !== void 0) facts2.push(["HTTP status", t("HTTP status"), String(status)]);
   const requestId = data.requestId ?? blocked?.requestId;
   if (requestId) facts2.push(["Request ID", t("Request ID"), requestId]);
-  if (data.code !== "AUTH" && data.message) facts2.push(["Message", t("Provider message"), data.message]);
+  if (!isAuthLikeFailure(data.code, status) && data.message) facts2.push(["Message", t("Provider message"), data.message]);
   return facts2;
 }
 function TechnicalDetails({ facts: facts2 }) {
@@ -51831,8 +51837,9 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const [joining, setJoining] = (0, import_react38.useState)(null);
   const blocked = bot?.blocked?.code === data.code ? bot.blocked : void 0;
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster);
-  const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status: data.status ?? blocked?.status });
-  const reason = shouldShowProviderReason(data.code) ? extractProviderReason(data.message, data.code) : "";
+  const status = data.status ?? blocked?.status;
+  const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
+  const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
   const facts2 = failureFacts(data, blocked);
   const current2 = bot !== void 0 && currentPart(bot) === sessionId && !later;
   const moveToAccount = () => {
@@ -55219,7 +55226,7 @@ function GroupFailureEvent({ reply, bot }) {
   const [copied, setCopied] = (0, import_react44.useState)(false);
   const reason = failureLabelWithStatus(reply.code, reply.status, reply.text);
   const hint = groupFailureHint(reply.code);
-  const extracted = shouldShowProviderReason(reply.code) ? extractProviderReason(reply.text, reply.code) : "";
+  const extracted = shouldShowProviderReason(reply.code, reply.status) ? extractProviderReason(reply.text, reply.code, reply.status) : "";
   const detail = extracted !== "" && extracted !== reason ? extracted : "";
   const facts2 = failureFacts({
     code: reply.code,
@@ -55227,7 +55234,7 @@ function GroupFailureEvent({ reply, bot }) {
     requestId: reply.requestId,
     message: reply.text
   });
-  const title = [reply.code, reply.status, reply.code === "AUTH" ? "" : reply.text].filter(Boolean).join(" · ") || void 0;
+  const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? "" : reply.text].filter(Boolean).join(" · ") || void 0;
   const copy2 = () => {
     const text = facts2.map(([name, , value]) => `${name}: ${value}`).join("\n");
     const write = navigator.clipboard?.writeText ? () => navigator.clipboard.writeText(text) : () => Promise.resolve((0, import_dsh_client_ui_primitives.writeClipboard)(text));
@@ -59247,8 +59254,8 @@ function whenText(time) {
 function entrySummary(entry) {
   if (entry.source === "turn") {
     const label = failureLabel(entry.code, entry.text);
-    if (shouldShowProviderReason(entry.code)) {
-      const detail = extractProviderReason(entry.text, entry.code);
+    if (shouldShowProviderReason(entry.code, entry.status)) {
+      const detail = extractProviderReason(entry.text, entry.code, entry.status);
       if (detail !== "" && detail !== label) return `${label}: ${detail}`;
     }
     return label;

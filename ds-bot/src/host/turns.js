@@ -61,8 +61,9 @@ const httpErrorStatusOf = (error, raw) => {
 export function turnFailure(error) {
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   const code = normalizeFailureCode(error)
-  const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const status = httpErrorStatusOf(error, raw)
+  const authLike = code === 'AUTH' || (code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED' && (status === 401 || status === 403))
+  const message = authLike || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {

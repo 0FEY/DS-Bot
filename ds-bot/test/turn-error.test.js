@@ -639,6 +639,11 @@ test('INVALID_REQUEST surfaces the extracted provider reason and HTTP status, wh
   const auth = cell({ code: 'AUTH', message: 'Bearer sk-secret-key rejected', blocked: { code: 'AUTH', status: 401, provider: 'deepseek-official', at: 1 } })
   const authTree = auth.render()
   assert.equal(walk(authTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+
+  const http401 = cell({ code: 'HTTP_401', message: 'Bearer sk-secret-http401 rejected', bot: { failures: { 'chief-part': { turn: 3, code: 'HTTP_401', status: 401, message: 'Bearer sk-secret-http401 rejected' } } } })
+  const http401Tree = http401.render()
+  assert.equal(walk(http401Tree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+  assert.equal(http401.tech(http401Tree).some(line => line.includes('sk-secret-http401')), false)
 })
 
 test('REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID, and UNKNOWN_MODEL show clear copy and recovery actions', () => {

@@ -19,7 +19,7 @@ import { HandoffCall } from './handoff-card.js'
 import { AppAccessCall, ComputerCallRow, ComputerHandoffCall } from './computer.js'
 import { localeKey, mdLabels, t } from './i18n.js'
 import { call } from './api.js'
-import { extractProviderReason, failureLabelWithStatus, shouldShowProviderReason } from './diagnostics.js'
+import { extractProviderReason, failureLabelWithStatus, isAuthLikeFailure, shouldShowProviderReason } from './diagnostics.js'
 import { failureFacts } from './turn-error.js'
 import { turnReasoning, turnActivity, thinkingStep, opensReply, stepLiveActivity } from './turn-reasoning.js'
 import { compressedRelayPreview, parseReplies, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
@@ -1870,7 +1870,7 @@ function GroupFailureEvent({ reply, bot }) {
   const [copied, setCopied] = useState(false)
   const reason = failureLabelWithStatus(reply.code, reply.status, reply.text)
   const hint = groupFailureHint(reply.code)
-  const extracted = shouldShowProviderReason(reply.code) ? extractProviderReason(reply.text, reply.code) : ''
+  const extracted = shouldShowProviderReason(reply.code, reply.status) ? extractProviderReason(reply.text, reply.code, reply.status) : ''
   const detail = extracted !== '' && extracted !== reason ? extracted : ''
   const facts = failureFacts({
     code: reply.code,
@@ -1878,7 +1878,7 @@ function GroupFailureEvent({ reply, bot }) {
     requestId: reply.requestId,
     message: reply.text,
   })
-  const title = [reply.code, reply.status, reply.code === 'AUTH' ? '' : reply.text].filter(Boolean).join(' · ') || undefined
+  const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? '' : reply.text].filter(Boolean).join(' · ') || undefined
   const copy = () => {
     const text = facts.map(([name, , value]) => `${name}: ${value}`).join('\n')
     const write = navigator.clipboard?.writeText
