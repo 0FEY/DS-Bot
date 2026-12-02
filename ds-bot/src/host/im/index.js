@@ -1222,8 +1222,12 @@ export function install(rt) {
   }
 
   const failClass = (error) => {
-    if (error?.permanent === true || (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429)) return 'permanent'
+    if (error?.permanent === true) return 'permanent'
     if (error?.unknown === true || error?.stopped === true) return 'drop'
+    // An adapter's explicit permanent === false verdict overrides the generic 4xx
+    // status heuristic (e.g. a QQ 401 after refresh propagation delay or a 408).
+    if (error?.permanent === false) return 'retry'
+    if (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429) return 'permanent'
     return 'retry'
   }
 

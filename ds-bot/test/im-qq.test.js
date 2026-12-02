@@ -821,3 +821,50 @@ test('a permanent credential refusal during a 401 refresh fails the send without
   assert.equal(tokenCalls(fake).length, 2, 'the refusal is not retried in a loop')
   assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 1, 'the message is not re-posted without a token')
 })
+
+test('startup token fetch coalesces with an early outbound send and recovers from a 401 gateway', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const base = env(fake)
+  let releaseToken
+  const tokenInFlight = new Promise(resolve => { releaseToken = resolve })
+  let tokenStarted
+  const started = new Promise(resolve => { tokenStarted = resolve })
+  let releaseGateway
+  const gatewayGate = new Promise(resolve => { releaseGateway = resolve })
+  let tokenReqCount = 0
+  let gatewayAttempts = 0
+  const fetch = async (url, ...rest) => {
+    if (String(url).endsWith('/app/getAppAccessToken')) {
+      tokenReqCount += 1
+      if (tokenReqCount === 1) {
+        tokenStarted()
+        await tokenInFlight
+      }
+    }
+    if (String(url).endsWith('/gateway')) {
+      gatewayAttempts += 1
+      if (gatewayAttempts === 1) {
+        await gatewayGate
+        return new Response(JSON.stringify({ message: 'token expired' }), { status: 401, headers: { 'content-type': 'application/json' } })
+      }
+    }
+    return base.fetch(url, ...rest)
+  }
+  const statuses = []
+  const handle = qq.connect(FIELDS, { ...base, fetch }, { onMessage() {}, onStatus: next => statuses.push(next) })
+  t.after(() => { releaseToken?.(); releaseGateway?.(); handle.stop(); fake.close() })
+  await started
+  // An outbound send arriving while the startup token request is still in flight
+  // must join the same single-flight request instead of racing a second getToken.
+  const earlySend = handle.send({ key: 'u1', kind: 'direct' }, { text: 'early' })
+  releaseToken()
+  await earlySend
+  assert.equal(tokenCalls(fake).length, 1, 'startup and early send shared one initial token request')
+  // Now let the first /gateway attempt return 401 with qqtok-1: startup must
+  // force-refresh to qqtok-2 via ensureToken and reach ready cleanly.
+  releaseGateway()
+  await until(() => statuses.some(status => status.state === 'ready'), 120)
+  assert.equal(gatewayAttempts, 2)
+  assert.equal(tokenCalls(fake).length, 2, '401 on /gateway triggered exactly one force-refresh')
+})

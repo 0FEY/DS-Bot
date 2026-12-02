@@ -3447,6 +3447,34 @@ test('a retrying send shows a retrying status before the budget runs out', async
   assert.equal(s.rt.imStatusView()[conn.id].state, 'ready')
 })
 
+test('explicit permanent: false on a 4xx error is retried while unclassified 4xx stays permanent', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  await dm(s, 'u1', 'hi')
+  s.imTurn('a')
+  s.fake.sent.length = 0
+  // Adapter explicitly marks HTTP 401 as transient (e.g. QQ post-refresh 401):
+  // failClass must honor permanent === false and let the send queue retry.
+  s.fake.fails.push(Object.assign(new Error('token expired'), { status: 401, permanent: false, retryAfter: 0.005 }))
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'transient-401' }] } })
+  await waitFor(
+    () => s.fake.sent.filter(job => job.text === 'transient-401').length === 2 && s.rt.imStatusView()[conn.id]?.state === 'ready',
+    { label: 'permanent: false 401 is automatically retried and delivered' },
+  )
+  // An unclassified 401 (no explicit permanent flag) still falls back to permanent.
+  s.fake.fails.push(Object.assign(new Error('unclassified 401'), { status: 401 }))
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'unclassified-401' }] } })
+  await waitFor(
+    () => s.rt.imStatusView()[conn.id]?.state === 'error',
+    { label: 'unclassified 401 enters error state without auto-retry' },
+  )
+  assert.equal(s.fake.sent.filter(job => job.text === 'unclassified-401').length, 1)
+})
+
 test('send recovery restores the adapter state, isolates chats, and keeps adapter errors visible', async (t) => {
   const s = await start()
   t.after(s.stop)

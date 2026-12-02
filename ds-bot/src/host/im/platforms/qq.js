@@ -401,13 +401,14 @@ export default {
     // is up must connect once it is (#1119). A refused credential stops instead.
     void (async () => {
       let attempt = 0
+      let failedToken
       while (!stopped) {
+        let current
         try {
-          const got = await getToken(fields, env)
+          current = await ensureToken(failedToken === undefined ? {} : { force: true, failedToken })
           if (stopped) return
-          token = got.token
-          expiresAt = got.expiresAt
-          const gateway = await api(env, token, '/gateway', { method: 'GET' })
+          failedToken = undefined
+          const gateway = await api(env, current, '/gateway', { method: 'GET' })
           if (stopped) return
           if (!gateway?.url) {
             // A 200 that names no gateway is the platform refusing this app, the
@@ -425,6 +426,7 @@ export default {
             stopPermanently(error.message)
             return
           }
+          if (error?.status === 401) failedToken = current
           handlers.onStatus({ state: 'retrying', error: error.message })
           await retryWait(retryDelay(attempt))
           attempt += 1
