@@ -619,7 +619,7 @@ var init_zh = __esm({
       "Show less": "收起",
       "Show more": "展开",
       "Admin leads": "管理员主持",
-      "Plain messages go to the admin, who calls others with @Name.": "普通消息先给管理员，由管理员用 @名字 点名其他成员。",
+      "The admin answers plain messages.": "管理员回答未点名的消息。",
       Everyone: "所有人",
       "Every member answers in turn, admin first.": "每位成员轮流回答，管理员先说。",
       "Members · {count}": "成员 · {count}",
@@ -634,11 +634,11 @@ var init_zh = __esm({
       "Remove {name} from the group": "把 {name} 移出群聊",
       "Remove from group": "移出群聊",
       "Add member": "添加成员",
-      "{name} leads this group: it can call members with @Name, change the group, and post here.": "{name} 主持这个群：可以用 @名字 点名成员、修改群设置、在群里发言。",
-      "No admin yet. An admin can call members with @Name, change the group, and post here.": "还没有管理员。管理员可以用 @名字 点名成员、修改群设置、在群里发言。",
+      "As admin, {name} can assign work to members, change group settings, and post here.": "作为管理员，{name} 可以给成员分配任务、修改群设置，也可以在群里发言。",
+      "No admin yet. An admin can assign work to members, change group settings, and post here.": "还没有管理员。管理员可以给成员分配任务、修改群设置，也可以在群里发言。",
       "Who answers": "谁来回答",
       "Choose an admin first": "先选一个管理员",
-      "@mentions always pick who answers.": "@提及总是指定由谁回答。",
+      "Use @Name in your message to choose who answers.": "在消息中用 @名字 指定谁来回答。",
       Notice: "群公告",
       "Shared instructions every member reads before speaking…": "每位成员发言前都会读到的共同说明…",
       "Group notice": "群公告",
@@ -1379,7 +1379,7 @@ var init_zh = __esm({
       "{name} looked up its own chat for “{text}”": "{name} 在自己的对话里查找「{text}」",
       "{name} is typing…": "{name} 正在输入…",
       "{name} didn't answer in time": "{name} 没有及时回应",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} 没有回答，也没有叫谁；用 @名字 叫一个成员来回答",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} 没有回答，也没有给其他成员分配任务。用户可以用 @名字 指定由哪位成员回答。",
       "The group replies could not be shown": "群里的回复显示不出来",
       "Paused after {count} Bot relays. Waiting: {names}": "Bot 之间已接力 {count} 次，先停下了。还在等：{names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} 来回 {count} 次没有进展，先停下了。你发言后继续",
@@ -1569,6 +1569,7 @@ var init_zh = __esm({
       "Change history": "更改记录",
       "No changes yet": "还没有更改",
       "Load more": "加载更多",
+      "Load more ({count} remaining)": "加载更多（剩余 {count} 项）",
       Undo: "撤销",
       Undone: "已撤销",
       "Undo this change": "撤销这条更改",
@@ -1994,7 +1995,25 @@ var init_zh = __esm({
       "Extra folders": "额外工作文件夹",
       "Remove its extra folders first.": "请先移除它的额外工作文件夹。",
       "Add folder": "添加文件夹",
+      "Add folders": "选择文件夹",
       "Add an extra folder": "添加一个额外工作文件夹",
+      "Add extra folders": "选择额外工作文件夹",
+      "Add {folder}": "添加 {folder}",
+      "Add {count} folders": "添加 {count} 个文件夹",
+      "Add this folder": "添加当前文件夹",
+      "Remove this folder": "移除当前文件夹",
+      "Enter paths…": "输入路径…",
+      "Folder paths": "文件夹路径",
+      "One folder path per line": "每行一个文件夹完整路径",
+      "Done ({count})": "完成（已选 {count} 个）",
+      "The Bot also works in these project folders.": "Bot 也会在这些项目文件夹里工作。",
+      "Could not update folders.": "无法更新文件夹。",
+      "Up to {count} extra folders.": "最多可添加 {count} 个额外文件夹。",
+      Multiple: "多选",
+      "Workspace folders": "工作区文件夹",
+      "Workspace folder: {folder}": "工作区文件夹：{folder}",
+      "New terminal options": "新建终端选项",
+      Current: "当前",
       "Remove {folder}": "移除 {folder}",
       "The Bot also reads and changes files here, without asking you each time.": "Bot 也会读写这些文件夹里的文件，不再逐次问你。",
       "Every member also reads and changes files here, without asking you each time.": "每个成员也会读写这些文件夹里的文件，不再逐次问你。",
@@ -4226,7 +4245,7 @@ var init_ja = __esm({
       "Show less": "折りたたむ",
       "Show more": "もっと見る",
       "Admin leads": "管理者が進行",
-      "Plain messages go to the admin, who calls others with @Name.": "通常のメッセージはまず管理者に届き、管理者が @名前 で他のメンバーを指名します。",
+      "The admin answers plain messages.": "通常のメッセージには管理者が返信します。",
       "Everyone": "全員",
       "Every member answers in turn, admin first.": "管理者から順に、メンバー全員が順番に回答します。",
       "Members · {count}": "メンバー · {count}",
@@ -4241,11 +4260,11 @@ var init_ja = __esm({
       "Remove {name} from the group": "{name} をグループから外す",
       "Remove from group": "グループから外す",
       "Add member": "メンバーを追加",
-      "{name} leads this group: it can call members with @Name, change the group, and post here.": "{name} がこのグループを進行します: @名前 でメンバーを指名したり、グループ設定を変更したり、ここに投稿したりできます。",
-      "No admin yet. An admin can call members with @Name, change the group, and post here.": "まだ管理者がいません。管理者は @名前 でメンバーを指名したり、グループ設定を変更したり、ここに投稿したりできます。",
+      "As admin, {name} can assign work to members, change group settings, and post here.": "管理者の {name} は、メンバーに作業を割り当てたり、グループ設定を変更したり、ここに投稿したりできます。",
+      "No admin yet. An admin can assign work to members, change group settings, and post here.": "まだ管理者がいません。管理者は、メンバーに作業を割り当てたり、グループ設定を変更したり、ここに投稿したりできます。",
       "Who answers": "応答方式",
       "Choose an admin first": "先に管理者を選択してください",
-      "@mentions always pick who answers.": "@メンションがある場合は常に指名された相手が応答します。",
+      "Use @Name in your message to choose who answers.": "自分のメッセージに @名前 を入れると、返信するメンバーを指定できます。",
       "Notice": "アナウンス",
       "Shared instructions every member reads before speaking…": "メンバー全員が発言前に読む共通の指示…",
       "Group notice": "グループアナウンス",
@@ -4772,7 +4791,7 @@ var init_ja = __esm({
       "{name} looked up its own chat for “{text}”": "{name} が自身のチャット履歴で「{text}」を検索しました",
       "{name} is typing…": "{name} が入力中…",
       "{name} didn't answer in time": "{name} が時間内に応答しませんでした",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} は応答せず、誰も指名しませんでした。@名前 でメンバーを指名してください",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} は返信せず、誰にも作業を割り当てませんでした。ユーザーは @名前 で返信するメンバーを指定できます。",
       "The group replies could not be shown": "グループの返信を表示できませんでした",
       "Paused after {count} Bot relays. Waiting: {names}": "Bot 間のリレーが {count} 回続いたため一時停止しました。待機中: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} のやり取りが {count} 回続き進展がないため一時停止しました。メッセージを送信すると再開します",
@@ -4957,6 +4976,7 @@ var init_ja = __esm({
       "Change history": "変更履歴",
       "No changes yet": "変更履歴はまだありません",
       "Load more": "さらに読み込む",
+      "Load more ({count} remaining)": "さらに読み込む（残り {count} 件）",
       "Undo": "元に戻す",
       "Undone": "元に戻しました",
       "Undo this change": "この変更を元に戻す",
@@ -5364,7 +5384,25 @@ var init_ja = __esm({
       "Working folder": "作業フォルダ",
       "Remove its extra folders first.": "先に追加フォルダをすべて外してください。",
       "Add an extra folder": "追加フォルダを選択",
+      "Add extra folders": "追加フォルダを選択",
       "Add folder": "フォルダを追加",
+      "Add folders": "フォルダを選択",
+      "Add {folder}": "{folder} を追加",
+      "Add {count} folders": "{count} 個のフォルダを追加",
+      "Add this folder": "このフォルダを追加",
+      "Remove this folder": "このフォルダを外す",
+      "Enter paths…": "パスを入力…",
+      "Folder paths": "フォルダのパス",
+      "One folder path per line": "1 行に 1 つのフォルダパスを入力",
+      "Done ({count})": "完了（{count}）",
+      "The Bot also works in these project folders.": "Bot はこれらのプロジェクトフォルダでも作業します。",
+      "Could not update folders.": "フォルダを更新できませんでした。",
+      "Up to {count} extra folders.": "追加フォルダは最大 {count} 個までです。",
+      "Multiple": "複数選択",
+      "Workspace folders": "ワークスペースフォルダ",
+      "Workspace folder: {folder}": "ワークスペースフォルダ: {folder}",
+      "New terminal options": "新しいターミナルのオプション",
+      "Current": "現在",
       "Extra folders": "追加フォルダ",
       "Every member also reads and changes files here, without asking you each time.": "すべてのメンバーがここでもファイルを読み書きします。毎回の確認はありません。",
       "The Bot also reads and changes files here, without asking you each time.": "Bot はここでもファイルを読み書きします。毎回の確認はありません。",
@@ -8172,7 +8210,7 @@ var init_ko = __esm({
       "Show less": "접기",
       "Show more": "더 보기",
       "Admin leads": "관리자 진행",
-      "Plain messages go to the admin, who calls others with @Name.": "일반 메시지는 관리자에게 먼저 전달되며, 관리자가 @이름으로 다른 멤버를 호출합니다.",
+      "The admin answers plain messages.": "일반 메시지에는 관리자가 답합니다.",
       Everyone: "모두 응답",
       "Every member answers in turn, admin first.": "관리자부터 시작해 모든 멤버가 순서대로 응답합니다.",
       "Members · {count}": "멤버 · {count}",
@@ -8187,11 +8225,11 @@ var init_ko = __esm({
       "Remove {name} from the group": "{name}을(를) 그룹 채팅에서 내보내기",
       "Remove from group": "그룹에서 내보내기",
       "Add member": "멤버 추가",
-      "{name} leads this group: it can call members with @Name, change the group, and post here.": "{name}이(가) 이 그룹을 이끕니다: @이름으로 멤버를 호출하고, 그룹 설정을 변경하며, 여기에 글을 올릴 수 있습니다.",
-      "No admin yet. An admin can call members with @Name, change the group, and post here.": "아직 관리자가 없습니다. 관리자는 @이름으로 멤버를 호출하고, 그룹 설정을 변경하며, 여기에 글을 올릴 수 있습니다.",
+      "As admin, {name} can assign work to members, change group settings, and post here.": "관리자인 {name}은(는) 멤버에게 작업을 맡기고, 그룹 설정을 변경하고, 여기에 글을 올릴 수 있습니다.",
+      "No admin yet. An admin can assign work to members, change group settings, and post here.": "아직 관리자가 없습니다. 관리자는 멤버에게 작업을 맡기고, 그룹 설정을 변경하고, 여기에 글을 올릴 수 있습니다.",
       "Who answers": "응답 방식",
       "Choose an admin first": "먼저 관리자를 선택하세요",
-      "@mentions always pick who answers.": "@멘션은 항상 응답할 대상을 직접 지정합니다.",
+      "Use @Name in your message to choose who answers.": "메시지에 @이름을 넣어 답할 멤버를 지정하세요.",
       Notice: "공지",
       "Shared instructions every member reads before speaking…": "모든 멤버가 발언하기 전에 읽는 공통 지침…",
       "Group notice": "그룹 공지",
@@ -8738,7 +8776,7 @@ var init_ko = __esm({
       "{name} looked up its own chat for “{text}”": '{name}이(가) 자신의 대화에서 "{text}"을(를) 검색했습니다',
       "{name} is typing…": "{name} 입력 중…",
       "{name} didn't answer in time": "{name}이(가) 제시간에 응답하지 않았습니다",
-      "{name} did not answer or call anyone; call a member with @Name": "{name}이(가) 응답하거나 다른 멤버를 호출하지 않았습니다. @이름으로 응답할 멤버를 호출하세요",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name}이(가) 답하지 않았고 다른 멤버에게 작업을 맡기지도 않았습니다. 사용자는 @이름으로 답할 멤버를 지정할 수 있습니다.",
       "The group replies could not be shown": "그룹 답장을 표시할 수 없습니다",
       "Paused after {count} Bot relays. Waiting: {names}": "Bot 간 릴레이가 {count}회 이어져 일시 중지되었습니다. 대기 중: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names}이(가) 진전 없이 {count}회 대화를 주고받아 일시 중지되었습니다. 계속하려면 메시지를 입력하세요",
@@ -8928,6 +8966,7 @@ var init_ko = __esm({
       "Change history": "변경 기록",
       "No changes yet": "아직 변경 내역 없음",
       "Load more": "더 불러오기",
+      "Load more ({count} remaining)": "더 불러오기 ({count}개 남음)",
       Undo: "실행 취소",
       Undone: "실행 취소됨",
       "Undo this change": "이 변경 실행 취소",
@@ -9343,7 +9382,25 @@ var init_ko = __esm({
       "Working folder": "작업 폴더",
       "Remove its extra folders first.": "먼저 추가 폴더를 모두 제거하세요.",
       "Add an extra folder": "추가 폴더 선택",
+      "Add extra folders": "추가 폴더 선택",
       "Add folder": "폴더 추가",
+      "Add folders": "폴더 선택",
+      "Add {folder}": "{folder} 추가",
+      "Add {count} folders": "폴더 {count}개 추가",
+      "Add this folder": "이 폴더 추가",
+      "Remove this folder": "이 폴더 제거",
+      "Enter paths…": "경로 입력…",
+      "Folder paths": "폴더 경로",
+      "One folder path per line": "한 줄에 폴더 경로 하나씩 입력",
+      "Done ({count})": "완료 ({count})",
+      "The Bot also works in these project folders.": "Bot이 이 프로젝트 폴더들에서도 함께 작업합니다.",
+      "Could not update folders.": "폴더를 업데이트할 수 없습니다.",
+      "Up to {count} extra folders.": "추가 폴더는 최대 {count}개까지 선택할 수 있습니다.",
+      Multiple: "다중 선택",
+      "Workspace folders": "작업 공간 폴더",
+      "Workspace folder: {folder}": "작업 공간 폴더: {folder}",
+      "New terminal options": "새 터미널 옵션",
+      Current: "현재",
       "Extra folders": "추가 폴더",
       "Every member also reads and changes files here, without asking you each time.": "모든 멤버가 여기서도 매번 승인받지 않고 파일을 읽고 수정합니다.",
       "The Bot also reads and changes files here, without asking you each time.": "Bot이 여기서도 매번 승인받지 않고 파일을 읽고 수정합니다.",
@@ -12154,7 +12211,7 @@ var init_es = __esm({
       "Show less": "Mostrar menos",
       "Show more": "Mostrar más",
       "Admin leads": "El administrador dirige",
-      "Plain messages go to the admin, who calls others with @Name.": "Los mensajes normales van al administrador, quien menciona a los demás con @Nombre.",
+      "The admin answers plain messages.": "El administrador responde a los mensajes sin menciones.",
       Everyone: "Todos",
       "Every member answers in turn, admin first.": "Cada miembro responde por turno, empezando por el administrador.",
       "Members · {count}": "Miembros · {count}",
@@ -12169,11 +12226,11 @@ var init_es = __esm({
       "Remove {name} from the group": "Quitar a {name} del grupo",
       "Remove from group": "Quitar del grupo",
       "Add member": "Añadir miembro",
-      "{name} leads this group: it can call members with @Name, change the group, and post here.": "{name} dirige este grupo: puede mencionar miembros con @Nombre, modificar el grupo y publicar aquí.",
-      "No admin yet. An admin can call members with @Name, change the group, and post here.": "Aún no hay administrador. Un administrador puede mencionar miembros con @Nombre, modificar el grupo y publicar aquí.",
+      "As admin, {name} can assign work to members, change group settings, and post here.": "Como administrador, {name} puede asignar tareas a los miembros, cambiar la configuración del grupo y publicar aquí.",
+      "No admin yet. An admin can assign work to members, change group settings, and post here.": "Aún no hay administrador. Un administrador puede asignar tareas a los miembros, cambiar la configuración del grupo y publicar aquí.",
       "Who answers": "Quién responde",
       "Choose an admin first": "Elige primero un administrador",
-      "@mentions always pick who answers.": "Las @menciones siempre eligen quién responde.",
+      "Use @Name in your message to choose who answers.": "Usa @Nombre en tu mensaje para elegir quién responde.",
       Notice: "Aviso",
       "Shared instructions every member reads before speaking…": "Instrucciones compartidas que cada miembro lee antes de hablar…",
       "Group notice": "Aviso del grupo",
@@ -12720,7 +12777,7 @@ var init_es = __esm({
       "{name} looked up its own chat for “{text}”": "{name} buscó “{text}” en su propio chat",
       "{name} is typing…": "{name} está escribiendo…",
       "{name} didn't answer in time": "{name} no respondió a tiempo",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} no respondió ni mencionó a nadie; menciona a un miembro con @Nombre",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} no respondió ni asignó tareas a nadie. El usuario puede mencionar a un miembro con @Nombre para que responda.",
       "The group replies could not be shown": "No se pudieron mostrar las respuestas del grupo",
       "Paused after {count} Bot relays. Waiting: {names}": "En pausa tras {count} relevos entre Bots. En espera: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} intercambiaron mensajes {count} veces sin avanzar y se pausaron. Escribe aquí para continuar",
@@ -12910,6 +12967,7 @@ var init_es = __esm({
       "Change history": "Historial de cambios",
       "No changes yet": "Aún no hay cambios",
       "Load more": "Cargar más",
+      "Load more ({count} remaining)": "Cargar más ({count} restantes)",
       Undo: "Deshacer",
       Undone: "Deshecho",
       "Undo this change": "Deshacer este cambio",
@@ -13325,7 +13383,25 @@ var init_es = __esm({
       "Working folder": "Carpeta de trabajo",
       "Remove its extra folders first.": "Quita primero sus carpetas adicionales.",
       "Add an extra folder": "Añadir una carpeta adicional",
+      "Add extra folders": "Seleccionar carpetas adicionales",
       "Add folder": "Añadir carpeta",
+      "Add folders": "Elegir carpetas",
+      "Add {folder}": "Añadir {folder}",
+      "Add {count} folders": "Añadir {count} carpetas",
+      "Add this folder": "Añadir esta carpeta",
+      "Remove this folder": "Quitar esta carpeta",
+      "Enter paths…": "Introducir rutas…",
+      "Folder paths": "Rutas de carpetas",
+      "One folder path per line": "Una ruta de carpeta por línea",
+      "Done ({count})": "Listo ({count})",
+      "The Bot also works in these project folders.": "El Bot también trabaja en estas carpetas de proyecto.",
+      "Could not update folders.": "No se pudieron actualizar las carpetas.",
+      "Up to {count} extra folders.": "Hasta {count} carpetas adicionales.",
+      Multiple: "Múltiple",
+      "Workspace folders": "Carpetas del espacio de trabajo",
+      "Workspace folder: {folder}": "Carpeta del espacio de trabajo: {folder}",
+      "New terminal options": "Opciones de nueva terminal",
+      Current: "Actual",
       "Extra folders": "Carpetas adicionales",
       "Every member also reads and changes files here, without asking you each time.": "Todos los miembros también leen y modifican archivos aquí sin pedirte permiso cada vez.",
       "The Bot also reads and changes files here, without asking you each time.": "El Bot también lee y modifica archivos aquí sin pedirte permiso cada vez.",
@@ -16127,7 +16203,7 @@ var init_fr = __esm({
       "Show less": "Voir moins",
       "Show more": "Voir plus",
       "Admin leads": "L’admin dirige",
-      "Plain messages go to the admin, who calls others with @Name.": "Les messages simples vont à l’admin, qui interpelle les autres avec @Nom.",
+      "The admin answers plain messages.": "Les messages sans mention reçoivent une réponse de l’admin.",
       "Everyone": "Tout le monde",
       "Every member answers in turn, admin first.": "Chaque membre répond à tour de rôle, l’admin en premier.",
       "Members · {count}": "Membres · {count}",
@@ -16142,11 +16218,11 @@ var init_fr = __esm({
       "Remove {name} from the group": "Retirer {name} du groupe",
       "Remove from group": "Retirer du groupe",
       "Add member": "Ajouter un membre",
-      "{name} leads this group: it can call members with @Name, change the group, and post here.": "{name} dirige ce groupe : il peut interpeller les membres avec @Nom, modifier le groupe et publier ici.",
-      "No admin yet. An admin can call members with @Name, change the group, and post here.": "Aucun admin pour le moment. Un admin peut interpeller les membres avec @Nom, modifier le groupe et publier ici.",
+      "As admin, {name} can assign work to members, change group settings, and post here.": "En tant qu’admin, {name} peut confier des tâches aux membres, modifier les paramètres du groupe et publier ici.",
+      "No admin yet. An admin can assign work to members, change group settings, and post here.": "Aucun admin pour le moment. Un admin peut confier des tâches aux membres, modifier les paramètres du groupe et publier ici.",
       "Who answers": "Qui répond",
       "Choose an admin first": "Choisissez d’abord un admin",
-      "@mentions always pick who answers.": "Les @mentions désignent toujours qui répond.",
+      "Use @Name in your message to choose who answers.": "Utilisez @Nom dans votre message pour choisir qui répond.",
       "Notice": "Annonce",
       "Shared instructions every member reads before speaking…": "Instructions partagées que chaque membre lit avant de prendre la parole…",
       "Group notice": "Annonce du groupe",
@@ -16673,7 +16749,7 @@ var init_fr = __esm({
       "{name} looked up its own chat for “{text}”": "{name} a recherché « {text} » dans sa propre discussion",
       "{name} is typing…": "{name} écrit…",
       "{name} didn't answer in time": "{name} n’a pas répondu à temps",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} n’a ni répondu ni interpellé personne ; appelez un membre avec @Nom",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} n’a ni répondu ni confié de tâche à un membre. L’utilisateur peut désigner le membre qui répondra avec @Nom.",
       "The group replies could not be shown": "Les réponses du groupe n’ont pas pu être affichées",
       "Paused after {count} Bot relays. Waiting: {names}": "En pause après {count} relais entre Bots. En attente : {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} ont échangé {count} fois sans avancer et se sont mis en pause. Écrivez ici pour continuer",
@@ -16858,6 +16934,7 @@ var init_fr = __esm({
       "Change history": "Historique des modifications",
       "No changes yet": "Aucune modification pour le moment",
       "Load more": "Charger plus",
+      "Load more ({count} remaining)": "Charger plus ({count} restants)",
       "Undo": "Annuler",
       "Undone": "Annulé",
       "Undo this change": "Annuler cette modification",
@@ -17265,7 +17342,25 @@ var init_fr = __esm({
       "Working folder": "Dossier de travail",
       "Remove its extra folders first.": "Retirez d’abord ses dossiers supplémentaires.",
       "Add an extra folder": "Ajouter un dossier supplémentaire",
+      "Add extra folders": "Choisir des dossiers supplémentaires",
       "Add folder": "Ajouter un dossier",
+      "Add folders": "Choisir des dossiers",
+      "Add {folder}": "Ajouter {folder}",
+      "Add {count} folders": "Ajouter {count} dossiers",
+      "Add this folder": "Ajouter ce dossier",
+      "Remove this folder": "Retirer ce dossier",
+      "Enter paths…": "Saisir des chemins…",
+      "Folder paths": "Chemins de dossiers",
+      "One folder path per line": "Un chemin de dossier par ligne",
+      "Done ({count})": "Terminé ({count})",
+      "The Bot also works in these project folders.": "Le Bot travaille aussi dans ces dossiers de projet.",
+      "Could not update folders.": "Impossible de mettre à jour les dossiers.",
+      "Up to {count} extra folders.": "Jusqu’à {count} dossiers supplémentaires.",
+      "Multiple": "Multiple",
+      "Workspace folders": "Dossiers de l’espace de travail",
+      "Workspace folder: {folder}": "Dossier de l’espace de travail : {folder}",
+      "New terminal options": "Options du nouveau terminal",
+      "Current": "Actuel",
       "Extra folders": "Dossiers supplémentaires",
       "Every member also reads and changes files here, without asking you each time.": "Tous les membres lisent et modifient aussi les fichiers ici sans vous demander votre accord à chaque fois.",
       "The Bot also reads and changes files here, without asking you each time.": "Le Bot lit et modifie aussi les fichiers ici sans vous demander votre accord à chaque fois.",
@@ -20073,7 +20168,7 @@ var init_de = __esm({
       "Show less": "Weniger anzeigen",
       "Show more": "Mehr anzeigen",
       "Admin leads": "Admin moderiert",
-      "Plain messages go to the admin, who calls others with @Name.": "Normale Nachrichten gehen an den Admin, der andere Mitglieder mit @Name aufruft.",
+      "The admin answers plain messages.": "Der Admin antwortet auf Nachrichten ohne Erwähnungen.",
       Everyone: "Alle",
       "Every member answers in turn, admin first.": "Jedes Mitglied antwortet der Reihe nach, der Admin zuerst.",
       "Members · {count}": "Mitglieder · {count}",
@@ -20088,11 +20183,11 @@ var init_de = __esm({
       "Remove {name} from the group": "{name} aus der Gruppe entfernen",
       "Remove from group": "Aus Gruppe entfernen",
       "Add member": "Mitglied hinzufügen",
-      "{name} leads this group: it can call members with @Name, change the group, and post here.": "{name} moderiert diese Gruppe: Er kann Mitglieder mit @Name aufrufen, die Gruppe ändern und hier schreiben.",
-      "No admin yet. An admin can call members with @Name, change the group, and post here.": "Noch kein Admin. Ein Admin kann Mitglieder mit @Name aufrufen, die Gruppe ändern und hier schreiben.",
+      "As admin, {name} can assign work to members, change group settings, and post here.": "Als Admin kann {name} Mitgliedern Aufgaben zuweisen, die Gruppeneinstellungen ändern und hier Nachrichten schreiben.",
+      "No admin yet. An admin can assign work to members, change group settings, and post here.": "Noch kein Admin. Ein Admin kann Mitgliedern Aufgaben zuweisen, die Gruppeneinstellungen ändern und hier Nachrichten schreiben.",
       "Who answers": "Wer antwortet",
       "Choose an admin first": "Wähle zuerst einen Admin",
-      "@mentions always pick who answers.": "@Erwähnungen bestimmen immer, wer antwortet.",
+      "Use @Name in your message to choose who answers.": "Verwende @Name in deiner Nachricht, um auszuwählen, wer antwortet.",
       Notice: "Gruppenhinweis",
       "Shared instructions every member reads before speaking…": "Gemeinsame Anweisungen, die jedes Mitglied vor dem Antworten liest…",
       "Group notice": "Gruppenhinweis",
@@ -20639,7 +20734,7 @@ var init_de = __esm({
       "{name} looked up its own chat for “{text}”": "{name} hat im eigenen Chat nach „{text}“ gesucht",
       "{name} is typing…": "{name} schreibt…",
       "{name} didn't answer in time": "{name} hat nicht rechtzeitig geantwortet",
-      "{name} did not answer or call anyone; call a member with @Name": "{name} hat weder geantwortet noch jemanden aufgerufen; rufe ein Mitglied mit @Name auf",
+      "{name} did not answer or delegate to anyone. The user can address a member with @Name.": "{name} hat weder geantwortet noch jemandem eine Aufgabe zugewiesen. Der Nutzer kann ein Mitglied mit @Name ansprechen.",
       "The group replies could not be shown": "Die Gruppenantworten konnten nicht angezeigt werden",
       "Paused after {count} Bot relays. Waiting: {names}": "Nach {count} Bot-Staffelläufen pausiert. Wartend: {names}",
       "{names} went back and forth {count} times without progress and paused. Write here to go on": "{names} haben sich {count}-mal ohne Fortschritt abgewechselt und pausiert. Schreibe hier, um fortzufahren",
@@ -20829,6 +20924,7 @@ var init_de = __esm({
       "Change history": "Änderungsverlauf",
       "No changes yet": "Noch keine Änderungen",
       "Load more": "Mehr laden",
+      "Load more ({count} remaining)": "Mehr laden ({count} verbleibend)",
       Undo: "Rückgängig",
       Undone: "Rückgängig gemacht",
       "Undo this change": "Diese Änderung rückgängig machen",
@@ -21244,7 +21340,25 @@ var init_de = __esm({
       "Working folder": "Arbeitsordner",
       "Remove its extra folders first.": "Entferne zuerst die zusätzlichen Ordner.",
       "Add an extra folder": "Einen zusätzlichen Ordner hinzufügen",
+      "Add extra folders": "Zusätzliche Ordner auswählen",
       "Add folder": "Ordner hinzufügen",
+      "Add folders": "Ordner wählen",
+      "Add {folder}": "{folder} hinzufügen",
+      "Add {count} folders": "{count} Ordner hinzufügen",
+      "Add this folder": "Diesen Ordner hinzufügen",
+      "Remove this folder": "Diesen Ordner entfernen",
+      "Enter paths…": "Pfade eingeben…",
+      "Folder paths": "Ordnerpfade",
+      "One folder path per line": "Ein Ordnerpfad pro Zeile",
+      "Done ({count})": "Fertig ({count})",
+      "The Bot also works in these project folders.": "Der Bot arbeitet auch in diesen Projektordnern.",
+      "Could not update folders.": "Ordner konnten nicht aktualisiert werden.",
+      "Up to {count} extra folders.": "Maximal {count} zusätzliche Ordner.",
+      Multiple: "Mehrfach",
+      "Workspace folders": "Arbeitsbereich-Ordner",
+      "Workspace folder: {folder}": "Arbeitsbereich-Ordner: {folder}",
+      "New terminal options": "Optionen für neues Terminal",
+      Current: "Aktuell",
       "Extra folders": "Zusätzliche Ordner",
       "Every member also reads and changes files here, without asking you each time.": "Alle Mitglieder lesen und ändern auch hier Dateien, ohne dich jedes Mal zu fragen.",
       "The Bot also reads and changes files here, without asking you each time.": "Der Bot liest und ändert auch hier Dateien, ohne dich jedes Mal zu fragen.",
@@ -38301,7 +38415,7 @@ function ChangesCard({ changes, actions }) {
   );
 }
 var CHANGES_CSS = `
-.bt-changes{display:flex;flex-direction:column;gap:4px;max-width:min(560px,100%);margin:6px 0 0 46px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;cursor:pointer;font-family:inherit}
+.bt-changes{display:flex;flex-direction:column;gap:4px;width:max-content;max-width:min(560px,100%);box-sizing:border-box;margin:6px 0 0 30px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;cursor:pointer;font-family:inherit}
 .bt-changes:hover{border-color:var(--bt-accent);background:var(--bt-hover)}
 .bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-changes-head{display:flex;align-items:center;gap:6px;min-width:0}
@@ -44716,23 +44830,29 @@ function ModelRows({ roster, current: current2, onPick, query = "", filtering = 
   });
 }
 var Caret = () => (0, import_react25.createElement)("svg", { className: "bt-model-caret", width: 12, height: 12, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react25.createElement)("path", { d: "M5.5 8l4.5 4.5L14.5 8" }));
-function useAnchoredMenu(minWidth = 240, align = "right") {
+function useAnchoredMenu(minWidth = 240, align = "right", onDismiss) {
   const [anchor, setAnchor] = (0, import_react25.useState)(null);
   const [place, setPlace] = (0, import_react25.useState)(null);
   const [shownPlace, leaving] = useLinger(place, MENU_EXIT_MS2);
   const button = (0, import_react25.useRef)(null);
   const menu = (0, import_react25.useRef)(null);
+  const dismissRef = (0, import_react25.useRef)(onDismiss);
+  dismissRef.current = onDismiss;
   (0, import_react25.useLayoutEffect)(() => registerPopupOwner(button, menu), [button, menu]);
   const tick = useViewport(anchor !== null || Boolean(shownPlace));
   const close = () => {
     setAnchor(null);
     setPlace(null);
   };
+  const dismiss = (reason) => {
+    close();
+    dismissRef.current?.(reason);
+  };
   (0, import_react25.useEffect)(() => {
     if (place === null) return void 0;
     const onDown = (event) => {
       if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return;
-      close();
+      dismiss("outside");
     };
     const onKey = (event) => {
       stepMenuFocus(menu.current, event, button.current);
@@ -44740,7 +44860,7 @@ function useAnchoredMenu(minWidth = 240, align = "right") {
     const onScroll = ({ target }) => {
       if (target !== document && !(target instanceof Element)) return;
       if (menu.current?.contains(target)) return;
-      if (target === document || target === document.scrollingElement || target.contains(button.current)) close();
+      if (target === document || target === document.scrollingElement || target.contains(button.current)) dismiss("scroll");
     };
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
@@ -44752,7 +44872,7 @@ function useAnchoredMenu(minWidth = 240, align = "right") {
     };
   }, [place]);
   useEscape(() => {
-    close();
+    dismiss("escape");
     button.current?.focus();
   }, place !== null, { priority: ESCAPE_PRIORITY.MENU });
   const open = () => setAnchor({});
@@ -45761,29 +45881,274 @@ var AGENT_CARDS_CSS = `
 // src/client/folder-menu.js
 var import_react28 = require("react");
 var import_react_dom4 = require("react-dom");
+var MAX_EXTRA_DIRS = 8;
+var MAX_REMEMBERED = 24;
 var folderName = (path2) => String(path2).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || String(path2);
 var Tick = ({ on }) => (0, import_react28.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, on ? (0, import_react28.createElement)(CheckIcon) : null);
-function FolderMenu({ value, group = false, team = false, adding = false, actions, run: run2, onPick, wide = false, disabled = false }) {
-  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
+var parsePathLines = (text) => [...new Set(String(text ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+var normalizeSelection = (workDir, extraDirs = []) => {
+  const primary = workDir || "";
+  const seen = new Set(primary ? [primary] : []);
+  const extras = [];
+  for (const entry of extraDirs ?? []) {
+    if (!entry || seen.has(entry)) continue;
+    seen.add(entry);
+    extras.push(entry);
+  }
+  return { workDir: primary, extraDirs: extras };
+};
+var selectionKey = (sel) => JSON.stringify([sel.workDir, sel.extraDirs]);
+var sameSelection = (a, b2) => a.workDir === b2.workDir && a.extraDirs.length === b2.extraDirs.length && a.extraDirs.every((entry, idx) => entry === b2.extraDirs[idx]);
+var applyFolderOp = (raw, op) => {
+  const sel = normalizeSelection(raw.workDir, raw.extraDirs);
+  const teamPath = op.teamPath || "";
+  if (op.type === "pickSingle") {
+    const next = op.path || "";
+    return { workDir: teamPath && next === teamPath ? "" : next, extraDirs: [] };
+  }
+  if (op.type === "collapseSingle") {
+    return { workDir: sel.workDir, extraDirs: [] };
+  }
+  if (op.type === "toggleDefault") {
+    if (sel.workDir === "") {
+      return sel.extraDirs.length > 0 ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) } : sel;
+    }
+    if (teamPath !== "") {
+      if (sel.extraDirs.includes(teamPath)) {
+        return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter((entry) => entry !== teamPath) };
+      }
+      return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, teamPath] };
+    }
+    const extras = sel.extraDirs.includes(sel.workDir) ? sel.extraDirs : [sel.workDir, ...sel.extraDirs];
+    return { workDir: "", extraDirs: extras };
+  }
+  if (op.type === "toggle") {
+    const path2 = op.path || "";
+    if (!path2) return sel;
+    if (teamPath && path2 === teamPath) {
+      return applyFolderOp(sel, { type: "toggleDefault", teamPath });
+    }
+    if (path2 === sel.workDir) {
+      if (sel.extraDirs.length === 0) return { workDir: "", extraDirs: [] };
+      const [first, ...rest] = sel.extraDirs;
+      return teamPath && first === teamPath ? { workDir: "", extraDirs: rest } : { workDir: first, extraDirs: rest };
+    }
+    if (sel.extraDirs.includes(path2)) {
+      return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter((entry) => entry !== path2) };
+    }
+    return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, path2] };
+  }
+  if (op.type === "addMany") {
+    const workDir = sel.workDir;
+    const extraDirs = [...sel.extraDirs];
+    for (const path2 of op.paths ?? []) {
+      if (!path2) continue;
+      if (teamPath && path2 === teamPath) {
+        if (workDir !== "" && !extraDirs.includes(teamPath)) extraDirs.push(teamPath);
+        continue;
+      }
+      if (path2 === workDir || extraDirs.includes(path2)) continue;
+      extraDirs.push(path2);
+    }
+    return { workDir, extraDirs };
+  }
+  return sel;
+};
+var mergeFolderEntries = (base, additions, skipPath = "") => {
+  const out = [...base];
+  const seen = new Set(out.map((entry) => entry.path));
+  for (const raw of additions) {
+    const path2 = typeof raw === "string" ? raw : raw?.path;
+    if (!path2 || path2 === skipPath || seen.has(path2)) continue;
+    seen.add(path2);
+    const title = typeof raw === "string" ? folderName(path2) : raw.title || folderName(path2);
+    out.push({ path: path2, title });
+  }
+  return out;
+};
+function FolderMenu({
+  value,
+  extraDirs = [],
+  maxExtra = MAX_EXTRA_DIRS,
+  group = false,
+  team = false,
+  multiple = false,
+  actions,
+  run: run2,
+  onPick,
+  onCommit,
+  wide = false,
+  disabled = false
+}) {
+  const committedSel = normalizeSelection(value, extraDirs);
+  const allowMultiple = multiple && !team && typeof onCommit === "function";
   const [info, setInfo] = (0, import_react28.useState)(null);
   const [view, setView] = (0, import_react28.useState)("list");
-  const [draft, setDraft] = (0, import_react28.useState)("");
+  const [typedDraft, setTypedDraft] = (0, import_react28.useState)("");
   const [listing, setListing] = (0, import_react28.useState)(null);
   const [problem, setProblem] = (0, import_react28.useState)("");
+  const [multiMode, setMultiMode] = (0, import_react28.useState)(allowMultiple && committedSel.extraDirs.length > 0);
+  const [draftSel, setDraftSel] = (0, import_react28.useState)(committedSel);
+  const [sessionFolders, setSessionFolders] = (0, import_react28.useState)([]);
+  const rememberedRef = (0, import_react28.useRef)([]);
+  const activeRef = (0, import_react28.useRef)(false);
+  const initialRef = (0, import_react28.useRef)(committedSel);
+  const draftRef = (0, import_react28.useRef)(committedSel);
+  const multiRef = (0, import_react28.useRef)(multiMode);
+  const onCommitRef = (0, import_react28.useRef)(onCommit);
+  onCommitRef.current = onCommit;
+  const rememberEntries = (entries2) => {
+    const next = mergeFolderEntries(rememberedRef.current, entries2);
+    rememberedRef.current = next.length > MAX_REMEMBERED ? next.slice(next.length - MAX_REMEMBERED) : next;
+  };
+  const committedKey = selectionKey(committedSel);
+  (0, import_react28.useEffect)(() => {
+    rememberEntries([...committedSel.workDir ? [committedSel.workDir] : [], ...committedSel.extraDirs]);
+  }, [committedKey]);
+  const teamPath = !group && !team && info?.team ? info.team : "";
+  (0, import_react28.useEffect)(() => {
+    if (typeof actions?.folders !== "function") return void 0;
+    let live = true;
+    void Promise.resolve(actions.folders()).then(
+      (next) => {
+        if (!live || !next) return;
+        rememberEntries(next.folders ?? []);
+        setInfo(next);
+      },
+      () => {
+      }
+    );
+    return () => {
+      live = false;
+    };
+  }, [actions]);
+  const commitStaged = () => {
+    if (!activeRef.current) return;
+    activeRef.current = false;
+    if (!allowMultiple) return;
+    const finalSel = multiRef.current ? draftRef.current : { workDir: draftRef.current.workDir, extraDirs: [] };
+    draftRef.current = finalSel;
+    setDraftSel(finalSel);
+    rememberEntries([...finalSel.workDir ? [finalSel.workDir] : [], ...finalSel.extraDirs]);
+    if (!sameSelection(finalSel, initialRef.current)) {
+      void onCommitRef.current?.({ workDir: finalSel.workDir, extraDirs: finalSel.extraDirs });
+    }
+  };
+  const cancelStaged = () => {
+    if (!activeRef.current) return;
+    activeRef.current = false;
+    draftRef.current = initialRef.current;
+    setDraftSel(initialRef.current);
+  };
+  const handleDismiss = (reason) => {
+    if (reason === "escape") cancelStaged();
+    else commitStaged();
+  };
+  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(240, "right", handleDismiss);
+  const menuSel = activeRef.current || leaving ? draftSel : committedSel;
+  const multi = allowMultiple && multiMode;
   const fallback = group ? t("Each Bot's own folder") : t("Team workspace");
+  const menuUsingDefault = !menuSel.workDir;
+  const defaultChecked = multi ? menuUsingDefault || Boolean(teamPath) && menuSel.extraDirs.includes(teamPath) : menuUsingDefault;
+  const menuExtraCount = menuSel.extraDirs.length;
+  const totalSelected = 1 + menuExtraCount;
+  const atLimit = multi && Number.isFinite(maxExtra) && menuExtraCount >= maxExtra;
+  const isPathChecked = (path2) => {
+    if (!path2) return false;
+    if (!multi) return path2 === menuSel.workDir;
+    if (path2 === menuSel.workDir || menuSel.extraDirs.includes(path2)) return true;
+    if (teamPath && path2 === teamPath && menuUsingDefault) return true;
+    return false;
+  };
+  const snapshotFolders = (latestInfo, sel) => {
+    const skip = !group && !team && latestInfo?.team ? latestInfo.team : "";
+    const pickedNow = [...sel.workDir ? [sel.workDir] : [], ...sel.extraDirs];
+    return mergeFolderEntries([], [...pickedNow, ...latestInfo?.folders ?? [], ...rememberedRef.current], skip);
+  };
+  const openMenu = () => {
+    const startMulti = allowMultiple && committedSel.extraDirs.length > 0;
+    initialRef.current = committedSel;
+    draftRef.current = committedSel;
+    multiRef.current = startMulti;
+    activeRef.current = true;
+    setView("list");
+    setProblem("");
+    setDraftSel(committedSel);
+    setMultiMode(startMulti);
+    setSessionFolders(snapshotFolders(info, committedSel));
+    if (typeof actions?.folders === "function") {
+      void Promise.resolve(actions.folders()).then((next) => {
+        if (!next) return;
+        rememberEntries(next.folders ?? []);
+        setInfo(next);
+        const skip = !group && !team && next.team ? next.team : "";
+        setSessionFolders((prev) => mergeFolderEntries(prev, next.folders ?? [], skip));
+      }).catch(() => setInfo((last) => last ?? { team: null, picker: null, folders: [] }));
+    }
+    open();
+  };
   const toggle = () => {
     if (isOpen) {
+      commitStaged();
       close();
       return;
     }
-    setView("list");
-    setProblem("");
-    void Promise.resolve(actions.folders()).then(setInfo).catch(() => setInfo((last) => last ?? { team: null, picker: null, folders: [] }));
-    open();
+    openMenu();
   };
-  const choose = (path2) => {
+  const commitSingle = (path2) => {
+    activeRef.current = false;
+    const next = applyFolderOp(initialRef.current, { type: "pickSingle", path: path2, teamPath });
+    draftRef.current = next;
+    setDraftSel(next);
+    if (next.workDir) rememberEntries([next.workDir]);
     close();
-    if (path2 !== (value ?? "")) void onPick(path2);
+    if (allowMultiple) {
+      if (!sameSelection(next, initialRef.current)) {
+        void onCommitRef.current?.({ workDir: next.workDir, extraDirs: [] });
+      }
+      return;
+    }
+    if (path2 !== (value ?? "")) void onPick?.(path2);
+  };
+  const toggleMode = () => {
+    if (!allowMultiple) return;
+    setProblem("");
+    const nextMulti = !multiRef.current;
+    multiRef.current = nextMulti;
+    setMultiMode(nextMulti);
+  };
+  const toggleDefault = () => {
+    setProblem("");
+    if (!multi) {
+      commitSingle("");
+      return;
+    }
+    const currentlyChecked = !draftRef.current.workDir || Boolean(teamPath) && draftRef.current.extraDirs.includes(teamPath);
+    if (!currentlyChecked && Number.isFinite(maxExtra) && draftRef.current.extraDirs.length >= maxExtra) {
+      setProblem(t("Up to {count} extra folders.", { count: maxExtra }));
+      return;
+    }
+    const next = applyFolderOp(draftRef.current, { type: "toggleDefault", teamPath });
+    draftRef.current = next;
+    setDraftSel(next);
+  };
+  const toggleMulti = (path2) => {
+    if (!path2) return;
+    const already = isPathChecked(path2);
+    if (!already && atLimit) {
+      setProblem(t("Up to {count} extra folders.", { count: maxExtra }));
+      return;
+    }
+    setProblem("");
+    const next = applyFolderOp(draftRef.current, { type: "toggle", path: path2, teamPath });
+    draftRef.current = next;
+    setDraftSel(next);
+    rememberEntries([path2]);
+    setSessionFolders((prev) => mergeFolderEntries(prev, [path2], teamPath));
+  };
+  const finishDone = () => {
+    commitStaged();
+    close();
   };
   const browse = (path2) => {
     setProblem("");
@@ -45793,78 +46158,267 @@ function FolderMenu({ value, group = false, team = false, adding = false, action
     }).catch((failure) => setProblem(failure?.message ?? String(failure)));
   };
   const pickNative = () => {
+    const base = draftRef.current;
+    const initial = initialRef.current;
+    const tp = teamPath;
+    const isMulti = multiRef.current;
+    activeRef.current = false;
     close();
-    void run2(Promise.resolve(actions.folderPick()).then((path2) => path2 ? onPick(path2) : void 0));
+    void run2(Promise.resolve(actions.folderPick()).then((path2) => {
+      if (allowMultiple && isMulti) {
+        const next = path2 ? applyFolderOp(base, { type: "addMany", paths: [path2], teamPath: tp }) : base;
+        if (path2) rememberEntries([path2]);
+        if (!sameSelection(next, initial)) return onCommitRef.current?.({ workDir: next.workDir, extraDirs: next.extraDirs });
+        return void 0;
+      }
+      if (!path2) {
+        if (allowMultiple) {
+          const collapsed = { workDir: base.workDir, extraDirs: [] };
+          if (!sameSelection(collapsed, initial)) return onCommitRef.current?.(collapsed);
+        }
+        return void 0;
+      }
+      rememberEntries([path2]);
+      if (allowMultiple) {
+        const next = applyFolderOp(initial, { type: "pickSingle", path: path2, teamPath: tp });
+        if (!sameSelection(next, initial)) return onCommitRef.current?.(next);
+        return void 0;
+      }
+      return onPick?.(path2);
+    }));
   };
   const typed = () => {
-    const path2 = draft.trim();
-    if (path2 !== "") choose(path2);
+    if (multi) {
+      const paths = parsePathLines(typedDraft);
+      if (paths.length === 0) return;
+      const next = applyFolderOp(draftRef.current, { type: "addMany", paths, teamPath });
+      if (Number.isFinite(maxExtra) && next.extraDirs.length > maxExtra) {
+        setProblem(t("Up to {count} extra folders.", { count: maxExtra }));
+        return;
+      }
+      draftRef.current = next;
+      setDraftSel(next);
+      rememberEntries(paths);
+      setSessionFolders((prev) => mergeFolderEntries(prev, paths, teamPath));
+      setProblem("");
+      setTypedDraft("");
+      setView("list");
+      return;
+    }
+    const path2 = typedDraft.trim();
+    if (path2 !== "") {
+      setTypedDraft("");
+      commitSingle(path2);
+    }
   };
-  const known = info?.folders ?? [];
-  const folders = value && !known.some((folder) => folder.path === value) ? [{ path: value, title: folderName(value) }, ...known] : known;
+  const folders = teamPath ? sessionFolders.filter((folder) => folder.path !== teamPath) : sessionFolders;
+  const parsedDraft = multi ? parsePathLines(typedDraft) : [];
+  const hasTopItems = !team || folders.length > 0;
+  const modeBar = allowMultiple ? (0, import_react28.createElement)(
+    import_react28.Fragment,
+    null,
+    (0, import_react28.createElement)(
+      "div",
+      { className: "bt-folder-mode" },
+      (0, import_react28.createElement)(
+        "div",
+        { className: "bt-folder-mode-left" },
+        (0, import_react28.createElement)("span", { className: "bt-folder-mode-label" }, t("Multiple")),
+        (0, import_react28.createElement)("button", {
+          type: "button",
+          role: "switch",
+          className: "bt-switch bt-folder-mode-switch",
+          "aria-checked": multi,
+          "aria-label": t("Multiple"),
+          onClick: toggleMode
+        }, (0, import_react28.createElement)("span", { className: "bt-switch-knob", "aria-hidden": true }))
+      ),
+      multi ? (0, import_react28.createElement)(
+        "button",
+        { type: "button", className: "bt-folder-mode-done", onClick: finishDone },
+        totalSelected > 1 ? t("Done ({count})", { count: totalSelected }) : t("Done")
+      ) : null
+    ),
+    (0, import_react28.createElement)("div", { className: "bt-menu-sep", role: "separator" })
+  ) : null;
+  const defaultBlockedByLimit = multi && !defaultChecked && atLimit;
   const listView = (0, import_react28.createElement)(
     "div",
     { key: "list", className: "bt-folder-view" },
-    team || adding ? null : (0, import_react28.createElement)(
+    modeBar,
+    team ? null : (0, import_react28.createElement)(
       "button",
-      { type: "button", role: "menuitemradio", "aria-checked": !value, title: group ? void 0 : info?.team ?? void 0, onClick: () => choose("") },
-      (0, import_react28.createElement)("span", { className: "bt-menu-label" }, fallback),
-      (0, import_react28.createElement)(Tick, { on: !value })
+      {
+        type: "button",
+        role: multi ? "menuitemcheckbox" : "menuitemradio",
+        "aria-checked": defaultChecked,
+        disabled: defaultBlockedByLimit,
+        title: defaultBlockedByLimit ? t("Up to {count} extra folders.", { count: maxExtra }) : group ? void 0 : info?.team ?? void 0,
+        onClick: toggleDefault
+      },
+      (0, import_react28.createElement)(
+        "span",
+        { className: "bt-folder-copy" },
+        (0, import_react28.createElement)("span", { className: "bt-menu-label" }, fallback),
+        !group && info?.team ? (0, import_react28.createElement)("span", { className: "bt-folder-path" }, info.team) : null
+      ),
+      (0, import_react28.createElement)(Tick, { on: defaultChecked })
     ),
     folders.length > 0 ? (0, import_react28.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Folders")) : null,
-    folders.map((folder) => (0, import_react28.createElement)(
-      "button",
-      { key: folder.path, type: "button", role: "menuitemradio", "aria-checked": folder.path === value, title: folder.path, onClick: () => choose(folder.path) },
-      (0, import_react28.createElement)("span", { className: "bt-folder-copy" }, (0, import_react28.createElement)("span", { className: "bt-menu-label" }, folder.title), (0, import_react28.createElement)("span", { className: "bt-folder-path" }, folder.path)),
-      (0, import_react28.createElement)(Tick, { on: folder.path === value })
-    )),
-    (0, import_react28.createElement)("div", { className: "bt-menu-sep", role: "separator" }),
-    info?.picker === "native" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", onClick: pickNative }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Choose a folder…"))) : null,
-    info?.picker === "browse" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", onClick: () => browse(value) }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Browse folders…"))) : null,
-    (0, import_react28.createElement)("button", { type: "button", role: "menuitem", onClick: () => {
-      setDraft(value ?? "");
+    folders.map((folder) => {
+      if (multi) {
+        const isPicked = isPathChecked(folder.path);
+        const blockedByLimit = !isPicked && atLimit;
+        return (0, import_react28.createElement)(
+          "button",
+          {
+            key: folder.path,
+            type: "button",
+            role: "menuitemcheckbox",
+            "aria-checked": isPicked,
+            disabled: blockedByLimit,
+            title: blockedByLimit ? t("Up to {count} extra folders.", { count: maxExtra }) : folder.path,
+            onClick: () => toggleMulti(folder.path)
+          },
+          (0, import_react28.createElement)("span", { className: "bt-folder-copy" }, (0, import_react28.createElement)("span", { className: "bt-menu-label" }, folder.title), (0, import_react28.createElement)("span", { className: "bt-folder-path" }, folder.path)),
+          (0, import_react28.createElement)(Tick, { on: isPicked })
+        );
+      }
+      return (0, import_react28.createElement)(
+        "button",
+        { key: folder.path, type: "button", role: "menuitemradio", "aria-checked": folder.path === menuSel.workDir, title: folder.path, onClick: () => commitSingle(folder.path) },
+        (0, import_react28.createElement)("span", { className: "bt-folder-copy" }, (0, import_react28.createElement)("span", { className: "bt-menu-label" }, folder.title), (0, import_react28.createElement)("span", { className: "bt-folder-path" }, folder.path)),
+        (0, import_react28.createElement)(Tick, { on: folder.path === menuSel.workDir })
+      );
+    }),
+    hasTopItems ? (0, import_react28.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
+    info?.picker === "native" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", disabled: atLimit, onClick: pickNative }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Choose a folder…"))) : null,
+    info?.picker === "browse" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", onClick: () => browse(menuSel.workDir || (teamPath || void 0)) }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Browse folders…"))) : null,
+    (0, import_react28.createElement)("button", { type: "button", role: "menuitem", disabled: atLimit, onClick: () => {
+      setProblem("");
+      setTypedDraft(multi ? "" : menuSel.workDir || "");
       setView("type");
-    } }, (0, import_react28.createElement)(PencilIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Enter a path…")))
+    } }, (0, import_react28.createElement)(PencilIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, multi ? t("Enter paths…") : t("Enter a path…"))),
+    atLimit ? (0, import_react28.createElement)("div", { className: "bt-folder-limit" }, t("Up to {count} extra folders.", { count: maxExtra })) : null
   );
   const typeView = (0, import_react28.createElement)(
     "div",
     { key: "type", className: "bt-folder-view" },
-    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-back", onClick: () => setView("list") }, (0, import_react28.createElement)(ChevronLeftIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Back"))),
-    (0, import_react28.createElement)("input", {
+    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-back", onClick: () => {
+      setProblem("");
+      setView("list");
+    } }, (0, import_react28.createElement)(ChevronLeftIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Back"))),
+    multi ? (0, import_react28.createElement)("textarea", {
+      className: "bt-folder-input bt-folder-textarea",
+      autoFocus: true,
+      rows: 4,
+      value: typedDraft,
+      spellCheck: false,
+      "aria-label": t("Folder paths"),
+      placeholder: t("One folder path per line"),
+      onChange: (event) => {
+        setProblem("");
+        setTypedDraft(event.target.value);
+      },
+      onKeyDown: (event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          typed();
+        }
+      }
+    }) : (0, import_react28.createElement)("input", {
       className: "bt-folder-input",
       autoFocus: true,
-      value: draft,
+      value: typedDraft,
       spellCheck: false,
       "aria-label": t("Folder path"),
       placeholder: t("Full path of a folder"),
-      onChange: (event) => setDraft(event.target.value),
+      onChange: (event) => setTypedDraft(event.target.value),
       onKeyDown: (event) => {
         if (event.key === "Enter" && !event.nativeEvent.isComposing) typed();
       }
     }),
-    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-use", disabled: draft.trim() === "", onClick: typed }, t("Use this folder"))
+    (0, import_react28.createElement)("button", {
+      type: "button",
+      className: "bt-folder-use",
+      disabled: multi ? parsedDraft.length === 0 : typedDraft.trim() === "",
+      onClick: typed
+    }, multi ? parsedDraft.length > 1 ? t("Add {count} folders", { count: parsedDraft.length }) : t("Add folder") : t("Use this folder"))
   );
   const parent = listing?.crumbs?.length > 1 ? listing.crumbs.at(-2) : void 0;
   const inside = listing?.entries?.filter((entry) => !entry.hidden) ?? [];
+  const currentIsPicked = Boolean(listing?.path && isPathChecked(listing.path));
+  const currentBlockedByLimit = !currentIsPicked && atLimit;
   const browseView = listing ? (0, import_react28.createElement)(
     "div",
     { key: `browse:${listing.path}`, className: "bt-folder-view" },
-    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-back", onClick: () => setView("list") }, (0, import_react28.createElement)(ChevronLeftIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Back"))),
+    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-back", onClick: () => {
+      setProblem("");
+      setView("list");
+    } }, (0, import_react28.createElement)(ChevronLeftIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Back"))),
     (0, import_react28.createElement)("div", { className: "bt-folder-path bt-folder-here" }, listing.path),
     parent ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", title: parent.path, onClick: () => browse(parent.path) }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Up one level"))) : null,
-    inside.map((entry) => (0, import_react28.createElement)(
-      "button",
-      { key: entry.path, type: "button", role: "menuitem", onClick: () => browse(entry.path) },
-      (0, import_react28.createElement)(FolderIcon),
-      (0, import_react28.createElement)("span", { className: "bt-menu-label" }, entry.name),
-      (0, import_react28.createElement)(ChevronRightIcon)
-    )),
+    inside.map((entry) => {
+      if (!multi) {
+        return (0, import_react28.createElement)(
+          "button",
+          { key: entry.path, type: "button", role: "menuitem", onClick: () => browse(entry.path) },
+          (0, import_react28.createElement)(FolderIcon),
+          (0, import_react28.createElement)("span", { className: "bt-menu-label" }, entry.name),
+          (0, import_react28.createElement)(ChevronRightIcon)
+        );
+      }
+      const isPicked = isPathChecked(entry.path);
+      const blockedByLimit = !isPicked && atLimit;
+      return (0, import_react28.createElement)(
+        "div",
+        { key: entry.path, className: "bt-folder-browse-row" },
+        (0, import_react28.createElement)(
+          "button",
+          { type: "button", className: "bt-folder-browse-nav", title: entry.path, onClick: () => browse(entry.path) },
+          (0, import_react28.createElement)(FolderIcon),
+          (0, import_react28.createElement)("span", { className: "bt-menu-label" }, entry.name),
+          (0, import_react28.createElement)(ChevronRightIcon)
+        ),
+        (0, import_react28.createElement)("button", {
+          type: "button",
+          role: "menuitemcheckbox",
+          className: "bt-folder-pick-toggle",
+          "aria-checked": isPicked,
+          "data-picked": isPicked || void 0,
+          disabled: blockedByLimit,
+          "aria-label": isPicked ? t("Remove {folder}", { folder: entry.path }) : t("Add {folder}", { folder: entry.path }),
+          title: blockedByLimit ? t("Up to {count} extra folders.", { count: maxExtra }) : isPicked ? t("Remove") : t("Add folder"),
+          onClick: () => toggleMulti(entry.path)
+        }, isPicked ? (0, import_react28.createElement)(CheckIcon) : (0, import_react28.createElement)(PlusIcon))
+      );
+    }),
     inside.length === 0 ? (0, import_react28.createElement)("div", { className: "bt-model-none" }, t("No folders inside.")) : null,
     listing.truncated ? (0, import_react28.createElement)("div", { className: "bt-folder-path bt-folder-here" }, t("Some folders are not shown.")) : null,
+    atLimit ? (0, import_react28.createElement)("div", { className: "bt-folder-limit" }, t("Up to {count} extra folders.", { count: maxExtra })) : null,
     (0, import_react28.createElement)("div", { className: "bt-menu-sep", role: "separator" }),
-    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-use", onClick: () => choose(listing.path) }, t("Use this folder"))
+    multi ? (0, import_react28.createElement)(
+      "div",
+      { className: "bt-folder-browse-foot" },
+      (0, import_react28.createElement)("button", {
+        type: "button",
+        className: "bt-folder-use",
+        disabled: currentBlockedByLimit,
+        onClick: () => toggleMulti(listing.path)
+      }, currentIsPicked ? t("Remove this folder") : t("Add this folder")),
+      (0, import_react28.createElement)(
+        "button",
+        { type: "button", className: "bt-folder-done", onClick: finishDone },
+        totalSelected > 1 ? t("Done ({count})", { count: totalSelected }) : t("Done")
+      )
+    ) : (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-use", onClick: () => commitSingle(listing.path) }, t("Use this folder"))
   ) : null;
   const shownView = view === "type" ? typeView : view === "browse" && browseView ? browseView : listView;
+  const committedExtras = committedSel.extraDirs;
+  const committedExtraCount = committedExtras.length;
+  const triggerName = committedExtraCount > 0 ? `${committedSel.workDir ? folderName(committedSel.workDir) : fallback} +${committedExtraCount}` : committedSel.workDir ? folderName(committedSel.workDir) : fallback;
+  const triggerSub = committedExtraCount > 0 ? committedExtras.map(folderName).join(", ") : committedSel.workDir || null;
+  const triggerTitle = committedExtraCount > 0 ? [committedSel.workDir || info?.team || fallback, ...committedExtras].join("\n") : committedSel.workDir || (!group && !team ? info?.team : void 0) || void 0;
   return (0, import_react28.createElement)(
     import_react28.Fragment,
     null,
@@ -45873,77 +46427,171 @@ function FolderMenu({ value, group = false, team = false, adding = false, action
       {
         ref: button,
         type: "button",
-        className: "bt-model-trigger",
+        className: "bt-model-trigger bt-folder-trigger",
         "data-wide": wide || void 0,
         "aria-haspopup": "menu",
         "aria-expanded": isOpen,
-        "aria-label": adding ? t("Add an extra folder") : team ? t("Team workspace: {folder}", { folder: value ?? "" }) : t("Working folder: {folder}", { folder: value ?? fallback }),
-        title: value,
+        "aria-label": team ? t("Team workspace: {folder}", { folder: value ?? "" }) : t("Working folder: {folder}", { folder: triggerName }),
+        title: triggerTitle,
         onClick: toggle,
         disabled
       },
       (0, import_react28.createElement)(
         "span",
         { className: "bt-model-copy" },
-        (0, import_react28.createElement)("span", { className: "bt-model-name" }, adding ? t("Add folder") : value ? folderName(value) : fallback),
-        value ? (0, import_react28.createElement)("span", { className: "bt-model-provider" }, value) : null
+        (0, import_react28.createElement)("span", { className: "bt-model-name" }, triggerName),
+        triggerSub ? (0, import_react28.createElement)("span", { className: "bt-model-provider" }, triggerSub) : null
       ),
       (0, import_react28.createElement)(Caret)
     ),
     shownPlace ? (0, import_react_dom4.createPortal)((0, import_react28.createElement)(
       "div",
-      { ref: menu, className: `bt-menu bt-model-menu bt-folder-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": adding ? t("Extra folders") : team ? t("Team workspace") : t("Working folder"), style: shownPlace, "data-leaving": leaving || void 0 },
+      { ref: menu, className: `bt-menu bt-model-menu bt-folder-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": team ? t("Team workspace") : t("Working folder"), style: shownPlace, "data-leaving": leaving || void 0 },
       shownView,
       problem ? (0, import_react28.createElement)("div", { className: "bt-folder-error", role: "alert" }, problem) : null
     ), document.body) : null
   );
 }
-function ExtraFolders({ value = [], group = false, actions, run: run2, onSave, disabled = false }) {
+function WorkingFolders({
+  workDir,
+  extraDirs = [],
+  group = false,
+  multiple = true,
+  compact: compact2 = false,
+  wide = false,
+  actions,
+  run: run2,
+  onChange,
+  disabled = false
+}) {
+  const serverSel = normalizeSelection(workDir, extraDirs);
+  const serverKey = selectionKey(serverSel);
+  const [optimistic, setOptimistic] = (0, import_react28.useState)(null);
+  const pendingRef = (0, import_react28.useRef)(0);
+  const queueRef = (0, import_react28.useRef)(Promise.resolve());
+  const latestServerKeyRef = (0, import_react28.useRef)(serverKey);
+  latestServerKeyRef.current = serverKey;
+  const settleTimerRef = (0, import_react28.useRef)(null);
+  const onChangeRef = (0, import_react28.useRef)(onChange);
+  onChangeRef.current = onChange;
+  (0, import_react28.useEffect)(() => () => {
+    if (settleTimerRef.current !== null) {
+      clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+  }, []);
+  (0, import_react28.useEffect)(() => {
+    if (pendingRef.current === 0 && optimistic !== null) {
+      if (settleTimerRef.current !== null) {
+        clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+      setOptimistic(null);
+    }
+  }, [serverKey]);
+  const shown = optimistic ?? serverSel;
+  const commit = (rawNext) => {
+    const next = normalizeSelection(rawNext.workDir, rawNext.extraDirs);
+    const startServerKey = latestServerKeyRef.current;
+    const nextKey = selectionKey(next);
+    if (settleTimerRef.current !== null) {
+      clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    pendingRef.current += 1;
+    setOptimistic(next);
+    const task = queueRef.current.then(() => onChangeRef.current({ workDir: next.workDir, extraDirs: next.extraDirs }));
+    const settled = task.then(
+      (res) => {
+        pendingRef.current -= 1;
+        if (pendingRef.current === 0) {
+          if (res === false || latestServerKeyRef.current !== startServerKey || latestServerKeyRef.current === nextKey) {
+            setOptimistic(null);
+          } else {
+            settleTimerRef.current = setTimeout(() => {
+              settleTimerRef.current = null;
+              if (pendingRef.current === 0) setOptimistic(null);
+            }, 1500);
+          }
+        }
+        return res;
+      },
+      (failure) => {
+        pendingRef.current -= 1;
+        if (pendingRef.current === 0) setOptimistic(null);
+        throw failure;
+      }
+    );
+    queueRef.current = settled.catch(() => {
+    });
+    return settled;
+  };
+  const menuProps = multiple ? {
+    value: shown.workDir || void 0,
+    extraDirs: shown.extraDirs,
+    group,
+    multiple: true,
+    wide,
+    actions,
+    run: run2,
+    disabled,
+    onCommit: commit
+  } : {
+    value: shown.workDir || void 0,
+    group,
+    multiple: false,
+    wide,
+    actions,
+    run: run2,
+    disabled,
+    onPick: (path2) => onChangeRef.current({ workDir: path2 })
+  };
+  if (compact2) return (0, import_react28.createElement)(FolderMenu, menuProps);
   return (0, import_react28.createElement)(
-    import_react28.Fragment,
-    null,
+    "div",
+    { className: "bt-set-row bt-bs-row" },
     (0, import_react28.createElement)(
-      "div",
-      { className: "bt-set-row bt-bs-row" },
-      (0, import_react28.createElement)(
-        "span",
-        { className: "bt-set-copy" },
-        (0, import_react28.createElement)("span", { className: "bt-bs-label" }, t("Extra folders")),
-        (0, import_react28.createElement)("span", { className: "bt-set-hint" }, group ? t("Every member also reads and changes files here, without asking you each time.") : t("The Bot also reads and changes files here, without asking you each time."))
-      ),
-      (0, import_react28.createElement)(FolderMenu, { adding: true, actions, run: run2, disabled, onPick: (path2) => value.includes(path2) ? void 0 : onSave([...value, path2]) })
+      "span",
+      { className: "bt-set-copy" },
+      (0, import_react28.createElement)("span", { className: "bt-bs-label" }, t("Folder"))
     ),
-    value.map((path2) => (0, import_react28.createElement)(
-      "div",
-      { key: path2, className: "bt-set-row bt-bs-row" },
-      (0, import_react28.createElement)(
-        "span",
-        { className: "bt-set-copy", title: path2 },
-        (0, import_react28.createElement)("span", { className: "bt-bs-label" }, folderName(path2)),
-        (0, import_react28.createElement)("span", { className: "bt-set-hint bt-folder-path" }, path2)
-      ),
-      (0, import_react28.createElement)("button", {
-        type: "button",
-        className: "bt-x",
-        disabled,
-        "aria-label": t("Remove {folder}", { folder: path2 }),
-        title: t("Remove"),
-        onClick: () => onSave(value.filter((entry) => entry !== path2))
-      }, "×")
-    ))
+    (0, import_react28.createElement)(FolderMenu, menuProps)
   );
 }
 var FOLDER_CSS = `
+.bt-folder-trigger:not([data-wide]){min-height:40px}
 .bt-folder-view{display:flex;flex-direction:column;gap:2px;animation:bt-veil-in .14s ease-out}
+.bt-folder-mode{display:flex;align-items:center;justify-content:space-between;gap:8px;height:28px;padding:0 6px 0 8px;box-sizing:border-box}
+.bt-folder-mode-left{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.bt-folder-mode-label{font-size:12px;font-weight:500;color:var(--bt-ink-2);user-select:none}
+.bt-menu .bt-folder-mode-switch{position:relative;flex:none;width:30px;min-width:30px;height:18px;min-height:18px;padding:0;border:0;border-radius:999px;background:var(--bt-line-2)}
+.bt-menu .bt-folder-mode-switch:hover{background:var(--bt-line-2)}
+.bt-menu .bt-folder-mode-switch[aria-checked=true],.bt-menu .bt-folder-mode-switch[aria-checked=true]:hover{background:var(--bt-accent)}
+.bt-menu .bt-folder-mode-switch .bt-switch-knob{top:2px;left:2px;width:14px;height:14px}
+.bt-menu .bt-folder-mode-switch[aria-checked=true] .bt-switch-knob{transform:translateX(12px)}
+.bt-menu .bt-folder-mode-switch:active:not(:disabled) .bt-switch-knob{width:18px}
+.bt-menu .bt-folder-mode-switch[aria-checked=true]:active:not(:disabled) .bt-switch-knob{transform:translateX(8px)}
+.bt-menu .bt-folder-mode-done{flex:none;width:auto;min-height:22px;height:22px;padding:0 8px;border-radius:6px;font-size:12px;font-weight:500;color:var(--bt-accent);justify-content:center}
+.bt-menu .bt-folder-mode-done:hover{background:color-mix(in srgb,var(--bt-accent) 12%,transparent)}
 .bt-folder-copy{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-folder-copy .bt-menu-label{flex:none}
 .bt-folder-path{min-width:0;font-size:11px;line-height:14px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-folder-here{padding:0 8px 4px;white-space:normal;overflow-wrap:anywhere}
 .bt-menu .bt-folder-back{color:var(--bt-ink-2);font-weight:500}
 .bt-folder-input{height:30px;margin:2px 4px;padding:0 8px;border:1px solid var(--bt-line-2);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;outline:none;box-sizing:border-box}
+.bt-folder-textarea{height:auto;min-height:84px;padding:6px 8px;resize:vertical;line-height:18px}
 .bt-folder-input:focus{border-color:var(--bt-accent)}
 .bt-menu .bt-folder-use{justify-content:center;font-weight:500;color:var(--bt-accent)}
 .bt-menu .bt-folder-use:disabled{color:var(--bt-ink-3);cursor:default;background:none}
+.bt-menu .bt-folder-done{justify-content:center;color:var(--bt-ink-2);font-weight:500}
+.bt-folder-limit{padding:4px 8px 2px;font-size:11px;line-height:15px;color:var(--bt-ink-3)}
+.bt-folder-browse-row{display:flex;align-items:center;gap:2px}
+.bt-menu .bt-folder-browse-nav{flex:1;min-width:0}
+.bt-menu .bt-folder-pick-toggle{flex:none;width:28px;min-width:28px;height:28px;padding:0;justify-content:center;border-radius:6px;color:var(--bt-ink-2)}
+.bt-menu .bt-folder-pick-toggle[data-picked]{color:var(--bt-accent);background:color-mix(in srgb,var(--bt-accent) 12%,transparent)}
+.bt-menu .bt-folder-pick-toggle:disabled{color:var(--bt-ink-3);background:none;cursor:default}
+.bt-folder-browse-foot{display:flex;align-items:center;gap:4px}
+.bt-folder-browse-foot>button{flex:1}
 .bt-model-trigger:disabled{opacity:.6;cursor:default}
 .bt-folder-error{padding:4px 8px;font-size:12px;line-height:16px;color:var(--bt-danger);overflow-wrap:anywhere}
 @media (prefers-reduced-motion:reduce){.bt-folder-view{animation:none}}
@@ -49205,14 +49853,15 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
     (0, import_react35.createElement)(
       Card2,
       { title: t("Working folder") },
-      (0, import_react35.createElement)(
-        "div",
-        { className: "bt-set-row bt-bs-row" },
-        (0, import_react35.createElement)("span", { className: "bt-set-copy" }, (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("Folder"))),
-        (0, import_react35.createElement)(FolderMenu, { value: bot.workDir, actions, run: run2, disabled: readOnly, onPick: (workDir) => save({ workDir }) })
-      ),
-      // A private Bot works in its own folder only; a local agent keeps its own file permissions.
-      bot.private === true || bot.engine !== void 0 ? null : (0, import_react35.createElement)(ExtraFolders, { value: bot.extraDirs, actions, run: run2, disabled: readOnly, onSave: (extraDirs) => save({ extraDirs }) })
+      (0, import_react35.createElement)(WorkingFolders, {
+        workDir: bot.workDir,
+        extraDirs: bot.extraDirs,
+        multiple: bot.private !== true,
+        actions,
+        run: run2,
+        disabled: readOnly,
+        onChange: (patch) => save(patch)
+      })
     ),
     (0, import_react35.createElement)(ApprovalSettings, { target: bot, roster, Card: Card2 }),
     (0, import_react35.createElement)(
@@ -53657,7 +54306,7 @@ function RelayEvent({ reply, bot, room: room2, sessionId, actions, latestPaused 
     return (0, import_react43.createElement)(
       "div",
       { className: "bt-event" },
-      t("{name} did not answer or call anyone; call a member with @Name", { name: bot.name })
+      t("{name} did not answer or delegate to anyone. The user can address a member with @Name.", { name: bot.name })
     );
   }
   if (reply.kind === "paused") {
@@ -57567,9 +58216,9 @@ var SIDEBAR_CSS = `
 .bt-sec-edit input{width:100%;box-sizing:border-box;height:24px;padding:0 8px;border:0;border-radius:6px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:12px;line-height:16px;font-weight:600;outline:none;box-shadow:inset 0 0 0 1.5px var(--bt-accent)}
 .bt-sec-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-sec[data-collapsed=true] .bt-sec-body{grid-template-rows:0fr}
-.bt-sec-body-in{overflow:hidden;min-height:0;display:flex;flex-direction:column;gap:3px;position:relative}
+.bt-sec-body-in{overflow:hidden;min-height:0;display:flex;flex-direction:column;gap:3px;padding-left:10px;position:relative}
 .bt-sec[data-collapsed=false] .bt-sec-body-in{padding-top:2px}
-.bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:10px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
+.bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:3px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
 .bt-rail-sec{display:flex;flex-direction:column;align-items:center;gap:4px;width:100%}
 .bt-rail-sec-div{display:flex;align-items:center;justify-content:center;width:100%;padding:5px 0 2px;cursor:pointer}
 .bt-rail-sec-pill{width:22px;height:3px;border-radius:999px;background:var(--bt-line-2);transition:width .14s ease,background-color .14s ease}
@@ -62371,7 +63020,7 @@ var PERMISSION_CSS = `
 // src/client/group-settings.js
 var import_react63 = require("react");
 var ROOM_MODES = [
-  ["admin", "Admin leads", "Plain messages go to the admin, who calls others with @Name."],
+  ["admin", "Admin leads", "The admin answers plain messages."],
   ["everyone", "Everyone", "Every member answers in turn, admin first."]
 ];
 var shownMode = (room2, roster) => roster.byId[room2.admin] ? room2.mode : "everyone";
@@ -62532,19 +63181,22 @@ function GroupSettingsForm({ room: room2, roster, actions, run: run2, onDeleted 
             if (!readOnly && mode !== id) void update({ mode: id });
           }
         }, t(label)))),
-        (0, import_react63.createElement)("span", { key: mode, className: "bt-set-hint bt-veil" }, `${t(modeHint)} ${t("@mentions always pick who answers.")}`)
+        (0, import_react63.createElement)("span", { key: mode, className: "bt-set-hint bt-veil" }, `${t(modeHint)} ${t("Use @Name in your message to choose who answers.")}`)
       )
     ),
     (0, import_react63.createElement)(
       Card2,
       { title: t("Working folder") },
-      (0, import_react63.createElement)(
-        "div",
-        { className: "bt-set-row bt-bs-row" },
-        (0, import_react63.createElement)("span", { className: "bt-set-copy" }, (0, import_react63.createElement)("span", { className: "bt-bs-label" }, t("Folder"))),
-        (0, import_react63.createElement)(FolderMenu, { value: room2.workDir, group: true, actions, run: run2, disabled: readOnly, onPick: (workDir) => update({ workDir }) })
-      ),
-      (0, import_react63.createElement)(ExtraFolders, { value: room2.extraDirs, group: true, actions, run: run2, disabled: readOnly, onSave: (extraDirs) => update({ extraDirs }) })
+      (0, import_react63.createElement)(WorkingFolders, {
+        workDir: room2.workDir,
+        extraDirs: room2.extraDirs,
+        group: true,
+        multiple: true,
+        actions,
+        run: run2,
+        disabled: readOnly,
+        onChange: (patch) => update(patch)
+      })
     ),
     (0, import_react63.createElement)(GroupPermission, { room: room2, catalog: roster.permissions, update, disabled: readOnly }),
     (0, import_react63.createElement)(ApprovalSettings, { target: room2, group: true, roster, Card: Card2 }),
@@ -62586,7 +63238,7 @@ function GroupSettingsForm({ room: room2, roster, actions, run: run2, onDeleted 
         "span",
         { className: "bt-set-hint" },
         // The host checks for two members on every change, even a rename.
-        members.length < 2 ? t("Add a Bot first: a group chat needs at least two.") : admin ? t("{name} leads this group: it can call members with @Name, change the group, and post here.", { name: admin.name }) : t("No admin yet. An admin can call members with @Name, change the group, and post here.")
+        members.length < 2 ? t("Add a Bot first: a group chat needs at least two.") : admin ? t("As admin, {name} can assign work to members, change group settings, and post here.", { name: admin.name }) : t("No admin yet. An admin can assign work to members, change group settings, and post here.")
       ))
     ),
     (0, import_react63.createElement)(ChatBackgroundSection, { owner: room2, ownerKind: "room", actions, run: run2, Section: Card2, disabled: readOnly }),
@@ -64419,10 +65071,32 @@ var Dot = ({ state }) => (0, import_react64.createElement)("span", { className: 
 var Tick2 = ({ on }) => (0, import_react64.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, on ? (0, import_react64.createElement)(CheckIcon) : null);
 function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = false }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
+  const [query, setQuery] = (0, import_react64.useState)("");
+  const search = (0, import_react64.useRef)(null);
+  const list = (0, import_react64.useRef)(null);
   const bot = value?.botId !== void 0 ? roster.bots.find((entry) => entry.id === value.botId) : void 0;
   const room2 = value?.roomId !== void 0 ? roster.rooms.find((entry) => entry.id === value.roomId) : void 0;
+  const groupChats = rooms ? roster.rooms : [];
+  const searchable = roster.bots.length + groupChats.length > 1;
+  (0, import_react64.useLayoutEffect)(() => {
+    if (isOpen && searchable) search.current?.focus({ preventScroll: true });
+  }, [isOpen, searchable]);
+  const needle = query.trim().toLowerCase();
+  const matches3 = (entry) => entry.name.toLowerCase().includes(needle);
+  const visibleBots = needle === "" ? roster.bots : roster.bots.filter(matches3);
+  const visibleRooms = needle === "" ? groupChats : groupChats.filter(matches3);
+  const canUnbind = rooms && needle === "";
+  const toggle = () => {
+    if (isOpen) {
+      close();
+      return;
+    }
+    setQuery("");
+    open();
+  };
   const pick2 = (next) => {
     close();
+    button.current?.focus();
     onPick(next);
   };
   const shown = bot ? (0, import_react64.createElement)(BotAvatar, { bot, size: 20, badge: false, live: false }) : room2 ? (0, import_react64.createElement)("span", { className: "bt-im-room" }, (0, import_react64.createElement)(ChatsIcon)) : null;
@@ -64431,7 +65105,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
     null,
     (0, import_react64.createElement)(
       "button",
-      { ref: button, type: "button", className: "bt-model-trigger bt-im-target", "aria-haspopup": "menu", "aria-expanded": isOpen, "aria-label": label, disabled, onClick: () => isOpen ? close() : open() },
+      { ref: button, type: "button", className: "bt-model-trigger bt-im-target", "aria-haspopup": "menu", "aria-expanded": isOpen, "aria-label": label, disabled, onClick: toggle },
       shown,
       (0, import_react64.createElement)("span", { className: "bt-model-name" }, bot?.name ?? room2?.name ?? t("Not bound")),
       (0, import_react64.createElement)(Caret)
@@ -64439,23 +65113,46 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
     shownPlace ? (0, import_react_dom13.createPortal)((0, import_react64.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu bt-im-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": label, style: shownPlace, "data-leaving": leaving || void 0 },
-      rooms ? (0, import_react64.createElement)("button", { type: "button", role: "menuitemradio", "aria-checked": !bot && !room2, onClick: () => pick2(null) }, (0, import_react64.createElement)("span", { className: "bt-menu-label" }, t("Not bound")), (0, import_react64.createElement)(Tick2, { on: !bot && !room2 })) : null,
-      rooms ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Bots")) : null,
-      roster.bots.map((entry) => (0, import_react64.createElement)(
-        "button",
-        { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === bot?.id, onClick: () => pick2({ botId: entry.id }) },
-        (0, import_react64.createElement)(BotAvatar, { bot: entry, size: 20, badge: false, live: false }),
-        (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
-        (0, import_react64.createElement)(Tick2, { on: entry.id === bot?.id })
-      )),
-      rooms && roster.rooms.length > 0 ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Group chats")) : null,
-      rooms ? roster.rooms.map((entry) => (0, import_react64.createElement)(
-        "button",
-        { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === room2?.id, onClick: () => pick2({ roomId: entry.id }) },
-        (0, import_react64.createElement)("span", { className: "bt-im-room" }, (0, import_react64.createElement)(ChatsIcon)),
-        (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
-        (0, import_react64.createElement)(Tick2, { on: entry.id === room2?.id })
-      )) : null
+      searchable ? (0, import_react64.createElement)("div", { className: "bt-model-search", role: "presentation" }, (0, import_react64.createElement)("input", {
+        ref: search,
+        type: "search",
+        className: "bt-input bt-model-search-input",
+        "aria-label": t("Search"),
+        placeholder: rooms ? t("Search") : t("Search Bots…"),
+        value: query,
+        autoComplete: "off",
+        spellCheck: false,
+        onChange: (event) => {
+          setQuery(event.target.value);
+          if (list.current) list.current.scrollTop = 0;
+        },
+        onKeyDown: (event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") stepMenuFocus(menu.current, event, event.currentTarget);
+        }
+      })) : null,
+      (0, import_react64.createElement)(
+        "div",
+        { ref: list, className: "bt-model-scroll" },
+        canUnbind ? (0, import_react64.createElement)("button", { type: "button", role: "menuitemradio", "aria-checked": !bot && !room2, onClick: () => pick2(null) }, (0, import_react64.createElement)("span", { className: "bt-menu-label" }, t("Not bound")), (0, import_react64.createElement)(Tick2, { on: !bot && !room2 })) : null,
+        rooms && visibleBots.length > 0 ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Bots")) : null,
+        visibleBots.map((entry) => (0, import_react64.createElement)(
+          "button",
+          { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === bot?.id, onClick: () => pick2({ botId: entry.id }) },
+          (0, import_react64.createElement)(BotAvatar, { bot: entry, size: 20, badge: false, live: false }),
+          (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
+          (0, import_react64.createElement)(Tick2, { on: entry.id === bot?.id })
+        )),
+        visibleRooms.length > 0 ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Group chats")) : null,
+        visibleRooms.map((entry) => (0, import_react64.createElement)(
+          "button",
+          { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === room2?.id, onClick: () => pick2({ roomId: entry.id }) },
+          (0, import_react64.createElement)("span", { className: "bt-im-room" }, (0, import_react64.createElement)(ChatsIcon)),
+          (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
+          (0, import_react64.createElement)(Tick2, { on: entry.id === room2?.id })
+        )),
+        !canUnbind && visibleBots.length + visibleRooms.length === 0 ? (0, import_react64.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matches")) : null
+      )
     ), document.body) : null
   );
 }
@@ -80635,6 +81332,7 @@ function ContextMenu({ menu, roster, actions, useWork, useSessions, leaving = fa
   const isMainBot = isMainOf(roster, menu.id);
   const isTile = roster.mainBotId === menu.id;
   const mainCount = (roster.mainBotIds ?? []).length;
+  const isPrivate = bot?.private === true;
   const deleteLabel = armedDelete ? t("Click again to delete") : room2 ? t("Delete group") : t("Delete");
   const groups = [
     [
@@ -80648,11 +81346,11 @@ function ContextMenu({ menu, roster, actions, useWork, useSessions, leaving = fa
       bot ? [t("Edit Bot"), GearIcon, () => actions.openSettings("bots", bot.id)] : null,
       room2 ? [t("Group settings"), GearIcon, () => actions.openSettings("groups", room2.id)] : null,
       room2 ? [t("Rename group"), PencilIcon, () => actions.renameBot(room2.id)] : null,
-      bot ? [t("Duplicate"), DuplicateIcon, async () => {
+      bot && !isPrivate ? [t("Duplicate"), DuplicateIcon, async () => {
         const copy2 = await actions.duplicateBot(bot.id);
         actions.openSession(copy2.id);
       }] : null,
-      bot && !isMainBot ? [t("Make Main Bot"), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
+      bot && !isMainBot && !isPrivate ? [t("Make Main Bot"), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
       bot && isMainBot && mainCount > 1 ? [t("Remove Main Bot role"), StarLineIcon, () => actions.setMain(bot.id, false)] : null
     ],
     [
@@ -81740,7 +82438,17 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
           "div",
           { key: "folder", className: "bt-drawer-model" },
           (0, import_react101.createElement)("div", { className: "bt-section-title" }, t("Working folder")),
-          (0, import_react101.createElement)(FolderMenu, { value: bot.workDir, actions, run: run2, wide: true, onPick: (workDir) => run2(actions.updateBot(bot.id, { workDir })) })
+          (0, import_react101.createElement)(WorkingFolders, {
+            workDir: bot.workDir,
+            extraDirs: bot.extraDirs ?? [],
+            multiple: bot.private !== true,
+            compact: true,
+            wide: true,
+            actions,
+            run: run2,
+            disabled: roster.readOnly === true,
+            onChange: (patch) => run2(actions.updateBot(bot.id, patch))
+          })
         ),
         roster.readOnly ? bot.instructions ? (0, import_react101.createElement)(About, { key: `about:${bot.id}`, text: bot.instructions }) : null : (0, import_react101.createElement)(About, {
           key: `about:${bot.id}`,

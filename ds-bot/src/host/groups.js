@@ -110,7 +110,7 @@ const noticeText = (line) => {
   if (line.reason === 'paused' && line.idle && (line.names ?? []).length === 0) return `Paused: Bots here posted ${line.limit} status updates with no new work, the last from ${line.from ?? 'a member'}. Waiting for the user to continue.`
   if (line.reason === 'paused' && line.idle && line.cause === 'cycle') return `Paused: ${[line.from, ...(line.names ?? [])].filter(Boolean).join(' and ')} formed a wait cycle. Waiting for the user.`
   if (line.reason === 'paused') return `Paused: Bots waited on the same unresolved step without measurable progress. Waiting for the user to continue or stop.`
-  if (line.reason === 'admin-passed') return `${(line.names ?? []).join(' and ') || 'The admin'} did not answer or call anyone; call a member with @Name.`
+  if (line.reason === 'admin-passed') return `${(line.names ?? []).join(' and ') || 'The admin'} did not answer or delegate to anyone. The user can address a member with @Name.`
   if (line.reason === 'folder') return `The group's folder ${line.path} is gone, so its members work in the team workspace; set the group's folder again in the group's settings.`
   if (line.reason === 'goal') return goalNotice(line)
   if (line.reason === 'failed') return `${(line.names ?? []).join(' and ')} stopped: its model call failed (${line.detail}). What it was doing here is not finished; the user can switch its model in its settings or ask it to go on.`
@@ -3533,6 +3533,9 @@ export function install(rt) {
     for (const list of ['nextStep', 'nextTurn']) {
       for (const message of agent?.inbox?.[list] ?? []) {
         if (message.source?.kind !== 'user') return lines
+        // API Runs bind to DSH's user/message event. Leave those prompts queued
+        // for their own turn instead of consuming them in an unrelated round.
+        if (typeof message.source.rpcId === 'string' && message.source.rpcId.startsWith('api:')) return lines
         const content = Array.isArray(message.content) ? message.content : []
         const text = textOf(content)
         if (text === '' || content.some(block => block?.type !== 'text') || text.includes('dsh-session:')) return lines
@@ -5660,23 +5663,51 @@ export function install(rt) {
     const room = rt.roomOf(roomId)
     const member = rt.botOf(botId)
     const sessionId = rt.own(room?.sessions, botId)
+    const childIds = sessionId !== undefined ? (rt.descendantSubagentIds?.(sessionId) ?? []) : []
     const turnRunning = sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined
-    const subRunning = sessionId !== undefined && rt.hasSubagents?.(sessionId) === true
+    const subRunning = sessionId !== undefined && (rt.hasSubagents?.(sessionId) === true || childIds.length > 0)
     const taskRunning = rt.hasRoomTasks?.(roomId, botId) === true
     const hasOpenWork = listActiveRoomWorks(roomId, { botId }).length > 0
-    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork)) return false
+    const jobsRunning = sessionId !== undefined && (
+      (rt.runningJobs?.(sessionId)?.length ?? 0) > 0
+      || childIds.some(childId => (rt.runningJobs?.(childId)?.length ?? 0) > 0)
+    )
+    const approvalsPending = sessionId !== undefined && (
+      rt.waitsForApproval?.(sessionId) === true
+      || childIds.some(childId => rt.waitsForApproval?.(childId) === true)
+    )
+    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending)) return false
     clearPresented(room.id, botId)
-    if (sessionId !== undefined) await rt.stopSubagents?.(sessionId)
-    if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
-    if (turnRunning && sessionId !== undefined) {
-      const agent = await rt.resolveAgent(sessionId)
-      const info = rt.live.get(sessionId)?.info
-      if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
-        writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+    let cancelError
+    if (sessionId !== undefined) {
+      // 1. Stop active parent and subagent turns first so no running turn can spawn
+      //    new jobs or approvals mid-cleanup, preserving #2725's ask_back handling.
+      if (turnRunning) {
+        try {
+          const agent = await rt.resolveAgent(sessionId)
+          const info = rt.live.get(sessionId)?.info
+          if (!wake && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+            writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
+          }
+          agent.cancel({ kind: 'user' })
+          if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
+        } catch (error) {
+          cancelError = error
+        }
       }
-      agent.cancel({ kind: 'user' })
-      if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
+      await rt.stopSubagents?.(sessionId)
+      // 2. Kill running background shell jobs, clean queued `tool-jobs` inbox notices,
+      //    and cancel pending approvals for the member's session lineage.
+      await rt.stopSessionJobs?.(sessionId, 'stopped in group')
+      rt.cancelApprovals?.(sessionId)
     }
+    if (taskRunning) await rt.stopMemberRoomTasks?.(roomId, botId, 'stopped in group')
+    if (sessionId !== undefined) {
+      // 3. Final sweep for any job/approval/tool-jobs notice that raced in across awaits.
+      await rt.stopSessionJobs?.(sessionId, 'stopped in group')
+      rt.cancelApprovals?.(sessionId)
+    }
+    if (cancelError !== undefined) throw cancelError
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
     if (wake) {

@@ -1842,7 +1842,7 @@ function RelayEvent({ reply, bot, room, sessionId, actions, latestPaused = false
   }
   if (reply.kind === 'admin-passed') {
     return h('div', { className: 'bt-event' },
-      t('{name} did not answer or call anyone; call a member with @Name', { name: bot.name }))
+      t('{name} did not answer or delegate to anyone. The user can address a member with @Name.', { name: bot.name }))
   }
   // Bots that went back and forth without progress. LEGACY: rounds from when groups
   // paused at a relay limit.

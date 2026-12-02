@@ -342,6 +342,49 @@ test('an oversized Telegram heading keeps legacy chunks with its inline code int
   ])
 })
 
+test('Markdown emphasis leaves Telegram link destinations intact', () => {
+  const module = 'https://example.invalid/pkg/__init__.py'
+  const pattern = 'https://example.invalid/*cache*/~~old~~/_key_'
+  const body = '**Open** [**Module**](' + module + ') then *compare* [pattern](' + pattern + ') with `read_file`.'
+  assert.deepEqual(chunkTelegram(body), [{
+    html: '<b>Open</b> <a href="' + module + '"><b>Module</b></a> then <i>compare</i> <a href="' + pattern + '">pattern</a> with <code>read_file</code>.',
+    text: 'Open Module (' + module + ') then compare pattern (' + pattern + ') with read_file.',
+  }])
+  assert.equal(toPlain('[' + module + '](' + module + ')'), module)
+})
+
+test('Telegram preserves adjacent link destinations with numeric emphasis markers', () => {
+  const report = 'https://example.invalid/report_2024_final.py'
+  const log = 'https://example.invalid/log__2024__01.txt'
+  const version = 'https://example.invalid/v*2*x'
+  const input = `[Report](${report}) [Log](${log}) [Version](${version})`
+  const text = `Report (${report}) Log (${log}) Version (${version})`
+  assert.deepEqual(chunkTelegram(input), [{
+    html: `<a href="${report}">Report</a> <a href="${log}">Log</a> <a href="${version}">Version</a>`,
+    text,
+  }])
+  assert.equal(toPlain(input), text)
+})
+
+test('Telegram preserves the destination of a link labelled by bracketed code', () => {
+  const destination = 'https://example.invalid/pkg/__init__.py?view=source&branch=dev'
+  const href = 'https://example.invalid/pkg/__init__.py?view=source&amp;branch=dev'
+  const input = '[`arr[0]`](' + destination + ')'
+  const text = `arr[0] (${destination})`
+  assert.deepEqual(chunkTelegram(input), [{ html: `<a href="${href}"><code>arr[0]</code></a>`, text }])
+  assert.deepEqual(chunkTelegram(`# ${input}`), [{ html: `<b><a href="${href}">arr[0]</a></b>`, text }])
+  assert.equal(toPlain(input), text)
+})
+
+test('literal separator text stays intact next to a Markdown link', () => {
+  const destination = 'https://example.invalid/monthly'
+  const label = 'Section\x01Overview'
+  const input = `**${label}** [Report](${destination})`
+  const text = `${label} Report (${destination})`
+  assert.equal(toPlain(input), text)
+  assert.equal(chunkTelegram(input)[0].text, text)
+})
+
 test('Markdown becomes plain text', () => {
   assert.equal(toPlain('**bold** `code` [site](https://a.b)'), 'bold code site (https://a.b)')
   assert.equal(toPlain('```\nlet x = 1\n```'), 'let x = 1')
