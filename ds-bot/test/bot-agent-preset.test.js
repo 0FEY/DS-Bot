@@ -246,6 +246,72 @@ test('with no usable standard, a compatible default is named for the new Session
   assert.equal(host.created.at(-1).agentPreset, 'research')
 })
 
+test('a missing registry default falls back to a real preset for implicit and stale standard picks', async (t) => {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.bots.chief.agentPreset = 'standard'
+  const host = start({ presets: [{ id: 'programming', name: 'Programming' }], team })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  host.headers.set('chief', 'standard')
+  await host.call('state')
+
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf('chief')), { id: 'programming', usable: true })
+  const sessionId = await host.rt.createSession('Chief work', { bot: host.rt.botOf('chief') })
+  assert.equal(host.headers.get(sessionId), 'programming')
+  const warnings = () => host.warnings.filter(line => line.includes('configured agent preset "standard"') && line.includes('use "programming" instead'))
+  assert.equal(warnings().length, 1)
+  await host.rt.createSession('Chief more work', { bot: host.rt.botOf('chief') })
+  assert.equal(warnings().length, 1, 'the fallback warning is not repeated for every Session')
+})
+
+test('a missing default falls back even when an old DSH cannot probe compatibility', async (t) => {
+  const host = start({ presets: [{ id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  host.presetService.acquireScope = undefined
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('a usable standard still wins over a PTC preset chosen as the registry default', async (t) => {
+  const host = start({ presets: [{ id: 'standard', name: 'Standard' }, { id: 'ops-ptc', name: 'OPS PTC' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'ops-ptc'
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'standard')
+})
+
+test('after a missing default the first usable non-PTC preset wins', async (t) => {
+  const host = start({ presets: [{ id: 'ops-ptc', name: 'OPS PTC' }, { id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('an empty or unusable registry names no preset instead of a missing standard', async (t) => {
+  for (const presets of [[], [{ id: 'standard', broken: 'missing service' }]]) {
+    const host = start({ presets })
+    t.after(host.stop)
+    host.presetService.defaultId = 'standard'
+    await host.call('state')
+    assert.equal(await host.rt.botPresetOf(host.rt.botOf('chief')), undefined)
+    const sessionId = await host.rt.createSession('Chief work', { bot: host.rt.botOf('chief') })
+    assert.equal(host.headers.get(sessionId), undefined)
+    assert.equal(host.created.at(-1).agentPreset, undefined)
+  }
+})
+
 test('an incompatible standard falls back for creation and clearing a saved pick', async (t) => {
   const host = start({ presets: [...ROSTER, { id: 'custom' }] })
   t.after(host.stop)
@@ -1035,29 +1101,29 @@ test('a forked task Session inherits opaque default-clear tracking', async (t) =
   assert.deepEqual(host.state().bots[writer.id].agentPresetDefaultPending, [writer.id])
 })
 
-test('presetProblem warns again after a broken preset recovers or changes', async (t) => {
+test('a broken saved preset falls back, warns once, and warns again after it recovers', async (t) => {
   const presets = [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }]
   const host = start({ presets })
   t.after(host.stop)
   await host.call('state')
   const writer = (await host.call('create-bot', { name: 'Writer', agentPreset: 'research' })).value
-  const problemWarnings = () => host.warnings.filter(line => line.includes('cannot run a Bot in this DeepSeek Harness'))
+  const fallbackWarnings = () => host.warnings.filter(line => line.includes('configured agent preset "research"'))
 
-  // Break the selected preset: warns once and deduplicates repeated checks.
+  // Break the selected preset: resolution falls back to standard and deduplicates repeated checks.
   presets[1].broken = 'missing mcp'
   await host.startTurn(writer.id)
-  await until(() => problemWarnings().length === 1)
+  await until(() => fallbackWarnings().length === 1)
+  assert.match(fallbackWarnings()[0], /use "standard" instead/)
   await host.startTurn(writer.id)
   await settle()
-  assert.equal(problemWarnings().length, 1)
+  assert.equal(fallbackWarnings().length, 1)
 
   // Recovering the preset clears the deduplication entry so a later breakage warns again.
   delete presets[1].broken
-  await host.startTurn(writer.id)
-  await settle()
-  assert.equal(host.chatOf(writer.id), writer.id)
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf(writer.id)), { id: 'research', usable: true })
 
   presets[1].broken = 'missing mcp again'
-  await host.startTurn(writer.id)
-  await until(() => problemWarnings().length === 2)
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf(writer.id)), { id: 'standard', usable: true })
+  assert.equal(fallbackWarnings().length, 2)
+  assert.match(fallbackWarnings()[1], /missing mcp again/)
 })
