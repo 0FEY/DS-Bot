@@ -17,6 +17,7 @@ import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { findMalformedToolHistory, isOrphanToolUseError } from '../src/host/parts.js'
 import {
+  deriveVisibleMessages,
   diagnoseV4Log,
   isCorruptSessionError,
   parseSessionLogBuffer,
@@ -65,6 +66,7 @@ async function bootRealBotRuntime(t, {
   retryPolicy,
   onTurn,
   onNote,
+  onCreate,
 } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-2841-')))
   const root = new Context()
@@ -182,6 +184,7 @@ async function bootRealBotRuntime(t, {
       return { records: slice.map(event => ({ event })), hasMore: filtered.length > slice.length }
     },
     create: async ({ cwd }) => {
+      if (onCreate) await onCreate({ attempt: partCounter + 1, cwd })
       const id = `part-${++partCounter}`
       const created = await agents.create({
         sessionId: id,
@@ -806,4 +809,372 @@ test('Layer 1 real-runtime contract (Group chat): orphan tool_use in group membe
   assert.equal(calls.filter(c => c.sessionId === 'grp-b1').length, 1, 'grp-b1 must not call provider again after corruption')
   assert.equal(noteCalls.length, 1)
   assert.ok(warnings.some(w => w.includes('malformed tool history')))
+})
+
+test('session-log-repair Class C (P1-1): migrates anchor through compaction/prune replacement so later compaction shadows synthetic tool/result without leaving orphan-tool-result', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-2841-p1-prune-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+
+  const header = { version: 4, id: 's-p1-prune-2841', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  const u1 = createUserMessage({ content: [{ type: 'text', text: 'Run two tools' }], source: { kind: 'user' } })
+  const a1 = createAssistantMessage({
+    content: [
+      { type: 'tool-call', id: 'call_A', name: 'inspect_status', arguments: '{"target":"a"}' },
+      { type: 'tool-call', id: 'call_B', name: 'inspect_status', arguments: '{"target":"b"}' },
+    ],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const toolResultA = {
+    id: 'tr-call-a',
+    role: 'tool',
+    toolCallId: 'call_A',
+    isError: false,
+    source: { kind: 'tool', callId: 'call_A' },
+    content: [{ type: 'text', text: 'Huge original output for call_A '.repeat(20) }],
+  }
+  const toolResultAPruned = {
+    id: 'tr-call-a',
+    role: 'tool',
+    toolCallId: 'call_A',
+    isError: false,
+    source: { kind: 'tool', callId: 'call_A' },
+    content: [{ type: 'text', text: '[pruned]' }],
+  }
+  const u2 = createUserMessage({ content: [{ type: 'text', text: 'Continue after prune' }], source: { kind: 'user' } })
+  const a2 = createAssistantMessage({
+    content: [{ type: 'text', text: 'Continued cleanly.' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+
+  const rawRows = [
+    // Turn 1: call_A completes (seq 5), call_B starts (seq 6) but has NO tool/result before step/end!
+    { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+    { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: a1, stream: [] } },
+    { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_A', name: 'inspect_status', arguments: '{"target":"a"}' } },
+    { seq: 5, type: 'tool/result', time: 1006, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: toolResultA } },
+    { seq: 6, type: 'tool/call', time: 1007, data: { turn: 1, step: 1, callId: 'call_B', name: 'inspect_status', arguments: '{"target":"b"}' } },
+    { seq: 7, type: 'step/end', time: 1008, data: { turn: 1, step: 1 } },
+    { seq: 8, type: 'turn/end', time: 1009, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    // Turn 2: compaction/prune + replacement tool/result rewrites the broken step's anchor (seq 5 -> seq 11)!
+    { seq: 9, type: 'turn/start', time: 1010, data: { turn: 2 } },
+    { seq: 10, type: 'compaction/prune', time: 1011, data: { shadowedRange: { start: 5, end: 5 }, shadowedSeqs: [5], shadowedTokenCount: 80 } },
+    { seq: 11, type: 'tool/result', time: 1012, surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 }, sourceEventSeqs: [5], data: { turn: 1, step: 1, message: toolResultAPruned } },
+    { seq: 12, type: 'step/start', time: 1013, data: { turn: 2, step: 1 } },
+    { seq: 13, type: 'user/message', time: 1014, surfaceOp: 'append', data: u2 },
+    { seq: 14, type: 'assistant/message', time: 1015, surfaceOp: 'append', data: { turn: 2, step: 1, message: a2, stream: [] } },
+    { seq: 15, type: 'step/end', time: 1016, data: { turn: 2, step: 1 } },
+    { seq: 16, type: 'turn/end', time: 1017, data: { turn: 2, reason: { kind: 'completed' } } },
+    // Later compaction shadows [2, 3, 11] — referencing the prune-replacement seq 11 instead of original seq 5!
+    { seq: 17, type: 'compaction/start', time: 1018, data: { compactionId: 'cmp-prune-1', turn: null } },
+    {
+      seq: 18,
+      type: 'compaction/summary',
+      time: 1019,
+      data: {
+        compactionId: 'cmp-prune-1',
+        summary: [{ type: 'text', text: 'Summary of pruned turn 1' }],
+        shadowedRange: { start: 2, end: 11 },
+        shadowedSeqs: [2, 3, 11],
+        shadowedTokenCount: 120,
+        provider: 'mock',
+        model: 'm',
+      },
+    },
+    {
+      seq: 19,
+      type: 'user/message',
+      time: 1020,
+      surfaceOp: { op: 'replace', startSeq: 2, endSeq: 11 },
+      sourceEventSeqs: [2, 3, 11],
+      data: createUserMessage({
+        content: [{ type: 'text', text: 'Summary of pruned turn 1' }],
+        source: { kind: 'compact-checkpoint', compactionId: 'cmp-prune-1' },
+      }),
+    },
+    { seq: 20, type: 'compaction/end', time: 1021, data: { compactionId: 'cmp-prune-1', turn: null } },
+  ]
+
+  const logPath = join(home, 'session.v4.jsonl.zstd')
+  writeV4ZstdLog(logPath, header, rawRows)
+
+  const parsed = parseSessionLogBuffer(readFileSync(logPath))
+  const plan = planSessionLogRepair(parsed.header, parsed.events)
+  assert.equal(plan.status, 'repairable', `expected repairable, got: ${JSON.stringify(plan)}`)
+  assert.equal(plan.strategy, 'close-unresolved-tool-calls')
+  assert.equal(plan.repairedUnresolvedToolCalls, 1)
+  assert.equal(diagnoseV4Log(parsed.header, plan.events).valid, true)
+  const visible = deriveVisibleMessages(plan.events)
+  assert.equal(findMalformedToolHistory(visible), undefined, `derived visible messages must have zero malformed tool history, got: ${JSON.stringify(findMalformedToolHistory(visible))}`)
+  assert.equal(visible.some(m => m?.role === 'tool'), false, 'synthetic tool/result must be shadowed by the later compaction')
+
+  const repairedPath = join(home, 'repaired-p1.v4.jsonl.zstd')
+  const repaired = repairSessionDetailed(logPath, repairedPath)
+  assert.equal(repaired.repaired, true)
+  assert.equal(checkSessionLog(repairedPath).valid, true)
+
+  // Cold-resume in a real DSH runtime to verify full strict restore + message derivation.
+  const storageRoot = join(home, 'sessions')
+  mkdirSync(storageRoot, { recursive: true })
+  const seedRoot = new Context()
+  await mountAgentLoopTestDependencies(seedRoot)
+  await applyJsonlPersistence(seedRoot, { root: storageRoot })
+  await mountAgentLoopTestHarness(seedRoot)
+  const { agents: seedAgents } = await new Promise(resolve => seedRoot.inject(['agents'], resolve))
+  const { agent: seeded } = await seedAgents.create({
+    sessionId: SessionId('s-p1-prune-2841'),
+    agentOptions: { provider: 'mock', model: 'm' },
+    meta: { cwd: home },
+  })
+  await seedRoot.sessions.flush(seeded.session)
+  const { location } = await seedRoot.sessionPersistence.stat(SessionId('s-p1-prune-2841'))
+  await seedRoot.fiber.dispose()
+  writeFileSync(location.path, readFileSync(repairedPath))
+
+  const coldRoot = new Context()
+  t.after(() => coldRoot.fiber.dispose())
+  await mountAgentLoopTestDependencies(coldRoot)
+  await applyJsonlPersistence(coldRoot, { root: storageRoot })
+  await mountAgentLoopTestHarness(coldRoot)
+  const { agents: coldAgents } = await new Promise(resolve => coldRoot.inject(['agents'], resolve))
+  const { agent: resumed } = await coldAgents.resume({
+    resumeSessionId: SessionId('s-p1-prune-2841'),
+    agentOptions: { provider: 'mock', model: 'm' },
+  })
+  assert.equal(findMalformedToolHistory(resumed.session.deriveMessages()), undefined)
+})
+
+test('session-log-repair Class C defense-in-depth (P1-1): refuses to emit a pairing-broken log when derived visible messages still have malformed tool pairing', () => {
+  const header = { type: 'session', version: 4, id: 's-p1-defense', createdAt: 1000, isSeeded: false, delegationDepth: 0 }
+  const u1 = createUserMessage({ content: [{ type: 'text', text: 'Run two tools' }], source: { kind: 'user' } })
+  const a1 = createAssistantMessage({
+    content: [
+      { type: 'tool-call', id: 'call_A', name: 'inspect_status', arguments: '{"target":"a"}' },
+      { type: 'tool-call', id: 'call_B', name: 'inspect_status', arguments: '{"target":"b"}' },
+    ],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const toolResultA = {
+    id: 'tr-a',
+    role: 'tool',
+    toolCallId: 'call_A',
+    isError: false,
+    source: { kind: 'tool', callId: 'call_A' },
+    content: [{ type: 'text', text: 'ok' }],
+  }
+
+  // Compaction shadows ONLY [2, 3] (the assistant/message), leaving seq 5 (tool/result call_A)
+  // and the synthesized call_B stranded on the surface as orphan-tool-results even though
+  // structural v4 rules alone would accept the compaction span.
+  const events = [
+    { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+    { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: a1, stream: [] } },
+    { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_A', name: 'inspect_status', arguments: '{"target":"a"}' } },
+    { seq: 5, type: 'tool/result', time: 1006, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: toolResultA } },
+    { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+    { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    { seq: 8, type: 'compaction/start', time: 1009, data: { compactionId: 'cmp-bad', turn: null } },
+    {
+      seq: 9,
+      type: 'compaction/summary',
+      time: 1010,
+      data: {
+        compactionId: 'cmp-bad',
+        summary: [{ type: 'text', text: 'Bad partial compaction' }],
+        shadowedRange: { start: 2, end: 3 },
+        shadowedSeqs: [2, 3],
+        shadowedTokenCount: 50,
+        provider: 'mock',
+        model: 'm',
+      },
+    },
+    {
+      seq: 10,
+      type: 'user/message',
+      time: 1011,
+      surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 },
+      sourceEventSeqs: [2, 3],
+      data: createUserMessage({
+        content: [{ type: 'text', text: 'Bad partial compaction' }],
+        source: { kind: 'compact-checkpoint', compactionId: 'cmp-bad' },
+      }),
+    },
+    { seq: 11, type: 'compaction/end', time: 1012, data: { compactionId: 'cmp-bad', turn: null } },
+  ]
+
+  const plan = planSessionLogRepair(header, events)
+  assert.equal(plan.status, 'unrepairable')
+  assert.match(plan.reason ?? '', /malformed tool pairing.*orphan-tool-result/)
+})
+
+test('Layer 2 concurrent switch (P2-1): orphan tool_use 400 while a switch is already in flight marks entry.switched and avoids spurious turnFailure', async (t) => {
+  let switchCreated
+  const switchInFlight = new Promise((resolve) => {
+    switchCreated = resolve
+  })
+  let releaseCreate
+  const createGate = new Promise((resolve) => {
+    releaseCreate = resolve
+  })
+  let gatedOnce = false
+
+  const { root, rt, agents, dmAgent, home } = await bootRealBotRuntime(t, {
+    onCreate: async () => {
+      if (!gatedOnce) {
+        gatedOnce = true
+        switchCreated()
+        await createGate
+      }
+    },
+    onTurn: async (index) => {
+      if (index === 1) return { text: 'Initial warm-up reply.' }
+      return { text: 'Resumed cleanly on switched part!' }
+    },
+  })
+
+  // Warm up dm-b1 cleanly so it has a route header and is idle.
+  dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Warm up' }], source: { kind: 'user' } }))
+  await dmAgent.whenIdle()
+
+  // Start an in-flight folder switch (without resume/toolHistoryRepair) and pause it before job.moved.
+  const bot = rt.botOf('b1')
+  const nextWorkDir = join(home, 'next-folder')
+  mkdirSync(nextWorkDir, { recursive: true })
+  bot.workDir = nextWorkDir
+  const folderSwitch = rt.followFolder({ botId: 'b1' })
+  await switchInFlight
+  assert.equal(rt.isSwitchingPart('dm-b1'), true, 'concurrent switch must be in flight before 400 arrives')
+
+  // Simulate an orphan tool_use 400 arriving while switches.has('dm-b1') is already true and entry.switched is false.
+  const entry = rt.liveOf('dm-b1')
+  entry.switched = false
+  const orphanFailure = {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '400 INVALID_REQUEST: messages.5.1: tool_use ids were found without tool_result blocks immediately after: call_concurrent',
+  }
+  try {
+    const decision = await root.waterfall('agent/request-error', { agent: dmAgent, failure: orphanFailure }, () => undefined)
+    assert.equal(decision, undefined, 'must short-circuit without retrying when a switch is already in flight')
+    assert.equal(entry.switched, true, 'must mark entry.switched = true so turns.js suppresses spurious turnFailure')
+
+    const [activeJob] = [...rt.switchJobs()]
+    assert.ok(activeJob, 'active switch job must exist')
+    assert.equal(activeJob.resume, true, 'active switch job must promote to resume')
+    assert.equal(activeJob.toolHistoryRepair, true, 'active switch job must promote to toolHistoryRepair')
+    assert.equal(activeJob.hard, true, 'active switch job must promote to hard')
+  } finally {
+    releaseCreate()
+  }
+  await folderSwitch
+
+  const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
+  assert.equal(rotated, true)
+  const freshId = rt.chatOf('b1')
+  const freshAgent = agents.get(freshId)
+  assert.ok(freshAgent)
+
+  const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
+    m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Resumed cleanly on switched part!')),
+  ), 5_000)
+  assert.equal(answered, true, 'in-flight switch must promote to resume and answer on fresh part')
+  await freshAgent.whenIdle()
+
+  assert.equal(bot.failures?.['dm-b1'], undefined, 'must not surface spurious turnFailure on dm-b1 during concurrent switch')
+  assert.equal(bot.blocked, undefined, 'bot must not be marked blocked by switched error turn')
+})
+
+test('P2-2 rollback non-arming: a failed tool-history recovery switch that rolls back does NOT arm toolHistoryRecovered on the old part', async (t) => {
+  let createAttempts = 0
+  const { rt, agents, dmAgent } = await bootRealBotRuntime(t, {
+    onCreate: async () => {
+      createAttempts += 1
+      if (createAttempts === 1) throw new Error('transient sessionController.create failure')
+    },
+    onTurn: (_index, req) => {
+      if (req.logicalSessionId === 'dm-b1') {
+        return {
+          error: {
+            code: 'INVALID_REQUEST',
+            status: 400,
+            message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_rollback',
+          },
+        }
+      }
+      return { text: 'Recovered after rollback!' }
+    },
+  })
+
+  dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Trigger recovery with transient rollback' }], source: { kind: 'user' } }))
+  const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
+  assert.equal(rotated, true, 'old part must NOT stay locked out after rollback; retry must succeed onto a fresh part')
+  assert.ok(createAttempts >= 2, `expected at least 2 create attempts (1 rollback + 1 success), got ${createAttempts}`)
+
+  const freshId = rt.chatOf('b1')
+  const freshAgent = agents.get(freshId)
+  const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
+    m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered after rollback!')),
+  ), 5_000)
+  assert.equal(answered, true)
+  await freshAgent.whenIdle()
+})
+
+test('P2-2 user-input clearing: new human user input clears toolHistoryRecovered and re-arms one clean recovery attempt', async (t) => {
+  let failFreshFirstTurn = true
+  const { rt, agents, dmAgent, calls } = await bootRealBotRuntime(t, {
+    onTurn: (_index, req) => {
+      if (req.logicalSessionId === 'dm-b1') {
+        return {
+          error: {
+            code: 'INVALID_REQUEST',
+            status: 400,
+            message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_initial',
+          },
+        }
+      }
+      if (req.logicalSessionId === 'part-1') {
+        if (failFreshFirstTurn) {
+          return {
+            error: {
+              code: 'INVALID_REQUEST',
+              status: 400,
+              message: '400 INVALID_REQUEST: messages.4.1: tool_use ids were found without tool_result blocks immediately after: call_still_broken',
+            },
+          }
+        }
+        return {
+          error: {
+            code: 'INVALID_REQUEST',
+            status: 400,
+            message: '400 INVALID_REQUEST: messages.5.1: tool_use ids were found without tool_result blocks immediately after: call_new_turn',
+          },
+        }
+      }
+      return { text: 'Recovered on part-2 after new human input!' }
+    },
+  })
+
+  // Turn 1: dm-b1 rotates to part-1, then part-1 fails once and stops (bounded to 1 recovery per turn).
+  dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'First human prompt' }], source: { kind: 'user' } }))
+  assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-1', 5_000), true)
+  const part1 = agents.get('part-1')
+  assert.equal(await waitFor(() => part1.session.snapshotEvents().some(
+    e => e.type === 'turn/end' && e.data?.reason?.kind === 'error',
+  ), 5_000), true)
+  await part1.whenIdle()
+  assert.equal(rt.chatOf('b1'), 'part-1', 'must stop at part-1 on the same turn')
+
+  // Turn 2: human sends a brand-new message -> clears toolHistoryRecovered and re-arms 1 recovery attempt!
+  failFreshFirstTurn = false
+  part1.followup(createUserMessage({ content: [{ type: 'text', text: 'Fresh human follow-up' }], source: { kind: 'user' } }))
+  assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-2', 5_000), true, 'new human input must re-arm recovery and rotate to part-2')
+  const part2 = agents.get('part-2')
+  assert.equal(await waitFor(() => part2.session.deriveMessages().some(
+    m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered on part-2 after new human input!')),
+  ), 5_000), true)
+  await part2.whenIdle()
+  assert.equal(calls.filter(c => c.sessionId === 'part-2').length, 1)
 })

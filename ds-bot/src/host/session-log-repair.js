@@ -977,6 +977,110 @@ export function deriveVisibleMessages(events) {
   return surface.map(seq => messages.get(seq))
 }
 
+/**
+ * Pure read-only check of derived session messages for malformed tool-call/tool-result
+ * pairing. Returns `undefined` for healthy histories (zero mutation, zero Prompt Cache
+ * impact), or a descriptor when a historical assistant tool-call lacks immediately
+ * following matching tool results (or vice versa).
+ */
+export function findMalformedToolHistory(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return undefined
+  let pending = null
+  let pendingIndex = -1
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i]
+    if (message === null || typeof message !== 'object') continue
+    const role = message.role
+    const content = Array.isArray(message.content) ? message.content : []
+    if (role === 'assistant') {
+      if (pending !== null && pending.size > 0) {
+        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+      }
+      const calls = content.filter(block => block !== null && typeof block === 'object'
+        && (block.type === 'tool-call' || block.type === 'tool_use'))
+      if (calls.length > 0) {
+        const ids = new Set()
+        for (const call of calls) {
+          if (typeof call.id !== 'string' || call.id.trim() === '') {
+            return { kind: 'invalid-tool-call-id', messageIndex: i, callIds: [] }
+          }
+          if (ids.has(call.id)) {
+            return { kind: 'duplicate-tool-call-id', messageIndex: i, callIds: [call.id] }
+          }
+          ids.add(call.id)
+        }
+        pending = ids
+        pendingIndex = i
+      } else {
+        pending = null
+        pendingIndex = -1
+      }
+      continue
+    }
+    if (role === 'tool') {
+      const callId = typeof message.toolCallId === 'string' && message.toolCallId !== ''
+        ? message.toolCallId
+        : typeof message.source?.callId === 'string' && message.source.callId !== ''
+          ? message.source.callId
+          : undefined
+      if (callId === undefined) {
+        if (pending !== null && pending.size > 0) {
+          return { kind: 'orphan-tool-result', messageIndex: i, callIds: [] }
+        }
+        continue
+      }
+      if (pending === null || pending.size === 0 || !pending.has(callId)) {
+        return { kind: 'orphan-tool-result', messageIndex: i, callIds: [callId] }
+      }
+      pending.delete(callId)
+      if (pending.size === 0) {
+        pending = null
+        pendingIndex = -1
+      }
+      continue
+    }
+    if (role === 'user') {
+      const resultBlocks = content.filter(block => block !== null && typeof block === 'object'
+        && (block.type === 'tool-result' || block.type === 'tool_result'))
+      if (resultBlocks.length > 0) {
+        for (const block of resultBlocks) {
+          const callId = typeof block.toolCallId === 'string' && block.toolCallId !== ''
+            ? block.toolCallId
+            : typeof block.tool_use_id === 'string' && block.tool_use_id !== ''
+              ? block.tool_use_id
+              : undefined
+          if (pending === null || pending.size === 0 || callId === undefined || !pending.has(callId)) {
+            return { kind: 'orphan-tool-result', messageIndex: i, callIds: callId !== undefined ? [callId] : [] }
+          }
+          pending.delete(callId)
+        }
+        if (pending !== null && pending.size === 0) {
+          pending = null
+          pendingIndex = -1
+        } else if (pending !== null && pending.size > 0 && resultBlocks.length < content.length) {
+          return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+        }
+        continue
+      }
+      if (pending !== null && pending.size > 0) {
+        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+      }
+      continue
+    }
+    if ((role === 'system' || role === 'developer') && pending !== null && pending.size > 0) {
+      const hasContent = content.some(block => block !== null && typeof block === 'object'
+        && (block.type !== 'text' || (typeof block.text === 'string' && block.text.length > 0)))
+      if (hasContent) {
+        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+      }
+    }
+  }
+  if (pending !== null && pending.size > 0) {
+    return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+  }
+  return undefined
+}
+
 function structuralReferencedSeqs(event) {
   const refs = []
   if (Array.isArray(event.sourceEventSeqs)) {
@@ -1500,17 +1604,40 @@ function applyCloseUnresolvedToolCalls(events) {
 
   let turn = null
   let step = null
+  let stepAssistantSeq
   let lastStepSurfaceSeq
+  const origSurface = []
   const pendingTools = new Map()
+  // Maps current original-surface anchor seq -> { seqs: placeholderSeq[], assistantSeq }
+  // for synthetic tool/result rows sitting immediately after that anchor on the repaired surface.
   const insertedAfterAnchor = new Map()
   const out = []
   let repairedUnresolvedToolCalls = 0
 
+  const expandCompactionSeqs = (list, includeTrailing) => {
+    if (!Array.isArray(list)) return list
+    let changed = false
+    const expanded = []
+    for (let idx = 0; idx < list.length; idx += 1) {
+      const seq = list[idx]
+      expanded.push(seq)
+      const entry = insertedAfterAnchor.get(seq)
+      if (entry !== undefined && (idx < list.length - 1 || includeTrailing(entry))) {
+        expanded.push(...entry.seqs)
+        changed = true
+      }
+    }
+    return changed ? expanded : list
+  }
+
   for (const ev of events) {
     const data = isPlainObject(ev.data) ? ev.data : {}
+    let next = ev
+
     if (ev.type === 'turn/start') {
       turn = data.turn ?? null
       step = null
+      stepAssistantSeq = undefined
       lastStepSurfaceSeq = undefined
       pendingTools.clear()
       out.push(ev)
@@ -1519,6 +1646,7 @@ function applyCloseUnresolvedToolCalls(events) {
     if (ev.type === 'turn/end') {
       turn = null
       step = null
+      stepAssistantSeq = undefined
       lastStepSurfaceSeq = undefined
       pendingTools.clear()
       out.push(ev)
@@ -1526,21 +1654,9 @@ function applyCloseUnresolvedToolCalls(events) {
     }
     if (ev.type === 'step/start') {
       step = data.step ?? null
+      stepAssistantSeq = undefined
       lastStepSurfaceSeq = undefined
       pendingTools.clear()
-      out.push(ev)
-      continue
-    }
-    if (ev.type === 'assistant/message') {
-      if (turn !== null && step !== null && data.turn === turn && data.step === step) {
-        const content = isPlainObject(data.message) && Array.isArray(data.message.content) ? data.message.content : []
-        for (const block of content) {
-          if (isPlainObject(block) && block.type === 'tool-call' && typeof block.id === 'string' && block.id.length > 0) {
-            pendingTools.set(block.id, { turn, step, started: false, callSeq: undefined })
-          }
-        }
-        if (ev.surfaceOp === 'append') lastStepSurfaceSeq = ev.seq
-      }
       out.push(ev)
       continue
     }
@@ -1551,15 +1667,6 @@ function applyCloseUnresolvedToolCalls(events) {
           pending.started = true
           pending.callSeq = ev.seq
         }
-      }
-      out.push(ev)
-      continue
-    }
-    if (ev.type === 'tool/result') {
-      if (ev.surfaceOp === 'append' && turn !== null && step !== null && data.turn === turn && data.step === step) {
-        const callId = isPlainObject(data.message) ? data.message.toolCallId : undefined
-        if (typeof callId === 'string') pendingTools.delete(callId)
-        lastStepSurfaceSeq = ev.seq
       }
       out.push(ev)
       continue
@@ -1597,61 +1704,130 @@ function applyCloseUnresolvedToolCalls(events) {
           repairedUnresolvedToolCalls += 1
         }
         if (lastStepSurfaceSeq !== undefined && syntheticSeqs.length > 0) {
-          insertedAfterAnchor.set(lastStepSurfaceSeq, syntheticSeqs)
+          const existing = insertedAfterAnchor.get(lastStepSurfaceSeq)
+          if (existing !== undefined) {
+            existing.seqs.push(...syntheticSeqs)
+          } else {
+            insertedAfterAnchor.set(lastStepSurfaceSeq, { seqs: syntheticSeqs, assistantSeq: stepAssistantSeq })
+          }
         }
         pendingTools.clear()
       }
       step = null
+      stepAssistantSeq = undefined
       lastStepSurfaceSeq = undefined
       out.push(ev)
       continue
     }
 
-    let next = ev
-    if (insertedAfterAnchor.size > 0) {
-      const expandList = (list) => {
-        if (!Array.isArray(list)) return list
-        let changed = false
-        const expanded = []
-        for (const seq of list) {
-          expanded.push(seq)
-          const extras = insertedAfterAnchor.get(seq)
-          if (extras !== undefined) {
-            expanded.push(...extras)
-            changed = true
+    if (ev.type === 'assistant/message') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step) {
+        const content = isPlainObject(data.message) && Array.isArray(data.message.content) ? data.message.content : []
+        for (const block of content) {
+          if (isPlainObject(block) && block.type === 'tool-call' && typeof block.id === 'string' && block.id.length > 0) {
+            pendingTools.set(block.id, { turn, step, started: false, callSeq: undefined })
           }
         }
-        return changed ? expanded : list
+        if (ev.surfaceOp === 'append') {
+          stepAssistantSeq = ev.seq
+          lastStepSurfaceSeq = ev.seq
+        }
       }
-      if ((ev.type === 'compaction/summary' || ev.type === 'compaction/prune') && Array.isArray(data.shadowedSeqs)) {
-        const expandedSeqs = expandList(data.shadowedSeqs)
-        if (expandedSeqs !== data.shadowedSeqs) {
-          next = {
-            ...ev,
-            data: {
-              ...data,
-              shadowedSeqs: expandedSeqs,
-              ...(isPlainObject(data.shadowedRange)
-                ? { shadowedRange: { ...data.shadowedRange, start: expandedSeqs[0], end: expandedSeqs[expandedSeqs.length - 1] } }
-                : {}),
-            },
-          }
-        }
-      } else if (ev.type === 'user/message' && isPlainObject(ev.surfaceOp) && ev.surfaceOp.op === 'replace'
-        && data.source?.kind === 'compact-checkpoint' && Array.isArray(ev.sourceEventSeqs)) {
-        const expandedSources = expandList(ev.sourceEventSeqs)
-        if (expandedSources !== ev.sourceEventSeqs) {
-          const endExtras = insertedAfterAnchor.get(ev.surfaceOp.endSeq)
-          next = {
-            ...ev,
-            surfaceOp: endExtras !== undefined
-              ? { ...ev.surfaceOp, endSeq: endExtras[endExtras.length - 1] }
-              : ev.surfaceOp,
-            sourceEventSeqs: expandedSources,
-          }
+    } else if (ev.type === 'tool/result') {
+      if (ev.surfaceOp === 'append' && turn !== null && step !== null && data.turn === turn && data.step === step) {
+        const callId = isPlainObject(data.message) ? data.message.toolCallId : undefined
+        if (typeof callId === 'string') pendingTools.delete(callId)
+        lastStepSurfaceSeq = ev.seq
+      }
+    } else if (insertedAfterAnchor.size > 0
+      && (ev.type === 'compaction/summary' || ev.type === 'compaction/prune')
+      && Array.isArray(data.shadowedSeqs)) {
+      const isSummary = ev.type === 'compaction/summary'
+      const expandedSeqs = expandCompactionSeqs(
+        data.shadowedSeqs,
+        entry => isSummary || (entry.assistantSeq !== undefined && data.shadowedSeqs.includes(entry.assistantSeq)),
+      )
+      if (expandedSeqs !== data.shadowedSeqs) {
+        next = {
+          ...ev,
+          data: {
+            ...data,
+            shadowedSeqs: expandedSeqs,
+            ...(isPlainObject(data.shadowedRange)
+              ? { shadowedRange: { ...data.shadowedRange, start: expandedSeqs[0], end: expandedSeqs[expandedSeqs.length - 1] } }
+              : {}),
+          },
         }
       }
     }
+
+    // Track original surface membership and migrate/consume synthetic anchors across
+    // any surface replacement (including compaction/prune tool/result replacements and
+    // compact-checkpoint range replacements).
+    if (SURFACE_TYPES.has(ev.type)) {
+      if (ev.surfaceOp === 'append') {
+        origSurface.push(ev.seq)
+      } else if (isPlainObject(ev.surfaceOp) && ev.surfaceOp.op === 'replace') {
+        const first = origSurface.indexOf(ev.surfaceOp.startSeq)
+        const last = origSurface.indexOf(ev.surfaceOp.endSeq)
+        if (first >= 0 && last >= first) {
+          const removedOrig = origSurface.slice(first, last + 1)
+          if (stepAssistantSeq !== undefined && removedOrig.includes(stepAssistantSeq)) stepAssistantSeq = ev.seq
+          if (lastStepSurfaceSeq !== undefined && removedOrig.includes(lastStepSurfaceSeq)) lastStepSurfaceSeq = ev.seq
+
+          if (insertedAfterAnchor.size > 0) {
+            const endSeq = removedOrig[removedOrig.length - 1]
+            const endEntry = insertedAfterAnchor.get(endSeq)
+            const isCompactCheckpoint = ev.type === 'user/message' && data.source?.kind === 'compact-checkpoint'
+            const consumedAnchors = new Set()
+            for (let idx = 0; idx < removedOrig.length - 1; idx += 1) {
+              if (insertedAfterAnchor.has(removedOrig[idx])) consumedAnchors.add(removedOrig[idx])
+            }
+            if (endEntry !== undefined && (isCompactCheckpoint
+              || (endEntry.assistantSeq !== undefined && removedOrig.includes(endEntry.assistantSeq)))) {
+              consumedAnchors.add(endSeq)
+            }
+
+            if (consumedAnchors.size > 0) {
+              let nextSources = ev.sourceEventSeqs
+              if (Array.isArray(ev.sourceEventSeqs)) {
+                let changed = false
+                const expanded = []
+                for (const seq of ev.sourceEventSeqs) {
+                  expanded.push(seq)
+                  if (consumedAnchors.has(seq)) {
+                    expanded.push(...insertedAfterAnchor.get(seq).seqs)
+                    changed = true
+                  }
+                }
+                if (changed) nextSources = expanded
+              }
+              const nextSurfaceOp = consumedAnchors.has(endSeq)
+                ? { ...ev.surfaceOp, endSeq: endEntry.seqs[endEntry.seqs.length - 1] }
+                : ev.surfaceOp
+              if (nextSources !== ev.sourceEventSeqs || nextSurfaceOp !== ev.surfaceOp) {
+                next = {
+                  ...next,
+                  surfaceOp: nextSurfaceOp,
+                  ...(nextSources !== undefined ? { sourceEventSeqs: nextSources } : {}),
+                }
+              }
+              for (const seq of consumedAnchors) insertedAfterAnchor.delete(seq)
+            }
+            if (endEntry !== undefined && !consumedAnchors.has(endSeq)) {
+              // The replacement rewrote the anchor node itself (e.g. compaction/prune
+              // replacing a tool/result) without shadowing the trailing synthetic
+              // tool/result rows; migrate the anchor key to the replacement seq.
+              insertedAfterAnchor.delete(endSeq)
+              insertedAfterAnchor.set(ev.seq, endEntry)
+            }
+          }
+
+          origSurface.splice(first, removedOrig.length, ev.seq)
+        }
+      }
+    }
+
     out.push(next)
   }
 
@@ -1857,6 +2033,26 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
       }
       const afterCloseCheck = diagnoseV4Log(header, finalEvents)
       if (afterCloseCheck.valid) {
+        let repairedMessages
+        try {
+          repairedMessages = deriveVisibleMessages(finalEvents)
+        } catch (error) {
+          return {
+            status: 'unrepairable',
+            repaired: false,
+            violations: initial.violations,
+            reason: `repaired messages could not be derived: ${error?.message ?? error}`,
+          }
+        }
+        const malformed = findMalformedToolHistory(repairedMessages)
+        if (malformed !== undefined) {
+          return {
+            status: 'unrepairable',
+            repaired: false,
+            violations: initial.violations,
+            reason: `repaired visible message history has malformed tool pairing (${malformed.kind} at message ${malformed.messageIndex}${malformed.callIds.length > 0 ? `: ${malformed.callIds.join(', ')}` : ''})`,
+          }
+        }
         const strategy = dropped.droppedCount > 0
           ? 'drop-orphans-and-close-unresolved-tool-calls'
           : movedCount > 0

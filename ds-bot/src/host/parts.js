@@ -35,7 +35,10 @@ import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { isMissingSessionError, ownChatSessions, pushThreadPart, successorOfMovedPart, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
+import { findMalformedToolHistory } from './session-log-repair.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
+
+export { findMalformedToolHistory }
 
 // An ask_user card as the user saw it. The user's reply is often just an option label,
 // which means nothing without the card. Arguments the tool would refuse (no question,
@@ -420,108 +423,6 @@ export function isOrphanToolUseError(error) {
     current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
   }
   return false
-}
-
-// Pure read-only check of derived session messages at a closed step boundary
-// (`agent/pre-step`). Returns `undefined` for healthy histories (zero mutation,
-// zero Prompt Cache impact), or a descriptor when a historical assistant tool-call
-// lacks immediately following matching tool results (or vice versa).
-export function findMalformedToolHistory(messages) {
-  if (!Array.isArray(messages) || messages.length === 0) return undefined
-  let pending = null
-  let pendingIndex = -1
-  for (let i = 0; i < messages.length; i += 1) {
-    const message = messages[i]
-    if (message === null || typeof message !== 'object') continue
-    const role = message.role
-    const content = Array.isArray(message.content) ? message.content : []
-    if (role === 'assistant') {
-      if (pending !== null && pending.size > 0) {
-        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
-      }
-      const calls = content.filter(block => block !== null && typeof block === 'object'
-        && (block.type === 'tool-call' || block.type === 'tool_use'))
-      if (calls.length > 0) {
-        const ids = new Set()
-        for (const call of calls) {
-          if (typeof call.id !== 'string' || call.id.trim() === '') {
-            return { kind: 'invalid-tool-call-id', messageIndex: i, callIds: [] }
-          }
-          if (ids.has(call.id)) {
-            return { kind: 'duplicate-tool-call-id', messageIndex: i, callIds: [call.id] }
-          }
-          ids.add(call.id)
-        }
-        pending = ids
-        pendingIndex = i
-      } else {
-        pending = null
-        pendingIndex = -1
-      }
-      continue
-    }
-    if (role === 'tool') {
-      const callId = typeof message.toolCallId === 'string' && message.toolCallId !== ''
-        ? message.toolCallId
-        : typeof message.source?.callId === 'string' && message.source.callId !== ''
-          ? message.source.callId
-          : undefined
-      if (callId === undefined) {
-        if (pending !== null && pending.size > 0) {
-          return { kind: 'orphan-tool-result', messageIndex: i, callIds: [] }
-        }
-        continue
-      }
-      if (pending === null || pending.size === 0 || !pending.has(callId)) {
-        return { kind: 'orphan-tool-result', messageIndex: i, callIds: [callId] }
-      }
-      pending.delete(callId)
-      if (pending.size === 0) {
-        pending = null
-        pendingIndex = -1
-      }
-      continue
-    }
-    if (role === 'user') {
-      const resultBlocks = content.filter(block => block !== null && typeof block === 'object'
-        && (block.type === 'tool-result' || block.type === 'tool_result'))
-      if (resultBlocks.length > 0) {
-        for (const block of resultBlocks) {
-          const callId = typeof block.toolCallId === 'string' && block.toolCallId !== ''
-            ? block.toolCallId
-            : typeof block.tool_use_id === 'string' && block.tool_use_id !== ''
-              ? block.tool_use_id
-              : undefined
-          if (pending === null || pending.size === 0 || callId === undefined || !pending.has(callId)) {
-            return { kind: 'orphan-tool-result', messageIndex: i, callIds: callId !== undefined ? [callId] : [] }
-          }
-          pending.delete(callId)
-        }
-        if (pending !== null && pending.size === 0) {
-          pending = null
-          pendingIndex = -1
-        } else if (pending !== null && pending.size > 0 && resultBlocks.length < content.length) {
-          return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
-        }
-        continue
-      }
-      if (pending !== null && pending.size > 0) {
-        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
-      }
-      continue
-    }
-    if ((role === 'system' || role === 'developer') && pending !== null && pending.size > 0) {
-      const hasContent = content.some(block => block !== null && typeof block === 'object'
-        && (block.type !== 'text' || (typeof block.text === 'string' && block.text.length > 0)))
-      if (hasContent) {
-        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
-      }
-    }
-  }
-  if (pending !== null && pending.size > 0) {
-    return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
-  }
-  return undefined
 }
 
 export function install(rt) {
@@ -2667,10 +2568,18 @@ export function install(rt) {
   const rescued = new Map()
   // Parts opened by orphan tool_use / malformed tool-history auto-recovery (#2841).
   // Bounds recovery to 1 attempt per turn so a persistent provider/proxy error never loops.
-  /** @type {Map<string, { skipHandoffTurn: boolean }>} */
+  /** @type {Map<string, { minReleaseTurn: number, forwardedTransferIds: Set<string> }>} */
   const toolHistoryRecovered = new Map()
-  const clearToolHistoryRecovery = (id) => {
-    if (typeof id === 'string' && id !== '') toolHistoryRecovered.delete(id)
+  const clearToolHistoryRecovery = (id, { turn, source, respectHandoffTurn = false } = {}) => {
+    if (typeof id !== 'string' || id === '') return
+    const recovered = toolHistoryRecovered.get(id)
+    if (recovered === undefined) return
+    if (source !== undefined) {
+      if (source.handoff === true) return
+      if (source.transferId !== undefined && recovered.forwardedTransferIds.has(source.transferId)) return
+    }
+    if (respectHandoffTurn && (!Number.isInteger(turn) || turn < recovered.minReleaseTurn)) return
+    toolHistoryRecovered.delete(id)
   }
   // Parts that have not started a turn yet, with their handoff package's size.
   const freshParts = new Map()
@@ -3588,7 +3497,6 @@ export function install(rt) {
         }
         if (folder) folderRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
         if (job.engine) engineRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
-        if (job.toolHistoryRepair) toolHistoryRecovered.set(agent.id, { skipHandoffTurn: false })
         if (!job.noteFailed) partBase.set(agent.id, sizeOf(agent.session) ?? 0)
         const rollbackTarget = threadTargetOf(agent.id, job)
         if (job.contentBlocked) {
@@ -4066,8 +3974,13 @@ export function install(rt) {
     const now = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
     if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
-    if (job.toolHistoryRepair === true) toolHistoryRecovered.set(freshId, { skipHandoffTurn: !handoffResume })
     job.moved = true
+    if (job.toolHistoryRepair === true) {
+      toolHistoryRecovered.set(freshId, {
+        minReleaseTurn: handoffResume ? 1 : 2,
+        forwardedTransferIds: new Set(),
+      })
+    }
     // Transfer runaway-guard and auto-switch chain state only after the move commits so
     // a rollback on save/route failure leaves the old part's counters intact.
     if (resume) {
@@ -4167,7 +4080,17 @@ export function install(rt) {
       const runtimeLostUnread = hasRuntimeLostUnread
         ? unreadRequestsForRuntimeLost(session, agent.id, job, { markOriginSent: true })
         : []
-      await forward(job, [...runtimeLostUnread, ...carry, ...held], freshId)
+      const toForward = [...runtimeLostUnread, ...carry, ...held]
+      if (job.toolHistoryRepair === true) {
+        const recoveryEntry = toolHistoryRecovered.get(freshId)
+        if (recoveryEntry !== undefined) {
+          for (const msg of toForward) {
+            const key = transferKeyOf(msg)
+            if (key !== undefined) recoveryEntry.forwardedTransferIds.add(key)
+          }
+        }
+      }
+      await forward(job, toForward, freshId)
       // Migrate buffered silent entries after forward succeeds so entry.ledger stays
       // intact until freshId actually flushes (or takes them on pre-step), and a failed
       // forward never leaves duplicate silent notes on both old and new parts.
@@ -4306,6 +4229,16 @@ export function install(rt) {
     // A local agent CLI condenses on its own inside a running turn, and DS Bot cannot
     // step in between its model calls: a part on one is checked when its turn ends.
     if (localPart(agent.session)) return next()
+    // Fresh human-in-the-loop input re-arms one clean tool-history recovery attempt
+    // before Layer 1 inspects the session history.
+    if (toolHistoryRecovered.has(agent.id) && Array.isArray(payload.messages)) {
+      for (const msg of payload.messages) {
+        const source = msg?.source
+        if (source?.handoff !== true && (source?.kind === 'user' || (source?.kind === SOURCE_KIND && source?.role === 'continue'))) {
+          clearToolHistoryRecovery(agent.id, { source })
+        }
+      }
+    }
     // Layer 1 (#2841): proactively detect malformed tool-call/tool-result history at
     // this closed step boundary before sending a request that providers reject with 400.
     // Pure read-only check: zero mutation and zero Prompt Cache impact on healthy parts.
@@ -4604,7 +4537,18 @@ export function install(rt) {
       await rt.load()
       const { agent } = payload
       if (!rt.isBotSession(agent.id) || readOnly() || localPart(agent.session)) return next()
-      if (switches.has(agent.id)) return undefined
+      const running = switches.get(agent.id)
+      if (running !== undefined) {
+        const entry = rt.liveOf(agent.id)
+        entry.switched = true
+        running.resume = true
+        running.toolHistoryRepair = true
+        running.hard = true
+        if (running.info === undefined && entry.info !== undefined) running.info = entry.info
+        if ((running.joined === undefined || running.joined.length === 0) && entry.joined?.length) running.joined = [...entry.joined]
+        if (running.resumeOrigin === undefined) running.resumeOrigin = rt.holdImOrigin?.(agent.id)
+        return undefined
+      }
       if (toolHistoryRecovered.has(agent.id)) {
         rt.warn(
           'ds-bot: %s still rejected for orphan tool_use / mismatched tool_result after clean-part recovery (%s); stopping recovery to avoid a loop',
@@ -4861,13 +4805,8 @@ export function install(rt) {
   }
 
   function releaseToolHistoryRecovery(agent, end = lastTurnEnd(agent)) {
-    const recovered = toolHistoryRecovered.get(agent.id)
-    if (recovered === undefined || end === undefined || end.data?.reason?.kind === 'error') return
-    if (recovered.skipHandoffTurn && end.data?.turn === 1) {
-      recovered.skipHandoffTurn = false
-      return
-    }
-    toolHistoryRecovered.delete(agent.id)
+    if (end === undefined || end.data?.reason?.kind === 'error') return
+    clearToolHistoryRecovery(agent.id, { turn: end.data?.turn, respectHandoffTurn: true })
   }
 
   function wakeFailedTurnInbox(agent, end) {
