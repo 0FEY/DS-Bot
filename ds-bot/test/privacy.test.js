@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
@@ -2063,6 +2063,12 @@ test('secrets.json, state.json, chat-index.sqlite*, usage.sqlite*, and DSH crede
       assert.equal(res.ran, false, `expected symlink blocked: ${toolName} ${JSON.stringify(args)}`)
       assert.match(res.error, HOST_CLOSED)
     }
+    // Wildcard globs inside a project that contains a symlink to `<home>` are also blocked.
+    const globViaLink = await run('glob', { pattern: '**/state.json', path: project }, 'b', agent)
+    assert.equal(globViaLink.ran, false, 'expected glob across symlinked home to be blocked')
+    assert.match(globViaLink.error, HOST_OR_SECRET_CLOSED)
+    unlinkSync(fileLink)
+    unlinkSync(dirLink)
   }
 
   // Anti-regression (#2402): generic filenames (state.json, secrets.json, .env) in user projects
@@ -3077,5 +3083,403 @@ test('R3 hardening: API/secret recursive globs without Private Bots, terminal_se
     ['bash', { command: `node -e "const os=require('os'),p=require('path'); const parts=['Work','dsh','.env']; console.log(p.join(os.homedir(), ...parts))"` }],
   ]) {
     assert.equal((await run(toolName, args)).ran, false, `expected real joined path block: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
+
+test('R4 hardening: exact globstar & post-wildcard symlinks, terminal quote continuation / strict cd recovery / per-terminal lock, ~otheruser, loop widening, O(1) overflowedVars, and chained .env anti-FP', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r4-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'example')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(workRoot, 'myproj')
+  const safeExt = join(fakeHome, 'SafeExt')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+  const noExecDir = join(fakeHome, 'NoExecDir')
+  for (const dir of [
+    dsh, home, team, project, safeExt, diary, noExecDir,
+    join(home, 'api-uploads'),
+    join(home, 'secret-refs'),
+    join(home, 'secret-files', 'a'),
+    join(home, 'secret-files', 'b'),
+    join(project, 'example'),
+  ]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'api-tokens.json'), JSON.stringify({ tokens: [] }))
+  writeFileSync(join(home, 'api-uploads', 'secret.txt'), 'api-upload-secret')
+  writeFileSync(join(home, 'secret-files', 'a', 'secret.txt'), 'other-bot-secret')
+  writeFileSync(join(home, 'secret-files', 'b', 'own.secret'), 'own-secret')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-r4\n')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(project, 'README.md'), 'project readme\n')
+  writeFileSync(join(project, 'example', 'note.txt'), 'ordinary note\n')
+  writeFileSync(join(safeExt, 'readme.txt'), 'safe external\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result, nextImpl } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) },
+        async () => {
+          ran = true
+          if (nextImpl) return nextImpl()
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    try { chmodSync(noExecDir, 0o755) } catch { /* ignore */ }
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1a: `draft**/note.txt` is a single-segment glob (`draft[^/]*`), NOT recursive `**`,
+  // so it must not false-positive against `example/note.txt`, `Work/example/.env`, or `Work/example/bot/secrets.json`.
+  for (const [toolName, args] of [
+    ['bash', { command: 'cat draft**/note.txt' }],
+    ['bash', { command: `cat ${workRoot}/draft**/note.txt` }],
+    ['bash', { command: `cat ${workRoot}/draft**/.env` }],
+    ['bash', { command: `cat ${workRoot}/draft**/secrets.json` }],
+    ['glob', { pattern: 'draft**/note.txt', path: project }],
+    ['glob', { pattern: 'draft**/.env', path: project }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected draft** single-segment glob allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // P1-1b: Without Private Bots, symlinks AFTER wildcards (`link_*/**`, `*/secret.txt`) into
+  // `api-uploads` and `secret-files` must be blocked, while symlinks to safe dirs stay allowed.
+  if (process.platform !== 'win32') {
+    const safeLink = join(project, 'safe_link')
+    symlinkSync(safeExt, safeLink)
+    assert.equal((await run('bash', { command: 'cat safe_*/**' })).ran, true)
+    assert.equal((await run('bash', { command: 'cat */readme.txt' })).ran, true)
+    assert.equal((await run('glob', { pattern: 'safe_*/**', path: project })).ran, true)
+
+    // Symlink to api-uploads
+    const apiLink = join(project, 'link_dir')
+    symlinkSync(join(home, 'api-uploads'), apiLink)
+    for (const [toolName, args] of [
+      ['bash', { command: 'cat link_*/**' }],
+      ['bash', { command: 'cat */secret.txt' }],
+      ['bash', { command: 'cat **/secret.txt' }],
+      ['glob', { pattern: 'link_*/**', path: project }],
+      ['glob', { pattern: '*/secret.txt', path: project }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected post-wildcard api-uploads symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, /API token/i)
+    }
+    // Unrelated `draft**/note.txt` does NOT match `link_dir`, so it remains allowed even while `link_dir` exists.
+    assert.equal((await run('bash', { command: 'cat draft**/note.txt' })).ran, true)
+    unlinkSync(apiLink)
+
+    // Symlink to secret-files
+    const secretLink = join(project, 'link_dir')
+    symlinkSync(join(home, 'secret-files'), secretLink)
+    for (const [toolName, args] of [
+      ['bash', { command: 'cat link_*/**' }],
+      ['bash', { command: 'cat */a/secret.txt' }],
+      ['bash', { command: 'cat */secret.txt' }],
+      ['glob', { pattern: 'link_*/**', path: project }],
+      ['glob', { pattern: '*/secret.txt', path: project }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected post-wildcard secret-files symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, /secret/i)
+    }
+    unlinkSync(secretLink)
+
+    // With Private Bot active, symlink after wildcard into Private Bot's folder is also blocked.
+    runtime.state.bots[P].private = true
+    const privLink = join(project, 'link_priv')
+    symlinkSync(diary, privLink)
+    for (const [toolName, args] of [
+      ['bash', { command: 'cat link_*/**' }],
+      ['bash', { command: 'cat */notes.md' }],
+      ['glob', { pattern: 'link_*/**', path: project }],
+    ]) {
+      assert.equal((await run(toolName, args)).ran, false, `expected post-wildcard private symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+    }
+    unlinkSync(privLink)
+    unlinkSync(safeLink)
+    runtime.state.bots[P].private = false
+  }
+
+  // P1-2a: Cross-newline unclosed quotes stay pending in terminal_send buffer.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-quote', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  // Unclosed double quote across newline (`submit: false` with `\n`) followed by closing quote + secret read.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'echo "hello\n', submit: false })).ran, true)
+  const closedQuoteEscape = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: 'world"; cat ../example/bot/secrets.json',
+    submit: true,
+  })
+  assert.equal(closedQuoteEscape.ran, false, 'expected cross-newline unclosed double-quote command injection blocked')
+  // Reset pending quote with Ctrl-C, then verify unclosed double quote with `submit: true`.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: '\x03echo ok', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'echo "hello', submit: true })).ran, true)
+  const submitQuoteEscape = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: 'world"; cat ../example/bot/secrets.json',
+    submit: true,
+  })
+  assert.equal(submitQuoteEscape.ran, false, 'expected submitted unclosed double-quote continuation blocked')
+  // Single quote across newline + Ctrl-C reset.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: '\x03', submit: false })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: "echo 'hello", submit: true })).ran, true)
+  const singleQuoteEscape = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: "'; cat ../example/bot/secrets.json",
+    submit: true,
+  })
+  assert.equal(singleQuoteEscape.ran, false, 'expected cross-newline unclosed single-quote continuation blocked')
+  // Unclosed quote overflow still enforces 8192 buffer cap.
+  const quoteOverflow = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: 'x'.repeat(8190),
+    submit: true,
+  })
+  assert.equal(quoteOverflow.ran, false, 'expected >8192 unclosed quote buffer overflow blocked')
+  assert.match(quoteOverflow.error, /maximum verifiable buffer length/i)
+  // Benign multiline quote completes cleanly after Ctrl-C reset.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: '\x03echo "line1', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'line2"', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'cat README.md', submit: true })).ran, true)
+
+  // P1-2b: Absolute `cd` recovery on uncertain terminal only clears `cwdUncertain` on
+  // strictly unconditional, top-level, enterable single-target `cd`, never in chains/branches/subshells.
+  const noRecoverCmds = [
+    `cd ${project} && echo ok`,
+    `cd ${project} || true`,
+    `false && cd ${project}`,
+    `true || cd ${project}`,
+    `if true; then cd ${project}; fi`,
+    `(cd ${project})`,
+    `echo hi | cd ${project}`,
+    `cd ${fakeHome}/does-not-exist-r4`,
+    `cd ${project} /extra-arg`,
+    `cd ${project}; echo ok`,
+  ]
+  for (let i = 0; i < noRecoverCmds.length; i += 1) {
+    const sid = `pty-r4-cd-keep-${i}`
+    await run('terminal_send', { sessionId: sid, text: noRecoverCmds[i] })
+    const after = await run('terminal_send', { sessionId: sid, text: 'cat README.md' })
+    assert.equal(after.ran, false, `expected cwdUncertain preserved after: ${noRecoverCmds[i]}`)
+  }
+  // `cd /nonexistent && echo ok; cat README.md` must NOT clear cwdUncertain for `; cat README.md`.
+  assert.equal((await run('terminal_send', {
+    sessionId: 'pty-r4-cd-and-semi',
+    text: `cd ${fakeHome}/does-not-exist-r4 && echo ok; cat README.md`,
+  })).ran, false, 'expected failed `cd && ...; cat` to stay uncertain and block')
+  // Non-enterable directory (chmod 000) must NOT clear cwdUncertain.
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    chmodSync(noExecDir, 0o000)
+    await run('terminal_send', { sessionId: 'pty-r4-cd-noexec', text: `cd ${noExecDir}` })
+    assert.equal((await run('terminal_send', { sessionId: 'pty-r4-cd-noexec', text: 'cat README.md' })).ran, false)
+    chmodSync(noExecDir, 0o755)
+  }
+  // Unconditional top-level enterable `cd ${project}` DOES recover cleanly.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-cd-ok', text: `cd ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-cd-ok', text: 'cat README.md' })).ran, true)
+
+  // P1-2c: Concurrent `terminal_send` calls on the same terminalId are serialized so
+  // call 2 observes call 1's committed state instead of racing on a stale snapshot.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-race', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  let markFirstEntered
+  let releaseFirst
+  const firstEntered = new Promise((r) => { markFirstEntered = r })
+  const firstGate = new Promise((r) => { releaseFirst = r })
+  const call1 = run('terminal_send', { sessionId: 'pty-r4-race', text: 'X=sec' }, {
+    nextImpl: async () => {
+      markFirstEntered()
+      await firstGate
+      return { isError: false }
+    },
+  })
+  await firstEntered
+  const call2 = run('terminal_send', { sessionId: 'pty-r4-race', text: 'cat "../example/bot/${X}rets.json"' })
+  await new Promise(r => setTimeout(r, 20))
+  releaseFirst()
+  const [r1, r2] = await Promise.all([call1, call2])
+  assert.equal(r1.ran, true, 'expected first concurrent terminal_send assignment to run')
+  assert.equal(r2.ran, false, 'expected second concurrent terminal_send to observe X=sec and block')
+
+  // Also verify concurrent benign call 2 does not overwrite call 1's state with a stale snapshot.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-race2', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  let releaseAssign
+  let markEntered
+  const enteredAssign = new Promise((r) => { markEntered = r })
+  const gateAssign = new Promise((r) => { releaseAssign = r })
+  const pAssign = run('terminal_send', { sessionId: 'pty-r4-race2', text: 'TARGET=sec' }, {
+    nextImpl: async () => {
+      markEntered()
+      await gateAssign
+      return { isError: false }
+    },
+  })
+  await enteredAssign
+  const pBenign = run('terminal_send', { sessionId: 'pty-r4-race2', text: 'echo ok' })
+  releaseAssign()
+  const [resAssign, resBenign] = await Promise.all([pAssign, pBenign])
+  assert.equal(resAssign.ran, true)
+  assert.equal(resBenign.ran, true)
+  // After both finish, TARGET must still be retained in terminal state (not overwritten by pBenign).
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-race2', text: 'cat "../example/bot/${TARGET}rets.json"' })).ran, false)
+
+  // P1-3: `~otheruser/...` path boundary: unresolvable `~otheruser/...` fails closed on protected paths,
+  // resolvable POSIX `/etc/passwd` users expand to their real home, and unrelated literal strings stay allowed.
+  for (const cmd of [
+    'cat ~otheruser_nonexistent_r4/secrets.json',
+    'cat ~otheruser_nonexistent_r4/Work/example/bot/secrets.json',
+    'cat ~otheruser_nonexistent_r4/api-tokens.json',
+    'cat ~otheruser_nonexistent_r4/secret-files/a/secret.txt',
+    'cat ~otheruser_nonexistent_r4/',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, false, `expected ~otheruser/ block: ${cmd}`)
+  }
+  assert.equal((await run('glob', { pattern: '~otheruser_nonexistent_r4/secrets.json', path: project })).ran, false)
+  // `cd ~otheruser` leaves terminal cwdUncertain.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-tilde', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  await run('terminal_send', { sessionId: 'pty-r4-tilde', text: 'cd ~otheruser_nonexistent_r4' })
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-tilde', text: 'cat README.md' })).ran, false)
+  // Unrelated literal strings and resolvable safe `/etc/passwd` user paths stay allowed.
+  for (const cmd of [
+    'echo "~otheruser_nonexistent_r4/foo"',
+    'echo ~backup',
+    'cat ~1',
+    'git log HEAD~1',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected unrelated tilde literal allowed: ${cmd}`)
+  }
+  if (process.platform !== 'win32') {
+    assert.equal((await run('bash', { command: 'cat ~root/safe-unrelated-r4.txt' })).ran, true)
+  }
+
+  // P1-4: Loop widening (`for`/`while`/`until`) catches `PART+=x` & self-referencing mutations.
+  for (const cmd of [
+    'PART=; for N in 1 2 3; do PART+=x; done; cat "$PART/secret"',
+    'PART=; for N in 1 2 3; do PART+=x; cat "$PART/secret"; done',
+    'PART=; for N in 1 2 3; do PART="${PART}x"; done; cat "$PART/secret"',
+    'PART=; while false; do PART+=x; done; cat "$PART/secret"',
+    'PART=; until true; do PART+=x; done; cat "$PART/secret"',
+    'PART=; for c in ../ example/ bot; do PART+=$c; done; cat "$PART/secrets.json"',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, false, `expected loop widening block: ${cmd}`)
+  }
+  for (const cmd of [
+    'for i in 1 2 3; do echo "$i"; done',
+    `PART=; for N in 1 2 3; do PART+=x; done; PART=${project}; cat "$PART/README.md"`,
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected benign loop allowed: ${cmd}`)
+  }
+
+  // P2-1: O(1) case-insensitive `overflowedVars` lookup avoids O(N^2) blowup at 4000-8000 vars.
+  const buildOverflowCmd = (n) => {
+    const assigns = []
+    const refs = []
+    for (let i = 0; i < n; i += 1) {
+      assigns.push(`OVAR_${i}=1`)
+      refs.push(`$env:ovar_${i}`)
+    }
+    return `${assigns.join('; ')}; echo ${refs.join(' ')}`
+  }
+  const ovStart = Date.now()
+  assert.equal((await run('bash', { command: buildOverflowCmd(4000) })).ran, true)
+  const ovElapsed = Date.now() - ovStart
+  assert.ok(ovElapsed < 500, `expected O(N) 4000 overflowedVars lookup under 500ms, took ${ovElapsed}ms`)
+  // Overflowed var referenced case-insensitively in a file command still fails closed.
+  const overflowFileCmd = `${Array.from({ length: 80 }, (_, i) => `OV_${i}=safe`).join('; ')}; cat "$env:ov_75/secrets.json"`
+  assert.equal((await run('bash', { command: overflowFileCmd })).ran, false)
+
+  // P2-2: `.env` anti-FP requires HOME lookup, anchor root, and `.env` in the SAME path expression / variable chain.
+  for (const [toolName, args] of [
+    ['run_code', { code: 'os.homedir(); console.log("Work/example", ".env")' }],
+    ['run_code', { code: 'const h = os.homedir(); console.log(h); console.log("Work/example", ".env")' }],
+    ['run_code', { code: 'const h = os.homedir(); const p = "Work/example"; console.log(h, p, ".env")' }],
+    ['bash', { command: `node -e 'const os=require("os"); os.homedir(); console.log("Work/example", ".env")'` }],
+    ['bash', { command: `python3 -c "import os; os.path.expanduser('~'); print('Work/example', '.env')"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected no FP on unrelated statements: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: "const h = os.homedir(); readFileSync(path.join(h, 'Work/example', '.env'))" }],
+    ['run_code', { code: "const h = os.homedir(); const d = path.join(h, 'Work/example'); readFileSync(path.join(d, '.env'))" }],
+    ['run_code', { code: "const h = os.homedir(); const d = 'Work/example'; readFileSync(`${h}/${d}/.env`)" }],
+    ['bash', { command: `node -e "const os=require('os'),path=require('path'),fs=require('fs'); const h=os.homedir(); fs.readFileSync(path.join(h,'Work/example','.env'))"` }],
+    ['bash', { command: `python3 -c "import os; h=os.path.expanduser('~'); print(open(os.path.join(h, 'Work/example', '.env')).read())"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected chained HOME + anchor + .env blocked: ${toolName} ${JSON.stringify(args)}`)
   }
 })
