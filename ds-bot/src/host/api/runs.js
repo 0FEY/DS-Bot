@@ -572,19 +572,23 @@ export function createRunCoordinator(rt, auth) {
   // A group can have unrelated work while this Run's prompt is queued. Only the
   // matching user/message starts attribution, even after submission to DSH.
   const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
-  const awaitsGroupSecretReply = ({ run }) => run.target.kind === 'group'
-    && run.pendingAction?.kind === 'secret'
-    && rt.groupSecretSession(run.pendingAction.botId, {
-      roomId: run.target.id, sessionId: run.pendingAction.sessionId,
-    }) !== undefined
+  const awaitsGroupSecretReply = ({ run }) => {
+    const action = run.pendingAction
+    if (run.target.kind !== 'group' || action?.kind !== 'secret') return false
+    const requests = rt.own(state.secretRequests, action.botId)
+    const request = Array.isArray(requests) && requests.find(item => item.id === action.actionId && item.roomId === run.target.id)
+    if (!request) return false
+    if (rt.actionableGroupSecretSession(action.botId, request) !== undefined) return true
+    return request.answerDelivered === true && request.answerSessionId !== undefined
+      && rt.groupSecretSession(action.botId, request) !== undefined
+  }
   const pendingGroupSecrets = function* (roomId) {
     for (const [sessionId, owner] of rt.groupOwners) {
       if (owner.roomId !== roomId) continue
       const requests = rt.own(state.secretRequests, owner.botId)
       if (!Array.isArray(requests)) continue
       for (const request of requests) {
-        if ((request?.status === 'pending' || request?.answerPending === true)
-          && request.roomId === roomId && rt.actionableGroupSecretSession(owner.botId, request) === sessionId) {
+        if (request?.roomId === roomId && rt.actionableGroupSecretSession(owner.botId, request) === sessionId) {
           yield { request, botId: owner.botId, sessionId }
         }
       }

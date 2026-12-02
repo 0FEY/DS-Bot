@@ -962,13 +962,13 @@ export function install(rt) {
       if (request.roomId !== roomId || !sessionIds.includes(request.sessionId)
         || (request.status !== 'pending' && request.answerPending !== true)) continue
       settle(botId, request, 'canceled')
-      request.answerDelivered = true
       delete request.answerPending
       cancelCoordSecretWait(request.id, 'group_session_removed')
     }
   }
 
   function actionableGroupSecretSession(botId, request) {
+    if (request?.status !== 'pending' && request?.answerPending !== true) return undefined
     const sessionId = groupSecretSession(botId, request)
     if (sessionId === undefined) return undefined
     const db = existingReadableCoordDb()
@@ -991,7 +991,6 @@ export function install(rt) {
         if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
       } else if (db.getWork(wait.workId)?.status !== 'stopped') continue
       settle(botId, request, 'canceled')
-      request.answerDelivered = true
       delete request.answerPending
       cancelCoordSecretWait(request.id, 'group_work_stopped')
       canceled = true

@@ -1400,6 +1400,36 @@ for (const withRoomWork of [true, false]) test(`a group API run waiting on a pri
   }
 })
 
+test('stopping a direct invite clears its closed private action from the group API run', async (t) => {
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name: 'GROUP_TEST_KEY', purpose: 'Private work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  assert.equal(run.status, 'waiting_human')
+  const request = h.rt.state.secretRequests.b2.find(item => item.id === run.pendingAction.actionId)
+  assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+  assert.equal(await h.rt.stopRoomWork('r1'), true)
+  assert.equal(request.status, 'canceled')
+  assert.equal(h.rt.groupSecretSession('b2', request), 'g_b2')
+  h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 20, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted' } } })
+  await h.rt.save()
+  const after = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+  assert.notEqual(after.status, 'waiting_human')
+  assert.equal(after.pendingAction ?? null, null)
+})
+
 for (const withRoomWork of [true, false]) test(`a new group API run ignores a prior private secret request (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
   const h = createHarness(undefined, {
     onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
