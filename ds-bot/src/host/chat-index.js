@@ -9,6 +9,7 @@
 // The index is derived from the Session logs: a part catches up when it is read, an
 // ended part is sealed once it is complete, and deleting the file only costs a rebuild.
 // Without SQLite, read_own_chat falls back to scanning the logs directly.
+import { statSync } from 'node:fs'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH } from './constants.js'
@@ -29,6 +30,51 @@ const ANY_TERM_HITS = 50
 const INDEX_TIMEOUT_MS = 120_000
 // A part still gets a few events (a title, a late reply) just after it ends.
 const SEAL_AFTER_MS = 60_000
+const WAL_BUSY_TIMEOUT_MS = 5000
+const WAL_AUTOCHECKPOINT_PAGES = 250
+const WAL_TRUNCATE_PAGES = 250
+const WAL_JOURNAL_SIZE_LIMIT = WAL_TRUNCATE_PAGES * 4096
+const WAL_CHECKPOINT_INTERVAL_MS = 10 * 60_000
+const WAL_CHECKPOINT_COMMITS = 20
+
+function checkpointWal(db, { truncate = false, closing = false, truncateAtPages = WAL_TRUNCATE_PAGES, walPath } = {}) {
+  if (db === undefined || db === null) return undefined
+  try {
+    if (closing) {
+      try { db.exec('PRAGMA busy_timeout = 0') } catch {}
+      try {
+        const res = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+        if (res?.busy === 0) return res
+      } catch {}
+      try {
+        return db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
+      } catch {
+        return undefined
+      }
+    }
+    const passive = db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
+    const walOversized = () => {
+      if (typeof walPath !== 'string' || walPath === '') return false
+      try {
+        return statSync(walPath).size >= truncateAtPages * 4096
+      } catch {
+        return false
+      }
+    }
+    const shouldTruncate = truncate || (passive?.busy === 0 && (Number(passive?.log ?? 0) >= truncateAtPages || walOversized()))
+    if (!shouldTruncate) return passive
+    try {
+      db.exec('PRAGMA busy_timeout = 0')
+      return db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() ?? passive
+    } catch {
+      return passive
+    } finally {
+      try { db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`) } catch {}
+    }
+  } catch {
+    return undefined
+  }
+}
 
 const FILE_ARG_KEYS = [
   'path', 'file_path', 'file', 'files', 'target', 'target_path',
@@ -329,7 +375,7 @@ export function install(rt) {
     })().then((index) => {
       // The plugin may have been disposed while the file opened.
       if (disposed || indexOpening !== opening) {
-        index?.db.close()
+        closeIndex(index)
         return null
       }
       return chatIndex = index
@@ -337,10 +383,31 @@ export function install(rt) {
     return opening
   }
 
+  let commitsSinceCheckpoint = 0
+  let lastCheckpointAt = 0
+  function closeIndex(index) {
+    if (index === undefined || index === null) return
+    checkpointWal(index.db, { closing: true })
+    try { index.db.close() } catch {}
+  }
+  function maybeCheckpoint(index, { force = false, truncate = false } = {}) {
+    if (disposed || index === undefined || index === null || index !== chatIndex) return undefined
+    const now = Date.now()
+    if (!force && commitsSinceCheckpoint < WAL_CHECKPOINT_COMMITS && now - lastCheckpointAt < WAL_CHECKPOINT_INTERVAL_MS) return undefined
+    commitsSinceCheckpoint = 0
+    lastCheckpointAt = now
+    return checkpointWal(index.db, { truncate, walPath: `${indexPath}-wal` })
+  }
+
   function createIndex(db) {
     try {
-      db.exec('PRAGMA busy_timeout = 5000')
+      db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS}`)
       db.exec('PRAGMA journal_mode = WAL')
+      // Intentional WAL power-loss durability tradeoff: skips per-commit fsync because
+      // chat-index.sqlite is a rebuildable FTS5 index derived from Session logs.
+      db.exec('PRAGMA synchronous = NORMAL')
+      db.exec(`PRAGMA wal_autocheckpoint = ${WAL_AUTOCHECKPOINT_PAGES}`)
+      db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT}`)
       if (db.prepare('PRAGMA user_version').get().user_version !== INDEX_VERSION) {
         // Acquire a write lock before checking/migrating schema so Desktop and Web
         // sharing the same chat-index.sqlite cannot race on DROP/CREATE DDL.
@@ -403,6 +470,8 @@ export function install(rt) {
       const insertToolOutput = db.prepare('INSERT OR IGNORE INTO tool_outputs (call_id, session, seq, time, name, ok, args, files, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       const insertToolLine = db.prepare('INSERT INTO tool_lines (rowid, name, args, files, text, session, seq, call_id, time, ok) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       const deleteSessionToolLines = db.prepare("INSERT INTO tool_lines (tool_lines, rowid, name, args, files, text, session, seq, call_id, time, ok) SELECT 'delete', id, name, args, files, text, session, seq, call_id, time, ok FROM tool_outputs WHERE session = ?")
+      checkpointWal(db, { walPath: `${indexPath}-wal` })
+      lastCheckpointAt = Date.now()
       return {
         db,
         mark: db.prepare('SELECT through, keep, sealed, turn FROM marks WHERE session = ?'),
@@ -440,16 +509,23 @@ export function install(rt) {
       throw error
     }
   }
-  ctx.effect(() => () => {
-    disposed = true
-    const pending = indexOpening
-    indexOpening = undefined
-    chatIndex?.db.close()
-    chatIndex = undefined
-    return pending?.then(() => {
-      chatIndex?.db.close()
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      if (!disposed && chatIndex !== undefined && chatIndex !== null) maybeCheckpoint(chatIndex, { force: true, truncate: true })
+    }, WAL_CHECKPOINT_INTERVAL_MS)
+    timer.unref?.()
+    return () => {
+      clearInterval(timer)
+      disposed = true
+      const pending = indexOpening
+      indexOpening = undefined
+      closeIndex(chatIndex)
       chatIndex = undefined
-    }, () => {})
+      return pending?.then(() => {
+        closeIndex(chatIndex)
+        chatIndex = undefined
+      }, () => {})
+    }
   }, 'ds-bot: chat index')
 
   const redactText = text => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(String(text ?? '')) : String(text ?? ''))
@@ -610,6 +686,8 @@ export function install(rt) {
         index.setMark.run(part.sessionId, last, keep ? 1 : 0, seal ? 1 : 0, turn)
         if (syncTools) index.setToolMark.run(part.sessionId, last, seal ? 1 : 0)
         index.db.exec('COMMIT')
+        commitsSinceCheckpoint += 1
+        maybeCheckpoint(index)
       } catch (error) {
         try { index.db.exec('ROLLBACK') } catch {}
         throw error
@@ -662,6 +740,8 @@ export function install(rt) {
         }
         index.setToolMark.run(part.sessionId, last, seal ? 1 : 0)
         index.db.exec('COMMIT')
+        commitsSinceCheckpoint += 1
+        maybeCheckpoint(index)
       } catch (error) {
         try { index.db.exec('ROLLBACK') } catch {}
         throw error
@@ -1620,6 +1700,8 @@ export function install(rt) {
     }
   }
 
+  const checkpointChatIndex = opts => (disposed || !chatIndex ? undefined : checkpointWal(chatIndex.db, { walPath: `${indexPath}-wal`, ...opts }))
+
   Object.assign(rt, {
     eventsBackwards,
     ...(typeof rt.partsOfTask === 'function' ? {} : { partsOfTask: fallbackPartsOfTask }),
@@ -1631,6 +1713,7 @@ export function install(rt) {
     aroundOwnChat,
     recallToolOutput,
     forgetChatIndexSession,
+    checkpointChatIndex,
     partIndex,
     ownChatBrief,
   })

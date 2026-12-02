@@ -104,15 +104,18 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
   rt.ctx.on?.('llm/stream', function cacheAffinitySession(options, next) {
     if (affinityOriginal.has(options)) return next()
     if (typeof options.sessionId !== 'string' || options.sessionId === '') return next()
-    if (rt.ownRequest?.(options) && options.purpose !== 'aside' && options.purpose !== 'compaction') return next()
+    if (rt.ownRequest?.(options) && !['aside', 'compaction', 'handoff', 'steward'].includes(options.purpose)) return next()
     if (rt.isLocalAgentRoute?.(options.provider) === true) return next()
     const affinity = rt.cacheAffinityOf?.(options.sessionId) ?? options.sessionId
     let cacheSessionId
     if (options.purpose === 'session-title') {
       cacheSessionId = stableCacheKey('title', options.sessionId)
-    } else if (options.purpose === 'aside' || (options.purpose === 'compaction' && isPrefixReusableCompaction(options))) {
+    } else if (options.purpose === 'aside' || (['compaction', 'handoff'].includes(options.purpose) && isPrefixReusableCompaction(options))) {
+      // A compaction checkpoint or handoff note written on the conversation's exact
+      // byte prefix shares the live session's cache key; every other checkpoint,
+      // handoff retry, or steward decision stays inside the isolated compact namespace.
       cacheSessionId = stableCacheKey('session', affinity)
-    } else if (options.purpose === 'compaction') {
+    } else if (['compaction', 'handoff', 'steward'].includes(options.purpose)) {
       cacheSessionId = stableCacheKey('compact', options.sessionId)
     } else if (options.purpose !== undefined) {
       return next()

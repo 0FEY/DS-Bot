@@ -1269,7 +1269,7 @@ test('WorkspacePaneBody reveals folders in FileTree (including when workspace-re
   }))
   try {
     await flush(30)
-    assert.deepEqual(plain(revealed), [{ path: 'app/ui', sessionId: 'b1' }])
+    assert.deepEqual(plain(revealed), [{ path: '/repo/app/ui', sessionId: 'b1' }])
     assert.deepEqual(plain(closed), ['preview'])
   } finally {
     dirView.unmount()

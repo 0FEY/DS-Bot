@@ -57,6 +57,7 @@ const { outputFiles } = await build({
           export const InlineNotice = ({ children }) => children
           export const Pill = ({ children }) => children
           export const Button = ({ children }) => children
+          export const Modal = () => null
           export const Tooltip = ({ children }) => children
           export const formatDuration = ms => ms + 'ms'
         `,
