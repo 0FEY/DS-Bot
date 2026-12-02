@@ -1776,6 +1776,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         hidden: !visible || activeTab !== entry.id,
       },
       h(FilePreview, {
+        sessionId: entry.sessionId ?? sessionId,
         file: state.data,
         line: entry.line ?? null,
         lineNonce: entry.lineNonce ?? 0,

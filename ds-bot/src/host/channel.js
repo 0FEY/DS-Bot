@@ -8,6 +8,7 @@ import { handoffReply, questionReply, viewReply } from './parts.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
+import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { cleanSideLayout } from '../shared/side-layout.js'
 import { presentedFileName } from '../shared/group-replies.js'
@@ -138,7 +139,11 @@ export function install(rt) {
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
-  const publicCards = cards => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, { imOrigin, ...card }]) => [sessionId, card]))
+  const publicCards = (cards, decorate) => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, raw]) => {
+    const { imOrigin: _imOrigin, ...card } = raw
+    const extra = decorate?.(sessionId, raw)
+    return [sessionId, extra === undefined ? card : { ...card, ...extra }]
+  }))
 
   // Secondary (read-only) windows read coordination.sqlite directly in readonly mode
   // (WAL on Unix/macOS; DELETE journal mode on Windows) without taking write locks or scheduling.
@@ -228,12 +233,14 @@ export function install(rt) {
 
       // `baseLive.work.waiting` (`rt.waitingView()`) already reads `rt.coordDb` directly
       // and returns `{ bots, rooms, for, waits }`; keep its exact shape intact.
+      const delegations = rt.roomDelegationsView?.(db) ?? baseLive.work?.delegations ?? {}
       return {
         ...baseLive,
         activity,
         work: {
           ...baseLive.work,
           bots: botsWork,
+          delegations,
           paused,
         },
       }
@@ -309,6 +316,10 @@ export function install(rt) {
       ...(latestTurn !== undefined ? { latestTurn } : {}),
     }
   }
+  const cleanPartsView = segments => {
+    const cleanParts = segments.filter(segment => segment.cleanPart === true).map(segment => segment.sessionId)
+    return cleanParts.length > 0 ? { cleanParts } : {}
+  }
   const view = () => ({
     revision: state.revision,
     workspaceId: state.workspaceId ?? null,
@@ -323,6 +334,7 @@ export function install(rt) {
       const botTasks = readOnlyTasksForBot(state.bots[bot.id])
       return {
         ...bot, sessionId: partId, parts: (segments ?? []).map(segment => segment.sessionId),
+        ...cleanPartsView(segments ?? []),
         ...(botTasks.length > 0 ? { tasks: botTasks } : {}),
         ...(kickoff ? { waiting: true } : {}),
         // `engine` is the Bot's local-agent route, present only on abots.
@@ -334,15 +346,19 @@ export function install(rt) {
     // ones; `parts` the members' hidden group Sessions and their earlier segments,
     // for usage.
     rooms: Object.values(state.rooms).map(({ log, seen, paused, sessions, segments, parts: ownParts, ...room }) => {
-      const parts = [...Object.values(sessions ?? {}), ...Object.values(segments ?? {}).flat().map(segment => segment.sessionId), ...(ownParts ?? []).map(segment => segment.sessionId)]
+      const archived = [...Object.values(segments ?? {}).flat(), ...(ownParts ?? [])]
+      const parts = [...Object.values(sessions ?? {}), ...archived.map(segment => segment.sessionId)]
       const last = (log ?? []).filter(line => line.kind === undefined).at(-1)
       const lastBody = last ? (last.text || (Array.isArray(last.presented) ? last.presented.map(file => presentedFileName(file.path)).join(', ') : '')) : ''
-      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
+      return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...cleanPartsView(archived), ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
     }),
     // Deleted private Bots whose folder, memory and chats stay closed to the others.
     privateArchives: rt.archivesView(),
     exchangeTurns: state.exchangeTurns,
-    questions: publicCards(state.questions),
+    questions: publicCards(state.questions, (sessionId, card) => {
+      const imWithheld = rt.questionImWithheld?.(sessionId, card)
+      return imWithheld === undefined ? undefined : { imWithheld }
+    }),
     views: publicCards(state.views),
     closedCards: state.closedCards ?? {},
     // Aside answers of each Bot's current part, newest first. Not part of the
@@ -391,6 +407,8 @@ export function install(rt) {
     browser: rt.browserEnabled,
     // False when config.memory turns memory off: no Memory row or panel.
     memory: rt.memoryEnabled !== false,
+    memoryReview: rt.memoryReviewEnabled?.() === true,
+    memoryReviewAvailable: rt.memoryEnabled === true && rt.config?.memoryReview !== false,
     // Set while another dsh host holds the team (store.js): why this one cannot change it.
     readOnly: rt.readOnly() ?? null,
     // IM connections (settings → IM): one per chat-app bot the user added.
@@ -409,7 +427,7 @@ export function install(rt) {
     secretStore: rt.secretStoreStatus(),
     secrets: rt.secretsView(),
     activity: rt.activityView(),
-    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
+    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
     memoryNews: rt.memoryNews(),
     memoryReviews: rt.memoryReviews(),
     learning: rt.learningView(),
@@ -481,9 +499,11 @@ export function install(rt) {
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
   const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail', 'side-app-open', 'side-app-read', 'side-app-diff', 'side-app-preview', 'side-app-opened', 'side-app-bytes'])
+  READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
+  READS.add('local-agent-quota')
 
-  const modelRequests = { approvalModel: 0, defaultBotModel: 0 }
+  const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
   // A change is all or nothing: one field the host refuses leaves every other field of it
   // unsaved too, so a refused change never shows up later with the next save.
@@ -497,6 +517,12 @@ export function install(rt) {
       }
     }
     const model = await defaultModelOf(body)
+    const reviewRef = body.memoryReviewModel
+    let memoryReviewModel
+    if (reviewRef !== undefined && reviewRef !== null) {
+      if (!splitRef(reviewRef)?.model || rt.isLocalAgentRef?.(reviewRef)) throw invalid('Choose a model API for automatic memory review')
+      memoryReviewModel = await rt.resolveModel(reviewRef)
+    }
     let approvalModel
     if (body.approvalModel !== undefined) {
       const ref = body.approvalModel
@@ -507,12 +533,13 @@ export function install(rt) {
     const before = structuredClone(state.prefs)
     let secretChanges
     try {
-      secretChanges = applyPrefs(body, model, approvalModel, requests)
+      secretChanges = applyPrefs(body, model, approvalModel, memoryReviewModel, requests)
     } catch (error) {
       for (const key of Object.keys(state.prefs)) delete state.prefs[key]
       Object.assign(state.prefs, before)
       throw error
     }
+    if (before.memoryReview !== state.prefs.memoryReview) rt.memoryReviewChanged?.()
     // The appearance and the user themes (appearance.js); a picture a change stops using is removed later.
     await rt.save()
     if (secretChanges.secretShellModeChanged || secretChanges.secretProvidersChanged) {
@@ -534,7 +561,7 @@ export function install(rt) {
     return rt.resolveModel(ref)
   }
 
-  function applyPrefs(body, model, approvalModel, requests = {}) {
+  function applyPrefs(body, model, approvalModel, memoryReviewModel, requests) {
     if (body.theme !== undefined) {
       if (typeof body.theme !== 'string' || !/^[a-z][\w-]{0,31}$/.test(body.theme)) throw invalid('Unknown theme')
       state.prefs.theme = body.theme
@@ -600,6 +627,15 @@ export function install(rt) {
     if (body.memoryAutoRecall !== undefined) {
       if (body.memoryAutoRecall === false) state.prefs.memoryAutoRecall = false
       else delete state.prefs.memoryAutoRecall
+    }
+    if (body.memoryReview !== undefined) {
+      if (body.memoryReview === false) state.prefs.memoryReview = false
+      else if (body.memoryReview === true) delete state.prefs.memoryReview
+      else throw invalid('Automatic memory review must be on or off')
+    }
+    if (body.memoryReviewModel !== undefined && requests.memoryReviewModel === modelRequests.memoryReviewModel) {
+      if (memoryReviewModel === undefined) delete state.prefs.memoryReviewModel
+      else state.prefs.memoryReviewModel = memoryReviewModel
     }
     if (body.memoryLimits !== undefined) {
       const sizes = Object.entries(body.memoryLimits ?? {}).filter(([scope, size]) => MEMORY_LIMIT_SCOPES.has(scope) && Number.isInteger(size) && size >= MEMORY_LIMIT_MIN && size <= MEMORY_LIMIT_MAX)
@@ -925,12 +961,12 @@ export function install(rt) {
           await rt.resumeBot(bot)
           return ok(true)
         }
-        // Recovery escape hatch when continuous context overflow prevents auto-switching.
+        // Recovery after an unrecoverable overflow or recognized input-content block.
         case 'new-part': {
           await rt.load()
           const botId = String(body.botId ?? '')
           const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined
-          return ok(await rt.recoverOverflowPart(botId, sessionId))
+          return ok(await rt.recoverNewPart(botId, sessionId))
         }
         // Recovery when a Bot's foreground Session is gone from the Session library (#1929).
         case 'recover-session': {
@@ -1242,12 +1278,14 @@ export function install(rt) {
         case 'avatar':
         case 'room-chat':
         case 'file-download':
-        case 'markdown-image':
         case 'usage-summary':
         case 'memory-edit':
         case 'memory-add':
           await rt.load()
           return ok(await rt.mobileEndpoint(endpoint, body))
+        case 'markdown-image':
+          await rt.load()
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
@@ -1498,6 +1536,7 @@ export function install(rt) {
           return ok(await rt.imEndpoint(endpoint, body))
         case 'local-agents':
         case 'local-agent-models':
+        case 'local-agent-quota':
         case 'local-agent-refresh':
         case 'local-agent-add':
         case 'local-agent-update':
@@ -1508,19 +1547,7 @@ export function install(rt) {
           await rt.load()
           return ok(await rt.localAgentsEndpoint(endpoint, body))
         case 'bot-move-to-background': {
-          await rt.load()
-          const botId = typeof body.botId === 'string' && body.botId !== ''
-            ? body.botId
-            : typeof body.sessionId === 'string'
-              ? rt.chatOwners.get(body.sessionId)
-              : undefined
-          if (!botId || rt.botOf(botId) === undefined) return fail('Unknown Bot', 'bot/not-found')
-          return ok(await rt.moveForegroundToBackground({
-            botId,
-            ...(typeof body.sessionId === 'string' && body.sessionId !== '' ? { expectedSessionId: body.sessionId } : {}),
-            ...(typeof body.expectedTurn === 'number' && Number.isInteger(body.expectedTurn) ? { expectedTurn: body.expectedTurn } : {}),
-            ...(typeof body.operationId === 'string' && body.operationId !== '' ? { operationId: body.operationId } : {}),
-          }))
+          return fail('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.', 'bot/unsupported')
         }
         case 'bot-steer-queue': {
           await rt.load()
@@ -1534,34 +1561,9 @@ export function install(rt) {
           const ids = Array.isArray(body.ids) ? body.ids.filter(id => typeof id === 'string' && id !== '') : undefined
           return ok(rt.steerQueued?.(sessionId, ids) ?? { steered: 0 })
         }
-        case 'bot-stop-task': {
-          await rt.load()
-          const bot = rt.botOf(String(body.botId ?? ''))
-          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
-          return ok(await rt.stopTask(bot.id, String(body.taskId ?? '')))
-        }
-        case 'bot-task-send': {
-          await rt.load()
-          const bot = rt.botOf(String(body.botId ?? ''))
-          if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
-          const taskId = String(body.taskId ?? '')
-          const hasTask = (bot.tasks ?? []).some(item => item?.id === taskId)
-            || rt.taskById?.(taskId)?.bot?.id === bot.id
-            || (() => {
-              const db = existingCoord()
-              if (!db || db.isClosed?.()) return false
-              try {
-                const work = db.getWork(`task:${taskId}`) ?? db.getWork(taskId)
-                return work !== undefined && work.botId === bot.id
-              } catch {
-                return false
-              }
-            })()
-          if (!hasTask) return fail('Unknown task', 'bot/not-found')
-          const text = String(body.text ?? '').trim()
-          if (text === '') return fail('Message text is required', 'bot/invalid')
-          return ok(await rt.deliverToTask(taskId, { text, role: 'task-followup', note: 'User follow-up' }))
-        }
+        case 'bot-stop-task':
+        case 'bot-task-send':
+          return fail('Per-Bot background task sessions were retired (#2808).', 'bot/unsupported')
         case 'bot-task-read': {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
@@ -1791,33 +1793,12 @@ export function install(rt) {
     const requestId = providedRequestId ?? randomUUID()
     const past = rt.pastOwners.get(ref)
     const room = rt.roomOf(ref)
-    let sessionId = ownThreadTarget(ref, past)
+    const sessionId = ownThreadTarget(ref, past)
       ?? (room !== undefined ? rt.sessionOfRoom(room)
         : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
-    const ownerBotId = rt.chatOwners.get(sessionId)
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
       return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
-    }
-    let handoffFallback = false
-    if (ownerBotId !== undefined && !rt.groupOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)) {
-      const bot = rt.botOf(ownerBotId)
-      if (rt.mustIsolateHiddenWork?.(bot, sessionId)) {
-        try {
-          sessionId = await rt.handoffForeground(bot, sessionId)
-        } catch (error) {
-          // Before the handoff commits, the incoming message has not been queued
-          // anywhere. Keep it queued for the next turn on the usable current chat
-          // with its original request id (never steering into the hidden peer turn).
-          if (rt.chatOf(ownerBotId) !== sessionId || rt.taskOwners?.has(sessionId)) throw error
-          handoffFallback = true
-          rt.warn('ds-bot: foreground handoff for %s failed before commit; queueing the user message on the current chat: %s', sessionId, error)
-        }
-      }
-    }
-    const admittedAfter = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
-    if (admittedAfter?.admitted === true) {
-      return { sessionId: admittedAfter.sessionId, alreadyAdmitted: true, durable: admittedAfter.durable === true }
     }
     let blocks = content
     if (Array.isArray(files) && files.length > 0) {
@@ -1839,7 +1820,13 @@ export function install(rt) {
       blocks = [...(Array.isArray(content) ? content : []), ...uploaded]
     }
     await rt.ensureCapabilities(sessionId)
-    const promptMode = !handoffFallback && mode === 'steer' ? 'steer' : 'queue'
+    // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
+    // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
+    const ownerBotId = rt.chatOwners.get(sessionId)
+    const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
+    const activeInfo = liveEntry?.info ?? liveEntry?.claimed?.find(item => item?.silent !== true)
+    const hiddenPeerTurn = ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
+    const promptMode = mode === 'steer' && !hiddenPeerTurn ? 'steer' : 'queue'
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
     const registerOwner = ownerComposer && !requestId.startsWith('im:') && !requestId.startsWith('api:')
     if (registerOwner) {
@@ -1849,22 +1836,28 @@ export function install(rt) {
     }
     let accepted = false
     try {
+      const sendPrompt = async (modeToUse) => {
+        try {
+          await ctx.sessionController.prompt({
+            requestId,
+            sessionId,
+            mode: modeToUse,
+            content: blocks,
+          }, AbortSignal.timeout(30_000))
+        } catch (error) {
+          if (rt.isCorruptSessionError?.(error)) {
+            throw await rt.decorateCorruptSessionError(sessionId, error)
+          }
+          throw error
+        }
+      }
       try {
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: promptMode,
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt(promptMode)
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await ctx.sessionController.prompt({
-          requestId,
-          sessionId,
-          mode: 'queue',
-          content: blocks,
-        }, AbortSignal.timeout(30_000))
+        await sendPrompt('queue')
       }
+      rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
       return { sessionId, alreadyAdmitted: false, durable: false }

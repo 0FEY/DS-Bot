@@ -81,6 +81,7 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'side-app-bytes',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
+  'local-agent-quota',
 ])
 
 // The only computer-prefixed endpoints a paired phone may use. Every other computer-*

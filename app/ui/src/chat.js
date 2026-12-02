@@ -14,6 +14,7 @@ import {
   withdrawQueuedText,
 } from './composer-area.js'
 import { revokeUrl } from './failed-send-bar.js'
+import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
 
 const EMPTY_OBJ = {}
@@ -77,12 +78,10 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     return selection?.text ?? null
   }, [selection])
 
-  const inputActions = useMemo(() => ({
-    insertQuote: (raw) => {
-      if (typeof insertQuoteRef?.current !== 'function') return false
-      return insertQuoteRef.current(raw) === true
-    },
-  }), [insertQuoteRef])
+  const inputActions = useMemo(() => {
+    const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
+    return { insertQuote, insertAnnotation: insertQuote }
+  }, [insertQuoteRef])
 
   const place = useCallback((rect) => {
     if (!rect || typeof window === 'undefined') return null
@@ -255,7 +254,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const isRoomRef = useRef(isRoom)
   isRoomRef.current = isRoom
   const chatRef = useRef(null)
-  const composerRootRef = useRef(null)
+  const [composerRootEl, setComposerRootEl] = useState(null)
   const scroller = useRef(null)
   const seenQueuedIdsRef = useRef(new Set())
 
@@ -349,7 +348,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [isRoom])
 
   useEffect(() => {
-    const root = composerRootRef.current
+    const root = composerRootEl
     const chatEl = chatRef.current
     if (!root || !chatEl) return undefined
     const writeHeight = () => {
@@ -361,7 +360,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     const observer = new ResizeObserver(writeHeight)
     observer.observe(root)
     return () => observer.disconnect()
-  }, [])
+  }, [composerRootEl])
 
   // Shown at once: the message can arrive on the follow/feed before the request returns.
   const send = useCallback(async (text, items = [], options = {}) => {
@@ -536,60 +535,62 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   },
   dragging ? h('div', { className: 'dsb-dropzone', 'aria-hidden': true },
     h('div', { className: 'dsb-dropzone-card' }, t('Drop files to attach'))) : null,
-  h(Transcript, {
-    sessionId,
-    activeSessionId,
-    viewedSessionId,
-    viewingSubagent,
-    subagentStack,
-    subagentAncestors,
-    bot,
-    room,
-    isRoom,
-    isAgent,
-    isClassic,
-    name,
-    readOnly,
-    pending,
-    transcriptPending,
-    scrollerRef: scroller,
-    transcriptRef,
-    onClearPendingUsers: clearPendingUsers,
-    onSessionUser,
-    onWritingChange,
-    onOpenSubagent: openSubagent,
-    onPopSubagent: popSubagent,
-    onSelectSubagentDepth: selectSubagentDepth,
-    actions,
-    hooks,
-    feed,
-    registry,
-  }),
-  h(ComposerArea, {
-    activeSessionId,
-    botId,
-    isRoom,
-    isClassic,
-    name,
-    locked,
-    waitingForModel,
-    readOnly,
-    viewingSubagent,
-    dmWriting,
-    pendingQueue,
-    composerRootRef,
-    addFilesRef,
-    withdrawRef,
-    insertQuoteRef,
-    runningRef,
-    onSend: send,
-    onStop,
-    onWithdraw,
-    popSubagent,
-    actions,
-    hooks,
-    feed,
-  }),
+  h(ChatErrorBoundary, { name: 'transcript', resetKey: viewedSessionId ?? activeSessionId, variant: 'pane', actions },
+    h(Transcript, {
+      sessionId,
+      activeSessionId,
+      viewedSessionId,
+      viewingSubagent,
+      subagentStack,
+      subagentAncestors,
+      bot,
+      room,
+      isRoom,
+      isAgent,
+      isClassic,
+      name,
+      readOnly,
+      pending,
+      transcriptPending,
+      scrollerRef: scroller,
+      transcriptRef,
+      onClearPendingUsers: clearPendingUsers,
+      onSessionUser,
+      onWritingChange,
+      onOpenSubagent: openSubagent,
+      onPopSubagent: popSubagent,
+      onSelectSubagentDepth: selectSubagentDepth,
+      actions,
+      hooks,
+      feed,
+      registry,
+    })),
+  h(ChatErrorBoundary, { name: 'composer', resetKey: activeSessionId, variant: 'compact', actions },
+    h(ComposerArea, {
+      activeSessionId,
+      botId,
+      isRoom,
+      isClassic,
+      name,
+      locked,
+      waitingForModel,
+      readOnly,
+      viewingSubagent,
+      dmWriting,
+      pendingQueue,
+      composerRootRef: setComposerRootEl,
+      addFilesRef,
+      withdrawRef,
+      insertQuoteRef,
+      runningRef,
+      onSend: send,
+      onStop,
+      onWithdraw,
+      popSubagent,
+      actions,
+      hooks,
+      feed,
+    })),
   !viewingSubagent && !readOnly ? h(TextSelectionOverlay, {
     sessionId: activeSessionId,
     containerRef: scroller,

@@ -1114,6 +1114,86 @@ export function install(rt) {
     return isDelegationWork(work) && !TERMINAL_STATUSES.has(work.status) ? work : undefined
   }
 
+  const DELEGATION_ACTIVE_LIMIT = 100
+  const DELEGATION_RECENT_LIMIT = 12
+  const DELEGATION_RECENT_QUERY_LIMIT = 60
+
+  const isVisibleRoomDelegation = (work) => {
+    if (!isDelegationWork(work) || !isCallWork(work)) return false
+    if (work.originKind === 'request_dedup') return false
+    if (work.visibility !== 'room' || work.privacyScoped === true) return false
+    if (isPrivateBot(rt.botOf(work.botId))) return false
+    if (isPrivateBot(rt.botOf(work.meta?.callerBotId))) return false
+    if (rt.privacy?.isPrivacyScopedWork?.(work) === true) return false
+    return true
+  }
+
+  const visibleResultSeqOf = (room, work) => {
+    if (!TERMINAL_STATUSES.has(work.status) || typeof work.resultRef !== 'string') return undefined
+    const match = /^G(\d+)$/.exec(work.resultRef.trim())
+    if (!match) return undefined
+    const seq = Number(match[1])
+    if (!Number.isInteger(seq) || seq <= 0) return undefined
+    const record = rt.ledger?.record?.(bookOf(room.id), seq)
+      ?? (Array.isArray(room.log) ? room.log.find(line => line.seq === seq) : undefined)
+    if (record === undefined || record.kind !== undefined || record.session === true) return undefined
+    if (typeof record.botId !== 'string' || record.botId !== work.botId) return undefined
+    return seq
+  }
+
+  const projectRoomDelegation = (room, work) => {
+    const startedAt = Number.isFinite(work.startedAt)
+      ? work.startedAt
+      : (Number.isFinite(work.createdAt) ? work.createdAt : 0)
+    const terminal = TERMINAL_STATUSES.has(work.status)
+    const finishedAt = terminal
+      ? (Number.isFinite(work.finishedAt)
+        ? work.finishedAt
+        : (Number.isFinite(work.updatedAt) ? work.updatedAt : null))
+      : null
+    const resultSeq = visibleResultSeqOf(room, work)
+    return {
+      id: work.workId,
+      botId: work.botId,
+      status: work.status,
+      startedAt,
+      ...(finishedAt !== null ? { finishedAt } : {}),
+      ...(resultSeq !== undefined ? { resultSeq } : {}),
+    }
+  }
+
+  const roomDelegationsView = (handleOverride) => {
+    const handle = handleOverride ?? existingDb()
+    if (handle === null || handle === undefined || handle.isClosed?.()) return {}
+    const out = {}
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      if (!room?.id) continue
+      const active = handle.listWorks({
+        kind: 'room_work',
+        roomId: room.id,
+        activeOnly: true,
+        limit: DELEGATION_ACTIVE_LIMIT,
+      })
+        .filter(isVisibleRoomDelegation)
+        .map(work => projectRoomDelegation(room, work))
+        .sort((a, b) => (a.startedAt - b.startedAt) || a.id.localeCompare(b.id))
+      const settled = handle.listWorks({
+        kind: 'room_work',
+        roomId: room.id,
+        statuses: ['done', 'failed', 'stopped'],
+        limit: DELEGATION_RECENT_QUERY_LIMIT,
+      })
+        .filter(isVisibleRoomDelegation)
+        .map(work => projectRoomDelegation(room, work))
+        .sort((a, b) => ((b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt)) || a.id.localeCompare(b.id))
+        .slice(0, DELEGATION_RECENT_LIMIT)
+      const entries = [...active, ...settled]
+      if (entries.length > 0) out[room.id] = entries
+    }
+    return out
+  }
+  rt.roomDelegationsView = roomDelegationsView
+
   const openChildWaitsOf = (workId) => {
     const handle = existingDb()
     if (handle === null || handle.isClosed?.() || !workId) return []
@@ -4571,7 +4651,7 @@ export function install(rt) {
       call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from tool search, browse, Recent tool activity, or after pruning)' },
       offset: { type: 'integer', description: 'Character offset for reading long messages via `around` or long tool outputs via `call_id`' },
       group: { type: 'string', description: 'Optional group id or name you belong to: query your own conversation parts in that group instead of your private chat' },
-      task: { type: 'string', description: 'Optional id of one of your own background tasks (from `view: "overview"` or `task_list`): query that task\'s conversation and tool history' },
+      task: { type: 'string', description: 'Optional id of a legacy archived background task (from `view: "overview"`): query that task\'s conversation and tool history' },
     },
     output,
     async execute(args, exec) {
@@ -4652,9 +4732,9 @@ export function install(rt) {
             : query !== '' ? query
               : around !== '' ? `around ${around}`
                 : toolFilter !== '' ? `tool ${toolFilter}`
-                  : fileFilter !== '' ? `file ${fileFilter}`
+                  : fileFilter !== '' ? 'file'
                     : onlyErrors ? 'errors'
-                      : targetTaskId !== undefined ? `task ${targetTaskId}`
+                      : targetTaskId !== undefined ? 'task'
                         : number !== undefined ? `part ${number}` : ''
         say(room, { who: member.name, botId: member.id, kind: 'lookup', text })
         saveSoon()
@@ -4714,23 +4794,29 @@ export function install(rt) {
         const browsed = await rt.browseOwnChat(botId, { ...scopeOpts, partNumber: number, beforeSeq, afterSeq, limit, includeTools })
         const warn = warnSuffix(browsed.failedParts)
         if (browsed.error) return `${browsed.error}${warn}${partsNote}`
-        if (browsed.lines.length === 0) {
-          return `No messages in ${scopeLabel.toLowerCase()} part ${browsed.part?.number ?? number ?? parts.length} for that range.${warn}${partsNote}`
-        }
+        const partNum = browsed.part?.number ?? number ?? parts.length
+        const totalParts = browsed.totalParts ?? parts.length
         const nav = []
-        const partNum = browsed.part.number
-        if (browsed.hasEarlier && browsed.firstSeq !== undefined) {
-          nav.push(`part: ${partNum}, before_seq: ${browsed.firstSeq}`)
+        if (browsed.hasEarlier) {
+          if (browsed.firstSeq !== undefined) nav.push(`part: ${partNum}, before_seq: ${browsed.firstSeq}`)
+          else if (afterSeq !== undefined) nav.push(`part: ${partNum}, before_seq: ${afterSeq + 1}`)
+          else nav.push(`view: "browse", part: ${partNum}`)
         } else if (partNum > 1) {
           nav.push(`view: "browse", part: ${partNum - 1} (earlier part)`)
         }
-        if (browsed.hasLater && browsed.lastSeq !== undefined) {
-          nav.push(`part: ${partNum}, after_seq: ${browsed.lastSeq}`)
-        } else if (partNum < browsed.totalParts) {
+        if (browsed.hasLater) {
+          if (browsed.lastSeq !== undefined) nav.push(`part: ${partNum}, after_seq: ${browsed.lastSeq}`)
+          else if (beforeSeq !== undefined) nav.push(`part: ${partNum}, after_seq: ${beforeSeq - 1}`)
+          else nav.push(`part: ${partNum}, after_seq: -1`)
+        } else if (partNum < totalParts) {
           nav.push(`part: ${partNum + 1}, after_seq: -1 (next part)`)
         }
+        const capHint = browsed.capped ? '\n(Older entries in this part were outside the log-only scan window; pass before_seq to continue scanning earlier.)' : ''
         const footer = nav.length > 0 ? `\n(Next page: pass ${nav.join(' or ')}${includeTools ? ', include_tools: true' : ''}${extraHint})` : ''
-        return `${scopeLabel}, part ${partNum} (${browsed.lines.length} entries, oldest first):\n${browsed.lines.join('\n')}${footer}${warn}${partsNote}`
+        if (browsed.lines.length === 0) {
+          return `No messages in ${scopeLabel.toLowerCase()} part ${partNum} for that range.${capHint}${footer}${warn}${partsNote}`
+        }
+        return `${scopeLabel}, part ${partNum} (${browsed.lines.length} entries, oldest first):\n${browsed.lines.join('\n')}${capHint}${footer}${warn}${partsNote}`
       }
 
       // 4) Around an anchor (or paginated continuation of a long message via offset).
@@ -4762,19 +4848,32 @@ export function install(rt) {
       }
       if (wantCombined) {
         const effectiveQuery = query !== '' ? query : fileFilter
+        const totalLimit = Math.max(1, Math.min(50, limit ?? 20))
         const [msgRes, toolRes] = await Promise.all([
-          effectiveQuery !== '' ? rt.searchOwnChat(botId, effectiveQuery, { ...scopeOpts, partNumber: number, limit }) : Promise.resolve({ lines: [], every: true, failedParts: [] }),
-          rt.searchToolsOwnChat(botId, { ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit }),
+          effectiveQuery !== '' ? rt.searchOwnChat(botId, effectiveQuery, { ...scopeOpts, partNumber: number, limit: totalLimit }) : Promise.resolve({ lines: [], every: true, failedParts: [] }),
+          rt.searchToolsOwnChat(botId, { ...scopeOpts, query, tool: toolFilter, file: fileFilter, onlyErrors, partNumber: number, limit: totalLimit }),
         ])
         const warn = warnSuffix([...new Set([...(msgRes.failedParts ?? []), ...(toolRes.failedParts ?? [])])])
         if (msgRes.error || toolRes.error) return `${msgRes.error ?? toolRes.error}${warn}${partsNote}`
         const desc = [effectiveQuery ? `"${effectiveQuery}"` : '', toolFilter ? `tool "${toolFilter}"` : '', onlyErrors ? 'errors' : ''].filter(Boolean).join(', ')
-        if (msgRes.lines.length === 0 && toolRes.lines.length === 0) {
-          return `Nothing in ${scopeLabel.toLowerCase()} matched${desc ? ` ${desc}` : ''}.${warn}${partsNote}`
+        const CAP_NOTICE = '(Older messages were not searched.)'
+        const hasCapNotice = msgRes.lines.at(-1) === CAP_NOTICE
+        let msgLines = hasCapNotice ? msgRes.lines.slice(0, -1) : msgRes.lines
+        let toolLines = toolRes.lines
+        if (msgLines.length + toolLines.length > totalLimit) {
+          const baseMsgQuota = totalLimit === 1 ? 1 : Math.ceil(totalLimit / 2)
+          const baseToolQuota = totalLimit - baseMsgQuota
+          const msgKeep = Math.min(msgLines.length, baseMsgQuota + Math.max(0, baseToolQuota - toolLines.length))
+          const toolKeep = Math.min(toolLines.length, totalLimit - msgKeep)
+          msgLines = msgKeep > 0 ? msgLines.slice(-msgKeep) : []
+          toolLines = toolKeep > 0 ? toolLines.slice(-toolKeep) : []
+        }
+        if (msgLines.length === 0 && toolLines.length === 0) {
+          return `Nothing in ${scopeLabel.toLowerCase()} matched${desc ? ` ${desc}` : ''}.${hasCapNotice ? `\n${CAP_NOTICE}` : ''}${warn}${partsNote}`
         }
         const sections = []
-        if (msgRes.lines.length > 0) sections.push(`Messages (${msgRes.every ? 'exact' : 'partial'}, oldest first):\n${msgRes.lines.join('\n')}`)
-        if (toolRes.lines.length > 0) sections.push(`Tool calls (oldest first; pass call_id for full output):\n${toolRes.lines.join('\n')}`)
+        if (msgLines.length > 0) sections.push(`Messages (${msgRes.every ? 'exact' : 'partial'}, oldest first):\n${msgLines.join('\n')}${hasCapNotice ? `\n${CAP_NOTICE}` : ''}`)
+        if (toolLines.length > 0) sections.push(`Tool calls (oldest first; pass call_id and around to read the matching output):\n${toolLines.join('\n')}`)
         return `${scopeLabel}, combined search${desc ? ` for ${desc}` : ''}:\n\n${sections.join('\n\n')}${warn}${partsNote}`
       }
 

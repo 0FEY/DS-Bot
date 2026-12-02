@@ -127,7 +127,7 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
       const containsFile = async (dirs) => {
         for (const dir of dirs ?? []) {
           const approved = await approvedRealDirectory(dir)
-          const candidate = approved === undefined ? undefined : await rootedAccessPath(cleanPath, approved, approved)
+          const candidate = approved === undefined ? undefined : await rootedAccessPath(cleanPath, dir, approved)
           if (candidate !== undefined && within(candidate, approved) && within(realPath, approved)) {
             openPath = candidate
             authorizedRoot = approved
@@ -186,12 +186,12 @@ export async function resolveOutboundFile(rt, { sessionId, path, trustedAuthorId
   const privateOwner = typeof rt.privateOwnerOf === 'function'
     ? await rt.privateOwnerOf(realPath, { self: authorId ?? botId, base: realBase })
     : undefined
-  const home = await rt.real(homedir()).catch(() => resolve(homedir()))
+  const home = await realOf(rt, homedir()).catch(() => resolve(homedir()))
   const team = rt.teamFolder?.()
   const realTeam = team === undefined ? undefined : await realOf(rt, team)
   const hitsSensitive = async (dir) => {
     const realDir = await realOf(rt, dir)
-    const workspaceException = realTeam !== undefined && within(realPath, realTeam) && realTeam !== realDir && within(realTeam, realDir)
+    const workspaceException = realTeam !== undefined && within(realPath, realTeam) && !within(realDir, realTeam) && within(realTeam, realDir)
     return [resolve(dir), realDir].some(candidate => within(realPath, candidate) && !workspaceException)
   }
   let sensitive = false

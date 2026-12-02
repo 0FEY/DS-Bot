@@ -149,7 +149,13 @@ const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? val
 export class LocalAgentAdapter extends LlmAdapter {
   // deps: {rt, findExecutable, spawnEngine(kind,route,engine), record(sessionId),
   //        saveRecord, dropRecord, presetFor(sessionId), toolsFor(options), signInHint(route),
-  //        usedModels(route), savedWindow(route,model), saveWindow(route,model,size)}
+  //        usedModels(route), savedWindow(route,model), saveWindow(route,model,size),
+  //        setTimeout, clearTimeout}
+  // setTimeout/clearTimeout are an optional clock for the idle watchdog alone,
+  // defaulting to the globals; tests inject a fake one so the watchdog's state
+  // machine is stepped deterministically instead of by wall clock (#2716). The
+  // pair is read at each use, so t.mock.timers keeps working for callers that
+  // mock the globals after construction.
   constructor(deps) {
     super()
     this.deps = deps
@@ -620,7 +626,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     let quietMs = 0
     let toolWasRunning = false
     const arm = (ms) => {
-      live.idle = setTimeout(() => {
+      const setClockTimeout = this.deps.setTimeout ?? setTimeout
+      live.idle = setClockTimeout(() => {
         if (live.dead) return
         quietMs += ms
         if (live.state === 'suspended') {
@@ -646,7 +653,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.idle.unref?.()
     }
     live.scheduleIdle = () => {
-      clearTimeout(live.idle)
+      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+      clearClockTimeout(live.idle)
       quietMs = 0
       toolWasRunning = false
       if (live.dead || !(idleCloseMs > 0)) return
@@ -796,7 +804,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.dead) return
     this.flushContext(live)
     live.dead = true
-    clearTimeout(live.idle)
+    const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+    clearClockTimeout(live.idle)
     if (error !== undefined) {
       live.closeFailure = { type: 'error', error }
       void this.stopTurn(live, error.message)
@@ -1093,6 +1102,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.push({ type: 'call', name, args, dshCallId })
       })
     }, {
+      schemaBudget: live.spec?.mcpSchemaBudget,
       onToolsListed: (listed) => {
         const listedSig = toolSignature(listed)
         live.servedToolSig = listedSig
@@ -1118,6 +1128,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (options.purpose === 'compaction') {
       yield* digestChunks(options.messages)
       return
+    }
+    // A part-switch handoff note degrades to the same one-shot digest rather than ever
+    // opening a turn on the live CLI session it would freeze behind.
+    if (options.purpose === 'handoff') {
+      yield* digestChunks(options.messages)
+      return
+    }
+    // The steward needs a JSON decision a digest can never be; local parts ask their
+    // CLI through a one-off session instead, so a steward request reaching the live
+    // adapter is a routing bug worth failing loudly.
+    if (options.purpose === 'steward') {
+      throw new LlmError('steward decisions must not run on a live local-agent session', 'INVALID_REQUEST')
     }
     if (options.purpose === 'aside') {
       throw new LlmError('aside requests must not run on a live local-agent session', 'INVALID_REQUEST')

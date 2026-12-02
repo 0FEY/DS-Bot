@@ -24,7 +24,7 @@ function wholeFileTail(dir, count) {
   let total = 0
   for (const name of ['main.log', 'main.1.log', 'main.2.log']) {
     let text
-    try { text = readFileSync(join(dir, name), 'utf8') } catch { break }
+    try { text = readFileSync(join(dir, name), 'utf8') } catch { continue }
     const lines = text.split(/\r?\n/u)
     if (lines.at(-1) === '') lines.pop()
     const tail = lines.slice(-(count - total))
@@ -102,6 +102,20 @@ test('the log rotates by size and its tail reads across the files', (t) => {
   assert.equal(tail.length, 12)
   assert.equal(tail.at(-2), '2026-10-28T08:00:00.000Z [main] line 39 %USERPROFILE%')
   assert.ok(tail.every(line => !line.includes('测试')))
+})
+
+test('the tail continues into rotations while main.log is missing mid-rename', (t) => {
+  const dir = folder(t)
+  writeFileSync(join(dir, 'main.1.log'), 'middle\nnewest\n')
+  writeFileSync(join(dir, 'main.2.log'), 'oldest\n')
+  assert.deepEqual(new LogFile({ dir, now: at }).tail(3), ['oldest', 'middle', 'newest'])
+})
+
+test('the tail continues past a missing rotation slot', (t) => {
+  const dir = folder(t)
+  writeFileSync(join(dir, 'main.log'), 'middle\nnewest\n')
+  writeFileSync(join(dir, 'main.2.log'), 'oldest\n')
+  assert.deepEqual(new LogFile({ dir, now: at }).tail(3), ['oldest', 'middle', 'newest'])
 })
 
 test('the backward tail matches whole-file reads across UTF-8, CRLF and rotations', (t) => {
@@ -227,10 +241,13 @@ test('the lines of a chunk go to disk in one write, cut where the file rotates',
   const line = index => `2026-10-28T08:00:00.000Z [engine] line ${String(index).padStart(2, '0')}\n`
   const log = new LogFile({ dir, limit: 400, redact: windows, now: at })
   log.write('engine', 'line 00\nline 01\nline 02\n')
+  assert.equal(writes.mock.callCount(), 0)
+  log.flushSync()
   assert.equal(writes.mock.callCount(), 1)
   log.write('engine', Array.from({ length: 12 }, (_, index) => `line ${String(index + 3).padStart(2, '0')}\n`).join(''))
-  assert.equal(writes.mock.callCount(), 3)
+  assert.equal(writes.mock.callCount(), 1)
   log.close()
+  assert.equal(writes.mock.callCount(), 3)
   assert.equal(readFileSync(join(dir, 'main.1.log'), 'utf8'), Array.from({ length: 9 }, (_, index) => line(index)).join(''))
   assert.equal(readFileSync(join(dir, 'main.log'), 'utf8'), Array.from({ length: 6 }, (_, index) => line(index + 9)).join(''))
 })
@@ -293,6 +310,7 @@ test('a console whose reader went away fails its writes quietly (#2171)', async 
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(stream.destroyed, true)
   assert.deepEqual(uncaught, [])
+  await log.flushAsync()
   assert.match(readFileSync(join(dir, 'main.log'), 'utf8'), /\[main\] Checking for update\n/)
 })
 
