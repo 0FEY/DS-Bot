@@ -1306,3 +1306,61 @@ test('Batch 3 host: Chinese command aliases, todos/goal/context projections, ses
   assert.equal(imgBody.ok, true)
   assert.equal(typeof imgBody.value.id, 'string')
 })
+
+test('session-question-hold pauses timed question expiry on the host, enforces ownership, and allows answering after hold', async (t) => {
+  const h = makeHarness({ ownWindow: true })
+  t.after(h.stop)
+  const closeFeed = await h.connectLocalFeed()
+  t.after(closeFeed)
+
+  h.setAttachWaitRemainingMs(60)
+  const askPromise = h.runUserQuestionWaterfall({
+    agent: h.liveAgents.get('classic-1'),
+    wait: { callId: 'call-hold-1', timed: true },
+    questions: [{ id: 'q1', question: 'Take your time?' }],
+  })
+  await new Promise(resolve => setImmediate(resolve))
+
+  const before = (await h.call('session-controls', { sessionId: 'classic-1' })).body.value
+  const reqId = before.questions[0]?.id
+  assert.ok(reqId, 'timed question should be visible')
+  assert.equal(before.questions[0]?.timed, true)
+  assert.notEqual(before.questions[0]?.held, true)
+  assert.ok(Number.isFinite(before.questions[0]?.deadlineAt))
+
+  // Wrong owner is rejected.
+  const badOwner = await h.call('session-question-hold', {
+    sessionId: 'foreign-session',
+    requestId: reqId,
+    held: true,
+  })
+  assert.equal(badOwner.body.ok, false)
+  assert.equal(badOwner.body.error.code, 'bot/not-found')
+
+  // Hold pauses the countdown so it survives past the original 60ms timeout.
+  const heldRes = await h.call('session-question-hold', {
+    sessionId: 'classic-1',
+    requestId: reqId,
+    held: true,
+  })
+  assert.equal(heldRes.body.ok, true)
+  assert.deepEqual(heldRes.body.value, { accepted: true, held: true })
+
+  await new Promise(resolve => setTimeout(resolve, 95))
+
+  const during = (await h.call('session-controls', { sessionId: 'classic-1' })).body.value
+  assert.equal(during.questions.length, 1, 'held question must not time out while held')
+  assert.equal(during.questions[0]?.held, true)
+  assert.equal(during.questions[0]?.deadlineAt, undefined)
+
+  // Answer succeeds after original deadline passed.
+  const answered = await h.call('session-question-answer', {
+    sessionId: 'classic-1',
+    requestId: reqId,
+    answers: [{ id: 'q1', selected: [], custom: 'yes, thanks' }],
+  })
+  assert.equal(answered.body.ok, true)
+  assert.deepEqual(await askPromise, {
+    answers: [{ id: 'q1', selected: [], custom: 'yes, thanks' }],
+  })
+})

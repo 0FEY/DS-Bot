@@ -1,12 +1,15 @@
 // Classic Agent mode sidebar, session header, and blank-session hero for the desktop
 // app's own interface (docs/plans/2026-11-21-own-frontend.md): a plain session list
 // (create, rename, archive) sharing the exact same conversation view and workspace right panel.
-import { createElement as h, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { call } from '../../../ds-bot/src/client/api.js'
 import { FishLogo } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { ArchiveIcon, DotsIcon, FolderIcon, PencilIcon, PlusIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
+import { ArchiveIcon, ChevronRightIcon, DotsIcon, FolderIcon, PencilIcon, PeopleIcon, PlusIcon, SidebarIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
+import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
 import { activityTime } from '../../../ds-bot/src/shared/conversation-order.js'
+import { BackgroundJobPanel, JOB_STATUS_LABELS, JobStopButton, jobStatusTone } from './background-job-panel.js'
 
 const sessionLabel = session => (!session.blank && session.title && session.title.trim() !== '' ? session.title : t('New session'))
 
@@ -215,10 +218,194 @@ export function ClassicSidebar({ useRoster, useSessions, useSessionStatus, useUi
 
 const NO_STATUS_MAP = new Map()
 const NO_UI_STATE = {}
+const EMPTY_LIST = []
 const useNoStatus = selector => selector(NO_STATUS_MAP)
 const useNoUi = selector => selector(NO_UI_STATE)
 
-export function ClassicHeader({ sessionId, agent, useSessions, useSessionStatus, useUi, actions, readOnly = false, sidebarWide = true }) {
+function subagentModeText(mode) {
+  if (mode === 'continuable') return t('Continuable')
+  if (mode === 'one-shot' || mode === 'one_shot') return t('One-shot')
+  if (mode === 'external') return t('External')
+  return ''
+}
+
+function usePopoverDismiss(open, rootRef, close) {
+  useEscape(close, open, { priority: 25 })
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return undefined
+    const onDown = (event) => {
+      if (rootRef.current && event.target && rootRef.current.contains(event.target)) return
+      close()
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [open, rootRef, close])
+}
+
+function ClassicSubagentMenu({ sessionId, catalog, useSessionStatus, onOpenSubagent }) {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef(null)
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+
+  const items = Array.isArray(catalog) ? catalog : EMPTY_LIST
+  const childIds = useMemo(() => items.map(item => item.childSessionId), [items])
+  const runningKey = (useSessionStatus ?? useNoStatus)(map => JSON.stringify(
+    childIds.map(id => [id, map.get(id)?.running === true]),
+  ))
+  const runningById = useMemo(() => new Map(JSON.parse(runningKey)), [runningKey])
+
+  if (items.length === 0) return null
+  const runningCount = items.filter(item => runningById.get(item.childSessionId) === true).length
+
+  return h('div', { ref: rootRef, className: 'dsb-classic-pop-wrap' },
+    h('button', {
+      type: 'button',
+      className: 'dsb-classic-bar-pill',
+      'data-classic-subagents': '',
+      'data-active': runningCount > 0 ? '' : undefined,
+      'aria-haspopup': 'menu',
+      'aria-expanded': open,
+      'aria-label': t('Subagents'),
+      title: t('Subagents'),
+      onClick: () => setOpen(v => !v),
+    },
+    h(PeopleIcon),
+    h('span', { className: 'dsb-classic-pill-count' }, String(items.length)),
+    runningCount > 0 ? h('span', { className: 'dsb-classic-bar-dot', 'aria-hidden': true }) : null),
+    open ? h('div', { className: 'dsb-classic-popover', role: 'menu', 'aria-label': t('Subagents') },
+      h('div', { className: 'dsb-classic-pop-head' }, t('Subagents')),
+      h('div', { className: 'dsb-classic-pop-list' },
+        items.map((item) => {
+          const isRunning = runningById.get(item.childSessionId) === true
+          const label = item.label || item.name || item.childSessionId
+          const modeLabel = subagentModeText(item.mode)
+          const clickable = item.mode !== 'external' && typeof onOpenSubagent === 'function'
+          return h('button', {
+            key: item.childSessionId,
+            type: 'button',
+            role: 'menuitem',
+            className: 'dsb-classic-pop-row',
+            disabled: !clickable,
+            onClick: () => {
+              if (!clickable) return
+              onOpenSubagent({
+                sessionId: item.childSessionId,
+                parentSessionId: sessionId,
+                mode: item.mode || 'unknown',
+                label,
+                name: item.name || '',
+              })
+              setOpen(false)
+            },
+          },
+          h('span', { className: 'dsb-classic-pop-title', title: label }, label),
+          h('span', { className: 'dsb-classic-pop-meta' },
+            isRunning
+              ? h('span', { className: 'dsb-tool-pill', 'data-tone': 'ok' }, t('Running'))
+              : h('span', { className: 'dsb-tool-pill' }, t('Completed')),
+            modeLabel ? h('span', { className: 'dsb-tool-pill' }, modeLabel) : null))
+        }))) : null)
+}
+
+function ClassicJobsMenu({ sessionId, feed, readOnly }) {
+  const [open, setOpen] = useState(false)
+  const [jobs, setJobs] = useState(EMPTY_LIST)
+  const [previewId, setPreviewId] = useState(null)
+  const rootRef = useRef(null)
+  const mountedRef = useRef(true)
+  const close = useCallback(() => setOpen(false), [])
+  usePopoverDismiss(open, rootRef, close)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  const refresh = useCallback(async () => {
+    if (!sessionId) { setJobs(EMPTY_LIST); return }
+    try {
+      const res = await call('job-list', { sessionId })
+      if (!mountedRef.current) return
+      setJobs(Array.isArray(res?.jobs) ? res.jobs : EMPTY_LIST)
+    } catch {
+      if (mountedRef.current) setJobs(EMPTY_LIST)
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    setPreviewId(null)
+    if (!sessionId) { setJobs(EMPTY_LIST); return undefined }
+    void refresh()
+    if (!feed || typeof feed.on !== 'function') return undefined
+    return feed.on((event, data) => {
+      if (event !== 'jobs') return
+      if (data?.sessionId && data.sessionId !== sessionId) return
+      void refresh()
+    })
+  }, [sessionId, feed, refresh])
+
+  useEffect(() => {
+    if (open) void refresh()
+  }, [open, refresh])
+
+  if (jobs.length === 0) return null
+  const runningCount = jobs.filter(item => item?.status === 'running' || item?.status === 'stopping').length
+
+  return h('div', { ref: rootRef, className: 'dsb-classic-pop-wrap' },
+    h('button', {
+      type: 'button',
+      className: 'dsb-classic-bar-pill',
+      'data-classic-jobs': '',
+      'data-active': runningCount > 0 ? '' : undefined,
+      'aria-haspopup': 'dialog',
+      'aria-expanded': open,
+      'aria-label': t('Background jobs'),
+      title: t('Background jobs'),
+      onClick: () => setOpen(v => !v),
+    },
+    h(TerminalIcon),
+    h('span', { className: 'dsb-classic-pill-count' }, String(runningCount > 0 ? runningCount : jobs.length)),
+    runningCount > 0 ? h('span', { className: 'dsb-classic-bar-dot', 'aria-hidden': true }) : null),
+    open ? h('div', { className: 'dsb-classic-popover dsb-classic-jobs-pop', role: 'dialog', 'aria-label': t('Background jobs') },
+      h('div', { className: 'dsb-classic-pop-head' },
+        h('span', null, t('Background jobs')),
+        runningCount > 0 ? h('span', { className: 'dsb-tool-pill', 'data-tone': 'warn' }, t('{count} running', { count: runningCount })) : null),
+      h('div', { className: 'dsb-classic-pop-list' },
+        jobs.map((item) => {
+          const isOpen = previewId === item.id
+          return h('div', { key: item.id, className: 'dsb-classic-job-item' },
+            h('div', { className: 'dsb-classic-job-head' },
+              h('button', {
+                type: 'button',
+                className: 'dsb-classic-job-toggle',
+                'aria-expanded': isOpen,
+                onClick: () => setPreviewId(cur => (cur === item.id ? null : item.id)),
+              },
+              h('span', { className: 'dsb-classic-job-chev', 'data-open': isOpen ? '' : undefined, 'aria-hidden': true }, h(ChevronRightIcon)),
+              h('span', { className: 'dsb-classic-pop-title', title: item.label || item.id }, item.label || item.id)),
+              h('span', { className: 'dsb-tool-pill', 'data-tone': jobStatusTone(item.status) }, t(JOB_STATUS_LABELS[item.status] ?? item.status)),
+              item.status === 'running' && !readOnly
+                ? h(JobStopButton, { sessionId, jobId: item.id, onStopped: () => { void refresh() } })
+                : null),
+            isOpen ? h('div', { className: 'dsb-classic-job-body' },
+              h(BackgroundJobPanel, { sessionId, jobId: item.id, feed, readOnly, initialStatus: item.status })) : null)
+        }))) : null)
+}
+
+export function ClassicHeader({
+  sessionId,
+  agent,
+  useSessions,
+  useSessionStatus,
+  useUi,
+  actions,
+  readOnly = false,
+  sidebarWide = true,
+  subagentCatalog = EMPTY_LIST,
+  onOpenSubagent = null,
+  feed = null,
+}) {
   const hasRow = useSessions(list => list.byId[sessionId] !== undefined)
   const title = useSessions((list) => {
     const row = list.byId[sessionId]
@@ -316,7 +503,10 @@ export function ClassicHeader({ sessionId, agent, useSessions, useSessionStatus,
       'aria-haspopup': 'menu',
       title: t('Session actions'),
       onClick: openActionsMenu,
-    }, h(DotsIcon)) : null))
+    }, h(DotsIcon)) : null),
+  h('div', { className: 'dsb-classic-bar-tools' },
+    h(ClassicSubagentMenu, { sessionId, catalog: subagentCatalog, useSessionStatus, onOpenSubagent }),
+    h(ClassicJobsMenu, { sessionId, feed, readOnly })))
 }
 
 export function AgentEmptyHero({ cwd, actions, readOnly = false, noSession = false }) {

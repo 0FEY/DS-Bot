@@ -858,8 +858,14 @@ export function App() {
     nextChatKeyState = { shown, chatId: same ? (chatId ?? prev.chatId) : chatId, key: chatKey }
   }
   const [viewingSubagent, setViewingSubagent] = useState(false)
+  const [classicSubagents, setClassicSubagents] = useState([])
+  const openSubagentRef = useRef(null)
+  const handleOpenClassicSubagent = useCallback((entry) => {
+    openSubagentRef.current?.(entry)
+  }, [])
   useEffect(() => {
     setViewingSubagent(false)
+    setClassicSubagents([])
   }, [chatKey])
   useLayoutEffect(() => {
     chatKeyRef.current = nextChatKeyState
@@ -927,10 +933,21 @@ export function App() {
               actions,
               readOnly,
               sidebarWide: isNarrow ? drawerOpen : !classicHidden,
+              subagentCatalog: classicSubagents,
+              onOpenSubagent: handleOpenClassicSubagent,
+              feed: team.chat,
             })
             : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent, showCleanHistory: true }))),
       h(ChatErrorBoundary, { name: 'chat', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'pane', actions },
-        h(Chat, { key: chatKey, sessionId: shown, team, classic: Boolean(shownAgent), onViewingSubagentChange: setViewingSubagent })))
+        h(Chat, {
+          key: chatKey,
+          sessionId: shown,
+          team,
+          classic: Boolean(shownAgent),
+          onViewingSubagentChange: setViewingSubagent,
+          onSubagentCatalogChange: shownAgent ? setClassicSubagents : undefined,
+          openSubagentRef: shownAgent ? openSubagentRef : undefined,
+        })))
       : (inClassicMode
         ? h('div', { className: 'dsb-classic-none' }, h(AgentEmptyHero, { actions, readOnly, noSession: true }))
         : (rosterReady ? h('div', { className: 'bt-empty' }, t('Setting up your Main Bot…')) : null)))),

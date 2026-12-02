@@ -86,6 +86,9 @@ function resolveOpenPreviews(panel) {
         sessionId: entry.sessionId ?? null,
         root: entry.root ?? null,
         fallback: typeof entry.fallback === 'function' ? entry.fallback : null,
+        virtual: entry.virtual === true,
+        kind: typeof entry.kind === 'string' ? entry.kind : null,
+        text: typeof entry.text === 'string' ? entry.text : null,
       })
     } else if (id === 'preview' && typeof panel?.file === 'string' && panel.file !== '') {
       seen.add(id)
@@ -1842,8 +1845,31 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     const reqId = (fileReqsRef.current.get(entry.id) ?? 0) + 1
     fileReqsRef.current.set(entry.id, reqId)
     const effectiveSessionId = entry.sessionId ?? sessionId
-    const entryKey = `${effectiveSessionId ?? ''}:${entry.root ?? ''}:${entry.path}`
+    const entryKey = entry.virtual
+      ? `virtual:${entry.id}:${entry.path}:${entry.text?.length ?? 0}`
+      : `${effectiveSessionId ?? ''}:${entry.root ?? ''}:${entry.path}`
     loadedKeysRef.current.set(entry.id, entryKey)
+    if (entry.virtual) {
+      const content = typeof entry.text === 'string' ? entry.text : ''
+      setFileStates(current => ({
+        ...current,
+        [entry.id]: {
+          key: entryKey,
+          path: entry.path,
+          data: {
+            kind: entry.kind || 'markdown',
+            path: entry.path,
+            name: entry.path,
+            text: content,
+            size: content.length,
+          },
+          loading: false,
+          error: '',
+          updated: false,
+        },
+      }))
+      return
+    }
     if (!silent) {
       setFileStates(current => ({
         ...current,
@@ -1932,7 +1958,9 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     })
     for (const entry of previewEntries) {
       const effectiveSessionId = entry.sessionId ?? sessionId
-      const entryKey = `${effectiveSessionId ?? ''}:${entry.root ?? ''}:${entry.path}`
+      const entryKey = entry.virtual
+        ? `virtual:${entry.id}:${entry.path}:${entry.text?.length ?? 0}`
+        : `${effectiveSessionId ?? ''}:${entry.root ?? ''}:${entry.path}`
       if (loadedKeysRef.current.get(entry.id) !== entryKey) {
         loadPreviewEntry(entry, { silent: false, retry: false })
       }
@@ -1943,6 +1971,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   // or auto-refresh silently when enabled, even if the Files tab is hidden or closed.
   const activePreviewId = activePreview?.id ?? null
   const activePreviewPath = activePreview?.path ?? ''
+  const activePreviewVirtual = activePreview?.virtual === true
   const activePreviewState = activePreviewId ? fileStates[activePreviewId] : null
   const activePreviewSessionId = activePreview?.sessionId ?? sessionId
   const activePreviewRoot = activePreviewState?.data?.root || activePreview?.root || ''
@@ -1951,7 +1980,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     : ''
   const activePreviewWatchParent = parentRelDir(activePreviewRelPath)
   useEffect(() => {
-    if (!visible || !activePreviewId || !activePreviewPath) return undefined
+    if (!visible || !activePreviewId || !activePreviewPath || activePreviewVirtual) return undefined
     let alive = true
     let watchId = null
     let watchReq = 0
@@ -2056,7 +2085,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       off()
       if (watchId) void call('workspace-unwatch', { watchId }).catch(() => {})
     }
-  }, [visible, activePreviewId, activePreviewPath, activePreviewWatchParent, activePreviewSessionId, activePreviewRoot, sessionId, feed])
+  }, [visible, activePreviewId, activePreviewPath, activePreviewVirtual, activePreviewWatchParent, activePreviewSessionId, activePreviewRoot, sessionId, feed])
 
   // Lazily mount plugin tabs only once opened/activated, keep them mounted while open,
   // and unmount them as soon as their tab is closed or unregistered.
@@ -2141,10 +2170,10 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         loading: state.loading,
         error: state.error,
         updated: state.updated === true,
-        onReload: () => loadPreviewEntry(entry, { silent: true, retry: true }),
+        onReload: entry.virtual ? null : () => loadPreviewEntry(entry, { silent: true, retry: true }),
         autoRefresh,
-        onToggleAutoRefresh: toggleAutoRefresh,
-        onRetry: state.outsideWorkspace ? null : () => loadPreviewEntry(entry, { silent: false, retry: true }),
+        onToggleAutoRefresh: entry.virtual ? null : toggleAutoRefresh,
+        onRetry: entry.virtual || state.outsideWorkspace ? null : () => loadPreviewEntry(entry, { silent: false, retry: true }),
       }))
     }),
     hasChanges

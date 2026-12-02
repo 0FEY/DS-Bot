@@ -2125,6 +2125,7 @@ export const Composer = memo(function Composer({
 // session subscription so streaming tokens never re-render the composer or any dock.
 export const ComposerArea = memo(function ComposerArea({
   activeSessionId,
+  viewedSessionId,
   botId,
   isRoom,
   isClassic,
@@ -2161,7 +2162,10 @@ export const ComposerArea = memo(function ComposerArea({
   const useBrowserTabs = hooks.useBrowserTabs ?? NO_OBJ_HOOK
   const useBrowserPages = hooks.useBrowserPages ?? NO_OBJ_HOOK
 
-  const sessionRunning = hooks.useSessionStatus(map => map.get(activeSessionId)?.running === true)
+  const subagentContinuable = Boolean(viewingSubagent && viewingSubagent.mode === 'continuable')
+  const subagentReadOnly = Boolean(viewingSubagent && !subagentContinuable)
+  const composerSessionId = subagentContinuable && viewedSessionId ? viewedSessionId : activeSessionId
+  const sessionRunning = hooks.useSessionStatus(map => map.get(composerSessionId)?.running === true)
   const running = sessionRunning || (!isRoom && dmWriting)
   if (runningRef) runningRef.current = running
 
@@ -2191,13 +2195,16 @@ export const ComposerArea = memo(function ComposerArea({
     return () => { offFeed?.() }
   }, [isRoom, activeSessionId, feed])
 
-  const placeholder = waitingForModel
-    ? t('Pick a model and {name} can start.', { name })
-    : name ? t('Message {name}', { name }) : t('Message')
+  const subagentLabel = viewingSubagent?.label || viewingSubagent?.name || ''
+  const placeholder = subagentContinuable
+    ? (subagentLabel ? t('Message {name}', { name: subagentLabel }) : t('Message subagent'))
+    : waitingForModel
+      ? t('Pick a model and {name} can start.', { name })
+      : name ? t('Message {name}', { name }) : t('Message')
 
   const dock = (dockName, element) => h(CardErrorBoundary, {
     name: `dock:${dockName}`,
-    resetKey: activeSessionId,
+    resetKey: composerSessionId,
     raised: true,
     actions,
   }, element)
@@ -2214,7 +2221,7 @@ export const ComposerArea = memo(function ComposerArea({
     !isRoom && !viewingSubagent ? dock('handoff', h(MemoHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions })) : null,
     !isRoom && !viewingSubagent ? dock('computer-handoff', h(MemoComputerHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions })) : null,
     !isRoom && !viewingSubagent ? dock('app-access', h(MemoAppAccessDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions })) : null,
-    !isRoom && !viewingSubagent ? dock('approval', h(MemoApprovalDock, { botId, sessionId: activeSessionId, useWork, actions, readOnly })) : null,
+    !isRoom && (!viewingSubagent || isClassic) ? dock('approval', h(MemoApprovalDock, { botId, sessionId: activeSessionId, subagentSessionId: viewingSubagent?.sessionId ?? null, useWork, actions, readOnly })) : null,
     !isRoom && !viewingSubagent ? dock('classic-plan', h(MemoClassicPlanReviewDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, actions, readOnly })) : null,
     !isRoom && !viewingSubagent ? dock('classic-question', h(MemoClassicQuestionDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, useConnection: hooks.useConnection, actions, readOnly })) : null,
     !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('btw', h(MemoBtwDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
@@ -2227,8 +2234,8 @@ export const ComposerArea = memo(function ComposerArea({
       actions,
       onUpdated: setSessionControls,
     })) : null,
-    !viewingSubagent ? dock('queue', h(MemoDesktopQueueDock, {
-      sessionId: activeSessionId,
+    !subagentReadOnly ? dock('queue', h(MemoDesktopQueueDock, {
+      sessionId: composerSessionId,
       running,
       readOnly,
       useSessionQueues,
@@ -2237,10 +2244,10 @@ export const ComposerArea = memo(function ComposerArea({
       classic: isClassic,
       onWithdraw,
     })) : null,
-    viewingSubagent
+    subagentReadOnly
       ? h(MemoSubagentReadOnlyBar, { onBack: popSubagent })
       : h(Composer, {
-        sessionId: activeSessionId,
+        sessionId: composerSessionId,
         disabled: locked,
         running,
         placeholder,

@@ -683,13 +683,22 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
       }
       if (!hidden(turn) && Number.isInteger(turn)) {
         const endMark = Number.isFinite(item.time) ? { seq: item.seq, time: item.time } : { seq: item.seq }
+        const reasonKind = item.data?.reason?.kind
+        const aborted = reasonKind === 'aborted' || reasonKind === 'interrupted'
         rows.push({
           kind: 'turn-tail',
           key: `turn-tail:${turn}`,
           seq: item.seq,
           time: null,
           turn,
-          turnInfo: { turn, status: 'closed', start: turnStarts.get(turn) ?? endMark, end: endMark },
+          turnInfo: {
+            turn,
+            status: 'closed',
+            start: turnStarts.get(turn) ?? endMark,
+            end: endMark,
+            ...(failure !== undefined ? { failed: true } : {}),
+            ...(aborted ? { aborted: true } : {}),
+          },
         })
       }
       currentTurn = undefined
@@ -1262,4 +1271,124 @@ export function buildSessionRowParts(log, { roster, sessionId, classic = false }
 export function buildSessionRows(log, { roster, sessionId, classic = false } = {}) {
   const { committed, live } = buildSessionRowParts(log, { roster, sessionId, classic })
   return live.length === 0 ? committed : [...committed, ...live]
+}
+
+const PROCESS_STEP_KINDS = new Set(['tool', 'assistant'])
+
+function isClosingAnswerRow(row) {
+  return row?.kind === 'assistant' && ((row.texts?.length ?? 0) > 0 || (row.images?.length ?? 0) > 0)
+}
+
+/**
+ * Groups settled/live Classic-mode rows per turn so intermediate steps (tool calls and
+ * pre-answer assistant/reasoning rows) fold behind a collapsible `TurnProcessBar` while
+ * keeping user messages, the closing final answer, deliverables, changes, and errors outside.
+ */
+export function groupClassicTurnRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return []
+
+  // Collect per-turn metadata (closed tail, errors, last tool / closing answer positions).
+  const turnMeta = new Map()
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    if (!Number.isInteger(row?.turn)) continue
+    let info = turnMeta.get(row.turn)
+    if (!info) {
+      info = {
+        turn: row.turn,
+        tail: null,
+        hasError: false,
+        lastToolIdx: -1,
+        closingAnswerIdx: -1,
+        minTime: Infinity,
+        maxTime: -Infinity,
+      }
+      turnMeta.set(row.turn, info)
+    }
+    const startTs = Number.isFinite(row.block?.callTime) ? row.block.callTime : row.time
+    if (Number.isFinite(startTs) && startTs < info.minTime) info.minTime = startTs
+    if (Number.isFinite(row.time) && row.time > info.maxTime) info.maxTime = row.time
+    if (row.kind === 'turn-tail') {
+      info.tail = row
+      if (row.turnInfo?.failed === true || row.turnInfo?.aborted === true) info.hasError = true
+      if (Number.isFinite(row.turnInfo?.start?.time) && row.turnInfo.start.time < info.minTime) {
+        info.minTime = row.turnInfo.start.time
+      }
+      if (Number.isFinite(row.turnInfo?.end?.time) && row.turnInfo.end.time > info.maxTime) {
+        info.maxTime = row.turnInfo.end.time
+      }
+    } else if (row.kind === 'turn-error') {
+      info.hasError = true
+    } else if (row.kind === 'tool') {
+      info.lastToolIdx = i
+      if (row.block?.error?.code === 'interrupted') info.hasError = true
+    } else if (isClosingAnswerRow(row)) {
+      info.closingAnswerIdx = i
+    }
+  }
+
+  // Decide which rows belong to each turn's collapsible process group.
+  const processIndicesByTurn = new Map()
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    if (!Number.isInteger(row?.turn) || !PROCESS_STEP_KINDS.has(row.kind)) continue
+    const info = turnMeta.get(row.turn)
+    if (!info) continue
+    // Keep the closing final answer outside the process bar when it follows all tool calls.
+    const hasClosingAnswer = info.closingAnswerIdx > info.lastToolIdx
+    if (hasClosingAnswer && i === info.closingAnswerIdx) continue
+    let list = processIndicesByTurn.get(row.turn)
+    if (!list) {
+      list = []
+      processIndicesByTurn.set(row.turn, list)
+    }
+    list.push(i)
+  }
+
+  const emittedTurnGroups = new Set()
+  const groupedIndices = new Set()
+  const groupAtFirstIndex = new Map()
+  for (const [turn, indices] of processIndicesByTurn) {
+    if (indices.length === 0) continue
+    const info = turnMeta.get(turn)
+    const groupRows = indices.map(idx => rows[idx])
+    const toolCount = groupRows.filter(r => r.kind === 'tool').length
+    const hasClosingAnswer = info.closingAnswerIdx > info.lastToolIdx
+    // Skip wrapping a turn with zero tool calls and no closing answer (e.g. a lone streaming/thinking reply).
+    if (toolCount === 0 && !hasClosingAnswer) continue
+    const running = info.tail === null
+    const errored = info.hasError
+    const tailStart = info.tail?.turnInfo?.start?.time
+    const tailEnd = info.tail?.turnInfo?.end?.time
+    const durationMs = Number.isFinite(tailStart) && Number.isFinite(tailEnd)
+      ? Math.max(0, tailEnd - tailStart)
+      : (Number.isFinite(info.minTime) && Number.isFinite(info.maxTime) && info.maxTime >= info.minTime
+        ? info.maxTime - info.minTime
+        : undefined)
+    for (const idx of indices) groupedIndices.add(idx)
+    groupAtFirstIndex.set(indices[0], {
+      kind: 'turn-process',
+      key: `turn-process:${turn}`,
+      turn,
+      rows: groupRows,
+      running,
+      errored,
+      toolCount,
+      stepCount: groupRows.length,
+      durationMs,
+    })
+  }
+
+  const out = []
+  for (let i = 0; i < rows.length; i += 1) {
+    const group = groupAtFirstIndex.get(i)
+    if (group && !emittedTurnGroups.has(group.turn)) {
+      emittedTurnGroups.add(group.turn)
+      out.push(group)
+      continue
+    }
+    if (groupedIndices.has(i)) continue
+    out.push({ kind: 'row', row: rows[i] })
+  }
+  return out
 }

@@ -11,6 +11,7 @@ import { pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-lo
 import { mentionableBots } from '../../../ds-bot/src/client/user-message.js'
 import { AgentEmptyHero } from './classic-sidebar.js'
 import { SessionTranscript, UserAttachments, useSessionFollow } from './session-chat.js'
+import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
 import { SubagentLineageBar } from './subagent-viewer.js'
 import { UserMessageText } from './user-text.js'
 
@@ -467,6 +468,7 @@ export const Transcript = memo(function Transcript({
   onOpenSubagent,
   onPopSubagent,
   onSelectSubagentDepth,
+  onSubagentCatalogChange,
   actions,
   hooks,
   feed,
@@ -929,6 +931,25 @@ export const Transcript = memo(function Transcript({
     onRevealFolder: revealRoomFolder,
   }), [roomMentionBots, actions, openRoomFile, revealRoomFolder])
 
+  const subagentProjection = dmChat.log?.projections?.values?.subagentCatalog
+  const rootSubagentCatalog = useMemo(() => {
+    if (isRoom || viewingSubagent) return null
+    return resolveSubagentCatalog({
+      events: dmChat.log?.events,
+      projections: subagentProjection === undefined ? null : { values: { subagentCatalog: subagentProjection } },
+    })
+  }, [isRoom, viewingSubagent, dmChat.log?.events, subagentProjection])
+  const rootSubagentCatalogKey = useMemo(
+    () => (rootSubagentCatalog === null ? null : JSON.stringify(rootSubagentCatalog)),
+    [rootSubagentCatalog],
+  )
+  useEffect(() => {
+    if (typeof onSubagentCatalogChange !== 'function' || rootSubagentCatalog === null) return
+    onSubagentCatalogChange(rootSubagentCatalog)
+  }, [rootSubagentCatalogKey, onSubagentCatalogChange])
+
+  const subagentReadOnly = Boolean(viewingSubagent && viewingSubagent.mode !== 'continuable')
+
   const hasAgentMessages = !isRoom && Array.isArray(dmChat.log?.events)
     && dmChat.log.events.some(ev => ev?.type === 'user/message' || ev?.type === 'assistant/message' || ev?.type === 'turn/start' || ev?.type === 'tool/call')
   const showAgentHero = isAgent
@@ -982,7 +1003,7 @@ export const Transcript = memo(function Transcript({
               actions,
               classic: isClassic,
               feed,
-              readOnly: readOnly || Boolean(viewingSubagent),
+              readOnly: readOnly || subagentReadOnly,
               onOpenSubagent: onOpenSubagent,
               useUi: hooks.useUi,
               useRoster: hooks.useRoster,
@@ -999,10 +1020,10 @@ export const Transcript = memo(function Transcript({
               reloadEpoch: dmChat.reloadEpoch,
               registry,
             }),
-          !viewingSubagent ? h(PendingUserRows, { items: transcriptPending, sessionId: activeSessionId, classic: isClassic, reconnecting: feedDisconnected }) : null,
+          !subagentReadOnly ? h(PendingUserRows, { items: transcriptPending, sessionId: viewedSessionId, classic: isClassic, reconnecting: feedDisconnected }) : null,
           // The Bot views' activity row (from the header pill) draws itself in here.
           !viewingSubagent ? h('div', { 'data-bt-running': '' }) : null))),
-    !following && !viewingSubagent ? h('button', {
+    !following ? h('button', {
       type: 'button',
       className: 'bt-to-bottom',
       'data-bt-to-bottom': '',

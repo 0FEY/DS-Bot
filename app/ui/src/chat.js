@@ -252,7 +252,7 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
 // One conversation in the main view, split into `Transcript` (subscribes to the live
 // streaming session log) and `ComposerArea` (composer, docks, and queue, isolated from
 // streaming frames so streaming tokens never re-render the input or docks).
-export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange }) {
+export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange, onSubagentCatalogChange, openSubagentRef }) {
   const { actions, hooks, chat: feed } = team
   const roster = hooks.useRoster(value => value)
   const bot = roster.byId[sessionId]
@@ -347,11 +347,14 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [clearPendingUsers])
 
   const viewingSubagent = !isRoom && subagentStack.length > 0 ? subagentStack.at(-1) : null
+  const subagentContinuable = Boolean(viewingSubagent && viewingSubagent.mode === 'continuable')
+  const subagentReadOnly = Boolean(viewingSubagent && !subagentContinuable)
   useEffect(() => {
     onViewingSubagentChange?.(Boolean(viewingSubagent))
     return () => { onViewingSubagentChange?.(false) }
   }, [Boolean(viewingSubagent), onViewingSubagentChange])
   const viewedSessionId = viewingSubagent ? viewingSubagent.sessionId : activeSessionId
+  const composerSessionId = subagentContinuable ? viewedSessionId : activeSessionId
   const subagentAncestors = useMemo(() => {
     if (!viewingSubagent || subagentStack.length <= 1 || !activeSessionId) return undefined
     return [
@@ -364,6 +367,26 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     transcriptRef.current?.resetFollow?.()
     setSubagentStack(prev => (prev.at(-1)?.sessionId === entry.sessionId ? prev : [...prev, entry]))
   }, [])
+  useEffect(() => {
+    if (!openSubagentRef) return undefined
+    openSubagentRef.current = openSubagent
+    return () => {
+      if (openSubagentRef.current === openSubagent) openSubagentRef.current = null
+    }
+  }, [openSubagentRef, openSubagent])
+  useEffect(() => {
+    if (viewedSessionId === activeSessionId) return
+    sendGen.current += 1
+    setDmWriting(false)
+    seenQueuedIdsRef.current = new Set()
+    setPending((list) => {
+      for (const entry of list) {
+        entry.removed = true
+        revokeEntryUrls(entry)
+      }
+      return []
+    })
+  }, [viewedSessionId, activeSessionId])
   const popSubagent = useCallback(() => {
     transcriptRef.current?.resetFollow?.()
     setSubagentStack(prev => prev.slice(0, -1))
@@ -418,7 +441,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       time: Date.now(),
     }
     setPending(list => [...list, entry])
-    const cancelSent = actions.noteSent(activeSessionId, { requestId: entry.requestId, text: entry.text, time: entry.time })
+    const targetId = composerSessionId
+    const cancelSent = actions.noteSent(targetId, { requestId: entry.requestId, text: entry.text, time: entry.time })
     let lastHadPreStaged = false
     const dispatchSend = async (forceReupload) => {
       const { images: imageIds, files: fileIds, hadPreStaged } = await stageAttachmentItems(items, actions, {
@@ -434,9 +458,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
         ...(sendMode === 'steer' ? { mode: 'steer' } : {}),
       }
       if (Object.keys(sendOpts).length > 0) {
-        await actions.send(activeSessionId, text, sendOpts)
+        await actions.send(targetId, text, sendOpts)
       } else {
-        await actions.send(activeSessionId, text)
+        await actions.send(targetId, text)
       }
     }
     try {
@@ -461,31 +485,40 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       }
       throw error
     }
-  }, [activeSessionId, actions])
+  }, [composerSessionId, actions])
 
   const readOnly = Boolean(roster.readOnly)
   const roomId = room?.id
   const botId = bot?.id
   const onStop = useMemo(() => {
     if (readOnly) return undefined
+    if (subagentContinuable && viewedSessionId) {
+      if (typeof actions.stopSubagent === 'function') {
+        return () => actions.stopSubagent(viewedSessionId, viewingSubagent.parentSessionId)
+      }
+      if (agentId && typeof actions.stopAgent === 'function') {
+        return () => actions.stopAgent(agentId, viewedSessionId)
+      }
+      return undefined
+    }
     if (isRoom) {
       return typeof actions.stopRoomWork === 'function' && roomId ? () => actions.stopRoomWork(roomId) : undefined
     }
     if (botId && typeof actions.stopChat === 'function') return () => actions.stopChat(botId)
     if (agentId && typeof actions.stopAgent === 'function') return () => actions.stopAgent(agentId, activeSessionId)
     return undefined
-  }, [readOnly, isRoom, roomId, botId, agentId, activeSessionId, actions])
+  }, [readOnly, subagentContinuable, viewedSessionId, viewingSubagent?.parentSessionId, isRoom, roomId, botId, agentId, activeSessionId, actions])
 
   // Only lock the composer while waiting for an initial model assignment (no model set yet).
   // Once a Bot has a model (even if kickoff was held after a blocking failure), keep input editable.
-  const waitingForModel = bot?.waiting === true && !bot?.model
+  const waitingForModel = !subagentContinuable && bot?.waiting === true && !bot?.model
   const locked = waitingForModel || readOnly
   const useSessionQueues = hooks.useSessionQueues ?? NO_OBJ_HOOK
 
   // Once an optimistic message lands in the live Queue Dock, drop its faded pending bubble
   // from the transcript so queued messages are never shown twice. Track seen queue item IDs
   // so an already-queued identical message never clears a second in-flight send early.
-  const queuedRows = useSessionQueues(map => map?.[activeSessionId] ?? EMPTY_LIST)
+  const queuedRows = useSessionQueues(map => map?.[composerSessionId] ?? EMPTY_LIST)
   useEffect(() => {
     if (!Array.isArray(queuedRows) || queuedRows.length === 0) return
     const seen = seenQueuedIdsRef.current
@@ -565,11 +598,11 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     return null
   }, [readOnly, isRoom, botId, isAgent, actions, send])
 
-  const activeChatId = chatOfSession(roster, activeSessionId)?.id ?? null
-  const activeChatKey = activeChatId ?? activeSessionId
+  const activeChatId = chatOfSession(roster, composerSessionId)?.id ?? null
+  const activeChatKey = activeChatId ?? composerSessionId
   const onWithdraw = useCallback(
-    text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: activeSessionId, text }),
-    [activeChatId, activeChatKey, activeSessionId],
+    text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: composerSessionId, text }),
+    [activeChatId, activeChatKey, composerSessionId],
   )
   const transcriptPending = useMemo(() => pending.filter(entry => !entry.queued), [pending])
   const pendingQueue = useMemo(
@@ -621,14 +654,16 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       onOpenSubagent: openSubagent,
       onPopSubagent: popSubagent,
       onSelectSubagentDepth: selectSubagentDepth,
+      onSubagentCatalogChange,
       actions,
       hooks,
       feed,
       registry,
     })),
-  h(ChatErrorBoundary, { name: 'composer', resetKey: activeSessionId, variant: 'compact', actions },
+  h(ChatErrorBoundary, { name: 'composer', resetKey: composerSessionId, variant: 'compact', actions },
     h(ComposerArea, {
       activeSessionId,
+      viewedSessionId,
       botId,
       isRoom,
       isClassic,
@@ -655,8 +690,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       hooks,
       feed,
     })),
-  !viewingSubagent && !readOnly ? h(TextSelectionOverlay, {
-    sessionId: activeSessionId,
+  !subagentReadOnly && !readOnly ? h(TextSelectionOverlay, {
+    sessionId: composerSessionId,
     containerRef: scroller,
     insertQuoteRef,
     disabled: locked,
