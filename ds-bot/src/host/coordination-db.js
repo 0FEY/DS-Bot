@@ -655,7 +655,26 @@ export function openCoordinationDb({
         // archived on a terminal work from consumed/delivered messages without bumping SCHEMA_VERSION.
         const inboxColumns = new Set(conn.prepare('PRAGMA table_info(inbox)').all().map(col => col.name))
         if (!inboxColumns.has('archived')) {
-          conn.exec('ALTER TABLE inbox ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+          conn.exec('BEGIN IMMEDIATE')
+          try {
+            conn.exec('ALTER TABLE inbox ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+            conn.exec(`
+              UPDATE inbox
+              SET archived = 1
+              WHERE read_at IS NOT NULL
+                AND kind IN ('result', 'note')
+                AND EXISTS (
+                  SELECT 1 FROM works w
+                  WHERE w.work_id = inbox.work_id
+                    AND w.status IN ('done', 'failed', 'stopped')
+                    AND inbox.seq > COALESCE(w.last_consumed_seq, 0)
+                )
+            `)
+            conn.exec('COMMIT')
+          } catch (error) {
+            try { conn.exec('ROLLBACK') } catch {}
+            throw error
+          }
         }
         if (!inMemory && targetJournalMode === 'DELETE') {
           // On Windows, DELETE rollback journal avoids lingering NTFS WAL/SHM locks

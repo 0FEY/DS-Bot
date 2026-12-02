@@ -18,7 +18,7 @@ import ToolsService from '@deepseek-ai/dsh-tools'
 import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { install as installCoordDb } from '../src/host/coordination-db.js'
+import { install as installCoordDb, openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installAdapter } from '../src/host/dsh-adapter.js'
 import { install as installDelivery } from '../src/host/delivery.js'
 import { install as installHandoffs } from '../src/host/handoffs.js'
@@ -1097,6 +1097,32 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     rt.coordDb.ackInboxSeq(wTerm.workId, earlierNote.seq)
     await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-gone', logicalAddress: wTerm.logicalAddress, text: 'Late note', exchangeId: exNoteDrop, role: 'note', wake: false })
     assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'archived note (and its dedup retry even after earlier note ack) must not mark ledger delivered')
+
+    // 2b) Legacy v4 DB upgrade (pre-`inbox.archived` column) backfills existing terminal archived rows so dedup retries stay archived.
+    {
+      const legacyHome = makeHome('legacy-v4-archived-upgrade')
+      const legacyDbPath = join(legacyHome, 'coordination.sqlite')
+      const seed = openCoordinationDb({ path: legacyDbPath })
+      const wLegacy = seed.createWork({ workId: 'w-leg-term', botId: 'worker', kind: 'task', sessionId: 'sess-leg' }).work
+      seed.settleWork({ workId: wLegacy.workId, outcome: 'done', force: true, summary: 'Legacy done' })
+      seed.receiveMessage({ workId: wLegacy.workId, kind: 'note', dedupKey: 'note:ex-leg-1', bodyPreview: 'Legacy late note', wake: false })
+      seed.close()
+      // Strip the `archived` column to recreate a pre-upgrade v4 table on disk.
+      const rawLeg = new DatabaseSync(legacyDbPath)
+      try {
+        rawLeg.exec('ALTER TABLE inbox DROP COLUMN archived')
+      } finally {
+        rawLeg.close()
+      }
+      const upgraded = openCoordinationDb({ path: legacyDbPath })
+      try {
+        const retry = upgraded.receiveMessage({ workId: 'w-leg-term', kind: 'note', dedupKey: 'note:ex-leg-1', bodyPreview: 'Legacy late note', wake: false })
+        assert.equal(retry.deduplicated, true)
+        assert.equal(retry.archived, true, 'upgraded legacy v4 archived inbox row must retain archived=true on dedup retry')
+      } finally {
+        upgraded.close()
+      }
+    }
 
     // 3) closeWork with empty callerMeta.renderedText preserves canonical `[Work #W99 completed ...]` text.
     const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
