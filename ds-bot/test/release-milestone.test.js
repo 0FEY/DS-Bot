@@ -1081,13 +1081,40 @@ describe('release milestone gate', () => {
       '-m', 'This reverts commit deadbeef1234567890deadbeef1234567890dead.',
     ])
 
+    // Commit 4: blockquote separating "fix" from a later "#206" reference must NEVER join them into "fix #206".
+    writeFileSync(join(dir, 'file.txt'), 'quote-sep\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'docs: follow-up notes',
+      '-m', '## Follow-up fix\n> Do not change the wire format.\n#206 tracks the remaining work.',
+    ])
+
+    // Commit 5: external revert (no local SHA) with Fixes #207 BEFORE a quoted word in trailing explanation.
+    writeFileSync(join(dir, 'file.txt'), 'ext-explain\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "Enable fast startup" (Fixes #207, crash on "Ready")',
+      '-m', 'This reverts commit cafebabe1234567890cafebabe1234567890cafe.',
+    ])
+
+    // Commit 6: revert of an older commit already on main (resolved via git show -s --format=%s).
+    writeFileSync(join(dir, 'file.txt'), 'revert-main\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "chore: base" (Fixes #208, see "base" note)',
+      '-m', `This reverts commit ${baseSha}.`,
+    ])
+
     g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
 
     const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: dir })
     assert.deepEqual(
-      [...state.closingIssues],
-      [204],
-      'reverted inner-quoted Fixes (#201, #203, #205) and > blockquote Fixes must be stripped while trailing Fixes #204 is preserved',
+      [...state.closingIssues].sort((a, b) => a - b),
+      [204, 207, 208],
+      'reverted inner-quoted Fixes (#201, #203, #205) and blockquote-bridged #206 must be excluded while valid #204, #207, #208 are preserved',
     )
     assert.ok(state.revertedShas.has(fix201Sha.toLowerCase()))
     assert.ok(state.revertedShas.has(fix203Sha.toLowerCase()))
