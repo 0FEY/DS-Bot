@@ -1771,6 +1771,7 @@ export function install(rt) {
   async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
+    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
     const resolveTarget = () => {
       const past = rt.pastOwners.get(ref)
       const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
@@ -1836,14 +1837,16 @@ export function install(rt) {
             status: 409, code: 'api/attachment-target-changed',
           })
         }
-        beforePrompt?.(sessionId)
         try {
+          if (beforeGroupPrompt?.(sessionId) === false) return false
+          beforePrompt?.()
           await ctx.sessionController.prompt({
             requestId,
             sessionId,
             mode: modeToUse,
             content: blocks,
           }, AbortSignal.timeout(30_000))
+          return true
         } catch (error) {
           if (rt.isCorruptSessionError?.(error)) {
             throw await rt.decorateCorruptSessionError(sessionId, error)
@@ -1852,10 +1855,10 @@ export function install(rt) {
         }
       }
       try {
-        await sendPrompt(promptMode)
+        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await sendPrompt('queue')
+        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
