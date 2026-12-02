@@ -1451,6 +1451,7 @@ function applyRehomeLateToolResults(events) {
   let turn = null
   let step = null
   const pendingTools = new Map()
+  const closedCalls = []
   const unresolvedCalls = []
   const lateResults = []
 
@@ -1536,7 +1537,17 @@ function applyRehomeLateToolResults(events) {
         : undefined
       const matchesStep = turn !== null && step !== null && data.turn === turn && data.step === step
       if (matchesStep && callId !== undefined && pendingTools.has(callId)) {
+        const resolved = pendingTools.get(callId)
         pendingTools.delete(callId)
+        const errorCode = isPlainObject(data.error) && typeof data.error.code === 'string'
+          ? data.error.code
+          : undefined
+        closedCalls.push({
+          ...resolved,
+          resultSeq: ev.seq,
+          errorCode,
+          isInterruptedSynthetic: errorCode === 'TOOL_OUTCOME_UNKNOWN' || errorCode === 'TOOL_NOT_STARTED',
+        })
       } else {
         lateResults.push({
           index: i,
@@ -1553,7 +1564,7 @@ function applyRehomeLateToolResults(events) {
   }
   flushUnresolvedWithoutStepEnd()
 
-  if (unresolvedCalls.length === 0 || lateResults.length === 0) {
+  if (lateResults.length === 0 || (unresolvedCalls.length === 0 && closedCalls.length === 0)) {
     return { ordered: events, rehomedCount: 0, prefixChanges: new Set() }
   }
 
@@ -1562,6 +1573,17 @@ function applyRehomeLateToolResults(events) {
   const matchedPairs = []
 
   for (const late of lateResults) {
+    for (const closed of closedCalls) {
+      const matchesCallId = (late.callId !== undefined && closed.callId === late.callId)
+        || (late.sourceCallId !== undefined && closed.callId === late.sourceCallId)
+      const matchesCallSeq = closed.callSeq !== undefined && late.sourceEventSeqs.includes(closed.callSeq)
+      if (matchesCallId || (closed.isInterruptedSynthetic && matchesCallSeq)) {
+        const detail = closed.isInterruptedSynthetic
+          ? `synthetic ${closed.errorCode} at seq ${closed.resultSeq}`
+          : `a tool/result at seq ${closed.resultSeq}`
+        return refuse(`late tool/result at seq ${late.event.seq} references tool call ${closed.callId} that already received ${detail}; refusing to drop tool output`)
+      }
+    }
     const related = []
     for (const u of unresolvedCalls) {
       const matchesCallId = (late.callId !== undefined && u.callId === late.callId)

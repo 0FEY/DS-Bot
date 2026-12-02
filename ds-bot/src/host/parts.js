@@ -2613,6 +2613,31 @@ export function install(rt) {
       forwardedTransferIds,
     })
   }
+  const targetTurnOf = (id) => {
+    const targetAgent = ctx.agents?.get?.(id)
+    const endedTurn = targetAgent !== undefined ? (lastTurnEnd(targetAgent)?.data?.turn ?? 0) : 0
+    const liveTurn = rt.live?.get(id)?.turn ?? 0
+    return Math.max(endedTurn, liveTurn)
+  }
+  const minReleaseTurnForSwitchingOwner = (owner, targetId) => {
+    let base
+    if (Number.isInteger(owner?.toolHistoryMinReleaseTurn) && owner.toolHistoryMinReleaseTurn >= 1) {
+      base = owner.toolHistoryMinReleaseTurn
+    } else if (owner?.handoffMeta !== undefined) {
+      const meta = owner.handoffMeta
+      const hasUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
+      const handoffResume = !hasUnread && (meta.resume === true || (meta.overflow === true && meta.bare !== true) || meta.runtimeLost === true)
+      base = handoffResume ? 1 : 2
+    } else {
+      // When handoffMeta was already cleared (handoff flushed before failure/restart)
+      // or absent, keep at least turn 2 so a pending/in-flight HANDOFF_ACK turn 1
+      // never releases the recovery guard before forwarded messages execute.
+      base = 2
+    }
+    const currentTurn = targetId !== undefined ? targetTurnOf(targetId) : 0
+    const minForCurrent = owner?.handoffPending === true && base >= 2 ? currentTurn + 2 : currentTurn + 1
+    return Math.max(base, minForCurrent)
+  }
   const clearToolHistoryRecovery = (id, { turn, source, messageId, respectHandoffTurn = false } = {}) => {
     if (typeof id !== 'string' || id === '') return
     const recovered = toolHistoryRecovered.get(id)
@@ -3300,7 +3325,7 @@ export function install(rt) {
         if (owner.contentBlocked !== true) {
           const agent = await rt.resolveAgent(sessionId)
           if (switches.has(sessionId)) continue
-          if (owner.toolHistoryRepair === true && !toolHistoryRecovered.has(sessionId)) {
+          if (owner.toolHistoryRepair === true) {
             const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
             const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
             armToolHistoryRecovery(sessionId, {
@@ -3369,18 +3394,15 @@ export function install(rt) {
         // Re-arm tool-history recovery on `target` before delivering handoffs or held
         // input so a retry after new-part init failure or host restart keeps the 1-attempt
         // bound intact and never misclassifies re-enqueued prompts as fresh user input.
-        const isToolHistoryRepair = toolHistoryRecovered.has(target)
-          || ready.some(entry => entry.owner.toolHistoryRepair === true || entry.owner.handoffMeta?.toolHistoryRepair === true)
+        const repairOwners = ready.filter(entry => entry.owner.toolHistoryRepair === true || entry.owner.handoffMeta?.toolHistoryRepair === true)
+        const isToolHistoryRepair = toolHistoryRecovered.has(target) || repairOwners.length > 0
         const pendingHandoffs = ready.filter(entry => entry.owner.handoffPending === true)
-        if (isToolHistoryRepair && !toolHistoryRecovered.has(target)) {
-          const anyNonResuming = ready.some((entry) => {
-            const meta = entry.owner.handoffMeta
-            if (meta === undefined) return false
-            const hasUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
-            const handoffResume = !hasUnread && (meta.resume === true || meta.overflow === true || meta.runtimeLost === true)
-            return !handoffResume
-          })
-          armToolHistoryRecovery(target, { minReleaseTurn: anyNonResuming ? 2 : 1 })
+        if (repairOwners.length > 0) {
+          const minReleaseTurn = repairOwners.reduce(
+            (maxTurn, entry) => Math.max(maxTurn, minReleaseTurnForSwitchingOwner(entry.owner, target)),
+            1,
+          )
+          armToolHistoryRecovery(target, { minReleaseTurn })
         }
 
         // Deliver pending handoffs for this target before forwarding held input.
@@ -3444,8 +3466,10 @@ export function install(rt) {
         // Target admission is now durable on disk: remove acknowledged originals at once
         // so a later switch of `target` before reminder/archive cleanup cannot replay
         // prompts `target` already answered.
-        for (const { agent, held } of ready) {
+        for (const { agent, held, owner } of ready) {
           if (agent !== undefined) removeForMove(agent, held)
+          delete owner.toolHistoryRepair
+          delete owner.toolHistoryMinReleaseTurn
         }
       } catch (error) {
         retryNeeded = true
@@ -3677,7 +3701,7 @@ export function install(rt) {
           }
           if (job.toolHistoryRepair === true && rollbackTarget !== undefined) {
             armToolHistoryRecovery(rollbackTarget, {
-              minReleaseTurn: 1,
+              minReleaseTurn: minReleaseTurnForSwitchingOwner(state.switching[agent.id], rollbackTarget),
               messages: back,
             })
           }
@@ -3732,6 +3756,10 @@ export function install(rt) {
       }
     }
     if (job.moved && job.kept !== true) {
+      if (state.switching[agent.id] !== undefined) {
+        delete state.switching[agent.id].toolHistoryRepair
+        delete state.switching[agent.id].toolHistoryMinReleaseTurn
+      }
       rt.renewMemory(agent.id)
       await rt.closeLocalAgentSession?.(agent.id)?.catch(error => rt.warn('ds-bot: the local agent of earlier part %s did not stop: %s', agent.id, error))
       let finishMove
@@ -4011,7 +4039,10 @@ export function install(rt) {
     // handoff package (including reply routing & joined requests, without stale rpcId).
     if (!job.contentBlocked && state.switching[agent.id] !== undefined) {
       const sanitizedInfo = resume && job.info ? carryOriginSource({}, job.info) : undefined
-      if (job.toolHistoryRepair === true) state.switching[agent.id].toolHistoryRepair = true
+      if (job.toolHistoryRepair === true) {
+        state.switching[agent.id].toolHistoryRepair = true
+        state.switching[agent.id].toolHistoryMinReleaseTurn = handoffResume ? 1 : 2
+      }
       if (hasRuntimeLostUnread) {
         state.switching[agent.id].runtimeLost = true
         state.switching[agent.id].runtimeLostContext = {
@@ -4310,8 +4341,11 @@ export function install(rt) {
           || toolHistoryRecovered.has(target)
         )
         if (switchingRepair) {
-          if (!toolHistoryRecovered.has(target)) {
-            armToolHistoryRecovery(target, { minReleaseTurn: 1, messages: payload.messages })
+          if (switchingOwner.toolHistoryRepair === true || switchingOwner.handoffMeta?.toolHistoryRepair === true || !toolHistoryRecovered.has(target)) {
+            armToolHistoryRecovery(target, {
+              minReleaseTurn: minReleaseTurnForSwitchingOwner(switchingOwner, target),
+              messages: payload.messages,
+            })
           } else {
             registerToolHistoryRecoveryMessages(target, payload.messages)
           }

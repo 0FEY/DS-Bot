@@ -1873,3 +1873,271 @@ test('R3 P1-2 late tool/result rehoming: ambiguous or unverifiable late tool/res
     assert.equal(plan.repaired, false)
   }
 })
+
+test('R4 P1-1 pastOwners restore after reload: HANDOFF_ACK turn 1 must not clear recovery guard before forwarded original message hits 400', async (t) => {
+  let failFirstPart1Init = true
+  let holdPastOwnersForward = false
+  let releasePastOwnersForward
+  let pastOwnersForwardPaused
+  const pastOwnersForwardReached = new Promise(resolve => { pastOwnersForwardPaused = resolve })
+  let allowPart2Success = false
+
+  const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+    onTurn: (_index, req) => {
+      if (req.logicalSessionId === 'part-1') {
+        return {
+          error: {
+            code: 'INVALID_REQUEST',
+            status: 400,
+            message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_past_owners_reload',
+          },
+        }
+      }
+      if (req.logicalSessionId === 'part-2' && allowPart2Success) {
+        return { text: 'Recovered on part-2 after fresh human message!' }
+      }
+      return { text: 'Unexpected reply' }
+    },
+  })
+
+  const origEnsureCapabilities = rt.ensureCapabilities
+  rt.ensureCapabilities = async (sessionId, ...rest) => {
+    if (sessionId === 'part-1' && failFirstPart1Init) {
+      failFirstPart1Init = false
+      throw new Error('simulated transient part-1 init failure')
+    }
+    if (sessionId === 'part-1' && holdPastOwnersForward) {
+      holdPastOwnersForward = false
+      pastOwnersForwardPaused()
+      await new Promise(resolve => { releasePastOwnersForward = resolve })
+    }
+    return origEnsureCapabilities(sessionId, ...rest)
+  }
+
+  // Seed dm-b1 with an orphan tool-call so Layer 1 pre-step rotates (resume: false) to part-1.
+  const orphanAssistant = createAssistantMessage({
+    content: [{ type: 'tool-call', id: 'call_seed_past_owners', name: 'inspect_status', arguments: '{}' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+  dmAgent.session.append('turn/start', { turn: 1 })
+  dmAgent.session.append('step/start', { turn: 1, step: 1 })
+  dmAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Earlier turn' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+  dmAgent.session.append('assistant/message', { turn: 1, step: 1, message: orphanAssistant, stream: [] }, { surfaceOp: 'append' })
+  dmAgent.session.append('step/end', { turn: 1, step: 1 })
+  dmAgent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+
+  const originalPrompt = createUserMessage({
+    content: [{ type: 'text', text: 'Original user prompt before host reload' }],
+    source: { kind: 'user' },
+  })
+  dmAgent.followup(originalPrompt)
+  assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-1', 5_000), true, 'must move pointer to part-1')
+  assert.equal(
+    await waitFor(() => warnings.some(w => w.includes('simulated transient part-1 init failure')) && !rt.isSwitchingPart('dm-b1'), 5_000),
+    true,
+    'must observe simulated new-part init failure and finish switch cleanup',
+  )
+  await dmAgent.whenIdle()
+
+  // Simulate host reload clearing in-memory toolHistoryRecovered while state.switching['dm-b1'] remains persisted.
+  rt.clearToolHistoryRecovery('part-1')
+
+  // Trigger pastOwners pre-step on dm-b1 FIRST (re-waking the parked original prompt),
+  // pausing its forward() right after armToolHistoryRecovery so heldBack() delivers HANDOFF_ACK
+  // and completes Turn 1 on part-1 before the forwarded original prompt runs as Turn 2.
+  const parked = [...dmAgent.inbox.nextStep, ...dmAgent.inbox.nextTurn]
+    .find(m => m.content?.some(b => b.text?.includes('Original user prompt before host reload')))
+  assert.ok(parked, 'original prompt must remain parked in dm-b1 inbox')
+  holdPastOwnersForward = true
+  dmAgent.inbox.remove?.(parked.id)
+  dmAgent.followup(parked)
+  await pastOwnersForwardReached
+
+  // Now heldBack() delivers HANDOFF_ACK to part-1 and Turn 1 finishes cleanly.
+  await rt.heldBack()
+  const part1 = agents.get('part-1')
+  assert.ok(part1, 'part-1 agent must exist')
+  assert.equal(
+    await waitFor(() => part1.session.snapshotEvents().some(e => e.type === 'turn/end' && e.data?.turn === 1 && e.data?.reason?.kind !== 'error'), 5_000),
+    true,
+    'HANDOFF_ACK turn 1 must complete cleanly on part-1',
+  )
+  await part1.whenIdle()
+
+  // Resume pastOwners's forward(): original prompt runs as Turn 2 on part-1 and hits 400.
+  releasePastOwnersForward()
+  assert.equal(
+    await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')), 5_000),
+    true,
+    'pastOwners-restored guard must survive HANDOFF_ACK turn 1 and stop recovery on Turn 2 400',
+  )
+  await part1.whenIdle()
+  await new Promise(resolve => setTimeout(resolve, 60))
+
+  assert.equal(rt.chatOf('b1'), 'part-1', 'must NOT roll over to part-2 after HANDOFF_ACK turn 1 + forwarded Turn 2 400')
+  assert.equal(agents.get('part-2'), undefined, 'part-2 must not be created by forwarded original prompt')
+
+  // Fresh human input afterwards must still clear the guard and recover cleanly on part-2.
+  allowPart2Success = true
+  part1.followup(createUserMessage({ content: [{ type: 'text', text: 'Fresh user prompt after pastOwners stop' }], source: { kind: 'user' } }))
+  assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-2', 5_000), true, 'fresh user prompt must clear guard and rotate to part-2')
+  const part2 = agents.get('part-2')
+  assert.equal(await waitFor(() => part2.session.deriveMessages().some(
+    m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered on part-2 after fresh human message!')),
+  ), 5_000), true)
+  await part2.whenIdle()
+  assert.ok(calls.some(c => c.sessionId === 'part-2'))
+})
+
+test('R4 P1-2 late real tool/result after synthetic TOOL_OUTCOME_UNKNOWN or prior result refuses auto-repair instead of silently deleting real output', async (t) => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-2841-r4-p1-2-')))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+
+  const u1 = createUserMessage({ content: [{ type: 'text', text: 'Deploy artifact' }], source: { kind: 'user' } })
+  const makeCallAssistant = callId => createAssistantMessage({
+    content: [{ type: 'tool-call', id: callId, name: 'inspect_status', arguments: '{"target":"prod"}' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const makeUnknownResult = (seq, callId) => ({
+    id: `interrupted-tool-result-${callId}-${seq}`,
+    role: 'tool',
+    toolCallId: callId,
+    isError: true,
+    source: { kind: 'tool', callId },
+    content: [{ type: 'text', text: 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.' }],
+  })
+  const makeRealResult = (id, callId, text) => ({
+    id,
+    role: 'tool',
+    toolCallId: callId,
+    isError: false,
+    source: { kind: 'tool', callId },
+    content: [{ type: 'text', text }],
+  })
+  const baseHeader = id => ({
+    type: 'session',
+    version: 4,
+    id,
+    createdAt: 1000,
+    cwd: home,
+    isSeeded: false,
+    delegationDepth: 0,
+  })
+
+  // Case A: DSH already wrote synthetic TOOL_OUTCOME_UNKNOWN for call_unknown_real,
+  // and a late real tool/result referencing that same tool/call arrives after turn/end.
+  {
+    const header = baseHeader('s-unknown-then-late-real')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_unknown_real'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_unknown_real', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      {
+        seq: 5,
+        type: 'tool/result',
+        time: 1006,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: {
+          turn: 1,
+          step: 1,
+          message: makeUnknownResult(5, 'call_unknown_real'),
+          error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' },
+        },
+      },
+      { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+      { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+      {
+        seq: 8,
+        type: 'tool/result',
+        time: 1009,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: { turn: 1, step: 1, message: makeRealResult('real-after-unknown', 'call_unknown_real', 'REAL_DEPLOY_SUCCEEDED_ID_999') },
+      },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', `must refuse auto-repair rather than dropping real output after TOOL_OUTCOME_UNKNOWN; got ${JSON.stringify(plan)}`)
+    assert.equal(plan.repaired, false)
+    assert.match(plan.reason, /TOOL_OUTCOME_UNKNOWN/)
+
+    const logPath = join(home, 'unknown-then-real.v4.jsonl.zstd')
+    writeV4ZstdLog(logPath, { version: 4, id: header.id, createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }, events)
+    assert.equal(checkSessionLog(logPath).repairable, false)
+    assert.throws(() => repairSessionDetailed(logPath, join(home, 'should-not-write-unknown.zstd')), /TOOL_OUTCOME_UNKNOWN/)
+  }
+
+  // Case B: Late real tool/result after TOOL_OUTCOME_UNKNOWN that omits sourceEventSeqs
+  // (matches only by toolCallId) must also fail closed.
+  {
+    const header = baseHeader('s-unknown-then-late-real-noref')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_unknown_noref'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_unknown_noref', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      {
+        seq: 5,
+        type: 'tool/result',
+        time: 1006,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: {
+          turn: 1,
+          step: 1,
+          message: makeUnknownResult(5, 'call_unknown_noref'),
+          error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' },
+        },
+      },
+      { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+      { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+      {
+        seq: 8,
+        type: 'tool/result',
+        time: 1009,
+        surfaceOp: 'append',
+        data: { turn: 1, step: 1, message: makeRealResult('real-after-unknown-noref', 'call_unknown_noref', 'REAL_OUTPUT_NO_SEQ_REF') },
+      },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'late real tool/result matching callId after TOOL_OUTCOME_UNKNOWN must fail closed even without sourceEventSeqs')
+    assert.equal(plan.repaired, false)
+    assert.match(plan.reason, /TOOL_OUTCOME_UNKNOWN/)
+  }
+
+  // Case C: Duplicate/conflicting late tool/result referencing a call that already received a prior real tool/result must also fail closed.
+  {
+    const header = baseHeader('s-prior-real-then-late-dup')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_prior_real'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_prior_real', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      {
+        seq: 5,
+        type: 'tool/result',
+        time: 1006,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: { turn: 1, step: 1, message: makeRealResult('real-first', 'call_prior_real', 'FIRST_REAL_OUTPUT') },
+      },
+      { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+      { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'completed' } } },
+      {
+        seq: 8,
+        type: 'tool/result',
+        time: 1009,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: { turn: 1, step: 1, message: makeRealResult('real-second', 'call_prior_real', 'SECOND_REAL_OUTPUT') },
+      },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'conflicting late tool/result for a callId that already received a prior tool/result must fail closed')
+    assert.equal(plan.repaired, false)
+  }
+})
