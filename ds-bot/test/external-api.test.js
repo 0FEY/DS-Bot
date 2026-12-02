@@ -1630,3 +1630,36 @@ test('a group run only tracks replies after its own message has arrived', { time
   replies.get('Second request')('Second reply')
   assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
 })
+
+test('a group run does not settle on debounced room feed pings before bot activity or while a member turn is live', { timeout: 10_000 }, async (t) => {
+  const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
+  resume()
+  await firstSendFinished
+  await firstAdmitted
+
+  // Both an explicit room feed ping with no new bot log lines (or only a User line)
+  // and the real mobile.js roomChanged debounce armed by user/message must not
+  // prematurely complete the running group Run before any bot reply arrives.
+  const room = h.rt.roomOf('r1')
+  room.log.push({ seq: ++room.seq, who: 'User', text: 'First request', time: Date.now() })
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await delay(220)
+  const stillRunning = await getRun(first.runId)
+  assert.equal(stillRunning.status, 'running')
+  assert.equal(stillRunning.output.text, '')
+
+  // Even after an interim bot reply logs to the room, an open member turn keeps
+  // the group Run running until that member turn finishes.
+  h.emitSessionEvent('g_b2', { type: 'turn/start', seq: 500, time: Date.now(), data: { turn: 1 } })
+  room.log.push({ seq: ++room.seq, botId: 'b1', who: 'Chief', text: 'Handing off to Analyst', time: Date.now() })
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  const midTurn = await getRun(first.runId)
+  assert.equal(midTurn.status, 'running')
+  assert.equal(midTurn.output.text, 'Chief: Handing off to Analyst')
+
+  room.log.push({ seq: ++room.seq, botId: 'b2', who: 'Analyst', text: 'Analysis ready', time: Date.now() })
+  h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 501, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  const settled = await getRun(first.runId)
+  assert.equal(settled.status, 'completed')
+  assert.equal(settled.output.text, 'Chief: Handing off to Analyst\n\nAnalyst: Analysis ready')
+})

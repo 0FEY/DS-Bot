@@ -612,9 +612,10 @@ export function createRunCoordinator(rt, auth) {
         if (event === 'room' && data?.roomId) {
           tryPendingGroupLaunches(data.roomId)
           for (const tracker of activeGroupTrackers(data.roomId)) {
-            tracker.roomHeardActivity = true
-            syncRoomLines(tracker)
-            scheduleGroupSettleCheck(tracker)
+            // `mobile.js` debounces a `room` feed signal after `user/message`; only
+            // treat the ping as group activity when new non-user room lines arrived.
+            if (syncRoomLines(tracker)) tracker.roomHeardActivity = true
+            if (tracker.roomHeardActivity) scheduleGroupSettleCheck(tracker)
           }
         }
       }) ?? null
@@ -1000,11 +1001,13 @@ export function createRunCoordinator(rt, auth) {
 
   function syncRoomLines(tracker) {
     const room = rt.roomOf(tracker.run.target.id)
-    if (room === undefined) return
+    if (room === undefined) return false
     const rows = Array.isArray(room.log) ? room.log : []
+    let sawActivity = false
     for (const line of rows) {
       if (typeof line?.seq !== 'number' || line.seq <= tracker.lastRoomSeq) continue
       tracker.lastRoomSeq = line.seq
+      if (line.who !== 'User') sawActivity = true
       if (line.kind !== undefined || line.who === 'User' || !line.botId) continue
       const bot = rt.botOf(line.botId)
       const msg = {
@@ -1017,6 +1020,7 @@ export function createRunCoordinator(rt, auth) {
       tracker.run.output.text = tracker.run.output.messages.map(m => `${m.name}: ${m.text}`).join('\n\n')
       emitRunEvent(tracker, 'group.message', { message: msg })
     }
+    return sawActivity
   }
 
   // Hook into DSH session/stream events only while the API server is running so an
