@@ -469,6 +469,20 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .d
 .dsb-ft{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 .dsb-ft-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px 6px 12px}
 .dsb-ft-root{font-size:12px;line-height:16px;font-weight:600;color:var(--bt-ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.dsb-ft-root-wrap{min-width:0;display:flex;align-items:center}
+.dsb-ft-root-btn{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;height:28px;padding:0 8px 0 6px;border:0;border-radius:8px;background:transparent;color:var(--bt-ink);font:inherit;font-size:12px;line-height:16px;font-weight:600;cursor:pointer;transition:background-color .12s ease}
+.dsb-ft-root-btn:hover,.dsb-ft-root-btn[aria-expanded=true]{background:var(--bt-hover)}
+.dsb-ft-root-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.dsb-ft-root-btn>svg{flex:none;width:14px;height:14px;color:var(--bt-ink-2)}
+.dsb-ft-root-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsb-ft-root-count{flex:none;padding:0 5px;border-radius:999px;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:10px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums}
+.bt-menu.dsb-ft-root-menu{min-width:220px;max-width:min(320px,calc(100vw - 16px))}
+.dsb-ft-root-item{align-items:center;gap:8px}
+.dsb-ft-root-item-copy{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px}
+.dsb-ft-root-item-top{display:flex;align-items:center;gap:6px;min-width:0}
+.dsb-ft-root-item-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.dsb-ft-root-primary{flex:none;font-size:10px}
+.dsb-ft-root-item-path{min-width:0;font-size:11px;line-height:14px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsb-ft-actions{display:inline-flex;align-items:center;gap:4px;flex:none}
 .dsb-ft-openapp{position:relative;display:inline-flex;align-items:center;gap:1px}
 .dsb-ft-openapp-btn{display:inline-flex;align-items:center;gap:5px;max-width:128px;overflow:hidden}
@@ -492,6 +506,10 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .d
 .dsb-ft-row[aria-current=true]{background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent)}
 .dsb-ft-row:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .dsb-ft-row.is-search-hit{padding-left:10px}
+.dsb-ft-more{display:flex;align-items:center;width:100%;min-height:28px;padding:4px 10px;border:0;border-radius:8px;background:none;color:var(--bt-accent);font:inherit;font-size:12px;line-height:16px;font-weight:500;text-align:left;cursor:pointer;box-sizing:border-box;transition:background-color .1s ease}
+.dsb-ft-more:hover:not(:disabled){background:var(--bt-hover)}
+.dsb-ft-more:disabled{color:var(--bt-ink-3);cursor:default}
+.dsb-ft-more:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .dsb-ft-hit-text{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
 .dsb-ft-sub{font-size:11px;line-height:15px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dsb-ft-chev{display:inline-flex;flex:none;color:var(--bt-ink-3);transition:transform .14s ease}
@@ -1015,7 +1033,7 @@ body[data-bt-effects=off] .dsb-signin-mask[data-leaving]>.dsb-signin-dialog{anim
 .dsb-signin-actions{display:inline-flex;align-items:center;gap:8px;margin-left:auto}
 
 body[data-bt-effects=off] :is(.dsb-tool-dot,.dsb-agent-hero-fish,.dsb-conn-banner,.dsb-conn-dot,.dsb-pending-dot){animation:none}
-body[data-bt-effects=off] :is(.dsb-conn-banner,.dsb-tool-head,.dsb-tool-action,.dsb-job-stop,.dsb-sub-back,.dsb-timg-btn,.dsb-tool-chev,.dsb-compaction-chev,.dsb-send,.dsb-stop,.dsb-attach-x,.dsb-cmenu-row,.dsb-ft-chev,.dsb-ft-row,.dsb-term-tab-x,.dsb-term-act-btn,.dsb-term-act-ico,.dsb-classic-row,.dsb-classic-new,.dsb-classic-acts,.dsb-classic-time,.dsb-classic-bar-more,.dsb-dsh-user-actions,.dsb-dsh-asst-time,.dsb-dsh-act-btn,.dsb-agent-hero-folder,.dsb-agent-hero-folder-ico,.dsb-preset-card,.dsb-preset-state-btn,.dsb-preset-creator,button.dsb-plug-row,.dsb-plug-back,.dsb-plug-more-btn),body[data-bt-effects=off] .dsb-preset-card::after{transition:none}
+body[data-bt-effects=off] :is(.dsb-conn-banner,.dsb-tool-head,.dsb-tool-action,.dsb-job-stop,.dsb-sub-back,.dsb-timg-btn,.dsb-tool-chev,.dsb-compaction-chev,.dsb-send,.dsb-stop,.dsb-attach-x,.dsb-cmenu-row,.dsb-ft-chev,.dsb-ft-row,.dsb-ft-more,.dsb-term-tab-x,.dsb-term-act-btn,.dsb-term-act-ico,.dsb-classic-row,.dsb-classic-new,.dsb-classic-acts,.dsb-classic-time,.dsb-classic-bar-more,.dsb-dsh-user-actions,.dsb-dsh-asst-time,.dsb-dsh-act-btn,.dsb-agent-hero-folder,.dsb-agent-hero-folder-ico,.dsb-preset-card,.dsb-preset-state-btn,.dsb-preset-creator,button.dsb-plug-row,.dsb-plug-back,.dsb-plug-more-btn),body[data-bt-effects=off] .dsb-preset-card::after{transition:none}
 
 .dsb-mobile-menu,.dsb-drawer-scrim{display:none}
 .dsb-frame{height:100vh;height:100dvh}
@@ -1052,4 +1070,4 @@ body[data-bt-effects=off] :is(.dsb-conn-banner,.dsb-tool-head,.dsb-tool-action,.
   .dsb-composer-input textarea{font-size:16px}
   .dsb-mobile-menu,.dsb-send,.dsb-stop{min-width:40px;min-height:40px}
 }
-@media (prefers-reduced-motion:reduce){.dsb-side,.dsb-conn-banner,.dsb-tool-head,.dsb-tool-action,.dsb-job-stop,.dsb-sub-back,.dsb-timg-btn,.dsb-tool-chev,.dsb-compaction-chev,.dsb-send,.dsb-stop,.dsb-attach-x,.dsb-cmenu-row,.dsb-ft-chev,.dsb-ft-row,.dsb-term-tab-x,.dsb-term-act-btn,.dsb-term-act-ico,.dsb-classic-row,.dsb-classic-new,.dsb-classic-acts,.dsb-classic-time,.dsb-classic-bar-more,.dsb-dsh-user-actions,.dsb-dsh-asst-time,.dsb-dsh-act-btn,.dsb-agent-hero-folder,.dsb-agent-hero-folder-ico,.dsb-preset-card,.dsb-preset-card::after,.dsb-preset-state-btn,.dsb-preset-creator,button.dsb-plug-row,.dsb-plug-back,.dsb-plug-more-btn{transition:none}.dsb-tool-dot,.dsb-agent-hero-fish,.dsb-conn-banner,.dsb-conn-dot,.dsb-pending-dot{animation:none}}
+@media (prefers-reduced-motion:reduce){.dsb-side,.dsb-conn-banner,.dsb-tool-head,.dsb-tool-action,.dsb-job-stop,.dsb-sub-back,.dsb-timg-btn,.dsb-tool-chev,.dsb-compaction-chev,.dsb-send,.dsb-stop,.dsb-attach-x,.dsb-cmenu-row,.dsb-ft-chev,.dsb-ft-row,.dsb-ft-more,.dsb-term-tab-x,.dsb-term-act-btn,.dsb-term-act-ico,.dsb-classic-row,.dsb-classic-new,.dsb-classic-acts,.dsb-classic-time,.dsb-classic-bar-more,.dsb-dsh-user-actions,.dsb-dsh-asst-time,.dsb-dsh-act-btn,.dsb-agent-hero-folder,.dsb-agent-hero-folder-ico,.dsb-preset-card,.dsb-preset-card::after,.dsb-preset-state-btn,.dsb-preset-creator,button.dsb-plug-row,.dsb-plug-back,.dsb-plug-more-btn{transition:none}.dsb-tool-dot,.dsb-agent-hero-fish,.dsb-conn-banner,.dsb-conn-dot,.dsb-pending-dot{animation:none}}

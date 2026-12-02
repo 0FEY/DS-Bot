@@ -1226,6 +1226,19 @@ export class LocalAgentAdapter extends LlmAdapter {
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId))
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
+    const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
+    const extraDirsSig = JSON.stringify(extraDirs)
+    // Claude Code takes extra workspace roots as `--add-dir` spawn flags, so when a
+    // user changes them between turns, recycle an idle process so the next resume
+    // picks up the new directories.
+    if (live.engineSession !== undefined && live.spec.kind === 'claude' && live.state === 'idle' && live.extraDirsSig !== extraDirsSig) {
+      const stale = live.engineSession
+      live.engineSession = undefined
+      live.pumpToken = undefined
+      live.events.length = 0
+      await live.engine.closeSession?.(stale).catch(() => {})
+      live.engine.forget?.(sessionId)
+    }
 
     if (live.engineSession === undefined && live.forkFrom === true && (live.engine.forkSupported === false || this.isForkUnsupported(live.route))) {
       // Another task already discovered this CLI rejects `--fork-session`:
@@ -1278,6 +1291,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const isForkOpen = live.forkFrom === true && priorCliId !== undefined
       await this.openEngineSession(live, sessionId, permissionArgs => ({
         cwd,
+        extraDirs,
         mcp,
         resumeId: priorCliId,
         forkSession: isForkOpen,
@@ -1303,6 +1317,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
         },
       })
+      live.extraDirsSig = extraDirsSig
       if (live.dead || live.engineSession === undefined) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
@@ -2081,9 +2096,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
+    const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
+    const extraDirsSig = JSON.stringify(extraDirs)
     const priorCliId = live.cliSessionId
     await this.openEngineSession(live, sessionId, permissionArgs => ({
       cwd,
+      extraDirs,
       mcp: undefined,
       resumeId: priorCliId,
       resumeOnly: priorCliId !== undefined,
@@ -2092,6 +2110,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       defaultEffort: live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined,
       effort: live.effort,
     }))
+    live.extraDirsSig = extraDirsSig
     if (live.dead || live.engineSession === undefined) {
       throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
     }
