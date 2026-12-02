@@ -1768,34 +1768,47 @@ export function install(rt) {
     return undefined
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch }) {
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
-    const past = rt.pastOwners.get(ref)
-    const room = rt.roomOf(ref)
-    const sessionId = ownThreadTarget(ref, past)
-      ?? (room !== undefined ? rt.sessionOfRoom(room)
-        : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
+    const resolveTarget = () => {
+      const past = rt.pastOwners.get(ref)
+      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+      return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+    }
+    const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
       return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
     }
     let blocks = content
-    if (Array.isArray(files) && files.length > 0) {
-      if (checkFileDispatch !== undefined) await checkFileDispatch()
+    const hasFiles = Array.isArray(files) && files.length > 0
+    if (hasFiles) {
       const uploads = ctx.get?.('fileUploads')
       if (typeof uploads?.uploadStream !== 'function') {
         throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
       }
       blocks = Array.isArray(content) ? [...content] : []
       for (const file of files) {
-        const bytes = file.bytes
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        const cached = fileReceipts?.get(file.id)
+        if (cached?.sessionId === sessionId) {
+          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: cached.receiptId })
+          continue
+        }
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
+        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        signal.throwIfAborted()
         const receipt = await uploads.uploadStream({
           sessionId,
-          name: file.name,
+          name: sanitizeFileName(file.name) || 'upload.bin',
           data: (async function* () { yield bytes })(),
-          signal: AbortSignal.timeout(30_000),
+          signal,
         })
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
         blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
     }
@@ -1818,6 +1831,12 @@ export function install(rt) {
     try {
       const sendPrompt = async (modeToUse) => {
         if (checkFileDispatch !== undefined) await checkFileDispatch()
+        if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
+          throw Object.assign(new Error('The destination chat changed while staging attachments. Retry with a new Idempotency-Key.'), {
+            status: 409, code: 'api/attachment-target-changed',
+          })
+        }
+        beforePrompt?.(sessionId)
         try {
           await ctx.sessionController.prompt({
             requestId,

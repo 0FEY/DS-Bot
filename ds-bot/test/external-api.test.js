@@ -581,7 +581,7 @@ test('API chat attachments queue on the current part after switching Sessions', 
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+RKjUAAAAASUVORK5CYII=', 'base64')
   const supplemental = Buffer.from('Second document')
   const ids = [await stage('note.txt', document), await stage('image.png', png), await stage('appendix.txt', supplemental)]
-  const send = () => request('bots/b1/messages', JSON.stringify({ text: 'Read these files', mode: 'chat', attachments: ids }), { 'Content-Type': 'application/json' })
+  const send = () => request('bots/b1/messages', JSON.stringify({ text: 'Read these files', mode: 'chat', attachments: [...ids, ids[0]] }), { 'Content-Type': 'application/json' })
   const sent = await send()
   assert.equal(sent.status, 202)
   const run = await sent.json()
@@ -608,6 +608,57 @@ test('API chat attachments queue on the current part after switching Sessions', 
   assert.equal(error.code, 'bot/refused')
   assert.match(error.message, /File uploads are not available on this host/)
   assert.equal(h.prompted.length, 1)
+})
+
+test('attachment dispatch respects cancellation or a part change while an upload is pending', async t => {
+  for (const scenario of ['private cancel', 'group cancel', 'part change']) {
+    await t.test(scenario, async t => {
+      const entered = Promise.withResolvers()
+      const complete = Promise.withResolvers()
+      const h = createHarness(undefined, { onUpload: async () => { entered.resolve(); await complete.promise } })
+      t.after(h.stop)
+      const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+      const { token } = await h.rt.apiEndpoint('api-token-create', {
+        name: 'Attachment sender', scopes: ['read', 'message'], targetScope: 'all_public',
+      })
+      const auth = { Authorization: `Bearer ${token}` }
+      const staged = await fetch(`${view.baseUrl}/v1/uploads`, {
+        method: 'POST', headers: { ...auth, 'X-Filename': 'notes.txt' }, body: 'Meeting notes',
+      })
+      assert.equal(staged.status, 201)
+      const { uploadId } = await staged.json()
+      const target = scenario === 'group cancel' ? 'groups/r1' : 'bots/b1'
+      const sending = fetch(`${view.baseUrl}/v1/${target}/messages`, {
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Review these notes', attachments: [uploadId] }),
+      })
+      try {
+        await Promise.race([entered.promise, sending.then(() => assert.fail('The send ended before staging'))])
+        if (scenario === 'part change') {
+          h.rt.botOf('b1').sessionId = 'new-chat-part'
+          assert.equal(h.rt.chatOf('b1'), 'new-chat-part')
+        } else {
+          const { runs } = await (await fetch(`${view.baseUrl}/v1/runs?status=queued`, { headers: auth })).json()
+          assert.equal(runs.length, 1)
+          const cancel = await fetch(`${view.baseUrl}/v1/runs/${runs[0].runId}/cancel`, { method: 'POST', headers: auth })
+          assert.equal(cancel.status, 200)
+          assert.equal((await cancel.json()).status, 'stopped')
+        }
+      } finally {
+        complete.resolve()
+      }
+      const result = await sending
+      const body = await result.json()
+      if (scenario === 'part change') {
+        assert.equal(result.status, 409)
+        assert.equal(body.error.code, 'api/attachment-target-changed')
+      } else {
+        assert.equal(result.status, 200)
+        assert.equal(body.status, 'stopped')
+      }
+      assert.deepEqual(h.prompted, [])
+    })
+  }
 })
 
 test('API file staging rechecks token authorization before dispatch', async (t) => {

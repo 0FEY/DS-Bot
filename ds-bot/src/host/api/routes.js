@@ -465,42 +465,36 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
   }
 
-  async function resolveAttachments(principal, rawAttachments, { signal } = {}) {
-    if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return []
-    const resolved = []
+  function resolveAttachments(principal, rawAttachments) {
+    if (!Array.isArray(rawAttachments)) return []
+    const resolved = new Map()
+    let total = 0
     for (const item of rawAttachments) {
-      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-      assertPrincipalCurrent(principal)
       const uploadId = typeof item === 'string' ? item : String(item?.uploadId ?? '')
+      if (resolved.has(uploadId)) continue
       const staged = uploads.get(uploadId)
-      if (staged === undefined || staged.tokenId !== principal.keyId) {
-        throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+      const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+      if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
+      total += staged.size
+      if (total > UPLOAD_BODY_LIMIT) {
+        throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
       }
-      let bytes
-      try {
-        bytes = await readFile(staged.path)
-      } catch (error) {
-        if (error?.code === 'ENOENT') {
+      // Save only metadata until the Run has acquired its slot and is ready to send.
+      const load = async signal => {
+        if (uploads.get(uploadId) !== staged) throw invalid()
+        try {
+          return await readFile(staged.path, { signal })
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
           uploads.delete(uploadId)
-          throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+          throw invalid()
         }
-        throw error
       }
-      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-      await auth?.reloadTokensAsync?.()
-      assertPrincipalCurrent(principal)
-      if (IMAGE_MIMES.has(staged.mime)) {
-        resolved.push({
-          id: uploadId,
-          name: staged.name,
-          block: { type: 'image', mediaType: staged.mime, data: bytes.toString('base64') },
-        })
-      } else {
-        // The upload needs a receipt belonging to the Session selected for delivery.
-        resolved.push({ id: uploadId, name: staged.name, file: { name: staged.name, bytes } })
-      }
+      resolved.set(uploadId, {
+        id: uploadId, name: staged.name, mime: IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined, load,
+      })
     }
-    return resolved
+    return [...resolved.values()]
   }
 
   function assertBotAccess(principal, id) {
@@ -642,9 +636,11 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     async sendToBot(principal, botId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const bot = findAuthorizedBot(principal, botId)
-      const attachments = await resolveAttachments(principal, body.attachments, { signal })
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      const attachments = resolveAttachments(principal, body.attachments)
       if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
       assertBotAccess(principal, bot.id)
       const mode = body.mode === 'task' ? 'task' : 'chat'
@@ -672,9 +668,11 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     async sendToGroup(principal, groupId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const room = findAuthorizedGroup(principal, groupId)
-      const attachments = await resolveAttachments(principal, body.attachments, { signal })
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      const attachments = resolveAttachments(principal, body.attachments)
       if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
       assertRoomAccess(principal, room.id)
       const { run, replayed } = await runs.startGroupRun({
@@ -684,6 +682,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         mentions: Array.isArray(body.mentions) ? body.mentions : [],
         attachments,
         idempotencyKey,
+        signal,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
       if (!replayed && waitSec > 0) {

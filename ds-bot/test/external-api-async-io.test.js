@@ -176,7 +176,13 @@ test('upload mime sniffing and byte integrity survive the async write path', asy
 test('resolving an attachment whose staged file vanished reports invalid-attachment', async t => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-resolve-'))
   const rt = { home, ctx: {}, state: {}, botOf: id => ({ id, name: id }) }
-  const runs = { startBotRun: async () => ({ run: { runId: 'r' }, replayed: false }) }
+  const runs = {
+    async startBotRun({ attachments }) {
+      assert.equal(attachments.length, 1)
+      await attachments[0].load()
+      assert.fail('The missing file should be rejected on load')
+    },
+  }
   const routes = createApiRoutes(rt, { auth: {}, runs, sseClients: new Set() })
   t.after(() => { routes.dispose(); rmSync(home, { recursive: true, force: true }) })
   const req = Readable.from([Buffer.from('vanishing')])

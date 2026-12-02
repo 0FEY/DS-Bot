@@ -553,12 +553,15 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  // A group can have unrelated work while this Run's prompt is queued. Only the
+  // matching user/message starts attribution, even after submission to DSH.
+  const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
+
   // Reactive active-tracker helpers (no duplicate bySession/byRoom/byTaskId index maps).
   const activeGroupTrackers = (roomId) => {
     const out = []
     for (const tracker of active.values()) {
-      if (!isTerminal(tracker.run.status) && tracker.dispatched !== false
-        && tracker.run.target.kind === 'group' && tracker.run.target.id === roomId) {
+      if (tracksGroupWork(tracker) && tracker.run.target.id === roomId) {
         out.push(tracker)
       }
     }
@@ -566,7 +569,7 @@ export function createRunCoordinator(rt, auth) {
   }
   const hasAnyActiveGroupTracker = () => {
     for (const tracker of active.values()) {
-      if (!isTerminal(tracker.run.status) && tracker.dispatched !== false && tracker.run.target.kind === 'group') return true
+      if (tracksGroupWork(tracker)) return true
     }
     return pendingGroupLaunches.size > 0
   }
@@ -678,6 +681,7 @@ export function createRunCoordinator(rt, auth) {
     run.finishedAtMs = Date.now()
     run.pendingAction = null
     run.error = error
+    tracker.uploadAbort?.abort()
     tracker.releaseSlot?.()
     tracker.releaseSlot = null
 
@@ -732,8 +736,9 @@ export function createRunCoordinator(rt, auth) {
   // Inspects whether a Bot/session/room currently has any open human-interaction card
   // by reading `rt.coordDb` `waits` alongside live host card state.
   function detectPendingAction(tracker) {
-    if (tracker.dispatched === false) return null
     const { run } = tracker
+    if (run.target.kind === 'group' && !tracksGroupWork(tracker)) return null
+    if (tracker.dispatched === false) return null
     const botId = run.target.kind === 'bot' ? run.target.id : undefined
     const roomId = run.target.kind === 'group' ? run.target.id : undefined
     const sessionIds = run.target.kind === 'bot' && run.mode === 'chat' ? [run.sessionId] : [...tracker.sessions]
@@ -1083,6 +1088,7 @@ export function createRunCoordinator(rt, auth) {
             tracker.run.startedAtMs ??= Date.now()
             syncWorkMeta(tracker.run)
             emitRunEvent(tracker, 'run.started', { sessionId: sid, partId: sid })
+            syncRoomFeedTap()
           } else if (tracker.run.mode === 'chat' && turn !== undefined && tracker.run.status === 'queued') {
             bindChatTurn(tracker, sid, turn)
           }
@@ -1307,9 +1313,9 @@ export function createRunCoordinator(rt, auth) {
   // Track approval open/settled transitions for active runs.
   const offApproval = rt.onApproval?.((kind, data) => {
     for (const tracker of active.values()) {
-      if (isTerminal(tracker.run.status) || tracker.dispatched === false) continue
+      if (isTerminal(tracker.run.status)) continue
       const match = tracker.run.target.kind === 'group'
-        ? data?.roomId === tracker.run.target.id
+        ? tracksGroupWork(tracker) && data?.roomId === tracker.run.target.id
         : tracker.run.mode === 'chat'
           ? tracker.chatTurn !== undefined && data?.sessionId === tracker.run.sessionId
           : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))
@@ -1426,32 +1432,49 @@ export function createRunCoordinator(rt, auth) {
         const current = detectPendingAction(tracker)
         if (current === null) clearWaitingHuman(tracker)
       }
-      if (tracker.run.target.kind === 'group' && tracker.dispatched !== false && tracker.roomHeardActivity) {
+      if (tracksGroupWork(tracker) && tracker.roomHeardActivity) {
         scheduleGroupSettleCheck(tracker)
       }
     }
     tryPendingGroupLaunches()
   })
 
-  function sendChatPrompt(record, principal, text, attachments, signal) {
+  async function sendChatPrompt(tracker, principal, text, attachments, requestSignal, beforePrompt) {
+    const { run: record, uploadAbort } = tracker
+    const dispatchSignal = requestSignal ? AbortSignal.any([requestSignal, uploadAbort.signal]) : uploadAbort.signal
+    const checkFileDispatch = async () => {
+      await auth?.reloadTokensAsync?.()
+      if (requestSignal?.aborted) throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
+      if (disposed || isTerminal(record.status)) {
+        throw Object.assign(new Error('Run ended before dispatch'), { status: 409, code: 'api/cancelled' })
+      }
+      assertRunAuthorized(record, principal)
+      if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+    }
     const content = text === '' ? [] : [{ type: 'text', text }]
     const files = []
     for (const attachment of attachments) {
-      if (attachment.file !== undefined) files.push({ ...attachment.file, contentIndex: content.length + files.length })
-      else content.push(attachment.block)
-    }
-    const checkFileDispatch = async () => {
-      await auth?.reloadTokensAsync?.()
-      if (signal?.aborted) throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
-      assertRunAuthorized(record, principal)
-      if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+      if (attachment.mime !== undefined) {
+        await checkFileDispatch()
+        const bytes = await attachment.load(dispatchSignal)
+        content.push({ type: 'image', mediaType: attachment.mime, data: bytes.toString('base64') })
+      } else {
+        files.push({ id: attachment.id, name: attachment.name, load: attachment.load, contentIndex: content.length + files.length })
+      }
     }
     return rt.sendUser({
       sessionId: record.target.id,
       content,
       requestId: record.requestId,
       idempotencyKey: record.requestId,
-      ...(files.length > 0 ? { files, checkFileDispatch } : {}),
+      files,
+      checkFileDispatch,
+      dispatchSignal,
+      fileReceipts: files.length > 0 ? (tracker.fileReceipts ??= new Map()) : undefined,
+      beforePrompt: sessionId => {
+        tracker.dispatched = true
+        beforePrompt?.(sessionId)
+      },
     })
   }
 
@@ -1508,6 +1531,7 @@ export function createRunCoordinator(rt, auth) {
       run: record,
       requestId,
       sessions: new Set(),
+      dispatched: false,
       events: [],
       eventSeq: 0,
       listeners: new Set(),
@@ -1516,6 +1540,7 @@ export function createRunCoordinator(rt, auth) {
       lastRoomSeq: 0,
       roomHeardActivity: false,
       releaseSlot: slot.release,
+      uploadAbort: new AbortController(),
     }
     active.set(runId, tracker)
     byRequestId.set(requestId, runId)
@@ -1554,7 +1579,7 @@ export function createRunCoordinator(rt, auth) {
         tracker.sessions.add(started.sessionId)
         emitRunEvent(tracker, 'run.started', { sessionId: started.sessionId, partId: started.sessionId, taskId: started.id })
       } else {
-        await sendChatPrompt(record, principal, cleanText, attachments, signal)
+        await sendChatPrompt(tracker, principal, cleanText, attachments, signal)
         const afterSid = rt.chatOf(bot.id)
         if (afterSid && record.status === 'queued') {
           record.sessionId = afterSid
@@ -1566,12 +1591,13 @@ export function createRunCoordinator(rt, auth) {
       return { run: toPublicView(record), replayed: false }
     } catch (error) {
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
+      if (record.status === 'stopped' && !tracker.dispatched) return { run: toPublicView(record), replayed: false }
       finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
       throw error
     }
   }
 
-  async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey }) {
+  async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal }) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
     let cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
@@ -1638,7 +1664,9 @@ export function createRunCoordinator(rt, auth) {
       lastRoomSeq: Number(room.seq ?? 0),
       roomHeardActivity: false,
       releaseSlot: slot.release,
+      uploadAbort: new AbortController(),
       tryLaunch: null,
+      requestSignal: signal,
     }
     active.set(runId, tracker)
     byRequestId.set(requestId, runId)
@@ -1676,11 +1704,11 @@ export function createRunCoordinator(rt, auth) {
       pendingGroupLaunches.delete(tracker)
       tracker.tryLaunch = null
       try {
-        tracker.dispatched = true
-        tracker.lastRoomSeq = Number(room.seq ?? 0)
-        syncRoomFeedTap()
-        rt.clearImOrigin?.(currentRoomSid)
-        await sendChatPrompt(record, principal, cleanText, attachments)
+        await sendChatPrompt(tracker, principal, cleanText, attachments, tracker.requestSignal, sessionId => {
+          tracker.lastRoomSeq = Number(room.seq ?? 0)
+          syncRoomFeedTap()
+          rt.clearImOrigin?.(sessionId)
+        })
         syncWorkMeta(record)
         if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
       } catch (error) {
@@ -1692,6 +1720,8 @@ export function createRunCoordinator(rt, auth) {
     }
     tracker.tryLaunch = launch
     await launch()
+    // A queued Run belongs to the API, even after its successful POST has returned.
+    tracker.requestSignal = undefined
     if (!tracker.dispatched && !isTerminal(record.status)) {
       syncWorkMeta(record)
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
@@ -2097,6 +2127,7 @@ export function createRunCoordinator(rt, auth) {
       pendingLaunchTimer = null
     }
     for (const tracker of active.values()) {
+      tracker.uploadAbort?.abort()
       for (const resolve of tracker.waiters.splice(0, tracker.waiters.length)) resolve(toPublicView(tracker.run))
     }
   }
