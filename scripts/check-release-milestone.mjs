@@ -119,19 +119,54 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
 }
 
 const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
-const REVERT_SUBJECT_LINE_RE = /^\s*(?:[-*]\s+)?(?:Revert|Reapply) "[^\r\n]*"(?:\s*\(#\d+\))?[^\S\r\n]*$/u
+const REVERT_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
 const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/iu
 
 /**
- * Strip auto-generated `Revert "<original subject>"` / `Reapply "<original subject>"` lines
- * (including GitHub squash PR suffixes ` (#N)` and merge-commit PR title lines) and
- * `This reverts commit <sha>.` lines so quoted original subjects never leak reverted closing
- * keywords while author-written `Fixes #N` in commit bodies still count.
+ * Strip the leading quoted original-subject span from a Git-generated `Revert "..."` /
+ * `Reapply "..."` subject line (including nested reverts, bulleted squash lines, and
+ * edited subjects with trailing explanations), while preserving any author-written text
+ * outside the quoted span (e.g. a trailing `Fixes #N` explanation or commit body).
+ */
+function stripRevertSubjectSpan(line) {
+  let cursor = line.replace(/^\s*(?:[-*]\s+)?/u, '')
+  let openQuotes = 0
+  while (true) {
+    const match = REVERT_PREFIX_RE.exec(cursor)
+    if (!match) break
+    cursor = cursor.slice(match[0].length)
+    openQuotes += 1
+  }
+  if (openQuotes === 0) return line
+  let i = 0
+  while (i < cursor.length && openQuotes > 0) {
+    if (cursor[i] === '\\' && i + 1 < cursor.length) {
+      i += 2
+      continue
+    }
+    if (cursor[i] === '"') {
+      openQuotes -= 1
+    }
+    i += 1
+  }
+  const remainder = cursor.slice(i)
+  if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return ''
+  return remainder
+}
+
+/**
+ * Strip auto-generated `Revert "<original subject>"` / `Reapply "<original subject>"` spans
+ * (including edited subjects with trailing explanations, GitHub squash PR suffixes ` (#N)`,
+ * bulleted squash lists, and merge-commit PR title lines) and `This reverts commit <sha>.`
+ * lines so quoted original subjects never leak reverted closing keywords while author-written
+ * `Fixes #N` outside the quoted span or in commit bodies still count.
  */
 function stripRevertBoilerplate(body) {
   return body
     .split(/\r?\n/u)
-    .filter((line) => !REVERT_SUBJECT_LINE_RE.test(line) && !THIS_REVERTS_LINE_RE.test(line))
+    .filter((line) => !THIS_REVERTS_LINE_RE.test(line))
+    .map((line) => stripRevertSubjectSpan(line))
+    .filter((line) => line.trim() !== '')
     .join('\n')
 }
 

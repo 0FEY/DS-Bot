@@ -982,6 +982,49 @@ describe('release milestone gate', () => {
       'reverted target commit must be recorded in revertedShas',
     )
   })
+
+  it('collectGitRangeState strips quoted original Fixes from edited revert subjects while keeping author-written Fixes', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-edited-revert-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const g = (args) => {
+      const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Original fix commit mentioning Fixes #201 in its subject.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: parser crash (Fixes #201)'])
+    const fixSha = g(['rev-parse', 'HEAD'])
+
+    // Edited revert subject with trailing explanation AND a separate author-written Fixes #202 in the body.
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: parser crash (Fixes #201)" due to a regression',
+      '-m', `This reverts commit ${fixSha}.\n\nFixes #202`,
+    ])
+    const revertSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', revertSha])
+
+    const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: dir })
+    assert.deepEqual(
+      [...state.closingIssues],
+      [202],
+      'quoted Fixes #201 in edited revert subject must be stripped while body Fixes #202 is preserved',
+    )
+    assert.ok(state.revertedShas.has(fixSha.toLowerCase()))
+  })
 })
 
 describe('Windows test shard runner', () => {
