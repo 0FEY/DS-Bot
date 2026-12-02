@@ -412,7 +412,7 @@ export function install(rt) {
 
       if (wake === false) {
         if (typeof rt.dispatchNote === 'function') {
-          await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
+          const noteRes = await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
             idempotencyKey: idemKey,
             dedupKey: idemKey,
             sessionId: targetSessionId,
@@ -420,15 +420,17 @@ export function install(rt) {
             bodyPreview: renderedText.slice(0, 400),
             payload: { renderedText, role, exchangeId },
           })
-          enqueued = true
+          enqueued = noteRes === undefined
+            ? true
+            : (noteRes === true || noteRes?.delivered === true || noteRes?.queuedInDb === true)
         } else {
           await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
             await rt.ensureCapabilities?.(targetSessionId)
             const agent = await resolveAgent(targetSessionId)
             if (typeof agent.appendNote === 'function') {
               agent.appendNote(message, { idempotencyKey: idemKey })
-              await ctx.sessions.flush(agent.session)
               enqueued = true
+              await ctx.sessions.flush(agent.session)
             }
           })
         }
@@ -445,6 +447,9 @@ export function install(rt) {
         })
       }
     } catch (error) {
+      if (enqueued && ledgerMeta !== undefined) {
+        await markLedgerDelivered(ledgerMeta, targetSessionId).catch(() => {})
+      }
       if (error !== null && typeof error === 'object' && error.delivered === undefined) {
         error.delivered = enqueued
       }

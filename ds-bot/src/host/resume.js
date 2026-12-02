@@ -1055,7 +1055,7 @@ export function install(rt) {
   const existingCoordDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : (rt.coordDb && !rt.coordDb.isClosed?.() ? rt.coordDb : null))
   const activeWorksForSession = (coordDb, sessionId) => {
     if (typeof coordDb.listWorksBySessionId === 'function') {
-      return coordDb.listWorksBySessionId(sessionId, { activeOnly: true })
+      return coordDb.listWorksBySessionId(sessionId, { activeOnly: true, limit: null })
     }
     const single = coordDb.getWorkBySessionId?.(sessionId)
     return single && !['done', 'failed', 'stopped'].includes(single.status) ? [single] : []

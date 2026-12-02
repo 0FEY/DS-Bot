@@ -1474,9 +1474,9 @@ export function install(rt) {
         replyTo: work.workId,
         ...(work.workRef ? { workRef: work.workRef } : {}),
         senderName,
-        renderedText,
         ...(body.length > TEXT_KEPT ? { resultLength: body.length } : {}),
         ...callerMeta,
+        renderedText,
         source: {
           replyTo: work.workId,
           ...(work.workRef ? { workRef: work.workRef } : {}),

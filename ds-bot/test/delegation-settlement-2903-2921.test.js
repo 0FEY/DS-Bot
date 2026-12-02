@@ -472,6 +472,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
       botOf: id => rt.state.bots[id],
       selfOf: sid => (sid === 'sess-main' ? 'main' : sid === 'sess-worker' ? 'worker' : undefined),
       chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
       resolveAgent: async id => ctx.get('agents').get(id),
     }
     installLedger(rt)
@@ -616,6 +617,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
       botOf: id => rt.state.bots[id],
       selfOf: sid => (sid === 'sess-main' ? 'main' : sid === 'sess-worker' ? 'worker' : undefined),
       chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
       resolveAgent: async id => ctx.get('agents').get(id),
     }
     installLedger(rt)
@@ -1032,5 +1034,79 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     assert.equal(yielded.yielded, true)
     assert.deepEqual(yielded.wokenParents, [parent.workId])
     assert.equal(rt.coordDb.getWork(parent.workId).status, 'queued')
+  })
+
+  it('R1 hardening: post-enqueue flush failure records ledger delivered, rejected dispatchNote does not, empty callerMeta.renderedText is ignored, and limit:null returns >200 active works', async () => {
+    const home = makeHome('r1-hardening')
+    const agentMain = makeFakeAgent('sess-main', { status: 'idle' })
+    const agentWorker = makeFakeAgent('sess-worker', { status: 'idle' })
+    const ctx = makeFakeCtx(new Map([['sess-main', agentMain], ['sess-worker', agentWorker]]))
+    const rt = {
+      ctx,
+      home,
+      live: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      selfOf: sid => (sid === 'sess-main' ? 'main' : sid === 'sess-worker' ? 'worker' : undefined),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    rt.resolveAgent = async id => ctx.get('agents').get(id)
+    activeEnvs.push({ ctx, rt })
+
+    // 1) Post-enqueue flush throws -> error.delivered === true AND ledger still records delivered (no restart replay duplicate).
+    const origFlush = ctx.sessions.flush
+    ctx.sessions.flush = async () => { throw new Error('disk flush boom') }
+    const exFlush = 'ex-flush-fail'
+    await assert.rejects(
+      () => rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-worker', text: 'Flush fail payload', exchangeId: exFlush, role: 'request' }),
+      err => err.message === 'disk flush boom' && err.delivered === true,
+    )
+    ctx.sessions.flush = origFlush
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exFlush), true, 'post-enqueue flush failure must still record ledger delivered')
+
+    // 2) wake: false with dispatchNote returning { delivered: false, queuedInDb: false } must NOT mark ledger delivered.
+    const origDispatchNote = rt.dispatchNote
+    rt.dispatchNote = async () => ({ delivered: false, queuedInDb: false })
+    const exNoteDrop = 'ex-note-not-queued'
+    await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-worker', text: 'Dropped note', exchangeId: exNoteDrop, role: 'note', wake: false })
+    rt.dispatchNote = origDispatchNote
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'unaccepted dispatchNote must not mark ledger delivered')
+
+    // 3) closeWork with empty callerMeta.renderedText preserves canonical `[Work #W99 completed ...]` text.
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    const wEmpty = rt.coordDb.createWork({ workId: 'w-empty-meta', workRef: 'W99', botId: 'worker', kind: 'task', parentWorkId: fgMain.workId, sessionId: 'sess-worker' }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: wEmpty.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Empty meta test' } })
+    rt.closeWork(wEmpty.workId, 'Builder', 'Canonical body', { resultMeta: { renderedText: '' } })
+    const inboxRow = rt.coordDb.listInbox(fgMain.workId, { unreadOnly: false }).find(m => m.payload?.replyTo === wEmpty.workId)
+    assert.ok(inboxRow)
+    assert.match(inboxRow.payload.renderedText, /\[Work #W99 completed by Builder/)
+    assert.match(inboxRow.payload.renderedText, /Canonical body/)
+
+    // 4) listWorksBySessionId with limit: null returns >200 active works without silent truncation.
+    for (let i = 0; i < 205; i += 1) {
+      rt.coordDb.createWork({ workId: `w-many-${i}`, botId: 'worker', kind: 'task', status: 'idle', sessionId: 'sess-many' })
+    }
+    assert.equal(rt.coordDb.listWorksBySessionId('sess-many', { activeOnly: true, limit: null }).length, 205)
   })
 })

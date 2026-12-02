@@ -3799,7 +3799,9 @@ export function openCoordinationDb({
   }
   function listWorksBySessionId(sessionId, { activeOnly = false, limit = 200 } = {}) {
     ensureOpen()
-    const bounded = typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 10_000
+    const bounded = limit === null
+      ? -1
+      : (typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 10_000)
     const rows = activeOnly
       ? stmt.listActiveWorksBySession.all(sessionId, bounded)
       : stmt.listWorksBySession.all(sessionId, bounded)
