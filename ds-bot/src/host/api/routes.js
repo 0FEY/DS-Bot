@@ -310,12 +310,14 @@ export function sendError(res, error, extraHeaders = {}) {
   // ENOENT, EACCES, ...) carries no explicit HTTP status and no 'domain/code'
   // shape, so it must surface as a generic 'api/internal-error' rather than
   // leaking host internals to API clients. Domain errors keep their code even
-  // when they derive or carry a non-500 status.
+  // when they derive or carry a non-500 status; every 500 uses the generic
+  // message because a domain-shaped code can still wrap a lower-layer OS failure.
   const code = typeof error?.code === 'string' && (Number.isInteger(error?.status) || error.code.includes('/'))
     ? error.code
     : 'api/internal-error'
-  const message = error?.message ?? 'Internal server error'
-  const details = error?.details && typeof error.details === 'object' ? error.details : {}
+  const internal = status === 500
+  const message = internal ? 'Internal server error' : (error?.message ?? 'Internal server error')
+  const details = !internal && error?.details && typeof error.details === 'object' ? error.details : {}
   const headers = { ...extraHeaders }
   if (status === 429 && Number.isFinite(details.retryAfterMs)) {
     headers['retry-after'] = String(Math.max(1, Math.ceil(details.retryAfterMs / 1_000)))

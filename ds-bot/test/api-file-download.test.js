@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -69,6 +70,7 @@ function apiHarness(t, { downloads, descriptors, mobileEndpointImpl } = {}) {
   return {
     auth,
     routes,
+    home,
     async listen() {
       await new Promise((resolve, reject) => {
         server.once('error', reject)
@@ -247,7 +249,7 @@ test('a non-ASCII filename no longer reaches sendError: regression for the origi
   assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes)
 })
 
-test('sendError sanitizes unexpected internal Node error codes but preserves domain codes over real HTTP', async () => {
+test('sendError sanitizes unexpected internal Node errors but preserves domain codes over real HTTP', async () => {
   // Drive sendError directly against REAL server responses, so status, headers
   // and body all pass through node:http's genuine machinery.
   const cases = [
@@ -256,48 +258,61 @@ test('sendError sanitizes unexpected internal Node error codes but preserves dom
       error: Object.assign(new TypeError('Invalid character in header content ["content-disposition"]'), { code: 'ERR_INVALID_CHAR' }),
       status: 500,
       code: 'api/internal-error',
+      message: 'Internal server error',
+      forbidden: ['ERR_INVALID_CHAR', 'Invalid character in header content'],
     },
     {
       label: 'node ENOENT',
-      error: Object.assign(new Error("ENOENT: no such file or directory, open '/srv/x'"), { code: 'ENOENT' }),
+      error: Object.assign(new Error("ENOENT: no such file or directory, open '/srv/x'"), { code: 'ENOENT', details: { path: '/srv/x' } }),
       status: 500,
       code: 'api/internal-error',
+      message: 'Internal server error',
+      forbidden: ['ENOENT', '/srv/x'],
     },
     {
       label: 'node EACCES',
       error: Object.assign(new Error("EACCES: permission denied, open '/root/x'"), { code: 'EACCES' }),
       status: 500,
       code: 'api/internal-error',
+      message: 'Internal server error',
+      forbidden: ['EACCES', '/root/x'],
     },
     {
       label: 'plain error without code',
       error: new Error('boom'),
       status: 500,
       code: 'api/internal-error',
+      message: 'Internal server error',
+      forbidden: ['boom'],
     },
     {
       label: 'httpError domain file/not-found',
       error: httpError(404, 'file/not-found', 'File not found'),
       status: 404,
       code: 'file/not-found',
+      message: 'File not found',
     },
     {
       label: 'bot domain error object',
       error: Object.assign(new Error('The Bot refused'), { code: 'bot/forbidden' }),
       status: 403,
       code: 'bot/forbidden',
+      message: 'The Bot refused',
     },
     {
-      label: 'unmapped slash domain code keeps 500 but not the internal label',
-      error: Object.assign(new Error('odd'), { code: 'run/expired' }),
+      label: 'slash-coded 500 keeps the domain code but sanitizes OS details',
+      error: Object.assign(new Error('Memory file /srv/memory/main.jsonl could not be read (EISDIR)'), { code: 'memory/unreadable' }),
       status: 500,
-      code: 'run/expired',
+      code: 'memory/unreadable',
+      message: 'Internal server error',
+      forbidden: ['/srv/memory/main.jsonl', 'EISDIR'],
     },
     {
       label: 'explicit integer status with slashless code is intentional and preserved',
       error: Object.assign(new Error('teapot'), { status: 418, code: 'TEAPOT' }),
       status: 418,
       code: 'TEAPOT',
+      message: 'teapot',
     },
   ]
 
@@ -309,9 +324,16 @@ test('sendError sanitizes unexpected internal Node error codes but preserves dom
     try {
       const res = await fetch(`http://127.0.0.1:${server.address().port}/`)
       assert.equal(res.status, item.status, `${item.label}: status`)
-      const data = await res.json()
+      const body = await res.text()
+      const data = JSON.parse(body)
       assert.equal(data.error.code, item.code, `${item.label}: wire code`)
-      assert.equal(typeof data.error.message, 'string')
+      assert.equal(data.error.message, item.message, `${item.label}: wire message`)
+      if (item.status === 500) {
+        assert.deepEqual(data.error.details, {}, `${item.label}: internal details stay off the wire`)
+      }
+      for (const forbidden of item.forbidden ?? []) {
+        assert.ok(!body.includes(forbidden), `${item.label}: must not leak ${forbidden}: ${body}`)
+      }
       assert.notEqual(data.error.code, 'ERR_INVALID_CHAR', 'raw Node error codes never leak')
     } finally {
       await new Promise((resolve) => {
@@ -322,27 +344,58 @@ test('sendError sanitizes unexpected internal Node error codes but preserves dom
   }
 })
 
-test('an unexpected internal error inside a route reaches the wire as api/internal-error, never as a raw Node code', async t => {
+test('an unexpected internal error inside a route reaches the wire as a sanitized generic 500', async t => {
   // End-to-end through the gateway catch path: mobileEndpoint fails with a
-  // Node-style ENOENT, handleFileDownload lets it propagate, and sendError
-  // must sanitize the code instead of leaking 'ENOENT' to API clients.
-  const enoent = Object.assign(new Error("ENOENT: no such file or directory, open '/srv/store/broken_1'"), { code: 'ENOENT' })
+  // Node-style filesystem error, handleFileDownload lets it propagate, and
+  // sendError must sanitize the code, message, and details for API clients.
+  const failures = new Map()
   const h = apiHarness(t, {
     descriptors: {
-      f_broken: {
-        kind: 'attachment', sessionId: 's1', botId: 'b1', attachmentId: 'broken_1', name: 'a.txt', mime: 'text/plain',
+      f_enoent: {
+        kind: 'attachment', sessionId: 's1', botId: 'b1', attachmentId: 'broken_enoent', name: 'a.txt', mime: 'text/plain',
+      },
+      f_eacces: {
+        kind: 'attachment', sessionId: 's1', botId: 'b1', attachmentId: 'broken_eacces', name: 'b.txt', mime: 'text/plain',
       },
     },
     downloads: {},
-    mobileEndpointImpl: async () => { throw enoent },
+    mobileEndpointImpl: async (endpoint, body) => {
+      const failure = failures.get(body.attachmentId)
+      if (failure) throw failure
+      throw new Error(`unexpected mobile endpoint ${endpoint}`)
+    },
   })
+
+  const missingPath = join(h.home, 'private-files', 'missing-report.bin')
+  let enoent
+  try {
+    await readFile(missingPath)
+  } catch (error) {
+    enoent = error
+  }
+  assert.equal(enoent?.code, 'ENOENT')
+  assert.ok(enoent.message.includes(missingPath), 'the ENOENT fixture carries the real filesystem path')
+  const blockedPath = join(h.home, 'private-files', 'blocked-report.bin')
+  const eacces = Object.assign(new Error(`EACCES: permission denied, open '${blockedPath}'`), { code: 'EACCES' })
+  failures.set('broken_enoent', enoent)
+  failures.set('broken_eacces', eacces)
+
   const base = await h.listen()
   const headers = await h.token()
-  const res = await fetch(`${base}/v1/files/f_broken`, { headers })
-  assert.equal(res.status, 500)
-  const data = await res.json()
-  assert.equal(data.error.code, 'api/internal-error')
-  assert.notEqual(data.error.code, 'ENOENT')
+  for (const [ref, rawCode, fsPath] of [
+    ['f_enoent', 'ENOENT', missingPath],
+    ['f_eacces', 'EACCES', blockedPath],
+  ]) {
+    const res = await fetch(`${base}/v1/files/${ref}`, { headers })
+    assert.equal(res.status, 500, rawCode)
+    const body = await res.text()
+    const data = JSON.parse(body)
+    assert.equal(data.error.code, 'api/internal-error')
+    assert.equal(data.error.message, 'Internal server error')
+    assert.deepEqual(data.error.details, {})
+    assert.ok(!body.includes(fsPath), `${rawCode}: filesystem path must not leak: ${body}`)
+    assert.ok(!body.includes(rawCode), `${rawCode}: raw OS error code must not leak: ${body}`)
+  }
 })
 
 test('contentDispositionAttachment unit behavior: ASCII fallback, attr-char encoding, hostile input', () => {
