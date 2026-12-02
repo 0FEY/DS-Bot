@@ -770,7 +770,7 @@ export function install(rt) {
         // one stays listed with its reason, and so does one whose composition would
         // replace the Bot's own prompt, so the picker shows it as unusable.
         case 'presets':
-          return ok({ presets: await rt.agentPresetRows({ fit: true }) })
+          return ok(await rt.agentPresetCatalog())
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
         // A Turn's exact thinking time, from the timed stream in its events; `ms`

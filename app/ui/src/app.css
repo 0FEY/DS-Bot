@@ -21,6 +21,8 @@ body[data-ds-dark-theme]{color-scheme:dark}
 :root{--dsb-band:52px;--bt-overlay-top:calc(var(--dsb-band) + 8px)}
 .dsb-band{position:absolute;inset:0 0 auto;height:var(--dsb-band);pointer-events:none;-webkit-app-region:drag;app-region:drag}
 .dsb-frame :is(button,a,input,textarea,select,label,[role=button]),body>:not(#root){-webkit-app-region:no-drag;app-region:no-drag}
+/* The sidebar portals after the toggle, so its drag bounds must start past the toggle. */
+html[data-windows-titlebar] body .bt-leftcol:not([data-left=rail]) .bt-side-top{margin-left:calc(var(--bt-caption-start,0px) + 34px);padding-left:0}
 /* Full-window app-shell modals and scrims cover the caption band, so body > :not(#root)
    no-drag would otherwise prevent moving the window while they are open. Keep a top drag
    strip on each layer (or on the scrim child when present, since Chromium collects app-region

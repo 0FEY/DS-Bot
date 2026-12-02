@@ -191,6 +191,7 @@ export function install(rt) {
     const id = value.trim()
     return id === '' ? null : id
   }
+  const standardPreset = { id: 'standard', name: 'Standard' }
   async function agentPresetRows({ fit = false } = {}) {
     const presets = ctx.get?.('agentPresets')
     if (presets === undefined) return []
@@ -202,10 +203,12 @@ export function install(rt) {
         ...(typeof row.description === 'string' && row.description !== '' ? { description: row.description } : {}),
         ...(row.broken === undefined ? {} : { broken: String(row.broken) }),
       }))
-    if (!fit) return rows
+    return fit ? fitPresetRows(rows, presetFits) : rows
+  }
+  function fitPresetRows(rows, check) {
     return Promise.all(rows.map(async (row) => {
       if (row.broken !== undefined) return row
-      const checked = await presetFits(row.id)
+      const checked = await check(row.id)
       return checked.fits ? row : { ...row, broken: checked.reason }
     }))
   }
@@ -253,22 +256,51 @@ export function install(rt) {
         ? { id: wanted, usable: true }
         : { id: wanted, usable: false, problem: `The agent preset "${wanted}" cannot be used for a Bot: ${fit.reason}. Pick another preset in the Bot's settings.` }
     }
-    const standard = (await agentPresetRows()).find(row => row.id === 'standard' && row.broken === undefined)
-    if (standard !== undefined) {
-      const fit = await presetFits('standard')
-      if (fit.fits) return { id: 'standard', usable: true }
+    return (await resolveDefaultPreset(await agentPresetRows(), presetFits)).effective
+  }
+  async function resolveDefaultPreset(rows, check) {
+    const standard = rows.find(row => row.id === standardPreset.id)
+    let fallbackReason = standard === undefined ? 'Standard is not available in this DeepSeek Harness' : standard.broken
+    if (standard !== undefined && standard.broken === undefined) {
+      const fit = await check(standard.id)
+      if (fit.fits) return { effective: { id: standard.id, usable: true } }
+      fallbackReason = fit.reason
     }
     // No usable standard: DSH composes its own default for a Session that names none.
     // Name that one and check it like any other pick, so a default that replaces the
     // Bot's prompt is refused instead of starting a Bot without its identity. A DSH
     // without the probe keeps the baseline behavior.
     const fallback = ctx.get?.('agentPresets')?.defaultId
-    if (typeof fallback !== 'string' || fallback === '') return undefined
-    const fit = await presetFits(fallback)
-    if (fit.unverified === true) return undefined
-    return fit.fits
+    if (typeof fallback !== 'string' || fallback === '') return { fallbackReason }
+    const fit = await check(fallback)
+    if (fit.unverified === true) return { fallbackReason }
+    const effective = fit.fits
       ? { id: fallback, usable: true }
       : { id: fallback, usable: false, problem: `The default agent preset "${fallback}" cannot be used for a Bot: ${fit.reason}. Choose a preset for the Bot in its settings.` }
+    return { effective, fallbackReason }
+  }
+  async function agentPresetCatalog() {
+    const rows = await agentPresetRows()
+    const probes = new Map()
+    const check = (id) => {
+      if (!probes.has(id)) probes.set(id, presetFits(id))
+      return probes.get(id)
+    }
+    const [presets, { effective, fallbackReason }] = await Promise.all([
+      fitPresetRows(rows, check),
+      resolveDefaultPreset(rows, check),
+    ])
+    return {
+      presets,
+      dsBotDefault: {
+        ...standardPreset,
+        effective: effective === undefined ? null : {
+          ...effective,
+          name: rows.find(row => row.id === effective.id)?.name ?? (effective.id === standardPreset.id ? standardPreset.name : effective.id),
+        },
+        ...(fallbackReason === undefined ? {} : { fallbackReason }),
+      },
+    }
   }
   // A pick must be in the roster, usable, and keep the Bot's own prompt: one that is
   // gone, broken or incompatible is a visible error, never a silent fall back.
@@ -1585,6 +1617,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
+    agentPresetCatalog,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
