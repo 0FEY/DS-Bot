@@ -43935,6 +43935,7 @@ function SecretToolCell({ sessionId, callId, name, done, content, roster, action
   const bot = roster.byId[sessionId];
   if (!bot) return (0, import_react24.createElement)(CellEmpty);
   const request2 = (roster.secretRequests?.[bot.id] ?? []).find((entry) => entry.callId === callId && (entry.sessionId ?? sessionId) === sessionId);
+  if (request2?.roomId !== void 0) return (0, import_react24.createElement)(CellEmpty);
   if (request2?.status === "pending" && heldCards[heldCardKey("secret", request2.id)] > 0) return (0, import_react24.createElement)(CellEmpty);
   if (request2) return (0, import_react24.createElement)("div", { className: "bt-q-inline" }, (0, import_react24.createElement)(RequestView, { sessionId, bot, request: request2, roster, actions }));
   if (done && /already saved/.test(contentText(content))) {
@@ -43952,7 +43953,7 @@ function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const bot = roster.byId[sessionId];
   if (!bot || currentPart(bot) !== sessionId) return null;
   const drawn = (entry) => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey("secret", entry.id)] > 0);
-  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.status === "pending" && !drawn(entry));
+  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.roomId === void 0 && entry.status === "pending" && !drawn(entry));
   if (waiting.length === 0) return null;
   return (0, import_react24.createElement)("div", { className: "bt-q-dock bt-secret-dock" }, waiting.map((request2) => (0, import_react24.createElement)(SecretCard, { key: JSON.stringify([sessionId, request2.id, request2.kind]), sessionId, bot, request: request2, roster, actions })));
 }
