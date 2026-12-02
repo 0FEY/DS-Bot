@@ -41,16 +41,23 @@ const START_RETRY_DELAYS_MS = [250, 1_000, 3_000]
 
 // One trust rule covers every URL the server tells this client to talk to —
 // the upload target in sendImage and the inbound media downloads alike. A
-// configured self-hosted relay or CDN origin is trusted by exact host match
-// (http or https: the operator chose it), while production media must come
-// from a known Tencent host over https on the default port. Userinfo never
-// passes either way. Anything else — a bare IP, an internal or metadata
-// endpoint, another host entirely — is refused, so a malicious or compromised
-// relay cannot turn inbound media fetches into SSRF against the user's network.
+// configured self-hosted relay or CDN origin is trusted by exact ORIGIN match
+// (scheme + host + port together: a scanned or configured https relay must
+// never satisfy an http media URL, because URL.host strips default ports and
+// a bare host match would silently downgrade https://host to plaintext
+// http://host:80), while production media must come from a known Tencent host
+// over https on the default port. Userinfo never passes either way. Anything
+// else — a bare IP, an internal or metadata endpoint, another scheme or host
+// entirely — is refused, so a malicious or compromised relay cannot turn
+// inbound media fetches into SSRF against the user's network.
 const trustedMediaUrl = (url, customBases) => {
-  const allowedCustomHost = (() => {
+  const allowedCustomOrigin = (() => {
     for (const raw of customBases) {
-      try { if (raw && new URL(String(raw)).host === url.host) return true } catch {}
+      try {
+        if (!raw) continue
+        const base = new URL(String(raw))
+        if ((base.protocol === 'http:' || base.protocol === 'https:') && base.origin === url.origin) return true
+      } catch {}
     }
     return false
   })()
@@ -60,7 +67,7 @@ const trustedMediaUrl = (url, customBases) => {
     && url.protocol === 'https:'
     && (url.port === '' || url.port === '443')
   return url.username === '' && url.password === ''
-    && ((allowedCustomHost && (url.protocol === 'http:' || url.protocol === 'https:')) || trustedProdHost)
+    && (allowedCustomOrigin || trustedProdHost)
 }
 
 // iLink answers with the bare host (no trailing slash), and the request URL is
@@ -468,7 +475,10 @@ export default {
           if (error?.permanent === true) throw error
           throw fail('WeChat returned an invalid upload address', { permanent: true })
         }
-        if (!trustedMediaUrl(url, [env.config?.cdn, env.config?.api])) {
+        // Uploads may legitimately land on this connection's own relay (the
+        // scanned or manually configured base), so they share the same trust
+        // bases as inbound media — exact origins only, never a host-only match.
+        if (!trustedMediaUrl(url, mediaTrustBases)) {
           throw fail(`Untrusted upload address (${url.hostname})`, { permanent: true })
         }
         const cipher = createCipheriv('aes-128-ecb', aesKey, null)

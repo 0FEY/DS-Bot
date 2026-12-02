@@ -105,13 +105,37 @@ test('loopback MCP: non-loopback and opaque Origins get 403; loopback origins pa
       const res = await post(mcp, { headers: { ...bearer(mcp), origin } })
       assert.equal(res.status, 403, `Origin ${origin}`)
     }
-    for (const origin of ['http://localhost:6274', `http://127.0.0.1:${port}`, 'https://[::1]:8443']) {
+    for (const origin of ['http://localhost:6274', `http://127.0.0.1:${port}`, 'https://[::1]:8443', 'http://localhost']) {
       const res = await post(mcp, { headers: { ...bearer(mcp), origin } })
       assert.equal(res.status, 200, `Origin ${origin}`)
     }
     // An empty Origin is treated as absent (non-browser client).
     const empty = await post(mcp, { headers: { ...bearer(mcp), origin: '' } })
     assert.equal(empty.status, 200)
+  })
+})
+
+test('loopback MCP: non-canonical loopback-looking Origins get 403 (userinfo, path, port 0)', async () => {
+  await withServer(async (mcp) => {
+    const { port } = new URL(mcp.url)
+    // Every one of these parses to a loopback-looking url.host, so a host-only
+    // comparison would wave them through — but none of them is a value a
+    // browser ever serializes into an Origin header, and several smuggle
+    // attacker-controlled structure (userinfo, path, an unusable port).
+    for (const origin of [
+      'http://evil.com@localhost:3000',
+      `http://attacker@127.0.0.1:${port}`,
+      'http://localhost:3000/path',
+      'http://localhost:3000/',
+      'http://localhost:3000?query=1',
+      'http://localhost:3000#fragment',
+      'http://localhost:0',
+      `http://localhost:${port}%20`,
+    ]) {
+      const res = await post(mcp, { headers: { ...bearer(mcp), origin } })
+      assert.equal(res.status, 403, `Origin ${JSON.stringify(origin)}`)
+      assert.equal(JSON.parse(res.body).error.code, -32003)
+    }
   })
 })
 

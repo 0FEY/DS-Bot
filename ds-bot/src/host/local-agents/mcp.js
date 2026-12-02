@@ -29,7 +29,13 @@ function isLoopbackHostHeader(host, exactPort) {
 // An absent or empty Origin is a non-browser client and passes. A present
 // Origin must itself be a loopback http(s) origin (a local MCP inspector page
 // on another loopback port is legitimate); anything else — an attacker web
-// origin, a non-web scheme, an opaque 'null' — is refused.
+// origin, a non-web scheme, an opaque 'null' — is refused. The value must also
+// BE canonical: a real Origin header serializes exactly as scheme://host[:port]
+// with no userinfo, path, query or fragment. Smuggling any of those past the
+// parser ('http://evil.com@localhost:3000', 'http://localhost:3000/path', an
+// unusable port 0) leaves url.host looking loopback while the header itself is
+// nothing a browser would ever send, so the raw value must round-trip the URL
+// parser unchanged.
 function isLoopbackOrigin(origin) {
   if (origin === undefined) return true
   const trimmed = String(origin).trim()
@@ -37,6 +43,8 @@ function isLoopbackOrigin(origin) {
   let url
   try { url = new URL(trimmed) } catch { return false }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  if (trimmed !== url.origin) return false
+  if (url.port !== '' && Number(url.port) === 0) return false
   return isLoopbackHostHeader(url.host)
 }
 

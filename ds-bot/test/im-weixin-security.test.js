@@ -44,6 +44,12 @@ async function fakeIlink() {
         res.end(JSON.stringify(answer))
         return
       }
+      if (req.url === '/ilink/bot/getuploadurl') {
+        const answer = typeof server.scriptedUpload === 'function' ? server.scriptedUpload(params) : { ret: 0 }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(answer))
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ret: 0 }))
     })
@@ -81,7 +87,7 @@ const until = async (fn, tries = 80) => {
 
 // Poll until one media-bearing message is delivered (or skipped) and the poll
 // settled back to the idle answer, so every download outcome is final.
-async function runOneMessage(fake, items, envOverrides = {}) {
+async function runOneMessage(fake, items, envOverrides = {}, connectFields = {}) {
   const runtime = {}
   const warns = []
   const messages = []
@@ -98,8 +104,10 @@ async function runOneMessage(fake, items, envOverrides = {}) {
       }],
     }
   }
-  const env = { ...makeEnv(fake, runtime, warns), ...envOverrides }
-  const handle = weixin.connect({ token: 'wx-tok', baseUrl: '' }, env, {
+  const { config: configOverride, ...restOverrides } = envOverrides
+  const env = { ...makeEnv(fake, runtime, warns), ...restOverrides }
+  if (configOverride !== undefined) env.config = { ...env.config, ...configOverride }
+  const handle = weixin.connect({ token: 'wx-tok', baseUrl: '', ...connectFields }, env, {
     onMessage: async msg => { messages.push(msg) },
     onAction: () => {},
     onStatus: () => {},
@@ -246,4 +254,136 @@ test('the connection-scanned baseUrl is trusted for media even without config.ap
   await fake.close()
   assert.equal(messages.length, 1)
   assert.equal(messages[0].images.length, 1, 'media on the scanned relay host downloads without config.api')
+})
+
+// A fetch spy for origin-rule tests: API calls aimed at the (unreachable)
+// external base are rewritten onto the local fake iLink server, media or
+// upload URLs are answered (or merely counted) directly, and every non-API
+// request is recorded so a blocked URL can be proven never to have fired —
+// zero bytes fetched, not merely zero bytes delivered.
+function originSpy(fake, { serve = {} } = {}) {
+  const hits = []
+  const spy = async (url, init) => {
+    const href = String(url)
+    // Loopback traffic is the local fake iLink itself: pass it through.
+    if (/^https?:\/\/(127\.|localhost|\[::1\])/.test(href)) return globalThis.fetch(href, init)
+    // API calls aimed at the (unreachable) external base are rewritten onto the fake.
+    const api = /^https:\/\/[^/]+(\/ilink\/bot\/.*)$/.exec(href)
+    if (api) return globalThis.fetch(`${fake.base}${api[1].slice(1)}`, init)
+    hits.push({ url: href, method: init?.method ?? 'GET', bytes: init?.body !== undefined ? Buffer.byteLength(init.body) : 0 })
+    const served = serve[href]
+    if (served !== undefined) return new Response(served.body ?? encrypt(PNG), { status: served.status ?? 200, headers: served.headers ?? { 'content-type': 'application/octet-stream' } })
+    // A URL under test that wrongly fires still receives valid encrypted media:
+    // if it were fetched the image would decrypt, arrive, and fail loudly.
+    return new Response(encrypt(PNG), { status: 200, headers: { 'content-type': 'application/octet-stream' } })
+  }
+  return { spy, hits }
+}
+
+test('an https-scanned ilink base never legitimizes plaintext http media on the same host', async () => {
+  const fake = await fakeIlink()
+  // Regression test for the host-vs-origin downgrade: URL.host strips default
+  // ports, so a host-only comparison lets http://ilinkai.weixin.qq.com (port 80,
+  // plaintext) inherit the trust of the scanned https://ilinkai.weixin.qq.com
+  // base (port 443). Exact origins keep the schemes apart: the http URL must
+  // produce zero fetches while the genuine https media on the same host —
+  // byte-identical but for the scheme — still downloads.
+  const { spy, hits } = originSpy(fake)
+  const items = [
+    { type: 2, image_item: { media: { full_url: 'http://ilinkai.weixin.qq.com/c2c/plaintext-img', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+    { type: 2, image_item: { media: { full_url: 'https://ilinkai.weixin.qq.com/c2c/secure-img', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+  ]
+  const { messages, warns } = await runOneMessage(fake, items, { fetch: spy }, { baseUrl: 'https://ilinkai.weixin.qq.com/' })
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].images.length, 1, 'only the exact-origin https media arrives')
+  assert.equal(messages[0].images[0].data, PNG.toString('base64'))
+  const plaintext = hits.filter(hit => hit.url.startsWith('http://'))
+  assert.equal(plaintext.length, 0, `zero bytes fetched over plaintext http: ${JSON.stringify(plaintext)}`)
+  assert.ok(hits.some(hit => hit.url === 'https://ilinkai.weixin.qq.com/c2c/secure-img'), 'the https positive control was actually fetched')
+  assert.ok(warns.some(line => /untrusted host/.test(line)), JSON.stringify(warns))
+})
+
+test('an https custom relay base never legitimizes http or off-port media on the same host', async () => {
+  const fake = await fakeIlink()
+  // Same downgrade shape for a configured self-hosted relay/CDN: the exact
+  // https origin downloads, while the plaintext http spelling and a non-default
+  // port pivot on the same hostname are both refused before any fetch.
+  const { spy, hits } = originSpy(fake)
+  const items = [
+    { type: 2, image_item: { media: { full_url: 'http://relay.example.com/img', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+    { type: 2, image_item: { media: { full_url: 'https://relay.example.com:444/img', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+    { type: 2, image_item: { media: { full_url: 'https://relay.example.com/img', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+  ]
+  const env = { fetch: spy, config: { cdn: 'https://relay.example.com/' } }
+  const { messages, warns } = await runOneMessage(fake, items, env)
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].images.length, 1, 'only the exact-origin https relay media arrives')
+  assert.equal(messages[0].images[0].data, PNG.toString('base64'))
+  const blocked = hits.filter(hit => hit.url !== 'https://relay.example.com/img')
+  assert.equal(blocked.length, 0, `zero bytes fetched for http or off-port media: ${JSON.stringify(blocked)}`)
+  assert.ok(hits.some(hit => hit.url === 'https://relay.example.com/img'), 'the exact-origin positive control was actually fetched')
+  assert.equal(warns.filter(line => /untrusted host/.test(line)).length, 2, JSON.stringify(warns))
+})
+
+// driveUpload connects with a fetch spy, scripts one getuploadurl answer, and
+// returns the connected handle plus the spy hits for upload-target assertions.
+async function driveUpload(fake, { uploadFullUrl, connectFields = {}, serve = {} }) {
+  const runtime = {}
+  const warns = []
+  fake.server.scriptedUpload = () => ({ ret: 0, upload_full_url: uploadFullUrl })
+  const { spy, hits } = originSpy(fake, { serve })
+  const env = { ...makeEnv(fake, runtime, warns), fetch: spy }
+  delete env.config.cdn
+  const handle = weixin.connect({ token: 'wx-tok', baseUrl: '', ...connectFields }, env, {
+    onMessage: async () => {},
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  return { handle, hits, warns }
+}
+
+test('sendImage trusts the connection-scanned baseUrl for the upload target', async () => {
+  const fake = await fakeIlink()
+  // The upload target the server hands back may sit on the connection's own
+  // relay even when no config.api/cdn override names it: now that the trust
+  // rule compares exact origins, sharing the scanned baseUrl with sendImage
+  // widens nothing a downgrade could exploit, so the upload goes out.
+  const { handle, hits } = await driveUpload(fake, {
+    uploadFullUrl: 'https://relay.example.com/upload/x',
+    connectFields: { baseUrl: 'https://relay.example.com/' },
+    serve: { 'https://relay.example.com/upload/x': { body: Buffer.alloc(0), headers: { 'x-encrypted-param': 'dl-param' } } },
+  })
+  try {
+    const result = await handle.sendImage({ key: 'u1' }, { data: PNG })
+    assert.equal(typeof result.messageId, 'string')
+    const upload = hits.filter(hit => hit.url === 'https://relay.example.com/upload/x' && hit.method === 'POST')
+    assert.equal(upload.length, 1, `the encrypted image was POSTed to the relay origin: ${JSON.stringify(hits)}`)
+    assert.ok(upload[0].bytes > 0, 'the upload carried the encrypted image bytes')
+  } finally {
+    handle.stop()
+    await fake.close()
+  }
+})
+
+test('sendImage refuses an upload target downgraded to plaintext http on the scanned relay host', async () => {
+  const fake = await fakeIlink()
+  // The exact mirror image of the inbound fix on the upload path: a scanned
+  // https relay base must never satisfy an http upload URL — the encrypted
+  // image bytes would cross the network in plaintext-readable form before the
+  // scheme is ever re-checked. Zero bytes must leave the process.
+  const { handle, hits } = await driveUpload(fake, {
+    uploadFullUrl: 'http://relay.example.com/upload/x',
+    connectFields: { baseUrl: 'https://relay.example.com/' },
+  })
+  try {
+    await assert.rejects(
+      () => handle.sendImage({ key: 'u1' }, { data: PNG }),
+      error => /Untrusted upload address/.test(error?.message ?? '') && error.permanent === true,
+    )
+    const plaintext = hits.filter(hit => hit.url.startsWith('http://'))
+    assert.equal(plaintext.length, 0, `zero bytes fetched over plaintext http: ${JSON.stringify(plaintext)}`)
+  } finally {
+    handle.stop()
+    await fake.close()
+  }
 })

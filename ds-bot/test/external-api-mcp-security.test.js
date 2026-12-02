@@ -154,3 +154,84 @@ test('MCP resources/read keeps domain scope errors verbatim', async () => {
     assert.equal(answer.error.data.code, 'api/scope-required')
   })
 })
+
+test('MCP resources/list sanitizes internal failures instead of leaking them', async () => {
+  // listResources reads bot and group storage: an unexpected ENOENT or raw
+  // Error there must not ride the JSON-RPC error back to the client — the
+  // exact same sanitization resources/read and tools/call already apply.
+  const service = {
+    listBots() {
+      throw Object.assign(new Error("ENOENT: no such file or directory, open '/var/lib/ds-bot/private/bots.json'"), { code: 'ENOENT' })
+    },
+    listGroups: () => ({ groups: [] }),
+  }
+  await withMcpServer(service, async (url) => {
+    const answer = await rpc(url, 'resources/list')
+    assert.equal(answer.error.code, -32002)
+    assert.equal(answer.error.message, 'Internal server error')
+    assert.equal(answer.error.data.code, 'api/internal-error')
+    assert.ok(!JSON.stringify(answer).includes('/var/lib'), 'no host filesystem path leaks')
+    assert.ok(!JSON.stringify(answer).includes('ENOENT'), 'no raw Node error code leaks')
+  })
+})
+
+test('MCP resources/list keeps working when storage is healthy', async () => {
+  const service = {
+    listBots: () => ({ bots: [{ id: 'b1', name: 'Chief' }] }),
+    listGroups: () => ({ groups: [{ id: 'g1', name: 'War room' }] }),
+  }
+  await withMcpServer(service, async (url) => {
+    const answer = await rpc(url, 'resources/list')
+    assert.equal(answer.error, undefined)
+    const uris = answer.result.resources.map(resource => resource.uri)
+    assert.ok(uris.includes('dsbot://team/bots'))
+    assert.ok(uris.includes('dsbot://team/groups'))
+    assert.ok(uris.includes('dsbot://bots/b1/memory'))
+    assert.ok(uris.includes('dsbot://groups/g1/memory'))
+  })
+})
+
+test('MCP error sanitization masks raw errors carrying a 500 or non-HTTP status', async () => {
+  // A bare integer status must not promote a raw Error past the gate: neither
+  // a 500 (the response already says the server failed; the raw message and
+  // slashless code add nothing but leak surface) nor a non-HTTP number like a
+  // process exit code. Slash-shaped domain codes keep passing as before,
+  // including the 502/503 family.
+  const service = {
+    listGroups: () => ({ groups: [] }),
+    listBots: () => ({ bots: [] }),
+    getRun() {
+      throw Object.assign(new Error('ENOENT: open /var/lib/ds-bot/runs/state.json'), { code: 'ENOENT', status: 500 })
+    },
+    cancelRun() {
+      throw Object.assign(new Error('killed by signal SIGTERM, exit 1'), { code: 1, status: 1 })
+    },
+    respondRun() {
+      throw Object.assign(new Error('Host is read-only'), { code: 'bot/read-only', status: 503 })
+    },
+    readBotHistory() {
+      throw Object.assign(new Error('Bot not found'), { code: 'bot/not-found', status: 404 })
+    },
+  }
+  await withMcpServer(service, async (url) => {
+    const fiveHundred = await rpc(url, 'tools/call', { name: 'dsbot_get_run', arguments: { runId: 'run_x' } })
+    const fiveHundredPayload = JSON.parse(fiveHundred.result.content[0].text)
+    assert.equal(fiveHundredPayload.error.code, 'api/internal-error', 'a raw 500-status error is masked')
+    assert.equal(fiveHundredPayload.error.message, 'Internal server error')
+    assert.ok(!JSON.stringify(fiveHundred).includes('/var/lib'))
+
+    const exitCode = await rpc(url, 'tools/call', { name: 'dsbot_cancel_run', arguments: { runId: 'run_x' } })
+    const exitPayload = JSON.parse(exitCode.result.content[0].text)
+    assert.equal(exitPayload.error.code, 'api/internal-error', 'a non-HTTP status is masked')
+    assert.ok(!JSON.stringify(exitCode).includes('SIGTERM'))
+
+    const domain503 = await rpc(url, 'tools/call', { name: 'dsbot_respond_run', arguments: { runId: 'run_x', actionId: 'a' } })
+    const domainPayload = JSON.parse(domain503.result.content[0].text)
+    assert.equal(domainPayload.error.code, 'bot/read-only', 'slash-shaped 503 domain errors keep passing')
+    assert.equal(domainPayload.error.message, 'Host is read-only')
+
+    const clientError = await rpc(url, 'tools/call', { name: 'dsbot_read_history', arguments: { kind: 'bot', id: 'b1' } })
+    const clientPayload = JSON.parse(clientError.result.content[0].text)
+    assert.equal(clientPayload.error.code, 'bot/not-found', '4xx errors keep passing even without a slash in the code')
+  })
+})

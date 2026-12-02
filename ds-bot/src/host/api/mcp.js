@@ -191,11 +191,16 @@ function toolOk(data) {
 // internal failure (a Node runtime error like ENOENT, EACCES, or a raw Error
 // carrying host filesystem paths in its message) surfaces as a generic
 // 'api/internal-error' instead of leaking host internals through the MCP
-// channel; domain errors thrown by httpError() keep their safe code and
-// message so clients can act on them.
+// channel. An error proves it is intentional one of two ways: a slash-shaped
+// 'domain/code' (every httpError() in the host uses one, including the 502/503
+// 'bot/read-only', 'api/shutting-down' and 'bot/turn-failed' family), or a
+// client-facing 4xx status — the only statuses whose raw message is written
+// for the caller. A bare integer status of 500 or a non-HTTP number must not
+// promote a raw Error's message and code past this gate.
 function publicError(error) {
   const code = error?.code
-  const domain = typeof code === 'string' && (Number.isInteger(error?.status) || code.includes('/'))
+  const domain = typeof code === 'string' && code.length > 0
+    && (code.includes('/') || (Number.isInteger(error?.status) && error.status >= 400 && error.status < 500))
   if (!domain) return { code: 'api/internal-error', message: 'Internal server error' }
   return { code, message: error?.message ?? 'Internal server error' }
 }
@@ -449,7 +454,16 @@ export function createMcpHandler({ auth, service }) {
       }
     }
     if (method === 'resources/list') {
-      return rpcResult(msg.id, { resources: listResources(principal) })
+      // Listing enumerates bots and groups from storage: an unexpected internal
+      // failure here must be sanitized through publicError exactly like
+      // resources/read and tools/call, or a raw Node error (ENOENT, host
+      // filesystem paths) would ride the JSON-RPC error back to the client.
+      try {
+        return rpcResult(msg.id, { resources: listResources(principal) })
+      } catch (error) {
+        const safe = publicError(error)
+        return isNotification ? null : rpcError(msg.id, -32002, safe.message, { code: safe.code })
+      }
     }
     if (method === 'resources/read') {
       try {
