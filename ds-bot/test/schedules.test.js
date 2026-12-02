@@ -526,6 +526,20 @@ for (const status of ['running', 'done']) {
   })
 }
 
+test('on DSH 0.2.2 a task migrated from a group-scoped retired background task can still be paused or deleted via its old sessionId', async (t) => {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.rooms.r1 = { id: 'r1', name: 'Ops', sessionId: 'r1-room', members: ['w1'], sessions: { w1: 'r1-w1' } }
+  team.bots.w1.tasks = [{ id: 'task-grp', roomId: 'r1', sessionId: 'w-grp-task', status: 'done', title: 'Group job', from: 'r1-w1', createdAt: 6, endedAt: 7 }]
+  const schedule = hostSchedule()
+  const { ctx, home, call } = setup({ schedule }, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  schedule.tasks.set('schedule-grp-task', { record: { id: 'schedule-grp-task', kind: 'daily', title: 'Group reminder', prompt: 'x', scheduledAt: '2030-01-01T09:00:00.000Z' }, target: { kind: 'session', sessionId: 'w-grp-task' }, status: 'paused' })
+  const resumed = await call('schedule-pause', { sessionId: 'w-grp-task', id: 'schedule-grp-task', active: true })
+  assert.equal(resumed.ok, true, JSON.stringify(resumed))
+  const deleted = await call('schedule-delete', { sessionId: 'w-grp-task', id: 'schedule-grp-task' })
+  assert.equal(deleted.ok, true, JSON.stringify(deleted))
+})
+
 test('on DSH 0.2.2 a one-time task whose time has come cannot be paused', async (t) => {
   const schedule = hostSchedule()
   const { ctx, home, call } = setup({ schedule })

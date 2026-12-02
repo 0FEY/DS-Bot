@@ -1114,6 +1114,86 @@ export function install(rt) {
     return isDelegationWork(work) && !TERMINAL_STATUSES.has(work.status) ? work : undefined
   }
 
+  const DELEGATION_ACTIVE_LIMIT = 100
+  const DELEGATION_RECENT_LIMIT = 12
+  const DELEGATION_RECENT_QUERY_LIMIT = 60
+
+  const isVisibleRoomDelegation = (work) => {
+    if (!isDelegationWork(work) || !isCallWork(work)) return false
+    if (work.originKind === 'request_dedup') return false
+    if (work.visibility !== 'room' || work.privacyScoped === true) return false
+    if (isPrivateBot(rt.botOf(work.botId))) return false
+    if (isPrivateBot(rt.botOf(work.meta?.callerBotId))) return false
+    if (rt.privacy?.isPrivacyScopedWork?.(work) === true) return false
+    return true
+  }
+
+  const visibleResultSeqOf = (room, work) => {
+    if (!TERMINAL_STATUSES.has(work.status) || typeof work.resultRef !== 'string') return undefined
+    const match = /^G(\d+)$/.exec(work.resultRef.trim())
+    if (!match) return undefined
+    const seq = Number(match[1])
+    if (!Number.isInteger(seq) || seq <= 0) return undefined
+    const record = rt.ledger?.record?.(bookOf(room.id), seq)
+      ?? (Array.isArray(room.log) ? room.log.find(line => line.seq === seq) : undefined)
+    if (record === undefined || record.kind !== undefined || record.session === true) return undefined
+    if (typeof record.botId !== 'string' || record.botId !== work.botId) return undefined
+    return seq
+  }
+
+  const projectRoomDelegation = (room, work) => {
+    const startedAt = Number.isFinite(work.startedAt)
+      ? work.startedAt
+      : (Number.isFinite(work.createdAt) ? work.createdAt : 0)
+    const terminal = TERMINAL_STATUSES.has(work.status)
+    const finishedAt = terminal
+      ? (Number.isFinite(work.finishedAt)
+        ? work.finishedAt
+        : (Number.isFinite(work.updatedAt) ? work.updatedAt : null))
+      : null
+    const resultSeq = visibleResultSeqOf(room, work)
+    return {
+      id: work.workId,
+      botId: work.botId,
+      status: work.status,
+      startedAt,
+      ...(finishedAt !== null ? { finishedAt } : {}),
+      ...(resultSeq !== undefined ? { resultSeq } : {}),
+    }
+  }
+
+  const roomDelegationsView = (handleOverride) => {
+    const handle = handleOverride ?? existingDb()
+    if (handle === null || handle === undefined || handle.isClosed?.()) return {}
+    const out = {}
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      if (!room?.id) continue
+      const active = handle.listWorks({
+        kind: 'room_work',
+        roomId: room.id,
+        activeOnly: true,
+        limit: DELEGATION_ACTIVE_LIMIT,
+      })
+        .filter(isVisibleRoomDelegation)
+        .map(work => projectRoomDelegation(room, work))
+        .sort((a, b) => (a.startedAt - b.startedAt) || a.id.localeCompare(b.id))
+      const settled = handle.listWorks({
+        kind: 'room_work',
+        roomId: room.id,
+        statuses: ['done', 'failed', 'stopped'],
+        limit: DELEGATION_RECENT_QUERY_LIMIT,
+      })
+        .filter(isVisibleRoomDelegation)
+        .map(work => projectRoomDelegation(room, work))
+        .sort((a, b) => ((b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt)) || a.id.localeCompare(b.id))
+        .slice(0, DELEGATION_RECENT_LIMIT)
+      const entries = [...active, ...settled]
+      if (entries.length > 0) out[room.id] = entries
+    }
+    return out
+  }
+  rt.roomDelegationsView = roomDelegationsView
+
   const openChildWaitsOf = (workId) => {
     const handle = existingDb()
     if (handle === null || handle.isClosed?.() || !workId) return []
@@ -3453,6 +3533,9 @@ export function install(rt) {
     for (const list of ['nextStep', 'nextTurn']) {
       for (const message of agent?.inbox?.[list] ?? []) {
         if (message.source?.kind !== 'user') return lines
+        // API Runs bind to DSH's user/message event. Leave those prompts queued
+        // for their own turn instead of consuming them in an unrelated round.
+        if (typeof message.source.rpcId === 'string' && message.source.rpcId.startsWith('api:')) return lines
         const content = Array.isArray(message.content) ? message.content : []
         const text = textOf(content)
         if (text === '' || content.some(block => block?.type !== 'text') || text.includes('dsh-session:')) return lines
@@ -4571,7 +4654,7 @@ export function install(rt) {
       call_id: { type: 'string', description: 'Recall the full saved output of an earlier tool call by its call_id (e.g. from tool search, browse, Recent tool activity, or after pruning)' },
       offset: { type: 'integer', description: 'Character offset for reading long messages via `around` or long tool outputs via `call_id`' },
       group: { type: 'string', description: 'Optional group id or name you belong to: query your own conversation parts in that group instead of your private chat' },
-      task: { type: 'string', description: 'Optional id of one of your own background tasks (from `view: "overview"` or `task_list`): query that task\'s conversation and tool history' },
+      task: { type: 'string', description: 'Optional id of a legacy archived background task (from `view: "overview"`): query that task\'s conversation and tool history' },
     },
     output,
     async execute(args, exec) {
