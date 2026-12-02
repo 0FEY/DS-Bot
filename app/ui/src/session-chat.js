@@ -147,7 +147,7 @@ function reasoningStartFrom(log, existing, now) {
  * Follows one Bot's current Session via `api/bot/session` and pages older records
  * via `session-page`, keeping `SessionLog` in sync across reconnects and read-only updates.
  */
-export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readOnly, readOnlyUpdatedAt, onUserMessage, keep, openFollow = openSessionFollow }) {
+export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readOnly, readOnlyUpdatedAt, onUserMessage, onClassicStats, keep, openFollow = openSessionFollow }) {
   const [state, setState] = useState(() => ({
     log: emptyLog(),
     thinkingAt: {},
@@ -433,6 +433,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       ...(mode ? { mode } : {}),
       max: PAGE_SIZE,
       after: () => (resyncRef.current ? undefined : logRef.current.cursor),
+      ...(onClassicStats && !parent ? { stats: true } : {}),
     }, (event, data) => {
       if (genRef.current !== myGen) return
       if (event === 'frame') {
@@ -447,6 +448,8 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           pendingFrames.push(data)
           flushFrames()
         }
+      } else if (event === 'classic-stats') {
+        if (!parent) onClassicStats?.(data)
       } else if (event === 'end') {
         clearPending()
       } else if (event === 'error') {
@@ -485,9 +488,10 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       if (flushFramesRef.current === flushFrames) flushFramesRef.current = null
       if (reopenFollowRef.current === reopenFollow) reopenFollowRef.current = null
       handle.close()
+      if (!parent) onClassicStats?.(null)
       if (followRef.current === handle) followRef.current = null
     }
-  }, [sessionId, parent, mode, enabled])
+  }, [sessionId, parent, mode, enabled, onClassicStats])
 
   // Read-only windows only receive the opening snapshot from DSH (host/session-follow.js):
   // reopen when the team live feed reports a revision/unresumed reconnect, or when the
