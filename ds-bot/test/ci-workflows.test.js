@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { describe, it } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = join(__dirname, '..')
@@ -569,6 +569,128 @@ describe('CI workflow separation and path classification', () => {
     for (const file of metadataOnly) {
       assert.equal(releaseMobileRe.test(file), false, `release.yml must not rebuild Android APK for ${file}`)
       assert.equal(nightlyMobileRe.test(file), false, `nightly-release.yml must not rebuild Android APK for ${file}`)
+    }
+  })
+
+  it('executes the cut-release.yml branch-creation step verbatim in temp repos: cross-mode reuse rejected both directions, same-mode rerun allowed', () => {
+    const cutReleaseWf = loadWorkflow('cut-release.yml')
+    const step = cutReleaseWf.jobs['cut-release'].steps.find((s) => String(s.name || '').startsWith('Create release branch'))
+    assert.ok(step?.run, 'cut-release.yml must define the release branch creation step')
+
+    // TARGET_TAG feeds ${TARGET_TAG//./\.} which anchors the release-commit regex; without it
+    // the regex degenerates to ^release: ([[:space:]]|$), never matches, and both mode-conflict
+    // guards silently turn into dead code (bash does not error on unset var substitution here).
+    assert.equal(
+      step.env?.TARGET_TAG,
+      '${{ steps.meta.outputs.tag }}',
+      'cut-release.yml branch-creation step must pass TARGET_TAG via env or the mode-consistency guards never fire',
+    )
+
+    const resolveStepEnv = (envSpec, substitutions) => {
+      const resolved = {}
+      for (const [key, rawValue] of Object.entries(envSpec || {})) {
+        const value = String(rawValue)
+        if (value.includes('${{')) {
+          resolved[key] = value.replace(/\$\{\{\s*([^}]+?)\s*\}\}/gu, (full, expr) => {
+            const key2 = expr.trim()
+            if (!(key2 in substitutions)) throw new Error(`unresolved workflow expression: ${full}`)
+            return substitutions[key2]
+          })
+        } else {
+          resolved[key] = value
+        }
+      }
+      return resolved
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-cut-branch-'))
+    try {
+      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+      const gitIn = (cwd, args) => {
+        const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env: gitEnv })
+        assert.equal(r.status, 0, r.stderr)
+        return r.stdout.trim()
+      }
+
+      // Build a bare remote with main, dev, and a release branch already carrying a
+      // `release: v0.4.3` commit (either in daily or stable mode) that touches release paths.
+      const makeRemote = (flavor) => {
+        const remote = join(dir, `remote-${flavor}.git`)
+        gitIn(dir, ['init', '--bare', '-b', 'main', remote])
+        const seed = join(dir, `seed-${flavor}`)
+        mkdirSync(seed)
+        gitIn(seed, ['init', '-b', 'main'])
+        gitIn(seed, ['config', 'user.email', 'test@example.com'])
+        gitIn(seed, ['config', 'user.name', 'Test'])
+        gitIn(seed, ['remote', 'add', 'origin', pathToFileURL(remote).href])
+        mkdirSync(join(seed, 'ds-bot', 'src', 'shared'), { recursive: true })
+        mkdirSync(join(seed, 'app'), { recursive: true })
+        writeFileSync(join(seed, 'ds-bot', 'package.json'), '{"name":"ds-bot","version":"0.4.2"}\n')
+        writeFileSync(join(seed, 'ds-bot', 'package-lock.json'), '{"name":"ds-bot","version":"0.4.2","packages":{"":{"version":"0.4.2"}}}\n')
+        writeFileSync(join(seed, 'ds-bot', 'src', 'shared', 'release-notes-generated.js'), 'export const notes = []\n')
+        writeFileSync(join(seed, 'app', 'package.json'), '{"name":"dsbot","version":"0.4.2"}\n')
+        writeFileSync(join(seed, 'app', 'package-lock.json'), '{"name":"dsbot","version":"0.4.2","packages":{"":{"version":"0.4.2"}}}\n')
+        writeFileSync(join(seed, 'README.md'), '# x\n')
+        writeFileSync(join(seed, 'README.zh.md'), '# x\n')
+        writeFileSync(join(seed, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n')
+        gitIn(seed, ['add', '.'])
+        gitIn(seed, ['commit', '-m', 'base'])
+        gitIn(seed, ['branch', 'dev'])
+        gitIn(seed, ['checkout', '-b', 'chore/release-0.4.3'])
+        writeFileSync(join(seed, 'ds-bot', 'package.json'), '{"name":"ds-bot","version":"0.4.3"}\n')
+        gitIn(seed, ['add', '.'])
+        if (flavor === 'daily') {
+          gitIn(seed, ['commit', '-m', 'release: v0.4.3', '-m', 'Daily-Release-Train: true'])
+        } else {
+          gitIn(seed, ['commit', '-m', 'release: v0.4.3'])
+        }
+        gitIn(seed, ['push', '-q', 'origin', 'main', 'dev', 'chore/release-0.4.3'])
+      }
+
+      const substitutions = {
+        'steps.meta.outputs.version': '0.4.3',
+        'steps.meta.outputs.tag': 'v0.4.3',
+        'steps.meta.outputs.branch': 'chore/release-0.4.3',
+        'steps.meta.outputs.base_ref': 'origin/dev',
+      }
+
+      const runStep = (flavor, mode) => {
+        const work = join(dir, `work-${flavor}-${mode}`)
+        gitIn(dir, ['clone', '-q', pathToFileURL(join(dir, `remote-${flavor}.git`)).href, work])
+        const envSpec = resolveStepEnv(step.env, { ...substitutions, 'steps.meta.outputs.base_sha': gitIn(work, ['rev-parse', 'origin/dev']) })
+        const r = spawnSync(BASH_EXE, ['-c', step.run], {
+          cwd: work,
+          encoding: 'utf8',
+          timeout: 120000,
+          env: {
+            ...gitEnv,
+            ...envSpec,
+            MODE: mode,
+            GITHUB_ACTOR: 'tester',
+            GITHUB_REF_NAME: 'dev',
+          },
+        })
+        return { status: r.status, out: `${r.stdout || ''}\n${r.stderr || ''}` }
+      }
+
+      for (const flavor of ['daily', 'stable']) makeRemote(flavor)
+
+      // Cross-mode reuse must be rejected in BOTH directions.
+      const stableOverDaily = runStep('daily', 'stable')
+      assert.notEqual(stableOverDaily.status, 0, `stable rerun over daily branch must fail, got:\n${stableOverDaily.out}`)
+      assert.match(stableOverDaily.out, /was previously cut in daily mode/u)
+
+      const dailyOverStable = runStep('stable', 'daily')
+      assert.notEqual(dailyOverStable.status, 0, `daily rerun over stable branch must fail, got:\n${dailyOverStable.out}`)
+      assert.match(dailyOverStable.out, /was previously cut in stable mode/u)
+
+      // Same-mode reruns must be allowed and complete the version bump without errors.
+      for (const [flavor, mode] of [['daily', 'daily'], ['stable', 'stable']]) {
+        const same = runStep(flavor, mode)
+        assert.equal(same.status, 0, `${mode} rerun over ${flavor} branch must succeed, got:\n${same.out}`)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

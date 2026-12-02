@@ -8,6 +8,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   collectClosingIssuesFromGit,
+  collectGitRangeState,
   compareSemver,
   evaluatePrMergeGuard,
   evaluateReleaseMilestone,
@@ -817,6 +818,123 @@ describe('release milestone gate', () => {
     })
     assert.equal(restoredRes.ok, true, restoredRes.message)
     assert.deepEqual(restoredRes.resolvedPendingMain.map(i => i.number).sort((a, b) => a - b), [201, 2432])
+  })
+
+  it('honors author-written Fixes in revert commit bodies while stripping the auto-quoted reverted subject', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-revert-body-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'])
+    g(['update-ref', 'refs/remotes/origin/main', g(['rev-parse', 'HEAD'])])
+
+    // Fix whose SUBJECT carries the closing keyword, then reverted. The revert author
+    // explicitly fixes blocker #244 in the revert body: it must count, while the auto-quoted
+    // `Fixes #201` inside the `Revert "..."` subject line must not.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: issue 201 (Fixes #201)'])
+    const fix201Sha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: issue 201 (Fixes #201)"',
+      '-m', `This reverts commit ${fix201Sha}.`,
+      '-m', 'Rolling back a bad interaction with the parser.\n\nFixes #244',
+    ])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual(
+      [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
+      [244],
+      'revert commit must honor its own author-written Fixes #244 while stripping the auto-quoted Fixes #201',
+    )
+
+    // A plain revert WITHOUT author-written Fixes must add nothing at all.
+    writeFileSync(join(dir, 'other.txt'), 'x\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: unrelated change (Resolves #245)'])
+    const otherSha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'other.txt'), '')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "chore: unrelated change (Resolves #245)"', '-m', `This reverts commit ${otherSha}.`])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual(
+      [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
+      [244],
+      'revert without author-written Fixes must strip the quoted subject and close nothing new',
+    )
+  })
+
+  it('processes reverts strictly after their targets inside merge topologies despite skewed committer dates', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-topo-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args, envExtra = {}) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: { ...gitEnv, ...envExtra } })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    const at = (date) => ({ GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date })
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'], at('2024-12-31T00:00:00'))
+    g(['update-ref', 'refs/remotes/origin/main', g(['rev-parse', 'HEAD'])])
+
+    // Feature branch: fix commit T (very old date) plus follow-up work.
+    g(['checkout', '-b', 'feature'])
+    writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: crash (Fixes #210)'], at('2025-01-01T00:00:00'))
+    const fixSha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'f2.txt'), 'f2\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'f2'], at('2025-01-02T00:00:00'))
+
+    // Mainline merges the feature branch, then reverts T with a heavily skewed (ancient)
+    // committer date. With default date ordering the revert can surface BEFORE its target
+    // when the target re-enters the priority queue through a second merge path, which would
+    // treat T as an external revert and leak Fixes #210. --topo-order must prevent that.
+    g(['checkout', 'main'])
+    writeFileSync(join(dir, 'u1.txt'), 'u1\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'u1'], at('2025-01-03T00:00:00'))
+    g(['merge', '--no-edit', 'feature', '-m', 'm1'], at('2025-01-04T00:00:00'))
+    g(['revert', '--no-edit', fixSha], at('2020-01-01T00:00:00'))
+
+    // Second merge path so T is reachable both through and around the revert.
+    g(['checkout', 'feature'])
+    writeFileSync(join(dir, 'f3.txt'), 'f3\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'f3'], at('2025-01-05T00:00:00'))
+    g(['checkout', 'main'])
+    g(['merge', '--no-edit', 'feature', '-m', 'm2'], at('2025-01-06T00:00:00'))
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })
+    assert.deepEqual(
+      [...state.closingIssues],
+      [],
+      'skewed-date revert inside a merge topology must still exclude the reverted fix',
+    )
+    assert.ok(
+      state.revertedShas.has(fixSha.toLowerCase()),
+      'reverted target commit must be recorded in revertedShas',
+    )
   })
 })
 

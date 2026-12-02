@@ -159,6 +159,7 @@ jobs:
       - name: Create release branch and bump versions, README badges, and CHANGELOG
         env:
           TARGET_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_TAG: ${{ steps.meta.outputs.tag }}
           TARGET_BRANCH: ${{ steps.meta.outputs.branch }}
           BASE_REF: ${{ steps.meta.outputs.base_ref }}
           BASE_SHA: ${{ steps.meta.outputs.base_sha }}

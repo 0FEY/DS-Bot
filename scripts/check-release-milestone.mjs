@@ -119,6 +119,21 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
 }
 
 const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
+const REVERT_SUBJECT_LINE_RE = /^Revert "[^\r\n]*"[^\S\r\n]*$/u
+const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/u
+
+/**
+ * Strip the auto-generated `Revert "<original subject>"` subject line and `This reverts
+ * commit <sha>.` lines from a revert commit message. `git revert` quotes only the ORIGINAL
+ * SUBJECT (never the body) in the first line, so any closing keywords in the remaining text
+ * were written by the revert author and must still count as genuine `Fixes #N` references.
+ */
+function stripRevertBoilerplate(body) {
+  return body
+    .split(/\r?\n/u)
+    .filter((line) => !REVERT_SUBJECT_LINE_RE.test(line) && !THIS_REVERTS_LINE_RE.test(line))
+    .join('\n')
+}
 
 function isShaInSet(sha, shaSet) {
   if (!sha || !shaSet || shaSet.size === 0) return false
@@ -144,7 +159,10 @@ export function collectGitRangeState({
 } = {}) {
   const empty = { closingIssues: new Set(), revertedShas: new Set() }
   if (!headRef || !baseRef) return empty
-  const res = spawnSync('git', ['log', '--reverse', '--format=%H%x1f%B%x1e', `${baseRef}..${headRef}`], {
+  // --topo-order guarantees parents are listed before their children once reversed, so a
+  // revert is always processed strictly after its target even across skewed committer clocks
+  // (the default date order can emit a parent after its child inside merge topologies).
+  const res = spawnSync('git', ['log', '--reverse', '--topo-order', '--format=%H%x1f%B%x1e', `${baseRef}..${headRef}`], {
     cwd,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
@@ -212,8 +230,12 @@ export function collectGitRangeState({
   for (const c of commits) {
     if (!c.active) {
       revertedShas.add(c.sha)
-    } else if (!c.isRevert) {
-      for (const num of extractClosingIssueNumbers(c.body, repo)) {
+    } else {
+      // Active revert commits still count closing keywords the author wrote themselves
+      // (e.g. `Fixes #<id>` covering the revert), but never the keywords git auto-quotes
+      // from the reverted commit subject or the `This reverts commit` trailer.
+      const text = c.isRevert ? stripRevertBoilerplate(c.body) : c.body
+      for (const num of extractClosingIssueNumbers(text, repo)) {
         closingIssues.add(num)
       }
     }
