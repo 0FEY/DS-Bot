@@ -181,20 +181,7 @@ jobs:
                 exit 1
               fi
             elif [ "$MODE" != "hotfix" ]; then
-              existing_release_msg="$(GIT_RANGE="origin/dev..origin/$TARGET_BRANCH" node -e '
-                const { execFileSync } = require("node:child_process");
-                const esc = process.env.TARGET_TAG.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                const re = new RegExp(`^release: ${esc}(?:\\s|$)`);
-                const out = execFileSync("git", [
-                  "log", "--no-merges", "-z", "--format=%s%x1f%B",
-                  process.env.GIT_RANGE, "--",
-                  ":(top)ds-bot/package.json", ":(top)CHANGELOG.md", ":(top)ds-bot/src/shared/release-notes-generated.js",
-                ], { encoding: "utf8" });
-                for (const rec of out.split("\0")) {
-                  const i = rec.indexOf("\x1f");
-                  if (i !== -1 && re.test(rec.slice(0, i))) process.stdout.write(rec.slice(i + 1) + "\n");
-                }
-              ' 2>/dev/null || true)"
+              existing_release_msg="$(git log --no-merges -z --format='%s%x1f%B' origin/dev.."origin/$TARGET_BRANCH" -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null | MSYS_NO_PATHCONV=1 node -e 'const fs=require("fs"),t="release: "+process.env.TARGET_TAG.trim();for(const r of fs.readFileSync(0,"utf8").split("\0")){const i=r.indexOf("\x1f");if(i<0)continue;const s=r.slice(0,i).replaceAll("\r","");if(s===t||(s.startsWith(t)&&" \t".includes(s[t.length])))process.stdout.write(r.slice(i+1).replaceAll("\r","")+"\n")}' || true)"
               had_daily=false
               if grep -qE '^Daily-Release-Train:\s*true$' <<< "$existing_release_msg"; then
                 had_daily=true

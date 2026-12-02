@@ -437,20 +437,7 @@ jobs:
           if [ "$IS_FORK" = "true" ]; then
             args+=(--allow-missing-token)
           else
-            release_commit_msg="$(TARGET_TAG="v$version" node -e '
-              const { execFileSync } = require("node:child_process");
-              const esc = process.env.TARGET_TAG.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const re = new RegExp(`^release: ${esc}(?:\\s|$)`);
-              const out = execFileSync("git", [
-                "log", "--no-merges", "-z", "--format=%s%x1f%B",
-                "origin/main..HEAD", "--",
-                ":(top)ds-bot/package.json", ":(top)CHANGELOG.md", ":(top)ds-bot/src/shared/release-notes-generated.js",
-              ], { encoding: "utf8" });
-              for (const rec of out.split("\0")) {
-                const i = rec.indexOf("\x1f");
-                if (i !== -1 && re.test(rec.slice(0, i))) process.stdout.write(rec.slice(i + 1) + "\n");
-              }
-            ' 2>/dev/null || true)"
+            release_commit_msg="$(git log --no-merges -z --format='%s%x1f%B' origin/main..HEAD -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null | MSYS_NO_PATHCONV=1 TARGET_TAG="v$version" node -e 'const fs=require("fs"),t="release: "+process.env.TARGET_TAG.trim();for(const r of fs.readFileSync(0,"utf8").split("\0")){const i=r.indexOf("\x1f");if(i<0)continue;const s=r.slice(0,i).replaceAll("\r","");if(s===t||(s.startsWith(t)&&" \t".includes(s[t.length])))process.stdout.write(r.slice(i+1).replaceAll("\r","")+"\n")}' || true)"
             if grep -Fq '<!-- daily-train -->' <<< "$PR_BODY" \
               || grep -qE '^Daily-Release-Train:\s*true$' <<< "$release_commit_msg"; then
               args+=(--daily-train)

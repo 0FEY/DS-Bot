@@ -400,14 +400,14 @@ describe('CI workflow separation and path classification', () => {
     // test.yml and release.yml anchor Daily-Release-Train trailer checks strictly to release: v<version>
     // commit subjects touching release metadata and keep fork PRs strictly outside daily-train opt-in.
     assert.match(milestoneRun, /--daily-train/u)
-    assert.match(milestoneRun, /--format=%s%x1f%B.*:\(top\)ds-bot\/package\.json.*:\(top\)CHANGELOG\.md.*:\(top\)ds-bot\/src\/shared\/release-notes-generated\.js/su)
+    assert.match(milestoneRun, /--format='%s%x1f%B'.*':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
     const releaseWf = loadWorkflow('release.yml')
     const releaseValidateRuns = (releaseWf.jobs.validate.steps || []).map((s) => s.run || '').join('\n')
     assert.match(releaseValidateRuns, /<!-- daily-train -->/u)
-    assert.match(releaseValidateRuns, /--format=%s%x1f%B.*:\(top\)ds-bot\/package\.json.*:\(top\)CHANGELOG\.md.*:\(top\)ds-bot\/src\/shared\/release-notes-generated\.js/su)
-    assert.match(releaseValidateRuns, /release_range="HEAD\^\.\.HEAD"/u)
+    assert.match(releaseValidateRuns, /--format='%s%x1f%B'.*':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    assert.match(releaseValidateRuns, /release_range=\(HEAD\^\.\.HEAD\)/u)
     assert.match(releaseValidateRuns, /--daily-train/u)
-    assert.match(cutAllRuns, /GIT_RANGE="origin\/dev\.\.origin\/\$TARGET_BRANCH".*--format=%s%x1f%B.*:\(top\)ds-bot\/package\.json.*:\(top\)CHANGELOG\.md.*:\(top\)ds-bot\/src\/shared\/release-notes-generated\.js/su)
+    assert.match(cutAllRuns, /--format='%s%x1f%B' origin\/dev\.\."origin\/\$TARGET_BRANCH" -- ':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
     assert.match(cutAllRuns, /was previously cut in daily mode/u)
     assert.match(cutAllRuns, /was previously cut in stable mode/u)
 
