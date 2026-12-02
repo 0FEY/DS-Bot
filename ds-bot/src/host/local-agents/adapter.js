@@ -15,7 +15,7 @@ import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
-import { normalizeFailureCode } from '../overload.js'
+import { isOutputConfigLimitMessage, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp } from './mcp.js'
@@ -2488,8 +2488,8 @@ function toLlmError(error, live) {
     || /\brate[\s_-]?limit\b|too many requests|tokens per minute|\btpm\b|\brpm\b|requests per minute|\bquota\b|usage limit|insufficient[\s_-]?balance|credit balance|\bbilling\b/i.test(text)
     || isQuotaExceededError(text)
   // Reuse DSH's canonical overflow matcher without the ambiguous "too many tokens" clause.
-  const overflow = isContextWindowExceededError(text)
-    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text)
+  const overflow = !isOutputConfigLimitMessage(text) && (isContextWindowExceededError(text)
+    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text))
   const code = error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
     : upstreamCode !== undefined ? repairCode(upstreamCode) ?? upstreamCode
       : repairCode(error?.code) ?? (

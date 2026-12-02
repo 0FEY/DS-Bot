@@ -158,7 +158,8 @@ const pickJsonReason = (value, depth = 0) => {
 export function isAuthLikeFailure(code, status) {
   if (code === 'AUTH' || code === 'HTTP_401' || code === 'HTTP_403') return true
   if (code === 'CONTENT_POLICY' || code === 'CONTENT_REFUSED') return false
-  return status === 401 || status === 403
+  const numeric = Number(status)
+  return numeric === 401 || numeric === 403
 }
 
 // Extracts a concise, human-readable reason from a raw provider error message
@@ -215,13 +216,16 @@ export function shouldShowProviderReason(code, status) {
 // The short words for a known code, or undefined.
 export const knownFailure = code => (Object.hasOwn(FAILURES, code ?? '') ? t(FAILURES[code]) : undefined)
 
-export function failureLabel(code, message) {
+export function failureLabel(code, message, status) {
+  if (isAuthLikeFailure(code, status)) return knownFailure('AUTH')
   return knownFailure(code) ?? (message || code || t('Unknown error'))
 }
 
 export function failureLabelWithStatus(code, status, message) {
-  const safeMessage = isAuthLikeFailure(code, status) ? '' : message
-  const base = knownFailure(code) ?? (extractProviderReason(safeMessage, code, status) || safeMessage || code || t('Unknown error'))
+  const authLike = isAuthLikeFailure(code, status)
+  const base = authLike
+    ? knownFailure('AUTH')
+    : (knownFailure(code) ?? (extractProviderReason(message, code, status) || message || code || t('Unknown error')))
   if (status === undefined || status === null || status === '') return base
   const codeText = String(status)
   return base.includes(`(${codeText})`) ? base : `${base} (${codeText})`

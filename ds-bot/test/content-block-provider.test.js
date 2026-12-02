@@ -136,15 +136,21 @@ test('turnFailure classifies common 400/413/404 provider errors into specific co
     message: '400 max_completion_tokens exceeds maximum context length',
   })
   assert.equal(maxCompletionErr.code, 'INVALID_REQUEST')
-  // Real OpenAI overflow mentioning completion tokens in the breakdown still classifies as CONTEXT_WINDOW_EXCEEDED.
+  // Real OpenAI overflow mentioning completion tokens in the breakdown and combined input+max_tokens still classify as CONTEXT_WINDOW_EXCEEDED.
   const realOpenAiOverflow = turnFailure({
     code: 'INVALID_REQUEST',
     status: 400,
     message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens (125000 in the messages, 5000 in the completion).",
   })
   assert.equal(realOpenAiOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  const combinedOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'input length and max_tokens exceed context limit: 200000',
+  })
+  assert.equal(combinedOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
 
-  // Auth-shaped HTTP_401 / HTTP_403 / UNKNOWN+401 normalize to AUTH and blank provider text (except 403 content policy).
+  // Auth-shaped HTTP_401 / HTTP_403 / UNKNOWN+401 (including embedded status text) normalize to AUTH and blank provider text (except 403 content policy).
   const http401 = turnFailure({ code: 'HTTP_401', message: '401 invalid key sk-secret-abc' })
   assert.equal(http401.code, 'AUTH')
   assert.equal(http401.status, 401)
@@ -154,6 +160,21 @@ test('turnFailure classifies common 400/413/404 provider errors into specific co
   assert.equal(unknown403.code, 'AUTH')
   assert.equal(unknown403.message, '')
 
+  const embedded401 = turnFailure({ code: 'UNKNOWN', message: 'Request failed with status code 401: invalid key custom-secret-token' })
+  assert.equal(embedded401.code, 'AUTH')
+  assert.equal(embedded401.status, 401)
+  assert.equal(embedded401.message, '')
+
+  const embedded403 = turnFailure({ code: 'UNKNOWN', message: 'Error code: 403 - forbidden custom-secret-token' })
+  assert.equal(embedded403.code, 'AUTH')
+  assert.equal(embedded403.status, 403)
+  assert.equal(embedded403.message, '')
+
+  const http401Prefix = turnFailure({ code: 'UNKNOWN', message: 'HTTP 401 Unauthorized: bad token custom-secret-token' })
+  assert.equal(http401Prefix.code, 'AUTH')
+  assert.equal(http401Prefix.status, 401)
+  assert.equal(http401Prefix.message, '')
+
   const http403Policy = turnFailure({ code: 'HTTP_403', message: '403 content_policy_violation: blocked' })
   assert.equal(http403Policy.code, 'CONTENT_POLICY')
   assert.match(http403Policy.message, /content_policy_violation/)
@@ -161,4 +182,8 @@ test('turnFailure classifies common 400/413/404 provider errors into specific co
   const http402 = turnFailure({ code: 'HTTP_402', message: 'Payment required' })
   assert.equal(http402.code, 'QUOTA')
   assert.equal(http402.status, 402)
+
+  // Raw HTTP_400 normalizes structured content blocks to INPUT_CONTENT_BLOCKED and generic 400 to INVALID_REQUEST.
+  assert.equal(turnFailure({ code: 'HTTP_400', message: '400 ordinary invalid request' }).code, 'INVALID_REQUEST')
+  assert.equal(turnFailure({ code: 'HTTP_400', message: '400 {"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
 })

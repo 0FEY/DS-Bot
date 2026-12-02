@@ -24349,7 +24349,8 @@ var pickJsonReason = (value, depth = 0) => {
 function isAuthLikeFailure(code, status) {
   if (code === "AUTH" || code === "HTTP_401" || code === "HTTP_403") return true;
   if (code === "CONTENT_POLICY" || code === "CONTENT_REFUSED") return false;
-  return status === 401 || status === 403;
+  const numeric2 = Number(status);
+  return numeric2 === 401 || numeric2 === 403;
 }
 function extractProviderReason(raw, code, status) {
   if (isAuthLikeFailure(code, status) || typeof raw !== "string") return "";
@@ -24392,12 +24393,13 @@ function shouldShowProviderReason(code, status) {
   return !Object.hasOwn(FAILURES, code);
 }
 var knownFailure = (code) => Object.hasOwn(FAILURES, code ?? "") ? t(FAILURES[code]) : void 0;
-function failureLabel(code, message) {
+function failureLabel(code, message, status) {
+  if (isAuthLikeFailure(code, status)) return knownFailure("AUTH");
   return knownFailure(code) ?? (message || code || t("Unknown error"));
 }
 function failureLabelWithStatus(code, status, message) {
-  const safeMessage = isAuthLikeFailure(code, status) ? "" : message;
-  const base = knownFailure(code) ?? (extractProviderReason(safeMessage, code, status) || safeMessage || code || t("Unknown error"));
+  const authLike = isAuthLikeFailure(code, status);
+  const base = authLike ? knownFailure("AUTH") : knownFailure(code) ?? (extractProviderReason(message, code, status) || message || code || t("Unknown error"));
   if (status === void 0 || status === null || status === "") return base;
   const codeText = String(status);
   return base.includes(`(${codeText})`) ? base : `${base} (${codeText})`;
@@ -59253,7 +59255,7 @@ function whenText(time) {
 }
 function entrySummary(entry) {
   if (entry.source === "turn") {
-    const label = failureLabel(entry.code, entry.text);
+    const label = failureLabel(entry.code, entry.text, entry.status);
     if (shouldShowProviderReason(entry.code, entry.status)) {
       const detail = extractProviderReason(entry.text, entry.code, entry.status);
       if (detail !== "" && detail !== label) return `${label}: ${detail}`;
@@ -59346,7 +59348,7 @@ function FeedbackPage({ actions, run: run2, Section: Section2, Row: Row4 }) {
       { key: "errors", title: report ? t("Recent errors · {count}", { count: total }) : t("Recent errors") },
       shown.length === 0 ? (0, import_react52.createElement)(Row4, { label: t("No errors recorded."), hint: t("Failed model calls and DS Bot problems show here, newest first.") }) : shown.map((entry, index) => (0, import_react52.createElement)(
         "div",
-        { key: `${entry.time}-${index}`, className: "bt-set-row bt-fb-entry", title: entry.text },
+        { key: `${entry.time}-${index}`, className: "bt-set-row bt-fb-entry", title: isAuthLikeFailure(entry.code, entry.status) ? entry.code || void 0 : entry.text },
         (0, import_react52.createElement)("span", { className: "bt-fb-dot", "data-level": entry.level, "aria-hidden": true }),
         (0, import_react52.createElement)(
           "div",

@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
+import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
 import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -42,26 +42,10 @@ const requestIdOf = (message) => {
 // implementations live in `overload.js`, which the local-agent adapter uses too.
 export { isOverloadFailure, normalizeFailureCode }
 
-const httpErrorStatusOf = (error, raw) => {
-  const direct = typeof error?.status === 'number' ? error.status : typeof error?.statusCode === 'number' ? error.statusCode : undefined
-  if (direct !== undefined) return direct
-  const fromCode = /^HTTP_(\d{3})$/.exec(typeof error?.code === 'string' ? error.code : '')
-  if (fromCode !== null) {
-    const parsed = Number(fromCode[1])
-    if (parsed >= 400 && parsed <= 599) return parsed
-  }
-  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(raw)
-  if (prefix !== null) {
-    const parsed = Number(prefix[1])
-    if (parsed >= 400 && parsed <= 599) return parsed
-  }
-  return undefined
-}
-
 export function turnFailure(error) {
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   const code = normalizeFailureCode(error)
-  const status = httpErrorStatusOf(error, raw)
+  const status = httpStatusOfError(error, raw)
   const authLike = code === 'AUTH' || (code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED' && (status === 401 || status === 403))
   const message = authLike || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)

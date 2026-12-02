@@ -287,6 +287,8 @@ test('a recognized input-content block is not retried even when the provider opt
   const fatalHttpFailures = [
     { code: 'HTTP_401', message: '401 Unauthorized' },
     { code: 'HTTP_413', message: '413 Payload Too Large' },
+    { code: 'HTTP_400', message: '400 ordinary invalid request' },
+    { code: 'HTTP_400', message: '400 {"error":{"code":"content_policy_violation"}}' },
     { code: 'HTTP_400', message: '400 messages.2: tool_use ids were found without tool_result blocks' },
     { code: 'HTTP_400', message: '400 prompt is too long: 210000 tokens > 200000 maximum' },
   ]

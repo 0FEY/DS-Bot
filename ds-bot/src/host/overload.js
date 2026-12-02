@@ -19,20 +19,38 @@ const INPUT_CONTENT_BLOCKED_CODES = new Set([
 const GENERIC_REQUEST_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'PI_AI_ERROR', 'UNKNOWN'])
 const GENERIC_HTTP_REQUEST_CODE = /^HTTP_(?:400|404|413|422)$/
 
-// Extract the HTTP status from structured fields, an `HTTP_NNN` code, or a leading status prefix.
-function statusOf(error, message) {
+const EMBEDDED_HTTP_STATUS = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|(?:error\s*code|returned)\s*[:=(]?\s*)(4\d{2}|5\d{2})(?=$|[\s:,)\]-]|\.(?:\s|$))/i
+
+// Extract the HTTP error status (400-599) from structured fields, an `HTTP_NNN`
+// code, a leading numeric status prefix, or an explicit embedded status phrase.
+export function httpStatusOfError(error, message = typeof error?.message === 'string' ? error.message.trim() : '') {
   if (typeof error?.status === 'number') return error.status
   if (typeof error?.statusCode === 'number') return error.statusCode
   const codeMatch = /^HTTP_(\d{3})$/.exec(typeof error?.code === 'string' ? error.code : '')
-  if (codeMatch !== null) return Number(codeMatch[1])
-  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
-  return prefix === null ? undefined : Number(prefix[1])
+  if (codeMatch !== null) {
+    const parsed = Number(codeMatch[1])
+    if (parsed >= 400 && parsed <= 599) return parsed
+  }
+  const text = String(message ?? '').trim()
+  if (text === '') return undefined
+  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(text)
+  if (prefix !== null) {
+    const parsed = Number(prefix[1])
+    if (parsed >= 400 && parsed <= 599) return parsed
+  }
+  const embedded = EMBEDDED_HTTP_STATUS.exec(text)
+  if (embedded !== null) {
+    const parsed = Number(embedded[1])
+    if (parsed >= 400 && parsed <= 599) return parsed
+  }
+  return undefined
 }
 
 // The pinned OpenAI-compatible adapter preserves the provider JSON in the failure message.
 function inputContentBlocked(error, message) {
   const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
-  if ((error.status ?? Number(prefix?.[1])) !== 400 || (prefix !== null && prefix[1] !== '400')) return false
+  const status = error?.status ?? (error?.code === 'HTTP_400' ? 400 : Number(prefix?.[1]))
+  if (status !== 400 || (prefix !== null && prefix[1] !== '400')) return false
   let body
   try {
     body = JSON.parse(message.slice(prefix?.[0].length ?? 0))
@@ -61,6 +79,9 @@ export const isToolHistoryInvalidMessage = (message) => {
 }
 
 const NON_CONTEXT_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
+// Combined input+output overflow (e.g. "input length and max_tokens exceed context limit")
+// IS genuine context overflow; only standalone output-parameter errors are excluded.
+const COMBINED_INPUT_PLUS_OUTPUT = /\b(?:input(?:\s+length|\s+tokens?)?|prompt(?:\s+length|\s+tokens?)?|messages?)\s*(?:\+|and)\s*(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b/i
 const OUTPUT_CONFIG_LIMIT = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b[^.\n;]{0,60}\b(?:too\s+(?:large|high|big)|exceed(?:s|ed)?|must\s+be\s+(?:at\s+most|less|<=)|invalid|out\s+of\s+range|greater\s+than|limit|>\s*\d)|\b(?:invalid|unsupported)\s+(?:value\s+for\s+)?[`'"]?(?:max_tokens|max_output_tokens|max_completion_tokens)[`'"]?|\b(?:output|completion)\s+tokens?\s+(?:limit|exceed(?:s|ed)?|too\s+large)\b/i
 const BYTE_PAYLOAD_LIMIT = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\blength\s+limit\s+exceeded\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b/i
 const CONTEXT_OVERFLOW_PATTERNS = [
@@ -68,22 +89,28 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b/i,
   /\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?too\s+(?:large|long)\s+for\s+(?:(?:this|the)\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b/i,
   /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b/i,
-  /\b(?:input|prompt|request|messages?)\b.{0,40}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+(?:length|window))?|maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?)\b/i,
+  /\b(?:input|prompt|request|messages?)\b.{0,45}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+(?:length|window|limit))?|maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?)\b/i,
   /\btoo\s+many\s+(?:input|prompt|context)\s+tokens\b/i,
   /\b(?:context|prompt|input)\s+token\s+limit\s+exceeded\b/i,
   /\breduce\s+the\s+length\s+of\s+the\s+messages\b/i,
 ]
 
+export function isOutputConfigLimitMessage(message) {
+  const text = String(message ?? '')
+  if (text === '' || COMBINED_INPUT_PLUS_OUTPUT.test(text)) return false
+  return OUTPUT_CONFIG_LIMIT.test(text)
+}
+
 export function isContextOverflowMessage(message) {
   const text = String(message ?? '')
-  if (text === '' || NON_CONTEXT_LIMIT.test(text) || OUTPUT_CONFIG_LIMIT.test(text)) return false
+  if (text === '' || NON_CONTEXT_LIMIT.test(text) || isOutputConfigLimitMessage(text)) return false
   if (BYTE_PAYLOAD_LIMIT.test(text) && !/\btokens?\b/i.test(text)) return false
   return CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(text))
 }
 
 export function isRequestTooLargeMessage(error, message) {
   const text = String(message ?? '')
-  if (statusOf(error, text) === 413) return !isContextOverflowMessage(text)
+  if (httpStatusOfError(error, text) === 413) return !isContextOverflowMessage(text)
   return text !== '' && BYTE_PAYLOAD_LIMIT.test(text) && !isContextOverflowMessage(text)
 }
 
@@ -150,14 +177,16 @@ export function isOverloadFailure(error) {
 export function normalizeFailureCode(error) {
   const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  const status = statusOf(error, raw)
+  const status = httpStatusOfError(error, raw)
   if (rawCode === 'AUTH' || rawCode === 'HTTP_401' || rawCode === 'HTTP_403'
     || (rawCode === 'UNKNOWN' && (status === 401 || status === 403))) {
     if (status === 403 && CONTENT_POLICY.test(raw)) return 'CONTENT_POLICY'
     return 'AUTH'
   }
   if (rawCode === 'HTTP_402' || (rawCode === 'UNKNOWN' && status === 402)) return 'QUOTA'
-  if (rawCode === 'INVALID_REQUEST' && inputContentBlocked(error, raw)) return INPUT_CONTENT_BLOCKED
+  if ((rawCode === 'INVALID_REQUEST' || rawCode === 'BAD_REQUEST' || rawCode === 'HTTP_400') && inputContentBlocked(error, raw)) {
+    return INPUT_CONTENT_BLOCKED
+  }
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
   if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
   if (GENERIC_REQUEST_CODES.has(rawCode) || GENERIC_HTTP_REQUEST_CODE.test(rawCode)) {
@@ -166,6 +195,7 @@ export function normalizeFailureCode(error) {
     if (isRequestTooLargeMessage(error, raw)) return REQUEST_TOO_LARGE
     if (isUnsupportedContentMessage(raw)) return 'UNSUPPORTED_CONTENT'
     if (isUnknownModelMessage(raw)) return 'UNKNOWN_MODEL'
+    if (rawCode === 'HTTP_400' || rawCode === 'HTTP_422' || rawCode === 'BAD_REQUEST') return 'INVALID_REQUEST'
   }
   return rawCode
 }
