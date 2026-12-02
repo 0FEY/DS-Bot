@@ -1345,6 +1345,7 @@ export function install(rt) {
     const currentId = rt.chatOf(bot.id)
     clearRunawayGuard(currentId)
     rt.clearAutoSwitchChain?.(currentId)
+    rt.clearToolHistoryRecovery?.(currentId)
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = bot.blocked?.code ?? bot.failures?.[currentId]?.code
@@ -1657,6 +1658,9 @@ export function install(rt) {
         if (source?.handoff !== true && (source?.kind === 'user' || (source?.kind === SOURCE_KIND && source.role === 'continue'))) {
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id)
+        }
+        if (source !== undefined) {
+          rt.clearToolHistoryRecovery?.(id, { source, messageId: event.data?.id ?? event.data?.message?.id })
         }
         if (source?.kind === SOURCE_KIND && Array.isArray(entry.claimed) && entry.claimed.length > 0) {
           entry.claimed = source.exchangeId !== undefined
@@ -2084,6 +2088,7 @@ export function install(rt) {
         } else if (!suppressed && (reason?.kind === 'completed' || reason?.kind === 'yielded')) {
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id)
+          rt.clearToolHistoryRecovery?.(id, { turn, respectHandoffTurn: true })
           forgetFailure(id)
           unblockBot(rt.selfOf(id))
           // Reasoning markup a gateway inlined comes off before the pass test:
