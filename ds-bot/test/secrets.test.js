@@ -984,7 +984,7 @@ test('tool results and model requests lose the values', async (t) => {
   const plain = { isError: false, value: 'nothing here' }
   assert.equal(await execute({}, async () => plain), plain)
 
-  const stream = bench.listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))
+  const stream = bench.listeners['llm/stream'].find(listener => listener.name === 'vaultStream')
   const passed = []
   const next = () => { passed.push(true); return (async function* () {})() }
   const options = {
@@ -1009,7 +1009,7 @@ function redactRequest(bench, messages, system) {
   const options = { provider: 'p', model: 'm', messages, system }
   let sent = options
   const before = bench.streamed.length
-  bench.listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))(options, () => (async function* () {})())
+  bench.listeners['llm/stream'].find(listener => listener.name === 'vaultStream')(options, () => (async function* () {})())
   if (bench.streamed.length > before) sent = bench.streamed.at(-1)
   return sent
 }
@@ -1217,6 +1217,69 @@ test('secretEnvForSession returns empty when the encrypted store is locked and r
   assert.equal(unlocked.ok, true, JSON.stringify(unlocked.error))
   assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_LOCKED_TOKEN: value })
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
+})
+
+test('encrypted group tombstones survive restart and are purged only after retained posts are scrubbed', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-retained-'))
+  const entry = { name: 'RETAINED_KEY', purpose: 'private retained purpose', value: fresh(), scope: ['b2'] }
+  const passphrase = `pass-${fresh()}`
+  const input = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const first = start({ home })
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  try {
+    assert.equal((await first.call('secret-set', entry)).ok, true)
+    assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+    assert.equal((await first.call('secret-delete', { name: entry.name })).ok, true)
+    for (const raw of [entry.name, entry.purpose, entry.value]) {
+      assert.ok(!readFileSync(join(home, 'secrets.json'), 'utf8').includes(raw))
+      assert.ok(!readFileSync(join(home, 'state.json'), 'utf8').includes(raw))
+    }
+  } finally {
+    await first.ctx.dispose()
+  }
+
+  const second = start({ home, restart: true })
+  t.after(second.stop)
+  await rt.load()
+  assert.equal(rt.redactGroupVault('g-b2', input), '[hidden until vault unlocks]')
+  assert.equal((await second.call('secret-unlock', { passphrase })).ok, true)
+  assert.equal(rt.redactGroupVault('g-b2', input), '[secret]: [secret]: [secret]')
+  const room = Object.values(rt.state.rooms).find(room => room.sessions?.b2 === 'g-b2')
+  const book = `group-${room.id}`
+  const rawLine = { seq: (room.seq ?? 0) + 1, botId: 'b2', who: 'Writer', text: input, time: Date.now() }
+  rt.ledger.append(book, rawLine)
+  await rt.ledger.written(book)
+  assert.equal(rt.ledger.record(book, rawLine.seq).text, input)
+  await rt.dropGroupSession(room, 'b2')
+  await rt.purgeGroupTombstones('b2')
+  assert.equal((await rt.groupLine(room.id, rawLine.seq)).text, '[secret]: [secret]: [secret]')
+  assert.equal(rt.ledger.record(book, rawLine.seq).text, '[secret]: [secret]: [secret]')
+  assert.equal(rt.redactGroupVault(rt.sessionOfRoom(room), input), input)
+})
+
+test('the group model stream masks text without rewriting executable tool chunks', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const entry = { name: 'STREAM_KEY', value: fresh(), purpose: 'private stream purpose' }
+  assert.equal((await bench.call('secret-set', entry)).ok, true)
+  const raw = `${entry.name}, ${entry.purpose}, ${entry.value}!`
+  const tool = { type: 'tool-call-delta', index: 1, argumentsDelta: JSON.stringify({ command: `echo $DSH_SECRET_${entry.name}` }) }
+  const hook = bench.listeners['llm/stream'].find(listener => listener.name === 'vaultStream' || /redactDeep/.test(String(listener)))
+  const stream = hook({ sessionId: 'g-b2', messages: [] }, async function* () {
+    yield { type: 'text-delta', index: 0, text: raw.slice(0, 5) }
+    yield { type: 'text-delta', index: 0, text: raw.slice(5) }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: raw } }
+    yield tool
+    yield { type: 'reasoning-delta', index: 2, text: raw.slice(0, 5) }
+    yield { type: 'reasoning-delta', index: 2, text: raw.slice(5) }
+    yield { type: 'block-end', index: 2, block: { type: 'reasoning', text: raw } }
+  })
+  const chunks = await Array.fromAsync(stream)
+  assert.equal(chunks[0].text + chunks[1].text, '[secret], [secret], [secret]!')
+  assert.equal(chunks[2].block.text, '[secret], [secret], [secret]!')
+  assert.equal(chunks[3], tool)
+  assert.equal(chunks[4].text + chunks[5].text, '[secret], [secret], [secret]!')
+  assert.equal(chunks[6].block.text, '[secret], [secret], [secret]!')
 })
 
 test('a secrets file that is not JSON is kept aside, and the store goes on', async (t) => {

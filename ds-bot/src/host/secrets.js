@@ -147,7 +147,7 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
   // Longest first; when two secrets share a variant of equal length, exact forms win over
   // synthetic space-folded forms.
   pairs.sort((a, b) => b[0].length - a[0].length || a[3] - b[3])
-  if (pairs.length === 0) return text => text
+  if (pairs.length === 0) return Object.assign(text => text, { pendingAt: text => text.length })
   const seenNeedles = new Set()
   const unique = []
   for (const [needle, label, short] of pairs) {
@@ -155,7 +155,7 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
     seenNeedles.add(needle)
     unique.push([needle, label, short])
   }
-  return (text) => {
+  const mask = (text) => {
     if (typeof text !== 'string') return text
     const hits = []
     for (const entry of unique) {
@@ -189,17 +189,57 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
     }
     return cursor === 0 ? text : out + text.slice(cursor)
   }
+  mask.pendingAt = text => {
+    let hold = text.length
+    for (const [needle] of unique) {
+      for (let i = Math.max(0, text.length - needle.length); i < hold; i++) {
+        if (needle.startsWith(text.slice(i))) hold = i
+      }
+    }
+    // A complete match can overlap the withheld suffix. Do not emit its prefix.
+    for (let previous = -1; previous !== hold;) {
+      previous = hold
+      for (const [needle] of unique) {
+        for (let i = Math.max(0, hold - needle.length + 1); i < hold; i++) {
+          if (text.startsWith(needle, i) && i + needle.length >= hold) hold = i
+        }
+      }
+    }
+    return hold
+  }
+  return mask
+}
+
+export function streamVaultText(getMask) {
+  const pending = new Map()
+  return (chunk, attempt = '') => {
+    const key = `${attempt}:${chunk.index}`
+    const mask = getMask()
+    if (mask === undefined) return chunk
+    if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+      const text = (pending.get(key) ?? '') + chunk.text
+      const cut = mask.pendingAt?.(text) ?? text.length
+      if (cut < text.length) pending.set(key, text.slice(cut))
+      else pending.delete(key)
+      return { ...chunk, text: mask(text.slice(0, cut)) }
+    }
+    if (chunk.type === 'block-end' && (chunk.block?.type === 'text' || chunk.block?.type === 'reasoning')) {
+      pending.delete(key)
+      return { ...chunk, block: { ...chunk.block, text: mask(chunk.block.text) } }
+    }
+    return chunk
+  }
 }
 
 // Returns the same reference when nothing changed, so callers can tell cheaply.
-export function redactDeep(value, redact, keys = false) {
+export function redactDeep(value, redact) {
   if (typeof value === 'string') return redact(value)
   if (Array.isArray(value)) {
     let next = null
     for (let i = 0; i < value.length; i += 1) {
       if (!(i in value)) continue
       const item = value[i]
-      const replaced = redactDeep(item, redact, keys)
+      const replaced = redactDeep(item, redact)
       if (next !== null) {
         next[i] = replaced
       } else if (replaced !== item) {
@@ -218,17 +258,16 @@ export function redactDeep(value, redact, keys = false) {
     for (const key in value) {
       if (!Object.hasOwn(value, key)) continue
       const item = value[key]
-      const replaced = redactDeep(item, redact, keys)
-      const redactedKey = keys ? redact(key) : key
+      const replaced = redactDeep(item, redact)
       if (next !== null) {
-        Object.defineProperty(next, redactedKey, { value: replaced, enumerable: true, configurable: true, writable: true })
-      } else if (replaced !== item || redactedKey !== key) {
+        Object.defineProperty(next, key, { value: replaced, enumerable: true, configurable: true, writable: true })
+      } else if (replaced !== item) {
         next = {}
         for (const prev in value) {
           if (prev === key) break
           if (Object.hasOwn(value, prev)) Object.defineProperty(next, prev, { value: value[prev], enumerable: true, configurable: true, writable: true })
         }
-        Object.defineProperty(next, redactedKey, { value: replaced, enumerable: true, configurable: true, writable: true })
+        Object.defineProperty(next, key, { value: replaced, enumerable: true, configurable: true, writable: true })
       }
     }
     return next ?? value
@@ -263,6 +302,7 @@ export function install(rt) {
 
   /** @type {Map<string, {name:string, value?:string, kind?:'external', providerId?:string, reference?:string, purpose:string, scope:'all'|string[], requestedBy:string|null, groupPrivate?:boolean, approvedRequesters?:string[], createdAt:number, updatedAt:number, lastUsedAt?:number}>} */
   const secrets = new Map()
+  let groupTombstones = []
   const providerRegistry = createDefaultProviderRegistry({
     ...rt.config?.secretProviders,
     onepassword: {
@@ -485,6 +525,9 @@ export function install(rt) {
   // The parsed body becomes the map. Only entries that name a key are kept.
   const fillSecrets = (parsed) => {
     secrets.clear()
+    groupTombstones = (Array.isArray(parsed.groupTombstones) ? parsed.groupTombstones : [])
+      .filter(entry => SECRET_NAME.test(entry?.name ?? '') && typeof entry.purpose === 'string'
+        && (entry.value === undefined || typeof entry.value === 'string') && Array.isArray(entry.bots))
     for (const entry of parsed.secrets) {
       if (!SECRET_NAME.test(entry?.name ?? '')) continue
       const common = {
@@ -672,7 +715,7 @@ export function install(rt) {
     const readOnly = rt.readOnly()
     if (readOnly !== undefined) return Promise.reject(new Error(readOnly))
     if (store.mode === 'encrypted' && (store.locked || store.passphrase === null)) return Promise.reject(new Error(LOCKED))
-    const payload = { version: 1, secrets: [...secrets.values()] }
+    const payload = { version: 1, secrets: [...secrets.values()], ...(groupTombstones.length > 0 ? { groupTombstones } : {}) }
     let snapshot
     try {
       snapshot = JSON.stringify(store.mode === 'encrypted' ? encryptSecrets(payload, store.passphrase) : payload, null, 2)
@@ -1059,6 +1102,21 @@ export function install(rt) {
   }
 
   async function commit(name, previous, request, onPersisted) {
+    const priorTombstones = groupTombstones
+    const current = secrets.get(name)
+    if (previous !== undefined) {
+      const bots = Object.keys(state.bots ?? {}).filter(botId => canUse(previous, botId)
+        && (current === undefined || !canUse(current, botId) || current.purpose !== previous.purpose
+          || current.value !== previous.value || current.kind !== previous.kind
+          || current.reference !== previous.reference || current.providerId !== previous.providerId)
+        && rt.hasGroupVaultHistory?.(botId))
+      if (bots.length > 0) {
+        const values = previous.kind === 'external'
+          ? [...new Set([resolvedValueOf(previous), ...[...retiredExternalRedactions].filter(([, key]) => key === name).map(([value]) => value)])]
+          : [previous.value]
+        groupTombstones = [...groupTombstones, ...values.map(value => ({ name, purpose: previous.purpose, ...(value === undefined ? {} : { value }), bots }))]
+      }
+    }
     if (typeof previous?.value === 'string' && previous.value.length >= MIN_VALUE) {
       writingPreviousPlaintext = { name, value: previous.value }
     }
@@ -1066,6 +1124,7 @@ export function install(rt) {
       rebuildRedactor()
       await persist()
     } catch (error) {
+      groupTombstones = priorTombstones
       const attempted = secrets.get(name)
       if (attempted !== previous && attempted?.kind === 'external') retireSecretValue(attempted)
       else if (attempted?.value !== previous?.value) trackEphemeralPlaintext(attempted?.value, name)
@@ -1340,6 +1399,7 @@ export function install(rt) {
       const payload = decryptSecrets(readEnvelope(), passphrase)
       const previous = { ...store }
       const before = [...secrets.values()]
+      const priorTombstones = groupTombstones
       fillSecrets(payload)
       store.mode = 'plaintext'
       store.locked = false
@@ -1358,6 +1418,7 @@ export function install(rt) {
           await secretRefs.rekeyRefs({ fromPassphrase: null, toPassphrase: passphrase }).catch(() => {})
         }
         Object.assign(store, previous)
+        groupTombstones = priorTombstones
         secrets.clear()
         for (const secret of before) secrets.set(secret.name, secret)
         if (persisted) await persist().catch(() => {})
@@ -1588,6 +1649,7 @@ export function install(rt) {
   function forgetBotSecrets(botId) {
     return mutate(async () => {
       await loadSecrets()
+      await purgeGroupTombstones(botId)
       const db = existingWritableCoordDb()
       if (db) {
         try {
@@ -1619,6 +1681,22 @@ export function install(rt) {
     })
   }
 
+  async function purgeGroupTombstones(botId) {
+    if (store.locked || rt.hasGroupVaultHistory(botId)) return
+    const tombstones = groupTombstones.filter(entry => entry.bots.includes(botId))
+    if (tombstones.length === 0) return
+    const mask = redactor(tombstones, { anonymous: true, metadata: tombstones })
+    if (!await rt.scrubGroupVaultPosts?.(mask)) return
+    const before = groupTombstones
+    groupTombstones = before.map(entry => ({ ...entry, bots: entry.bots.filter(id => id !== botId) })).filter(entry => entry.bots.length > 0)
+    try {
+      await persist()
+    } catch (error) {
+      groupTombstones = before
+      throw error
+    }
+  }
+
   const resolveBotId = (execution) => {
     for (const id of [execution?.agent?.session?.header?.id, execution?.agent?.session?.id, execution?.agent?.id]) {
       if (typeof id !== 'string' || id === '') continue
@@ -1634,16 +1712,29 @@ export function install(rt) {
   const isGroupExecution = exec => executionIds(exec).some(isGroupSession)
   const groupVaultMetadata = botId => [
     ...[...secrets.values()].filter(secret => botId === undefined || canUse(secret, botId)),
+    ...groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId)),
     ...(botId === undefined ? Object.values(state.secretRequests ?? {}).flat() : state.secretRequests?.[botId] ?? []),
   ].map(({ name, purpose }) => ({ name, purpose }))
   const groupVaultMask = (sessionId, values = redactionEntries, earlier = []) => {
     if (!isGroupSession(sessionId)) return undefined
-    const metadata = [...earlier, ...groupVaultMetadata(rt.selfOf(sessionId))]
-    return metadata.length === 0 && values === redactionEntries ? redactAnonymous : redactor(values, { anonymous: true, metadata })
+    if (store.locked || blocked !== undefined) return value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
+    const botId = rt.selfOf(sessionId)
+    const historical = groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId))
+    const metadata = [...earlier, ...groupVaultMetadata(botId)]
+    return metadata.length === 0 && values === redactionEntries ? redactAnonymous
+      : redactor([...values, ...historical], { anonymous: true, metadata })
   }
   const redactGroupVault = (sessionId, value) => {
     const mask = groupVaultMask(sessionId)
-    return mask === undefined ? value : redactDeep(value, mask, true)
+    return mask === undefined ? value : redactDeep(value, mask)
+  }
+  const redactGroupVaultArgument = (sessionId, value) => {
+    if (!isGroupSession(sessionId)) return value
+    if (store.locked || blocked !== undefined) return '[hidden until vault unlocks]'
+    const names = redactor([], { anonymous: true, metadata: groupVaultMetadata(rt.selfOf(sessionId)).map(({ name }) => ({ name })) })
+    const hasSensitiveKey = value => value !== null && typeof value === 'object'
+      && Object.keys(value).some(key => names(key) !== key || hasSensitiveKey(value[key]))
+    return hasSensitiveKey(value) ? '[secret]' : redactGroupVault(sessionId, value)
   }
 
   rt.teamTools.push(defineTool({
@@ -1845,7 +1936,7 @@ export function install(rt) {
       const rotated = active !== undefined && startedWith !== redactionEntries
       const mask = groupId !== undefined ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metadata)
         : rotated ? redactor(active.values()) : redact
-      return redactDeep(result, mask ?? redactAnonymous, groupId !== undefined)
+      return redactDeep(result, mask ?? redactAnonymous)
     } finally {
       if (active !== undefined) activeShellRedactions.delete(active)
     }
@@ -1875,7 +1966,7 @@ export function install(rt) {
       return Object.hasOwn(descriptor, 'value') && immutableData(descriptor.value)
     })
   }
-  ctx.on('llm/stream', (options, next) => {
+  const llmInput = (options, next) => {
     if (rt.isCacheAffinityRewritten?.(options) || !hasRedactions || rewritten.has(options.messages)) return next()
     let messages = options.messages
     if (Array.isArray(messages)) {
@@ -1906,6 +1997,15 @@ export function install(rt) {
     const llm = serviceOf(ctx, 'llm')
     if (llm === undefined) return next()
     return llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: fresh, ...(system !== undefined ? { system } : {}) }))
+  }
+  ctx.on('llm/stream', function vaultStream(options, next) {
+    const id = rt.originalSessionId?.(options) ?? options.sessionId
+    const stream = llmInput(options, next)
+    if (!isGroupSession(id)) return stream
+    const project = streamVaultText(() => groupVaultMask(id))
+    return (async function* () {
+      for await (const chunk of stream) yield project(chunk)
+    })()
   })
 
   function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false, refusal } = {}) {
@@ -2066,5 +2166,10 @@ export function install(rt) {
     redactSecrets: text => redact(text),
     groupVaultMask,
     redactGroupVault,
+    redactGroupVaultArgument,
+    purgeGroupTombstones: botId => mutate(async () => {
+      await loadSecrets()
+      await purgeGroupTombstones(botId)
+    }),
   })
 }

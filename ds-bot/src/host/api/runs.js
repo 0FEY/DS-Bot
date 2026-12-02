@@ -711,6 +711,11 @@ export function createRunCoordinator(rt, auth) {
   function finishRun(tracker, status, { error = null, text } = {}) {
     const { run } = tracker
     if (isTerminal(run.status)) return
+    if (run.target.kind === 'group') {
+      const id = rt.sessionOfRoom(rt.roomOf(run.target.id))
+      text = rt.redactGroupVault(id, text)
+      if (error !== null) error = { ...error, message: rt.redactGroupVault(id, error.message) }
+    }
     pendingGroupLaunches.delete(tracker)
     if (tracker.tryLaunch) tracker.tryLaunch = null
     if (typeof text === 'string' && text.trim() !== '' && run.output.text.trim() === '') {
@@ -1061,7 +1066,7 @@ export function createRunCoordinator(rt, auth) {
       const msg = {
         botId: line.botId,
         name: bot?.name ?? line.who ?? line.botId,
-        text: String(line.text ?? ''),
+        text: rt.redactGroupVault(rt.sessionOfRoom(room), String(line.text ?? '')),
         time: Number.isFinite(line.time) ? line.time : Date.now(),
       }
       tracker.run.output.messages.push(msg)

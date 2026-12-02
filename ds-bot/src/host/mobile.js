@@ -284,7 +284,7 @@ export function install(rt) {
     if (line.kind === undefined) {
       const summary = line.text || (Array.isArray(line.presented) ? line.presented.map(file => presentedFileName(file.path)).join(', ') : '')
       const anchor = line.session === true ? roomMessageId(undefined, line.exchangeId) : roomMessageId(line.seq)
-      botNotice(line.botId, { kind: 'group', ...base, text: summary, ...anchor })
+      botNotice(line.botId, { kind: 'group', ...base, text: rt.redactGroupVault?.(rt.sessionOfRoom(room), summary) ?? summary, ...anchor })
     }
     else if (line.kind === 'done') botNotice(line.botId, { kind: 'done', ...base, text: '' })
   }
@@ -428,7 +428,15 @@ export function install(rt) {
     }
     const stampPartSession = (items) => {
       for (const item of items) {
-        if (item && typeof item === 'object' && item.sessionId === undefined) item.sessionId = part.sessionId
+        if (!item || typeof item !== 'object') continue
+        if (item.sessionId === undefined) item.sessionId = part.sessionId
+        if (typeof item.text === 'string') {
+          const text = rt.redactGroupVault?.(part.sessionId, item.text) ?? item.text
+          if (text !== item.text) {
+            item.text = text
+            delete item.mentionRefs
+          }
+        }
       }
       return items
     }
@@ -498,7 +506,7 @@ export function install(rt) {
             ...(agent ? { throughSeq: currentSeq } : {}),
             maxMessages: Math.min(ROOM_PAGE, seqGap + 4),
           }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-          const rawEvents = deltaPage.records.map(record => record.event)
+          const rawEvents = deltaPage.records.map(record => rt.projectGroupSessionEvent?.(part.sessionId, record.event) ?? record.event)
           const covered = !deltaPage.hasMore || (rawEvents.length > 0 && rawEvents[0].seq <= after.seq + 1)
           if (covered) {
             const newEvents = rawEvents.filter(ev => Number.isInteger(ev?.seq) && ev.seq > after.seq)
@@ -542,7 +550,7 @@ export function install(rt) {
       ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
       maxMessages: ROOM_PAGE,
     }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-    const events = page.records.map(record => record.event)
+    const events = page.records.map(record => rt.projectGroupSessionEvent?.(part.sessionId, record.event) ?? record.event)
     const { items, open } = roomItems(events, range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [], turnAt(events), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
     stampPartSession(items)
     if (body.steps === true) await rt.applySteps?.(items, events, part.sessionId, { atTip: !Number.isInteger(cursor?.beforeSeq) && index === parts.length - 1 })

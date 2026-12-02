@@ -711,7 +711,7 @@ test('invalidateExternal keeps redacting previously resolved external values in 
     method: 'POST', body: JSON.stringify({ endpoint, payload }),
   }))).json()
   const execute = listeners['tools/execute'].filter(l => l.name !== 'listOwnSchedules' && l.name !== 'computerTrack').at(-1)
-  const streamHook = listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))
+  const streamHook = listeners['llm/stream'].find(listener => listener.name === 'vaultStream')
 
   // 1. Initial resolution caches oldToken and redacts it.
   await rt.resolveExternalForBot('b2')

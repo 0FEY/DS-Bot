@@ -914,7 +914,8 @@ export function install(rt) {
         || ((event.type === 'assistant/message' || event.type === 'tool/result') && hasImageBlock(event.data?.message?.content))) {
         scan.hasImages = true
       }
-      const entry = historyEntry(event, group)
+      const raw = historyEntry(event, group)
+      const entry = raw === undefined || !group ? raw : { ...raw, text: rt.redactGroupVault?.(sessionId, raw.text) ?? raw.text }
       if (entry === undefined) continue
       if (entry.answer) {
         answers.push({ text: `You: ${entry.text}`, time: event.time, seq: event.seq, who: 'you' })
@@ -1697,7 +1698,7 @@ export function install(rt) {
       }
     }
     return {
-      summary: [{ type: 'text', text }],
+      summary: [{ type: 'text', text: redact(text) }],
       rawOutput: rt.redactGroupVault?.(agent.id, written?.rawOutput) ?? written?.rawOutput ?? [{ type: 'text', text: NO_SUMMARY }],
       llmStreamCall: written !== undefined,
       provider: written?.provider ?? route.provider,

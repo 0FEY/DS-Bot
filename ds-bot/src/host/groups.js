@@ -49,6 +49,7 @@ import {
   waitsOnMember,
 } from './room-message.js'
 import { createRoomReports } from './room-reports.js'
+import { redactDeep } from './secrets.js'
 import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, textOf } from './text.js'
 import { GROUP_REF, output } from './tools.js'
 import { failureLine } from './turns.js'
@@ -130,7 +131,7 @@ export const lineText = (line, text = line.text) => {
   const body = [text, ...(line.presented ?? []).map(presentedLine)].filter(Boolean).join('\n')
   return `${speakerOf(line)}: ${body}`
 }
-const transcript = (lines, textOfLine = line => line.text) => lines.map(line => lineText(line, textOfLine(line))).join('\n')
+const transcript = (lines, textOfLine = line => line.text, project = line => line) => lines.map(line => lineText(project(line), textOfLine(line))).join('\n')
 
 // Models often echo the transcript format ("Name: …") despite the instruction.
 export const stripOwnName = (name, text) => text.replace(new RegExp(`^\\s*\\**${escapeRegExp(name)}\\**\\s*[:：]\\s*`), '').trim()
@@ -461,8 +462,9 @@ export function install(rt) {
   }
 
   const memberText = room => (line) => {
-    const whole = line.length === undefined ? line.text : rt.ledger.record(bookOf(room.id), line.seq)?.text
-    if (whole === undefined) return `${line.text}… (cut; ${line.length} characters in all, the rest was not kept)`
+    const source = line.length === undefined ? line : rt.ledger.record(bookOf(room.id), line.seq)
+    const whole = source === undefined ? undefined : projectRoomLine(room, source).text
+    if (whole === undefined) return `${projectRoomLine(room, line).text}… (cut; ${line.length} characters in all, the rest was not kept)`
     const shown = headOf(whole, GROUP_LINE_READ)
     return whole.length > shown.length ? `${shown}… (cut; ${whole.length} characters in all)` : shown
   }
@@ -589,11 +591,24 @@ export function install(rt) {
   // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
   // Exported so a test can pin the key space without pretending to drive the whole round.
   const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
+  const maskRoomLine = (line, mask) => {
+    let projected = line
+    for (const field of ['text', 'message', 'detail', 'helper', 'path', 'title', 'next', 'presented']) {
+      if (line[field] === undefined) continue
+      const value = mask(line[field])
+      if (value !== line[field]) projected = { ...projected, [field]: value }
+    }
+    return projected.text === line.text ? projected : { ...projected, mentionRefs: undefined }
+  }
+  const projectRoomLine = (room, line) => maskRoomLine(line, value =>
+    rt.redactGroupVault?.(rt.sessionOfRoom(room), value) ?? value)
   // Read-only observation point for tests: it only reads the keys already in the table, never
   // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
   rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
   const appendLine = (room, line, references) => {
     ensureRoomLog(room)
+    const projected = projectRoomLine(room, line)
+    if (projected !== line) line = { ...projected, eventSeq: undefined }
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
     if (line.kind === undefined && typeof line.text === 'string') {
@@ -721,7 +736,7 @@ export function install(rt) {
       // A session row is the group Session's own copy of a line, never a row for the client.
       && line.session !== true
       && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
-    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(rowOf).filter(Boolean)
+    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(line => rowOf(projectRoomLine(room, line))).filter(Boolean)
     return { rows, open: end === undefined }
   }
   const groupRows = (roomId, from, to, anchor) => rowsView(roomId, from, to, anchor).rows
@@ -809,38 +824,49 @@ export function install(rt) {
     const records = anchor === -1 ? book : book.slice(0, anchor)
     if (records.some((record, i) => record.seq !== i + 1)
       || (anchor === -1 ? records.length !== room.seq : book[anchor].from > records.length + 1)) return null
+    const project = rows => rows?.map(line => projectRoomLine(room, line)) ?? null
     if (marker.index === 260 && preview.length - marker.index - marker[0].length === 100) {
-      return restoreRelayWindow(preview, records, marker)
+      return project(restoreRelayWindow(preview, records, marker))
     }
     let replies
     try { replies = JSON.parse(preview)?.replies } catch { /* a cut can break JSON syntax */ }
     if (Array.isArray(replies) && replies.some(reply => typeof reply?.text === 'string' && REPLY_ELISION.test(reply.text))) {
       const restored = restoreTrimmedReplies(replies, records)
-      if (restored !== null) return restored
+      if (restored !== null) return project(restored)
     }
-    return restoreRelayWindow(preview, records, marker)
+    return project(restoreRelayWindow(preview, records, marker))
   }
 
   const groupSearch = (roomId, query, page) => {
     const room = rt.roomOf(roomId)
     if (room !== undefined) ensureRoomLog(room)
-    return searchGroupBook(rt.ledger.records(bookOf(roomId)), query, page)
+    return searchGroupBook(rt.ledger.records(bookOf(roomId)).map(line => projectRoomLine(room, line)), query, page)
   }
 
   Object.assign(rt, {
     keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch,
     logRoom: (room, line) => say(room, line),
+    scrubGroupVaultPosts: async (mask) => {
+      for (const room of Object.values(rt.state.rooms)) {
+        const scrub = line => maskRoomLine(line, value => redactDeep(value, mask))
+        if (!await rt.ledger.mergeRecords(bookOf(room.id), [], scrub)) return false
+        if (Array.isArray(room.log)) room.log = room.log.map(scrub)
+      }
+      return true
+    },
     onRoomLine: (listener) => {
       roomLineListeners.add(listener)
       return () => roomLineListeners.delete(listener)
     },
     backfillGroupLog,
-    groupLinesAfter: async (roomId, since) => rt.ledger.after(bookOf(roomId), since).filter(memberLine),
+    groupLinesAfter: async (roomId, since) => rt.ledger.after(bookOf(roomId), since).filter(memberLine)
+      .map(line => projectRoomLine(rt.roomOf(roomId), line)),
     groupLine: async (roomId, seq) => {
       const record = rt.ledger.record(bookOf(roomId), seq)
-      return memberLine(record) ? record : undefined
+      return memberLine(record) ? projectRoomLine(rt.roomOf(roomId), record) : undefined
     },
-    searchGroupLog: async (roomId, query) => rt.ledger.search(bookOf(roomId), query, { filter: memberLine }),
+    searchGroupLog: async (roomId, query) => (await rt.ledger.search(bookOf(roomId), query, { filter: memberLine }))
+      .map(line => projectRoomLine(rt.roomOf(roomId), line)),
   })
 
   const noteFailure = (room, member, failure) => {
@@ -3078,14 +3104,14 @@ export function install(rt) {
       ...headerBlocks,
       goal,
       earlier.length
-        ? `Earlier in the group, before this round (context only):\n${omittedNotice ? `${omittedNotice}\n` : ''}${transcript(earlier, memberText(room))}`
+        ? `Earlier in the group, before this round (context only):\n${omittedNotice ? `${omittedNotice}\n` : ''}${transcript(earlier, memberText(room), line => projectRoomLine(room, line))}`
         : omittedNotice,
       owed.length ? `Results of the work you asked for that the lines here leave out (oldest first):\n${owed.map(result => (result.line
-        ? transcript([result.line], memberText(room))
+        ? transcript([result.line], memberText(room), line => projectRoomLine(room, line))
         : `[${result.name}'s result, message #${result.seq}, is not available here; read_group_chat with seq ${result.seq} reads it]`)).join('\n')}` : '',
       quiet.length ? `Finished without a closing message: ${quiet.join(' and ')}. What they said while they worked is their result; read_group_chat reads it.` : '',
       current.length
-        ? `This round so far${spokeThisRound ? ', since your last message' : ', starting with the new message'} (oldest first):\n${transcript(current, memberText(room))}`
+        ? `This round so far${spokeThisRound ? ', since your last message' : ', starting with the new message'} (oldest first):\n${transcript(current, memberText(room), line => projectRoomLine(room, line))}`
         : 'Nothing new in this round since your last message.',
       round.shown?.includes(member.id) ? '' : referenceNote(round.references),
       working.length > 0 ? `Still at work on what they were asked; each posts here when done: ${working.map(item => `${item.bot.name} (${minutesSince(item.since)} min${item.unread > 0 ? `, with ${item.unread} group message(s) it has not read yet` : ''})`).join(', ')}.` : '',
@@ -4954,7 +4980,7 @@ export function install(rt) {
       if (args.seq !== undefined) {
         const seq = Number(args.seq)
         const line = room.log.find(entry => entry.seq === seq)
-        if (line !== undefined) return lineText(line, memberText(room)(line))
+        if (line !== undefined) return lineText(projectRoomLine(room, line), memberText(room)(line))
         let kept = await rt.groupLine(room.id, seq).catch(() => undefined)
         if (kept === undefined && Number.isInteger(seq) && seq >= 1 && seq <= room.seq) {
           await backfillGroupLog(room.id, seq - 1).catch(() => {})
@@ -4972,6 +4998,7 @@ export function install(rt) {
         return found.length === 0 ? `Nothing said in "${room.name}" has "${args.query}".` : `In "${room.name}" (newest first):\n${found.map(line => `#${line.seq} ${lineText(line, excerpt(line.text ?? '', matchTerm(line.text ?? ''), TEXT_KEPT))}`).join('\n')}`
       }
       const short = (line) => {
+        line = projectRoomLine(room, line)
         if (line.text === undefined) return ''
         const length = line.length ?? line.text.length
         return length <= TEXT_KEPT ? line.text : `${headOf(line.text, TEXT_KEPT)}… (cut; ${length} characters in all; read_group_chat with seq ${line.seq} reads it whole)`
@@ -4998,7 +5025,7 @@ export function install(rt) {
         const hasMore = collected.length > ROOM_READ_MAX
         const page = collected.slice(0, ROOM_READ_MAX).reverse()
         if (page.length === 0) return `No earlier messages in "${room.name}" before #${before}.`
-        const body = page.map(line => `#${line.seq} ${lineText(line, short(line))}`).join('\n')
+        const body = page.map(line => `#${line.seq} ${lineText(projectRoomLine(room, line), short(line))}`).join('\n')
         const footer = hasMore ? `\n(Older messages exist; pass before_seq: ${page[0].seq} to read earlier.)` : ''
         return `Earlier in "${room.name}" before #${before} (oldest first):\n${body}${footer}`
       }
@@ -5022,7 +5049,7 @@ export function install(rt) {
         }
       }
       const footer = hasEarlier ? `\n(Showing messages #${lines[0].seq}–#${lines.at(-1).seq}; pass before_seq: ${lines[0].seq} to read earlier.)` : ''
-      return `Latest in "${room.name}" (oldest first):\n${transcript(lines, short)}${footer}`
+      return `Latest in "${room.name}" (oldest first):\n${transcript(lines, short, line => projectRoomLine(room, line))}${footer}`
     },
   }))
 
@@ -5030,6 +5057,7 @@ export function install(rt) {
   // Posting into a room, late replies/failures, step flushing, stopping.
 
   async function postToRoom(room, sender, text, extra = {}, files = []) {
+    text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text) ?? text
     const { imOrigin, callerOrigin, ...postExtra } = extra
     const presented = presentedFiles(postExtra.presented)
     if (presented.length > 0) postExtra.presented = presented

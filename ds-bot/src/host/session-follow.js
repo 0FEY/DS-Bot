@@ -14,6 +14,7 @@
 //   POST api/bot `session-page` { sessionId, parent?, mode?, beforeSeq?, throughSeq?, maxMessages? }
 // Reading never wakes a Session: the follow is passive.
 import { errorCode } from './channel.js'
+import { streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
 import { ROUTE, VAULT_SHELL_TOOL } from './constants.js'
 import { serviceOf } from './services.js'
@@ -112,10 +113,10 @@ export function install(rt) {
     if (typeof args === 'string') {
       let parsed
       try { parsed = JSON.parse(args) } catch { return rt.redactGroupVault(id, args) }
-      const masked = rt.redactGroupVault(id, parsed)
+      const masked = rt.redactGroupVaultArgument(id, parsed)
       return masked === parsed ? args : JSON.stringify(masked)
     }
-    return rt.redactGroupVault(id, args)
+    return rt.redactGroupVaultArgument(id, args)
   }
   const projectInputs = (address, data) => {
     if (vaultTool(data?.name ?? data?.toolName)) return withoutInputs(data)
@@ -131,9 +132,19 @@ export function install(rt) {
     }
     return chunk
   }
-  const projectAttempt = (address, stream) => stream.map(frame => frame.type === 'tool-call-chunks'
-    ? { ...frame, args: frame.args.map(() => '') }
-    : frame.type === 'chunk' ? { ...frame, chunk: projectChunk(address, frame.chunk) } : frame)
+  const projectAttempt = (address, stream, liveText, attemptId) => {
+    const id = ownerSession(address)
+    const projectText = liveText ?? streamVaultText(() => rt.groupVaultMask(id))
+    return stream.map(frame => {
+      if (frame.type === 'tool-call-chunks') return { ...frame, args: frame.args.map(() => '') }
+      if (frame.type === 'text-chunks' || frame.type === 'reasoning-chunks') {
+        const type = frame.type === 'text-chunks' ? 'text-delta' : 'reasoning-delta'
+        return { ...frame, texts: frame.texts.map(text => projectText({ type, index: frame.index, text }, attemptId).text) }
+      }
+      if (frame.type === 'chunk') return { ...frame, chunk: projectText(projectChunk(address, frame.chunk), attemptId) }
+      return frame
+    })
+  }
   const projectEvent = (address, event) => {
     if (groupAddress(address)) {
       if (event?.type === 'tool/call' || event?.type === 'tool/ptc-dispatch-start') {
@@ -142,20 +153,23 @@ export function install(rt) {
       if (event?.type === 'tool/result' || event?.type === 'tool/ptc-dispatch') {
         return { ...event, data: rt.redactGroupVault(ownerSession(address), projectInputs(address, event.data)) }
       }
-      if (event?.type === 'system/message' || event?.type === 'subagent/catalog'
-        || (event?.type === 'user/message' && ['tool-jobs', 'subagent-settled'].includes(event.data?.source?.kind))) {
+      if (event?.type === 'system/message' || event?.type === 'subagent/catalog' || event?.type === 'compaction/summary') {
         event = { ...event, data: rt.redactGroupVault(ownerSession(address), event.data) }
+      }
+      if (event?.type === 'user/message' && event.data) {
+        const { content, ...fields } = event.data
+        const id = ownerSession(address)
+        event = { ...event, data: { ...rt.redactGroupVault(id, fields), content: projectContent(id, content) } }
       }
       if (event?.type === 'assistant/attempt' && Array.isArray(event.data?.stream)) {
         return { ...event, data: { ...event.data, stream: projectAttempt(address, event.data.stream) } }
       }
       if (event?.type === 'assistant/message' && Array.isArray(event.data?.message?.content)) {
         const message = event.data.message
-        if (message.content.some(block => ['tool-call', 'tool_use'].includes(block?.type))) {
-          const stream = Array.isArray(event.data.stream) ? projectAttempt(address, event.data.stream) : undefined
-          event = { ...event, data: { ...event.data, ...(stream === undefined ? {} : { stream }), message: { ...message, content: message.content.map(block =>
+        const stream = Array.isArray(event.data.stream) ? projectAttempt(address, event.data.stream) : undefined
+        event = { ...event, data: { ...event.data, ...(stream === undefined ? {} : { stream }), message: { ...message,
+          content: projectContent(ownerSession(address), message.content).map(block =>
             ['tool-call', 'tool_use'].includes(block?.type) ? projectInputs(address, block) : block) } } }
-        }
       }
     }
     if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return event
@@ -163,17 +177,27 @@ export function install(rt) {
     const botMentions = rt.sessionMentionData?.(sessionId, event.seq)
     return botMentions === undefined ? event : { ...event, botMentions }
   }
-  const withMentionRecords = (address, page) => ({
-    ...page,
-    records: page.records.map(record => {
-      const event = projectEvent(address, record.event)
-      return event === record.event ? record : { ...record, event }
-    }),
-  })
-  const projectStream = (address, value) => {
+  const projectContent = (id, content) => Array.isArray(content) ? content.map(block => typeof block?.text === 'string'
+    ? { ...block, text: rt.redactGroupVault(id, block.text) } : block) : rt.redactGroupVault(id, content)
+  rt.projectGroupSessionEvent = (sessionId, event) => projectEvent({ kind: 'session', sessionId }, event)
+  const withMentionRecords = (address, page, projectText) => {
+    const baseline = page.assistantStream
+    const attempt = baseline?.activeAttempt
+    const assistantStream = groupAddress(address) && Array.isArray(attempt?.stream)
+      ? { ...baseline, activeAttempt: { ...attempt, stream: projectAttempt(address, attempt.stream, projectText, attempt.attemptId) } } : baseline
+    return {
+      ...page,
+      ...(assistantStream === undefined ? {} : { assistantStream }),
+      records: page.records.map(record => {
+        const event = projectEvent(address, record.event)
+        return event === record.event ? record : { ...record, event }
+      }),
+    }
+  }
+  const projectStream = (address, value, projectText) => {
     const chunk = value?.frame?.chunk
     if (value?.type !== 'assistant-stream' || !groupAddress(address) || !chunk) return value
-    const projected = projectChunk(address, chunk)
+    const projected = projectText(projectChunk(address, chunk), value.frame.attemptId)
     return projected === chunk ? value : { ...value, frame: { ...value.frame, chunk: projected } }
   }
 
@@ -322,14 +346,15 @@ export function install(rt) {
             open.add(ended)
             let live = false
             let statsFollow
+            const projectText = streamVaultText(() => rt.groupVaultMask(ownerSession(follow.request.address)))
             try {
               if (stats) statsFollow = followClassicStats(rt, follow.request.address.sessionId, write)
               for await (const frame of resumedFollow(follow.request, follow.after, stop.signal)) {
                 if (stop.signal.aborted) break
                 if (!live) await waitForDemand()
                 const { address } = follow.request
-                const value = frame?.type === 'snapshot' ? withMentionRecords(address, frame)
-                  : frame?.type === 'event' ? { ...frame, event: projectEvent(address, frame.event) } : projectStream(address, frame)
+                const value = frame?.type === 'snapshot' ? withMentionRecords(address, frame, projectText)
+                  : frame?.type === 'event' ? { ...frame, event: projectEvent(address, frame.event) } : projectStream(address, frame, projectText)
                 if (stop.signal.aborted || !write('frame', value, { live })) break
                 if (frame?.type === 'snapshot') {
                   statsFollow?.baseline(frame)

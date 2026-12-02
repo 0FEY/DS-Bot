@@ -1294,6 +1294,7 @@ test('new-part after an input-content block keeps old history and waits for new 
 })
 
 test('group chat multi-member batch settlement collects ordered replies', async (t) => {
+  const vault = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
       const room = rt.roomOf(sessionId)
@@ -1309,8 +1310,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
         rt.publishFeed?.('room', { roomId: room.id })
       }, 15)
       setTimeout(() => {
-        room.seq = 2
-        room.log.push({ seq: 2, botId: 'b2', who: 'Analyst', text: 'Here is the analysis', time: Date.now() })
+        rt.logRoom(room, { botId: 'b2', who: 'Analyst', text: `Here is the analysis: ${vault.name}, ${vault.value}, ${vault.purpose}.` })
         activeFlag = false
         emitSessionEvent(sessionId, { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'rel_1', content: [{ type: 'text', text: '{}' }] } } })
         rt.publishFeed?.('room', { roomId: room.id })
@@ -1319,6 +1319,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   })
   t.after(h.stop)
   await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', vault)
   const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await h.rt.apiEndpoint('api-token-create', {
     name: 'GroupCaller',
@@ -1349,6 +1350,15 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.equal(run.output.messages[0].name, 'Chief')
   assert.equal(run.output.messages[1].name, 'Analyst')
   assert.ok(run.output.text.includes('Here is the analysis'))
+  assert.match(run.output.text, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  const eventStream = await fetch(`${view.baseUrl}/v1/runs/${run.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then(response => response.text())
+  assert.match(eventStream, /event: group\.message/)
+  assert.match(eventStream, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  for (const surface of [run.output, eventStream, h.rt.roomOf('r1').log, h.rt.ledger.record('group-r1', 2)]) {
+    assert.doesNotMatch(JSON.stringify(surface), /PRIVATE_KEY|synthetic vault value|private vault purpose/)
+  }
 })
 
 for (const withRoomWork of [true, false]) test(`a group API run waiting on a private secret exposes only generic waiting text (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {

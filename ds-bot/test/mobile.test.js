@@ -1973,6 +1973,34 @@ test('file-download rejects presented files in private Bot folders, protected da
   assert.match(orphanDl.error.message, /no longer available/)
 })
 
+test('room-chat masks vault text in full history and in session-page deltas', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room, chief } = await team(call)
+  const vault = { name: 'GUARDED_KEY', purpose: 'private mobile purpose', value: 'synthetic mobile vault value' }
+  await rt.secretEndpoint('secret-set', vault)
+  const record = seq => ({ seq, type: 'user/message', data: {
+    source: { kind: 'user' }, content: [{ type: 'text', text: `Request ${vault.name}: ${vault.purpose}: ${vault.value}` }],
+  } })
+  history[room.id] = [record(1)]
+  ctx.sessions.get = () => ({ seq: history[room.id].length + 1 })
+  const page = (await call('room-chat', { roomId: room.id })).value
+  history[room.id].push(record(2))
+  const delta = (await call('room-chat', { roomId: room.id, after: page.tip })).value
+  assert.equal(delta.incremental, true)
+  for (const { items } of [page, delta]) {
+    assert.equal(items.length, 1)
+    assert.equal(items[0].text, 'Request [secret]: [secret]: [secret]')
+  }
+  const raw = `${vault.name}: ${vault.purpose}: ${vault.value}`
+  rt.logRoom(rt.roomOf(room.id), { botId: chief, text: raw })
+  rt.logRoom(rt.roomOf(room.id), { kind: 'notice', reason: 'failed', about: chief, message: raw, detail: raw })
+  const { notices } = (await call('notices', {})).value
+  assert.equal(notices.find(notice => notice.kind === 'group')?.text, '[secret]: [secret]: [secret]')
+  const failure = rt.groupRows(room.id).find(row => row.kind === 'failed')
+  assert.equal(failure?.text, '[secret]: [secret]: [secret]')
+})
+
 test('room-chat serves incremental deltas via `after` without re-reading the whole page and falls back on part rollover', async (t) => {
   const { call, ctx, history, rt, stop } = start()
   t.after(stop)

@@ -760,7 +760,10 @@ export function install(rt) {
     const part = parts.find(item => item.sessionId === row.session)
     return `${parts.length > 1 ? `part ${part?.number ?? '?'} ` : ''}#${row.seq}`
   }
-  const formatMessageBody = row => (row.who === 'user' ? `User: ${row.text}` : row.who === 'you' ? `You: ${row.text}` : row.text)
+  const formatMessageBody = row => {
+    const text = redactForSession(row.session)(row.text)
+    return row.who === 'user' ? `User: ${text}` : row.who === 'you' ? `You: ${text}` : text
+  }
   const rowLine = (parts, row, terms = [], max = OWN_CHAT_LINE_MAX) => {
     const lower = row.text.toLowerCase()
     const wanted = terms.find(term => lower.includes(term)) ?? ''
