@@ -1121,6 +1121,75 @@ describe('release milestone gate', () => {
     assert.ok(state.revertedShas.has(fix201Sha.toLowerCase()))
     assert.ok(state.revertedShas.has(fix203Sha.toLowerCase()))
   })
+
+  it('timeline lookup fails closed when a revert PR title quotes an original PR title containing inner quotes', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-timeline-revert-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const g = (args) => {
+      const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Commit whose subject ends right before an inner quote in the original PR title.
+    writeFileSync(join(dir, 'file.txt'), 'alt\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: allow empty alt='])
+    const origSha = g(['rev-parse', 'HEAD'])
+
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: merge revert PR #555'])
+    const revertMergeSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', revertMergeSha])
+
+    const fakeFetch = async (url) => {
+      const u = String(url)
+      if (u.includes('/milestones')) {
+        return new Response(JSON.stringify([{ number: 1, title: 'v0.4.6', state: 'open' }]), { status: 200 })
+      }
+      if (u.includes('labels=release-blocker') || u.includes('milestone=1')) {
+        return new Response(JSON.stringify([
+          { number: 42, title: 'Blocker', state: 'open', labels: [{ name: 'release-blocker' }] },
+        ]), { status: 200 })
+      }
+      if (u.includes('/issues/42/timeline')) {
+        return new Response(JSON.stringify([
+          { event: 'cross-referenced', source: { issue: { number: 555, state: 'closed', pull_request: {} } } },
+        ]), { status: 200 })
+      }
+      if (u.includes('/pulls/555')) {
+        return new Response(JSON.stringify({
+          number: 555,
+          merged: true,
+          merged_at: '2026-12-01T00:00:00Z',
+          merge_commit_sha: revertMergeSha,
+          title: 'Revert "fix: allow empty alt="" (Fixes #42)" (roll back)',
+          body: `This reverts commit ${origSha}.`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+
+    const result = await runReleaseMilestoneCheck({
+      version: '0.4.6',
+      dailyTrain: true,
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      token: 'test-token',
+      fetchImpl: fakeFetch,
+    })
+    assert.equal(result.ok, false, 'revert PR quoting inner-quoted original PR title must NOT exempt blocker #42')
+  })
 })
 
 describe('Windows test shard runner', () => {

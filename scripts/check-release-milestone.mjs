@@ -823,15 +823,9 @@ async function isIssueFixedInDevViaTimeline({
       { token, allowedOrigin, fetchImpl },
     )
     if (!pr?.merged || !pr.merged_at) continue
-    const prText = `${pr.title || ''}\n${pr.body || ''}`
-    const targetSubjects = []
-    if (checkAncestry) {
-      for (const match of prText.matchAll(REVERT_COMMIT_RE)) {
-        const subject = readGitCommitSubject(match[1], cwd)
-        if (subject) targetSubjects.push(subject)
-      }
-    }
-    const closedByBody = extractClosingIssueNumbers(stripRevertBoilerplate(prText, targetSubjects), repo)
+    // Timeline PR titles may quote the original PR title rather than a single referenced
+    // commit subject, so always use fail-closed quote stripping here (no commit-subject guess).
+    const closedByBody = extractClosingIssueNumbers(stripRevertBoilerplate(`${pr.title || ''}\n${pr.body || ''}`), repo)
     if (!closedByBody.has(issueNumber)) continue
     if (checkAncestry) {
       // Must be merged into headRef (e.g. dev), NOT already present on baseRef (main), and NOT
