@@ -48,6 +48,12 @@ export const applyFolderOp = (raw, op) => {
         ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
         : sel
     }
+    if (teamPath !== '') {
+      if (sel.extraDirs.includes(teamPath)) {
+        return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter(entry => entry !== teamPath) }
+      }
+      return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, teamPath] }
+    }
     const extras = sel.extraDirs.includes(sel.workDir) ? sel.extraDirs : [sel.workDir, ...sel.extraDirs]
     return { workDir: '', extraDirs: extras }
   }
@@ -58,9 +64,11 @@ export const applyFolderOp = (raw, op) => {
       return applyFolderOp(sel, { type: 'toggleDefault', teamPath })
     }
     if (path === sel.workDir) {
-      return sel.extraDirs.length > 0
-        ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) }
-        : { workDir: '', extraDirs: [] }
+      if (sel.extraDirs.length === 0) return { workDir: '', extraDirs: [] }
+      const [first, ...rest] = sel.extraDirs
+      return teamPath && first === teamPath
+        ? { workDir: '', extraDirs: rest }
+        : { workDir: first, extraDirs: rest }
     }
     if (sel.extraDirs.includes(path)) {
       return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter(entry => entry !== path) }
@@ -68,15 +76,12 @@ export const applyFolderOp = (raw, op) => {
     return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, path] }
   }
   if (op.type === 'addMany') {
-    let workDir = sel.workDir
+    const workDir = sel.workDir
     const extraDirs = [...sel.extraDirs]
     for (const path of op.paths ?? []) {
       if (!path) continue
       if (teamPath && path === teamPath) {
-        if (workDir !== '') {
-          if (!extraDirs.includes(workDir)) extraDirs.unshift(workDir)
-          workDir = ''
-        }
+        if (workDir !== '' && !extraDirs.includes(teamPath)) extraDirs.push(teamPath)
         continue
       }
       if (path === workDir || extraDirs.includes(path)) continue
@@ -199,6 +204,9 @@ export function FolderMenu({
   const multi = allowMultiple && multiMode
   const fallback = group ? t("Each Bot's own folder") : t('Team workspace')
   const menuUsingDefault = !menuSel.workDir
+  const defaultChecked = multi
+    ? (menuUsingDefault || (Boolean(teamPath) && menuSel.extraDirs.includes(teamPath)))
+    : menuUsingDefault
   const menuExtraCount = menuSel.extraDirs.length
   const totalSelected = 1 + menuExtraCount
   const atLimit = multi && Number.isFinite(maxExtra) && menuExtraCount >= maxExtra
@@ -280,7 +288,8 @@ export function FolderMenu({
       commitSingle('')
       return
     }
-    if (draftRef.current.workDir !== '' && Number.isFinite(maxExtra) && draftRef.current.extraDirs.length >= maxExtra) {
+    const currentlyChecked = !draftRef.current.workDir || (Boolean(teamPath) && draftRef.current.extraDirs.includes(teamPath))
+    if (!currentlyChecked && Number.isFinite(maxExtra) && draftRef.current.extraDirs.length >= maxExtra) {
       setProblem(t('Up to {count} extra folders.', { count: maxExtra }))
       return
     }
@@ -371,7 +380,7 @@ export function FolderMenu({
     }
   }
 
-  const folders = sessionFolders
+  const folders = teamPath ? sessionFolders.filter(folder => folder.path !== teamPath) : sessionFolders
   const parsedDraft = multi ? parsePathLines(typedDraft) : []
   const hasTopItems = !team || folders.length > 0
 
@@ -393,13 +402,13 @@ export function FolderMenu({
       h('div', { className: 'bt-menu-sep', role: 'separator' }))
     : null
 
-  const defaultBlockedByLimit = multi && !menuUsingDefault && atLimit
+  const defaultBlockedByLimit = multi && !defaultChecked && atLimit
   const listView = h('div', { key: 'list', className: 'bt-folder-view' },
     modeBar,
     team ? null : h('button', {
       type: 'button',
       role: multi ? 'menuitemcheckbox' : 'menuitemradio',
-      'aria-checked': menuUsingDefault,
+      'aria-checked': defaultChecked,
       disabled: defaultBlockedByLimit,
       title: defaultBlockedByLimit ? t('Up to {count} extra folders.', { count: maxExtra }) : (group ? undefined : info?.team ?? undefined),
       onClick: toggleDefault,
@@ -407,7 +416,7 @@ export function FolderMenu({
     h('span', { className: 'bt-folder-copy' },
       h('span', { className: 'bt-menu-label' }, fallback),
       !group && info?.team ? h('span', { className: 'bt-folder-path' }, info.team) : null),
-    h(Tick, { on: menuUsingDefault })),
+    h(Tick, { on: defaultChecked })),
     folders.length > 0 ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Folders')) : null,
     folders.map((folder) => {
       if (multi) {

@@ -707,12 +707,9 @@ export function install(rt) {
     return realRoot
   }
 
-  // All valid workspace roots for a session: primary working folder first, followed by
-  // each existing, non-protected extra folder configured on the Bot or group.
-  const resolveWorkspaceRoots = async (sessionId) => {
-    const primaryRoot = await resolveWorkspaceRoot(sessionId)
-    const roots = [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }]
-    const seen = new Set([rootKeyOf(primaryRoot)])
+  const resolveExtraWorkspaceRoots = async (sessionId, seen = new Set()) => {
+    await rt.load()
+    const extras = []
     const { botId, roomId } = resolveSessionScope(sessionId)
     const rawExtras = typeof rt.extraDirsOf === 'function' && (botId !== undefined || roomId !== undefined)
       ? rt.extraDirsOf({ botId, roomId })
@@ -725,16 +722,51 @@ export function install(rt) {
       if (await isProtectedData(realDir)) continue
       if (!(await rt.isFolder(realDir))) continue
       seen.add(key)
-      roots.push({ path: realDir, name: basename(realDir) || realDir, primary: false })
+      extras.push({ path: realDir, name: basename(realDir) || realDir, primary: false })
     }
-    return roots
+    return extras
+  }
+
+  // All valid workspace roots for a session: primary working folder first, followed by
+  // each existing, non-protected extra folder configured on the Bot or group.
+  // When `allowMissingPrimary` is true, a moved/deleted primary folder does not hide
+  // surviving extra folders.
+  const resolveWorkspaceRoots = async (sessionId, { allowMissingPrimary = false } = {}) => {
+    let primaryRoot = null
+    try {
+      primaryRoot = await resolveWorkspaceRoot(sessionId)
+    } catch (error) {
+      if (!allowMissingPrimary || error?.code !== 'bot/not-found') throw error
+    }
+    const roots = primaryRoot !== null
+      ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }]
+      : []
+    const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
+    const extras = await resolveExtraWorkspaceRoots(sessionId, seen)
+    return [...roots, ...extras]
   }
 
   // Resolves the active root for a workspace request: honors an explicit `requestedRoot`
   // only when it belongs to this session's allowed roots, and falls back to the deepest
   // matching root when `targetPath` is an absolute path inside an extra folder.
+  // Surviving extra folders remain reachable by explicit root or absolute path even if
+  // the primary folder was moved or deleted, while unqualified relative requests stay
+  // tied to the primary folder.
   const resolveSelectedRoot = async (sessionId, requestedRoot = '', targetPath = '') => {
-    const roots = await resolveWorkspaceRoots(sessionId)
+    let primaryRoot = null
+    let primaryError = null
+    try {
+      primaryRoot = await resolveWorkspaceRoot(sessionId)
+    } catch (error) {
+      if (error?.code !== 'bot/not-found') throw error
+      primaryError = error
+    }
+    const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
+    const extraRoots = await resolveExtraWorkspaceRoots(sessionId, seen)
+    const roots = primaryRoot !== null
+      ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }, ...extraRoots]
+      : extraRoots
+
     const wanted = typeof requestedRoot === 'string' ? requestedRoot.trim() : ''
     if (wanted !== '') {
       const realWanted = await rt.real(wanted)
@@ -755,7 +787,11 @@ export function install(rt) {
       const containing = byDepth.find(entry => withinRoot(realTarget, entry.path))
       if (containing) return { root: containing.path, roots }
     }
-    return { root: roots[0].path, roots }
+    if (primaryRoot === null) {
+      primaryError.extraRoots = extraRoots
+      throw primaryError
+    }
+    return { root: primaryRoot, roots }
   }
 
   const withinAllowedRoots = (target, allowedRoots) => allowedRoots.some(root => withinRoot(target, root))
@@ -1191,7 +1227,8 @@ export function install(rt) {
       if (name === 'list' && (body.path ?? '') === '' && requestedRoot === '' && error?.code === 'bot/not-found') {
         const fallback = rt.teamFolder() ?? resolve(rt.defaultTeamFolder())
         const fallbackName = basename(fallback) || fallback
-        return { root: fallback, rootName: fallbackName, roots: [{ path: fallback, name: fallbackName, primary: true }], path: '', entries: [], truncated: false, missing: true }
+        const extraRoots = Array.isArray(error.extraRoots) ? error.extraRoots : []
+        return { root: fallback, rootName: fallbackName, roots: [{ path: fallback, name: fallbackName, primary: true }, ...extraRoots], path: '', entries: [], truncated: false, missing: true }
       }
       throw error
     }
@@ -1414,7 +1451,7 @@ export function install(rt) {
     if (requestedRoot !== '') {
       ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, requestedRoot, rawPath))
     } else if (typeof body.expectedRoot === 'string' && body.expectedRoot.trim() !== '') {
-      roots = await resolveWorkspaceRoots(sessionId)
+      roots = await resolveWorkspaceRoots(sessionId, { allowMissingPrimary: true })
       const expected = await rt.real(body.expectedRoot)
       const matched = roots.find(entry => sameRootPath(entry.path, expected))
       if (!matched) {

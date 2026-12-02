@@ -45913,6 +45913,12 @@ var applyFolderOp = (raw, op) => {
     if (sel.workDir === "") {
       return sel.extraDirs.length > 0 ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) } : sel;
     }
+    if (teamPath !== "") {
+      if (sel.extraDirs.includes(teamPath)) {
+        return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter((entry) => entry !== teamPath) };
+      }
+      return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, teamPath] };
+    }
     const extras = sel.extraDirs.includes(sel.workDir) ? sel.extraDirs : [sel.workDir, ...sel.extraDirs];
     return { workDir: "", extraDirs: extras };
   }
@@ -45923,7 +45929,9 @@ var applyFolderOp = (raw, op) => {
       return applyFolderOp(sel, { type: "toggleDefault", teamPath });
     }
     if (path2 === sel.workDir) {
-      return sel.extraDirs.length > 0 ? { workDir: sel.extraDirs[0], extraDirs: sel.extraDirs.slice(1) } : { workDir: "", extraDirs: [] };
+      if (sel.extraDirs.length === 0) return { workDir: "", extraDirs: [] };
+      const [first, ...rest] = sel.extraDirs;
+      return teamPath && first === teamPath ? { workDir: "", extraDirs: rest } : { workDir: first, extraDirs: rest };
     }
     if (sel.extraDirs.includes(path2)) {
       return { workDir: sel.workDir, extraDirs: sel.extraDirs.filter((entry) => entry !== path2) };
@@ -45931,15 +45939,12 @@ var applyFolderOp = (raw, op) => {
     return { workDir: sel.workDir, extraDirs: [...sel.extraDirs, path2] };
   }
   if (op.type === "addMany") {
-    let workDir = sel.workDir;
+    const workDir = sel.workDir;
     const extraDirs = [...sel.extraDirs];
     for (const path2 of op.paths ?? []) {
       if (!path2) continue;
       if (teamPath && path2 === teamPath) {
-        if (workDir !== "") {
-          if (!extraDirs.includes(workDir)) extraDirs.unshift(workDir);
-          workDir = "";
-        }
+        if (workDir !== "" && !extraDirs.includes(teamPath)) extraDirs.push(teamPath);
         continue;
       }
       if (path2 === workDir || extraDirs.includes(path2)) continue;
@@ -46044,6 +46049,7 @@ function FolderMenu({
   const multi = allowMultiple && multiMode;
   const fallback = group ? t("Each Bot's own folder") : t("Team workspace");
   const menuUsingDefault = !menuSel.workDir;
+  const defaultChecked = multi ? menuUsingDefault || Boolean(teamPath) && menuSel.extraDirs.includes(teamPath) : menuUsingDefault;
   const menuExtraCount = menuSel.extraDirs.length;
   const totalSelected = 1 + menuExtraCount;
   const atLimit = multi && Number.isFinite(maxExtra) && menuExtraCount >= maxExtra;
@@ -46117,7 +46123,8 @@ function FolderMenu({
       commitSingle("");
       return;
     }
-    if (draftRef.current.workDir !== "" && Number.isFinite(maxExtra) && draftRef.current.extraDirs.length >= maxExtra) {
+    const currentlyChecked = !draftRef.current.workDir || Boolean(teamPath) && draftRef.current.extraDirs.includes(teamPath);
+    if (!currentlyChecked && Number.isFinite(maxExtra) && draftRef.current.extraDirs.length >= maxExtra) {
       setProblem(t("Up to {count} extra folders.", { count: maxExtra }));
       return;
     }
@@ -46204,7 +46211,7 @@ function FolderMenu({
       commitSingle(path2);
     }
   };
-  const folders = sessionFolders;
+  const folders = teamPath ? sessionFolders.filter((folder) => folder.path !== teamPath) : sessionFolders;
   const parsedDraft = multi ? parsePathLines(typedDraft) : [];
   const hasTopItems = !team || folders.length > 0;
   const modeBar = allowMultiple ? (0, import_react28.createElement)(
@@ -46234,7 +46241,7 @@ function FolderMenu({
     ),
     (0, import_react28.createElement)("div", { className: "bt-menu-sep", role: "separator" })
   ) : null;
-  const defaultBlockedByLimit = multi && !menuUsingDefault && atLimit;
+  const defaultBlockedByLimit = multi && !defaultChecked && atLimit;
   const listView = (0, import_react28.createElement)(
     "div",
     { key: "list", className: "bt-folder-view" },
@@ -46244,7 +46251,7 @@ function FolderMenu({
       {
         type: "button",
         role: multi ? "menuitemcheckbox" : "menuitemradio",
-        "aria-checked": menuUsingDefault,
+        "aria-checked": defaultChecked,
         disabled: defaultBlockedByLimit,
         title: defaultBlockedByLimit ? t("Up to {count} extra folders.", { count: maxExtra }) : group ? void 0 : info?.team ?? void 0,
         onClick: toggleDefault
@@ -46255,7 +46262,7 @@ function FolderMenu({
         (0, import_react28.createElement)("span", { className: "bt-menu-label" }, fallback),
         !group && info?.team ? (0, import_react28.createElement)("span", { className: "bt-folder-path" }, info.team) : null
       ),
-      (0, import_react28.createElement)(Tick, { on: menuUsingDefault })
+      (0, import_react28.createElement)(Tick, { on: defaultChecked })
     ),
     folders.length > 0 ? (0, import_react28.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Folders")) : null,
     folders.map((folder) => {

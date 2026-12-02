@@ -4006,3 +4006,96 @@ test('FileTree paginates large folders with Load more and forwards includeHidden
     view.unmount()
   }
 })
+
+test('openFile does not reuse an extra-project preview tab for unqualified relative chat links, and dir reads reveal with full root path', async () => {
+  const calls = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'state') {
+      return {
+        revision: 1,
+        modelsKey: 'm1',
+        mainBotId: 'b1',
+        bots: [{ id: 'b1', name: 'Alpha', workDir: '/proj-a', extraDirs: ['/proj-b'], sessions: ['b1'] }],
+        rooms: [],
+        agents: [],
+        sideChats: {},
+      }
+    }
+    if (endpoint === 'workspace-read') {
+      if (body.path === '/proj-b/docs') {
+        return { kind: 'dir', root: '/proj-b', path: 'docs' }
+      }
+      return { kind: 'markdown', name: 'README.md', path: body.path, root: body.root ?? '/proj-a', size: 12, text: '# Hello' }
+    }
+    if (endpoint === 'workspace-list') {
+      const root = body.root || '/proj-a'
+      return {
+        root,
+        rootName: root === '/proj-b' ? 'proj-b' : 'proj-a',
+        roots: [
+          { path: '/proj-a', name: 'proj-a', primary: true },
+          { path: '/proj-b', name: 'proj-b', primary: false },
+        ],
+        path: body.path ?? '',
+        entries: [],
+        truncated: false,
+      }
+    }
+    if (endpoint === 'workspace-watch') return { watchId: 'w-1', root: body.root || '/proj-a', recursive: true, mode: 'recursive' }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    return {}
+  }
+
+  const team = createTeam()
+  await team.actions.refreshLocale()
+  team.actions.openSession('b1')
+
+  const probe = mount(() => ({
+    type: 'probe',
+    props: team.hooks.useUi(s => ({ rightPanel: s.rightPanel })),
+  }), {})
+  try {
+    // 1. Open an extra-project preview tab, then click an unqualified relative chat link with the same basename.
+    team.actions.openFile({ path: 'README.md', root: '/proj-b', sessionId: 'b1' })
+    const snap1 = probe.render().props.rightPanel
+    const extraTabId = snap1.tab
+    assert.equal(snap1.previews[extraTabId].root, '/proj-b')
+
+    team.actions.openFile({ path: 'README.md', sessionId: 'b1' })
+    const snap2 = probe.render().props.rightPanel
+    const primaryTabId = snap2.tab
+    assert.notEqual(primaryTabId, extraTabId, 'relative chat link opens a separate tab instead of reusing extra-project tab')
+    assert.equal(snap2.previews[primaryTabId].root, null, 'relative chat link keeps root null so host resolves primary project')
+  } finally {
+    probe.unmount()
+  }
+
+  // 2. When workspace-read resolves an extra-project directory, revealFolder receives the rooted path `/proj-b/docs`.
+  const revealed = []
+  const closed = []
+  const dirTeam = {
+    feed: { on: () => () => {} },
+    actions: {
+      revealFolder: (arg) => revealed.push(arg),
+      closeWorkspaceTab: (id) => closed.push(id),
+    },
+    useRoster: selector => selector({ bots: [], byId: {}, rooms: [], roomsById: {} }),
+  }
+  const panelState = {
+    tab: 'preview:dir-1',
+    tabs: ['preview:dir-1'],
+    previews: { 'preview:dir-1': { id: 'preview:dir-1', path: '/proj-b/docs', root: null, sessionId: 'b1' } },
+  }
+  const view = mount(RightPanel, { sessionId: 'b1', panel: panelState, team: dirTeam })
+  try {
+    view.render()
+    await tick()
+    view.render()
+    await tick()
+    assert.deepEqual(plain(revealed), [{ path: '/proj-b/docs', sessionId: 'b1' }], 'dir reveal preserves extra project root')
+    assert.deepEqual(plain(closed), ['preview:dir-1'])
+  } finally {
+    view.unmount()
+  }
+})

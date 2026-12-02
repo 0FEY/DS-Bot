@@ -1932,5 +1932,33 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
     assert.equal(badLinkedIpc?.error?.code, 'bot/refused')
   } catch { /* Windows without symlink privilege */ }
 
+  // 8. If the primary folder is removed/moved, surviving extra folders remain discoverable and reachable.
+  rmSync(realPrimary, { recursive: true, force: true })
+  const missingPrimaryList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
+  assert.equal(missingPrimaryList.missing, true)
+  assert.equal(missingPrimaryList.roots.some(r => r.path === realExtra && r.primary === false), true, 'missing primary fallback still exposes surviving extra folders')
+
+  const survivingExtraList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', root: realExtra })
+  assert.equal(survivingExtraList.root, realExtra)
+  assert.equal(survivingExtraList.entries.some(e => e.name === 'docs' && e.kind === 'dir'), true)
+
+  const survivingExtraRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'docs/guide.md', root: realExtra })
+  assert.equal(survivingExtraRead.kind, 'markdown')
+  assert.equal(survivingExtraRead.root, realExtra)
+
+  const survivingAbsRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: join(realExtra, 'docs', 'guide.md') })
+  assert.equal(survivingAbsRead.kind, 'markdown')
+  assert.equal(survivingAbsRead.root, realExtra)
+
+  const survivingIpc = await ask({ sessionId: 'b1', path: 'docs/guide.md', expectedRoot: realExtra })
+  assert.equal(survivingIpc?.result?.root, realExtra)
+  assert.ok(survivingIpc?.result?.target?.endsWith(join('docs', 'guide.md')))
+
+  await assert.rejects(
+    () => rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'src/app.js' }),
+    err => err?.code === 'bot/not-found',
+    'unqualified relative requests still report primary folder missing',
+  )
+
   await rt.terminalDispose()
 })

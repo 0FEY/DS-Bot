@@ -1868,7 +1868,10 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       .then((res) => {
         if (fileReqsRef.current.get(entry.id) !== reqId) return
         if (res?.kind === 'dir') {
-          actions.revealFolder?.({ path: res.path ?? entry.path, sessionId: effectiveSessionId })
+          const revealPath = res.root
+            ? (res.path ? `${res.root.replace(/[\\/]+$/, '')}/${res.path}` : res.root)
+            : (res.path ?? entry.path)
+          actions.revealFolder?.({ path: revealPath, sessionId: effectiveSessionId })
           actions.closeWorkspaceTab?.(entry.id)
           return
         }
