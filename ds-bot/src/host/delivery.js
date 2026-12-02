@@ -14,13 +14,16 @@ export function install(rt) {
   const { ctx, state } = rt
 
   const resolveAgent = async (sessionId) => {
-    if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
-      throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
+    try {
+      const agent = await rt.resolveAgent(sessionId)
+      rt.clearCorruptSession?.(sessionId)
+      return agent
+    } catch (error) {
+      if (rt.isCorruptSessionError?.(error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, error)
+      }
+      throw error
     }
-    const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
-    rt.hideBotUnusedTools?.(resolved.agent)
-    return resolved.agent
   }
 
   const headerFor = (role, fromName, roomName, audience, note, deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, abandonedReason, asker, workRef } = {}) => {
@@ -419,23 +422,27 @@ export function install(rt) {
           })
           enqueued = true
         } else {
-          await rt.ensureCapabilities?.(targetSessionId)
-          const agent = await resolveAgent(targetSessionId)
-          if (typeof agent.appendNote === 'function') {
-            agent.appendNote(message, { idempotencyKey: idemKey })
-            await ctx.sessions.flush(agent.session)
-            enqueued = true
-          }
+          await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
+            await rt.ensureCapabilities?.(targetSessionId)
+            const agent = await resolveAgent(targetSessionId)
+            if (typeof agent.appendNote === 'function') {
+              agent.appendNote(message, { idempotencyKey: idemKey })
+              await ctx.sessions.flush(agent.session)
+              enqueued = true
+            }
+          })
         }
       } else {
-        await rt.ensureCapabilities?.(targetSessionId)
-        const agent = await resolveAgent(targetSessionId)
-        if (shouldEnqueue?.() === false) return exchangeId
-        if (steer) agent.steer(message, { idempotencyKey: idemKey })
-        else agent.followup(message, { idempotencyKey: idemKey })
-        enqueued = true
-        rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
-        await ctx.sessions.flush(agent.session)
+        await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
+          await rt.ensureCapabilities?.(targetSessionId)
+          const agent = await resolveAgent(targetSessionId)
+          if (shouldEnqueue?.() === false) return exchangeId
+          if (steer) agent.steer(message, { idempotencyKey: idemKey })
+          else agent.followup(message, { idempotencyKey: idemKey })
+          enqueued = true
+          rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
+          await ctx.sessions.flush(agent.session)
+        })
       }
     } catch (error) {
       if (error !== null && typeof error === 'object' && error.delivered === undefined) {
@@ -532,7 +539,6 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    resolveAgent,
     deliver,
     dropBotLedgers,
     migrateLegacyExchanges,

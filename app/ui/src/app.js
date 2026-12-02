@@ -25,6 +25,7 @@ import { paintMode } from './mode.js'
 import { Chat } from './chat.js'
 import { AgentEmptyHero, ClassicHeader, ClassicSidebar } from './classic-sidebar.js'
 import { useDshSettingsBridge } from './engine-settings-bridge.js'
+import { ChatErrorBoundary } from './error-boundary.js'
 import { getAppLocale } from './locale.js'
 import { pluginRuntime, usePluginPage } from './plugin-runtime.js'
 import { WorkspacePaneBody, buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel.js'
@@ -301,6 +302,7 @@ export function App() {
     surfaceMode,
     localeVersion,
     onRestoredSession: () => actions.refreshClassicSessions?.(),
+    onOpenClassicSession: actions.openAgentSession,
     onStartPresetCreator: () => actions.startPresetCreator?.(),
   })
   const isNarrow = useNarrowViewport()
@@ -881,23 +883,26 @@ export function App() {
       type: 'button', className: 'dsb-mobile-menu', 'aria-label': t('Expand sidebar'), 'aria-expanded': false,
       onClick: openDrawer,
     }, h(SidebarIcon)) : null,
-    sidebarPanel ? h(SidebarMainPanel, { entry: sidebarPanel, onClose: closeSidebarPanel }) : null,
+    sidebarPanel ? h(ChatErrorBoundary, { name: 'sidebar-panel', resetKey: sidebarPanel.key, variant: 'pane', actions },
+      h(SidebarMainPanel, { entry: sidebarPanel, onClose: closeSidebarPanel })) : null,
     h('div', { className: 'dsb-conversation-seat', hidden: sidebarPanelOpen },
     shown ? h(Fragment, { key: chatKey },
       h('div', { className: shownAgent ? 'dsb-head dsb-head-classic' : 'dsb-head' },
-        shownAgent
-          ? h(ClassicHeader, {
-            sessionId: shown,
-            agent: shownAgent,
-            useSessions: hooks.useSessions,
-            useSessionStatus: hooks.useSessionStatus,
-            useUi: hooks.useUi,
-            actions,
-            readOnly,
-            sidebarWide: isNarrow ? drawerOpen : !classicHidden,
-          })
-          : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent })),
-      h(Chat, { key: chatKey, sessionId: shown, team, classic: Boolean(shownAgent), onViewingSubagentChange: setViewingSubagent }))
+        h(ChatErrorBoundary, { name: 'header', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'compact', actions },
+          shownAgent
+            ? h(ClassicHeader, {
+              sessionId: shown,
+              agent: shownAgent,
+              useSessions: hooks.useSessions,
+              useSessionStatus: hooks.useSessionStatus,
+              useUi: hooks.useUi,
+              actions,
+              readOnly,
+              sidebarWide: isNarrow ? drawerOpen : !classicHidden,
+            })
+            : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent }))),
+      h(ChatErrorBoundary, { name: 'chat', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'pane', actions },
+        h(Chat, { key: chatKey, sessionId: shown, team, classic: Boolean(shownAgent), onViewingSubagentChange: setViewingSubagent })))
       : (inClassicMode
         ? h('div', { className: 'dsb-classic-none' }, h(AgentEmptyHero, { actions, readOnly, noSession: true }))
         : (rosterReady ? h('div', { className: 'bt-empty' }, t('Setting up your Main Bot…')) : null)))),
