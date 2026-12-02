@@ -9,6 +9,7 @@ import { replaceFile } from '../files.js'
 import { viewCardText } from '../parts.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { isSilentTurnText, REPLY_KIND, SOURCE_KIND } from '../constants.js'
+import { isContextOnlySource } from '../context-messages.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
 import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
 import { resolveOutboundFile } from './outbound-files.js'
@@ -2894,9 +2895,9 @@ export function install(rt) {
       if (typeof source?.rpcId === 'string' && consumedRequests.has(source.rpcId)) return
       const savedRequest = weixinRequestOf(source, session.id)
       if (savedRequest?.entry.consumedOn !== undefined) return
-      // Pure context notices (foreground handoff, silent Bot notes/cancellations/stops)
-      // never touch pendingReset or drop/mix the IM origin for this turn.
-      if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped')) {
+      // Host-injected context (memory recall, time context, silent Bot notes/cancellations/
+      // stops) and foreground handoffs never touch pendingReset or drop/mix the IM origin.
+      if (isContextOnlySource(source) || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')) {
         // intentionally ignored
       } else {
         const imOrigin = source?.imOrigin
