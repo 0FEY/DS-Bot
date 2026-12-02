@@ -2,6 +2,7 @@ import { createElement as h, Fragment, useEffect, useState } from 'react'
 import { FishLogo } from './dsh-primitives.js'
 import { isMainOf } from './sources.js'
 import { currentPart, stripHeader } from './text.js'
+import { activityTime } from '../shared/conversation-order.js'
 import { PlusIcon, SearchIcon, PeopleIcon, CloseIcon, GearIcon, FolderIcon, GlobeIcon, KeyboardIcon, SwitchIcon, UnreadIcon } from './icons.js'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { sessionEventMessageId } from './message-jump.js'
@@ -69,11 +70,37 @@ export function CommandPalette({ start, token, roster, actions, useSessions }) {
     })),
   ]
   if (people.length) sections.push([t('Bots'), people])
-  const agents = (roster.agents ?? []).filter(() => matchesName('DSH Agent')).map(agent => ({
-    key: agent.id, avatar: h('span', { className: 'bt-palette-agent' }, h(FishLogo, { size: 18 })), title: 'DSH Agent',
-    subtitle: t('Plain dsh session'),
-    run: () => actions.openAgent(agent.id),
-  }))
+  const classicSessionRows = useSessions((list) => {
+    const out = []
+    for (const agent of roster.agents ?? []) {
+      const sids = Array.isArray(agent.sessions) ? agent.sessions : []
+      for (let order = 0; order < sids.length; order += 1) {
+        const sid = sids[order]
+        const row = list.byId?.[sid]
+        const blank = row?.blank === true
+        const title = !blank && (row?.displayTitle || row?.title) ? (row.displayTitle || row.title) : t('New session')
+        out.push({ id: sid, agentId: agent.id, title, at: activityTime(row?.updatedAt), order })
+      }
+    }
+    out.sort((a, b) => (b.at - a.at) || (b.order - a.order))
+    return JSON.stringify(out)
+  })
+  const classicItems = JSON.parse(classicSessionRows)
+  const agents = classicItems.length > 0
+    ? classicItems
+      .filter(entry => matchesName(entry.title, 'DSH Agent'))
+      .map(entry => ({
+        key: `agent-session:${entry.id}`,
+        avatar: h('span', { className: 'bt-palette-agent' }, h(FishLogo, { size: 18 })),
+        title: entry.title,
+        subtitle: 'DSH Agent',
+        run: () => (typeof actions.openAgentSession === 'function' ? actions.openAgentSession(entry.id) : actions.openAgent(entry.agentId)),
+      }))
+    : (roster.agents ?? []).filter(() => matchesName('DSH Agent')).map(agent => ({
+        key: agent.id, avatar: h('span', { className: 'bt-palette-agent' }, h(FishLogo, { size: 18 })), title: 'DSH Agent',
+        subtitle: t('Plain dsh session'),
+        run: () => actions.openAgent(agent.id),
+      }))
   if (agents.length) sections.push(['DSH Agent', agents])
   const messages = JSON.parse(found).map(([id, turn, snippet, synthetic, role, messageId]) => {
     const bot = roster.byId[id]
@@ -99,6 +126,7 @@ export function CommandPalette({ start, token, roster, actions, useSessions }) {
     return null
   })
   const activeBotId = (activeSessionId && roster.byId?.[activeSessionId]?.id) || roster.mainBotId || roster.bots?.[0]?.id || null
+  const browserTargetId = inAgentMode ? 'classic' : activeBotId
   const canToggleBrowser = roster.browser !== false && (typeof actions.toggleBrowser === 'function' || typeof actions.openBrowser === 'function')
   const commands = [
     {
@@ -124,13 +152,13 @@ export function CommandPalette({ start, token, roster, actions, useSessions }) {
         run: () => actions.setSurface(inAgentMode ? 'bot' : 'agent'),
       }
       : null,
-    !inAgentMode && canToggleBrowser && activeBotId
+    canToggleBrowser && browserTargetId
       ? {
         key: 'cmd:browser',
         icon: h(GlobeIcon),
         title: t('Toggle Bot browser'),
         shortcut: 'browser',
-        run: () => (typeof actions.toggleBrowser === 'function' ? actions.toggleBrowser(activeBotId) : actions.openBrowser(activeBotId)),
+        run: () => (typeof actions.toggleBrowser === 'function' ? actions.toggleBrowser(browserTargetId) : actions.openBrowser(browserTargetId)),
       }
       : null,
     typeof actions.saveSection === 'function'

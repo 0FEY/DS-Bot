@@ -3413,7 +3413,31 @@ var init_zh = __esm({
       "Enter letters, numbers, and underscores only": "只能输入字母、数字和下划线",
       "Saved but currently unavailable": "已保存但当前不可用",
       "Currently unavailable": "当前不可用",
-      "Settings changed elsewhere. Discard your changes and try again.": "设置已在别处更改。请放弃当前修改后重试。"
+      "Settings changed elsewhere. Discard your changes and try again.": "设置已在别处更改。请放弃当前修改后重试。",
+      "Fit to width": "适应宽度",
+      "Interactive mode enabled: local scripts run in an isolated sandbox": "已启用交互模式：本地脚本在隔离沙箱中运行",
+      "Disable interactive scripts": "关闭交互脚本",
+      "Enable interactive scripts": "启用交互脚本",
+      Interactive: "交互",
+      "Open in browser": "在浏览器中打开",
+      "Showing {loaded} of {total}": "已显示 {loaded} / {total}",
+      "Mention in chat": "在对话中提及",
+      "Collapse all": "全部折叠",
+      "Use .gitignore": "遵循 .gitignore",
+      "Respecting .gitignore (click to include ignored files)": "正在遵循 .gitignore（点击以包含被忽略的文件）",
+      "Including .gitignore files (click to hide)": "正在包含 .gitignore 文件（点击以隐藏）",
+      "Terminal connection interrupted": "终端连接已中断",
+      "Tab actions": "标签页操作",
+      "Close Others": "关闭其他标签页",
+      "Close to Right": "关闭右侧标签页",
+      "Open in system browser": "在系统浏览器中打开",
+      "Fork session": "分支会话",
+      "Hide hidden files": "隐藏隐藏文件",
+      "Show hidden files": "显示隐藏文件",
+      "Hide hidden": "隐藏项",
+      "New folder": "新建文件夹",
+      Path: "路径",
+      "New folder name": "新文件夹名称"
     };
     Object.assign(ZH, HOST_ZH);
   }
@@ -6697,6 +6721,30 @@ var init_ja = __esm({
       "Saved but currently unavailable": "保存済み（現在利用不可）",
       "Currently unavailable": "現在利用不可",
       "Settings changed elsewhere. Discard your changes and try again.": "別の場所で設定が変更されました。変更を破棄して再試行してください。",
+      "Fit to width": "幅に合わせる",
+      "Interactive mode enabled: local scripts run in an isolated sandbox": "インタラクティブモードが有効です：ローカルスクリプトは隔離されたサンドボックスで実行されます",
+      "Disable interactive scripts": "インタラクティブスクリプトを無効化",
+      "Enable interactive scripts": "インタラクティブスクリプトを有効化",
+      "Interactive": "インタラクティブ",
+      "Open in browser": "ブラウザで開く",
+      "Showing {loaded} of {total}": "{total} 中 {loaded} を表示",
+      "Mention in chat": "チャットでメンション",
+      "Collapse all": "すべて折りたたむ",
+      "Use .gitignore": ".gitignore を適用",
+      "Respecting .gitignore (click to include ignored files)": ".gitignore を適用中（クリックして無視されたファイルを含める）",
+      "Including .gitignore files (click to hide)": ".gitignore ファイルを表示中（クリックして非表示）",
+      "Terminal connection interrupted": "ターミナル接続が中断されました",
+      "Tab actions": "タブ操作",
+      "Close Others": "他のタブを閉じる",
+      "Close to Right": "右側のタブを閉じる",
+      "Open in system browser": "システムブラウザで開く",
+      "Fork session": "セッションをフォーク",
+      "Hide hidden files": "隠しファイルを非表示",
+      "Show hidden files": "隠しファイルを表示",
+      "Hide hidden": "隠しを非表示",
+      "New folder": "新しいフォルダー",
+      "Path": "パス",
+      "New folder name": "新しいフォルダー名",
       "Network": "ネットワーク",
       "Proxy": "プロキシ",
       "No proxy": "直接接続",
@@ -10697,6 +10745,30 @@ var init_ko = __esm({
       "Saved but currently unavailable": "저장되었으나 현재 사용 불가",
       "Currently unavailable": "현재 사용 불가",
       "Settings changed elsewhere. Discard your changes and try again.": "다른 곳에서 설정이 변경되었습니다. 변경사항을 취소하고 다시 시도하세요.",
+      "Fit to width": "너비에 맞추기",
+      "Interactive mode enabled: local scripts run in an isolated sandbox": "인터랙티브 모드 사용 중: 로컬 스크립트가 격리된 샌드박스에서 실행됩니다",
+      "Disable interactive scripts": "인터랙티브 스크립트 끄기",
+      "Enable interactive scripts": "인터랙티브 스크립트 켜기",
+      "Interactive": "인터랙티브",
+      "Open in browser": "브라우저에서 열기",
+      "Showing {loaded} of {total}": "{total} 중 {loaded} 표시 중",
+      "Mention in chat": "채팅에서 멘션",
+      "Collapse all": "모두 접기",
+      "Use .gitignore": ".gitignore 적용",
+      "Respecting .gitignore (click to include ignored files)": ".gitignore 적용 중 (클릭하여 무시된 파일 포함)",
+      "Including .gitignore files (click to hide)": ".gitignore 파일 포함 중 (클릭하여 숨기기)",
+      "Terminal connection interrupted": "터미널 연결이 중단되었습니다",
+      "Tab actions": "탭 작업",
+      "Close Others": "다른 탭 닫기",
+      "Close to Right": "오른쪽 탭 닫기",
+      "Open in system browser": "시스템 브라우저에서 열기",
+      "Fork session": "세션 분기",
+      "Hide hidden files": "숨김 파일 숨기기",
+      "Show hidden files": "숨김 파일 표시",
+      "Hide hidden": "숨김 감추기",
+      "New folder": "새 폴더",
+      "Path": "경로",
+      "New folder name": "새 폴더 이름",
       "Network": "네트워크",
       "Proxy": "프록시",
       "No proxy": "직접 연결",
@@ -14698,6 +14770,30 @@ var init_es = __esm({
       "Saved but currently unavailable": "Guardados pero no disponibles actualmente",
       "Currently unavailable": "No disponible actualmente",
       "Settings changed elsewhere. Discard your changes and try again.": "Los ajustes cambiaron en otro lugar. Descarta tus cambios e inténtalo de nuevo.",
+      "Fit to width": "Ajustar al ancho",
+      "Interactive mode enabled: local scripts run in an isolated sandbox": "Modo interactivo activado: los scripts locales se ejecutan en un entorno aislado",
+      "Disable interactive scripts": "Desactivar scripts interactivos",
+      "Enable interactive scripts": "Activar scripts interactivos",
+      "Interactive": "Interactivo",
+      "Open in browser": "Abrir en el navegador",
+      "Showing {loaded} of {total}": "Mostrando {loaded} de {total}",
+      "Mention in chat": "Mencionar en el chat",
+      "Collapse all": "Contraer todo",
+      "Use .gitignore": "Usar .gitignore",
+      "Respecting .gitignore (click to include ignored files)": "Respetando .gitignore (haz clic para incluir archivos ignorados)",
+      "Including .gitignore files (click to hide)": "Incluyendo archivos de .gitignore (haz clic para ocultar)",
+      "Terminal connection interrupted": "Conexión de terminal interrumpida",
+      "Tab actions": "Acciones de pestaña",
+      "Close Others": "Cerrar otras",
+      "Close to Right": "Cerrar a la derecha",
+      "Open in system browser": "Abrir en el navegador del sistema",
+      "Fork session": "Bifurcar sesión",
+      "Hide hidden files": "Ocultar archivos ocultos",
+      "Show hidden files": "Mostrar archivos ocultos",
+      "Hide hidden": "Ocultar ocultos",
+      "New folder": "Nueva carpeta",
+      "Path": "Ruta",
+      "New folder name": "Nombre de la nueva carpeta",
       "Network": "Red",
       "Proxy": "Proxy",
       "No proxy": "Sin proxy",
@@ -18655,6 +18751,30 @@ var init_fr = __esm({
       "Saved but currently unavailable": "Enregistré mais actuellement indisponible",
       "Currently unavailable": "Actuellement indisponible",
       "Settings changed elsewhere. Discard your changes and try again.": "Les paramètres ont été modifiés ailleurs. Abandonnez vos modifications et réessayez.",
+      "Fit to width": "Ajuster à la largeur",
+      "Interactive mode enabled: local scripts run in an isolated sandbox": "Mode interactif activé : les scripts locaux s’exécutent dans un bac à sable isolé",
+      "Disable interactive scripts": "Désactiver les scripts interactifs",
+      "Enable interactive scripts": "Activer les scripts interactifs",
+      "Interactive": "Interactif",
+      "Open in browser": "Ouvrir dans le navigateur",
+      "Showing {loaded} of {total}": "Affichage de {loaded} sur {total}",
+      "Mention in chat": "Mentionner dans le chat",
+      "Collapse all": "Tout réduire",
+      "Use .gitignore": "Utiliser .gitignore",
+      "Respecting .gitignore (click to include ignored files)": "Respect de .gitignore (cliquer pour inclure les fichiers ignorés)",
+      "Including .gitignore files (click to hide)": "Inclusion des fichiers .gitignore (cliquer pour masquer)",
+      "Terminal connection interrupted": "Connexion au terminal interrompue",
+      "Tab actions": "Actions d’onglet",
+      "Close Others": "Fermer les autres",
+      "Close to Right": "Fermer à droite",
+      "Open in system browser": "Ouvrir dans le navigateur système",
+      "Fork session": "Dupliquer la session",
+      "Hide hidden files": "Masquer les fichiers cachés",
+      "Show hidden files": "Afficher les fichiers cachés",
+      "Hide hidden": "Masquer cachés",
+      "New folder": "Nouveau dossier",
+      "Path": "Chemin",
+      "New folder name": "Nom du nouveau dossier",
       "Network": "Réseau",
       "Proxy": "Proxy",
       "No proxy": "Sans proxy",
@@ -22655,6 +22775,30 @@ var init_de = __esm({
       "Saved but currently unavailable": "Gespeichert, aber derzeit nicht verfügbar",
       "Currently unavailable": "Derzeit nicht verfügbar",
       "Settings changed elsewhere. Discard your changes and try again.": "Die Einstellungen wurden an anderer Stelle geändert. Verwirf deine Änderungen und versuche es erneut.",
+      "Fit to width": "An Breite anpassen",
+      "Interactive mode enabled: local scripts run in an isolated sandbox": "Interaktiver Modus aktiv: Lokale Skripte laufen in einer isolierten Sandbox",
+      "Disable interactive scripts": "Interaktive Skripte deaktivieren",
+      "Enable interactive scripts": "Interaktive Skripte aktivieren",
+      "Interactive": "Interaktiv",
+      "Open in browser": "Im Browser öffnen",
+      "Showing {loaded} of {total}": "{loaded} von {total} angezeigt",
+      "Mention in chat": "Im Chat erwähnen",
+      "Collapse all": "Alle einklappen",
+      "Use .gitignore": ".gitignore verwenden",
+      "Respecting .gitignore (click to include ignored files)": ".gitignore wird beachtet (klicken, um ignorierte Dateien einzuschließen)",
+      "Including .gitignore files (click to hide)": ".gitignore-Dateien eingeschlossen (klicken, um auszublenden)",
+      "Terminal connection interrupted": "Terminalverbindung unterbrochen",
+      "Tab actions": "Tab-Aktionen",
+      "Close Others": "Andere schließen",
+      "Close to Right": "Rechts davon schließen",
+      "Open in system browser": "Im Systembrowser öffnen",
+      "Fork session": "Sitzung abzweigen",
+      "Hide hidden files": "Versteckte Dateien ausblenden",
+      "Show hidden files": "Versteckte Dateien anzeigen",
+      "Hide hidden": "Versteckte ausblenden",
+      "New folder": "Neuer Ordner",
+      "Path": "Pfad",
+      "New folder name": "Name des neuen Ordners",
       "Network": "Netzwerk",
       "Proxy": "Proxy",
       "No proxy": "Kein Proxy",
@@ -32333,7 +32477,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     newPart: (botId, sessionId) => after(call2("new-part", { botId, ...sessionId ? { sessionId } : {} })),
     folders: () => call2("folders"),
     folderPick: () => call2("folder-pick"),
-    folderList: (path2) => call2("folder-list", { path: path2 ?? "" }),
+    folderList: (path2, options) => call2("folder-list", { path: path2 ?? "", ...options?.includeHidden ? { includeHidden: true } : {} }),
+    folderMkdir: (path2, name) => call2("folder-mkdir", { path: path2 ?? "", name: name ?? "" }),
     setTeamWorkspace: (path2) => after(call2("team-workspace", { path: path2 })),
     deleteBot: (id) => after(call2("delete-bot", { id })),
     releasePrivate: (id) => after(call2("private-release", { id })),
@@ -45991,6 +46136,10 @@ function FolderMenu({
   const [view, setView] = (0, import_react28.useState)("list");
   const [typedDraft, setTypedDraft] = (0, import_react28.useState)("");
   const [listing, setListing] = (0, import_react28.useState)(null);
+  const [showHidden, setShowHidden] = (0, import_react28.useState)(false);
+  const [creatingFolder, setCreatingFolder] = (0, import_react28.useState)(false);
+  const [newFolderName, setNewFolderName] = (0, import_react28.useState)("");
+  const [creatingBusy, setCreatingBusy] = (0, import_react28.useState)(false);
   const [problem, setProblem] = (0, import_react28.useState)("");
   const [multiMode, setMultiMode] = (0, import_react28.useState)(allowMultiple && committedSel.extraDirs.length > 0);
   const [draftSel, setDraftSel] = (0, import_react28.useState)(committedSel);
@@ -46155,14 +46304,40 @@ function FolderMenu({
     commitStaged();
     close();
   };
-  const browse = (path2) => {
+  const isLocalElectron = typeof window !== "undefined" && Boolean(window.dsBotApp);
+  const browse = (path2, hiddenOverride) => {
+    const nextHidden = hiddenOverride !== void 0 ? hiddenOverride : showHidden;
     setProblem("");
-    void Promise.resolve(actions.folderList(path2)).then((next) => {
+    setCreatingFolder(false);
+    setNewFolderName("");
+    void Promise.resolve(actions.folderList(path2, nextHidden ? { includeHidden: true } : void 0)).then((next) => {
       setListing(next);
       setView("browse");
     }).catch((failure) => setProblem(failure?.message ?? String(failure)));
   };
+  const createFolder = () => {
+    const name = newFolderName.trim();
+    if (!name || !listing?.path || creatingBusy || typeof actions?.folderMkdir !== "function") return;
+    setProblem("");
+    setCreatingBusy(true);
+    void Promise.resolve(actions.folderMkdir(listing.path, name)).then(
+      (res) => {
+        setCreatingBusy(false);
+        setCreatingFolder(false);
+        setNewFolderName("");
+        browse(res?.path || listing.path);
+      },
+      (failure) => {
+        setCreatingBusy(false);
+        setProblem(failure?.message ?? String(failure));
+      }
+    );
+  };
   const pickNative = () => {
+    if (!isLocalElectron && typeof actions?.folderList === "function") {
+      browse(menuSel.workDir || (teamPath || void 0));
+      return;
+    }
     const base = draftRef.current;
     const initial = initialRef.current;
     const tp = teamPath;
@@ -46297,8 +46472,8 @@ function FolderMenu({
       );
     }),
     hasTopItems ? (0, import_react28.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
-    info?.picker === "native" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", disabled: atLimit, onClick: pickNative }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Choose a folder…"))) : null,
-    info?.picker === "browse" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", onClick: () => browse(menuSel.workDir || (teamPath || void 0)) }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Browse folders…"))) : null,
+    info?.picker === "native" && isLocalElectron ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", disabled: atLimit, onClick: pickNative }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Choose a folder…"))) : null,
+    info?.picker === "browse" || !isLocalElectron && typeof actions?.folderList === "function" || info?.picker !== "native" && typeof actions?.folderList === "function" ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", onClick: () => browse(menuSel.workDir || (teamPath || void 0)) }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Browse folders…"))) : null,
     (0, import_react28.createElement)("button", { type: "button", role: "menuitem", disabled: atLimit, onClick: () => {
       setProblem("");
       setTypedDraft(multi ? "" : menuSel.workDir || "");
@@ -46351,17 +46526,100 @@ function FolderMenu({
     }, multi ? parsedDraft.length > 1 ? t("Add {count} folders", { count: parsedDraft.length }) : t("Add folder") : t("Use this folder"))
   );
   const parent = listing?.crumbs?.length > 1 ? listing.crumbs.at(-2) : void 0;
-  const inside = listing?.entries?.filter((entry) => !entry.hidden) ?? [];
+  const inside = showHidden ? listing?.entries ?? [] : listing?.entries?.filter((entry) => !entry.hidden) ?? [];
   const currentIsPicked = Boolean(listing?.path && isPathChecked(listing.path));
   const currentBlockedByLimit = !currentIsPicked && atLimit;
+  const crumbs = Array.isArray(listing?.crumbs) ? listing.crumbs : [];
+  const canMkdir = typeof actions?.folderMkdir === "function";
   const browseView = listing ? (0, import_react28.createElement)(
     "div",
     { key: `browse:${listing.path}`, className: "bt-folder-view" },
-    (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-back", onClick: () => {
-      setProblem("");
-      setView("list");
-    } }, (0, import_react28.createElement)(ChevronLeftIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Back"))),
-    (0, import_react28.createElement)("div", { className: "bt-folder-path bt-folder-here" }, listing.path),
+    (0, import_react28.createElement)(
+      "div",
+      { className: "bt-folder-browse-head" },
+      (0, import_react28.createElement)("button", { type: "button", className: "bt-folder-back", onClick: () => {
+        setProblem("");
+        setCreatingFolder(false);
+        setView("list");
+      } }, (0, import_react28.createElement)(ChevronLeftIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Back"))),
+      (0, import_react28.createElement)(
+        "div",
+        { className: "bt-folder-browse-tools" },
+        (0, import_react28.createElement)("button", {
+          type: "button",
+          className: "bt-folder-tool-btn",
+          "aria-pressed": showHidden,
+          title: showHidden ? t("Hide hidden files") : t("Show hidden files"),
+          onClick: () => {
+            const next = !showHidden;
+            setShowHidden(next);
+            browse(listing.path, next);
+          }
+        }, showHidden ? t("Hide hidden") : t("Show hidden")),
+        canMkdir ? (0, import_react28.createElement)("button", {
+          type: "button",
+          className: "bt-folder-tool-btn",
+          "aria-expanded": creatingFolder,
+          title: t("New folder"),
+          onClick: () => {
+            setProblem("");
+            setNewFolderName("");
+            setCreatingFolder((v) => !v);
+          }
+        }, (0, import_react28.createElement)(PlusIcon), (0, import_react28.createElement)("span", null, t("New folder"))) : null
+      )
+    ),
+    crumbs.length > 0 ? (0, import_react28.createElement)(
+      "div",
+      { className: "bt-folder-crumbs", role: "navigation", "aria-label": t("Path") },
+      crumbs.map((crumb, idx) => (0, import_react28.createElement)(
+        import_react28.Fragment,
+        { key: crumb.path },
+        idx > 0 ? (0, import_react28.createElement)("span", { className: "bt-folder-crumb-sep", "aria-hidden": true }, "/") : null,
+        (0, import_react28.createElement)("button", {
+          type: "button",
+          className: "bt-folder-crumb",
+          "aria-current": idx === crumbs.length - 1 ? "location" : void 0,
+          title: crumb.path,
+          onClick: () => browse(crumb.path)
+        }, crumb.name)
+      ))
+    ) : (0, import_react28.createElement)("div", { className: "bt-folder-path bt-folder-here" }, listing.path),
+    creatingFolder ? (0, import_react28.createElement)(
+      "div",
+      { className: "bt-folder-mkdir" },
+      (0, import_react28.createElement)("input", {
+        className: "bt-folder-input bt-folder-mkdir-input",
+        autoFocus: true,
+        value: newFolderName,
+        spellCheck: false,
+        disabled: creatingBusy,
+        "aria-label": t("New folder name"),
+        placeholder: t("New folder name"),
+        onChange: (event) => {
+          setProblem("");
+          setNewFolderName(event.target.value);
+        },
+        onKeyDown: (event) => {
+          if (event.nativeEvent?.isComposing) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            createFolder();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            setCreatingFolder(false);
+            setNewFolderName("");
+          }
+        }
+      }),
+      (0, import_react28.createElement)("button", {
+        type: "button",
+        className: "bt-folder-tool-btn bt-folder-mkdir-ok",
+        disabled: creatingBusy || newFolderName.trim() === "",
+        onClick: createFolder
+      }, t("Create"))
+    ) : null,
     parent ? (0, import_react28.createElement)("button", { type: "button", role: "menuitem", title: parent.path, onClick: () => browse(parent.path) }, (0, import_react28.createElement)(FolderIcon), (0, import_react28.createElement)("span", { className: "bt-menu-label" }, t("Up one level"))) : null,
     inside.map((entry) => {
       if (!multi) {
@@ -46590,6 +46848,19 @@ var FOLDER_CSS = `
 .bt-menu .bt-folder-use:disabled{color:var(--bt-ink-3);cursor:default;background:none}
 .bt-menu .bt-folder-done{justify-content:center;color:var(--bt-ink-2);font-weight:500}
 .bt-folder-limit{padding:4px 8px 2px;font-size:11px;line-height:15px;color:var(--bt-ink-3)}
+.bt-folder-browse-head{display:flex;align-items:center;justify-content:space-between;gap:4px}
+.bt-menu .bt-folder-browse-head>.bt-folder-back{flex:none;width:auto}
+.bt-folder-browse-tools{display:inline-flex;align-items:center;gap:4px;flex:none}
+.bt-menu .bt-folder-tool-btn{flex:none;width:auto;min-height:24px;height:24px;padding:0 7px;border-radius:6px;font-size:11px;font-weight:500;color:var(--bt-ink-2);gap:3px;justify-content:center}
+.bt-menu .bt-folder-tool-btn[aria-pressed=true]{background:color-mix(in srgb,var(--bt-accent) 14%,transparent);color:var(--bt-accent)}
+.bt-menu .bt-folder-tool-btn svg{width:12px;height:12px}
+.bt-folder-crumbs{display:flex;align-items:center;flex-wrap:wrap;gap:2px;padding:2px 8px 4px;font-size:11px;line-height:15px;color:var(--bt-ink-3)}
+.bt-menu .bt-folder-crumb{flex:none;width:auto;min-height:20px;height:20px;padding:0 4px;border-radius:4px;font-size:11px;line-height:15px;color:var(--bt-ink-2);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-menu .bt-folder-crumb[aria-current=location]{color:var(--bt-ink);font-weight:500}
+.bt-folder-crumb-sep{color:var(--bt-ink-3);user-select:none}
+.bt-folder-mkdir{display:flex;align-items:center;gap:4px;padding:2px 4px 4px}
+.bt-folder-mkdir-input{flex:1 1 auto;min-width:0;margin:0;height:26px;font-size:12px}
+.bt-menu .bt-folder-mkdir-ok{color:var(--bt-accent)}
 .bt-folder-browse-row{display:flex;align-items:center;gap:2px}
 .bt-menu .bt-folder-browse-nav{flex:1;min-width:0}
 .bt-menu .bt-folder-pick-toggle{flex:none;width:28px;min-width:28px;height:28px;padding:0;justify-content:center;border-radius:6px;color:var(--bt-ink-2)}
@@ -79766,7 +80037,29 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     }))
   ];
   if (people.length) sections.push([t("Bots"), people]);
-  const agents = (roster.agents ?? []).filter(() => matchesName("DSH Agent")).map((agent) => ({
+  const classicSessionRows = useSessions((list) => {
+    const out = [];
+    for (const agent of roster.agents ?? []) {
+      const sids = Array.isArray(agent.sessions) ? agent.sessions : [];
+      for (let order = 0; order < sids.length; order += 1) {
+        const sid = sids[order];
+        const row = list.byId?.[sid];
+        const blank3 = row?.blank === true;
+        const title = !blank3 && (row?.displayTitle || row?.title) ? row.displayTitle || row.title : t("New session");
+        out.push({ id: sid, agentId: agent.id, title, at: activityTime(row?.updatedAt), order });
+      }
+    }
+    out.sort((a, b2) => b2.at - a.at || b2.order - a.order);
+    return JSON.stringify(out);
+  });
+  const classicItems = JSON.parse(classicSessionRows);
+  const agents = classicItems.length > 0 ? classicItems.filter((entry) => matchesName(entry.title, "DSH Agent")).map((entry) => ({
+    key: `agent-session:${entry.id}`,
+    avatar: (0, import_react92.createElement)("span", { className: "bt-palette-agent" }, (0, import_react92.createElement)(import_dsh_client_ui_primitives.FishLogo, { size: 18 })),
+    title: entry.title,
+    subtitle: "DSH Agent",
+    run: () => typeof actions.openAgentSession === "function" ? actions.openAgentSession(entry.id) : actions.openAgent(entry.agentId)
+  })) : (roster.agents ?? []).filter(() => matchesName("DSH Agent")).map((agent) => ({
     key: agent.id,
     avatar: (0, import_react92.createElement)("span", { className: "bt-palette-agent" }, (0, import_react92.createElement)(import_dsh_client_ui_primitives.FishLogo, { size: 18 })),
     title: "DSH Agent",
@@ -79798,6 +80091,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     return null;
   });
   const activeBotId = activeSessionId && roster.byId?.[activeSessionId]?.id || roster.mainBotId || roster.bots?.[0]?.id || null;
+  const browserTargetId = inAgentMode ? "classic" : activeBotId;
   const canToggleBrowser = roster.browser !== false && (typeof actions.toggleBrowser === "function" || typeof actions.openBrowser === "function");
   const commands = [
     {
@@ -79817,12 +80111,12 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
       shortcut: "switch-surface",
       run: () => actions.setSurface(inAgentMode ? "bot" : "agent")
     } : null,
-    !inAgentMode && canToggleBrowser && activeBotId ? {
+    canToggleBrowser && browserTargetId ? {
       key: "cmd:browser",
       icon: (0, import_react92.createElement)(GlobeIcon),
       title: t("Toggle Bot browser"),
       shortcut: "browser",
-      run: () => typeof actions.toggleBrowser === "function" ? actions.toggleBrowser(activeBotId) : actions.openBrowser(activeBotId)
+      run: () => typeof actions.toggleBrowser === "function" ? actions.toggleBrowser(browserTargetId) : actions.openBrowser(browserTargetId)
     } : null,
     typeof actions.saveSection === "function" ? { key: "cmd:section", icon: (0, import_react92.createElement)(FolderIcon), title: t("New section"), run: () => Promise.resolve(actions.saveSection({})).then((sec) => {
       if (sec?.id) actions.beginSectionRename?.(sec.id);
@@ -81580,8 +81874,9 @@ function AgentMenu({ menu, roster, actions, leaving }) {
     ]
   ].filter((group) => group.length > 0) : [
     [
-      [t("Rename"), PencilIcon, () => actions.beginAgentRename(menu.id)]
-    ],
+      [t("Rename"), PencilIcon, () => actions.beginAgentRename(menu.id)],
+      typeof actions.forkSession === "function" ? [t("Fork session"), DuplicateIcon, () => actions.forkSession(menu.id)] : null
+    ].filter(Boolean),
     [
       [t("Archive"), TrashIcon, () => actions.archiveAgentSession(agent.id, menu.id), true]
     ]
@@ -82510,6 +82805,7 @@ var CloseIcon3 = icon2(["M5.5 5.5l9 9M14.5 5.5l-9 9"]);
 var PlusTabIcon = icon2(["M10 4.5v11M4.5 10h11"], 1.75);
 var LockIcon2 = icon2(["M6.5 9V7a3.5 3.5 0 0 1 7 0v2", "M5.5 9h9v7h-9z"]);
 var ImportIcon = icon2(["M10 3.5v8", "M6.75 8.5L10 11.75l3.25-3.25", "M4.5 13.25v1.25A1.5 1.5 0 0 0 6 16h8a1.5 1.5 0 0 0 1.5-1.5v-1.25"]);
+var OpenExternalIcon = icon2(["M11 4h5v5", "M16 4l-7 7", "M15 11.5V15a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 4 15V6.5A1.5 1.5 0 0 1 5.5 5H9"]);
 function Favicon({ src, className }) {
   const [failed, setFailed] = (0, import_react102.useState)(null);
   if (!src || failed === src) return (0, import_react102.createElement)("span", { className: `${className} bt-ptab-globe` }, (0, import_react102.createElement)(GlobeIcon2));
@@ -82645,6 +82941,8 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
   const pages = useBrowserPages((map) => map);
   const wsTabs = workspace?.tabs ?? [];
   const wsActive = workspace?.active ?? null;
+  const [tabMenu, setTabMenu] = (0, import_react102.useState)(null);
+  const tabMenuRef = (0, import_react102.useRef)(null);
   const wrap2 = (0, import_react102.useRef)(null);
   const ind = (0, import_react102.useRef)(null);
   const spot = (0, import_react102.useRef)(null);
@@ -82652,6 +82950,23 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
   const isStickyBot = (0, import_react102.useRef)(false);
   const watcher = (0, import_react102.useRef)(null);
   const observed = (0, import_react102.useRef)(/* @__PURE__ */ new Set());
+  useEscape(() => setTabMenu(null), Boolean(tabMenu), { priority: ESCAPE_PRIORITY.MENU });
+  (0, import_react102.useEffect)(() => {
+    if (!tabMenu) return void 0;
+    const onDown = (event) => {
+      if (tabMenuRef.current?.contains?.(event.target)) return;
+      setTabMenu(null);
+    };
+    const onKey = (event) => {
+      stepMenuFocus(tabMenuRef.current, event);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [tabMenu]);
   const stripKey = [
     hasSubjectDetails ? bot?.name ?? roomSubject?.name ?? "" : "",
     ids.map((tabId) => `${tabId}:${tabLabel(pages[tabId] ?? EMPTY_PAGE)}`).join("\0"),
@@ -82905,7 +83220,7 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
           }
         }, "×")
       ) : null,
-      wsTabs.map((tab) => {
+      wsTabs.map((tab, tabIndex) => {
         const on = view === "workspace" && tab.id === wsActive;
         const closable = tab.closable !== false;
         return (0, import_react102.createElement)(
@@ -82924,7 +83239,7 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
               role: "tab",
               "aria-selected": on,
               className: "bt-ptab bt-ptab-btn",
-              title: tab.label,
+              title: tab.title ?? tab.label,
               onClick: () => {
                 if (view !== "workspace") onView("workspace");
                 workspace.onSelect?.(tab.id);
@@ -82934,7 +83249,12 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
                   event.preventDefault();
                   workspace.onCloseTab?.(tab.id);
                 }
-              } : void 0
+              } : void 0,
+              onContextMenu: (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setTabMenu({ tabId: tab.id, index: tabIndex, closable, x: event.clientX, y: event.clientY });
+              }
             },
             tab.icon ? (0, import_react102.createElement)("span", { className: "bt-ptab-globe", "aria-hidden": true }, (0, import_react102.createElement)(tab.icon)) : null,
             (0, import_react102.createElement)("span", { className: "bt-ptab-title" }, tab.label)
@@ -82952,6 +83272,61 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
       }),
       (0, import_react102.createElement)("span", { ref: ind, className: "bt-ptab-ind", "aria-hidden": true })
     ),
+    tabMenu ? (() => {
+      const otherClosable = wsTabs.filter((item) => item.id !== tabMenu.tabId && item.closable !== false);
+      const rightClosable = wsTabs.slice(tabMenu.index + 1).filter((item) => item.closable !== false);
+      const closeOthers = () => {
+        setTabMenu(null);
+        if (typeof workspace?.onCloseOtherTabs === "function") workspace.onCloseOtherTabs(tabMenu.tabId);
+        else for (const item of otherClosable) workspace?.onCloseTab?.(item.id);
+      };
+      const closeToRight = () => {
+        setTabMenu(null);
+        if (typeof workspace?.onCloseTabsToRight === "function") workspace.onCloseTabsToRight(tabMenu.tabId);
+        else for (const item of rightClosable) workspace?.onCloseTab?.(item.id);
+      };
+      const left = typeof window !== "undefined" ? Math.max(8, Math.min(tabMenu.x, window.innerWidth - 180)) : tabMenu.x;
+      const top = typeof window !== "undefined" ? Math.max(8, Math.min(tabMenu.y, window.innerHeight - 130)) : tabMenu.y;
+      const menuNode = (0, import_react102.createElement)(
+        "div",
+        {
+          ref: tabMenuRef,
+          className: "bt-menu bt-ptab-menu",
+          role: "menu",
+          "aria-label": t("Tab actions"),
+          style: { left, top }
+        },
+        (0, import_react102.createElement)("button", {
+          type: "button",
+          role: "menuitem",
+          className: "bt-menu-item",
+          "data-tab-action": "close",
+          disabled: !tabMenu.closable,
+          onClick: () => {
+            setTabMenu(null);
+            workspace?.onCloseTab?.(tabMenu.tabId);
+          }
+        }, (0, import_react102.createElement)("span", { className: "bt-menu-label" }, t("Close"))),
+        (0, import_react102.createElement)("button", {
+          type: "button",
+          role: "menuitem",
+          className: "bt-menu-item",
+          "data-tab-action": "close-others",
+          disabled: otherClosable.length === 0,
+          onClick: closeOthers
+        }, (0, import_react102.createElement)("span", { className: "bt-menu-label" }, t("Close Others"))),
+        (0, import_react102.createElement)("button", {
+          type: "button",
+          role: "menuitem",
+          className: "bt-menu-item",
+          "data-tab-action": "close-right",
+          disabled: rightClosable.length === 0,
+          onClick: closeToRight
+        }, (0, import_react102.createElement)("span", { className: "bt-menu-label" }, t("Close to Right")))
+      );
+      const portalTarget = typeof document !== "undefined" && document?.body ? document.body : null;
+      return portalTarget ? (0, import_react_dom17.createPortal)(menuNode, portalTarget) : menuNode;
+    })() : null,
     // `+` sits right after the tabs (and pins before Close on overflow); Close stays right-aligned.
     items.length > 0 ? (0, import_react102.createElement)(PanelMenu, { items, className: "bt-ptab-new", "aria-label": t("New tab") }) : null,
     (0, import_react102.createElement)("button", { type: "button", className: "bt-icon-btn bt-ptab-close", "aria-label": t("Close panel"), title: t("Close panel"), onClick: () => actions.closePanel() }, (0, import_react102.createElement)(CloseIcon3))
@@ -83154,6 +83529,23 @@ function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, useBrowser
           }
         })
       ),
+      (0, import_react102.createElement)("button", {
+        type: "button",
+        className: "bt-icon-btn",
+        "aria-label": t("Open in system browser"),
+        title: t("Open in system browser"),
+        disabled: !pageUrl,
+        onClick: () => {
+          if (!pageUrl) return;
+          if (typeof actions.openExternalUrl === "function") {
+            void Promise.resolve(actions.openExternalUrl(pageUrl)).catch((error) => actions.reportError?.(error, "browser"));
+          } else if (typeof window !== "undefined" && typeof window.dsBotApp?.openExternal === "function") {
+            void Promise.resolve(window.dsBotApp.openExternal(pageUrl)).catch((error) => actions.reportError?.(error, "browser"));
+          } else if (typeof window !== "undefined" && typeof window.open === "function") {
+            window.open(pageUrl, "_blank", "noopener,noreferrer");
+          }
+        }
+      }, (0, import_react102.createElement)(OpenExternalIcon)),
       (0, import_react102.createElement)("button", {
         type: "button",
         className: "bt-icon-btn",

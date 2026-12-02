@@ -480,6 +480,7 @@ export function App() {
   const isNarrowRef = useRef(isNarrow)
   isNarrowRef.current = isNarrow
   const [terminalFocusNonce, setTerminalFocusNonce] = useState(0)
+  const [rightPanelRefreshNonce, setRightPanelRefreshNonce] = useState(0)
   const terminalFocusSeqRef = useRef(0)
   const consumeTerminalFocus = useCallback((nonce) => {
     setTerminalFocusNonce(current => (current === nonce ? 0 : current))
@@ -702,7 +703,66 @@ export function App() {
     }
     const clearLiveContext = setLiveShortcutContext(readContext)
     const onKeyDown = (event) => {
-      const hit = matchGlobalShortcut(event, readContext())
+      const ctx = readContext()
+      if (!ctx.modal && !event.altKey && !event.shiftKey) {
+        const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? '')
+        const hasMod = isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey)
+        const key = String(event.key ?? '').toLowerCase()
+        if (hasMod && (key === 'w' || key === 'r')) {
+          const focusEl = (typeof document !== 'undefined' ? document.activeElement : null) || event.target
+          const inRightPanel = Boolean(focusEl && typeof focusEl.closest === 'function' && focusEl.closest('.bt-panel'))
+          if (inRightPanel) {
+            const uiSnap = team.snapshots?.ui?.() ?? {}
+            if (uiSnap.details) {
+              if (key === 'w') {
+                if (uiSnap.view === 'workspace' && uiSnap.rightPanel?.tab) {
+                  event.preventDefault()
+                  actions.closeWorkspaceTab?.(uiSnap.rightPanel.tab)
+                  return
+                }
+                if (uiSnap.view === 'side' && uiSnap.side) {
+                  event.preventDefault()
+                  void actions.closeSideChat?.(uiSnap.side)
+                  return
+                }
+                if (uiSnap.view === 'browser') {
+                  const rosterSnap = team.snapshots?.roster?.() ?? {}
+                  const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
+                  const ownerId = mode === 'agent'
+                    ? CLASSIC_BROWSER_OWNER
+                    : (rosterSnap.byId?.[uiSnap.details]?.id ?? uiSnap.details)
+                  const activeTab = ownerId ? team.snapshots?.browserTabs?.()?.[ownerId]?.active : null
+                  if (ownerId && activeTab) {
+                    event.preventDefault()
+                    void actions.browserCloseTab?.(ownerId, activeTab)
+                    return
+                  }
+                }
+              } else if (key === 'r') {
+                if (uiSnap.view === 'workspace') {
+                  event.preventDefault()
+                  setRightPanelRefreshNonce(n => n + 1)
+                  return
+                }
+                if (uiSnap.view === 'browser') {
+                  const rosterSnap = team.snapshots?.roster?.() ?? {}
+                  const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
+                  const ownerId = mode === 'agent'
+                    ? CLASSIC_BROWSER_OWNER
+                    : (rosterSnap.byId?.[uiSnap.details]?.id ?? uiSnap.details)
+                  const activeTab = ownerId ? team.snapshots?.browserTabs?.()?.[ownerId]?.active : null
+                  if (activeTab) {
+                    event.preventDefault()
+                    void actions.browserCommand?.(activeTab, 'reload')
+                    return
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      const hit = matchGlobalShortcut(event, ctx)
       if (!hit) return
       event.preventDefault()
       runShortcutRef.current(hit)
@@ -801,6 +861,8 @@ export function App() {
     browserId: inClassicMode && browserEnabled && typeof actions.browserShow === 'function' ? CLASSIC_BROWSER_OWNER : null,
     onSelect: tabId => actions.setRightPanelTab(tabId),
     onCloseTab: tabId => actions.closeWorkspaceTab(tabId),
+    onCloseOtherTabs: tabId => actions.closeOtherWorkspaceTabs(tabId),
+    onCloseTabsToRight: tabId => actions.closeWorkspaceTabsToRight(tabId),
     render: (_activeTabId, visible) => h(Contain, { onError: closeWorkspace },
       h(WorkspacePaneBody, {
         sessionId: shown,
@@ -811,8 +873,9 @@ export function App() {
         visible,
         terminalFocusNonce,
         onConsumeTerminalFocus: consumeTerminalFocus,
+        refreshNonce: rightPanelRefreshNonce,
       })),
-  }), [workspaceTabs, workspacePluginMenuItems, rightPanel, inClassicMode, browserEnabled, actions, closeWorkspace, shown, team, readOnly, terminalFocusNonce, consumeTerminalFocus])
+  }), [workspaceTabs, workspacePluginMenuItems, rightPanel, inClassicMode, browserEnabled, actions, closeWorkspace, shown, team, readOnly, terminalFocusNonce, consumeTerminalFocus, rightPanelRefreshNonce])
   const dialogCaps = capabilitiesOf({ browser: browserEnabled }, surfaceMode)
   // Key the conversation by stable Bot/room id so segment rollovers and initial roster
   // hydration on a rolled-over segment both preserve unsent drafts and composer focus.
@@ -896,6 +959,7 @@ export function App() {
               useSessions: hooks.useSessions,
               useSessionStatus: hooks.useSessionStatus,
               useUi: hooks.useUi,
+              useRoster: hooks.useRoster,
               actions,
               readOnly,
               sidebarWide: isNarrow ? drawerOpen : !classicHidden,

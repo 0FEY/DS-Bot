@@ -35,11 +35,13 @@ export {
 
 let pendingSendSeq = 0
 
+const WORKSPACE_FILE_MIME = 'application/x-dsb-workspace-file'
+
 function hasFileDrag(dataTransfer) {
   const types = dataTransfer?.types
   if (!types) return false
-  if (typeof types.includes === 'function') return types.includes('Files')
-  return Array.from(types).includes('Files')
+  const list = typeof types.includes === 'function' ? types : Array.from(types)
+  return list.includes('Files') || list.includes(WORKSPACE_FILE_MIME)
 }
 
 function revokeEntryUrls(entry) {
@@ -500,7 +502,22 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const onDrop = (event) => {
     dragDepth.current = 0
     setDragging(false)
-    if (locked || !event.dataTransfer?.files?.length) return
+    if (locked) return
+    const wsPayload = event.dataTransfer?.getData?.(WORKSPACE_FILE_MIME)
+    if (wsPayload) {
+      event.preventDefault()
+      try {
+        const parsed = JSON.parse(wsPayload)
+        if (typeof parsed?.path === 'string' && parsed.path.trim() !== '') {
+          const clean = parsed.path.trim()
+          const text = /\s/.test(clean) ? `@"${clean}" ` : `@${clean} `
+          if (typeof actions.mentionWorkspaceFile === 'function') actions.mentionWorkspaceFile(activeSessionId, clean)
+          else feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: clean, text })
+        }
+      } catch { /* ignore malformed drag payload */ }
+      return
+    }
+    if (!event.dataTransfer?.files?.length) return
     event.preventDefault()
     addFilesRef.current?.(event.dataTransfer.files)
   }

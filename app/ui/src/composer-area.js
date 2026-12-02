@@ -891,10 +891,15 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     })
   }, [chatId, sessionId, text, attachments])
 
-  // Open the chat-reference `@` picker when "+ → Reference a chat" is clicked.
+  // Open the chat-reference `@` picker when "+ → Reference a chat" is clicked,
+  // or insert an `@file` mention when triggered from FileTree context menu / drag-and-drop.
   useEffect(() => {
     if (!feed) return undefined
     return feed.on((event, data) => {
+      if (event === 'insert-file-mention' && data?.sessionId === sessionId && typeof data.text === 'string' && data.text !== '') {
+        inputActions.insertText(data.text, inputActions.captureInsertion())
+        return
+      }
       if (event !== 'reference-chat' || data?.sessionId !== sessionId) return
       const currentLen = (textRef.current ?? '').length
       const start = Math.max(0, Math.min(data.insertion?.start ?? currentLen, currentLen))
@@ -904,7 +909,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       setMenuIndex(0)
       field.current?.focus?.()
     })
-  }, [feed, sessionId])
+  }, [feed, sessionId, inputActions])
 
   const addFiles = useCallback((fileList, extraMeta = null) => {
     if (disabled) return

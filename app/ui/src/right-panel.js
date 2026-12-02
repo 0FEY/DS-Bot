@@ -10,7 +10,7 @@ import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, DiffIcon, FileI
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { ChangesReview } from './changes-review.js'
-import { FilePreview } from './file-preview.js'
+import { FilePreview, OpenInAppMenu } from './file-preview.js'
 import { defaultSlots, RIGHT_PANE_TAB_SLOT, SlotErrorBoundary, useSlotEntries } from './slots.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 const WorkspaceTerminal = createRetryableLazy(
@@ -28,7 +28,88 @@ const OpenExternalIcon = () => h('svg', {
   strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
 }, h('path', { d: 'M11 4h5v5' }), h('path', { d: 'M16 4l-7 7' }), h('path', { d: 'M15 11.5V15a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 4 15V6.5A1.5 1.5 0 0 1 5.5 5H9' }))
 
+const CollapseAllIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('path', { d: 'M6 5l4 3.5L14 5' }), h('path', { d: 'M6 15l4-3.5L14 15' }))
+
+const MentionFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('circle', { cx: 10, cy: 10, r: 2.75 }), h('path', { d: 'M12.75 10v1.25a1.75 1.75 0 0 0 3.5 0V10a6.25 6.25 0 1 0-2.4 4.95' }))
+
+const CodeFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('path', { d: 'M7 6.5L3.5 10 7 13.5' }), h('path', { d: 'M13 6.5L16.5 10 13 13.5' }), h('path', { d: 'M11 4.5L9 15.5' }))
+
+const MarkdownFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('rect', { x: 3, y: 4.5, width: 14, height: 11, rx: 1.8 }), h('path', { d: 'M5.5 12.5V7.5l2.25 2.5L10 7.5v5' }), h('path', { d: 'M13.5 7.5v5m0 0-1.6-1.6m1.6 1.6 1.6-1.6' }))
+
+const ImageFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('rect', { x: 3.5, y: 4, width: 13, height: 12, rx: 1.8 }), h('circle', { cx: 7.5, cy: 8, r: 1.2 }), h('path', { d: 'M4 14l3.8-3.8 2.6 2.6 2-2L16 14.5' }))
+
+const PdfFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('path', { d: 'M5.5 3.5h6l3.5 3.5v9.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z' }), h('path', { d: 'M11.5 3.5V7H15' }), h('path', { d: 'M7.5 12.5h5' }), h('path', { d: 'M7.5 10h2.5' }))
+
+const SpreadsheetFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('rect', { x: 3.5, y: 4, width: 13, height: 12, rx: 1.8 }), h('path', { d: 'M3.5 8h13M3.5 12h13M8.5 4v12' }))
+
+const JsonFileIcon = () => h('svg', {
+  width: 15, height: 15, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+}, h('path', { d: 'M7.5 4.5c-1.5 0-2 .8-2 2v1.8c0 1-.5 1.7-1.5 1.7 1 0 1.5.7 1.5 1.7v1.8c0 1.2.5 2 2 2' }), h('path', { d: 'M12.5 4.5c1.5 0 2 .8 2 2v1.8c0 1 .5 1.7 1.5 1.7-1 0-1.5.7-1.5 1.7v1.8c0 1.2-.5 2-2 2' }))
+
+const CODE_ICON_EXTS = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts', 'py', 'rb', 'go', 'rs', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs', 'php', 'sh', 'zsh', 'bash', 'css', 'scss', 'less', 'html', 'htm', 'xml', 'sql', 'vue', 'svelte', 'graphql', 'gql', 'lua', 'zig', 'dart'])
+const MD_ICON_EXTS = new Set(['md', 'mdx', 'markdown'])
+const IMG_ICON_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'])
+const SHEET_ICON_EXTS = new Set(['csv', 'tsv', 'xlsx', 'xls', 'xlsm', 'ods'])
+const JSON_ICON_EXTS = new Set(['json', 'jsonc', 'json5', 'jsonl', 'yaml', 'yml', 'toml'])
+
+export function fileIconCategory(name, kind = 'file') {
+  if (kind === 'dir') return 'folder'
+  const lower = String(name ?? '').toLowerCase()
+  if (lower === 'dockerfile' || lower === 'makefile') return 'code'
+  const dot = lower.lastIndexOf('.')
+  const ext = dot > 0 && dot < lower.length - 1 ? lower.slice(dot + 1) : ''
+  if (ext === 'pdf') return 'pdf'
+  if (MD_ICON_EXTS.has(ext)) return 'markdown'
+  if (IMG_ICON_EXTS.has(ext)) return 'image'
+  if (SHEET_ICON_EXTS.has(ext)) return 'spreadsheet'
+  if (JSON_ICON_EXTS.has(ext)) return 'json'
+  if (CODE_ICON_EXTS.has(ext)) return 'code'
+  return 'file'
+}
+
+function FileTypeGlyph({ name, kind = 'file' }) {
+  switch (fileIconCategory(name, kind)) {
+    case 'folder': return h(FolderIcon)
+    case 'markdown': return h(MarkdownFileIcon)
+    case 'image': return h(ImageFileIcon)
+    case 'pdf': return h(PdfFileIcon)
+    case 'spreadsheet': return h(SpreadsheetFileIcon)
+    case 'json': return h(JsonFileIcon)
+    case 'code': return h(CodeFileIcon)
+    default: return h(FileIcon)
+  }
+}
+
+export function formatWorkspaceFileMention(relPath) {
+  const clean = String(relPath ?? '').trim()
+  if (!clean) return ''
+  return /\s/.test(clean) ? `@"${clean}" ` : `@${clean} `
+}
+
 const MAX_TREE_DEPTH = 32
+const PREVIEW_CHUNK_BYTES = 512 * 1024
 
 function joinDisplayPath(root, rel) {
   if (!root) return rel || ''
@@ -83,6 +164,8 @@ function resolveOpenPreviews(panel) {
         id,
         path: entry.path,
         line: entry.line ?? null,
+        endLine: entry.endLine ?? null,
+        lineNonce: entry.lineNonce ?? 0,
         sessionId: entry.sessionId ?? null,
         root: entry.root ?? null,
         fallback: typeof entry.fallback === 'function' ? entry.fallback : null,
@@ -93,6 +176,8 @@ function resolveOpenPreviews(panel) {
         id: 'preview',
         path: panel.file,
         line: panel.fileLine ?? null,
+        endLine: panel.fileEndLine ?? null,
+        lineNonce: 0,
         sessionId: panel.fileSessionId ?? null,
         root: panel.fileRoot ?? null,
         fallback: typeof panel.fileFallback === 'function' ? panel.fileFallback : null,
@@ -184,17 +269,71 @@ function TreeBranch({
   if (depth >= MAX_TREE_DEPTH) return []
   const needle = filter.trim().toLowerCase()
   const rows = []
+  const canDrag = Boolean(rootPath)
   const canDragOut = Boolean(rootPath && typeof window !== 'undefined' && typeof window.dsBotApp?.startDrag === 'function')
-  const startDragPath = (event, relPath) => {
-    if (!canDragOut) return
-    event.preventDefault()
-    window.dsBotApp.startDrag({ sessionId: sessionId ?? '', path: relPath, expectedRoot: rootPath })
+  const startDragPath = (event, entry) => {
+    if (!canDrag) return
+    const relPath = entry.path
+    if (event.dataTransfer) {
+      try {
+        event.dataTransfer.setData('application/x-dsb-workspace-file', JSON.stringify({
+          sessionId: sessionId ?? '',
+          path: relPath,
+          root: rootPath,
+          kind: entry.kind,
+        }))
+        event.dataTransfer.setData('text/plain', formatWorkspaceFileMention(relPath).trim())
+        event.dataTransfer.effectAllowed = 'copy'
+      } catch { /* ignore synthetic dataTransfer errors */ }
+    }
+    if (canDragOut) {
+      event.preventDefault()
+      window.dsBotApp.startDrag({ sessionId: sessionId ?? '', path: relPath, expectedRoot: rootPath })
+    }
   }
-  const openKeyboardMenu = (event, entry) => {
+  const onRowKeyDown = (event, entry, isOpen, isCyclic) => {
     if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
       event.preventDefault()
       const rect = event.currentTarget?.getBoundingClientRect?.()
       onContextMenu(entry, rect ? Math.round(rect.left + 24) : 16, rect ? Math.round(rect.bottom + 4) : 16, event.currentTarget)
+      return
+    }
+    const listEl = event.currentTarget?.closest?.('[role="tree"]')
+    if (!listEl || typeof listEl.querySelectorAll !== 'function') return
+    const items = Array.from(listEl.querySelectorAll('[role="treeitem"]'))
+    const idx = items.indexOf(event.currentTarget)
+    if (idx < 0) return
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      items[Math.min(idx + 1, items.length - 1)]?.focus?.()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      items[Math.max(idx - 1, 0)]?.focus?.()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      items[0]?.focus?.()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      items[items.length - 1]?.focus?.()
+    } else if (event.key === 'ArrowRight' && entry.kind === 'dir') {
+      event.preventDefault()
+      if (!isOpen && !isCyclic) {
+        onToggleDir(entry.path)
+      } else if (isOpen && idx + 1 < items.length) {
+        const nextPath = items[idx + 1]?.getAttribute?.('data-tree-path') ?? ''
+        if (nextPath.startsWith(`${entry.path}/`)) items[idx + 1]?.focus?.()
+      }
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      if (entry.kind === 'dir' && isOpen) {
+        onToggleDir(entry.path)
+      } else {
+        const parent = parentRelDir(entry.path)
+        if (parent) {
+          const parentRow = items.find(el => el.getAttribute?.('data-tree-path') === parent)
+          parentRow?.focus?.()
+        }
+      }
     }
   }
   for (const entry of entries) {
@@ -241,18 +380,18 @@ function TreeBranch({
         'aria-expanded': isOpen,
         'data-path': path,
         'data-menu-open': menuPath === path ? '' : undefined,
-        draggable: canDragOut || undefined,
-        onDragStart: canDragOut ? (event => startDragPath(event, path)) : undefined,
+        draggable: canDrag || undefined,
+        onDragStart: canDrag ? (event => startDragPath(event, entry)) : undefined,
         onClick: () => { if (!isCyclic) onToggleDir(path) },
         onContextMenu: (event) => {
           event.preventDefault()
           event.stopPropagation()
           onContextMenu(entry, event.clientX, event.clientY, event.currentTarget)
         },
-        onKeyDown: event => openKeyboardMenu(event, entry),
+        onKeyDown: event => onRowKeyDown(event, entry, isOpen, isCyclic),
       },
       h('span', { className: 'dsb-ft-chev', 'data-open': isOpen || undefined, 'aria-hidden': true }, h(ChevronRightIcon)),
-      h('span', { className: 'dsb-ft-ico', 'aria-hidden': true }, h(FolderIcon)),
+      h('span', { className: 'dsb-ft-ico', 'data-file-icon': 'folder', 'aria-hidden': true }, h(FolderIcon)),
       h('span', { className: 'dsb-ft-name', title: path }, entry.name),
       loadingDirs.has(path) ? h('span', { className: 'dsb-ft-meta' }, '…') : null))
       if (isOpen && childRows.length > 0) rows.push(...childRows)
@@ -282,17 +421,17 @@ function TreeBranch({
         'aria-current': selectedPath === entry.path ? 'true' : undefined,
         'data-path': entry.path,
         'data-menu-open': menuPath === entry.path ? '' : undefined,
-        draggable: canDragOut || undefined,
-        onDragStart: canDragOut ? (event => startDragPath(event, entry.path)) : undefined,
+        draggable: canDrag || undefined,
+        onDragStart: canDrag ? (event => startDragPath(event, entry)) : undefined,
         onClick: () => onSelectFile(entry.path),
         onContextMenu: (event) => {
           event.preventDefault()
           event.stopPropagation()
           onContextMenu(entry, event.clientX, event.clientY, event.currentTarget)
         },
-        onKeyDown: event => openKeyboardMenu(event, entry),
+        onKeyDown: event => onRowKeyDown(event, entry, false, false),
       },
-      h('span', { className: 'dsb-ft-ico', 'aria-hidden': true }, h(FileIcon)),
+      h('span', { className: 'dsb-ft-ico', 'data-file-icon': fileIconCategory(entry.name, 'file'), 'aria-hidden': true }, h(FileTypeGlyph, { name: entry.name, kind: 'file' })),
       h('span', { className: 'dsb-ft-name', title: entry.path }, entry.name),
       Number.isFinite(entry.size) ? h('span', { className: 'dsb-ft-meta' }, fileSizeText(entry.size)) : null))
     }
@@ -373,7 +512,7 @@ export function normalizeRevealPath(raw, rootPath) {
   return collapsed === null ? { status: 'outside', raw: p } : { status: 'ok', path: collapsed }
 }
 
-function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = [], defaultAppId = null, onOpen, onToggleDir, onOpenSearchDir = null, onReveal, onOpenDefault, onOpenInApp, onCopyPath, onCopyRelativePath, onClose }) {
+function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = [], defaultAppId = null, onOpen, onToggleDir, onOpenSearchDir = null, onReveal, onOpenDefault, onOpenInApp, onMentionFile = null, onCopyPath, onCopyRelativePath, onClose }) {
   const open = Boolean(menu)
   const [shown, leaving] = useLinger(open, 120)
   const lastMenuRef = useRef(menu)
@@ -449,11 +588,16 @@ function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = 
       ]
     : []
 
+  const mentionItem = typeof onMentionFile === 'function'
+    ? [{ key: 'mention', icon: MentionFileIcon, label: t('Mention in chat'), onClick: run(() => onMentionFile(entry.path)) }]
+    : []
+
   const items = isDir
     ? [
         isSearchMode && onOpenSearchDir
           ? { key: 'open-in-tree', icon: FolderIcon, label: t('Open'), onClick: run(() => onOpenSearchDir(entry.path)) }
           : { key: 'toggle', icon: ChevronRightIcon, label: isOpen ? t('Collapse') : t('Expand'), onClick: run(() => onToggleDir(entry.path)) },
+        ...mentionItem,
         { key: 'reveal', icon: FolderIcon, label: t('Show in folder'), onClick: run(() => onReveal(entry.path, activeMenu.root)) },
         ...appItems,
         { sep: true },
@@ -462,6 +606,7 @@ function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = 
       ]
     : [
         { key: 'open', icon: FileIcon, label: t('Open'), onClick: run(() => onOpen(entry.path)) },
+        ...mentionItem,
         { key: 'reveal', icon: FolderIcon, label: t('Show in folder'), onClick: run(() => onReveal(entry.path, activeMenu.root)) },
         { key: 'open-app', icon: OpenExternalIcon, label: t('Open in default app'), onClick: run(() => onOpenDefault(entry.path, activeMenu.root)) },
         ...appItems,
@@ -603,93 +748,6 @@ function WorkspaceRootMenu({ open, anchorRef, roots, activeRoot, onSelect, onClo
   return target ? createPortal(node, target) : node
 }
 
-function OpenInAppMenu({ open, anchorRef, apps, defaultAppId, onSelect, onClose }) {
-  const [shown, leaving] = useLinger(open, 120)
-  const menuRef = useRef(null)
-  const [place, setPlace] = useState({ left: 16, top: 16, maxHeight: 320 })
-  const tick = useViewport(shown)
-
-  useEscape(onClose, open, { priority: ESCAPE_PRIORITY.MENU })
-
-  useEffect(() => {
-    if (!open || typeof document === 'undefined') return undefined
-    const down = (event) => {
-      if (menuRef.current?.contains?.(event.target)) return
-      if (anchorRef?.current?.contains?.(event.target)) return
-      onClose()
-    }
-    const key = (event) => {
-      if (event.key === 'Tab') { onClose(); return }
-      if (stepMenuFocus(menuRef.current, event)) event.preventDefault()
-    }
-    document.addEventListener?.('pointerdown', down, true)
-    document.addEventListener?.('keydown', key)
-    return () => {
-      document.removeEventListener?.('pointerdown', down, true)
-      document.removeEventListener?.('keydown', key)
-    }
-  }, [open, anchorRef, onClose])
-
-  useEffect(() => {
-    if (!open) return undefined
-    const raf = typeof requestAnimationFrame === 'function'
-      ? requestAnimationFrame(() => { menuRef.current?.querySelector?.('[role="menuitem"]')?.focus?.() })
-      : null
-    return () => {
-      if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
-      anchorRef?.current?.focus?.()
-    }
-  }, [open, anchorRef])
-
-  useLayoutEffect(() => {
-    if (!shown) return
-    const trigger = anchorRef?.current?.getBoundingClientRect?.()
-    const box = menuRef.current?.getBoundingClientRect?.()
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 800
-    const vh = viewBottom()
-    const width = box?.width || 196
-    const rawHeight = box?.height || Math.min(320, Math.max(44, apps.length * 34 + 12))
-    const margin = 8
-    const anchorRight = trigger?.right ?? (vw - margin)
-    const anchorBottom = trigger?.bottom ?? 48
-    const anchorTop = trigger?.top ?? 20
-    const spaceBelow = Math.max(0, vh - anchorBottom - 4 - margin)
-    const spaceAbove = Math.max(0, anchorTop - 4 - margin)
-    const openUp = rawHeight > spaceBelow && spaceAbove > spaceBelow
-    const maxHeight = Math.max(80, Math.min(360, openUp ? spaceAbove : spaceBelow))
-    const renderedHeight = Math.min(rawHeight, maxHeight)
-    const top = openUp
-      ? Math.max(margin, anchorTop - 4 - renderedHeight)
-      : Math.max(margin, Math.min(anchorBottom + 4, vh - renderedHeight - margin))
-    const left = Math.max(margin, Math.min(anchorRight - width, vw - width - margin))
-    setPlace({ left, top, maxHeight })
-  }, [shown, anchorRef, apps.length, tick])
-
-  if (!shown || apps.length === 0) return null
-
-  const node = h('div', {
-    ref: menuRef,
-    className: 'bt-menu dsb-ft-openapp-menu',
-    role: 'menu',
-    'aria-label': t('Open in app'),
-    'data-leaving': leaving ? '' : undefined,
-    style: place,
-  },
-  apps.map(app => h('button', {
-    key: app.id,
-    type: 'button',
-    role: 'menuitem',
-    className: 'bt-menu-item',
-    'data-app-id': app.id,
-    onClick: () => onSelect(app.id),
-  },
-  h('span', { className: 'dsb-ft-openapp-item-name' }, app.name),
-  app.id === defaultAppId ? h(CheckIcon) : null)))
-
-  const target = typeof document !== 'undefined' && document?.body ? document.body : null
-  return target ? createPortal(node, target) : node
-}
-
 const AUTO_REFRESH_STORAGE_KEY = 'dsb.preview.autoRefresh'
 
 function readSavedAutoRefresh() {
@@ -744,7 +802,7 @@ function searchIncompleteMessage(searchState) {
   return t('Results may be incomplete')
 }
 
-function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, onOpenFile, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
+function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, refreshNonce = 0, onOpenFile, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
   const [rootInfo, setRootInfo] = useState({ root: '', rootName: '', roots: [], missing: false, truncated: false, total: null })
   const [childrenByPath, setChildrenByPath] = useState({})
   const [truncatedDirs, setTruncatedDirs] = useState(() => new Map())
@@ -752,6 +810,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
   const [expanded, setExpanded] = useState(() => new Set())
   const [loadingDirs, setLoadingDirs] = useState(() => new Set())
   const [includeHidden, setIncludeHidden] = useState(false)
+  const [respectGitignore, setRespectGitignore] = useState(true)
   const [filter, setFilter] = useState('')
   const [searchRefreshNonce, setSearchRefreshNonce] = useState(0)
   const [searchState, setSearchState] = useState({
@@ -931,7 +990,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
     if (loadingMoreRef.current.has(dirPath)) return
     const existing = childrenByPathRef.current[dirPath] ?? []
     const gen = genRef.current
-    const requestedRoot = activeRootRef.current
+    const requestedRoot = activeRootRef.current || rootPathRef.current || ''
     const expectedRoot = rootPathRef.current || undefined
     setLoadingMoreDirs(current => new Set(current).add(dirPath))
     try {
@@ -1275,7 +1334,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
             expandedRef.current = new Set()
             setExpanded(new Set())
             setChildrenByPath({})
-            setTruncatedDirs(new Set())
+            setTruncatedDirs(new Map())
             const switched = await loadDir('', nextGen, { silent: false, rootOverride: candidate.path })
             if (!alive) return
             if (!switched?.ok) {
@@ -1368,6 +1427,20 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
     }
   }, [childrenByPath, loadDir, refreshTree])
 
+  const collapseAll = useCallback(() => {
+    expandedRef.current = new Set()
+    setExpanded(new Set())
+  }, [])
+
+  const prevRefreshNonceRef = useRef(refreshNonce)
+  useEffect(() => {
+    if (refreshNonce === prevRefreshNonceRef.current) return
+    prevRefreshNonceRef.current = refreshNonce
+    setRevealNotice('')
+    void refreshTree({ silent: false, reset: false })
+    if (filter.trim() !== '') setSearchRefreshNonce(n => n + 1)
+  }, [refreshNonce, refreshTree, filter])
+
   const cancelActiveSearch = useCallback((markCancelled = false) => {
     searchRunRef.current += 1
     if (searchAbortRef.current) {
@@ -1426,7 +1499,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           const selectedRoot = activeRootRef.current || undefined
           const payload = nextSearchId
             ? { sessionId, searchId: nextSearchId, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
-            : { sessionId, query: trimmed, includeHidden, ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
+            : { sessionId, query: trimmed, includeHidden, ...(respectGitignore ? {} : { respectGitignore: false }), ...(selectedRoot ? { root: selectedRoot } : {}), ...(expectedRoot ? { expectedRoot } : {}) }
           const res = await call('workspace-search', payload, controller?.signal)
           if (searchRunRef.current !== runId) {
             if (res?.searchId && !res.done) {
@@ -1473,7 +1546,17 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
         cancelActiveSearch(false)
       }
     }
-  }, [filter, sessionId, includeHidden, rootInfo.root, searchRefreshNonce, cancelActiveSearch])
+  }, [filter, sessionId, includeHidden, respectGitignore, rootInfo.root, searchRefreshNonce, cancelActiveSearch])
+
+  const mentionFile = useCallback((relPath) => {
+    const text = formatWorkspaceFileMention(relPath)
+    if (!text) return
+    if (typeof actions?.mentionWorkspaceFile === 'function') {
+      actions.mentionWorkspaceFile(sessionId, relPath)
+    } else {
+      feed?.emit?.('insert-file-mention', { sessionId, path: relPath, text })
+    }
+  }, [actions, feed, sessionId])
 
   const openFileTarget = useCallback((path) => {
     setRevealNotice('')
@@ -1535,6 +1618,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
     ? dirDefaults[menuDirRel]
     : (defaultApp?.id ?? null)
 
+  const canDrag = Boolean(rootInfo.root)
   const canDragOut = Boolean(rootInfo.root && typeof window !== 'undefined' && typeof window.dsBotApp?.startDrag === 'function')
   const isSearchingMode = filter.trim() !== ''
   const rootEntries = childrenByPath[''] ?? []
@@ -1551,10 +1635,24 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
         'data-path': entry.path,
         'data-menu-open': menu?.entry?.path === entry.path ? '' : undefined,
         'aria-current': !isDir && selectedPath === entry.path ? 'true' : undefined,
-        draggable: canDragOut || undefined,
-        onDragStart: canDragOut ? ((event) => {
-          event.preventDefault()
-          window.dsBotApp.startDrag({ sessionId: sessionId ?? '', path: entry.path, expectedRoot: rootInfo.root })
+        draggable: canDrag || undefined,
+        onDragStart: canDrag ? ((event) => {
+          if (event.dataTransfer) {
+            try {
+              event.dataTransfer.setData('application/x-dsb-workspace-file', JSON.stringify({
+                sessionId: sessionId ?? '',
+                path: entry.path,
+                root: rootInfo.root,
+                kind: entry.kind,
+              }))
+              event.dataTransfer.setData('text/plain', formatWorkspaceFileMention(entry.path).trim())
+              event.dataTransfer.effectAllowed = 'copy'
+            } catch { /* ignore synthetic dataTransfer errors */ }
+          }
+          if (canDragOut) {
+            event.preventDefault()
+            window.dsBotApp.startDrag({ sessionId: sessionId ?? '', path: entry.path, expectedRoot: rootInfo.root })
+          }
         }) : undefined,
         onClick: () => { if (isDir) openSearchDir(entry.path); else openFileTarget(entry.path) },
         onContextMenu: (event) => {
@@ -1562,8 +1660,19 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           event.stopPropagation()
           setMenu({ entry, x: event.clientX, y: event.clientY, trigger: event.currentTarget, root: rootPathRef.current })
         },
+        onKeyDown: (event) => {
+          const listEl = event.currentTarget?.closest?.('[role="tree"]')
+          if (!listEl || typeof listEl.querySelectorAll !== 'function') return
+          const items = Array.from(listEl.querySelectorAll('[role="treeitem"]'))
+          const idx = items.indexOf(event.currentTarget)
+          if (idx < 0) return
+          if (event.key === 'ArrowDown') { event.preventDefault(); items[Math.min(idx + 1, items.length - 1)]?.focus?.() }
+          else if (event.key === 'ArrowUp') { event.preventDefault(); items[Math.max(idx - 1, 0)]?.focus?.() }
+          else if (event.key === 'Home') { event.preventDefault(); items[0]?.focus?.() }
+          else if (event.key === 'End') { event.preventDefault(); items[items.length - 1]?.focus?.() }
+        },
       },
-      h('span', { className: 'dsb-ft-ico', 'aria-hidden': true }, isDir ? h(FolderIcon) : h(FileIcon)),
+      h('span', { className: 'dsb-ft-ico', 'data-file-icon': fileIconCategory(entry.name, entry.kind), 'aria-hidden': true }, h(FileTypeGlyph, { name: entry.name, kind: entry.kind })),
       h('span', { className: 'dsb-ft-hit-text' },
         h('span', { className: 'dsb-ft-name', title: entry.path }, entry.name),
         parent ? h('span', { className: 'dsb-ft-sub', title: entry.path }, parent) : null),
@@ -1667,6 +1776,14 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
         }, includeHidden ? t('Hide dotfiles') : t('Show hidden')),
         h('button', {
           type: 'button',
+          className: 'bt-icon-btn dsb-ft-collapse-btn',
+          'aria-label': t('Collapse all'),
+          title: t('Collapse all'),
+          disabled: expanded.size === 0,
+          onClick: collapseAll,
+        }, h(CollapseAllIcon)),
+        h('button', {
+          type: 'button',
           className: 'bt-icon-btn',
           'aria-label': t('Refresh'),
           title: t('Refresh'),
@@ -1689,6 +1806,14 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
           setFilter(event.target.value)
         },
       }),
+      h('button', {
+        type: 'button',
+        className: 'dsb-ft-gitignore-btn',
+        'aria-pressed': respectGitignore,
+        'aria-label': t('Use .gitignore'),
+        title: respectGitignore ? t('Respecting .gitignore (click to include ignored files)') : t('Including .gitignore files (click to hide)'),
+        onClick: () => setRespectGitignore(v => !v),
+      }, '.gitignore'),
       isSearchingMode && searchState.searching
         ? h('button', {
           type: 'button',
@@ -1737,6 +1862,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       onReveal: (path, root) => runOpenAction(path, 'reveal', root),
       onOpenDefault: (path, root) => runOpenAction(path, 'open', root),
       onOpenInApp: openInAppTarget,
+      onMentionFile: mentionFile,
       onCopyPath: (path, root) => copyPath(path, false, root),
       onCopyRelativePath: path => copyPath(path, true),
       onClose: () => setMenu(null),
@@ -1752,7 +1878,7 @@ const useNoRoster = selector => selector(EMPTY_ROSTER)
  * mounted while their tabs stay open so expanded folders, preview state, live PTY sessions,
  * and plugin state survive switching across Details, Side chat, Browser, and workspace tabs.
  */
-export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null }) {
+export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null, refreshNonce = 0 }) {
   const { actions, chat: feed } = team
   const useRosterHook = typeof team?.useRoster === 'function' ? team.useRoster : useNoRoster
   const folderScopeKey = useRosterHook((roster) => {
@@ -1772,12 +1898,16 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   fileStatesRef.current = fileStates
   const [autoRefresh, setAutoRefresh] = useState(readSavedAutoRefresh)
   const [mountedPluginIds, setMountedPluginIds] = useState(() => new Set())
+  const [previewOpenApps, setPreviewOpenApps] = useState([])
+  const [previewDefaultAppId, setPreviewDefaultAppId] = useState(null)
+  const [fileTreeRefreshNonce, setFileTreeRefreshNonce] = useState(0)
   const pluginEntries = useSlotEntries(registry, RIGHT_PANE_TAB_SLOT)
   const fileReqsRef = useRef(new Map())
   const loadedKeysRef = useRef(new Map())
   const autoRefreshRef = useRef(autoRefresh)
   autoRefreshRef.current = autoRefresh
   const previewWatchRootRef = useRef('')
+  const prevRefreshNonceRef = useRef(refreshNonce)
 
   useEffect(() => {
     setSelectedRoot('')
@@ -1826,9 +1956,94 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   const openWorkspaceFile = useCallback((path) => {
     actions.openFile?.(path)
   }, [actions])
+  const revealWorkspaceFolder = useCallback((target) => {
+    actions.revealFolder?.(target)
+  }, [actions])
   const consumeAutoOpenNonce = useCallback((nonce) => {
     actions.consumeTerminalNonce?.(nonce)
   }, [actions])
+
+  const runPreviewOpenAction = useCallback((entry, state, action) => {
+    const effectiveSessionId = entry.sessionId ?? sessionId
+    const entryRoot = state?.data?.root || entry.root || undefined
+    const targetPath = state?.data?.path || entry.path
+    void call('workspace-open', {
+      sessionId: effectiveSessionId,
+      path: targetPath,
+      action,
+      ...(entryRoot ? { root: entryRoot, expectedRoot: entryRoot } : {}),
+    }).catch((failure) => {
+      actions?.reportError?.(failure, 'workspace-open')
+    })
+  }, [sessionId, actions])
+
+  const openPreviewInApp = useCallback((appId, entry, state) => {
+    const bridge = typeof window !== 'undefined' ? window.dsBotApp?.openInApp : null
+    const entryRoot = state?.data?.root || entry.root || ''
+    const targetPath = state?.data?.path || entry.path
+    if (!bridge || typeof bridge.open !== 'function' || !entryRoot) {
+      runPreviewOpenAction(entry, state, 'open')
+      return
+    }
+    const effectiveSessionId = entry.sessionId ?? sessionId
+    void bridge.open(appId, { sessionId: effectiveSessionId ?? '', path: targetPath, dirPath: '', expectedRoot: entryRoot }).then((res) => {
+      const nextDefault = typeof res?.defaultId === 'string' ? res.defaultId : appId
+      setPreviewDefaultAppId(nextDefault)
+    }).catch((failure) => {
+      actions?.reportError?.(failure, 'open-in-app')
+    })
+  }, [sessionId, actions, runPreviewOpenAction])
+
+  const loadMorePreviewEntry = useCallback((entry) => {
+    const prev = fileStatesRef.current[entry.id]
+    if (!prev?.data || prev.loadingMore || (!prev.data.hasMore && !prev.data.truncated)) return
+    const reqId = fileReqsRef.current.get(entry.id) ?? 0
+    const effectiveSessionId = entry.sessionId ?? sessionId
+    const entryRoot = prev.data.root || entry.root || undefined
+    const nextOffset = Number.isSafeInteger(prev.data.nextOffset)
+      ? prev.data.nextOffset
+      : (typeof TextEncoder === 'function' ? new TextEncoder().encode(prev.data.text ?? '').length : String(prev.data.text ?? '').length)
+    setFileStates(current => (current[entry.id]
+      ? { ...current, [entry.id]: { ...current[entry.id], loadingMore: true } }
+      : current))
+    void call('workspace-read', {
+      sessionId: effectiveSessionId,
+      path: prev.data.path || entry.path,
+      offset: nextOffset,
+      byteLimit: PREVIEW_CHUNK_BYTES,
+      ...(entryRoot ? { root: entryRoot, expectedRoot: entryRoot } : {}),
+    })
+      .then((res) => {
+        if (fileReqsRef.current.get(entry.id) !== reqId) return
+        setFileStates((current) => {
+          const cur = current[entry.id]
+          if (!cur?.data) return current
+          const appendedText = typeof res?.text === 'string' ? `${cur.data.text ?? ''}${res.text}` : (cur.data.text ?? '')
+          return {
+            ...current,
+            [entry.id]: {
+              ...cur,
+              loadingMore: false,
+              data: {
+                ...cur.data,
+                text: appendedText,
+                truncated: res?.truncated === true,
+                hasMore: res?.hasMore === true,
+                nextOffset: Number.isSafeInteger(res?.nextOffset) ? res.nextOffset : cur.data.nextOffset,
+                totalBytes: Number.isSafeInteger(res?.totalBytes) ? res.totalBytes : cur.data.totalBytes,
+              },
+            },
+          }
+        })
+      })
+      .catch((failure) => {
+        if (fileReqsRef.current.get(entry.id) !== reqId) return
+        setFileStates(current => (current[entry.id]
+          ? { ...current, [entry.id]: { ...current[entry.id], loadingMore: false } }
+          : current))
+        actions?.reportError?.(failure, 'workspace-read')
+      })
+  }, [sessionId, actions])
 
   const toggleAutoRefresh = useCallback(() => {
     setAutoRefresh((cur) => {
@@ -2105,6 +2320,36 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     return undefined
   }, [visible, hasTerminal, activeTab])
 
+  // Load installed editors/apps for the active preview tab when the Electron bridge is available.
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.dsBotApp?.openInApp : null
+    if (!bridge || typeof bridge.list !== 'function' || !activePreview || !activePreviewRoot) {
+      setPreviewOpenApps([])
+      setPreviewDefaultAppId(null)
+      return undefined
+    }
+    let alive = true
+    const dirRel = parentRelDir(activePreviewRelPath)
+    void bridge.list({ sessionId: activePreviewSessionId ?? '', path: dirRel, expectedRoot: activePreviewRoot }).then((res) => {
+      if (!alive) return
+      setPreviewOpenApps(Array.isArray(res?.apps) ? res.apps : [])
+      setPreviewDefaultAppId(typeof res?.defaultId === 'string' ? res.defaultId : null)
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [activePreviewId, activePreviewRelPath, activePreviewRoot, activePreviewSessionId])
+
+  // Handle Mod+R refresh requests dispatched while focus is inside the right panel.
+  useEffect(() => {
+    if (refreshNonce === prevRefreshNonceRef.current) return
+    prevRefreshNonceRef.current = refreshNonce
+    if (!visible) return
+    if (activePreview) {
+      loadPreviewEntryRef.current(activePreview, { silent: true, retry: true })
+    } else if (activeTab === 'files') {
+      setFileTreeRefreshNonce(n => n + 1)
+    }
+  }, [refreshNonce, visible, activePreview, activeTab])
+
   if (!panel && mountedPlugins.length === 0) return null
 
   return h('div', { className: 'dsb-ws-body' },
@@ -2117,6 +2362,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
           selectedPath: selectedFilePath,
           revealDir: panel?.revealDir ?? null,
           revealNonce: panel?.revealNonce ?? 0,
+          refreshNonce: fileTreeRefreshNonce,
           onOpenFile: openWorkspaceFile,
           active: visible && activeTab === 'files',
           activeRoot: selectedRoot,
@@ -2137,14 +2383,24 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         sessionId: entry.sessionId ?? sessionId,
         file: state.data,
         line: entry.line ?? null,
+        endLine: entry.endLine ?? null,
         lineNonce: entry.lineNonce ?? 0,
         loading: state.loading,
+        loadingMore: state.loadingMore === true,
         error: state.error,
         updated: state.updated === true,
         onReload: () => loadPreviewEntry(entry, { silent: true, retry: true }),
+        onLoadMore: () => loadMorePreviewEntry(entry),
         autoRefresh,
         onToggleAutoRefresh: toggleAutoRefresh,
         onRetry: state.outsideWorkspace ? null : () => loadPreviewEntry(entry, { silent: false, retry: true }),
+        onOpenFile: openWorkspaceFile,
+        onRevealFolder: revealWorkspaceFolder,
+        onOpenInDefaultApp: state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'open'),
+        onRevealInFolder: state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'reveal'),
+        openApps: entry.id === activePreviewId ? previewOpenApps : [],
+        defaultAppId: entry.id === activePreviewId ? previewDefaultAppId : null,
+        onOpenInApp: state.outsideWorkspace ? null : (appId => openPreviewInApp(appId, entry, state)),
       }))
     }),
     hasChanges
