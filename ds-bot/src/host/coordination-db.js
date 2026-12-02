@@ -1321,10 +1321,13 @@ export function openCoordinationDb({
       if (dedupKey !== undefined && dedupKey !== null) {
         const existing = stmt.getInboxByDedup.get(workId, dedupKey)
         if (existing) {
+          const wasArchived = TERMINAL_WORK_STATUSES.has(work.status)
+            && existing.read_at !== null
+            && existing.seq > (work.last_consumed_seq ?? 0)
           return {
             accepted: true,
             deduplicated: true,
-            archived: false,
+            archived: wasArchived,
             message: mapInbox(existing),
             work: mapWork(work),
             readyEnqueued: false,

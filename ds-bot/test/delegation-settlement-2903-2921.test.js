@@ -625,6 +625,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     installAdapter(rt)
     installDelivery(rt)
     installHandoffs(rt)
+    installResume(rt)
     rt.resolveAgent = async id => ctx.get('agents').get(id)
     activeEnvs.push({ ctx, rt })
 
@@ -1071,6 +1072,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     installAdapter(rt)
     installDelivery(rt)
     installHandoffs(rt)
+    installResume(rt)
     rt.resolveAgent = async id => ctx.get('agents').get(id)
     activeEnvs.push({ ctx, rt })
 
@@ -1085,12 +1087,13 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     ctx.sessions.flush = origFlush
     assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exFlush), false, 'flush failure before durability must leave ledger undelivered for crash recovery')
 
-    // 2) wake: false on a terminal work with no live agent archives the note (`queuedInDb: false`) -> must NOT mark ledger delivered.
+    // 2) wake: false on a terminal work with no live agent archives the note (`queuedInDb: false`) -> must NOT mark ledger delivered, even on duplicate retry with same exchangeId.
     const wTerm = rt.coordDb.createWork({ workId: 'w-term-note', botId: 'worker', kind: 'task', sessionId: 'sess-gone' }).work
     rt.coordDb.settleWork({ workId: wTerm.workId, outcome: 'done', force: true, summary: 'Already done' })
     const exNoteDrop = 'ex-note-archived-terminal'
     await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-gone', logicalAddress: wTerm.logicalAddress, text: 'Late note', exchangeId: exNoteDrop, role: 'note', wake: false })
-    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'archived note on terminal work must not mark ledger delivered')
+    await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-gone', logicalAddress: wTerm.logicalAddress, text: 'Late note', exchangeId: exNoteDrop, role: 'note', wake: false })
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'archived note (and its dedup retry) on terminal work must not mark ledger delivered')
 
     // 3) closeWork with empty callerMeta.renderedText preserves canonical `[Work #W99 completed ...]` text.
     const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
@@ -1120,11 +1123,14 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     rt.coordDb.yieldWork({ workId: wLeaf.workId, claimToken: cLeaf.claimToken, nextStatus: 'idle', ackThroughSeq: cLeaf.claimedInboxSeq })
     const raw = new DatabaseSync(rt.coordDb.path)
     try { raw.prepare('DELETE FROM waits WHERE wait_id = ?').run(leafWait.waitId) } finally { raw.close() }
-    // Protect leaf via runningJobs on `sess-leaf` (adapter collects idle works' background jobs too!).
+    // Protect leaf via runningJobs on `sess-leaf` across BOTH runtime reconcile AND startup adoptLiveWork!
     rt.runningJobs = sid => (sid === 'sess-leaf' ? [{ id: 'bg-1' }] : [])
     rt.reconcileScheduler({ reason: 'test_r2_protect', kick: false })
-    assert.equal(rt.coordDb.getWork(wLeaf.workId).status, 'idle', 'idle child with active background job must not be force-stopped')
+    assert.equal(rt.coordDb.getWork(wLeaf.workId).status, 'idle', 'idle child with active background job must not be force-stopped by runtime reconcile')
     assert.equal(rt.coordDb.getWork(wMid.workId).status, 'idle', 'idle parent with open child call must not be swept before its child')
+    await rt.adoptLiveWork({ lazy: false })
+    assert.equal(rt.coordDb.getWork(wLeaf.workId).status, 'idle', 'idle child with active background job must not be force-stopped by adoptLiveWork')
+    assert.equal(rt.coordDb.getWork(wMid.workId).status, 'idle', 'idle parent with open child call must stay idle during adoptLiveWork')
     // Once leaf job stops and leaf is swept, wMid receives leaf's result (waking wMid) instead of archiving it!
     rt.runningJobs = () => []
     rt.reconcileScheduler({ reason: 'test_r2_sweep_leaf', kick: false })
