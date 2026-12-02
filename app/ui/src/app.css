@@ -131,23 +131,27 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .dsb-attach-x svg{width:12px;height:12px}
 .dsb-composer-tools{order:1;display:flex;flex:none;align-self:flex-end}
 .dsb-composer-input{order:2;display:flex;flex:1 1 0;min-width:0;padding:0 8px;box-sizing:border-box}
-.dsb-composer-input textarea{flex:1;width:100%;max-height:168px;margin:0;border:0;outline:0;resize:none;background:none;color:var(--bt-ink);font:inherit;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);overflow-y:auto}
+.dsb-composer-input textarea{flex:1;width:100%;max-height:264px;margin:0;border:0;outline:0;resize:none;background:none;color:var(--bt-ink);font:inherit;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);overflow-y:auto;overscroll-behavior:contain}
 .dsb-composer-input textarea::placeholder{color:color-mix(in srgb,var(--bt-ink) 36%,transparent)}
 .dsb-composer-trailing{order:3;display:flex;flex:none;align-self:flex-end;align-items:center;gap:8px}
 .dsb-send,.dsb-stop{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;cursor:pointer;transition:background-color .15s ease,opacity .15s ease}
 .dsb-send{background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
 .dsb-send:hover:not(:disabled){background:color-mix(in srgb,var(--bt-accent) 90%,transparent)}
-.dsb-send:focus-visible,.dsb-stop:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.dsb-send:focus-visible,.dsb-stop:focus-visible,.dsb-continue-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .dsb-send svg{width:14px;height:14px}
-.dsb-send:disabled{display:none}
+.dsb-send:disabled:not([data-blocked]){display:none}
+.dsb-send[data-blocked]{display:inline-grid;opacity:.42;cursor:not-allowed}
+.dsb-continue-btn{flex:none;height:28px;padding:0 12px;border:0;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);font:inherit;font-size:12px;line-height:28px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .15s ease,opacity .15s ease}
+.dsb-continue-btn:hover:not(:disabled){background:color-mix(in srgb,var(--bt-accent) 90%,transparent)}
+.dsb-continue-btn:disabled{opacity:.5;cursor:default}
 .dsb-stop{background:var(--bt-ink);color:var(--bt-main)}
 .dsb-stop:hover:not(:disabled){background:color-mix(in srgb,var(--bt-ink) 86%,transparent)}
 .dsb-stop:disabled{opacity:.45;cursor:default}
 .dsb-stop svg{width:13px;height:13px}
 /* An empty idle composer offers voice chat where the send button goes; a group chat, dictation. */
-[data-bt-composer]:has(.dsb-send:disabled):not([data-running]) .bt-voice{display:inline-grid}
+[data-bt-composer]:has(.dsb-send:disabled:not([data-blocked])):not([data-running]):not(:has(.dsb-continue-btn)) .bt-voice{display:inline-grid}
 [data-bt-composer][data-running] .bt-voice{display:none!important}
-body[data-bt-room] [data-bt-composer]:has(.dsb-send:disabled):not([data-running]) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
+body[data-bt-room] [data-bt-composer]:has(.dsb-send:disabled:not([data-blocked])):not([data-running]) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
 .dsb-composer-error{margin:0 0 6px 4px;font-size:12px;line-height:16px;color:var(--bt-danger)}
 
 /* User image attachments and click-to-zoom lightbox. */

@@ -625,6 +625,8 @@ test('Classic / menu loads commands lazily, toggles /plan off when active, avoid
     }
     const fileInput = all(tree, n => n.type === 'input' && n.props?.type === 'file')[0]
     fileInput.props.onChange({ target: { files: [new FakeFile(['hello'], 'notes.txt', { type: 'text/plain' })], value: 'x' } })
+    await tick()
+    await tick()
     tree = inst.render()
     ta().props.onChange({ target: { value: '/compact', selectionStart: 8 } })
     tree = inst.render()
@@ -1205,6 +1207,8 @@ test('Failed send protects in-flight image URLs across unmount, re-keys restored
     let tree = instA.render()
     const fileInput = all(tree, n => n.type === 'input' && n.props?.type === 'file')[0]
     fileInput.props.onChange({ target: { files: [new FakeFile(['png'], 'pic.png', { type: 'image/png' })], value: 'x' } })
+    await tick()
+    await tick()
     tree = instA.render()
     imgUrl = createdUrls[0]
     assert.ok(imgUrl)
@@ -1255,6 +1259,8 @@ test('Failed send protects in-flight image URLs across unmount, re-keys restored
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({
       target: { files: [new FakeFile(['png3'], 'bye.png', { type: 'image/png' })], value: 'x' },
     })
+    await tick()
+    await tick()
     tree = instC.render()
     b2Url = createdUrls[beforeLen]
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()

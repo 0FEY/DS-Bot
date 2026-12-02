@@ -1,6 +1,8 @@
 import { createElement as h, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { ChatRows, Shimmer } from '../../../ds-bot/src/client/cells.js'
+import { isHiddenTurn } from '../../../ds-bot/src/client/text.js'
+import { retryShown } from '../../../ds-bot/src/client/turn-error.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArrowDownIcon } from '../../../ds-bot/src/client/icons.js'
 import { findMessageRow, highlightMessage, messageJumpStep } from '../../../ds-bot/src/client/message-jump.js'
@@ -404,6 +406,40 @@ const PendingUserRows = memo(function PendingUserRows({ items, sessionId, classi
       meta))))
 })
 
+const NON_RETRYABLE_CLASSIC_CODES = new Set([
+  'INPUT_CONTENT_BLOCKED',
+  'CONTENT_POLICY',
+  'CONTENT_REFUSED',
+  'MISSING_CREDENTIAL',
+  'INVALID_CREDENTIAL',
+  'AUTH',
+])
+const PAUSED_FAILURE_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+
+function latestRetryableFailure(events, { bot, roster, sessionId, isAgent }) {
+  if (!Array.isArray(events) || events.length === 0) return null
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (!ev) continue
+    if (ev.type === 'turn/start' || ev.type === 'turn/end') return null
+    if (ev.type === 'turn/error') {
+      const data = ev.data ?? {}
+      const host = bot?.failures?.[sessionId]
+      const merged = host !== undefined && host.turn === data.turn ? { ...data, ...host } : data
+      const code = typeof merged.code === 'string' ? merged.code : ''
+      if (isAgent) {
+        if (NON_RETRYABLE_CLASSIC_CODES.has(code)) return null
+        return { turn: merged.turn, code, paused: PAUSED_FAILURE_CODES.has(code) }
+      }
+      if (!bot || isHiddenTurn(roster, sessionId, merged.turn)) return null
+      const blocked = bot.blocked?.code === code ? bot.blocked : undefined
+      if (!retryShown(code, blocked)) return null
+      return { turn: merged.turn, code, paused: PAUSED_FAILURE_CODES.has(code) }
+    }
+  }
+  return null
+}
+
 // Scrollable conversation transcript that owns the live streaming subscription
 // (`useSessionFollow` for DM / Classic / Subagent sessions and `useRoomChat` for group chats).
 export const Transcript = memo(function Transcript({
@@ -427,6 +463,7 @@ export const Transcript = memo(function Transcript({
   onClearPendingUsers,
   onSessionUser,
   onWritingChange,
+  onRetryableFailureChange,
   onOpenSubagent,
   onPopSubagent,
   onSelectSubagentDepth,
@@ -575,6 +612,14 @@ export const Transcript = memo(function Transcript({
   useEffect(() => {
     onWritingChange?.(dmWriting)
   }, [dmWriting, onWritingChange])
+
+  const retryableFailure = useMemo(() => {
+    if (isRoom || viewingSubagent || dmWriting) return null
+    return latestRetryableFailure(dmChat.log.events, { bot, roster, sessionId: activeSessionId, isAgent })
+  }, [isRoom, viewingSubagent, dmWriting, dmChat.log.events, bot, roster, activeSessionId, isAgent])
+  useEffect(() => {
+    onRetryableFailureChange?.(retryableFailure)
+  }, [retryableFailure, onRetryableFailureChange])
 
   // While a DM reply streams text through `api/bot/session`, mark it live with its
   // cumulative text length so `ActivityIndicator` yields immediately and recovers

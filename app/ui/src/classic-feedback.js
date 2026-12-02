@@ -366,3 +366,109 @@ export function ClassicFeedbackDialog({ draft, current, pending = false, error =
   const target = typeof document !== 'undefined' && document?.body ? document.body : null
   return target ? createPortal(modal, target) : modal
 }
+
+/**
+ * Session-level feedback dialog triggered by bare `/feedback` (or `/反馈`) in Classic mode.
+ */
+export function ClassicSessionFeedbackDialog({ open, pending = false, error = '', onClose, onSubmit }) {
+  const [shown, leaving] = useLinger(open, 160)
+  const [category, setCategory] = useState('')
+  const [note, setNote] = useState('')
+  const noteRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return undefined
+    setCategory('')
+    setNote('')
+    const id = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => noteRef.current?.focus())
+      : 0
+    return () => { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id) }
+  }, [open])
+
+  useEscape(onClose, Boolean(open) && !pending)
+
+  if (!shown) return null
+
+  const bytes = utf8Bytes(note)
+  const tooLong = bytes > MAX_NOTE_BYTES
+  const canSubmit = !pending && !tooLong && (note.trim() !== '' || category !== '')
+  const title = t('Send feedback')
+
+  const handleSubmit = (event) => {
+    event?.preventDefault?.()
+    if (!canSubmit) return
+    onSubmit?.({
+      category: category || undefined,
+      text: note.trim(),
+    })
+  }
+
+  const modal = h('div', {
+    className: 'dsb-fb-backdrop',
+    'data-leaving': leaving || undefined,
+    onClick: (event) => { if (event.target === event.currentTarget && !pending) onClose?.() },
+  },
+  h('form', {
+    className: 'dsb-fb-dialog',
+    role: 'dialog',
+    'aria-modal': 'true',
+    'aria-label': title,
+    onSubmit: handleSubmit,
+  },
+  h('div', { className: 'dsb-fb-head' },
+    h('h2', { className: 'dsb-fb-title' }, title),
+    h('button', {
+      type: 'button',
+      className: 'bt-icon-btn',
+      'aria-label': t('Close'),
+      title: t('Close'),
+      disabled: pending,
+      onClick: onClose,
+    }, h(CloseIcon))),
+  h('div', { className: 'dsb-fb-cats', role: 'group', 'aria-label': t('Category') },
+    FEEDBACK_CATEGORIES.map((cat) => {
+      const active = category === cat.id
+      return h('button', {
+        key: cat.id,
+        type: 'button',
+        className: `dsb-fb-cat${active ? ' is-selected' : ''}`,
+        'aria-pressed': active,
+        disabled: pending,
+        onClick: () => setCategory(value => (value === cat.id ? '' : cat.id)),
+      }, t(cat.labelKey))
+    })),
+  h('textarea', {
+    ref: noteRef,
+    className: 'dsb-fb-note',
+    rows: 4,
+    value: note,
+    disabled: pending,
+    placeholder: t('Share feedback about this session…'),
+    'aria-label': t('Feedback note'),
+    onChange: event => setNote(event.target.value),
+    onKeyDown: (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault()
+        handleSubmit()
+      }
+    },
+  }),
+  tooLong ? h('div', { className: 'dsb-fb-err', role: 'alert' }, t('Note is too long')) : null,
+  error ? h('div', { className: 'dsb-fb-err', role: 'alert' }, error) : null,
+  h('div', { className: 'dsb-fb-foot' },
+    h('button', {
+      type: 'button',
+      className: 'bt-soft',
+      disabled: pending,
+      onClick: onClose,
+    }, t('Cancel')),
+    h('button', {
+      type: 'submit',
+      className: 'dsb-fb-submit',
+      disabled: !canSubmit,
+    }, pending ? t('Submitting…') : t('Submit')))))
+
+  const target = typeof document !== 'undefined' && document?.body ? document.body : null
+  return target ? createPortal(modal, target) : modal
+}
