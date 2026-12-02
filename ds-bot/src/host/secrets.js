@@ -247,7 +247,7 @@ export function install(rt) {
   })
   const LOCKED = 'The secrets store is locked. Unlock it in Settings → Secrets, or start DS Bot with DS_BOT_SECRETS_PASSPHRASE_FILE set to a file that holds the passphrase.'
 
-  /** @type {Map<string, {name:string, value?:string, kind?:'external', providerId?:string, reference?:string, purpose:string, scope:'all'|string[], requestedBy:string|null, createdAt:number, updatedAt:number, lastUsedAt?:number}>} */
+  /** @type {Map<string, {name:string, value?:string, kind?:'external', providerId?:string, reference?:string, purpose:string, scope:'all'|string[], requestedBy:string|null, groupPrivate?:boolean, approvedRequesters?:string[], createdAt:number, updatedAt:number, lastUsedAt?:number}>} */
   const secrets = new Map()
   const providerRegistry = createDefaultProviderRegistry({
     ...rt.config?.secretProviders,
@@ -478,7 +478,12 @@ export function install(rt) {
         purpose: typeof entry.purpose === 'string' ? entry.purpose : '',
         scope: entry.scope === 'all' ? 'all' : Array.isArray(entry.scope) ? entry.scope.filter(id => typeof id === 'string') : 'all',
         requestedBy: typeof entry.requestedBy === 'string' ? entry.requestedBy : null,
-        ...(entry.groupPrivate === true ? { groupPrivate: true } : {}),
+        ...(entry.groupPrivate === true ? {
+          groupPrivate: true,
+          approvedRequesters: Array.isArray(entry.approvedRequesters)
+            ? [...new Set(entry.approvedRequesters.filter(id => typeof id === 'string' && id !== ''))]
+            : typeof entry.requestedBy === 'string' && entry.requestedBy !== '' ? [entry.requestedBy] : [],
+        } : {}),
         createdAt: Number(entry.createdAt) || Date.now(),
         updatedAt: Number(entry.updatedAt) || Date.now(),
         ...(Number.isFinite(entry.lastUsedAt) ? { lastUsedAt: entry.lastUsedAt } : {}),
@@ -1103,6 +1108,13 @@ export function install(rt) {
   }
   const secretsView = () => [...secrets.values()].sort((a, b) => a.name.localeCompare(b.name)).map(secretView)
 
+  const groupPrivacy = (secret, approvedBotId) => ({
+    groupPrivate: true,
+    approvedRequesters: approvedBotId === undefined
+      ? secret.approvedRequesters
+      : [...new Set([...(secret?.approvedRequesters ?? []), approvedBotId])],
+  })
+
   const externalItemsForBot = (botId, names) => {
     const nameSet = names === undefined ? null : (names instanceof Set ? names : new Set(names))
     if (nameSet !== null && nameSet.size === 0) return []
@@ -1345,6 +1357,9 @@ export function install(rt) {
         const existing = secrets.get(request.name)
         const groupPrivate = request.roomId !== undefined || existing?.groupPrivate === true
         const purpose = existing?.purpose || (groupPrivate ? '' : request.purpose)
+        const privacy = groupPrivate ? groupPrivacy(existing, botId) : {}
+        const requestedBy = request.roomId !== undefined && existing?.groupPrivate !== true
+          ? botId : existing?.requestedBy ?? botId
         let scope
         if (existing === undefined || request.kind === 'fill') scope = body.scope === 'bot' ? [botId] : 'all'
         else scope = existing.scope === 'all' ? 'all' : [...new Set([...existing.scope, botId])]
@@ -1357,9 +1372,9 @@ export function install(rt) {
             providerId,
             reference,
             purpose,
-            ...(groupPrivate ? { groupPrivate } : {}),
+            ...privacy,
             scope,
-            requestedBy: request.roomId !== undefined ? botId : existing?.requestedBy ?? botId,
+            requestedBy,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
             ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1375,9 +1390,9 @@ export function install(rt) {
             name: request.name,
             value,
             purpose,
-            ...(groupPrivate ? { groupPrivate } : {}),
+            ...privacy,
             scope,
-            requestedBy: request.roomId !== undefined ? botId : existing?.requestedBy ?? botId,
+            requestedBy,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
             ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1407,7 +1422,7 @@ export function install(rt) {
           purpose: typeof body.purpose === 'string' && body.purpose.trim() !== '' ? body.purpose.trim().slice(0, 300) : existing?.purpose ?? '',
           scope: body.scope !== undefined ? cleanScope(body.scope) : existing?.scope ?? 'all',
           requestedBy: existing?.requestedBy ?? null,
-          ...(existing?.groupPrivate === true ? { groupPrivate: true } : {}),
+          ...(existing?.groupPrivate === true ? groupPrivacy(existing) : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
           ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1425,7 +1440,7 @@ export function install(rt) {
           purpose: typeof body.purpose === 'string' && body.purpose.trim() !== '' ? body.purpose.trim().slice(0, 300) : existing?.purpose ?? '',
           scope: body.scope !== undefined ? cleanScope(body.scope) : existing?.scope ?? 'all',
           requestedBy: existing?.requestedBy ?? null,
-          ...(existing?.groupPrivate === true ? { groupPrivate: true } : {}),
+          ...(existing?.groupPrivate === true ? groupPrivacy(existing) : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
           ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1451,7 +1466,12 @@ export function install(rt) {
       const existing = secrets.get(request.name)
       if (existing === undefined) throw new Error(`${request.name} is not saved yet`)
       const scope = canUse(existing, botId) ? existing.scope : [...new Set([...existing.scope, botId])]
-      const secret = { ...existing, scope, updatedAt: Date.now() }
+      const secret = {
+        ...existing,
+        ...(existing.groupPrivate === true ? groupPrivacy(existing, botId) : {}),
+        scope,
+        updatedAt: Date.now(),
+      }
       secrets.set(request.name, secret)
       await commit(request.name, existing, request, (notes) => {
         settle(botId, request, 'allowed')
@@ -1660,7 +1680,7 @@ export function install(rt) {
       const group = isGroupExecution(exec)
       const visible = secretsView().filter(secret => {
         const saved = secrets.get(secret.name)
-        return !saved.groupPrivate || (!group && saved.requestedBy === self && canUse(saved, self))
+        return !saved.groupPrivate || (!group && saved.approvedRequesters?.includes(self) && canUse(saved, self))
       })
       if (visible.length === 0) return 'No keys are saved yet. Ask for one with request_secret.'
       const varFor = name => (shellMode() === 'file' ? `$${envFileName(name)}` : `$${envName(name)}`)

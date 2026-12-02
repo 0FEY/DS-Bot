@@ -438,6 +438,37 @@ test('a group task cannot list another Bot’s group-private key saved for All B
   assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
 })
 
+for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} preserves private catalog access for each approved requester`, async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  rt.roomOf('r1').sessions.m1 = 'g-m1'
+  await rt.save()
+  const name = 'GROUP_TEST_KEY'
+  const args = { name, purpose: 'Group work' }
+  const visibility = async () => Promise.all(['b2', 'm1', 'c3'].map(async bot => (await bench.tool('list_secrets', {}, bot)).text.includes(name)))
+  await bench.tool('request_secret', args, 'g-b2')
+  const [first] = (await bench.view()).secretRequests.b2
+  const saved = await bench.call('secret-set', { requestId: first.id, value: fresh(), scope: 'bot' })
+  assert.equal(saved.ok, true)
+  assert.deepEqual(await visibility(), [true, false, false])
+
+  await bench.tool('request_secret', args, 'g-m1')
+  const [second] = (await bench.view()).secretRequests.m1
+  const approved = await bench.call(endpoint, { requestId: second.id, value: fresh() })
+  assert.equal(approved.ok, true)
+  assert.deepEqual(approved.value.scope, ['b2', 'm1'])
+  assert.deepEqual(await visibility(), [true, true, false])
+
+  assert.equal((await bench.call('secret-set', { name, value: fresh(), scope: 'all' })).ok, true)
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  assert.deepEqual(await visibility(), [true, true, false])
+  assert.equal((await bench.call('secret-update', { name, scope: ['m1', 'c3'] })).ok, true)
+  assert.deepEqual(await visibility(), [false, true, false])
+})
+
 test('a rejected secret delivery is retried only on the original group work', async (t) => {
   const bench = start()
   t.after(bench.stop)
