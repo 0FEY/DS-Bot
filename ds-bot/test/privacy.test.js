@@ -3696,8 +3696,9 @@ test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel 
   // C also cannot bypass A's state update when targeting a secret built from A's assignment.
   assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'cat "../example/bot/${X}rets.json"' })).ran, false)
 
-  // P1-2b: Unknown `cd` options (`cd --bogus /`, `cd -z /`, `pushd -n /`) must keep `cwdUncertain`
-  // true because Bash rejects them, whereas valid POSIX options (`-L`, `-P`, `-e`, `-@`, `--`) recover.
+  // P1-2b: Unknown or non-portable `cd` options (`cd --bogus /`, `cd -z /`, `cd -e /`, `cd -@ /`,
+  // `pushd -n /`) must keep `cwdUncertain` true because `/bin/bash` (macOS) / `/bin/sh` reject them,
+  // whereas portable POSIX options (`-L`, `-P`, `--`) recover.
   assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
     result: { isError: false, value: { sessionId: 'pty-r5-cd', type: 'shell', status: { kind: 'running' }, motd: '' } },
   })).ran, true)
@@ -3705,6 +3706,8 @@ test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel 
   for (const badCd of [
     `cd --bogus ${project}`,
     `cd -z ${project}`,
+    `cd -e ${project}`,
+    `cd -@ ${project}`,
     `cd -LPz ${project}`,
     `pushd -n ${project}`,
   ]) {

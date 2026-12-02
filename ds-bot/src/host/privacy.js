@@ -2901,7 +2901,9 @@ function extractCdTarget(tokens) {
       continue
     }
     if (!sawDoubleDash && val.startsWith('-') && val.length > 1) {
-      if (isPosixCd && positionals === 0 && /^-[LPe@]+$/.test(val)) continue
+      // Only POSIX `-L` and `-P` are universally accepted across `/bin/sh`, macOS Bash 3.2, and zsh;
+      // non-portable flags such as `-e` and `-@` fail in `/bin/bash` on macOS and must stay uncertain.
+      if (isPosixCd && positionals === 0 && /^-[LP]+$/.test(val)) continue
       hasUnknownOption = true
       continue
     }
