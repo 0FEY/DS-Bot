@@ -74,6 +74,37 @@ export function httpError(status, code, message, details = {}) {
   return Object.assign(new Error(message), { status, code, details })
 }
 
+// RFC 6266 Content-Disposition for file downloads, safe for ANY filename.
+// node:http rejects header values containing code points above U+00FF or control
+// characters (ERR_INVALID_CHAR), so a non-ASCII name must never reach writeHead:
+// the ASCII `filename="..."` fallback replaces every non-printable-ASCII byte,
+// while the RFC 5987 `filename*=UTF-8''...` parameter carries the exact name
+// percent-encoded. Control characters are replaced with '_' first so header
+// injection is impossible, and lone UTF-16 surrogates are repaired with
+// toWellFormed() so encodeURIComponent can never throw URIError.
+export function contentDispositionAttachment(name) {
+  const cleaned = String(name ?? 'file')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '_')
+    .toWellFormed()
+  const fallback = cleaned.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  const safeFallback = fallback.trim() === '' ? 'file' : fallback
+  const encoded = encodeURIComponent(cleaned)
+    .replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${safeFallback}"; filename*=UTF-8''${encoded}`
+}
+
+// A mime value travels into the content-type header verbatim, so the same
+// header-validation rule applies: anything that is not printable ASCII (or not
+// a string at all) falls back to a safe binary type instead of crashing the
+// response with ERR_INVALID_CHAR.
+function safeMimeType(mime) {
+  if (typeof mime !== 'string' || mime.trim() === '' || /[^\x20-\x7e]/.test(mime)) {
+    return 'application/octet-stream'
+  }
+  return mime
+}
+
 // Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
 // SSE responses from surfacing as unhandled 'error' events that crash the host.
 function noopErrorListener() {}
@@ -274,9 +305,19 @@ export function sendError(res, error, extraHeaders = {}) {
     : error?.code === 'bot/forbidden' || error?.code === 'bot/refused' ? 403
     : error?.code === 'bot/stale' ? 409
     : 500
-  const code = typeof error?.code === 'string' ? error.code : 'api/internal-error'
-  const message = error?.message ?? 'Internal server error'
-  const details = error?.details && typeof error.details === 'object' ? error.details : {}
+  // Only intentional domain errors may name themselves on the wire. An
+  // unexpected internal failure (a Node runtime error like ERR_INVALID_CHAR,
+  // ENOENT, EACCES, ...) carries no explicit HTTP status and no 'domain/code'
+  // shape, so it must surface as a generic 'api/internal-error' rather than
+  // leaking host internals to API clients. Domain errors keep their code even
+  // when they derive or carry a non-500 status; every 500 uses the generic
+  // message because a domain-shaped code can still wrap a lower-layer OS failure.
+  const code = typeof error?.code === 'string' && (Number.isInteger(error?.status) || error.code.includes('/'))
+    ? error.code
+    : 'api/internal-error'
+  const internal = status === 500
+  const message = internal ? 'Internal server error' : (error?.message ?? 'Internal server error')
+  const details = !internal && error?.details && typeof error.details === 'object' ? error.details : {}
   const headers = { ...extraHeaders }
   if (status === 429 && Number.isFinite(details.retryAfterMs)) {
     headers['retry-after'] = String(Math.max(1, Math.ceil(details.retryAfterMs / 1_000)))
@@ -1342,11 +1383,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
     else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
 
-    const safeName = name.replace(/["\r\n]/g, '_')
     res.writeHead(200, {
-      'content-type': mime,
+      'content-type': safeMimeType(mime),
       'content-length': bytes.length,
-      'content-disposition': `attachment; filename="${safeName}"`,
+      'content-disposition': contentDispositionAttachment(name),
       'cache-control': 'no-store',
     })
     res.end(bytes)

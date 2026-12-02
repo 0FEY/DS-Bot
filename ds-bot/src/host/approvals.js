@@ -95,6 +95,16 @@ function extractDiagnosticOperand(command) {
 export function install(rt) {
   const { ctx } = rt
   const pending = new Map()
+  // Bounded in-process record of privacy approval IDs so post-settlement lookups
+  // (e.g. scrubbing legacy IM `a:` cards on settle) stay fail-closed even without coordDb.
+  const recentPrivacyIds = new Set()
+  const rememberPrivacyId = (id) => {
+    if (recentPrivacyIds.size >= 256) {
+      const oldest = recentPrivacyIds.values().next().value
+      if (oldest !== undefined) recentPrivacyIds.delete(oldest)
+    }
+    recentPrivacyIds.add(id)
+  }
   const executions = new Map()
   const actionScope = new AsyncLocalStorage()
   const approvalListeners = new Set()
@@ -368,6 +378,8 @@ export function install(rt) {
     const vaultShell = owner.roomId !== undefined && request.toolName === VAULT_SHELL_TOOL
     const sanitize = value => rt.redactGroupVault?.(owner.ownerSessionId, value) ?? value
     const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
+    const privacy = request.privacy === true || explicit?.kind === 'privacy'
+    if (privacy) rememberPrivacyId(id)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
@@ -375,7 +387,7 @@ export function install(rt) {
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
       tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
-      ...(request.privacy === true ? { privacy: true } : {}),
+      ...(privacy ? { privacy: true } : {}),
       detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
     const automatic = enabled(owner)
@@ -476,7 +488,7 @@ export function install(rt) {
       // classic sessions, and subagent child sessions stay strictly one-time.
       if (owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
-        && request.privacy !== true
+        && !privacy
         && !explicit
         && !entry.alwaysAllow
         && FILE_ESCALATION_TOOLS.has(entry.tool)
@@ -729,11 +741,14 @@ export function install(rt) {
   const onApproval = listener => { approvalListeners.add(listener); return () => approvalListeners.delete(listener) }
   const isPrivacyApproval = (id) => {
     const key = String(id ?? '')
-    if (pending.get(key)?.privacy === true) return true
+    if (key === '') return false
+    if (pending.get(key)?.privacy === true || recentPrivacyIds.has(key)) return true
     const db = readableCoordDb()
     if (!db) return false
     try {
-      const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
+      // Check all wait statuses (open, resolved, cancelled) so legacy IM `a:` cards
+      // settled on desktop or before upgrade are still recognized and scrubbed.
+      const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
       return wait?.meta?.privacy === true
     } catch {
       return false
