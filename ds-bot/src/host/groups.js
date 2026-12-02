@@ -3606,7 +3606,7 @@ export function install(rt) {
       delete round.nudge
     }
     const alone = round.soleAdmin !== undefined && round.slots.find(slot => slot.id === round.soleAdmin.id)?.status === 'passed'
-    const answered = round.slots.some(slot => ['posted', 'working', 'waiting-approval', 'waiting-answer'].includes(slot.status))
+    const answered = round.slots.some(slot => slot.waitingSecret || ['posted', 'working', 'waiting-approval', 'waiting-answer'].includes(slot.status))
     if (alone && !answered) {
       say(room, { who: 'DS Bot', kind: 'notice', reason: 'admin-passed', names: [round.soleAdmin.name], about: round.soleAdmin.id })
       await rt.save()
@@ -3662,6 +3662,7 @@ export function install(rt) {
     const said = []
     const posted = []
     const startedAt = Date.now()
+    const priorSecretRequests = new Set((rt.state.secretRequests?.[member.id] ?? []).map(request => request.id))
     let worked = false
     const onWork = () => {
       worked = true
@@ -3726,6 +3727,8 @@ export function install(rt) {
       return
     }
     const activeSid = room.sessions?.[member.id] ?? session.id
+    slot.waitingSecret = typeof reply === 'string' && (rt.state.secretRequests?.[member.id] ?? []).some(request =>
+      request.roomId === room.id && request.sessionId === activeSid && request.status === 'pending' && !priorSecretRequests.has(request.id))
     const liveSession = ctx.get?.('agents')?.get(activeSid)?.session ?? { id: activeSid }
     const final = typeof reply === 'string' && !isPass(reply) ? reply : undefined
     const changes = await rt.turnChanges?.(activeSid, finishedTurn)
