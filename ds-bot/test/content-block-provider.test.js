@@ -66,7 +66,60 @@ test('only an explicit provider inspection code identifies a rejected request', 
   assert.equal(codeOf('400 Bad Request'), 'INVALID_REQUEST')
   assert.equal(codeOf('400 {"error":{"code":"invalid_request_error","message":"Unknown value data_inspection_failed"}}'), 'INVALID_REQUEST')
   assert.equal(codeOf('400 {"error":{"code":"invalid_request_error","message":"\\"code\\":\\"data_inspection_failed\\""}}'), 'INVALID_REQUEST')
-  assert.equal(codeOf('413 {"code":"data_inspection_failed"}', 413), 'INVALID_REQUEST')
+  assert.equal(codeOf('422 {"code":"data_inspection_failed"}', 422), 'INVALID_REQUEST')
+  assert.equal(codeOf('413 {"code":"data_inspection_failed"}', 413), 'REQUEST_TOO_LARGE')
   assert.equal(codeOf('400 {"code":"data_inspection_failed"}', 400, 'CONTENT_REFUSED'), 'CONTENT_REFUSED')
   assert.equal(codeOf('403 content_policy_violation', 403, 'AUTH'), 'CONTENT_POLICY')
+})
+
+test('turnFailure classifies common 400/413/404 provider errors into specific codes and extracts HTTP status', () => {
+  const toolHistory = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '400 messages.11.1: `tool_use` ids were found without `tool_result` blocks immediately after: call_50fb',
+  })
+  assert.equal(toolHistory.code, 'TOOL_HISTORY_INVALID')
+  assert.equal(toolHistory.status, 400)
+
+  const anthropicOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210432 tokens > 200000 maximum"}}',
+  })
+  assert.equal(anthropicOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(anthropicOverflow.status, 400)
+
+  const geminiOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '400 The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).',
+  })
+  assert.equal(geminiOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(geminiOverflow.status, 400)
+
+  const tooLarge = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '413 Payload Too Large: request body size exceeds limit',
+  })
+  assert.equal(tooLarge.code, 'REQUEST_TOO_LARGE')
+  assert.equal(tooLarge.status, 413)
+
+  const unsupportedImage = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '{"error":{"message":"This model does not support image inputs."}}',
+  })
+  assert.equal(unsupportedImage.code, 'UNSUPPORTED_CONTENT')
+  assert.equal(unsupportedImage.status, 400)
+
+  const missingModel = turnFailure({
+    code: 'HTTP_404',
+    message: '{"error":{"code":"model_not_found","message":"The model `gpt-nope` does not exist"}}',
+  })
+  assert.equal(missingModel.code, 'UNKNOWN_MODEL')
+  assert.equal(missingModel.status, 404)
+
+  const rateLimitTokens = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'Rate limit exceeded: 10000 tokens per minute',
+  })
+  assert.equal(rateLimitTokens.code, 'INVALID_REQUEST')
 })

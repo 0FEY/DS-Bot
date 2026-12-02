@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
 import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -42,16 +42,33 @@ const requestIdOf = (message) => {
 // implementations live in `overload.js`, which the local-agent adapter uses too.
 export { isOverloadFailure, normalizeFailureCode }
 
+const httpErrorStatusOf = (error, raw) => {
+  const direct = typeof error?.status === 'number' ? error.status : typeof error?.statusCode === 'number' ? error.statusCode : undefined
+  if (direct !== undefined) return direct
+  const fromCode = /^HTTP_(\d{3})$/.exec(typeof error?.code === 'string' ? error.code : '')
+  if (fromCode !== null) {
+    const parsed = Number(fromCode[1])
+    if (parsed >= 400 && parsed <= 599) return parsed
+  }
+  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(raw)
+  if (prefix !== null) {
+    const parsed = Number(prefix[1])
+    if (parsed >= 400 && parsed <= 599) return parsed
+  }
+  return undefined
+}
+
 export function turnFailure(error) {
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   const code = normalizeFailureCode(error)
   const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
+  const status = httpErrorStatusOf(error, raw)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {
     code,
     message,
-    ...(typeof error?.status === 'number' ? { status: error.status } : {}),
+    ...(status === undefined ? {} : { status }),
     ...(requestId === undefined ? {} : { requestId }),
     ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
   }
@@ -2036,7 +2053,7 @@ export function install(rt) {
         const reason = event.data?.reason
         const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
         const failure = rawFailure !== undefined && overflowFailure
-          ? { ...rawFailure, code: 'CONTEXT_WINDOW_EXCEEDED' }
+          ? { ...rawFailure, code: rawFailure.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' }
           : rawFailure
         if (failure !== undefined) noteTurnFailure(id, failure)
         if (failure?.code === 'HOSTED_ENGINE_ROUTE') {

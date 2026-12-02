@@ -20,7 +20,7 @@ import { LlmError, createAssistantMessage, createSystemMessage, createUserMessag
 import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
-import { INPUT_CONTENT_BLOCKED, normalizeFailureCode } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isContextOverflowMessage, isRequestTooLargeMessage, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
@@ -1154,13 +1154,13 @@ export function install(rt) {
       const code = current?.code ?? current?.failure?.code
       const status = current?.status ?? current?.failure?.status
       const message = String(current?.message ?? current?.failure?.message ?? current ?? '')
-      if (code === OVERFLOW || status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message)) return true
+      if (code === OVERFLOW || code === REQUEST_TOO_LARGE || status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message) || isContextOverflowMessage(message) || isRequestTooLargeMessage(current, message)) return true
       current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
     }
     return false
   }
 
-  const PREFIX_SHAPE_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'INVALID_REPLAY_STATE'])
+  const PREFIX_SHAPE_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'INVALID_REPLAY_STATE', TOOL_HISTORY_INVALID])
   const AMBIGUOUS_400_CODES = new Set(['', 'UNKNOWN', 'PI_AI_ERROR'])
   const isPrefixShapeError = (error) => {
     const seen = new Set()
@@ -4372,8 +4372,10 @@ export function install(rt) {
   // its hard line. A real bad request on such a part costs one move: the fresh part is
   // below the line, so the same refusal then keeps its real error there.
   async function overflowed(agent, failure) {
-    if (failure?.code === OVERFLOW) return true
-    if (failure?.code !== 'INVALID_REQUEST' || normalizeFailureCode(failure) === INPUT_CONTENT_BLOCKED) return false
+    if (failure?.code === OVERFLOW || failure?.code === REQUEST_TOO_LARGE) return true
+    const normalized = failure === undefined || failure === null ? undefined : normalizeFailureCode(failure)
+    if (normalized === OVERFLOW || normalized === REQUEST_TOO_LARGE) return true
+    if (failure?.code !== 'INVALID_REQUEST' || normalized !== 'INVALID_REQUEST') return false
     const message = String(failure.message ?? '')
     if (failure.status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message)) return true
     if (localPart(agent.session)) return false
@@ -4399,7 +4401,7 @@ export function install(rt) {
       startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], runtimeLost: true, hard: true })
       return undefined
     }
-    if (code !== OVERFLOW && code !== 'INVALID_REQUEST') return next()
+    if (code !== OVERFLOW && code !== REQUEST_TOO_LARGE && code !== 'INVALID_REQUEST') return next()
     await rt.load()
     const { agent } = payload
     if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure)) return next()
@@ -4644,7 +4646,7 @@ export function install(rt) {
     // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
     const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
     const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
-    if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === INPUT_CONTENT_BLOCKED)) return
+    if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === REQUEST_TOO_LARGE || failCode === TOOL_HISTORY_INVALID || failCode === INPUT_CONTENT_BLOCKED)) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
     const nextTurn = agent.inbox?.nextTurn ?? []
@@ -5648,10 +5650,15 @@ export function install(rt) {
     const reason = end?.data?.reason
     const lastFailure = reason?.kind === 'error' ? reason.error : undefined
     const recorded = bot.failures?.[targetId]
-    const contentBlocked = normalizeFailureCode(lastFailure) === INPUT_CONTENT_BLOCKED
+    const normalizedLast = lastFailure === undefined ? undefined : normalizeFailureCode(lastFailure)
+    const canUseRecorded = end === undefined || reason?.kind === 'error'
+    const contentBlocked = normalizedLast === INPUT_CONTENT_BLOCKED
       || (end === undefined && recorded?.code === INPUT_CONTENT_BLOCKED)
-    const overflow = !contentBlocked && (recorded?.code === OVERFLOW || await overflowed(agent, lastFailure))
-    if (!contentBlocked && !overflow) {
+    const toolHistoryInvalid = !contentBlocked && (normalizedLast === TOOL_HISTORY_INVALID
+      || (canUseRecorded && recorded?.code === TOOL_HISTORY_INVALID))
+    const overflow = !contentBlocked && !toolHistoryInvalid
+      && ((canUseRecorded && (recorded?.code === OVERFLOW || recorded?.code === REQUEST_TOO_LARGE)) || await overflowed(agent, lastFailure))
+    if (!contentBlocked && !toolHistoryInvalid && !overflow) {
       throw new Error('This conversation does not need a recovery switch')
     }
     if (!isCurrent()) throw new Error('Unknown conversation part')

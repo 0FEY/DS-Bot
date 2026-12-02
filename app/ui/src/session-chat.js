@@ -1029,7 +1029,7 @@ const TurnErrorRow = memo(function TurnErrorRow({ row, bot, sessionId, useRoster
     })
   }
   const code = row.error?.code ?? ''
-  const text = failureText(code, { name: bot?.name ?? t('This Bot'), provider: t('The model service') })
+  const text = failureText(code, { name: bot?.name ?? t('This Bot'), provider: t('The model service'), status: row.error?.status })
   const title = code === 'AUTH' ? code : (row.error?.message || code || undefined)
   return h('div', { className: 'bt-fail', 'data-settled': '', role: 'status', title },
     h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)))

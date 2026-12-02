@@ -2,7 +2,7 @@
 // in, see the latest errors, and download the log. Also the toast for actions that
 // fail away from any form (menus, the palette).
 import { createElement as h, useEffect, useState } from 'react'
-import { clearClientErrors, clientErrors, clientFacts, failureLabel, issueUrl, WHAT_MAX } from './diagnostics.js'
+import { clearClientErrors, clientErrors, clientFacts, extractProviderReason, failureLabel, issueUrl, shouldShowProviderReason, WHAT_MAX } from './diagnostics.js'
 import { dateLocale, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
 import { SPRING_SHAPE } from './motion.js'
@@ -34,7 +34,14 @@ export function whenText(time) {
 }
 
 function entrySummary(entry) {
-  if (entry.source === 'turn') return failureLabel(entry.code, entry.text)
+  if (entry.source === 'turn') {
+    const label = failureLabel(entry.code, entry.text)
+    if (shouldShowProviderReason(entry.code)) {
+      const detail = extractProviderReason(entry.text, entry.code)
+      if (detail !== '' && detail !== label) return `${label}: ${detail}`
+    }
+    return label
+  }
   return entry.text
 }
 

@@ -7,6 +7,27 @@
 // code; the audit body stays for the card and the diagnostics.
 export const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
 export const INPUT_CONTENT_BLOCKED = 'INPUT_CONTENT_BLOCKED'
+export const REQUEST_TOO_LARGE = 'REQUEST_TOO_LARGE'
+export const TOOL_HISTORY_INVALID = 'TOOL_HISTORY_INVALID'
+
+const INPUT_CONTENT_BLOCKED_CODES = new Set([
+  'data_inspection_failed',
+  'content_policy_violation',
+  'content_filter',
+  'moderation_blocked',
+])
+const GENERIC_REQUEST_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'PI_AI_ERROR', 'UNKNOWN'])
+const GENERIC_HTTP_REQUEST_CODE = /^HTTP_(?:400|404|413|422)$/
+
+// Extract the HTTP status from structured fields, an `HTTP_NNN` code, or a leading status prefix.
+function statusOf(error, message) {
+  if (typeof error?.status === 'number') return error.status
+  if (typeof error?.statusCode === 'number') return error.statusCode
+  const codeMatch = /^HTTP_(\d{3})$/.exec(typeof error?.code === 'string' ? error.code : '')
+  if (codeMatch !== null) return Number(codeMatch[1])
+  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
+  return prefix === null ? undefined : Number(prefix[1])
+}
 
 // The pinned OpenAI-compatible adapter preserves the provider JSON in the failure message.
 function inputContentBlocked(error, message) {
@@ -19,8 +40,67 @@ function inputContentBlocked(error, message) {
     return false
   }
   const detail = body?.error ?? body
-  return detail?.code === 'data_inspection_failed' || detail?.type === 'data_inspection_failed'
+  const code = typeof detail?.code === 'string' ? detail.code.trim().toLowerCase() : ''
+  const type = typeof detail?.type === 'string' ? detail.type.trim().toLowerCase() : ''
+  return INPUT_CONTENT_BLOCKED_CODES.has(code) || INPUT_CONTENT_BLOCKED_CODES.has(type)
 }
+
+const TOOL_HISTORY_PATTERNS = [
+  /\btool_use\b[^.\n]{0,80}\bwithout\b[^.\n]{0,40}\btool_result\b/i,
+  /\btool_result\b[^.\n]{0,80}\bwithout\b[^.\n]{0,40}\btool_use\b/i,
+  /\bunexpected\s+[`'"]?tool_use_id[`'"]?\b/i,
+  /\bmessages?\s+with\s+role\s+[`'"]?tool[`'"]?\s+must\s+be\s+a\s+response\s+to\b/i,
+  /\btool_call_id\b[^.\n]{0,80}\b(?:did\s+not\s+have\s+response|missing\s+tool|without\s+(?:a\s+)?(?:matching\s+)?tool)\b/i,
+  /\bassistant\s+message\s+with\s+[`'"]?tool_calls[`'"]?\s+must\s+be\s+followed\s+by\s+tool\s+messages\b/i,
+  /\bno\s+tool\s+output\s+found\s+for\s+function\s+call\b/i,
+  /\bfunction_call\b[^.\n]{0,80}\bwithout\b[^.\n]{0,40}\bfunction_call_output\b/i,
+]
+export const isToolHistoryInvalidMessage = (message) => {
+  const text = String(message ?? '')
+  return text !== '' && TOOL_HISTORY_PATTERNS.some(pattern => pattern.test(text))
+}
+
+const NON_CONTEXT_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
+const BYTE_PAYLOAD_LIMIT = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\blength\s+limit\s+exceeded\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b/i
+const CONTEXT_OVERFLOW_PATTERNS = [
+  /(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])/i,
+  /\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b/i,
+  /\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?too\s+(?:large|long)\s+for\s+(?:(?:this|the)\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b/i,
+  /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b/i,
+  /\b(?:input|prompt|request|messages?)\b.{0,40}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+(?:length|window))?|maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?)\b/i,
+  /\btoo\s+many\s+(?:input|prompt|context)\s+tokens\b/i,
+  /\b(?:context|prompt|input)\s+token\s+limit\s+exceeded\b/i,
+  /\breduce\s+the\s+length\s+of\s+the\s+messages\b/i,
+]
+
+export function isContextOverflowMessage(message) {
+  const text = String(message ?? '')
+  if (text === '' || NON_CONTEXT_LIMIT.test(text)) return false
+  if (BYTE_PAYLOAD_LIMIT.test(text) && !/\btokens?\b/i.test(text)) return false
+  return CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(text))
+}
+
+export function isRequestTooLargeMessage(error, message) {
+  const text = String(message ?? '')
+  if (statusOf(error, text) === 413) return !isContextOverflowMessage(text)
+  return text !== '' && BYTE_PAYLOAD_LIMIT.test(text) && !isContextOverflowMessage(text)
+}
+
+const UNSUPPORTED_CONTENT_PATTERNS = [
+  /\b(?:does\s+not|doesn't|cannot|can't)\s+support\s+(?:image|images|vision|multimodal|audio|video|file|files|pdf|document)\b/i,
+  /\b(?:image|images|vision|multimodal|audio|video|pdf|document)\s+(?:input|inputs|content|attachments?|blocks?)\s+(?:is|are)\s+not\s+supported\b/i,
+  /\bunsupported\s+(?:image|media|content|file|attachment)\s+type\b/i,
+  /\bmodel\s+is\s+not\s+multimodal\b/i,
+]
+const isUnsupportedContentMessage = message => message !== '' && UNSUPPORTED_CONTENT_PATTERNS.some(pattern => pattern.test(message))
+
+const UNKNOWN_MODEL_PATTERNS = [
+  /(?<![a-z0-9_])model_not_found(?![a-z0-9_])/i,
+  /\bmodel\b[^.\n]{0,80}\b(?:does\s+not\s+exist|not\s+found|is\s+unavailable|no\s+longer\s+available)\b/i,
+  /\b(?:unknown|invalid|no\s+such|unsupported)\s+model\b/i,
+]
+const isUnknownModelMessage = message => message !== '' && UNKNOWN_MODEL_PATTERNS.some(pattern => pattern.test(message))
+
 // Explicit auth/quota/billing signals (including explicit HTTP/status 401/402/403)
 // always take precedence so non-standard provider errors are never misclassified as
 // transient server overload (#2555).
@@ -31,7 +111,8 @@ const NON_OVERLOAD_CODES = new Set([
   'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
   'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_MISSING',
   'CONTENT_POLICY', 'CONTENT_REFUSED', INPUT_CONTENT_BLOCKED, 'INVALID_REQUEST', 'INVALID_CONFIG',
-  'CONTEXT_WINDOW_EXCEEDED',
+  'CONTEXT_WINDOW_EXCEEDED', REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID,
+  'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
 ])
 const OVERLOAD_STATUSES = new Set([503, 529])
 const OVERLOAD_PROVIDER_CODES = new Set(['overloaded_error', 'service_unavailable'])
@@ -72,6 +153,13 @@ export function normalizeFailureCode(error) {
   if (rawCode === 'INVALID_REQUEST' && inputContentBlocked(error, raw)) return INPUT_CONTENT_BLOCKED
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
   if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
+  if (GENERIC_REQUEST_CODES.has(rawCode) || GENERIC_HTTP_REQUEST_CODE.test(rawCode)) {
+    if (isToolHistoryInvalidMessage(raw)) return TOOL_HISTORY_INVALID
+    if (isContextOverflowMessage(raw)) return 'CONTEXT_WINDOW_EXCEEDED'
+    if (isRequestTooLargeMessage(error, raw)) return REQUEST_TOO_LARGE
+    if (isUnsupportedContentMessage(raw)) return 'UNSUPPORTED_CONTENT'
+    if (isUnknownModelMessage(raw)) return 'UNKNOWN_MODEL'
+  }
   return rawCode
 }
 
