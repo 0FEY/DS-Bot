@@ -21,7 +21,7 @@ import { botReactionIdentity } from '../../../ds-bot/src/client/reaction-key.js'
 import { ReplyGuide } from '../../../ds-bot/src/client/reading.js'
 import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
-import { clockLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
+import { clockLabel, elapsedLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
 import { FailureCell, failureText } from '../../../ds-bot/src/client/turn-error.js'
 import { ViaTag, contentParts, mentionableBots } from '../../../ds-bot/src/client/user-message.js'
@@ -33,7 +33,7 @@ import { DeliveredImage } from './delivered-image.js'
 import { ImageLightbox } from './image-lightbox.js'
 import { getAppLocale } from './locale.js'
 import { MarkdownImageSession } from './markdown-image.js'
-import { buildSessionRowParts, extractTurnFacts } from './session-transcript.js'
+import { buildSessionRowParts, extractTurnFacts, groupClassicTurnRows } from './session-transcript.js'
 import { CHAT_NODE_SLOT, SlotOutlet, slots as defaultSlots } from './slots.js'
 import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
 import { UserMessageText, copyableUserText } from './user-text.js'
@@ -1231,6 +1231,44 @@ const TurnTailRow = memo(function TurnTailRow({ row, sessionId, useRoster, actio
     h(LearningTurnTail, { turn: row.turnInfo, sessionId, useRoster, actions }))
 })
 
+export const TurnProcessBar = memo(function TurnProcessBar({ group, children }) {
+  const autoOpen = Boolean(group.running || group.errored)
+  const [override, setOverride] = useState(null)
+  const open = override !== null ? override : autoOpen
+  const toggle = () => setOverride(prev => !(prev !== null ? prev : autoOpen))
+  const duration = Number.isFinite(group.durationMs) && group.durationMs >= 1000
+    ? elapsedLabel(group.durationMs)
+    : ''
+  const primaryLabel = group.running
+    ? t('Working…')
+    : (group.toolCount > 0 && group.toolCount === group.stepCount
+      ? (group.toolCount === 1 ? t('1 tool call') : t('{count} tool calls', { count: group.toolCount }))
+      : (group.stepCount === 1 ? t('1 step') : t('{count} steps', { count: group.stepCount })))
+  const showToolBadge = group.toolCount > 0 && (group.running || group.toolCount !== group.stepCount)
+
+  return h('div', {
+    className: 'dsb-turn-proc',
+    'data-turn-process': String(group.turn),
+    'data-open': open ? '' : undefined,
+    'data-running': group.running ? '' : undefined,
+    'data-errored': group.errored ? '' : undefined,
+  },
+  h('button', {
+    type: 'button',
+    className: 'dsb-turn-proc-head',
+    'aria-expanded': open,
+    onClick: toggle,
+  },
+  h('span', { className: 'dsb-turn-proc-chev', 'aria-hidden': true }, h(ChevronRightIcon)),
+  group.running ? h('span', { className: 'dsb-turn-proc-dot', 'aria-hidden': true }) : null,
+  h('span', { className: 'dsb-turn-proc-label' }, primaryLabel),
+  showToolBadge ? h('span', { className: 'dsb-tool-pill' },
+    group.toolCount === 1 ? t('1 tool') : t('{count} tools', { count: group.toolCount })) : null,
+  group.errored ? h('span', { className: 'dsb-tool-pill', 'data-tone': 'warn' }, t('Stopped')) : null,
+  duration ? h('span', { className: 'dsb-turn-proc-time' }, duration) : null),
+  open ? h('div', { className: 'dsb-turn-proc-body' }, children) : null)
+})
+
 
 const EMPTY_SPEAKERS = new Set()
 
@@ -1393,6 +1431,32 @@ export function advanceReplyWatermark(state, sessionId, ready, rows, options = {
     return { next: current, added }
   }
   return { next: { sessionId, maxSeq, reloadEpoch }, added }
+}
+
+function renderClassicGroupedRows(props) {
+  const segments = groupClassicTurnRows(props.rows)
+  return segments.flatMap((seg) => {
+    if (seg.kind === 'turn-process') {
+      const inner = renderTranscriptRows({ ...props, rows: seg.rows })
+      return [h(TurnProcessBar, { key: seg.key, group: seg }, inner)]
+    }
+    return renderTranscriptRows({ ...props, rows: [seg.row] })
+  })
+}
+
+function splitClassicTrailingOpenTurn(committed, live) {
+  if (!Array.isArray(live) || live.length === 0) return { settled: committed, trailing: [] }
+  const liveTurn = live.find(row => Number.isInteger(row?.turn))?.turn
+  if (!Number.isInteger(liveTurn)) return { settled: committed, trailing: [] }
+  let splitAt = committed.length
+  for (let i = committed.length - 1; i >= 0; i -= 1) {
+    const row = committed[i]
+    if (row?.turn === liveTurn && row.kind !== 'user') splitAt = i
+    else if (Number.isInteger(row?.turn) && row.turn !== liveTurn) break
+    else if (row?.kind === 'user' || row?.kind === 'turn-tail') break
+  }
+  if (splitAt === committed.length) return { settled: committed, trailing: [] }
+  return { settled: committed.slice(0, splitAt), trailing: committed.slice(splitAt) }
 }
 
 export function SessionTranscript({
@@ -1649,16 +1713,28 @@ export function SessionTranscript({
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   }
 
+  const classicSplit = useMemo(
+    () => (classic ? splitClassicTrailingOpenTurn(rowParts.committed, rowParts.live) : null),
+    [classic, rowParts.committed, rowParts.live],
+  )
+  const committedTargetRows = classic ? classicSplit.settled : rowParts.committed
+
   // Committed and live rows must be siblings in one keyed list: a live tool call that
   // commits keeps the same component instance instead of unmounting into another subtree.
   // The committed elements are memoized without `thinkingAt`, so stream chunks and
   // reasoning clocks never repaint finished history.
-  const committedElements = useMemo(() => renderTranscriptRows({
-    ...rowProps,
-    thinkingAt: undefined,
-    rows: rowParts.committed,
-  }), [
-    rowParts.committed, canLoadEarlierParts, firstUnreadKey, sessionId, bot, roster, actions, toolActions, classic,
+  const committedElements = useMemo(() => (classic
+    ? renderClassicGroupedRows({
+      ...rowProps,
+      thinkingAt: undefined,
+      rows: committedTargetRows,
+    })
+    : renderTranscriptRows({
+      ...rowProps,
+      thinkingAt: undefined,
+      rows: committedTargetRows,
+    })), [
+    committedTargetRows, canLoadEarlierParts, firstUnreadKey, sessionId, bot, roster, actions, toolActions, classic,
     useUi, useRoster, useTurnClock, useWork, useHeldCards,
     useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, registry, lang,
     resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
@@ -1668,9 +1744,17 @@ export function SessionTranscript({
     handleSelectFeedback, handleRetractFeedback, renderEarlierUserText, renderEarlierUserAttachments, renderEarlierDeliverables,
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   ])
-  const liveElements = rowParts.live.length === 0
-    ? []
-    : renderTranscriptRows({ ...rowProps, rows: rowParts.live, initialSpeakers: committedSpeakers })
+  const liveElements = classic
+    ? (classicSplit.trailing.length === 0 && rowParts.live.length === 0
+      ? []
+      : renderClassicGroupedRows({
+        ...rowProps,
+        rows: [...classicSplit.trailing, ...rowParts.live],
+        initialSpeakers: committedSpeakers,
+      }))
+    : (rowParts.live.length === 0
+      ? []
+      : renderTranscriptRows({ ...rowProps, rows: rowParts.live, initialSpeakers: committedSpeakers }))
   const projected = [...committedElements, ...liveElements]
 
   const feedbackDialog = feedbackEnabled ? h(ClassicFeedbackDialog, {

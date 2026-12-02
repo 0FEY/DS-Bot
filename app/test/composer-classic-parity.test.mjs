@@ -780,11 +780,13 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
   })
   try {
     let tree = inst.render()
-    // Badge strips "(Recommended)" from display while keeping raw label for submission.
+    // Badge strips "(Recommended)" from display while keeping raw label for submission,
+    // and multi-select pre-selects "(Recommended)" options by default.
     assert.equal(all(tree, n => n.props?.className === 'dsb-cq-rec').length, 1)
     const opts = all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
     assert.equal(opts.length, 2)
-    opts[0].props.onClick()
+    assert.equal(opts[0].props['aria-pressed'], true)
+    assert.equal(opts[1].props['aria-pressed'], false)
     opts[1].props.onClick()
     tree = inst.render()
 
@@ -828,14 +830,15 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
     }
     tree = inst.render()
     assert.equal(all(tree, n => n.props?.className === 'dsb-cq-timer').length, 1, 'timed question renders countdown badge')
-    all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props.onClick()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props.onClick()
     all(tree, n => n.type === 'textarea' && n.props?.className === 'bt-q-input')[0].props.onChange({ target: { value: 'in progress note' } })
     tree = inst.render()
     team.userQuestions[0] = { ...entry, id: 'continued:call-42', callId: 'call-42', mode: 'continued' }
     tree = inst.render()
     assert.equal(all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Dismiss question').length, 0, 'continued question hides Dismiss')
     assert.equal(all(tree, n => n.type === 'textarea' && n.props?.className === 'bt-q-input')[0].props.value, 'in progress note', 'draft text survives blocking -> continued transition')
-    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true, 'selected option survives blocking -> continued transition')
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true, 'recommended option stays selected across blocking -> continued transition')
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props['aria-pressed'], true, 'selected option survives blocking -> continued transition')
   } finally {
     inst.unmount()
   }

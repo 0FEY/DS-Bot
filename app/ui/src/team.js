@@ -710,6 +710,10 @@ export function createTeam() {
       return result
     },
     stopAgent: (agentId, sessionId) => after(call('stop-agent', sessionId ? { agentId, sessionId } : { agentId })),
+    stopSubagent: (sessionId, parentSessionId) => after(call('stop-subagent', {
+      sessionId,
+      ...(parentSessionId ? { parentSessionId } : {}),
+    })),
     sessionControls: sessionId => call('session-controls', { sessionId }),
     selectSessionModel: (sessionId, ref, effort) => after(call('session-model', {
       sessionId,
@@ -731,6 +735,7 @@ export function createTeam() {
     sessionFiles: (sessionId, query = '') => call('session-files', { sessionId, query }),
     answerUserQuestion: (sessionId, requestId, answers) => after(call('session-question-answer', { sessionId, requestId, answers })),
     dismissUserQuestion: (sessionId, requestId) => after(call('session-question-dismiss', { sessionId, requestId })),
+    holdUserQuestion: (sessionId, requestId, held = true) => after(call('session-question-hold', { sessionId, requestId, held })),
     updateSessionQueue: (sessionId, itemId, action) => after(call('session-queue-update', { sessionId, itemId, action })),
     steerSessionQueue: (sessionId, itemIds) => after(call('session-queue-update', {
       sessionId,
@@ -857,6 +862,26 @@ export function createTeam() {
         }
         return syncActivePreviewFields({ ...prev, previews: nextPreviews })
       }, fileSessionId)
+    },
+    openMarkdownPreview: ({ id, title, content, sessionId: docSessionId = null } = {}) => {
+      if (typeof content !== 'string' || content.trim() === '') return
+      const label = typeof title === 'string' && title.trim() !== '' ? title.trim() : t('Plan')
+      const rawId = typeof id === 'string' && id.trim() !== '' ? id.trim() : label
+      const tabId = `preview:doc:${rawId}`
+      openWorkspaceTab(tabId, (prev) => {
+        const nextPreviews = {
+          ...prev.previews,
+          [tabId]: {
+            id: tabId,
+            path: label,
+            virtual: true,
+            kind: 'markdown',
+            text: content,
+            sessionId: docSessionId ?? prev.sessionId ?? null,
+          },
+        }
+        return syncActivePreviewFields({ ...prev, previews: nextPreviews })
+      }, docSessionId)
     },
     openChanges: async (changes) => {
       if (!changes || typeof changes !== 'object' || typeof changes.sessionId !== 'string' || !Number.isInteger(changes.seq)) return
@@ -1055,6 +1080,32 @@ export function createTeam() {
       openSession: actions.openSession,
     })
     const stopBrowsers = browserCtrl.start()
+    const blockingQuestionKey = (entry) => {
+      const token = entry?.callId !== undefined && entry?.callId !== null && entry?.callId !== ''
+        ? entry.callId
+        : entry?.id
+      if (token === undefined || token === null || token === '') return ''
+      return typeof entry?.sessionId === 'string' && entry.sessionId !== ''
+        ? `${entry.sessionId}:${token}`
+        : String(token)
+    }
+    const reconcileBlockingQuestions = () => {
+      // Never falsely rescue in-progress Classic question text while the live feed is disconnected.
+      if ((connection.getSnapshot()?.status ?? 'connected') !== 'connected') return
+      const list = userQuestions.getSnapshot()
+      const statusMap = new Map()
+      for (const item of Array.isArray(list) ? list : []) {
+        if (!item?.sessionId) continue
+        if (item.kind === 'plan-review') {
+          if (!statusMap.has(item.sessionId)) {
+            statusMap.set(item.sessionId, { pendingInteraction: { kind: 'plan-review', id: blockingQuestionKey(item) } })
+          }
+          continue
+        }
+        statusMap.set(item.sessionId, { pendingInteraction: { kind: 'question', id: blockingQuestionKey(item) } })
+      }
+      questionDrafts.reconcileBlocking(statusMap, roster.getSnapshot())
+    }
     const cleanups = [
       startComputerBridge({
         call,
@@ -1063,6 +1114,8 @@ export function createTeam() {
         onAllowForeground: botId => actions.computerAllowForeground(botId),
       }),
       roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
+      userQuestions.subscribe(reconcileBlockingQuestions),
+      status.subscribe(reconcileBlockingQuestions),
       store.attachWindowListeners(globalThis.window),
     ]
     if (typeof document === 'undefined' || !document.hidden) startTimer()

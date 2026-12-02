@@ -763,6 +763,39 @@ export function install(rt) {
     return agents
   }
 
+  // Stop a single subagent session (used when viewing a continuable subagent and clicking Stop).
+  async function stopSubagent(childSessionId, parentSessionId) {
+    await rt.load()
+    if (typeof childSessionId !== 'string' || childSessionId === '') return false
+    const liveAgent = serviceOf(ctx, 'agents')?.get?.(childSessionId)
+    const header = liveAgent?.session?.header
+    const knownParent = subagentParent.get(childSessionId)
+      ?? subagentJobParents.get(childSessionId)
+      ?? (header?.origin === 'subagent' && typeof header.parentSession === 'string' ? header.parentSession : undefined)
+      ?? (typeof parentSessionId === 'string' && parentSessionId !== '' ? parentSessionId : undefined)
+    // Verify the subagent belongs to an owned session before interrupting.
+    const isOwned = (id) => typeof id === 'string' && id !== '' && (
+      rt.agentOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.chatOwners?.has?.(id) === true
+      || subagentParent.has(id)
+    )
+    if (!knownParent || !isOwned(knownParent)) return false
+    let stopped = false
+    try {
+      const interrupted = await serviceOf(ctx, 'subagents')?.interrupt?.(childSessionId, { kind: 'user', parentSessionId: knownParent })
+      if (interrupted) stopped = true
+    } catch { /* ignore */ }
+    if (liveAgent && typeof liveAgent.cancel === 'function') {
+      try {
+        liveAgent.cancel({ kind: 'user' })
+        stopped = true
+      } catch { /* ignore */ }
+    }
+    return stopped
+  }
+
   // Stop for a DSH Agent: cancels only `sessionId` when specified (and owned by this Agent),
   // or ends every running Session of the Agent when omitted (e.g. phone-wide Stop).
   async function stopAgent(agentId, sessionId) {
@@ -2487,5 +2520,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

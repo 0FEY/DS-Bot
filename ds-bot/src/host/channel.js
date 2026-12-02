@@ -1158,6 +1158,11 @@ export function install(rt) {
             String(body.agentId ?? ''),
             typeof body.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : undefined,
           ))
+        case 'stop-subagent':
+          return ok(await rt.stopSubagent(
+            String(body.sessionId ?? ''),
+            typeof body.parentSessionId === 'string' && body.parentSessionId !== '' ? body.parentSessionId : undefined,
+          ))
         case 'dismiss-question':
           await rt.load()
           if (rt.own(state.questions, body.sessionId) !== undefined) {

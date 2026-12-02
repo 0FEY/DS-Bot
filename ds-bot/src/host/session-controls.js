@@ -379,6 +379,43 @@ export function install(rt) {
       const onAbort = () => {
         finish(() => reject(userQuestionError('ask_user_question was aborted before the user answered', 'ASK_ABORTED')))
       }
+      const armTimer = (ms) => {
+        clearTimeout(waitTimer)
+        waitTimer = undefined
+        if (!Number.isFinite(ms) || ms < 0) return
+        entry.remainingMs = ms
+        if (entry.held) {
+          delete entry.deadlineAt
+          notify()
+          return
+        }
+        entry.deadlineAt = Date.now() + ms
+        notify()
+        waitTimer = setTimeout(() => {
+          finish(() => reject(userQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT')))
+        }, ms)
+        waitTimer.unref?.()
+      }
+      const setHeld = (nextHeld) => {
+        if (settled || !isTimed) return false
+        const held = nextHeld !== false
+        if (entry.held === held) return true
+        if (held) {
+          if (Number.isFinite(entry.deadlineAt)) {
+            entry.remainingMs = Math.max(0, entry.deadlineAt - Date.now())
+          }
+          clearTimeout(waitTimer)
+          waitTimer = undefined
+          delete entry.deadlineAt
+          entry.held = true
+          notify()
+          return true
+        }
+        entry.held = false
+        if (Number.isFinite(entry.remainingMs)) armTimer(entry.remainingMs)
+        else notify()
+        return true
+      }
       const userQuestions = serviceOf(ctx, 'userQuestions')
       const attachWindow = () => {
         if (settled || !isTimed || windowAttached || typeof userQuestions?.attachWait !== 'function') return
@@ -391,13 +428,7 @@ export function install(rt) {
               if (settled || localAbort.signal.aborted) break
               const remainingMs = Number(frame?.remainingMs)
               if (Number.isFinite(remainingMs) && remainingMs >= 0) {
-                entry.deadlineAt = Date.now() + remainingMs
-                notify()
-                clearTimeout(waitTimer)
-                waitTimer = setTimeout(() => {
-                  finish(() => reject(userQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT')))
-                }, remainingMs)
-                waitTimer.unref?.()
+                armTimer(remainingMs)
               }
             }
           } catch {
@@ -411,10 +442,12 @@ export function install(rt) {
         ...(typeof callId === 'string' && callId !== '' ? { callId } : {}),
         kind: kindOfQuestions(questions),
         timed: isTimed,
+        held: false,
         questions,
         at: Date.now(),
         resolve: value => finish(() => resolve(value)),
         reject: err => finish(() => reject(err)),
+        setHeld,
         attachWindow,
         releaseWindow: () => {
           // When the local desktop window disconnects, release the timed-wait claim so the Host
@@ -538,6 +571,8 @@ export function install(rt) {
         kind: entry.kind,
         mode: 'blocking',
         ...(entry.timed ? { timed: true } : {}),
+        ...(entry.held ? { held: true } : {}),
+        ...(entry.held && Number.isFinite(entry.remainingMs) ? { remainingMs: entry.remainingMs } : {}),
         ...(entry.deadlineAt !== undefined ? { deadlineAt: entry.deadlineAt } : {}),
         questions: entry.questions,
         at: entry.at,
@@ -1034,6 +1069,19 @@ export function install(rt) {
     return { accepted: true }
   }
 
+  async function holdUserQuestion(body) {
+    writeCheck()
+    await rt.load()
+    const sessionId = requireSessionId(body?.sessionId)
+    if (!isDrawableQuestionSession(sessionId)) throw notFound('Unknown session')
+    const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : ''
+    if (requestId === '') throw invalid('A question id is required')
+    const entry = pendingQuestions.get(requestId)
+    if (entry === undefined || entry.sessionId !== sessionId) throw stale('This question is no longer open')
+    const held = body?.held !== false
+    return { accepted: entry.setHeld?.(held) === true, held: entry.held === true }
+  }
+
   async function updateQueue(body) {
     writeCheck()
     await rt.load()
@@ -1160,6 +1208,7 @@ export function install(rt) {
     'files',
     'question-answer',
     'question-dismiss',
+    'question-hold',
     'queue-update',
   ])
 
@@ -1183,6 +1232,8 @@ export function install(rt) {
         return await answerUserQuestion(body)
       case 'question-dismiss':
         return await dismissUserQuestion(body)
+      case 'question-hold':
+        return await holdUserQuestion(body)
       case 'queue-update':
         return await updateQueue(body)
       default:
