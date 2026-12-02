@@ -262,7 +262,12 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   }
 
   function originOf(target) {
-    return unknownPageOrigins.get(target) ?? new URL(target.url()).origin
+    // The live origin wins while the page has one: a tab that moved on to another
+    // origin no longer carries the write's evidence, so it must not report the
+    // write's origin forever. The binding is the fallback for a page whose own
+    // origin is null, the way a chrome-error page's is.
+    const live = new URL(target.url()).origin
+    return live === 'null' ? unknownPageOrigins.get(target) ?? live : live
   }
 
   async function waitForPageReady(target) {
@@ -700,8 +705,25 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         const browser = context.browser()
         if (targetWatch.openerId && browser) {
           browserCdp = await browser.newBrowserCDPSession()
+          // Enabling discovery replays targetCreated for every target that already
+          // exists, in no guaranteed order against the command's response. A popup
+          // an earlier write from this page left hanging would re-enter the watch
+          // on every later write and stall it past its deadline, so targets that
+          // predate the watch are excluded by id no matter when their replay
+          // arrives, and the listeners attach only after discovery is on.
+          const preexisting = new Set()
+          try {
+            for (const info of (await browserCdp.send('Target.getTargets')).targetInfos ?? []) {
+              preexisting.add(info.targetId)
+            }
+          } catch {
+            // Without the target list the replay cannot be told apart from new
+            // popups; attaching the listeners after discovery still keeps every
+            // replay that precedes its response out of the watch.
+          }
+          await browserCdp.send('Target.setDiscoverTargets', { discover: true })
           browserCdp.on('Target.targetCreated', ({ targetInfo }) => {
-            if (targetInfo.type === 'page' && targetInfo.openerId === targetWatch.openerId) {
+            if (targetInfo.type === 'page' && targetInfo.openerId === targetWatch.openerId && !preexisting.has(targetInfo.targetId)) {
               targetWatch.pending.set(targetInfo.targetId, targetInfo.url ?? '')
             }
           })
@@ -711,7 +733,6 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
           browserCdp.on('Target.targetDestroyed', ({ targetId }) => {
             targetWatch.pending.delete(targetId)
           })
-          await browserCdp.send('Target.setDiscoverTargets', { discover: true })
           targetWatch.available = true
         }
       } catch {
@@ -731,6 +752,35 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
             await new Promise(resolve => setTimeout(resolve, 25))
           }
           if ([...targetWatch.pending.values()].some(url => !url)) throw new Error('the page the action opened did not finish loading')
+          if ([...targetWatch.pending.values()].some(url => url.startsWith('chrome-error://'))) throw new Error('the browser page navigated to an error page')
+          // Playwright surfaces a committed target as a page of its own only once
+          // its attach finishes, which can trail the target's url update. The popup
+          // checks below skip a popup Playwright has not attached yet, so within
+          // the same deadline every committed target must surface as a page (or
+          // close) before they run.
+          const popupTargets = new Map()
+          const identify = popup => {
+            if (popupTargets.has(popup)) return
+            popupTargets.set(popup, null)
+            void (async () => {
+              let cdp
+              try {
+                cdp = await context.newCDPSession(popup)
+                popupTargets.set(popup, (await cdp.send('Target.getTargetInfo')).targetInfo?.targetId ?? null)
+              } catch {
+                popupTargets.set(popup, null)
+              } finally {
+                if (cdp) await cdp.detach().catch(() => {})
+              }
+            })()
+          }
+          const surfaced = targetId => popups.some(popup => popupTargets.get(popup) === targetId)
+          while (![...targetWatch.pending.keys()].every(surfaced) && Date.now() < deadline) {
+            for (const popup of popups) identify(popup)
+            if ([...targetWatch.pending.keys()].every(surfaced)) break
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
+          if (![...targetWatch.pending.keys()].every(surfaced)) throw new Error('the page the action opened could not be observed')
         }
         // Popup waits run together: serially, every hanging popup would cost the whole
         // action timeout. domcontentloaded is enough: a committed document means the
@@ -743,8 +793,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         // whether it happened in the action's own tab or in a popup it opened.
         if (target.url().startsWith('chrome-error://')) throw new Error('the browser page navigated to an error page')
         for (const popup of popups) {
-          if (popup.isClosed()) continue
           if (crashedPages.has(popup)) throw new Error('the browser page closed or crashed during the action')
+          if (popup.isClosed()) continue
           if (popup.url().startsWith('chrome-error://')) throw new Error('the browser page navigated to an error page')
         }
         return () => snapshotText().catch(error => unknownResult(action, error, target, popups))

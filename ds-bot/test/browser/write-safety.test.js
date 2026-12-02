@@ -618,19 +618,60 @@ test('a target=_blank POST whose response dies mid-body is reported as unknown',
   const actions = []
   const gate = action => { actions.push(action) }
   const snapshot = await session.open(fixture.url)
-  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish broken blank')))
+  const ref = findRef(snapshot, 'Publish broken blank')
+  const result = await gateScope.run(gate, () => session.click(ref))
   assert.match(result, /was sent, but its result is unknown/)
   assert.match(result, /Do not repeat it/)
   assert.equal(fixture.counters.truncate, 1)
   assert.equal(actions.length, 1)
 
-  await session.snapshotText()
+  // The repeat is blocked before any observation, before the gate and the server.
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish broken blank" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.truncate, 1)
+  assert.equal(actions.length, 1)
+
+  // The truncated document keeps the write's own URL, so the popup itself carries
+  // the evidence. Observing the popup — not the tab the write started from —
+  // lifts the lock: nothing has touched the original tab up to this point.
+  const popupTab = (await session.tabs()).findIndex(tab => tab.url !== fixture.url)
+  assert.notEqual(popupTab, -1)
+  await session.selectTab(popupTab)
   const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
   assert.notEqual(originalTab, -1)
   const page = await session.selectTab(originalTab)
   await gateScope.run(gate, () => session.click(findRef(page, 'Publish broken blank')))
   assert.equal(actions.length, 2)
   await waitFor(() => fixture.counters.truncate === 2)
+})
+
+test('a hanging popup left behind does not poison later writes from the same tab', { timeout: 20_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+
+  // The first write opens a popup whose response never arrives. The write ends
+  // unknown, and the hanging window stays open in the browser afterwards.
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish delayed blank')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  // Observing the page lifts the lock. The hanging popup is still there, and the
+  // browser target list still replays it when the next write starts watching.
+  await session.snapshotText()
+
+  // A fast same-tab write from the same opener must not inherit the leftover
+  // popup: it completes with its normal snapshot instead of stalling on the
+  // hanging target into another unknown result.
+  const publish = await gateScope.run(gate, () => session.click(findRef(result, 'Publish')))
+  assert.doesNotMatch(publish, /result is unknown/)
+  assert.match(publish, /Saved/)
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.submit === 1)
 })
 
 test('a fast target=_blank POST form completes with a normal snapshot', { timeout: 15_000 }, async (t) => {
