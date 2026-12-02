@@ -870,7 +870,7 @@ test('empty inflight: orphan leaf work with existing D2 completed log recovers c
   assert.equal(host3.agentOf('dm-d').calls.length, 0)
 })
 
-test('empty inflight: top-level orphan leaf and waiting_work background task handoff notify their callers visibly', async (t) => {
+test('empty inflight: top-level orphan leaf notifies its foreground caller visibly while legacy task:* parent is retired', async (t) => {
   const home = tempHome('ds-bot-orphan-bg-')
   const team = seedTeam({
     bots: {
@@ -901,35 +901,19 @@ test('empty inflight: top-level orphan leaf and waiting_work background task han
     })
     const c1 = db.claimReady({ workId: 'w-top' })
     db.beginDeliveryAttempt({ workId: 'w-top', claimToken: c1.claimToken, throughSeq: c1.claimedInboxSeq, idempotencyKey: 'dk-w-top' })
-
-    // Child orphan work owned by c whose parent is background task `task:task-1`.
-    db.createWork({
-      workId: 'w-bg', workRef: 'W15', botId: 'c', kind: 'task', logicalAddress: 'task:w-bg',
-      status: 'idle', parentWorkId: 'task:task-1',
-    })
-    db.createCall({
-      callId: 'c_w-bg', parentWorkId: 'task:task-1', childWorkId: 'w-bg',
-      callerBotId: 'a', calleeBotId: 'c', returnAddress: 'task:task-1',
-      initialMessage: { dedupKey: 'req-w-bg', bodyPreview: 'BG work', payload: { text: 'BG work', role: 'request' } },
-    })
-    const c2 = db.claimReady({ workId: 'w-bg' })
-    db.beginDeliveryAttempt({ workId: 'w-bg', claimToken: c2.claimToken, throughSeq: c2.claimedInboxSeq, idempotencyKey: 'dk-w-bg' })
   })
 
   const host = startHost(t, { home, team })
   await host.rt.adoptLiveWork()
-  await settle(() => host.agentOf('dm-a').calls.length > 0 && host.agentOf('a-task-1').calls.length > 0)
+  await settle(() => host.agentOf('dm-a').calls.length > 0)
 
   assert.equal(host.rt.coordDb.getWork('w-top').status, 'failed')
-  assert.equal(host.rt.coordDb.getWork('w-bg').status, 'failed')
+  assert.equal(host.rt.coordDb.getWork('task:task-1').status, 'stopped')
+  assert.equal(host.rt.botOf('a').tasks[0].retired, true)
 
   const fgMsg = host.agentOf('dm-a').calls.find(([kind]) => kind === 'followup')?.[1]
   assert.ok(fgMsg, 'foreground caller notified of orphaned top-level work')
   assert.equal(fgMsg.source.coordWorkId, 'fg:a')
-
-  const taskMsg = host.agentOf('a-task-1').calls.find(([kind]) => kind === 'followup')?.[1]
-  assert.ok(taskMsg, 'waiting background task session woken with failure notice')
-  assert.equal(taskMsg.source.coordWorkId, 'task:task-1')
 })
 
 test('strict conservatism: never aborts paused, needs_verification, need_input, non-leaf, group room_work, live running, queued inbox, question, approval, or secret works', async (t) => {
@@ -1190,59 +1174,6 @@ test('multi-child D2 recovery delivers EVERY child reply for the same parent, sk
   assert.match(bBody, /First sibling answer\./, 'w-1 reply must be delivered')
   assert.match(bBody, /Second sibling answer\./, 'w-2 reply must be delivered')
   assert.doesNotMatch(bBody, /Already handled earlier\./, 'already-acknowledged w-3-done must not be duplicated')
-})
-
-test('top-level child work with D2 completed log wakes waiting_work background task session without spamming foreground', async (t) => {
-  const home = tempHome('ds-bot-orphan-bg-ledger-')
-
-  const team = seedTeam({
-    bots: {
-      a: {
-        id: 'a', name: 'Chief', role: 'Boss', sessionId: 'dm-a', createdAt: 1,
-        tasks: [{ id: 'task-1', title: 'Audit', sessionId: 'a-task-1', status: 'waiting_work', createdAt: 100, updatedAt: 100 }],
-      },
-      b: { id: 'b', name: 'Writer', role: 'Dev', sessionId: 'dm-b', createdAt: 2 },
-      c: { id: 'c', name: 'Reviewer', role: 'QA', sessionId: 'dm-c', createdAt: 3 },
-    },
-  })
-
-  seedCoord(home, (db) => {
-    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'dm-a' })
-    db.createWork({
-      workId: 'task:task-1', botId: 'a', kind: 'task', logicalAddress: 'task:task-1',
-      status: 'waiting', parentWorkId: 'fg:a', sessionId: 'a-task-1',
-    })
-    db.createWork({
-      workId: 'w-bg-answered', workRef: 'W22', botId: 'c', kind: 'task', logicalAddress: 'task:w-bg-answered',
-      status: 'idle', parentWorkId: 'task:task-1', sessionId: 'dm-c',
-    })
-    db.createCall({
-      callId: 'c_w-bg-answered', parentWorkId: 'task:task-1', childWorkId: 'w-bg-answered',
-      callerBotId: 'a', calleeBotId: 'c', returnAddress: 'task:task-1',
-      initialMessage: { dedupKey: 'req-bg-ans', bodyPreview: 'Audit bg', payload: { text: 'Audit bg', role: 'request' } },
-    })
-    const clm = db.claimReady({ workId: 'w-bg-answered' })
-    db.beginDeliveryAttempt({ workId: 'w-bg-answered', claimToken: clm.claimToken, throughSeq: clm.claimedInboxSeq, idempotencyKey: 'dk-bg-ans', sessionId: 'dm-c' })
-  })
-
-  const logs = new Map([
-    ['dm-c', [
-      { type: 'turn/start', data: { turn: 1 } },
-      { type: 'user/message', data: { source: { kind: SOURCE_KIND, idempotencyKey: 'dk-bg-ans', role: 'request' }, content: [{ type: 'text', text: 'Audit bg' }] } },
-      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Recovered background audit answer.' }] } } },
-      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-    ]],
-  ])
-
-  const host2 = startHost(t, { home, team, logs })
-  await host2.rt.adoptLiveWork()
-
-  assert.equal(host2.rt.coordDb.getWork('w-bg-answered').status, 'done', 'child work settled via D2 log recovery')
-  await settle(() => host2.agentOf('a-task-1').calls.length === 1)
-  const taskDeliveries = host2.agentOf('a-task-1').calls.filter(([kind]) => kind === 'followup')
-  assert.equal(taskDeliveries.length, 1, 'waiting_work background task woken with recovered reply')
-  assert.match(textOf(taskDeliveries[0][1].content), /Recovered background audit answer\./)
-  assert.equal(host2.agentOf('dm-a').calls.length, 0, 'foreground chat is not spammed')
 })
 
 test('a caller-repair failure rolls the whole empty-shell drop back atomically instead of committing a partial settle', async (t) => {

@@ -105,9 +105,7 @@ export function install(rt) {
         connected: `Connected — you can talk to ${values.target} now.`,
         stopped: 'Stopped.',
         idle: 'Nothing is running.',
-        backgrounded: 'Moved the current turn to the background. Send a new message whenever you are ready.',
-        backgroundGroupOnly: 'Moving a turn to the background is only available in a Bot private chat.',
-        backgroundFailed: 'Could not move the current turn to the background right now.',
+        backgroundRetired: '/background is retired. Send a message directly to queue it, or use /steer <message>.',
         steerUsage: 'Write a message after /steer.',
         stale: 'This card was already answered.',
         noFile: 'This file cannot be sent here; send it on the computer.',
@@ -131,9 +129,7 @@ export function install(rt) {
         connected: `已连接，现在可以和 ${values.target} 说话了。`,
         stopped: '已停下。',
         idle: '现在没有在做的活。',
-        backgrounded: '已将当前工作转到后台，现在可以继续发新消息。',
-        backgroundGroupOnly: '转到后台仅支持 Bot 私聊。',
-        backgroundFailed: '当前暂时无法将这一轮转到后台。',
+        backgroundRetired: '/background 已下线。直接发消息会排队处理，或用 /steer <内容> 插话。',
         steerUsage: '请在 /steer 后写要插话的内容。',
         stale: '这张卡已经答过了。',
         noFile: '这个文件发不过去，请在电脑上发。',
@@ -157,9 +153,7 @@ export function install(rt) {
         connected: `已連線，現在可以和 ${values.target} 說話了。`,
         stopped: '已停下。',
         idle: '現在沒有在做的活。',
-        backgrounded: '已將目前工作轉到背景，現在可以繼續發新訊息。',
-        backgroundGroupOnly: '轉到背景僅支援 Bot 私聊。',
-        backgroundFailed: '目前暫時無法將這一輪轉到背景。',
+        backgroundRetired: '/background 已下線。直接發訊息會排隊處理，或用 /steer <內容> 插話。',
         steerUsage: '請在 /steer 後寫要插話的內容。',
         stale: '這張卡已經答過了。',
         noFile: '這個檔案傳不過去，請在電腦上傳。',
@@ -183,9 +177,7 @@ export function install(rt) {
         connected: `接続しました。${values.target} と話せます。`,
         stopped: '停止しました。',
         idle: '実行中のタスクはありません。',
-        backgrounded: '現在の作業をバックグラウンドへ移動しました。新しいメッセージを送れます。',
-        backgroundGroupOnly: 'バックグラウンドへの移動は Bot との個別チャットでのみ使えます。',
-        backgroundFailed: '今は現在のターンをバックグラウンドへ移動できません。',
+        backgroundRetired: '/background は廃止されました。そのままメッセージを送ると順番に処理されます。割り込む場合は /steer <メッセージ> を使ってください。',
         steerUsage: '/steer の後にメッセージを入力してください。',
         stale: 'このカードは回答済みです。',
         noFile: 'このファイルはここでは送信できません。PC から送信してください。',
@@ -209,9 +201,7 @@ export function install(rt) {
         connected: `연결되었습니다. 이제 ${values.target}와(과) 대화할 수 있습니다.`,
         stopped: '중지되었습니다.',
         idle: '진행 중인 작업이 없습니다.',
-        backgrounded: '현재 작업을 백그라운드로 옮겼습니다. 새 메시지를 보낼 수 있습니다.',
-        backgroundGroupOnly: '백그라운드로 옮기기는 Bot 개인 채팅에서만 사용할 수 있습니다.',
-        backgroundFailed: '지금은 현재 턴을 백그라운드로 옮길 수 없습니다.',
+        backgroundRetired: '/background 명령은 종료되었습니다. 메시지를 그대로 보내면 대기열에 추가되며, 끼어들려면 /steer <메시지>를 사용하세요.',
         steerUsage: '/steer 뒤에 보낼 메시지를 입력해 주세요.',
         stale: '이미 응답한 카드입니다.',
         noFile: '이 파일은 여기서 보낼 수 없습니다. 컴퓨터에서 보내 주세요.',
@@ -235,9 +225,7 @@ export function install(rt) {
         connected: `Conectado — ya puedes hablar con ${values.target}.`,
         stopped: 'Detenido.',
         idle: 'No hay nada en curso.',
-        backgrounded: 'El turno actual pasó a segundo plano. Puedes enviar un nuevo mensaje cuando quieras.',
-        backgroundGroupOnly: 'Pasar un turno a segundo plano solo está disponible en un chat privado con un Bot.',
-        backgroundFailed: 'No se pudo pasar el turno actual a segundo plano ahora mismo.',
+        backgroundRetired: '/background se ha retirado. Envía un mensaje directamente para ponerlo en cola, o usa /steer <mensaje>.',
         steerUsage: 'Escribe un mensaje después de /steer.',
         stale: 'Esta tarjeta ya fue respondida.',
         noFile: 'Este archivo no se puede enviar por aquí; envíalo desde el ordenador.',
@@ -261,9 +249,7 @@ export function install(rt) {
         connected: `Connecté — vous pouvez maintenant parler à ${values.target}.`,
         stopped: 'Arrêté.',
         idle: 'Rien n’est en cours.',
-        backgrounded: 'Le tour en cours a été déplacé en arrière-plan. Vous pouvez envoyer un nouveau message.',
-        backgroundGroupOnly: 'Le déplacement en arrière-plan n’est disponible que dans une discussion privée avec un Bot.',
-        backgroundFailed: 'Impossible de déplacer le tour en cours en arrière-plan pour le moment.',
+        backgroundRetired: '/background a été retiré. Envoyez un message directement pour le mettre en file d’attente, ou utilisez /steer <message>.',
         steerUsage: 'Écrivez un message après /steer.',
         stale: 'Cette carte a déjà reçu une réponse.',
         noFile: 'Ce fichier ne peut pas être envoyé ici ; envoyez-le depuis l’ordinateur.',
@@ -287,9 +273,7 @@ export function install(rt) {
         connected: `Verbunden — du kannst jetzt mit ${values.target} sprechen.`,
         stopped: 'Gestoppt.',
         idle: 'Aktuell läuft nichts.',
-        backgrounded: 'Der aktuelle Durchlauf wurde in den Hintergrund verschoben. Du kannst jetzt eine neue Nachricht senden.',
-        backgroundGroupOnly: 'Das Verschieben in den Hintergrund ist nur im Einzelchat mit einem Bot verfügbar.',
-        backgroundFailed: 'Der aktuelle Durchlauf kann gerade nicht in den Hintergrund verschoben werden.',
+        backgroundRetired: '/background wurde eingestellt. Sende eine Nachricht direkt für die Warteschlange oder nutze /steer <Nachricht>.',
         steerUsage: 'Schreibe eine Nachricht nach /steer.',
         stale: 'Diese Karte wurde bereits beantwortet.',
         noFile: 'Diese Datei kann hier nicht gesendet werden; sende sie am Computer.',
@@ -841,6 +825,9 @@ export function install(rt) {
   const requests = new Map()
   const consumedRequests = new Set()
   const withheldOrigins = new Map()
+  // Private `ask_user` cards withheld from IM delivery, keyed by question id (memory-only).
+  const withheldQuestions = new Map()
+  const sentQuestions = new Set()
   // IM origin held across a part switch until the resumed/handoff message opens.
   const resumedOrigins = new Map()
   const jobImageBytes = (job) => {
@@ -978,14 +965,52 @@ export function install(rt) {
   }
   const warnWithheldOrigin = (sessionId, turn) => {
     const withheld = withheldOrigins.get(sessionId)
-    if (withheld === null) return
+    if (withheld?.warned === true) return
     const origin = origins.get(sessionId)
     if (withheld === undefined && origin === undefined) return
     const reason = withheld?.reason ?? 'IM origin is no longer routable'
     const platform = withheld?.platform ?? platformOfOrigin(origin?.connId)
-    setWithheldOrigin(sessionId, null)
+    setWithheldOrigin(sessionId, { reason, platform, warned: true })
     rt.warn('ds-bot: IM reply withheld: %s (session=%s turn=%s source=%s)', reason, sessionId,
       Number.isInteger(turn) ? turn : 'unknown', imPlatform(platform)?.id ?? 'unknown')
+  }
+  const withheldReasonCode = (reason) => {
+    if (reason === 'unknown IM request') return 'unknown-request'
+    if (reason === 'API turn cannot claim an IM origin') return 'api-turn'
+    if (reason === 'IM origin is no longer routable') return 'unroutable'
+    return 'mixed-origin'
+  }
+  const pruneQuestionImState = () => {
+    const openIds = new Set(Object.values(state.questions ?? {}).map(question => question?.id).filter(Boolean))
+    for (const id of withheldQuestions.keys()) if (!openIds.has(id)) withheldQuestions.delete(id)
+    for (const id of sentQuestions) if (!openIds.has(id)) sentQuestions.delete(id)
+  }
+  const questionImWithheld = (sessionId, question) => {
+    if (question === undefined || typeof question.id !== 'string' || question.id === '') return undefined
+    if (rt.groupOwners.has(sessionId) || sentQuestions.has(question.id)) return undefined
+    const cached = withheldQuestions.get(question.id)
+    if (cached !== undefined) return cached
+    if (cardOrigin(sessionId, question) !== undefined) return undefined
+    const withheld = withheldOrigins.get(sessionId)
+    const liveOrigin = origins.get(sessionId)
+    if (withheld === undefined && liveOrigin === undefined) return undefined
+    const reason = withheld?.reason ?? 'IM origin is no longer routable'
+    const rawPlatform = withheld?.platform ?? platformOfOrigin(liveOrigin?.connId)
+    const platform = imPlatform(rawPlatform)?.id
+    const entry = {
+      reason: withheldReasonCode(reason),
+      ...(platform !== undefined ? { platform } : {}),
+    }
+    withheldQuestions.set(question.id, entry)
+    return entry
+  }
+  const recordWithheldQuestions = () => {
+    pruneQuestionImState()
+    for (const [sessionId, question] of Object.entries(state.questions ?? {})) {
+      if (questionImWithheld(sessionId, question) !== undefined) {
+        warnWithheldOrigin(sessionId, turnWork.get(sessionId)?.turn)
+      }
+    }
   }
   const clearImOrigin = (sessionId) => {
     resetOrigin(sessionId)
@@ -1730,24 +1755,8 @@ export function install(rt) {
           await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
           return
         }
-        if (target.botId === undefined) {
-          await sendText(conn, msg.chat, text('backgroundGroupOnly'))
-          await persistInboundSeen()
-          return
-        }
-        const operationId = inboundKey !== '' ? `im:${conn.platform}:bg:${inboundKey}` : undefined
-        let res
-        try {
-          res = await rt.moveForegroundToBackground({ botId: target.botId, operationId })
-        } catch (error) {
-          const terminal = ['bot/idle', 'bot/stale', 'bot/card-open', 'bot/pending-input', 'bot/unsupported', 'bot/read-only'].includes(error?.code)
-          if (!terminal) releaseInboundSeen()
-          else await persistInboundSeen()
-          await sendText(conn, msg.chat, text(error?.code === 'bot/idle' ? 'idle' : 'backgroundFailed'))
-          return
-        }
         await persistInboundSeen()
-        await sendText(conn, msg.chat, text(res?.moved ? 'backgrounded' : 'idle'))
+        await sendText(conn, msg.chat, text('backgroundRetired'))
         return
       }
       let promptMode = 'queue'
@@ -1982,6 +1991,8 @@ export function install(rt) {
         // A card follows its own turn: only the chat that asked for it gets one.
         const origin = cardOrigin(sessionId, question)
         if (origin === undefined || origin.conn.id !== conn.id) continue
+        sentQuestions.add(question.id)
+        withheldQuestions.delete(question.id)
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.question(question) : undefined
         await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.question(bot.name, question), buttons, true)
       }
@@ -2638,7 +2649,16 @@ export function install(rt) {
       && (!requireBinding || (ownerBotId !== undefined && saved.binding === `bot:${ownerBotId}`))
     if (!valid || nonImTurn.has(sessionId)) {
       if (!valid && !origins.has(sessionId)) nonImTurn.add(sessionId)
-      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) dropOrigin(sessionId)
+      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) {
+        if (saved !== undefined) {
+          markWithheldOrigin(
+            sessionId,
+            valid || saved.mixed === true ? 'turn origin was dropped or mixed' : 'IM origin is no longer routable',
+            saved.mixed === true ? undefined : platformOfOrigin(saved.connId),
+          )
+        }
+        dropOrigin(sessionId)
+      }
       return
     }
     claimOrigin(sessionId, saved.connId, saved.chatKey, saved.senderId, saved.binding)
@@ -2898,6 +2918,7 @@ export function install(rt) {
       // working and post later; only a Bot's turn ending ends the chat's claim. A
       // pending reset means the turn never got a message to classify, so apply it now.
       if (rt.roomOf(session.id) === undefined) {
+        recordWithheldQuestions()
         resetOrigin(session.id)
         detachHeldOrigin(session.id)
       } else if (pendingReset.delete(session.id)) {
@@ -3023,6 +3044,7 @@ export function install(rt) {
         launchOrigins.delete(key)
       }
     }
+    recordWithheldQuestions()
     void trackOutbound(diffCards().then(settleGone).catch(() => {}))
     void trackOutbound(sync().catch(() => {}))
   })
@@ -3055,6 +3077,8 @@ export function install(rt) {
       resumedOrigins.clear()
       launchOrigins.clear()
       taintedCoordWorks.clear()
+      withheldQuestions.clear()
+      sentQuestions.clear()
       return Promise.all([...runners.keys()].map(stop)).then(async () => {
         await drainOutboundBounded()
         runtimeWritesClosed = true
@@ -3084,7 +3108,7 @@ export function install(rt) {
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
-  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
+  Object.assign(rt, { imView, imStatusView, imViaView, questionImWithheld, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
     taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
   })
 }

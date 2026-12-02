@@ -4447,3 +4447,77 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
   const turnInput = codexCalls.find(call => call.method === 'turn/start').params.input.map(block => block.text ?? '').join('\n')
   assert.doesNotMatch(turnInput, /## Working inside DS Bot/, 'no bridge rules in the Codex replay prompt either')
 })
+
+test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls back when --add-dir is unsupported', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-claude-adddir-'))
+  t.after(() => { rmSync(base, { recursive: true, force: true }) })
+  const mainDir = join(base, 'main')
+  const projA = join(base, 'proj-a')
+  const projB = join(base, 'proj-b')
+  mkdirSync(mainDir)
+  mkdirSync(projA)
+  mkdirSync(projB)
+
+  const echoArgsScript = join(base, 'fake-claude-args.mjs')
+  writeFileSync(echoArgsScript, `
+const args = process.argv.slice(2)
+if (process.env.REJECT_ADD_DIR === '1' && args.includes('--add-dir')) {
+  process.stderr.write("error: unknown option '--add-dir'\\n")
+  process.exit(1)
+}
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-adddir' }) + '\\n')
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', () => {
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: JSON.stringify(args) }] } }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'sid-adddir', result: JSON.stringify(args) }) + '\\n')
+})
+`)
+
+  const engine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+
+  const session = await engine.open('s-add', {
+    cwd: mainDir,
+    extraDirs: [mainDir, projA, projB, projA],
+  })
+  const received = []
+  await engine.prompt(session, [{ type: 'text', text: 'check' }])
+  for (;;) {
+    const event = await session.next()
+    received.push(event)
+    if (event.type === 'done' || event.type === 'error') break
+  }
+  const textEvent = received.find(e => e.type === 'text')
+  assert.ok(textEvent, 'received args text')
+  const passedArgs = JSON.parse(textEvent.text)
+  const addDirValues = []
+  for (let i = 0; i < passedArgs.length; i += 1) {
+    if (passedArgs[i] === '--add-dir') addDirValues.push(passedArgs[i + 1])
+  }
+  assert.deepEqual(addDirValues, [projA, projB])
+
+  // Older Claude builds that reject `--add-dir` set `noAddDir` and `cliFlagUnsupported`.
+  const oldEngine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+    env: { REJECT_ADD_DIR: '1' },
+  }, { findExecutable: path => path })
+  t.after(() => oldEngine.close())
+
+  const rejectedSession = await oldEngine.open('s-old', { cwd: mainDir, extraDirs: [projA] })
+  let exitEvent
+  for (;;) {
+    const event = await rejectedSession.next()
+    if (event.type === 'error') { exitEvent = event; break }
+  }
+  assert.ok(exitEvent)
+  assert.equal(oldEngine.noAddDir, true)
+  assert.equal(rejectedSession.cliFlagUnsupported, true)
+})

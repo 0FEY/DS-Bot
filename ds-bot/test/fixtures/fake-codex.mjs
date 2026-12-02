@@ -18,7 +18,7 @@
 // so a test can check the shape the client sent without a model call.
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
 const textOnly = process.argv.includes('--text-only')
 const holdCompact = process.argv.includes('--hold-compact')
@@ -28,6 +28,8 @@ const cacheMcpTools = process.argv.includes('--cache-mcp-tools')
 const folderHandoff = process.argv.includes('--folder-handoff')
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
+const threadStartGateAt = process.argv.indexOf('--thread-start-gate')
+const threadStartGate = threadStartGateAt === -1 ? undefined : process.argv[threadStartGateAt + 1]
 const record = (method, params) => {
   if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
 }
@@ -397,7 +399,15 @@ process.stdin.on('data', (chunk) => {
         const thread = { id: randomUUID(), params }
         if (cacheMcpTools) thread.cachedTools = fetchMcpToolsOnce(params).catch(() => [])
         threads.set(thread.id, thread)
-        reply(id, { thread: { id: thread.id } })
+        if (threadStartGate === undefined) reply(id, { thread: { id: thread.id } })
+        else {
+          const timer = setInterval(() => {
+            if (!existsSync(threadStartGate)) return
+            clearInterval(timer)
+            reply(id, { thread: { id: thread.id } })
+            record('thread/start:replied', {})
+          }, 10)
+        }
         break
       }
       case 'thread/resume': {

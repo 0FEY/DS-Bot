@@ -4,7 +4,7 @@ import { PlusIcon, ChevronRightIcon, PencilIcon } from './icons.js'
 import { AdminStar, BotAvatar, BotMark, RoomAvatar } from './mark.js'
 import { AvatarEditor, Card, Row, InlineText, SwitchRow } from './bot-settings.js'
 import { Segmented, useLinger } from './motion.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { PermissionPicker } from './permission-picker.js'
 import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
@@ -115,10 +115,16 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
         }, t(label)))),
         h('span', { key: mode, className: 'bt-set-hint bt-veil' }, `${t(modeHint)} ${t('@mentions always pick who answers.')}`))),
     h(Card, { title: t('Working folder') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: room.workDir, group: true, actions, run, disabled: readOnly, onPick: workDir => update({ workDir }) })),
-      h(ExtraFolders, { value: room.extraDirs, group: true, actions, run, disabled: readOnly, onSave: extraDirs => update({ extraDirs }) })),
+      h(WorkingFolders, {
+        workDir: room.workDir,
+        extraDirs: room.extraDirs,
+        group: true,
+        multiple: true,
+        actions,
+        run,
+        disabled: readOnly,
+        onChange: patch => update(patch),
+      })),
     h(GroupPermission, { room, catalog: roster.permissions, update, disabled: readOnly }),
     h(ApprovalSettings, { target: room, group: true, roster, Card }),
     h(Card, { title: t('Members · {count}', { count: members.length }) },

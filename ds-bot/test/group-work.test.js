@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1098,6 +1098,7 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   const host = await start(t)
   await host.tool('delegate_work', { to: 'Chief', goal: '让群里看一下文档' }, 'c')
   host.begin('a')
+  const before = Date.now()
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a')
   assert.match(posted, /your answer goes to Tester once all of it is back\.$/)
   host.finish('a', '已经让 Writer 去看了。')
@@ -1106,6 +1107,8 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   assert.deepEqual([waiting.work.waiting.a.bots, waiting.work.waiting.a.rooms, waiting.work.waiting.a.for], [[], ['r1'], ['c']])
   // The menu gives up the wait by its group's name.
   assert.deepEqual(waiting.work.waiting.a.waits.map(item => [item.room, item.name, typeof item.id]), [['r1', 'Ops', 'string']])
+  const [{ at }] = waiting.work.waiting.a.waits
+  assert.ok(at >= before && at <= Date.now())
   const done = host.round('c1', host.takePost())
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
@@ -2225,7 +2228,7 @@ test('a member whose every message went out while it worked counts as posted, no
 
 const codexProvider = 'local-codex-cli'
 
-function codexGroupAdapter(t) {
+function codexGroupAdapter(t, args = []) {
   const cwd = mkdtempSync(join(tmpdir(), 'ds-bot-codex-group-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const adapter = new LocalAgentAdapter({
@@ -2236,12 +2239,74 @@ function codexGroupAdapter(t) {
     saveRecord: () => {},
     toolsFor: () => [],
     spawnEngine: (_kind, route, spec) => new CodexEngine(route, {
-      ...spec, command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))],
+      ...spec, command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url)), ...args],
     }, { findExecutable: path => path }),
   })
   t.after(() => adapter.dispose())
   return adapter
 }
+
+test('a cold Codex group delegation still returns its result after 64 seconds of thread startup', { timeout: 20_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const gate = join(host.home, 'release-thread-start')
+  const record = join(host.home, 'codex-rpc.jsonl')
+  const methods = () => existsSync(record)
+    ? readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line).method)
+    : []
+  const adapter = codexGroupAdapter(t, ['--thread-start-gate', gate, '--record', record, '--text-only'])
+  const first = host.round('codex-cold-delegation', host.say('@Chief ask Writer for a report'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Write the report' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+
+  const [child] = activeCallWorks('r1').filter(work => work.botId === 'b')
+  const [call] = rt.coordDb.listCalls({ childWorkId: child.workId })
+  const snapshot = () => ({
+    parent: rt.coordDb.getWork(call.parentWorkId)?.status,
+    child: rt.coordDb.getWork(child.workId)?.status,
+    call: rt.coordDb.getCall(call.callId)?.status,
+  })
+  const message = host.begin('gb')
+  let report
+  let failure
+  const completed = (async () => {
+    try {
+      for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') report = chunk.block.text
+      }
+      host.finish('gb', report)
+    } catch (error) {
+      failure = { code: error.code, message: error.message }
+      host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'error', error: failure } })
+    }
+  })()
+  await settle(() => methods().includes('thread/start'))
+  t.mock.timers.tick(60_000)
+  await loopTurn()
+  const atDeadline = snapshot()
+  t.mock.timers.tick(4_000)
+  writeFileSync(gate, '')
+  await settle(() => failure !== undefined || methods().includes('thread/start:replied'))
+  await completed
+  await settle(() => host.agentOf('ga').calls.length === 2 || first() !== undefined)
+
+  const observed = { atDeadline, settled: snapshot(), methods: methods(), failure, writerTurns: host.agentOf('gb').calls.length }
+  assert.deepEqual(observed.settled, { parent: 'done', child: 'done', call: 'done' }, JSON.stringify(observed))
+  assert.equal(atDeadline.call, 'open')
+  assert.deepEqual(observed.methods, ['thread/start', 'thread/start:replied', 'turn/start'])
+  assert.equal(observed.writerTurns, 1)
+  assert.ok(report && report.startsWith('ok:'))
+  assert.ok(text(host.agentOf('ga').calls[1]).includes(report))
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => first() !== undefined)
+  assert.ok(writerText(host).includes(report))
+})
 
 test('Codex group turns show progress during a single CLI step and do not repeat it at completion', async (t) => {
   const provider = codexProvider
@@ -4939,14 +5004,11 @@ test('instant work tools record worked without 15s grace yield, while read_docum
     assert.ok(kinds(first()).some(([kind, who]) => kind === 'working' && who === 'Writer'), 'read_document must yield after grace')
   }
 
-  // 3) bgRunning branch: member finishes with active group background task and 0 direct tool events -> yields working.
+  // 3) bgRunning branch: member finishes with active DSH subagent and 0 direct tool events -> yields working.
   {
     const host = await start(t)
-    rt.botOf('b').tasks = [{
-      id: 'bt-bg-1', title: 'Index docs', sessionId: 'bt-bg-sess', status: 'running',
-      roomId: 'r1', fromPart: 'gb', startedAt: Date.now(), updatedAt: Date.now(),
-    }]
-    rt.taskOwners.set('bt-bg-sess', { botId: 'b', taskId: 'bt-bg-1', roomId: 'r1' })
+    const prevHasSubagents = rt.hasSubagents
+    rt.hasSubagents = sid => sid === 'gb' || prevHasSubagents?.(sid) === true
     const first = host.round('c-bg', host.say('@Writer start background job'))
     await settle(() => host.agentOf('gb').calls.length === 1)
     host.begin('gb')
