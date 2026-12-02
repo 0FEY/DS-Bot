@@ -12,12 +12,13 @@
 import { statSync } from 'node:fs'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH } from './constants.js'
+import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH, VAULT_SHELL_TOOL } from './constants.js'
 import { formatOwnChatBrief, isReplacementToolResult } from './context-pack.js'
 import { excerpt, textOf } from './text.js'
 
 const INDEX_VERSION = 7
 const ARCHIVE_LOOKUP_TOOL = 'read_own_chat'
+const vaultTool = name => name === VAULT_SHELL_TOOL || name === 'request_secret'
 const TOOL_OUTPUT_RECALL_MAX = 16_000
 const TOOL_SNIPPET_MAX = 240
 const TOOL_ARGS_MAX = 400
@@ -543,7 +544,7 @@ export function install(rt) {
         : event.data?.callId
       const name = event.data?.name
       if (typeof callId !== 'string' || callId === '' || typeof name !== 'string' || name === '') return undefined
-      const meta = extractToolCallMeta(event.data.arguments, redactText)
+      const meta = vaultTool(name) ? { args: '', files: '' } : extractToolCallMeta(event.data.arguments, redactText)
       return {
         callId,
         name,
@@ -580,7 +581,7 @@ export function install(rt) {
       if (rawBody === '' && data?.error != null) {
         rawBody = typeof data.error === 'string' ? data.error : String(data.error?.message ?? stringifyPayload(data.error))
       }
-      const fallbackMeta = data?.arguments != null ? extractToolCallMeta(data.arguments, redactText) : undefined
+      const fallbackMeta = !vaultTool(fallbackName) && data?.arguments != null ? extractToolCallMeta(data.arguments, redactText) : undefined
       return {
         callId,
         fallbackName,
@@ -763,7 +764,7 @@ export function install(rt) {
     return `[${anchorOf(parts, row)} · ${rt.clock(row.time)}] ${excerpt(formatMessageBody(row), wanted, max)}`
   }
   const toolLine = (parts, row, terms = [], { inline = false } = {}) => {
-    const head = row.args ? `${row.name}(${row.args})` : row.name
+    const head = row.args && !vaultTool(row.name) ? `${row.name}(${row.args})` : row.name
     const status = row.ok === 1 || row.ok === true ? 'ok' : 'error'
     const header = `[${anchorOf(parts, row)} · ${rt.clock(row.time)}] ${inline ? 'Tool: ' : ''}${head} -> ${status} [call_id: ${row.call_id}]`
     if (inline) return header
@@ -1515,7 +1516,7 @@ export function install(rt) {
           seq: row.seq,
           time: row.time,
           name: row.name,
-          args: row.args ?? '',
+          args: vaultTool(row.name) ? '' : row.args ?? '',
           ok: row.ok === 1 || row.ok === true,
           text: `(offset ${start} is past the end of the tool output; ${raw.length} characters in all)`,
           totalChars: raw.length,
@@ -1539,7 +1540,7 @@ export function install(rt) {
         seq: row.seq,
         time: row.time,
         name: row.name,
-        args: row.args ?? '',
+        args: vaultTool(row.name) ? '' : row.args ?? '',
         ok: row.ok === 1 || row.ok === true,
         text,
         totalChars: raw.length,

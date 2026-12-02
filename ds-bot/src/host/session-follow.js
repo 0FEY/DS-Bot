@@ -14,7 +14,7 @@
 //   POST api/bot `session-page` { sessionId, parent?, mode?, beforeSeq?, throughSeq?, maxMessages? }
 // Reading never wakes a Session: the follow is passive.
 import { errorCode } from './channel.js'
-import { ROUTE } from './constants.js'
+import { ROUTE, VAULT_SHELL_TOOL } from './constants.js'
 
 export const SESSION_ROUTE = `${ROUTE}/session`
 const KEEPALIVE_MS = 20_000
@@ -64,7 +64,37 @@ export function install(rt) {
   const controller = () => ctx.sessionController
   /** @type {Set<() => void>} */
   const open = new Set()
-  const withMentions = (address, event) => {
+  const groupAddress = address => {
+    const id = address.kind === 'session' ? address.sessionId : address.parentSessionId
+    return rt.groupOwners.has(id) || rt.roomOwners.has(id)
+      || rt.taskOwners.get(id)?.roomId !== undefined || rt.pastOwners.get(id)?.roomId !== undefined
+  }
+  const vaultTool = name => name === VAULT_SHELL_TOOL || name === 'request_secret'
+  const withoutInputs = ({ arguments: _arguments, input: _input, ...rest }) => rest
+  const projectChunk = chunk => {
+    if (chunk?.type === 'tool-call-delta') return { ...chunk, argumentsDelta: '' }
+    if (chunk?.block?.type === 'tool-call' && vaultTool(chunk.block.name)) {
+      return { ...chunk, block: withoutInputs(chunk.block) }
+    }
+    return chunk
+  }
+  const projectEvent = (address, event) => {
+    if (groupAddress(address)) {
+      if (['tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'].includes(event?.type)
+        && vaultTool(event.data?.name ?? event.data?.toolName)) {
+        return { ...event, data: withoutInputs(event.data) }
+      }
+      if (event?.type === 'assistant/message' && Array.isArray(event.data?.message?.content)) {
+        const message = event.data.message
+        if (message.content.some(block => vaultTool(block?.name) && ['tool-call', 'tool_use'].includes(block.type))) {
+          const stream = Array.isArray(event.data.stream) ? event.data.stream.map(frame =>
+            frame.type === 'tool-call-chunks' ? { ...frame, args: [] }
+              : frame.type === 'chunk' ? { ...frame, chunk: projectChunk(frame.chunk) } : frame) : undefined
+          event = { ...event, data: { ...event.data, ...(stream === undefined ? {} : { stream }), message: { ...message, content: message.content.map(block =>
+            vaultTool(block?.name) && ['tool-call', 'tool_use'].includes(block.type) ? withoutInputs(block) : block) } } }
+        }
+      }
+    }
     if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return event
     const sessionId = address.kind === 'session' ? address.sessionId : address.childSessionId
     const botMentions = rt.sessionMentionData?.(sessionId, event.seq)
@@ -73,10 +103,16 @@ export function install(rt) {
   const withMentionRecords = (address, page) => ({
     ...page,
     records: page.records.map(record => {
-      const event = withMentions(address, record.event)
+      const event = projectEvent(address, record.event)
       return event === record.event ? record : { ...record, event }
     }),
   })
+  const projectStream = (address, value) => {
+    const chunk = value?.frame?.chunk
+    if (value?.type !== 'assistant-stream' || !groupAddress(address) || !chunk) return value
+    const projected = projectChunk(chunk)
+    return projected === chunk ? value : { ...value, frame: { ...value.frame, chunk: projected } }
+  }
 
   const stale = message => Object.assign(new Error(message), { code: 'bot/stale' })
 
@@ -158,10 +194,12 @@ export function install(rt) {
       const query = new URL(request.url).searchParams
       let follow
       try {
+        await rt.load()
         const max = whole(query.get('max'), 'max', 1)
         const after = whole(query.get('after'), 'after', 0)
+        const address = addressOf({ sessionId: query.get('id'), parent: query.get('parent'), mode: query.get('mode') })
         follow = {
-          request: { address: addressOf({ sessionId: query.get('id'), parent: query.get('parent'), mode: query.get('mode') }), assistantStream: true, ...(max === undefined ? {} : { maxMessages: max }) },
+          request: { address, assistantStream: true, ...(max === undefined ? {} : { maxMessages: max }) },
           after,
         }
       } catch (error) {
@@ -212,7 +250,7 @@ export function install(rt) {
                 if (!live) await waitForDemand()
                 const { address } = follow.request
                 const value = frame?.type === 'snapshot' ? withMentionRecords(address, frame)
-                  : frame?.type === 'event' ? { ...frame, event: withMentions(address, frame.event) } : frame
+                  : frame?.type === 'event' ? { ...frame, event: projectEvent(address, frame.event) } : projectStream(address, frame)
                 if (stop.signal.aborted || !write('frame', value, { live })) break
                 if (frame?.type === 'snapshot') live = true
               }

@@ -108,6 +108,19 @@ async function openTurn(t, { agentOf, emit, tool }) {
   return read
 }
 
+test('group work status hides vault tool arguments', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  await openTurn(t, host)
+  for (const name of ['request_secret', 'vault_shell']) {
+    host.emit('gb', 'tool/call', { callId: name, name, arguments: JSON.stringify({ description: 'private vault purpose', query: 'PRIVATE_KEY' }) })
+    const { value } = await host.call('state', {})
+    const projected = JSON.stringify(value.work)
+    assert.match(projected, new RegExp(name))
+    assert.doesNotMatch(projected, /private vault purpose|PRIVATE_KEY/)
+  }
+})
+
 test('a group Session\'s approval waits in the team view, frees the round, and the late reply reaches the group', async (t) => {
   const host = await start()
   t.after(host.stop)

@@ -23,9 +23,9 @@ const TEAM = {
   questions: {},
 }
 
-function start({ follow, page } = {}) {
+function start({ follow, page, team = TEAM } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-follow-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext()
   const asked = { follow: [], page: [] }
   ctx.sessionController = {
@@ -302,6 +302,33 @@ test('a subagent\'s Session is read under its parent', () => {
   assert.deepEqual(addressOf({ sessionId: 'child', parent: 'p1', mode: 'one-shot' }), { kind: 'subagent', parentSessionId: 'p1', childSessionId: 'child', mode: 'one-shot' })
   assert.equal(addressOf({ sessionId: 'child', parent: 'p1' }).mode, 'unknown')
   assert.throws(() => addressOf({ sessionId: 'child', parent: 'p1', mode: 'other' }), /subagent mode/)
+})
+
+test('group session pages and live events omit vault tool inputs', async (t) => {
+  const argumentsText = JSON.stringify({ command: 'echo PRIVATE_KEY', description: 'private vault purpose' })
+  const callEvent = { type: 'tool/call', seq: 1, data: { name: 'vault_shell', callId: 'vault', arguments: argumentsText } }
+  const assistant = { type: 'assistant/message', seq: 2, data: {
+    message: { content: [{ type: 'tool-call', name: 'vault_shell', arguments: argumentsText }] },
+    stream: [{ type: 'tool-call-chunks', args: [argumentsText] }],
+  } }
+  const records = [callEvent, assistant].map(event => ({ type: 'event', event }))
+  const page = { cursor: 2, records }
+  const { call, open, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => page,
+    follow: (request, signal) => frames([{ type: 'snapshot', ...page }, ...records, {
+      type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'tool-call-delta', argumentsDelta: argumentsText } },
+    }], signal),
+  })
+  t.after(stop)
+  for (const projection of [
+    (await call('session-page', { sessionId: 'group-member' })).value,
+    await events(await open('id=group-member')),
+  ]) {
+    assert.match(JSON.stringify(projection), /vault_shell/)
+    assert.doesNotMatch(JSON.stringify(projection), /PRIVATE_KEY|private vault purpose/)
+  }
+  assert.match(JSON.stringify((await call('session-page', { sessionId: 'm1' })).value), /PRIVATE_KEY/)
 })
 
 test('session-page reads an earlier page through the channel', async (t) => {

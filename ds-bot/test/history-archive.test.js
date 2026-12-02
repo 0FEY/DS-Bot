@@ -243,6 +243,15 @@ test('read_own_chat structured archive: overview, tool/file/error search, browse
   assert.doesNotMatch(overview, /b2-task/, 'other Bot tasks must never appear')
   assert.match(overview, /"CoreTeam" \(1 part\)/)
 
+  sessionEvents.get('grp-r1-1').push(
+    { seq: 2, time: 202, type: 'tool/call', data: { callId: 'vault-call', name: 'vault_shell', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose' }) } },
+    { seq: 3, time: 203, type: 'tool/result', data: { message: { toolCallId: 'vault-call', ok: true, content: [{ type: 'text', text: '[secret]' }] } } },
+  )
+  const vault = await readOwnChat.execute({ call_id: 'vault-call', group: 'CoreTeam' }, dmExec)
+  assert.match(vault, /vault_shell/)
+  assert.match(vault, /\[secret\]/)
+  assert.doesNotMatch(vault, /PRIVATE_KEY|private vault purpose/)
+
   // 2) Tool search by Chinese/English query, tool name, normalized file path, and only_errors — with redaction.
   const byChineseTool = await readOwnChat.execute({ view: 'tools', query: '令牌校验' }, dmExec)
   assert.match(byChineseTool, /read_file\(src\\auth\\middleware\.js\) -> ok \[call_id: call-read-auth\]/)
