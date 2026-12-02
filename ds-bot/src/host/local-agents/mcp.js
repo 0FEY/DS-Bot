@@ -4,7 +4,41 @@
 // DSH tool call and answers here once the result arrives.
 import { createServer } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { isIP } from 'node:net'
 import { plainToolSchema } from '../tool-schema.js'
+
+// DNS-rebinding guard for the loopback server, mirroring the external API's
+// isLoopbackHost parsing but stricter on the port: a Host header that carries
+// a port must carry THIS server's listen port. A browser page pointed at this
+// server through a rebound attacker-controlled hostname fails the loopback
+// hostname test, and a cross-origin fetch from any non-loopback page is
+// refused by the Origin test below — the bearer token alone is never enough
+// for a web page to reach the team tools.
+const HOST_HEADER_RE = /^(?:\[([^\]]+)\]|([^:\s/\\?#@]+))(?::([0-9]+))?$/
+function isLoopbackHostHeader(host, exactPort) {
+  const clean = String(host ?? '').toLowerCase()
+  if (clean === '::1') return true
+  const match = HOST_HEADER_RE.exec(clean)
+  if (!match || (match[3] !== undefined && Number(match[3]) > 65535)) return false
+  if (exactPort !== undefined && match[3] !== undefined && Number(match[3]) !== exactPort) return false
+  const hostname = match[1] ?? match[2]
+  if (match[1] !== undefined) return hostname === '::1'
+  return hostname === 'localhost' || (isIP(hostname) === 4 && hostname.startsWith('127.'))
+}
+
+// An absent or empty Origin is a non-browser client and passes. A present
+// Origin must itself be a loopback http(s) origin (a local MCP inspector page
+// on another loopback port is legitimate); anything else — an attacker web
+// origin, a non-web scheme, an opaque 'null' — is refused.
+function isLoopbackOrigin(origin) {
+  if (origin === undefined) return true
+  const trimmed = String(origin).trim()
+  if (trimmed === '') return true
+  let url
+  try { url = new URL(trimmed) } catch { return false }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  return isLoopbackHostHeader(url.host)
+}
 
 const PROTOCOL_VERSION = '2025-03-26'
 const KEEPALIVE_MS = 20_000
@@ -179,6 +213,7 @@ export class LoopbackMcp {
   async listen() {
     await new Promise((resolve, reject) => this.server.listen(0, '127.0.0.1', () => resolve()).once('error', reject))
     const { port } = this.server.address()
+    this.port = port
     this.url = `http://127.0.0.1:${port}/mcp`
     return this.url
   }
@@ -246,6 +281,16 @@ export class LoopbackMcp {
   }
 
   async serve(request, response) {
+    // Transport-level DNS-rebinding and cross-site checks run before auth: a
+    // web page must not even probe token validity through this server.
+    const hostHeader = request.headers.host
+    const originHeader = request.headers.origin
+    if ((hostHeader !== undefined && hostHeader !== '' && !isLoopbackHostHeader(hostHeader, this.port))
+      || !isLoopbackOrigin(originHeader)) {
+      response.writeHead(403, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32003, message: 'forbidden' } }))
+      return
+    }
     const auth = request.headers.authorization
     if (auth !== `Bearer ${this.token}`) {
       response.writeHead(401, { 'content-type': 'application/json' })

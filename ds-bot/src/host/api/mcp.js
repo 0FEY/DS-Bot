@@ -186,10 +186,24 @@ function toolOk(data) {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data }
 }
 
+// Only intentional domain errors may name themselves to the client: the same
+// sanitization the REST gateway's sendError applies to 500s. An unexpected
+// internal failure (a Node runtime error like ENOENT, EACCES, or a raw Error
+// carrying host filesystem paths in its message) surfaces as a generic
+// 'api/internal-error' instead of leaking host internals through the MCP
+// channel; domain errors thrown by httpError() keep their safe code and
+// message so clients can act on them.
+function publicError(error) {
+  const code = error?.code
+  const domain = typeof code === 'string' && (Number.isInteger(error?.status) || code.includes('/'))
+  if (!domain) return { code: 'api/internal-error', message: 'Internal server error' }
+  return { code, message: error?.message ?? 'Internal server error' }
+}
+
 function toolErr(error) {
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify({ error: { code: error?.code ?? 'api/error', message: error?.message ?? String(error) } }) }],
+    content: [{ type: 'text', text: JSON.stringify({ error: publicError(error) }) }],
   }
 }
 
@@ -442,7 +456,8 @@ export function createMcpHandler({ auth, service }) {
         const result = await readResource(principal, params.uri)
         return isNotification ? null : rpcResult(msg.id, result)
       } catch (error) {
-        return isNotification ? null : rpcError(msg.id, -32002, error?.message ?? 'Resource error', { code: error?.code })
+        const safe = publicError(error)
+        return isNotification ? null : rpcError(msg.id, -32002, safe.message, { code: safe.code })
       }
     }
     return isNotification ? null : rpcError(msg.id, -32601, `Method not found: ${method}`)
