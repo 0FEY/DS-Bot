@@ -106,6 +106,37 @@ export function sanitizeRunError(error) {
   return { ...error, message: sanitizeErrorMessage(error.code, error.message) }
 }
 
+// RFC 6266 Content-Disposition for file downloads, safe for ANY filename.
+// node:http rejects header values containing code points above U+00FF or control
+// characters (ERR_INVALID_CHAR), so a non-ASCII name must never reach writeHead:
+// the ASCII `filename="..."` fallback replaces every non-printable-ASCII byte,
+// while the RFC 5987 `filename*=UTF-8''...` parameter carries the exact name
+// percent-encoded. Control characters are replaced with '_' first so header
+// injection is impossible, and lone UTF-16 surrogates are repaired with
+// toWellFormed() so encodeURIComponent can never throw URIError.
+export function contentDispositionAttachment(name) {
+  const cleaned = String(name ?? 'file')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '_')
+    .toWellFormed()
+  const fallback = cleaned.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  const safeFallback = fallback.trim() === '' ? 'file' : fallback
+  const encoded = encodeURIComponent(cleaned)
+    .replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${safeFallback}"; filename*=UTF-8''${encoded}`
+}
+
+// A mime value travels into the content-type header verbatim, so the same
+// header-validation rule applies: anything that is not printable ASCII (or not
+// a string at all) falls back to a safe binary type instead of crashing the
+// response with ERR_INVALID_CHAR.
+function safeMimeType(mime) {
+  if (typeof mime !== 'string' || mime.trim() === '' || /[^\x20-\x7e]/.test(mime)) {
+    return 'application/octet-stream'
+  }
+  return mime
+}
+
 // Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
 // SSE responses from surfacing as unhandled 'error' events that crash the host.
 function noopErrorListener() {}
@@ -1387,11 +1418,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
     else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
 
-    const safeName = name.replace(/["\r\n]/g, '_')
     res.writeHead(200, {
-      'content-type': mime,
+      'content-type': safeMimeType(mime),
       'content-length': bytes.length,
-      'content-disposition': `attachment; filename="${safeName}"`,
+      'content-disposition': contentDispositionAttachment(name),
       'cache-control': 'no-store',
     })
     res.end(bytes)
