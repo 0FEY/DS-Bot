@@ -220,6 +220,48 @@ const withGlobals = async (fn) => {
   }
 }
 
+test('General settings use the effective review state and protect unavailable or read-only profiles', async () => {
+  const code = await loadBundle("export { GeneralPage } from './src/client/settings.js'; export { searchHits } from './src/client/settings-palette.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { GeneralPage, searchHits } = mod.exports
+    const saves = []
+    const actions = { folders: async () => null, setPrefs: patch => saves.push(patch) }
+    const render = roster => harness.render(harness.React.createElement(GeneralPage, { roster, actions, run: result => result, openAdvanced: 1 }))
+    const switchOf = tree => findAll(tree, n => n.props.role === 'switch' && n.props['aria-label'] === 'Automatic memory review')[0]
+    const modelOf = tree => findAll(tree, n => n.type === 'button' && n.props['aria-label']?.startsWith('Automatic memory review model:'))[0]
+    const roster = { ...baseRoster, defaultModel: baseRoster.models[0].ref, memoryReviewAvailable: true, memoryReview: true }
+
+    let tree = render(roster)
+    assert.equal(switchOf(tree).props['aria-checked'], true)
+    assert.equal(modelOf(tree).props['aria-label'], 'Automatic memory review model: Use Bot model')
+    assert.match(textOf(tree), /sends conversation excerpts and relevant saved memory entries/)
+    switchOf(tree).props.onClick()
+    tree = render({ ...roster, memoryReview: false, prefs: { ...roster.prefs, memoryReviewModel: roster.defaultModel } })
+    assert.equal(switchOf(tree).props['aria-checked'], false)
+    assert.equal(modelOf(tree).props['aria-label'], 'Automatic memory review model: DeepSeek Chat')
+    switchOf(tree).props.onClick()
+    assert.deepEqual(saves, [{ memoryReview: false }, { memoryReview: true }])
+    assert.ok(searchHits('automatic memory review model', { roster }).some(hit => hit.id === 'memory-review' && hit.expandAdvanced))
+
+    tree = render({ ...roster, readOnly: 'Profile is read-only' })
+    assert.equal(switchOf(tree).props.disabled, true)
+    assert.equal(modelOf(tree).props.disabled, true)
+    for (const memoryReviewAvailable of [false, undefined]) {
+      const unavailable = { ...roster, memoryReviewAvailable }
+      tree = render(unavailable)
+      assert.equal(switchOf(tree), undefined)
+      assert.equal(modelOf(tree), undefined)
+      assert.ok(!searchHits('automatic memory review model', { roster: unavailable }).some(hit => hit.id === 'memory-review'))
+    }
+    harness.unmount()
+  })
+})
+
 test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discrete domain tabs for every legacy deep link', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {

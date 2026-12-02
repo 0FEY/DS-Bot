@@ -39,7 +39,7 @@ const GREP_VALUE_FLAGS = new Set([
   '--max-columns', '--path-separator', '--sort', '--sortr',
 ])
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
-const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
+const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
 
 function referencesApiFile(text) {
   // Shell expansions and string operations can extend or trim a filename.
@@ -549,8 +549,10 @@ export function install(rt) {
       seen.add(parent)
       const owner = rt.selfOf(parent)
       if (owner !== undefined) return owner
-      const agent = await rt.resolveAgent(parent).catch(() => undefined)
-      parent = agent?.session?.header?.parentSession
+      const header = rt.readSessionHeader !== undefined
+        ? await rt.readSessionHeader(parent).catch(() => undefined)
+        : (await rt.resolveAgent(parent).catch(() => undefined))?.session?.header
+      parent = header?.parentSession
     }
     return undefined
   }
@@ -620,6 +622,10 @@ export function install(rt) {
     join(rt.home, 'ocr.json'),
     join(rt.home, 'secrets.json'),
     join(rt.home, 'api-tokens.json'),
+    // The lastUsedAt sidecar carries token IDs and usage timestamps, so it gets
+    // exactly the same file/search/shell protection as api-tokens.json itself
+    // (its atomic-write *.tmp variants ride the same prefix rules).
+    join(rt.home, 'api-token-usage.json'),
     join(rt.home, 'mcp.json'),
     join(rt.home, 'api-config.json'),
     join(rt.home, 'api-audit.jsonl'),
@@ -947,8 +953,10 @@ export function install(rt) {
     const seen = new Set([id])
     let current = id
     for (;;) {
-      const agent = await rt.resolveAgent(current).catch(() => undefined)
-      const parent = agent?.session?.header?.parentSession
+      const header = rt.readSessionHeader !== undefined
+        ? await rt.readSessionHeader(current).catch(() => undefined)
+        : (await rt.resolveAgent(current).catch(() => undefined))?.session?.header
+      const parent = header?.parentSession
       if (parent === undefined || seen.has(parent)) return undefined
       const owner = bots.find(bot => owns(parent, bot))
       if (owner) return owner
