@@ -377,6 +377,27 @@ for (const outcome of ['save', 'allow', 'cancel', 'reconcile']) {
   })
 }
 
+test('saving a private group request does not disclose it through list_secrets', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const room = rt.roomOf('r1')
+  room.sessions.m1 = 'g-m1'
+  await rt.save()
+  const name = 'GROUP_CATALOG_KEY'
+  const purpose = 'Private catalog purpose'
+  const value = fresh()
+  await bench.tool('request_secret', { name, purpose }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const saved = await bench.call('secret-set', { requestId: request.id, value, scope: 'bot' })
+  assert.equal(saved.ok, true, saved.error?.message)
+  const listed = await bench.tool('list_secrets', {}, 'g-m1')
+  for (const detail of [name, purpose, value]) assert.equal(listed.text.includes(detail), false)
+  assert.equal(saved.value.purpose, '')
+  assert.equal(bench.env('g-b2', `echo $DSH_SECRET_${name}`)[`DSH_SECRET_${name}`], value)
+  assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
+})
+
 for (const endpoint of ['update-room', 'delete-room']) test(`${endpoint} silently closes private requests for the dropped group Session`, async (t) => {
   const bench = start()
   t.after(bench.stop)

@@ -461,6 +461,7 @@ export function install(rt) {
         purpose: typeof entry.purpose === 'string' ? entry.purpose : '',
         scope: entry.scope === 'all' ? 'all' : Array.isArray(entry.scope) ? entry.scope.filter(id => typeof id === 'string') : 'all',
         requestedBy: typeof entry.requestedBy === 'string' ? entry.requestedBy : null,
+        ...(entry.groupPrivate === true ? { groupPrivate: true } : {}),
         createdAt: Number(entry.createdAt) || Date.now(),
         updatedAt: Number(entry.updatedAt) || Date.now(),
         ...(Number.isFinite(entry.lastUsedAt) ? { lastUsedAt: entry.lastUsedAt } : {}),
@@ -1170,6 +1171,8 @@ export function install(rt) {
           return { name: request.name, delivery: 'file', expiresAt, status: 'saved' }
         }
         const existing = secrets.get(request.name)
+        const groupPrivate = request.roomId !== undefined || existing?.groupPrivate === true
+        const purpose = existing?.purpose || (groupPrivate ? '' : request.purpose)
         let scope
         if (existing === undefined || request.kind === 'fill') scope = body.scope === 'bot' ? [botId] : 'all'
         else scope = existing.scope === 'all' ? 'all' : [...new Set([...existing.scope, botId])]
@@ -1181,7 +1184,8 @@ export function install(rt) {
             kind: 'external',
             providerId,
             reference,
-            purpose: existing?.purpose || request.purpose,
+            purpose,
+            ...(groupPrivate ? { groupPrivate } : {}),
             scope,
             requestedBy: existing?.requestedBy ?? botId,
             createdAt: existing?.createdAt ?? now,
@@ -1198,7 +1202,8 @@ export function install(rt) {
           secrets.set(request.name, {
             name: request.name,
             value,
-            purpose: existing?.purpose || request.purpose,
+            purpose,
+            ...(groupPrivate ? { groupPrivate } : {}),
             scope,
             requestedBy: existing?.requestedBy ?? botId,
             createdAt: existing?.createdAt ?? now,
@@ -1229,6 +1234,7 @@ export function install(rt) {
           purpose: typeof body.purpose === 'string' && body.purpose.trim() !== '' ? body.purpose.trim().slice(0, 300) : existing?.purpose ?? '',
           scope: body.scope !== undefined ? cleanScope(body.scope) : existing?.scope ?? 'all',
           requestedBy: existing?.requestedBy ?? null,
+          ...(existing?.groupPrivate === true ? { groupPrivate: true } : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
           ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1246,6 +1252,7 @@ export function install(rt) {
           purpose: typeof body.purpose === 'string' && body.purpose.trim() !== '' ? body.purpose.trim().slice(0, 300) : existing?.purpose ?? '',
           scope: body.scope !== undefined ? cleanScope(body.scope) : existing?.scope ?? 'all',
           requestedBy: existing?.requestedBy ?? null,
+          ...(existing?.groupPrivate === true ? { groupPrivate: true } : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
           ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1466,11 +1473,16 @@ export function install(rt) {
       if (store.locked) return LOCKED
       const self = callerOf(exec)
       if (rt.botOf(self) === undefined) return 'Only Bots on the team can use list_secrets.'
-      if (secrets.size === 0) return 'No keys are saved yet. Ask for one with request_secret.'
+      const group = rt.groupOwners.has(exec.agent?.id)
+      const visible = secretsView().filter(secret => {
+        const saved = secrets.get(secret.name)
+        return !saved.groupPrivate || (!group && canUse(saved, self))
+      })
+      if (visible.length === 0) return 'No keys are saved yet. Ask for one with request_secret.'
       const varFor = name => (shellMode() === 'file' ? `$${envFileName(name)}` : `$${envName(name)}`)
       return [
         'Saved keys (values are never shown):',
-        ...secretsView().map(secret => `- ${secret.name}${secret.kind === 'external' ? ` (${providerRegistry.get(secret.providerId)?.label ?? secret.providerId})` : ''}${secret.purpose ? ` — ${secret.purpose}` : ''} — for ${scopeText(secret.scope)} — ${canUse(secrets.get(secret.name), self) ? `you may use it as ${varFor(secret.name)}` : 'you may not use it; ask with request_secret'}`),
+        ...visible.map(secret => `- ${secret.name}${secret.kind === 'external' ? ` (${providerRegistry.get(secret.providerId)?.label ?? secret.providerId})` : ''}${secret.purpose ? ` — ${secret.purpose}` : ''} — for ${scopeText(secret.scope)} — ${canUse(secrets.get(secret.name), self) ? `you may use it as ${varFor(secret.name)}` : 'you may not use it; ask with request_secret'}`),
       ].join('\n')
     },
   }))
