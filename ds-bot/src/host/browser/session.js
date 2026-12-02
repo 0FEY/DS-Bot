@@ -278,10 +278,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     // A page that already carried the write's outcome when it was bound — same or
     // cross-origin — keeps counting as its evidence while it stays on that origin.
     if (live === binding.at) return binding.origin
-    // A page bound before its outcome committed (about:blank, a chrome-error page)
-    // adopts the first origin it commits to as that outcome arriving late. Once
-    // adopted it stays evidence until the page moves on to yet another origin.
-    if (binding.at === 'null') {
+    // An uncommitted blank popup may adopt the first origin it reaches as the
+    // outcome arriving late. Once adopted it stays evidence until the page moves
+    // on to yet another origin; a terminal chrome-error page may not.
+    if (binding.at === 'null' && binding.adopt) {
       binding.at = live
       return binding.origin
     }
@@ -611,13 +611,25 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     // already shows the write's cross-origin outcome counts while it stays there,
     // and one that has not committed yet adopts the first origin it reaches. Once
     // the page moves on to another origin it no longer speaks for the write.
-    const safeOrigin = page => {
-      try { return new URL(page.url()).origin } catch { return 'null' }
+    const safeUrl = page => {
+      try { return page.url() } catch { return '' }
     }
-    unknownPageOrigins.set(target, { origin: action.origin, at: safeOrigin(target), entry })
+    const safeOrigin = page => {
+      try { return new URL(safeUrl(page)).origin } catch { return 'null' }
+    }
+    const bindOutcome = page => ({
+      origin: action.origin,
+      at: safeOrigin(page),
+      // Only an uncommitted blank popup may adopt the outcome origin it later
+      // reaches. A chrome-error page is already a terminal document: whatever
+      // origin it is manually navigated to next is unrelated to the write.
+      adopt: safeUrl(page) === 'about:blank',
+      entry,
+    })
+    unknownPageOrigins.set(target, bindOutcome(target))
     for (const resultPage of resultPages) {
       if (resultPage.isClosed()) continue
-      unknownPageOrigins.set(resultPage, { origin: action.origin, at: safeOrigin(resultPage), entry })
+      unknownPageOrigins.set(resultPage, bindOutcome(resultPage))
     }
     const detail = String(error?.message ?? error ?? 'page did not respond').replace(/\s+/g, ' ').slice(0, 120)
     const text = `The "${action.label}" action on ${action.host} was sent, but its result is unknown (${detail || 'page did not respond'}). Do not repeat it. Call browser_snapshot and look for evidence that it went through (a confirmation, the new item, an order number) before doing anything else.`
