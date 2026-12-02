@@ -598,6 +598,11 @@ export function install(rt) {
         continue
       }
       if (sessionIdOf(bot.id) === undefined) bot.id = id
+      const blocked = bot.blocked
+      if (blocked !== undefined && (blocked === null || typeof blocked !== 'object' || Array.isArray(blocked) || typeof blocked.code !== 'string')) {
+        delete bot.blocked
+        migrated = true
+      }
       if (!Array.isArray(bot.capabilities)) {
         bot.capabilities = []
         migrated = true

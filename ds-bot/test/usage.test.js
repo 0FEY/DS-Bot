@@ -1226,7 +1226,11 @@ test('same-length replaced files and repaired ended segments re-fold when disk r
 
 test('direct persistence+sessions listing skips redundant sessionController.list and avoids reading lazy live events on no-op checks', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-direct-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let disposeCtx
+  t.after(async () => {
+    await disposeCtx?.()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
   let controllerListCalls = 0
   let liveEventsMaterialized = 0
   const coldEvents = [
@@ -1307,7 +1311,7 @@ test('direct persistence+sessions listing skips redundant sessionController.list
     warn: (...args) => assert.fail(`unexpected warn: ${args.join(' ')}`),
   }
   installUsage(rt)
-  t.after(() => ctx.dispose())
+  disposeCtx = () => ctx.dispose()
 
   const view1 = await rt.usageView({ timeZone: 'UTC' })
   assert.equal(controllerListCalls, 0, 'direct persistence+sessions listing must not call sessionController.list')
@@ -1334,11 +1338,12 @@ test('real DSH zstd persistence + sessionQuery contract: incremental revision ca
   const root = mkdtempSync(join(tmpdir(), 'ds-bot-usage-dsh-contract-'))
   const home = join(root, 'home')
   const sessionsRoot = join(root, 'sessions')
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
-
   const SessionPersistence = typeof Jsonl.apply === 'function' ? Jsonl : Jsonl.default
   const host = new Context()
-  t.after(() => host.fiber.dispose())
+  t.after(async () => {
+    await host.fiber.dispose()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
   await host.plugin(SessionStore)
   await host.plugin(SessionPersistence, { root: sessionsRoot })
   await host.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
@@ -1463,7 +1468,11 @@ test('real DSH zstd persistence + sessionQuery contract: incremental revision ca
 
 test('Cordis-style throwing optional service access falls back to sessionController cleanly', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-usage-cordis-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let disposeBase
+  t.after(async () => {
+    await disposeBase?.()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
   const base = fakeContext()
   const strictOptional = new Set(['sessionPersistence', 'sessions', 'sessionProjectionCache', 'sessionProjections', 'sessionQuery'])
   const ctx = new Proxy(base, {
@@ -1504,7 +1513,7 @@ test('Cordis-style throwing optional service access falls back to sessionControl
     warn: (...args) => assert.fail(`unexpected warn: ${args.join(' ')}`),
   }
   installUsage(rt)
-  t.after(() => base.dispose())
+  disposeBase = () => base.dispose()
 
   const view = await rt.usageView({ timeZone: 'UTC' })
   assert.equal(view.scanning, false)

@@ -263,6 +263,25 @@ test('group turn retry honors Retry-After up to 120s and cancels immediately on 
   assert.equal(tooLong.attempts, 1)
 })
 
+test('a recognized input-content block is not retried even when the provider opts into invalid-request retries', async () => {
+  const listeners = new Map()
+  installModels({
+    ctx: { on: (name, fn) => listeners.set(name, fn) },
+    state: { bots: {} },
+    isBotSession: () => true,
+  })
+  const run = listeners.get('agent/request-error')
+  const retryPolicy = resolveRetryPolicy({ mode: 'normal', retryableCodes: ['INVALID_REQUEST'] }, 'mock')
+  const request = {
+    agent: { id: 's1' }, turn: 1, step: 1, provider: 'mock', retryPolicy,
+    signal: new AbortController().signal,
+  }
+  const failure = { code: 'INVALID_REQUEST', message: '400: {"code":"data_inspection_failed"}' }
+  const retry = async () => ({ kind: 'retry' })
+  assert.deepEqual(await run({ ...request, failure: { code: 'INVALID_REQUEST', message: '400: ordinary request error' } }, retry), { kind: 'retry' })
+  assert.equal(await run({ ...request, failure }, retry), undefined)
+})
+
 test('group overload retries count toward ALWAYS_RETRY_MAX per step', async () => {
   const listeners = new Map()
   const warnings = []
