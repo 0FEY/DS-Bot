@@ -744,6 +744,16 @@ export function install(rt) {
         setup: composition.setup,
       }))
       try {
+        // The inherited prefix replays every `agent-preset/selected` the source logged
+        // over the child header, so a composition that fell back past the source's dead
+        // pick would project right back onto it: after an idle unload the fork could no
+        // longer reopen (only owning team Sessions resolve past a dead preset). Record
+        // the mounted composition as the child's own selection event — DSH's existing
+        // preset-selection mechanism — whenever the replayed projection disagrees.
+        if (composition.agentPreset !== undefined
+          && service('agentPresets')?.presetForSession?.(handle.agent.session) !== composition.agentPreset) {
+          handle.agent.session.append?.('agent-preset/selected', { agentPreset: composition.agentPreset })
+        }
         await service('sessions')?.flush?.(handle.agent.session)
       } catch (error) {
         await handle.dispose().catch(() => {})

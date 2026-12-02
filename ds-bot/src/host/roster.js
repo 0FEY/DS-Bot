@@ -418,14 +418,20 @@ export function install(rt) {
     if (!effective.usable) throw new Error(effective.problem)
     return { agentPreset: effective.id }
   }
-  // What a Bot's parts should run, resolved by the same rule as a new Session, so a
-  // cleared pick follows the same default creation does. `usable` is false when the
-  // preset is gone, broken, or incompatible, so a part is never made on it.
+  // What a Bot's live parts are expected to run. An explicit pick resolves strictly
+  // here, without the fail-safe fallback that creation, cold resume and fork use: a
+  // saved pick that later goes missing or breaks must never be replaced for the
+  // conversations already running it — only the user's own choice (a new pick, or a
+  // clear that follows the same default creation does) moves a part on. `usable` is
+  // false when the pick is gone, broken, or incompatible, so a part is never made on it.
   async function botPresetOf(bot) {
     if (rt.isLocalAgentRef?.(bot?.model ?? bot?.appliedModel) === true) return undefined
-    const effective = await effectivePreset(typeof bot?.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined)
-    if (effective?.usable === true && bot?.id !== undefined) clearPresetWarnings(bot.id)
-    return effective === undefined ? undefined : { id: effective.id, usable: effective.usable }
+    const wanted = typeof bot?.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined
+    const resolved = wanted !== undefined
+      ? await presetUsability(wanted, await agentPresetRows())
+      : await effectivePreset(undefined)
+    if (resolved?.usable === true && bot?.id !== undefined) clearPresetWarnings(bot.id)
+    return resolved === undefined ? undefined : { id: resolved.id, usable: resolved.usable }
   }
 
   // The fail-safe preset a dormant team Session may resume or fork with when the
@@ -436,7 +442,11 @@ export function install(rt) {
     if (!rt.isTeamSession?.(sessionId)) return undefined
     const botId = rt.selfOf?.(sessionId)
     const bot = botId === undefined ? undefined : rt.botOf(botId)
-    const wanted = bot !== undefined && typeof bot.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined
+    // A local agent CLI keeps the Bot's saved DSH preset for when it switches back to a
+    // model, but never applies it: the Session carrying the CLI is composed with the
+    // default, exactly as `createSession` passes no configured pick for one.
+    const local = rt.isLocalAgentRef?.(bot?.model ?? bot?.appliedModel) === true
+    const wanted = !local && bot !== undefined && typeof bot.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined
     const effective = await effectivePreset(wanted)
     if (effective?.usable !== true || effective.id === presetId) return undefined
     const defaultId = ctx.get?.('agentPresets')?.defaultId
