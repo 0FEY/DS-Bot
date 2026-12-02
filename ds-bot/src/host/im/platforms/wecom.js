@@ -20,9 +20,18 @@ const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
 const WSS = 'wss://openws.work.weixin.qq.com'
 const TEXT_LIMIT = 4000
 const LAST_REQ_ID_MAX = 1000
+// A callback req_id dies with the socket session that issued it, and the passive
+// reply window itself is short-lived. Past it, aibot_respond_msg goes nowhere —
+// the chat falls back to an active aibot_send_msg instead.
+const PASSIVE_REPLY_TTL_MS = 5 * 60_000
 // Known permanent WeCom credential/config errcodes (invalid secret/corpid/token/agentid/bot or disabled API).
 // Transient errors (-1, 45009/45011 rate limits, session conflicts, unknown codes) retry with backoff.
 const FATAL_SUBSCRIBE_ERRCODES = new Set([40001, 40013, 40014, 40056, 41002, 41004, 48002, 60111])
+
+// Retried multi-chunk sends must not repeat the chunks already out: the core
+// retries the same message object, so what it already delivered is tracked here
+// and the retry picks up at the first chunk that never left.
+const delivered = new WeakMap()
 
 const socketUrl = env => String(env.config?.gateway ?? env.config?.api ?? WSS).replace(/\/+$/, '')
 // Keep the cause on screen: a refused handshake reports its HTTP status here.
@@ -91,38 +100,72 @@ export default {
       lastError = message
       handlers.onStatus({ state: 'error', error: message })
     }
-    // Passive replies reuse the last callback req_id per chat.
+    // Passive replies reuse the last callback req_id per chat, while it is valid:
+    // only a non-empty id, only within the passive reply window, and never across
+    // a socket session — a reconnect clears them all.
     const lastReqId = new Map()
     const rememberReqId = (key, reqId) => {
+      if (typeof reqId !== 'string' || reqId.trim() === '') return
       lastReqId.delete(key)
-      lastReqId.set(key, reqId)
+      lastReqId.set(key, { reqId, expiresAt: Date.now() + PASSIVE_REPLY_TTL_MS })
       while (lastReqId.size > LAST_REQ_ID_MAX) lastReqId.delete(lastReqId.keys().next().value)
     }
+    const passiveReqId = (key) => {
+      const held = lastReqId.get(key)
+      if (held === undefined) return undefined
+      if (held.expiresAt <= Date.now()) {
+        lastReqId.delete(key)
+        return undefined
+      }
+      return held.reqId
+    }
     const pending = new Map() // req_id → {resolve, reject, timer}
+    const rejectPending = (error) => {
+      for (const held of pending.values()) held.reject(error)
+      pending.clear()
+    }
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
 
     const nextReqId = () => `r${++reqCounter}`
-    const sendFrame = (packet) => { if (socket?.readyState === 1) socket.send(JSON.stringify(packet)) }
+    // Fire-and-forget frames (ping, aibot_subscribe): sent only on an open socket,
+    // a closed or failing one is simply skipped. Returns whether it went out.
+    const sendFrame = (packet) => {
+      if (socket?.readyState !== 1) return false
+      try {
+        socket.send(JSON.stringify(packet))
+        return true
+      } catch {
+        return false
+      }
+    }
+    // Outbound user traffic is the opposite: a message that cannot leave must
+    // reject, so the core retries it instead of silently losing the reply.
+    const transmit = (packet) => {
+      if (stopped || stopping.signal.aborted) throw stoppedError()
+      if (socket?.readyState !== 1) throw new Error('WeCom socket is not connected')
+      socket.send(JSON.stringify(packet))
+    }
     const request = (cmd, body, reqId) => {
       const req_id = reqId ?? nextReqId()
-      sendFrame({ cmd, headers: { req_id }, body })
-      if (cmd === 'aibot_send_msg') {
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            if (pending.delete(req_id)) reject(new Error('WeCom did not answer the send'))
-          }, 15_000)
-          timer.unref?.()
-          pending.set(req_id, {
-            timer,
-            resolve: (value) => { clearTimeout(timer); resolve(value) },
-            reject: (error) => { clearTimeout(timer); reject(error) },
-          })
+      // The frame goes out before the wait is registered: a socket that cannot
+      // send rejects at once instead of stalling on a 15s answer that never comes.
+      transmit({ cmd, headers: { req_id }, body })
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (pending.delete(req_id)) reject(new Error('WeCom did not answer the send'))
+        }, 15_000)
+        timer.unref?.()
+        pending.set(req_id, {
+          timer,
+          resolve: (value) => { clearTimeout(timer); resolve(value) },
+          reject: (error) => { clearTimeout(timer); reject(error) },
         })
-      }
+      })
     }
 
     const onCallback = async (headers, body) => {
       const key = String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? '')
-      rememberReqId(key, String(headers?.req_id ?? ''))
+      rememberReqId(key, headers?.req_id === undefined || headers.req_id === null ? undefined : String(headers.req_id))
       const direct = body.chattype === 'single'
       // Groups only count when the bot was @-ed: the text keeps the mention.
       // A voice message carries its own transcription, which is all of the text
@@ -194,6 +237,10 @@ export default {
       pingTimer = undefined
       const previous = socket
       socket = undefined
+      // The session behind the old socket is gone: its callback req_ids no longer
+      // answer, and a send waiting on it is retried rather than stalled 15s.
+      lastReqId.clear()
+      rejectPending(new Error('WeCom socket closed before send was acknowledged'))
       try { previous?.close(4001, 'reconnect') } catch { /* not open */ }
       let next
       try {
@@ -255,6 +302,8 @@ export default {
         if (socket === next) {
           clearInterval(pingTimer)
           pingTimer = undefined
+          lastReqId.clear()
+          rejectPending(new Error('WeCom socket closed before send was acknowledged'))
         }
         if (stopped || generation !== gen || fatalAuth) return
         // A refusal stays on screen until a socket subscribes again.
@@ -275,10 +324,16 @@ export default {
     void open()
 
     return {
-      send: async (chat, { text, buttons }) => {
+      send: async (chat, message) => {
+        const { text, buttons } = message
         const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
-        let messageId
+        // The core retries the same message object when a chunk fails, so the
+        // chunks already out must not go again — the chat would read them twice.
+        const done = delivered.get(message)?.text === String(text ?? '') ? delivered.get(message) : undefined
+        let count = done?.count ?? 0
+        let messageId = done?.messageId
         for (const [index, chunk] of chunks.entries()) {
+          if (index < count) continue
           const body = { msgtype: 'markdown', markdown: { content: chunk } }
           // Buttons ride a template card on the last chunk.
           if (index === chunks.length - 1 && buttons?.length > 0) {
@@ -290,15 +345,21 @@ export default {
               button_selection: { question_key: 'choice', option_list: buttons.slice(0, 10).map(b => ({ id: b.data, text: b.label.slice(0, 30) })) },
             }
           }
-          const reqId = lastReqId.get(chat.key)
+          const reqId = passiveReqId(chat.key)
           if (reqId !== undefined) {
-            sendFrame({ cmd: 'aibot_respond_msg', headers: { req_id: reqId }, body })
+            // The passive answer is fire-and-forget: aibot_respond_msg has no
+            // acknowledgement of its own, so the frame is verified on the wire
+            // and that is all there is to wait for.
+            transmit({ cmd: 'aibot_respond_msg', headers: { req_id: reqId }, body })
             messageId = undefined
           } else {
             const result = await request('aibot_send_msg', { ...body, chatid: chat.kind === 'group' ? chat.key : undefined, userid: chat.kind === 'direct' ? chat.key : undefined })
             messageId = String(result?.msgid ?? messageId ?? '')
           }
+          count += 1
+          delivered.set(message, { text: String(text ?? ''), count, messageId })
         }
+        delivered.delete(message)
         return { messageId }
       },
       stop: () => {
@@ -309,8 +370,7 @@ export default {
         clearInterval(pingTimer)
         pingTimer = undefined
         lastReqId.clear()
-        for (const held of pending.values()) held.reject(new Error('stopped'))
-        pending.clear()
+        rejectPending(stoppedError())
         const previous = socket
         socket = undefined
         try { previous?.close(1000, 'stop') } catch { /* not open */ }
