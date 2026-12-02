@@ -1273,6 +1273,19 @@ test('direct card continuation reconciliation never uses an old delivered waterm
   assert.equal(first.message.readAt, null)
 })
 
+test('terminal settlement clears activeDelivery-only delivery metadata for every terminal outcome', (t) => {
+  const { db } = makeDb(t)
+  for (const outcome of ['done', 'failed', 'stopped']) {
+    const work = db.createWork({ workId: `w-terminal-active-delivery-${outcome}`, botId: 'botA', kind: 'task', status: 'running' }).work
+    db.updateWorkMeta(work.workId, meta => ({
+      ...(meta ?? {}),
+      activeDelivery: { idempotencyKey: `delivery-${outcome}`, throughSeq: 0, consumesInbox: false },
+    }))
+    db.settleWork({ workId: work.workId, outcome, force: true, summary: outcome })
+    assert.equal(db.getWork(work.workId).meta?.activeDelivery, undefined, `${outcome} must clear activeDelivery`)
+  }
+})
+
 test('install(rt) keeps coordination.sqlite lazy until written and exposes existingCoordDb/hasExistingCoordDb', () => {
   const dir = tempDir('dsb-coord-lazy-')
   const dbPath = join(dir, 'coordination.sqlite')

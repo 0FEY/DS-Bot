@@ -349,7 +349,7 @@ export function install(rt) {
   const workSettledListeners = new Set()
   /** @type {Array<(payload: any) => Promise<any> | any>} */
   const promptGates = []
-  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, throughSeq:number, logicalAddress:string}>} */
+  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string}>} */
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
@@ -370,6 +370,10 @@ export function install(rt) {
   /** @type {Map<string, {turn:number, active:boolean}>} latest lifecycle turn observed on each session */
   const latestObservedTurn = new Map()
   const turnObservedUserMessages = new Map()
+  // Direct continuations accepted by pre-step but not yet proven by `user/message`.
+  // They stay durable in SQLite; this process-local bridge only prevents a duplicate
+  // pre-step copy from entering the model during that short uncommitted window.
+  const preStepAcceptedContinuations = new Set()
 
   const deliveryEvidenceKeys = (source) => [
     source?.idempotencyKey,
@@ -444,6 +448,20 @@ export function install(rt) {
     || turnEvidence?.has(deliveryKey) === true
     || event?.verifiedDeliveryKey === deliveryKey
   )
+
+  const deliveryAckThroughSeq = active => active?.consumesInbox === false ? undefined : active?.throughSeq
+  const preStepContinuationKey = (sessionId, source) => [
+    sessionId,
+    source?.coordWorkId ?? '',
+    source?.idempotencyKey ?? '',
+    source?.coordContinuationToken ?? '',
+  ].join('\0')
+  const clearPreStepAcceptedContinuations = (sessionId) => {
+    const prefix = `${sessionId}\0`
+    for (const key of [...preStepAcceptedContinuations]) {
+      if (key.startsWith(prefix)) preStepAcceptedContinuations.delete(key)
+    }
+  }
 
   const activeClaimOwnsWork = (coordDb, active, work = coordDb?.getWork?.(active?.workId)) => (
     work?.status === 'running'
@@ -1042,6 +1060,7 @@ export function install(rt) {
     }
     const exceedsCap = delay.exceedsCap === true
     let yielded
+    const ackThroughSeq = deliveryAckThroughSeq(active)
     coordDb.transaction(() => {
       yielded = coordDb.yieldWork({
         workId: work.workId,
@@ -1049,7 +1068,7 @@ export function install(rt) {
         nextStatus: exceedsCap ? 'needs_verification' : 'paused',
         expectedRevision: active.claimedRevision,
         expectedInboxSeq: active.claimedInboxSeq,
-        ...(hadUserMessage === true ? { ackThroughSeq: active.throughSeq } : {}),
+        ...(hadUserMessage === true && ackThroughSeq !== undefined ? { ackThroughSeq } : {}),
         pauseReason: exceedsCap ? 'transient_failure_retry_after_exceeds_cap' : 'transient_failure_retry',
         pauseDetail: exceedsCap
           ? { ...pauseDetail, message: `Provider asked to wait ${Math.ceil(delay.providerDelayMs)}ms, above the automatic retry wait cap` }
@@ -1197,6 +1216,8 @@ export function install(rt) {
       deliveryKey: claim.deliveryKey,
       continuationToken,
       throughSeq: claim.throughSeq,
+      exactSeq: null,
+      consumesInbox: false,
       logicalAddress: claim.work?.logicalAddress,
     }
     activeClaims.set(sessionId, claimRecord)
@@ -1412,12 +1433,16 @@ export function install(rt) {
       && active.workId === firstWorkId
       && active.deliveryKey === firstSource.idempotencyKey
       && active.continuationToken === firstSource.coordContinuationToken
+      && active.claimToken === firstSource.coordClaimToken
       && work?.status === 'running'
       && work.claimToken === active.claimToken
       && (!firstTokenBound || pendingMatches(work, firstSource))
+      && !preStepAcceptedContinuations.has(preStepContinuationKey(sessionId, firstSource))
     if (owns) {
+      // `step/start` is still before DSH appends `user/message`. The durable row is the only
+      // crash recovery evidence, so retire it only when the user/message event proves the write.
       for (const message of coordMessages) {
-        dropPendingContinuation(coordDb, message.source.coordWorkId, message.source.idempotencyKey, message.source.coordContinuationToken)
+        preStepAcceptedContinuations.add(preStepContinuationKey(sessionId, message.source))
       }
       return undefined
     }
@@ -1436,13 +1461,25 @@ export function install(rt) {
         || (durableBinding?.idempotencyKey === src.idempotencyKey
           && typeof durableBinding.continuationToken === 'string'
           && durableBinding.continuationToken !== src.coordContinuationToken)
-      if (superseded || duplicateAfterCommit) {
-        dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
-      } else {
-        preserveDirectContinuationMessage(coordDb, sessionId, message)
+      // A duplicate pre-step copy of a delivery already accepted moments ago is filtered out,
+      // but the original durable row stays untouched until `user/message` proves persistence.
+      if (!preStepAcceptedContinuations.has(preStepContinuationKey(sessionId, src))) {
+        if (superseded || duplicateAfterCommit) {
+          dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
+        } else {
+          preserveDirectContinuationMessage(coordDb, sessionId, message)
+        }
       }
     }
-    if (active !== undefined && active.workId === firstWorkId) releaseUncommittedClaim(coordDb, active)
+    const invalidatesActiveClaim = active !== undefined
+      && coordMessages.some(message => {
+        const src = message.source
+        return src.coordWorkId === active.workId
+          && src.idempotencyKey === active.deliveryKey
+          && src.coordContinuationToken === active.continuationToken
+          && src.coordClaimToken === active.claimToken
+      })
+    if (invalidatesActiveClaim) releaseUncommittedClaim(coordDb, active)
     const invalid = new Set(coordMessages)
     const messages = decision.messages.filter(message => !invalid.has(message))
     if (messages.some(message => message?.source?.kind !== 'runtime-context')) return { ...decision, messages }
@@ -2015,6 +2052,7 @@ export function install(rt) {
       }
       if (src?.coordDirectContinuation === true && typeof src.coordWorkId === 'string' && typeof src.idempotencyKey === 'string') {
         dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
+        preStepAcceptedContinuations.delete(preStepContinuationKey(sessionId, src))
       }
       if (src?.coordWorkId && Number.isInteger(src.coordNoteSeq)) {
         // Single-row note ack: NEVER marks earlier unread waking messages read.
@@ -2073,6 +2111,7 @@ export function install(rt) {
     }
 
     if (event.type === 'turn/ended' || event.type === 'turn/yielded' || event.type === 'turn/failed' || event.type === 'turn/aborted') {
+      clearPreStepAcceptedContinuations(sessionId)
       if (Number.isInteger(event.turn)) {
         const prev = latestObservedTurn.get(sessionId)
         if (prev === undefined || event.turn >= prev.turn) {
@@ -2362,7 +2401,7 @@ export function install(rt) {
             claimToken: active.claimToken,
             expectedRevision: active.claimedRevision,
             expectedInboxSeq: deliveryCommitted ? active.claimedInboxSeq : (work.lastConsumedSeq ?? 0),
-            ...(deliveryCommitted ? { ackThroughSeq: active.throughSeq } : {}),
+            ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
           })
         }
         if (event.type === 'turn/failed' && BLOCKING_CODES.has(event.failure?.code) && work.botId) {
@@ -2384,7 +2423,7 @@ export function install(rt) {
               nextStatus: 'needs_verification',
               expectedRevision: active.claimedRevision,
               expectedInboxSeq: active.claimedInboxSeq,
-              ...(deliveryCommitted ? { ackThroughSeq: active.throughSeq } : {}),
+              ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
               pauseReason: 'transient_failure_after_tool_execution',
               pauseDetail: {
                 failure,
@@ -2405,7 +2444,7 @@ export function install(rt) {
                 nextStatus: 'waiting',
                 expectedRevision: active.claimedRevision,
                 expectedInboxSeq: active.claimedInboxSeq,
-                ...(deliveryCommitted ? { ackThroughSeq: active.throughSeq } : {}),
+                ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
               })
               // A revision/new revise inbox legitimately requeues the work; that is a handled
               // outcome, not a failure to force-settle.
@@ -2479,7 +2518,7 @@ export function install(rt) {
             nextStatus: 'waiting',
             expectedRevision: active.claimedRevision,
             expectedInboxSeq: active.claimedInboxSeq,
-            ackThroughSeq: active.throughSeq,
+            ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
           })
         } else {
           const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
@@ -2502,7 +2541,7 @@ export function install(rt) {
                 expectedRevision: active.claimedRevision,
                 expectedInboxSeq: active.claimedInboxSeq,
               }),
-              ackThroughSeq: active.throughSeq,
+              ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
               summary: headOf(fullText, TEXT_KEPT),
               ...(resultRef ? { resultRef } : {}),
               resultMeta: {
@@ -2579,13 +2618,30 @@ export function install(rt) {
     const coordDb = rt.coordDb
     if (!coordDb || coordDb.readonly || coordDb.isClosed()) return { adopted: false, woken: false }
 
+    const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
+      && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey
+      ? work.meta.activeDelivery
+      : undefined
+    const activeContinuation = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
+      && work.meta.activeDirectContinuation.idempotencyKey === work.activeDeliveryKey
+      && work.meta.activeDirectContinuation.claimToken === work.claimToken
+      ? work.meta.activeDirectContinuation
+      : undefined
+    const nonConsumingDelivery = activeDelivery?.consumesInbox === false
     const claimRecord = {
       workId: work.workId,
       claimToken: work.claimToken,
       claimedRevision: work.claimedRevision ?? work.revision,
       claimedInboxSeq: work.claimedInboxSeq ?? work.lastDeliveredSeq ?? 0,
       deliveryKey: work.activeDeliveryKey,
-      throughSeq: work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0,
+      ...(typeof activeContinuation?.continuationToken === 'string' && activeContinuation.continuationToken !== ''
+        ? { continuationToken: activeContinuation.continuationToken }
+        : {}),
+      throughSeq: nonConsumingDelivery
+        ? 0
+        : (Number.isInteger(activeDelivery?.throughSeq) ? activeDelivery.throughSeq : (work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0)),
+      exactSeq: nonConsumingDelivery ? null : (Number.isInteger(activeDelivery?.exactSeq) ? activeDelivery.exactSeq : null),
+      ...(activeDelivery?.consumesInbox !== undefined ? { consumesInbox: activeDelivery.consumesInbox === true } : {}),
       logicalAddress: work.logicalAddress,
     }
     activeClaims.set(sessionId, claimRecord)
@@ -2861,6 +2917,7 @@ export function install(rt) {
     pendingFallbackNoteAcks.clear()
     turnDeliveryEvidence.clear()
     turnObservedUserMessages.clear()
+    preStepAcceptedContinuations.clear()
     latestObservedTurn.clear()
     pendingBotIds.clear()
     pendingWorkIds.clear()

@@ -2128,7 +2128,8 @@ export function install(rt) {
                   || work?.claimToken === info.coordClaimToken
                 const deliveryEvidenceMatches = typeof info.coordDeliveryKey !== 'string' || info.coordDeliveryKey === ''
                   || work?.activeDeliveryKey === info.coordDeliveryKey
-                if (work?.status === 'running' && claimEvidenceMatches && deliveryEvidenceMatches) {
+                const evidenceMatches = claimEvidenceMatches && deliveryEvidenceMatches
+                if (work?.status === 'running' && evidenceMatches) {
                   rt.coordDb?.settleWork?.({
                     workId: info.coordWorkId,
                     outcome: 'failed',
@@ -2136,6 +2137,10 @@ export function install(rt) {
                     error: { code: error?.code ?? 'coordination/retry_dispatch_failed', message: error?.message ?? String(error) },
                   })
                   void rt.kickScheduler?.().catch(() => {})
+                } else if (!evidenceMatches) {
+                  // A superseded retry is not the holder of the work's current claim. Its failure
+                  // must never yield or otherwise mutate the newer delivery generation.
+                  return
                 } else if (work && work.status !== 'done' && work.status !== 'failed' && work.status !== 'stopped' && work.claimToken) {
                   rt.coordDb?.yieldWork?.({
                     workId: info.coordWorkId,

@@ -253,21 +253,12 @@ export function install(rt) {
   const findUserQuestionWaits = ({ kind, cardId, callId, includeClosed = false, exactCardOnly = false }) => {
     const db = existingCoord()
     if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
-    const cardIdsOf = w => [w.meta?.cardId, w.meta?.questionId, w.meta?.viewId, w.meta?.question?.id, w.meta?.view?.id]
-      .filter(value => typeof value === 'string' && value !== '')
-      .map(String)
-    const waits = db.listWaits({ kind: 'user_question', ...(includeClosed ? { limit: 500 } : { status: 'open', limit: 200 }) })
-    const targetIs = (w, id) => w.targetId === id || w.targetId === `${kind}:${id}`
-    if (typeof cardId === 'string' && cardId !== '') {
-      const exact = waits.filter(w => cardIdsOf(w).includes(cardId) || targetIs(w, cardId))
-      if (exact.length > 0) return { db, matches: exact }
-    }
-    if (exactCardOnly || typeof callId !== 'string' || callId === '') return { db, matches: [] }
-    // `callId` is only a legacy fallback: a wait that names a different card must never
-    // be captured merely because two cards reused one tool-call id.
-    const matches = waits.filter((w) => {
-      if (cardIdsOf(w).length > 0) return false
-      return w.meta?.callId === callId || targetIs(w, callId)
+    const matches = db.findUserQuestionWaitsByCard({
+      cardKind: kind,
+      cardId,
+      callId,
+      includeClosed,
+      exactCardOnly,
     })
     return { db, matches }
   }

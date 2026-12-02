@@ -1839,19 +1839,26 @@ describe('PR #2951 concurrency review regressions', () => {
     )
     assert.deepEqual(staleDecision, { kind: 'enter', messages: [] }, 'superseded first delivery is dropped, not requeued')
     assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1)
+    const afterStale = rt.coordDb.getWork(work.workId)
+    assert.equal(afterStale.status, 'running', 'the superseded pre-step message must not release the new claim')
+    assert.equal(afterStale.claimToken, second.source.coordClaimToken)
+    assert.equal(afterStale.activeDeliveryKey, second.source.coordDeliveryKey)
 
     const currentDecision = await preStep(
       { agent, step: 1, messages: [second], signal: AbortSignal.timeout(1000) },
       async () => ({ kind: 'enter', messages: [second] }),
     )
     assert.deepEqual(currentDecision, { kind: 'enter', messages: [second] }, 'only the current generation may enter the model')
-    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 0, 'pre-step commit retires the durable continuation')
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1, 'step/start must not retire the durable continuation before user/message is durable')
 
     const duplicateDecision = await preStep(
       { agent, step: 1, messages: [second], signal: AbortSignal.timeout(1000) },
       async () => ({ kind: 'enter', messages: [second] }),
     )
-    assert.deepEqual(duplicateDecision, { kind: 'enter', messages: [] }, 'a duplicate copy of the committed generation never enters the model again')
+    assert.deepEqual(duplicateDecision, { kind: 'enter', messages: [] }, 'a duplicate pre-step copy never enters the model while the first copy is uncommitted')
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1, 'the duplicate still leaves crash recovery evidence intact')
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 7, source: second.source })
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 0, 'the persisted user/message retires the durable continuation')
   })
 
   it('restart recovery repumps a continuation that was dequeued but never committed to a model step', async () => {
@@ -1866,9 +1873,16 @@ describe('PR #2951 concurrency review regressions', () => {
     }
     await rt.answerQuestion(sessionId, 'card-restart-recovery', { selected: ['Yes'] })
     assert.equal(agent.followups.length, 1)
-    const token = agent.followups[0].msg.source.coordContinuationToken
+    const firstMessage = agent.followups[0].msg
+    const token = firstMessage.source.coordContinuationToken
+    const preStep = first.ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    const stepDecision = await preStep(
+      { agent, step: 1, messages: [firstMessage], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [firstMessage] }),
+    )
+    assert.deepEqual(stepDecision, { kind: 'enter', messages: [firstMessage] }, 'the first pre-step may enter the model')
     const durableBeforeRestart = rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []
-    assert.equal(durableBeforeRestart.length, 1, 'dequeued but uncommitted continuation remains durable')
+    assert.equal(durableBeforeRestart.length, 1, 'step/start before user/message must leave the continuation durable for crash recovery')
     assert.equal(durableBeforeRestart[0].state, 'enqueued')
     rt.coordDb.close()
 
@@ -1877,6 +1891,128 @@ describe('PR #2951 concurrency review regressions', () => {
     assert.equal(restarted.agent.followups.length, 1, 'fresh process repumps the durable continuation')
     assert.equal(restarted.agent.followups[0].msg.source.coordContinuationToken, token)
     assert.equal((restarted.rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1)
+  })
+
+  it('late cancelled-card answers find their exact closed wait beyond 500 older card waits', async () => {
+    const { rt, agent, sessionId } = bootFakeChannelHost('card-wait-history-over-500')
+    const foreground = rt.coordDb.ensureForegroundWork({ botId: 'worker', sessionId }).work
+    const filler = rt.coordDb.createWork({
+      workId: 'w-card-history-filler',
+      botId: 'worker',
+      kind: 'task',
+      status: 'waiting',
+      sessionId,
+    }).work
+    for (let index = 0; index < 520; index += 1) {
+      const oldCardId = `old-card-${index}`
+      const added = rt.coordDb.addWait({
+        workId: filler.workId,
+        kind: 'user_question',
+        targetId: `question:${oldCardId}`,
+        required: false,
+        meta: { cardKind: 'question', sessionId, questionId: oldCardId, callId: `old-call-${index}` },
+      })
+      rt.coordDb.resolveWait({ waitId: added.wait.waitId, status: 'cancelled', resolution: { reason: 'old' }, wake: false })
+    }
+
+    const cancelled = addCardWork(rt, { workId: 'w-card-history-target', sessionId, cardId: 'card-history-target', callId: 'call-history-target' })
+    rt.state.questions[sessionId] = {
+      id: 'card-history-target',
+      callId: 'call-history-target',
+      question: 'Cancelled after a long card history?',
+      options: [{ label: 'Yes' }],
+    }
+    rt.coordDb.stopWork(cancelled.workId, { reason: 'delegation cancelled' })
+    const exact = rt.coordDb.findUserQuestionWaitsByCard({
+      cardKind: 'question',
+      cardId: 'card-history-target',
+      includeClosed: true,
+      exactCardOnly: true,
+    })
+    assert.equal(exact[0]?.workId, cancelled.workId, 'SQL identity lookup must find the newest closed wait without a 500-row scan')
+
+    const before = agent.followups.length
+    await rt.answerQuestion(sessionId, 'card-history-target', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, before, 'the terminal card binding must discard the late answer instead of waking the foreground model')
+    assert.ok(!agent.followups.some(item => item.msg.source?.coordWorkId === foreground.workId), 'the answer must never degrade to fg:<botId>')
+  })
+
+  it('startup adoption restores the continuation token so a queued card reply survives pre-step', async () => {
+    const first = bootFakeChannelHost('startup-adopt-continuation-token')
+    const { rt, agent, sessionId } = first
+    const work = addCardWork(rt, { workId: 'w-card-adopt-token', sessionId, cardId: 'card-adopt-token', callId: 'call-adopt-token' })
+    rt.state.questions[sessionId] = {
+      id: 'card-adopt-token',
+      callId: 'call-adopt-token',
+      question: 'Restore me after restart?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-adopt-token', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, 1)
+    const parkedMessage = agent.followups[0].msg
+    rt.coordDb.close()
+
+    const restarted = bootFakeChannelHost('startup-adopt-continuation-token-second', sessionId, first.home)
+    restarted.agent.inbox.nextTurn.push(parkedMessage)
+    const recovered = restarted.rt.coordDb.getWork(work.workId)
+    const adoption = await restarted.rt.adoptActiveDelivery(recovered, sessionId, { status: 'queued' })
+    assert.equal(adoption.adopted, true)
+    assert.equal(adoption.woken, true)
+    assert.equal(restarted.agent.followups.length, 1)
+    const adoptedMessage = restarted.agent.followups[0].msg
+    const before = restarted.rt.coordDb.getWork(work.workId)
+    const preStep = restarted.ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    const decision = await preStep(
+      { agent: restarted.agent, step: 1, messages: [adoptedMessage], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [adoptedMessage] }),
+    )
+    assert.deepEqual(decision, { kind: 'enter', messages: [adoptedMessage] }, 'the adopted continuation must keep its token binding and pass pre-step')
+    const after = restarted.rt.coordDb.getWork(work.workId)
+    assert.equal(after.status, 'running')
+    assert.equal(after.claimToken, before.claimToken)
+    assert.equal(after.activeDeliveryKey, before.activeDeliveryKey)
+    assert.equal((after.meta?.pendingDirectContinuations ?? []).length, 1, 'pre-step still must not delete crash recovery evidence')
+  })
+
+  it('startup adoption of a pure card delivery keeps consumesInbox false and turn/yielded leaves unread inbox input unread', async () => {
+    const first = bootFakeChannelHost('startup-adopt-card-consumes-inbox')
+    const { rt, agent, sessionId } = first
+    const work = addCardWork(rt, { workId: 'w-card-adopt-inbox-cursor', sessionId, cardId: 'card-adopt-inbox-cursor', callId: 'call-adopt-inbox-cursor' })
+    const consumed = rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'already consumed input', wake: false })
+    rt.coordDb.ackInbox(work.workId, consumed.message.seq)
+    const unread = rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'still unread input', wake: false })
+    rt.coordDb.markDelivered(work.workId, unread.message.seq)
+    rt.state.questions[sessionId] = {
+      id: 'card-adopt-inbox-cursor',
+      callId: 'call-adopt-inbox-cursor',
+      question: 'Do not consume inbox input?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-adopt-inbox-cursor', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, 1)
+    const parkedMessage = agent.followups[0].msg
+    assert.equal(rt.coordDb.getWork(work.workId).meta?.activeDelivery?.consumesInbox, false)
+    rt.coordDb.close()
+
+    const restarted = bootFakeChannelHost('startup-adopt-card-consumes-inbox-second', sessionId, first.home)
+    restarted.agent.inbox.nextTurn.push(parkedMessage)
+    const adoption = await restarted.rt.adoptActiveDelivery(restarted.rt.coordDb.getWork(work.workId), sessionId, { status: 'queued' })
+    assert.equal(adoption.adopted, true)
+    const adoptedMessage = restarted.agent.followups[0].msg
+    restarted.rt.notifyTurnLifecycle({ type: 'turn/started', sessionId, turn: 3 })
+    restarted.rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 3, source: adoptedMessage.source })
+    restarted.rt.notifyTurnLifecycle({
+      type: 'turn/yielded',
+      sessionId,
+      turn: 3,
+      reasonKind: 'yielded',
+      text: 'waiting for more input',
+      info: adoptedMessage.source,
+      hadUserMessage: true,
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    const unreadRows = restarted.rt.coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false })
+    assert.deepEqual(unreadRows.map(row => row.seq), [unread.message.seq], 'a pure card continuation must never ack unread coordination inbox input')
   })
 
   it('terminal settlement clears pending direct continuations', async () => {
@@ -2052,6 +2188,52 @@ describe('PR #2951 concurrency review regressions', () => {
     const latest = host.rt.coordDb.getWork(work.workId)
     assert.equal(latest.status, 'paused', 'late retry failure must not overwrite the user pause')
     assert.equal(latest.pauseReason, 'manual_pause')
+  })
+
+  it('superseded auto-retry failure never yields the replacement claim', async () => {
+    const host = await bootTurnsRetryHost('superseded-retry-keeps-new-claim')
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-retry-superseded-claim',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId: 'sess-worker',
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'retryable work', wake: true })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const first = host.agentOf('sess-worker').calls[0]
+    host.run('sess-worker', 1, first)
+
+    const originalDeliver = host.rt.deliver
+    let rejectRetry
+    host.rt.deliver = (args) => {
+      if (args?.retried === true) return new Promise((_, reject) => { rejectRetry = reject })
+      return originalDeliver(args)
+    }
+    host.emit('sess-worker', 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit('sess-worker', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await waitUntil(() => rejectRetry !== undefined, 2_000)
+
+    host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    host.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const replacement = host.agentOf('sess-worker').calls.at(-1)
+    assert.ok(replacement, 'resuming must dispatch a replacement delivery')
+    assert.notEqual(replacement.source.coordClaimToken, first.source.coordClaimToken)
+    assert.notEqual(replacement.source.coordDeliveryKey, first.source.coordDeliveryKey)
+    const protectedClaim = replacement.source.coordClaimToken
+    const protectedDelivery = replacement.source.coordDeliveryKey
+
+    rejectRetry(Object.assign(new Error('old retry dispatch offline'), { code: 'EIO' }))
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+
+    const latest = host.rt.coordDb.getWork(work.workId)
+    assert.equal(latest.status, 'running', 'the replacement generation must remain claimed and running')
+    assert.equal(latest.claimToken, protectedClaim)
+    assert.equal(latest.activeDeliveryKey, protectedDelivery)
   })
 
   it('batch provider failure builds each sibling result header and replyTo from that sibling work', async () => {

@@ -2778,7 +2778,7 @@ export function openCoordinationDb({
         WHERE work_id = ?
       `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
       const terminalMeta = fromJson(work.meta_json)
-      if (terminalMeta && (terminalMeta.pendingDirectContinuations !== undefined || terminalMeta.activeDirectContinuation !== undefined)) {
+      if (terminalMeta && (terminalMeta.pendingDirectContinuations !== undefined || terminalMeta.activeDirectContinuation !== undefined || terminalMeta.activeDelivery !== undefined)) {
         const cleanedMeta = { ...terminalMeta }
         delete cleanedMeta.pendingDirectContinuations
         delete cleanedMeta.activeDirectContinuation
@@ -4129,6 +4129,59 @@ export function openCoordinationDb({
     if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapWait)
   }
+
+  // Finds card waits by identity in SQLite itself. Closed waits can be arbitrarily far back in
+  // history, so callers recovering a late card answer must never scan a capped ascending page.
+  function findUserQuestionWaitsByCard({ cardKind, cardId, callId, includeClosed = false, exactCardOnly = false } = {}) {
+    ensureOpen()
+    nonEmptyString(cardKind, 'cardKind')
+    const statusSql = includeClosed ? '' : "AND status = 'open'"
+    const cardIdsOf = meta => [meta?.cardId, meta?.questionId, meta?.viewId, meta?.requestId, meta?.question?.id, meta?.view?.id]
+      .filter(value => typeof value === 'string' && value !== '')
+      .map(String)
+    const orderSql = 'ORDER BY created_at DESC, rowid DESC'
+    if (typeof cardId === 'string' && cardId !== '') {
+      const exactRows = db.prepare(`
+        SELECT * FROM waits
+        WHERE kind = 'user_question'
+          AND (
+            target_id IN (?, ?)
+            OR json_extract(meta_json, '$.cardId') = ?
+            OR json_extract(meta_json, '$.questionId') = ?
+            OR json_extract(meta_json, '$.viewId') = ?
+            OR json_extract(meta_json, '$.requestId') = ?
+            OR json_extract(meta_json, '$.question.id') = ?
+            OR json_extract(meta_json, '$.view.id') = ?
+          )
+          ${statusSql}
+        ${orderSql}
+      `).all(
+        cardId,
+        `${cardKind}:${cardId}`,
+        cardId,
+        cardId,
+        cardId,
+        cardId,
+        cardId,
+        cardId,
+      )
+      const exact = exactRows
+        .map(mapWait)
+        .filter(wait => cardIdsOf(wait.meta).includes(cardId) || wait.targetId === cardId || wait.targetId === `${cardKind}:${cardId}`)
+      if (exact.length > 0) return exact
+    }
+    if (exactCardOnly || typeof callId !== 'string' || callId === '') return []
+    const legacyRows = db.prepare(`
+      SELECT * FROM waits
+      WHERE kind = 'user_question'
+        AND (target_id IN (?, ?) OR json_extract(meta_json, '$.callId') = ?)
+        ${statusSql}
+      ${orderSql}
+    `).all(callId, `${cardKind}:${callId}`, callId)
+    return legacyRows
+      .map(mapWait)
+      .filter(wait => cardIdsOf(wait.meta).length === 0)
+  }
   function replaceInboxDeliveryKey(workId, seq, previousKey, idempotencyKey) {
     ensureOpen()
     return db.prepare(`
@@ -4224,6 +4277,7 @@ export function openCoordinationDb({
     listInbox,
     replaceInboxDeliveryKey,
     listWaits,
+    findUserQuestionWaitsByCard,
     getSnapshot,
   }
 }
