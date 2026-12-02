@@ -2,7 +2,7 @@
 // what it sends out waits for the user. DSH does not fence reads, so this closes the
 // tools DS Bot owns and checks the paths that the file tools and the shell are given;
 // a shell can still reach any file the account can (see docs/plans).
-import { accessSync, constants as fsConstants, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
+import { accessSync, constants as fsConstants, lstatSync, opendirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { manualDirectory } from './manual-skills.js'
@@ -329,7 +329,62 @@ function packShellVarValues(items, indeterminate = false) {
   return out
 }
 
+function localVarTrackedCount(map) {
+  if (!map) return 0
+  return map.parent !== undefined ? (map.trackedCount ?? 0) : map.size
+}
+
+function createLocalVarOverlay(parent) {
+  let base = parent
+  while (base && base.parent !== undefined && base.size === 0
+    && (!base.overflowedVars || base.overflowedVars.size === 0)
+    && (!base.deletedVars || base.deletedVars.size === 0)) {
+    base = base.parent
+  }
+  const overlay = new Map()
+  if (base) {
+    overlay.parent = base
+    overlay.trackedCount = localVarTrackedCount(base)
+  }
+  return overlay
+}
+
+function getLocalVarEntry(map, name) {
+  for (let cur = map; cur !== undefined; cur = cur.parent) {
+    if (cur.deletedVars?.has(name)) return undefined
+    const val = cur.get(name)
+    if (val !== undefined) return val
+  }
+  return undefined
+}
+
+function getLocalVarEntryCI(map, lower) {
+  let deletedNames
+  for (let cur = map; cur !== undefined; cur = cur.parent) {
+    if (deletedNames === undefined) {
+      if (cur.lowerMap) {
+        const mapped = cur.lowerMap.get(lower)
+        if (mapped !== undefined && mapped.length > 0) return mapped
+      } else if (cur.size > 0) {
+        for (const [key, values] of cur) {
+          if (key.toLowerCase() === lower && values.length > 0) return values
+        }
+      }
+    } else if (cur.size > 0) {
+      for (const [key, values] of cur) {
+        if (!deletedNames.has(key) && key.toLowerCase() === lower && values.length > 0) return values
+      }
+    }
+    if (cur.deletedVars && cur.deletedVars.size > 0) {
+      deletedNames ??= new Set()
+      for (const d of cur.deletedVars) deletedNames.add(d)
+    }
+  }
+  return undefined
+}
+
 function addOverflowedVar(map, name) {
+  if (map.parent !== undefined && hasOverflowedVar(map.parent, name)) return
   map.overflowedVars ??= new Set()
   if (map.overflowedVars.has(name)) return
   map.overflowedVars.add(name)
@@ -349,27 +404,37 @@ function deleteOverflowedVar(map, name) {
 }
 
 function hasOverflowedVar(map, name, { caseInsensitive = false } = {}) {
-  if (!map.overflowedVars || map.overflowedVars.size === 0) return false
-  if (map.overflowedVars.has(name)) return true
-  if (caseInsensitive) {
-    const lower = name.toLowerCase()
-    if (map.overflowedVarsLower) return map.overflowedVarsLower.has(lower)
-    for (const key of map.overflowedVars) {
-      if (key.toLowerCase() === lower) return true
+  const lower = caseInsensitive ? name.toLowerCase() : ''
+  for (let cur = map; cur !== undefined; cur = cur.parent) {
+    if (!cur.overflowedVars || cur.overflowedVars.size === 0) continue
+    if (cur.overflowedVars.has(name)) return true
+    if (caseInsensitive) {
+      if (cur.overflowedVarsLower) {
+        if (cur.overflowedVarsLower.has(lower)) return true
+      } else {
+        for (const key of cur.overflowedVars) {
+          if (key.toLowerCase() === lower) return true
+        }
+      }
     }
   }
   return false
 }
 
 function setLocalVarEntry(map, name, packed) {
+  const wasPresent = map.parent !== undefined ? getLocalVarEntry(map, name) !== undefined : map.has(name)
+  map.deletedVars?.delete(name)
   map.set(name, packed)
   map.lowerMap ??= new Map()
   map.lowerMap.set(name.toLowerCase(), packed)
   deleteOverflowedVar(map, name)
+  if (map.parent !== undefined && !wasPresent) map.trackedCount = (map.trackedCount ?? 0) + 1
 }
 
 function deleteLocalVarEntry(map, name) {
-  if (!map.delete(name)) return
+  const wasPresent = map.parent !== undefined ? getLocalVarEntry(map, name) !== undefined : map.has(name)
+  if (!wasPresent) return
+  map.delete(name)
   if (map.lowerMap) {
     const lower = name.toLowerCase()
     let replacement
@@ -382,25 +447,22 @@ function deleteLocalVarEntry(map, name) {
     if (replacement !== undefined) map.lowerMap.set(lower, replacement)
     else map.lowerMap.delete(lower)
   }
+  if (map.parent !== undefined) {
+    map.deletedVars ??= new Set()
+    map.deletedVars.add(name)
+    map.trackedCount = Math.max(0, (map.trackedCount ?? 0) - 1)
+  }
 }
 
 function resolveShellVarValues(name, vars, pwd, localVars, { caseInsensitive = false } = {}) {
   if (localVars) {
-    if (localVars.size > 0) {
-      const direct = localVars.get(name)
-      if (direct !== undefined && direct.length > 0) return direct
-    }
+    const direct = getLocalVarEntry(localVars, name)
+    if (direct !== undefined && direct.length > 0) return direct
     if (hasOverflowedVar(localVars, name)) return [SHELL_VAR_INDETERMINATE]
     if (caseInsensitive) {
       const lower = name.toLowerCase()
-      if (localVars.lowerMap) {
-        const mapped = localVars.lowerMap.get(lower)
-        if (mapped !== undefined && mapped.length > 0) return mapped
-      } else if (localVars.size > 0) {
-        for (const [key, values] of localVars) {
-          if (key.toLowerCase() === lower && values.length > 0) return values
-        }
-      }
+      const mapped = getLocalVarEntryCI(localVars, lower)
+      if (mapped !== undefined && mapped.length > 0) return mapped
       if (hasOverflowedVar(localVars, name, { caseInsensitive: true })) {
         return [SHELL_VAR_INDETERMINATE]
       }
@@ -1124,6 +1186,7 @@ const HOST_UNAMBIGUOUS_FILES = [
   'api-endpoint.json', 'api-config.json', 'api-audit.jsonl', 'api-runs.json', 'api-uploads',
   'secrets.lock', 'state.lock', 'secret-refs', 'secret-files',
 ]
+const HOST_UNAMBIGUOUS_FILE_SET = new Set(HOST_UNAMBIGUOUS_FILES.map(fold))
 const HOME_GENERIC_FILES = ['secrets.json', 'state.json', '.env', 'mcp.json', 'telemetry.json']
 const DSH_GENERIC_FILES = ['.env', 'credentials']
 const HOST_GENERIC_FILES = [...new Set([...HOME_GENERIC_FILES, ...DSH_GENERIC_FILES])]
@@ -1465,49 +1528,134 @@ function interpolateCodeBindings(str, localBindings, vars) {
   return { value: out, hasHome }
 }
 
-function matchCodeAtomAt(tokens, t, vars, localBindings) {
+function matchCodeJoinCallAt(tokens, idx, vars, localBindings, opts = {}) {
+  let cur = idx
+  // Skip receiver chains like `os.path.join(`, `path.join(`, `File.join(`, `File::Spec->catfile(`.
+  for (let hops = 0; hops < 6 && cur < tokens.length; hops += 1) {
+    const tk = tokens[cur]
+    if (tk?.kind === 'id'
+      && (tk.value === 'join' || tk.value === 'resolve' || tk.value === 'Path' || tk.value === 'catfile')
+      && tokens[cur + 1]?.kind === 'punct' && tokens[cur + 1].value === '(') {
+      const parsed = parseCodeJoinCallArgs(tokens, cur + 1, vars, localBindings, opts)
+      if (parsed !== null) {
+        const joined = joinCodeSegments(parsed.args, tk.value === 'resolve')
+        return {
+          value: joined,
+          nextT: parsed.nextT,
+          isPathHome: tk.value === 'Path',
+          isJoinCall: true,
+          hasHome: parsed.hasHome,
+        }
+      }
+      return null
+    }
+    if (tk?.kind === 'id' && tokens[cur + 1]?.kind === 'punct' && (tokens[cur + 1].value === '.' || tokens[cur + 1].value === ':')) {
+      cur += 2
+      if (tokens[cur]?.kind === 'punct' && tokens[cur].value === ':') cur += 1
+      continue
+    }
+    if (tk?.kind === 'id' && tokens[cur + 1]?.kind === 'other' && tokens[cur + 1].value === '-'
+      && tokens[cur + 2]?.kind === 'other' && tokens[cur + 2].value === '>') {
+      cur += 3
+      continue
+    }
+    break
+  }
+  return null
+}
+
+function matchCodeAtomAt(tokens, t, vars, localBindings, opts = {}) {
   const tok = tokens[t]
   if (tok === undefined) return null
   if (tok.kind === 'str') {
     const interp = interpolateCodeBindings(tok.value, localBindings, vars)
-    return { value: interp.value, nextT: t + 1, isPathHome: false, hasHome: Boolean(tok.hasHome || interp.hasHome) }
+    return { value: interp.value, nextT: t + 1, isPathHome: false, isJoinCall: false, hasHome: Boolean(tok.hasHome || interp.hasHome) }
+  }
+  const depth = opts.depth ?? 0
+  if (tok.kind === 'punct' && tok.value === '(' && depth < 8) {
+    const inner = matchCodePathExprAt(tokens, t + 1, vars, localBindings, { ...opts, depth: depth + 1 })
+    if (inner !== null && tokens[inner.nextT]?.kind === 'punct' && tokens[inner.nextT].value === ')') {
+      return {
+        value: inner.value,
+        nextT: inner.nextT + 1,
+        isPathHome: inner.isPathHome,
+        isJoinCall: inner.isJoinCall,
+        hasHome: inner.hasHome,
+      }
+    }
+    return null
   }
   if (tok.kind !== 'id' && !(tok.kind === 'punct' && tok.value === '$')) return null
   const host = matchCodeHostExprAt(tokens, t, vars)
-  if (host !== null) return host
+  if (host !== null) return { ...host, isJoinCall: false }
+  if (depth < 8) {
+    const joinCall = matchCodeJoinCallAt(tokens, t, vars, localBindings, { ...opts, depth: depth + 1 })
+    if (joinCall !== null) return joinCall
+  }
   if (localBindings && tok.kind === 'id' && localBindings.has(tok.value)) {
     const next = tokens[t + 1]
     if (!(next?.kind === 'punct' && (next.value === '(' || next.value === '=' || next.value === '.'))) {
       const bound = localBindings.get(tok.value)
-      return { value: bound.value, nextT: t + 1, isPathHome: false, hasHome: bound.hasHome }
+      return { value: bound.value, nextT: t + 1, isPathHome: false, isJoinCall: false, hasHome: bound.hasHome }
     }
   }
   return null
 }
 
-function matchCodeAtomChainAt(tokens, t, vars, localBindings) {
-  const first = matchCodeAtomAt(tokens, t, vars, localBindings)
+function matchCodeAtomChainAt(tokens, t, vars, localBindings, opts = {}) {
+  const first = matchCodeAtomAt(tokens, t, vars, localBindings, opts)
   if (first === null) return null
   let acc = first.value
   let cur = first.nextT
   let pieces = 1
   let hasHome = first.hasHome
+  let isJoinCall = Boolean(first.isJoinCall)
   while (pieces < 32 && tokens[cur]?.kind === 'punct' && tokens[cur].value === '+') {
-    const rhs = matchCodeAtomAt(tokens, cur + 1, vars, localBindings)
+    const rhs = matchCodeAtomAt(tokens, cur + 1, vars, localBindings, opts)
     if (rhs === null || acc.length + rhs.value.length > 4096) break
     acc += rhs.value
     if (rhs.hasHome) hasHome = true
+    if (rhs.isJoinCall) isJoinCall = true
     cur = rhs.nextT
     pieces += 1
   }
-  return { value: acc, nextT: cur, pieces, isPathHome: first.isPathHome, hasHome }
+  return { value: acc, nextT: cur, pieces, isPathHome: first.isPathHome, isJoinCall, hasHome }
 }
 
-function parseCodeJoinCallArgs(tokens, openParenIdx, vars, localBindings, { allowUnknown = false } = {}) {
+function matchCodePathExprAt(tokens, t, vars, localBindings, opts = {}) {
+  const chain = matchCodeAtomChainAt(tokens, t, vars, localBindings, opts)
+  if (chain === null) return null
+  if (tokens[chain.nextT]?.kind === 'punct' && tokens[chain.nextT].value === '/') {
+    const segs = [chain.value]
+    let hasHome = chain.hasHome
+    let cur = chain.nextT
+    while (segs.length < 32 && tokens[cur]?.kind === 'punct' && tokens[cur].value === '/') {
+      const nextAtom = matchCodeAtomAt(tokens, cur + 1, vars, localBindings, opts)
+      if (nextAtom === null) break
+      segs.push(nextAtom.value)
+      if (nextAtom.hasHome) hasHome = true
+      cur = nextAtom.nextT
+    }
+    if (segs.length > 1) {
+      return {
+        value: joinCodeSegments(segs, false),
+        nextT: cur,
+        pieces: chain.pieces + segs.length - 1,
+        isPathHome: chain.isPathHome,
+        isJoinCall: chain.isJoinCall,
+        hasHome,
+      }
+    }
+  }
+  return chain
+}
+
+function parseCodeJoinCallArgs(tokens, openParenIdx, vars, localBindings, opts = {}) {
+  const { allowUnknown = false, depth = 0 } = opts
   const resolvedArgs = []
   let hasHome = false
   let cur = openParenIdx + 1
-  const limit = Math.min(tokens.length, cur + 64)
+  const limit = Math.min(tokens.length, cur + 128)
   let ok = false
   while (cur < limit) {
     if (tokens[cur]?.kind === 'punct' && tokens[cur].value === ')') {
@@ -1515,28 +1663,46 @@ function parseCodeJoinCallArgs(tokens, openParenIdx, vars, localBindings, { allo
       cur += 1
       break
     }
-    // Support JS spread (`...parts`) inside join calls.
+    // Support JS spread (`...parts` / `...[a, b]`) inside join calls.
     if (tokens[cur]?.kind === 'punct' && tokens[cur].value === '.'
       && tokens[cur + 1]?.kind === 'punct' && tokens[cur + 1].value === '.'
       && tokens[cur + 2]?.kind === 'punct' && tokens[cur + 2].value === '.') {
       cur += 3
+      if (tokens[cur]?.kind === 'punct' && tokens[cur].value === '[' && depth < 8) {
+        const arr = parseCodeArrayLiteral(tokens, cur, vars, localBindings, { ...opts, depth: depth + 1 })
+        if (arr !== null) {
+          resolvedArgs.push(...arr.items)
+          if (arr.hasHome) hasHome = true
+          cur = arr.nextT
+          if (tokens[cur]?.kind === 'punct' && tokens[cur].value === ',') {
+            cur += 1
+            continue
+          }
+          if (tokens[cur]?.kind === 'punct' && tokens[cur].value === ')') {
+            ok = resolvedArgs.length > 0
+            cur += 1
+            break
+          }
+          break
+        }
+      }
     }
-    const arg = matchCodeAtomChainAt(tokens, cur, vars, localBindings)
+    const arg = matchCodePathExprAt(tokens, cur, vars, localBindings, opts)
     if (arg !== null) {
       resolvedArgs.push(arg.value)
       if (arg.hasHome) hasHome = true
       cur = arg.nextT
     } else if (allowUnknown) {
       resolvedArgs.push('__unknown__')
-      let depth = 0
+      let parenDepth = 0
       while (cur < limit) {
         const p = tokens[cur]
         if (p.kind === 'punct') {
-          if (p.value === '(' || p.value === '[' || p.value === '{') depth += 1
+          if (p.value === '(' || p.value === '[' || p.value === '{') parenDepth += 1
           else if (p.value === ')' || p.value === ']' || p.value === '}') {
-            if (depth === 0) break
-            depth -= 1
-          } else if (p.value === ',' && depth === 0) {
+            if (parenDepth === 0) break
+            parenDepth -= 1
+          } else if (p.value === ',' && parenDepth === 0) {
             break
           }
         }
@@ -1559,7 +1725,7 @@ function parseCodeJoinCallArgs(tokens, openParenIdx, vars, localBindings, { allo
   return ok ? { args: resolvedArgs, nextT: cur, hasHome } : null
 }
 
-function parseCodeArrayLiteral(tokens, openBracketIdx, vars, localBindings) {
+function parseCodeArrayLiteral(tokens, openBracketIdx, vars, localBindings, opts = {}) {
   const items = []
   let hasHome = false
   let cur = openBracketIdx + 1
@@ -1568,7 +1734,7 @@ function parseCodeArrayLiteral(tokens, openBracketIdx, vars, localBindings) {
     if (tokens[cur]?.kind === 'punct' && tokens[cur].value === ']') {
       return items.length > 0 ? { items, nextT: cur + 1, hasHome } : null
     }
-    const item = matchCodeAtomChainAt(tokens, cur, vars, localBindings)
+    const item = matchCodePathExprAt(tokens, cur, vars, localBindings, opts)
     if (item === null) return null
     items.push(item.value)
     if (item.hasHome) hasHome = true
@@ -1621,24 +1787,26 @@ function codePathCandidates(text, vars, { includeBareFilenames = false, tokens: 
     if (t >= lastPlusEnd) {
       const chain = matchCodeAtomChainAt(tokens, t, vars)
       if (chain !== null) {
-        if (chain.pieces > 1) {
+        if (chain.pieces > 1 || chain.isJoinCall) {
           if (chain.value !== '') addRaw(chain.value)
           lastPlusEnd = chain.nextT
         }
-        if (chain.isPathHome && chain.pieces === 1 && vars?.home
+        if (chain.isPathHome && chain.pieces === 1 && chain.value
           && tokens[chain.nextT]?.kind === 'punct' && tokens[chain.nextT].value === '/') {
-          const segs = [vars.home]
+          const segs = [chain.value]
           let cur = chain.nextT
-          while (segs.length < 32 && tokens[cur]?.kind === 'punct' && tokens[cur].value === '/' && tokens[cur + 1]?.kind === 'str') {
-            segs.push(tokens[cur + 1].value)
-            cur += 2
+          while (segs.length < 32 && tokens[cur]?.kind === 'punct' && tokens[cur].value === '/') {
+            const nextAtom = matchCodeAtomAt(tokens, cur + 1, vars)
+            if (nextAtom === null) break
+            segs.push(nextAtom.value)
+            cur = nextAtom.nextT
           }
           if (segs.length > 1) addRaw(joinCodeSegments(segs, false))
         }
       }
     }
 
-    if (tok.kind === 'id'
+    if (t >= lastPlusEnd && tok.kind === 'id'
       && (tok.value === 'join' || tok.value === 'resolve' || tok.value === 'Path' || tok.value === 'catfile')
       && tokens[t + 1]?.kind === 'punct' && tokens[t + 1].value === '(') {
       const parsed = parseCodeJoinCallArgs(tokens, t + 1, vars)
@@ -1674,36 +1842,7 @@ function extractCodePathExpressions(code, vars, preTokens) {
     pathExprs.push(entry)
   }
 
-  const tryMatchJoinCallAt = (idx) => {
-    let cur = idx
-    // Skip receiver chains like `os.path.join(`, `path.join(`, `File.join(`, `File::Spec->catfile(`.
-    for (let hops = 0; hops < 6 && cur < tokens.length; hops += 1) {
-      const tk = tokens[cur]
-      if (tk?.kind === 'id'
-        && (tk.value === 'join' || tk.value === 'resolve' || tk.value === 'Path' || tk.value === 'catfile')
-        && tokens[cur + 1]?.kind === 'punct' && tokens[cur + 1].value === '(') {
-        const parsed = parseCodeJoinCallArgs(tokens, cur + 1, vars, localBindings, { allowUnknown: true })
-        if (parsed !== null) {
-          const joined = joinCodeSegments(parsed.args, tk.value === 'resolve')
-          return { value: joined, nextT: parsed.nextT, hasHome: parsed.hasHome }
-        }
-        return null
-      }
-      if (tk?.kind === 'id' && tokens[cur + 1]?.kind === 'punct' && (tokens[cur + 1].value === '.' || tokens[cur + 1].value === ':')) {
-        cur += 2
-        if (tokens[cur]?.kind === 'punct' && tokens[cur].value === ':') cur += 1
-        continue
-      }
-      if (tk?.kind === 'id' && tokens[cur + 1]?.kind === 'other' && tokens[cur + 1].value === '-'
-        && tokens[cur + 2]?.kind === 'other' && tokens[cur + 2].value === '>') {
-        cur += 3
-        continue
-      }
-      break
-    }
-    return null
-  }
-
+  const exprOpts = { allowUnknown: true }
   let lastPlusEnd = -1
   for (let t = 0; t < tokens.length; t += 1) {
     const tok = tokens[t]
@@ -1714,14 +1853,8 @@ function extractCodePathExpressions(code, vars, preTokens) {
       && !(tokens[t + 2]?.kind === 'punct' && tokens[t + 2].value === '=')
       && (localBindings.has(tok.value) || localBindings.size < 64)) {
       const rhsStart = t + 2
-      const joinCall = tryMatchJoinCallAt(rhsStart)
-      if (joinCall !== null && joinCall.value) {
-        localBindings.set(tok.value, { value: joinCall.value, hasHome: joinCall.hasHome })
-        addExpr(joinCall.value, joinCall.hasHome)
-        continue
-      }
       if (tokens[rhsStart]?.kind === 'punct' && tokens[rhsStart].value === '[') {
-        const arr = parseCodeArrayLiteral(tokens, rhsStart, vars, localBindings)
+        const arr = parseCodeArrayLiteral(tokens, rhsStart, vars, localBindings, exprOpts)
         if (arr !== null) {
           const joined = joinCodeSegments(arr.items, false)
           if (joined) {
@@ -1731,29 +1864,12 @@ function extractCodePathExpressions(code, vars, preTokens) {
           continue
         }
       }
-      const rhsChain = matchCodeAtomChainAt(tokens, rhsStart, vars, localBindings)
-      if (rhsChain !== null && rhsChain.value !== '') {
-        // Also support `p = Path.home() / 'Work' / sub` on RHS.
-        if (tokens[rhsChain.nextT]?.kind === 'punct' && tokens[rhsChain.nextT].value === '/') {
-          const segs = [rhsChain.value]
-          let hasHome = rhsChain.hasHome
-          let cur = rhsChain.nextT
-          while (segs.length < 32 && tokens[cur]?.kind === 'punct' && tokens[cur].value === '/') {
-            const nextAtom = matchCodeAtomAt(tokens, cur + 1, vars, localBindings)
-            if (nextAtom === null) break
-            segs.push(nextAtom.value)
-            if (nextAtom.hasHome) hasHome = true
-            cur = nextAtom.nextT
-          }
-          if (segs.length > 1) {
-            const joined = joinCodeSegments(segs, false)
-            localBindings.set(tok.value, { value: joined, hasHome })
-            addExpr(joined, hasHome)
-            continue
-          }
+      const rhsExpr = matchCodePathExprAt(tokens, rhsStart, vars, localBindings, exprOpts)
+      if (rhsExpr !== null && rhsExpr.value !== '') {
+        localBindings.set(tok.value, { value: rhsExpr.value, hasHome: rhsExpr.hasHome })
+        if (rhsExpr.pieces > 1 || rhsExpr.isJoinCall || /[\\/]/.test(rhsExpr.value)) {
+          addExpr(rhsExpr.value, rhsExpr.hasHome)
         }
-        localBindings.set(tok.value, { value: rhsChain.value, hasHome: rhsChain.hasHome })
-        if (rhsChain.pieces > 1 || /[\\/]/.test(rhsChain.value)) addExpr(rhsChain.value, rhsChain.hasHome)
         continue
       }
     }
@@ -1765,40 +1881,27 @@ function extractCodePathExpressions(code, vars, preTokens) {
     }
 
     if (t >= lastPlusEnd) {
-      const chain = matchCodeAtomChainAt(tokens, t, vars, localBindings)
-      if (chain !== null) {
-        if (chain.pieces > 1 && chain.value !== '') {
-          addExpr(chain.value, chain.hasHome)
-          lastPlusEnd = chain.nextT
-        }
-        if (tokens[chain.nextT]?.kind === 'punct' && tokens[chain.nextT].value === '/') {
-          const segs = [chain.value]
-          let hasHome = chain.hasHome
-          let cur = chain.nextT
-          while (segs.length < 32 && tokens[cur]?.kind === 'punct' && tokens[cur].value === '/') {
-            const nextAtom = matchCodeAtomAt(tokens, cur + 1, vars, localBindings)
-            if (nextAtom === null) break
-            segs.push(nextAtom.value)
-            if (nextAtom.hasHome) hasHome = true
-            cur = nextAtom.nextT
-          }
-          if (segs.length > 1) addExpr(joinCodeSegments(segs, false), hasHome)
+      const expr = matchCodePathExprAt(tokens, t, vars, localBindings, exprOpts)
+      if (expr !== null) {
+        if ((expr.pieces > 1 || expr.isJoinCall) && expr.value !== '') {
+          addExpr(expr.value, expr.hasHome)
+          lastPlusEnd = expr.nextT
         }
       }
     }
 
     if (tok.kind === 'punct' && tok.value === '[') {
-      const arr = parseCodeArrayLiteral(tokens, t, vars, localBindings)
+      const arr = parseCodeArrayLiteral(tokens, t, vars, localBindings, exprOpts)
       if (arr !== null) {
         const joined = joinCodeSegments(arr.items, false)
         if (joined) addExpr(joined, arr.hasHome)
       }
     }
 
-    if (tok.kind === 'id'
+    if (t >= lastPlusEnd && tok.kind === 'id'
       && (tok.value === 'join' || tok.value === 'resolve' || tok.value === 'Path' || tok.value === 'catfile')
       && tokens[t + 1]?.kind === 'punct' && tokens[t + 1].value === '(') {
-      const parsed = parseCodeJoinCallArgs(tokens, t + 1, vars, localBindings, { allowUnknown: true })
+      const parsed = parseCodeJoinCallArgs(tokens, t + 1, vars, localBindings, exprOpts)
       if (parsed !== null) {
         const joined = joinCodeSegments(parsed.args, tok.value === 'resolve')
         if (joined) addExpr(joined, parsed.hasHome)
@@ -1960,8 +2063,7 @@ function parseShellFlow(text) {
   let tokenUnquotedHash = false
   let nextRedir = false
   let quote = null
-  let inBacktick = false
-  const subshellQuotes = []
+  const frames = [] // { kind: '$(' | '`', outerQuote: '"' | null }
 
   const flushToken = () => {
     if (!hasToken) return
@@ -2009,16 +2111,16 @@ function parseShellFlow(text) {
         buf += text[i + 1]
         i += 1
       } else if (ch === '$' && text[i + 1] === '(') {
-        subshellQuotes.push('"')
+        frames.push({ kind: '$(', outerQuote: '"' })
         quote = null
         flushSegment('$(')
         events.push({ kind: 'push' })
         i += 1
       } else if (ch === '`') {
+        frames.push({ kind: '`', outerQuote: '"' })
         quote = null
         flushSegment('`')
-        events.push({ kind: inBacktick ? 'pop' : 'push' })
-        inBacktick = !inBacktick
+        events.push({ kind: 'push' })
       } else {
         startToken()
         buf += ch
@@ -2032,16 +2134,16 @@ function parseShellFlow(text) {
       continue
     }
     if (ch === '$' && text[i + 1] === '(') {
-      subshellQuotes.push(null)
+      frames.push({ kind: '$(', outerQuote: null })
       flushSegment('$(')
       events.push({ kind: 'push' })
       i += 1
       continue
     }
-    if (ch === ')' && subshellQuotes.length > 0) {
+    if (ch === ')' && frames.length > 0 && frames[frames.length - 1].kind === '$(') {
       flushSegment(')')
       events.push({ kind: 'pop' })
-      quote = subshellQuotes.pop()
+      quote = frames.pop().outerQuote
       continue
     }
     if (ch === '(') {
@@ -2056,8 +2158,13 @@ function parseShellFlow(text) {
     }
     if (ch === '`') {
       flushSegment('`')
-      events.push({ kind: inBacktick ? 'pop' : 'push' })
-      inBacktick = !inBacktick
+      if (frames.length > 0 && frames[frames.length - 1].kind === '`') {
+        events.push({ kind: 'pop' })
+        quote = frames.pop().outerQuote
+      } else {
+        frames.push({ kind: '`', outerQuote: null })
+        events.push({ kind: 'push' })
+      }
       continue
     }
     if (ch === '&' && text[i + 1] === '&') {
@@ -2171,7 +2278,8 @@ function skipCommandWrappers(tokens) {
 
 function recordLocalVar(map, name, values, { append = false, conditional = false, defaultValues } = {}) {
   if (!name) return
-  if (!map.has(name) && map.size >= 64) {
+  const existing = getLocalVarEntry(map, name)
+  if (existing === undefined && localVarTrackedCount(map) >= 64) {
     addOverflowedVar(map, name)
     return
   }
@@ -2190,7 +2298,6 @@ function recordLocalVar(map, name, values, { append = false, conditional = false
   }
   if (clean.length === 0 && !incomingIndeterminate && !incomingUnset) return
 
-  const existing = map.get(name)
   let prev
   if (existing !== undefined) {
     prev = existing
@@ -2270,24 +2377,7 @@ function stripShellCompoundKeywords(tokens, branchDepth, loopDepth = 0) {
     }
     break
   }
-  let end = tokens.length
-  while (end > start) {
-    const tok = tokens[end - 1]
-    if (tok.redir || tok.quoted) break
-    const lower = tok.value.toLowerCase()
-    if (SHELL_BRANCH_CLOSE_KEYWORDS.has(lower)) {
-      depth = Math.max(0, depth - 1)
-      if (lower === 'done') loops = Math.max(0, loops - 1)
-      end -= 1
-      continue
-    }
-    if (lower === '}') {
-      end -= 1
-      continue
-    }
-    break
-  }
-  return { tokens: tokens.slice(start, end), branchDepth: depth, loopDepth: loops, openedLoop }
+  return { tokens: tokens.slice(start), branchDepth: depth, loopDepth: loops, openedLoop }
 }
 
 function applyShellAssignments(tokens, vars, bases, localVars, { conditional = false } = {}) {
@@ -2351,7 +2441,7 @@ function applyShellAssignments(tokens, vars, bases, localVars, { conditional = f
   }
   if (leading.length > 0) {
     const hasCommand = idx < tokens.length && !tokens[idx].redir
-    const targetMap = hasCommand ? cloneLocalVars(localVars) : localVars
+    const targetMap = hasCommand ? createLocalVarOverlay(localVars) : localVars
     // Command-prefix assignments (`HOME=/safe cmd "$HOME"`) retain prior values in `cmdVars`
     // because the outer shell expands unquoted args with the old value while the child sees the new one.
     const retainPrev = hasCommand || conditional
@@ -2394,7 +2484,7 @@ function applyShellAssignments(tokens, vars, bases, localVars, { conditional = f
       envAssigns.push({ name: m[1], raw: m[2] })
     }
     if (envAssigns.length > 0) {
-      const targetMap = cloneLocalVars(localVars)
+      const targetMap = createLocalVarOverlay(localVars)
       for (const assign of envAssigns) {
         recordLocalVar(targetMap, assign.name, expandRhs(assign.raw, targetMap), {
           conditional: true,
@@ -2776,35 +2866,46 @@ function extractCdTarget(tokens) {
   if (idx >= tokens.length) return null
   const cmd = normalizeCommandName(tokens[idx].value)
   if (!CD_COMMANDS.has(cmd)) return null
+  const isPowerShellCd = cmd === 'set-location' || cmd === 'sl'
+  const isPosixCd = cmd === 'cd' || cmd === 'chdir'
   idx += 1
   let sawDoubleDash = false
   let target
   let isDash = false
   let positionals = 0
+  let hasUnknownOption = false
   for (let i = idx; i < tokens.length; i += 1) {
     const tok = tokens[i]
     if (tok.redir) continue
     const val = tok.value
     const lower = val.toLowerCase()
-    if (!sawDoubleDash && val === '--') {
+    if (!sawDoubleDash && positionals === 0 && val === '--') {
       sawDoubleDash = true
       continue
     }
     if (!sawDoubleDash && (lower === '-path' || lower === '-literalpath')) {
+      if (!isPowerShellCd) hasUnknownOption = true
       if (i + 1 < tokens.length && !tokens[i + 1].redir) {
         if (target === undefined) target = tokens[i + 1].value
         positionals += 1
         i += 1
+      } else {
+        hasUnknownOption = true
       }
       continue
     }
     if (!sawDoubleDash && (lower.startsWith('-path:') || lower.startsWith('-literalpath:'))) {
+      if (!isPowerShellCd) hasUnknownOption = true
       if (target === undefined) target = val.slice(val.indexOf(':') + 1)
       positionals += 1
       continue
     }
-    if (!sawDoubleDash && val.startsWith('-') && val.length > 1) continue
-    if (val === '-' && positionals === 0) {
+    if (!sawDoubleDash && val.startsWith('-') && val.length > 1) {
+      if (isPosixCd && positionals === 0 && /^-[LPe@]+$/.test(val)) continue
+      hasUnknownOption = true
+      continue
+    }
+    if (!sawDoubleDash && val === '-' && positionals === 0) {
       isDash = true
       positionals += 1
       continue
@@ -2812,8 +2913,8 @@ function extractCdTarget(tokens) {
     if (target === undefined) target = val
     positionals += 1
   }
-  if (isDash) return { isCd: true, isDash: true, ambiguous: positionals > 1 }
-  return { isCd: true, target, ambiguous: positionals > 1 }
+  if (isDash) return { isCd: true, isDash: true, ambiguous: positionals > 1 || hasUnknownOption }
+  return { isCd: true, target, ambiguous: positionals > 1 || hasUnknownOption }
 }
 
 function isEnterableDirectory(dir) {
@@ -2831,8 +2932,7 @@ function isEnterableDirectory(dir) {
 // a real shell's PS2 continuation buffer rather than clearing prematurely.
 function getShellContinuationState(text) {
   let quote = null
-  let inBacktick = false
-  const subshellQuotes = []
+  const frames = [] // { kind: '$(' | '`', outerQuote: '"' | null }
   let escaped = false
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]
@@ -2850,12 +2950,12 @@ function getShellContinuationState(text) {
       } else if (ch === '"') {
         quote = null
       } else if (ch === '$' && text[i + 1] === '(') {
-        subshellQuotes.push('"')
+        frames.push({ kind: '$(', outerQuote: '"' })
         quote = null
         i += 1
       } else if (ch === '`') {
+        frames.push({ kind: '`', outerQuote: '"' })
         quote = null
-        inBacktick = !inBacktick
       }
       continue
     }
@@ -2868,16 +2968,20 @@ function getShellContinuationState(text) {
       continue
     }
     if (ch === '$' && text[i + 1] === '(') {
-      subshellQuotes.push(null)
+      frames.push({ kind: '$(', outerQuote: null })
       i += 1
       continue
     }
-    if (ch === ')' && subshellQuotes.length > 0) {
-      quote = subshellQuotes.pop()
+    if (ch === ')' && frames.length > 0 && frames[frames.length - 1].kind === '$(') {
+      quote = frames.pop().outerQuote
       continue
     }
     if (ch === '`') {
-      inBacktick = !inBacktick
+      if (frames.length > 0 && frames[frames.length - 1].kind === '`') {
+        quote = frames.pop().outerQuote
+      } else {
+        frames.push({ kind: '`', outerQuote: null })
+      }
       continue
     }
     if (ch === '#' && (i === 0 || /[\s;&|()]/.test(text[i - 1]))) {
@@ -2885,12 +2989,14 @@ function getShellContinuationState(text) {
       continue
     }
   }
+  const inBacktick = frames.some(f => f.kind === '`')
+  const inSubshell = frames.some(f => f.kind === '$(')
   return {
     quote,
     inBacktick,
-    inSubshell: subshellQuotes.length > 0,
+    inSubshell,
     trailingBackslash: escaped,
-    isIncomplete: quote !== null || inBacktick || subshellQuotes.length > 0 || escaped,
+    isIncomplete: quote !== null || frames.length > 0 || escaped,
   }
 }
 
@@ -2954,21 +3060,30 @@ function processTerminalInput(pendingInput, incomingText, submit) {
 function cloneLocalVars(map) {
   const copy = new Map()
   if (!map) return copy
-  for (const [k, v] of map) {
-    const cloned = [...v]
-    copy.set(k, cloned)
-    copy.lowerMap ??= new Map()
-    copy.lowerMap.set(k.toLowerCase(), cloned)
-  }
-  if (map.overflowedVars && map.overflowedVars.size > 0) {
-    copy.overflowedVars = new Set(map.overflowedVars)
-    if (map.overflowedVarsLower) {
-      copy.overflowedVarsLower = new Map(map.overflowedVarsLower)
-    } else {
-      copy.overflowedVarsLower = new Map()
-      for (const k of map.overflowedVars) {
-        const lower = k.toLowerCase()
-        copy.overflowedVarsLower.set(lower, (copy.overflowedVarsLower.get(lower) ?? 0) + 1)
+  const chain = []
+  for (let cur = map; cur !== undefined; cur = cur.parent) chain.push(cur)
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const layer = chain[i]
+    if (layer.deletedVars) {
+      for (const name of layer.deletedVars) deleteLocalVarEntry(copy, name)
+    }
+    for (const [k, v] of layer) {
+      setLocalVarEntry(copy, k, [...v])
+    }
+    if (layer.overflowedVars && layer.overflowedVars.size > 0) {
+      if (!copy.overflowedVars && i === chain.length - 1) {
+        copy.overflowedVars = new Set(layer.overflowedVars)
+        if (layer.overflowedVarsLower) {
+          copy.overflowedVarsLower = new Map(layer.overflowedVarsLower)
+        } else {
+          copy.overflowedVarsLower = new Map()
+          for (const k of layer.overflowedVars) {
+            const lower = k.toLowerCase()
+            copy.overflowedVarsLower.set(lower, (copy.overflowedVarsLower.get(lower) ?? 0) + 1)
+          }
+        }
+      } else {
+        for (const k of layer.overflowedVars) addOverflowedVar(copy, k)
       }
     }
   }
@@ -3015,22 +3130,6 @@ function findMatchingLoopEnd(events, startIdx) {
       }
       break
     }
-    let end = toks.length
-    while (end > start) {
-      const tok = toks[end - 1]
-      if (tok.redir || tok.quoted) break
-      const lower = tok.value.toLowerCase()
-      if (lower === 'done') {
-        loopDepth = Math.max(0, loopDepth - 1)
-        end -= 1
-        continue
-      }
-      if (SHELL_BRANCH_CLOSE_KEYWORDS.has(lower) || lower === '}') {
-        end -= 1
-        continue
-      }
-      break
-    }
     if (loopDepth === 0) return j
   }
   return events.length - 1
@@ -3040,8 +3139,9 @@ function findMatchingLoopEnd(events, startIdx) {
 // if a variable's candidate value set changes on a second iteration (e.g. `PART+=x`,
 // `P="$P/sub"`, or cyclic assignments), widen it to `SHELL_VAR_INDETERMINATE` so
 // subsequent path checks fail closed instead of keeping only single-iteration values.
+// Uses copy-on-write overlays so N overflowed vars + N sequential loops stay strictly O(N).
 function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdStackDepth) {
-  const simVars = cloneLocalVars(localVars)
+  const simVars = createLocalVarOverlay(localVars)
   const simCwds = new Set(cwdSet)
   const runPass = () => {
     const subStack = []
@@ -3051,7 +3151,7 @@ function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdSta
       const ev = events[j]
       if (ev.kind === 'push') {
         subStack.push({ vars: curVars, cwds: curCwds })
-        curVars = cloneLocalVars(curVars)
+        curVars = createLocalVarOverlay(curVars)
         curCwds = new Set(curCwds)
         continue
       }
@@ -3102,12 +3202,13 @@ function widenLoopBody(events, startIdx, endIdx, vars, localVars, cwdSet, cwdSta
   }
 
   runPass()
-  const varsAfter1 = cloneLocalVars(simVars)
+  const varsAfter1 = new Map()
+  for (const [k, v] of simVars) varsAfter1.set(k, [...v])
   const cwdsAfter1 = new Set(simCwds)
   runPass()
 
   for (const [k, v2] of simVars) {
-    const v1 = varsAfter1.get(k)
+    const v1 = varsAfter1.has(k) ? varsAfter1.get(k) : getLocalVarEntry(localVars, k)
     if (!sameVarValues(v1, v2)) {
       recordLocalVar(localVars, k, [...v2, SHELL_VAR_INDETERMINATE], { conditional: true })
     }
@@ -3295,7 +3396,7 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     : (initialBase !== undefined ? [initialBase] : []))
   let prevCwdSet = new Set(initialPrevBases !== undefined ? [...initialPrevBases].filter(Boolean) : cwdSet)
   const cwdStack = []
-  let localVars = cloneLocalVars(initialLocalVars)
+  let localVars = createLocalVarOverlay(initialLocalVars)
   const varStack = []
   let branchDepth = 0
   let loopDepth = 0
@@ -3336,7 +3437,8 @@ function analyzeShellFlow(rawText, initialBase, vars, {
     const event = events[evIdx]
     if (event.kind === 'push') {
       cwdStack.push({ cwds: new Set(cwdSet), cwdUncertain, andFallback })
-      varStack.push(cloneLocalVars(localVars))
+      varStack.push(localVars)
+      localVars = createLocalVarOverlay(localVars)
       branchStack.push({ branchDepth, loopDepth })
       andFallback = null
       prevSep = ''
@@ -3735,6 +3837,9 @@ export function install(rt) {
     const current = new Promise((resolveLock) => { release = resolveLock })
     const tail = prev ? prev.then(() => current, () => current) : current
     terminalLocks.set(key, tail)
+    tail.then(() => {
+      if (terminalLocks.get(key) === tail) terminalLocks.delete(key)
+    })
     try {
       if (prev) {
         if (signal?.aborted) throw signal.reason ?? new Error('Aborted')
@@ -3751,10 +3856,10 @@ export function install(rt) {
           await prev
         }
       }
+      if (signal?.aborted) throw signal.reason ?? new Error('Aborted')
       return await fn()
     } finally {
       release()
-      if (terminalLocks.get(key) === tail) terminalLocks.delete(key)
     }
   }
   const terminalSessionIdOf = (args) => {
@@ -4042,7 +4147,7 @@ export function install(rt) {
         add(expandShellText(rawText, activeVars, baseDir, initialLocalVars))
       }
       if (isCode) return
-      let localVars = cloneLocalVars(initialLocalVars)
+      let localVars = createLocalVarOverlay(initialLocalVars)
       const varStack = []
       let branchDepth = 0
       let loopDepth = 0
@@ -4052,7 +4157,8 @@ export function install(rt) {
       for (let evIdx = 0; evIdx < events.length; evIdx += 1) {
         const event = events[evIdx]
         if (event.kind === 'push') {
-          varStack.push(cloneLocalVars(localVars))
+          varStack.push(localVars)
+          localVars = createLocalVarOverlay(localVars)
           branchStack.push({ branchDepth, loopDepth })
           prevSep = ''
           continue
@@ -4311,40 +4417,118 @@ export function install(rt) {
     return [...out]
   }
 
-  // Bounded BFS over the filesystem from the static prefix before a glob wildcard to
-  // catch symlinks matched by wildcards (`link_*/**`, `*/secret.txt`, `**/secret.txt`)
-  // that escape into protected roots outside `dirPart`, without false-positiving on
-  // normal symlink-free directories.
+  const isGenericGlobSegment = seg => seg === '**' || seg === '*' || /^\*(?:\.[a-z0-9]+)?$/i.test(seg)
+  const globSegsMatchUnambiguousNames = (remSegs, targetNames) => {
+    if (remSegs.length === 0 || targetNames.length === 0) return false
+    for (const seg of remSegs) {
+      if (isGenericGlobSegment(seg)) continue
+      for (const name of targetNames) {
+        if (globSegmentCouldMatch(seg, name)) return true
+      }
+    }
+    return false
+  }
+  const unambiguousNamesOfProtectedSet = (protectedSet) => {
+    const out = new Set()
+    const collect = (list) => {
+      for (const item of list ?? []) {
+        const baseName = normalizeSlashes(item).replace(/\/+$/, '').split('/').pop()
+        if (baseName && HOST_UNAMBIGUOUS_FILE_SET.has(baseName)) out.add(baseName)
+      }
+    }
+    collect(protectedSet.files)
+    collect(protectedSet.dirs)
+    collect(protectedSet.containers)
+    return [...out]
+  }
+
+  const realKeyOf = async (dir, memo) => {
+    const keys = await spellings(resolve(dir), memo)
+    return keys[keys.length - 1]
+  }
+  // Checks whether a truncated glob walk left an escaping symlink unexpanded (either
+  // reached through a symlink in `dirPart` or matched by a wildcard inside the walk).
+  // Only invoked when `walkRes.truncated === true`, keeping the common path zero-overhead.
+  const hasTruncatedEscapingSymlink = async (walkRes, startDirs, dirPart, baseDir, memo) => {
+    const anchorRealKeys = []
+    if (baseDir !== undefined && !isAbsolute(dirPart) && !hasDotDotSegment(dirPart)) {
+      anchorRealKeys.push(await realKeyOf(baseDir, memo))
+    } else {
+      for (const sd of startDirs) {
+        const realStart = await realKeyOf(sd, memo)
+        const parentDir = dirname(sd)
+        if (parentDir !== sd) {
+          const realParent = await realKeyOf(parentDir, memo)
+          if (realStart && realParent && !within(realStart, realParent)) return true
+        }
+        if (realStart) anchorRealKeys.push(realStart)
+      }
+    }
+    const isEscaped = realKey => Boolean(realKey) && !anchorRealKeys.some(anchor => within(realKey, anchor))
+    for (const unexp of walkRes.unexpandedSymlinks) {
+      if (isEscaped(await realKeyOf(unexp.realTarget, memo))) return true
+    }
+    for (const item of walkRes.truncatedItems) {
+      if (isEscaped(await realKeyOf(item.dir, memo))) return true
+    }
+    return false
+  }
+
+  // Bounded streaming BFS over the filesystem from the static prefix before a glob wildcard
+  // to catch symlinks matched by wildcards (`link_*/**`, `*/secret.txt`, `**/secret.txt`)
+  // that escape into protected roots outside `dirPart`, without loading huge directories
+  // into memory via `readdirSync` and distinguishing complete-no-hit from truncated scans.
   const walkGlobSymlinks = async (startDirs, rawGlobSegs, globSegs, onSymlink) => {
-    if (startDirs.length === 0 || globSegs.length === 0) return undefined
+    const empty = { hit: undefined, truncated: false, truncatedReason: null, truncatedItems: [], unexpandedSymlinks: [] }
+    if (startDirs.length === 0 || globSegs.length === 0) return empty
     const queue = []
     const visited = new Set()
-    const enqueue = (dir, segIdx, depth) => {
-      if (segIdx >= globSegs.length || depth > MAX_GLOB_WALK_DEPTH) return
+    let truncated = false
+    let truncatedReason = null
+    const truncatedItems = []
+    const unexpandedSymlinks = []
+    const recordTruncated = (reason, item) => {
+      truncated = true
+      truncatedReason ??= reason
+      if (item && truncatedItems.length < 64) truncatedItems.push(item)
+      if (item?.viaSymlink && unexpandedSymlinks.length < 64) {
+        unexpandedSymlinks.push({
+          entryPath: item.dir,
+          realTarget: item.dir,
+          remSegs: globSegs.slice(item.segIdx),
+        })
+      }
+    }
+    const enqueue = (dir, segIdx, depth, viaSymlink) => {
+      if (segIdx >= globSegs.length) return
       if (dirname(dir) === dir) return
+      if (depth > MAX_GLOB_WALK_DEPTH) {
+        recordTruncated('depth', { dir, segIdx, depth, viaSymlink })
+        return
+      }
       const key = `${fold(dir)}\0${segIdx}`
       if (visited.has(key)) return
       visited.add(key)
-      queue.push({ dir, segIdx, depth })
+      queue.push({ dir, segIdx, depth, viaSymlink })
     }
-    for (const dir of startDirs) enqueue(dir, 0, 0)
+    for (const dir of startDirs) enqueue(dir, 0, 0, false)
 
     let qHead = 0
     let dirsScanned = 0
     let entriesScanned = 0
     while (qHead < queue.length && dirsScanned < MAX_GLOB_WALK_DIRS && entriesScanned < MAX_GLOB_WALK_ENTRIES) {
-      const { dir, segIdx, depth } = queue[qHead]
+      const { dir, segIdx, depth, viaSymlink } = queue[qHead]
       qHead += 1
       const seg = globSegs[segIdx]
       const rawSeg = rawGlobSegs[segIdx]
 
       if (seg === '**' && segIdx + 1 < globSegs.length) {
-        enqueue(dir, segIdx + 1, depth)
+        enqueue(dir, segIdx + 1, depth, viaSymlink)
       }
 
       if (seg !== '**' && !SHELL_GLOB_RE.test(seg)) {
         if (rawSeg === '..') {
-          enqueue(dirname(dir), segIdx + 1, depth + 1)
+          enqueue(dirname(dir), segIdx + 1, depth + 1, viaSymlink)
           continue
         }
         const entryPath = join(dir, rawSeg)
@@ -4358,66 +4542,97 @@ export function install(rt) {
         if (st.isSymbolicLink()) {
           const remSegs = globSegs.slice(segIdx + 1)
           const hit = await onSymlink(entryPath, remSegs)
-          if (hit) return hit
-          if (remSegs.length > 0 && depth < MAX_GLOB_WALK_DEPTH) {
+          if (hit) return { hit, truncated, truncatedReason, truncatedItems, unexpandedSymlinks }
+          if (remSegs.length > 0) {
             const realTarget = await rt.realBeyond(entryPath).catch(() => undefined)
             if (realTarget) {
               try {
-                if (statSync(realTarget).isDirectory()) enqueue(realTarget, segIdx + 1, depth + 1)
+                if (statSync(realTarget).isDirectory()) {
+                  if (depth >= MAX_GLOB_WALK_DEPTH) {
+                    truncated = true
+                    truncatedReason ??= 'depth'
+                    if (unexpandedSymlinks.length < 64) unexpandedSymlinks.push({ entryPath, realTarget, remSegs })
+                  } else {
+                    enqueue(realTarget, segIdx + 1, depth + 1, true)
+                  }
+                }
               } catch { /* ignore */ }
             }
           }
-        } else if (st.isDirectory() && segIdx + 1 < globSegs.length && depth < MAX_GLOB_WALK_DEPTH) {
-          enqueue(entryPath, segIdx + 1, depth + 1)
+        } else if (st.isDirectory() && segIdx + 1 < globSegs.length) {
+          enqueue(entryPath, segIdx + 1, depth + 1, viaSymlink)
         }
         continue
       }
 
       dirsScanned += 1
-      let entries
+      let dirHandle
       try {
-        entries = readdirSync(dir, { withFileTypes: true })
+        dirHandle = opendirSync(dir)
       } catch {
         continue
       }
       const symlinks = []
       const subdirs = []
-      for (const entry of entries) {
-        if (entry.isSymbolicLink()) symlinks.push(entry)
-        else if (entry.isDirectory()) subdirs.push(entry)
+      let dirTruncated = false
+      try {
+        let entry
+        while ((entry = dirHandle.readSync()) !== null) {
+          entriesScanned += 1
+          if (entriesScanned > MAX_GLOB_WALK_ENTRIES) {
+            dirTruncated = true
+            break
+          }
+          if (entry.isSymbolicLink()) {
+            if (seg === '**' || globSegmentCouldMatch(seg, fold(entry.name))) symlinks.push(entry.name)
+          } else if (entry.isDirectory()) {
+            if (seg === '**' || globSegmentCouldMatch(seg, fold(entry.name))) subdirs.push(entry.name)
+          }
+        }
+      } finally {
+        try { dirHandle.closeSync() } catch { /* ignore */ }
       }
-      for (const entry of symlinks) {
-        entriesScanned += 1
-        if (entriesScanned > MAX_GLOB_WALK_ENTRIES) break
-        if (seg !== '**' && !globSegmentCouldMatch(seg, fold(entry.name))) continue
-        const entryPath = join(dir, entry.name)
-        const remSegs = seg === '**' ? globSegs.slice(segIdx) : globSegs.slice(segIdx + 1)
+      if (dirTruncated) {
+        recordTruncated('entries', { dir, segIdx, depth, viaSymlink })
+      }
+      const remSegs = seg === '**' ? globSegs.slice(segIdx) : globSegs.slice(segIdx + 1)
+      const nextSegIdx = seg === '**' ? segIdx : segIdx + 1
+      for (const name of symlinks) {
+        const entryPath = join(dir, name)
         const hit = await onSymlink(entryPath, remSegs)
-        if (hit) return hit
-        if (remSegs.length > 0 && depth < MAX_GLOB_WALK_DEPTH) {
+        if (hit) return { hit, truncated, truncatedReason, truncatedItems, unexpandedSymlinks }
+        if (remSegs.length > 0) {
           const realTarget = await rt.realBeyond(entryPath).catch(() => undefined)
           if (realTarget) {
             try {
               if (statSync(realTarget).isDirectory()) {
-                enqueue(realTarget, seg === '**' ? segIdx : segIdx + 1, depth + 1)
+                if (depth >= MAX_GLOB_WALK_DEPTH) {
+                  truncated = true
+                  truncatedReason ??= 'depth'
+                  if (unexpandedSymlinks.length < 64) unexpandedSymlinks.push({ entryPath, realTarget, remSegs })
+                } else {
+                  enqueue(realTarget, nextSegIdx, depth + 1, true)
+                }
               }
             } catch { /* ignore */ }
           }
         }
       }
-      if (depth < MAX_GLOB_WALK_DEPTH) {
-        const nextSegIdx = seg === '**' ? segIdx : segIdx + 1
-        if (nextSegIdx < globSegs.length) {
-          for (const entry of subdirs) {
-            entriesScanned += 1
-            if (entriesScanned > MAX_GLOB_WALK_ENTRIES) break
-            if (seg !== '**' && !globSegmentCouldMatch(seg, fold(entry.name))) continue
-            enqueue(join(dir, entry.name), nextSegIdx, depth + 1)
-          }
+      if (nextSegIdx < globSegs.length) {
+        for (const name of subdirs) {
+          enqueue(join(dir, name), nextSegIdx, depth + 1, viaSymlink)
         }
       }
     }
-    return undefined
+    if (qHead < queue.length) {
+      const reason = entriesScanned >= MAX_GLOB_WALK_ENTRIES ? 'entries' : 'dirs'
+      for (let k = qHead; k < queue.length && (truncatedItems.length < 64 || unexpandedSymlinks.length < 64); k += 1) {
+        recordTruncated(reason, queue[k])
+      }
+      truncated = true
+      truncatedReason ??= reason
+    }
+    return { hit: undefined, truncated, truncatedReason, truncatedItems, unexpandedSymlinks }
   }
 
   async function ownerOfShellGlob(raw, { self, base, search = false, memo = new Map() } = {}) {
@@ -4489,7 +4704,7 @@ export function install(rt) {
     if (directHit) return directHit
 
     const startDirs = resolveGlobStartDirs(dirPart, base)
-    return walkGlobSymlinks(startDirs, rawGlobSegs, globSegs, async (entryPath, remSegs) => {
+    const walkRes = await walkGlobSymlinks(startDirs, rawGlobSegs, globSegs, async (entryPath, remSegs) => {
       const targetBot = await ownerOfPath(entryPath, {
         self,
         search: search && remSegs.length === 0,
@@ -4501,6 +4716,21 @@ export function install(rt) {
       const targetKeys = await spellings(entryPath, memo)
       return checkDirKeysWithSegs(targetKeys, remSegs)
     })
+    if (walkRes.hit) return walkRes.hit
+    if (walkRes.truncated && other !== undefined) {
+      for (const unexp of walkRes.unexpandedSymlinks) {
+        const targetBot = await ownerOfPath(unexp.entryPath, { self, search: true, memo })
+        if (targetBot) return targetBot
+      }
+      if (await hasTruncatedEscapingSymlink(walkRes, startDirs, dirPart, base, memo)) return other
+      const unambiguousTargets = [...HOST_UNAMBIGUOUS_FILE_SET]
+      for (const item of walkRes.truncatedItems) {
+        const itemBot = await ownerOfPath(item.dir, { self, search: true, memo })
+        if (itemBot) return itemBot
+        if (globSegsMatchUnambiguousNames(globSegs.slice(item.segIdx), unambiguousTargets)) return other
+      }
+    }
+    return undefined
   }
 
   // Text a shell runs: a closed path anywhere in it closes the command, including
@@ -5121,7 +5351,7 @@ export function install(rt) {
     if (matchesProtectedGlobSegs(dirKeys, globSegs, protectedSet, { search })) return true
 
     const startDirs = resolveGlobStartDirs(dirPart, baseDir)
-    const symlinkHit = await walkGlobSymlinks(startDirs, rawGlobSegs, globSegs, async (entryPath, remSegs) => {
+    const walkRes = await walkGlobSymlinks(startDirs, rawGlobSegs, globSegs, async (entryPath, remSegs) => {
       const targetKeys = await spellings(entryPath, memo)
       if (matchesProtectedGlobSegs(targetKeys, remSegs, protectedSet, { search })) return true
       if (remSegs.length === 0 && protectedSet.containers?.length > 0
@@ -5130,7 +5360,21 @@ export function install(rt) {
       }
       return false
     })
-    return Boolean(symlinkHit)
+    if (walkRes.hit) return true
+    if (walkRes.truncated) {
+      for (const unexp of walkRes.unexpandedSymlinks) {
+        const targetKeys = await spellings(unexp.realTarget, memo)
+        if (matchesProtectedSet(targetKeys, protectedSet, { search: true })) return true
+      }
+      if (await hasTruncatedEscapingSymlink(walkRes, startDirs, dirPart, baseDir, memo)) return true
+      const unambiguousTargets = unambiguousNamesOfProtectedSet(protectedSet)
+      for (const item of walkRes.truncatedItems) {
+        const itemKeys = await spellings(item.dir, memo)
+        if (matchesProtectedSet(itemKeys, protectedSet, { search: true })) return true
+        if (globSegsMatchUnambiguousNames(globSegs.slice(item.segIdx), unambiguousTargets)) return true
+      }
+    }
+    return false
   }
 
   // Host-owned API credential/audit and telemetry consent files are always off-limits

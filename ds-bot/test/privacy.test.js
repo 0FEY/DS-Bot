@@ -3483,3 +3483,307 @@ test('R4 hardening: exact globstar & post-wildcard symlinks, terminal quote cont
     assert.equal((await run(toolName, args)).ran, false, `expected chained HOME + anchor + .env blocked: ${toolName} ${JSON.stringify(args)}`)
   }
 })
+
+test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel race / unknown cd opts / dq backticks, command-position done, O(N) loop widening, and nested join hasHome', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r5-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'example')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(workRoot, 'myproj')
+  const largeProject = join(workRoot, 'largeproj')
+  const bigDir = join(largeProject, 'bigdir')
+  const extStageEntries = join(fakeHome, 'ExtStageEntries')
+  const extStageDeep = join(fakeHome, 'ExtStageDeep')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+  for (const dir of [
+    dsh, home, team, project, largeProject, bigDir,
+    join(largeProject, 'sub'),
+    join(largeProject, 'other'),
+    extStageEntries, extStageDeep, diary,
+    join(home, 'api-uploads'),
+    join(home, 'secret-refs'),
+    join(home, 'secret-files', 'a'),
+    join(home, 'secret-files', 'b'),
+  ]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'api-tokens.json'), JSON.stringify({ tokens: [] }))
+  writeFileSync(join(home, 'chat-index.sqlite'), 'sqlite-placeholder')
+  writeFileSync(join(home, 'api-uploads', 'secret.txt'), 'api-upload-secret')
+  writeFileSync(join(home, 'secret-files', 'a', 'secret.txt'), 'other-bot-secret')
+  writeFileSync(join(home, 'secret-files', 'b', 'own.secret'), 'own-secret')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-r5\n')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(project, 'README.md'), 'project readme\n')
+  writeFileSync(join(largeProject, 'other', 'index.js'), 'export const ok = 1\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+
+  // Populate largeProject/bigdir with >2048 regular files to exceed MAX_GLOB_WALK_ENTRIES.
+  for (let i = 0; i < 2150; i += 1) {
+    writeFileSync(join(bigDir, `f_${String(i).padStart(4, '0')}.js`), '')
+  }
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result, nextImpl, signal = AbortSignal.timeout(60_000) } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal },
+        async () => {
+          ran = true
+          if (nextImpl) return nextImpl()
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1: Streaming `walkGlobSymlinks` (`opendirSync`/`readSync`) must not false-positive on
+  // normal large workspaces (`**/*.js`, `**/*.json`, `**/.env`) while failing closed when
+  // truncated directories overlap protected roots, target unambiguous host files, or leave
+  // escaping symlinks unexpanded past entry/depth limits.
+  assert.equal((await run('glob', { pattern: '**/*.js', path: largeProject })).ran, true, 'normal large workspace **/*.js must stay allowed')
+  assert.equal((await run('glob', { pattern: '**/*.json', path: largeProject })).ran, true, 'normal large workspace **/*.json must stay allowed')
+  assert.equal((await run('glob', { pattern: '**/.env', path: largeProject })).ran, true, 'normal large workspace **/.env must stay allowed')
+  for (const pat of [
+    'bigdir/*/api-tokens.json',
+    'bigdir/*/secret-refs/*',
+    'bigdir/*/chat-index.sqlite',
+  ]) {
+    assert.equal((await run('glob', { pattern: pat, path: largeProject })).ran, false, `truncated dir targeting unambiguous protected file must fail closed: ${pat}`)
+  }
+  if (process.platform !== 'win32') {
+    // Internal symlink staying inside largeProject must not false-positive.
+    symlinkSync(join(largeProject, 'other'), join(largeProject, 'sub', 'internal_link'))
+    assert.equal((await run('glob', { pattern: '**/*.js', path: largeProject })).ran, true, 'internal workspace symlink must stay allowed')
+
+    // Escaping symlink whose target directory hits MAX_GLOB_WALK_ENTRIES must fail closed
+    // even when no inner symlink is reached before the entry budget stops streaming reads.
+    for (let i = 0; i < 2150; i += 1) {
+      writeFileSync(join(extStageEntries, `d_${String(i).padStart(4, '0')}.txt`), '')
+    }
+    symlinkSync(extStageEntries, join(project, 'escape_entries'))
+    assert.equal((await run('glob', { pattern: 'escape_entries/**', path: project })).ran, false, 'entry-truncated escaping symlink must fail closed')
+    assert.equal((await run('glob', { pattern: 'escape_*/**', path: project })).ran, false, 'post-wildcard entry-truncated escaping symlink must fail closed')
+    assert.equal((await run('bash', { command: 'cat escape_entries/**' })).ran, false, 'shell glob over entry-truncated escaping symlink must fail closed')
+
+    // Escaping symlink whose target directory exceeds MAX_GLOB_WALK_DEPTH must fail closed.
+    let deepCur = extStageDeep
+    for (let d = 1; d <= 8; d += 1) {
+      deepCur = join(deepCur, `lvl${d}`)
+      mkdirSync(deepCur, { recursive: true })
+    }
+    symlinkSync(home, join(deepCur, 'deep_link'))
+    symlinkSync(extStageDeep, join(project, 'escape_deep'))
+    assert.equal((await run('glob', { pattern: 'escape_deep/**', path: project })).ran, false, 'depth-truncated escaping symlink must fail closed')
+    assert.equal((await run('glob', { pattern: 'escape_d*/**', path: project })).ran, false, 'post-wildcard depth-truncated escaping symlink must fail closed')
+  }
+
+  // P1-2a: Per-terminal lock cancellation race: when A holds lock, B queues then aborts via
+  // AbortSignal, B's cleanup must NOT delete the terminalLocks entry and let C enter before A releases.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r5-cancel', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  const order = []
+  let releaseA
+  let markAEntered
+  const aEntered = new Promise((r) => { markAEntered = r })
+  const aGate = new Promise((r) => { releaseA = r })
+  const callA = run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'X=sec' }, {
+    nextImpl: async () => {
+      order.push('A-start')
+      markAEntered()
+      await aGate
+      order.push('A-end')
+      return { isError: false }
+    },
+  })
+  await aEntered
+  const acB = new AbortController()
+  const callB = run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'echo b' }, {
+    signal: acB.signal,
+    nextImpl: async () => {
+      order.push('B-start')
+      return { isError: false }
+    },
+  })
+  await new Promise(r => setTimeout(r, 10))
+  acB.abort(new Error('cancelled-B'))
+  const resB = await callB
+  order.push('B-aborted')
+  assert.equal(resB.ran, false, 'aborted B must not run')
+
+  let cEnteredEarly = false
+  const callC = run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'echo c' }, {
+    nextImpl: async () => {
+      if (!order.includes('A-end')) cEnteredEarly = true
+      order.push('C-start')
+      return { isError: false }
+    },
+  })
+  await new Promise(r => setTimeout(r, 25))
+  assert.equal(cEnteredEarly, false, 'C must not enter before A releases after B aborts')
+  releaseA()
+  const [resA, resC] = await Promise.all([callA, callC])
+  assert.equal(resA.ran, true)
+  assert.equal(resC.ran, true)
+  assert.deepEqual(order, ['A-start', 'B-aborted', 'A-end', 'C-start'])
+  // C also cannot bypass A's state update when targeting a secret built from A's assignment.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'cat "../example/bot/${X}rets.json"' })).ran, false)
+
+  // P1-2b: Unknown `cd` options (`cd --bogus /`, `cd -z /`, `pushd -n /`) must keep `cwdUncertain`
+  // true because Bash rejects them, whereas valid POSIX options (`-L`, `-P`, `-e`, `-@`, `--`) recover.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r5-cd', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cd ~otheruser_nonexistent_r5' })
+  for (const badCd of [
+    `cd --bogus ${project}`,
+    `cd -z ${project}`,
+    `cd -LPz ${project}`,
+    `pushd -n ${project}`,
+  ]) {
+    await run('terminal_send', { sessionId: 'pty-r5-cd', text: badCd })
+    assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cat README.md' })).ran, false, `expected cwdUncertain preserved after invalid cd option: ${badCd}`)
+  }
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: `cd -P ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cat README.md' })).ran, true, 'valid `cd -P <abs>` should recover cwdUncertain')
+  await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cd ~otheruser_nonexistent_r5' })
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: `cd -L -- ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cat README.md' })).ran, true, 'valid `cd -L -- <abs>` should recover cwdUncertain')
+
+  // P1-2c: Double-quoted backticks (`echo "\`foo\`"` / `echo "\`foo\n`) must preserve outer quote
+  // nesting in both `getShellContinuationState` and `parseShellFlow`.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r5-dqbt', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'echo "`echo ok`"' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'cat README.md' })).ran, true, 'closed double-quoted backtick must not leave pending PS2 quote')
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'echo "`echo start' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'cat ../example/bot/secrets.json`"' })).ran, false, 'unclosed double-quoted backtick must block secret on continuation line')
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: '\x03' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'echo "`echo ok` ' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: '$(cat ../example/bot/secrets.json)"' })).ran, false, 'closed backtick inside unclosed double quote must stay pending until outer quote closes')
+  assert.equal((await run('bash', { command: 'echo "`echo ok`"; cat ../example/bot/secrets.json' })).ran, false, 'parseShellFlow must restore outer double quote after closing backtick')
+
+  // P1-4: `findMatchingLoopEnd` only treats command-position `done` as loop terminator, never
+  // argument words like `echo done` or `for x in done`.
+  for (const cmd of [
+    'PART=; for N in 1 2 3; do echo done; PART+=x; done; cat "$PART/secret"',
+    'PART=; for N in 1 2 3; do echo done; PART+=x; cat "$PART/secret"; done',
+    'PART=; for x in done; do PART+=x; done; cat "$PART/secret"',
+    'PART=; while false; do printf "%s" done; PART+=x; done; cat "$PART/secret"',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, false, `expected argument-position done not to truncate loop widening: ${cmd}`)
+  }
+  assert.equal((await run('bash', { command: 'for N in 1 2 3; do echo done; done' })).ran, true)
+
+  // P2-1: Copy-on-write loop widening keeps N overflowed vars + N sequential empty loops O(N).
+  const buildOverflowLoopsCmd = (n) => {
+    const parts = []
+    for (let i = 0; i < n; i += 1) parts.push(`OVL_${i}=1`)
+    for (let i = 0; i < n; i += 1) parts.push('for K in 1; do :; done')
+    return parts.join('; ')
+  }
+  const t1000Start = performance.now()
+  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(1000) })).ran, true)
+  const t1000 = performance.now() - t1000Start
+  const t2000Start = performance.now()
+  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(2000) })).ran, true)
+  const t2000 = performance.now() - t2000Start
+  const t4000Start = performance.now()
+  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(4000) })).ran, true)
+  const t4000 = performance.now() - t4000Start
+  assert.ok(t4000 < 500, `expected O(N) 4000 overflowedVars + 4000 loops under 500ms, took ${t4000.toFixed(1)}ms (1000=${t1000.toFixed(1)}ms, 2000=${t2000.toFixed(1)}ms)`)
+  // Overflowed vars + loop widening still preserve security semantics for tracked & newly overflowed vars.
+  const overflowWithWidening = `PART=; ${Array.from({ length: 80 }, (_, i) => `OVW_${i}=1`).join('; ')}; for N in 1 2; do PART+=x; NEW_OV=1; done; cat "$PART/secret"`
+  assert.equal((await run('bash', { command: overflowWithWidening })).ran, false)
+  const overflowNewInLoop = `${Array.from({ length: 80 }, (_, i) => `OVN_${i}=1`).join('; ')}; for N in 1 2; do NEW_OV=safe; done; cat "$NEW_OV/secrets.json"`
+  assert.equal((await run('bash', { command: overflowNewInLoop })).ran, false)
+
+  // P2-2: Nested `join`/`resolve`/`Path`/`catfile` recursively evaluates inner path calls and
+  // preserves `hasHome` for `.env`, `secrets.json`, and `state.json` without false positives.
+  for (const [toolName, args] of [
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'example', '.env'))" }],
+    ['run_code', { code: "readFileSync(path.resolve(path.join(os.homedir(), 'Work'), 'example', '.env'))" }],
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'example', 'bot', 'secrets.json'))" }],
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'example', 'bot', 'state.json'))" }],
+    ['run_code', { code: "readFileSync(path.resolve(path.join(os.homedir(), 'Work', 'example'), 'bot', 'state.json'))" }],
+    ['bash', { command: `python3 -c "import os; print(open(os.path.join(os.path.join(os.path.expanduser('~'), 'Work'), 'example', '.env')).read())"` }],
+    ['bash', { command: `python3 -c "from pathlib import Path; print(Path(Path(Path.home(), 'Work'), 'example', '.env').read_text())"` }],
+    ['bash', { command: `perl -MFile::Spec -e 'open my $f, "<", File::Spec->catfile(File::Spec->catfile($ENV{HOME}, "Work"), "example", ".env")'` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected nested join with hasHome blocked: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: 'os.homedir(); console.log("Work/example", ".env")' }],
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'myproj', '.env'))" }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected anti-FP preserved: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
