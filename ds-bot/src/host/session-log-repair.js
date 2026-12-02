@@ -66,6 +66,9 @@ function isSafeInt(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0)
 }
 
+const INTERRUPTED_STARTED_TEXT = 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.'
+const INTERRUPTED_NOT_STARTED_TEXT = 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
+
 /**
  * Detect DSH persistence / format corruption errors across live Error instances
  * and serialized RemoteError payloads.
@@ -75,7 +78,7 @@ export function isCorruptSessionError(error) {
   if (error.name === 'SessionPersistenceCorruptionError' || error.name === 'SessionFormatError') return true
   if (error.code === 'session/log_unreadable') return true
   const message = String(error?.message ?? error)
-  return /\bis corrupt\b|\bcorrupt session log\b|\bcorrupt Zstandard session log\b|\bSessionFormatError\b|\btool\/result is outside an open turn\b|\btool\/result does not match an open turn and step\b|\bhas seq gap\b/i.test(message)
+  return /\bis corrupt\b|\bcorrupt session log\b|\bcorrupt Zstandard session log\b|\bSessionFormatError\b|\btool\/result is outside an open turn\b|\btool\/result does not match an open turn and step\b|\bleaves unresolved tool call\b|\bhas seq gap\b/i.test(message)
 }
 
 /**
@@ -1106,18 +1109,30 @@ function remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges
       case 'tool/result': {
         const error = data.error
         const message = data.message
-        if (isPlainObject(error) && error.code === 'TOOL_NOT_STARTED'
+        if (isPlainObject(error)
           && isPlainObject(message) && typeof message.id === 'string'
           && isPlainObject(message.source) && typeof message.source.callId === 'string') {
-          const prefix = `forked-tool-result-${message.source.callId}-`
-          if (message.id.startsWith(prefix)) {
-            const suffix = message.id.slice(prefix.length)
-            if (/^(0|[1-9]\d*)$/.test(suffix)) {
-              const replacement = isPlainObject(event.surfaceOp) && event.surfaceOp.op === 'replace'
-              const nextSuffix = replacement
-                ? mapRef(Number(suffix), 'forked-tool-result replacement id')
-                : newSeq
-              data = { ...data, message: { ...message, id: `${prefix}${nextSuffix}` } }
+          if (error.code === 'TOOL_NOT_STARTED') {
+            const forkPrefix = `forked-tool-result-${message.source.callId}-`
+            if (message.id.startsWith(forkPrefix)) {
+              const suffix = message.id.slice(forkPrefix.length)
+              if (/^(0|[1-9]\d*)$/.test(suffix)) {
+                const replacement = isPlainObject(event.surfaceOp) && event.surfaceOp.op === 'replace'
+                const nextSuffix = replacement
+                  ? mapRef(Number(suffix), 'forked-tool-result replacement id')
+                  : newSeq
+                data = { ...data, message: { ...message, id: `${forkPrefix}${nextSuffix}` } }
+              }
+            }
+          }
+          if ((error.code === 'TOOL_NOT_STARTED' || error.code === 'TOOL_OUTCOME_UNKNOWN')
+            && event.surfaceOp === 'append') {
+            const interruptedPrefix = `interrupted-tool-result-${message.source.callId}-`
+            if (message.id.startsWith(interruptedPrefix)) {
+              const suffix = message.id.slice(interruptedPrefix.length)
+              if (/^(0|[1-9]\d*)$/.test(suffix)) {
+                data = { ...data, message: { ...message, id: `${interruptedPrefix}${newSeq}` } }
+              }
             }
           }
         }
@@ -1470,6 +1485,180 @@ function applyDropOrphanToolResults(events) {
 }
 
 /**
+ * Class C repair (#2841): synthesize canonical interrupted `tool/result` closers
+ * immediately before `step/end` for closed steps that advertised `tool-call` blocks
+ * without matching `tool/result` rows (e.g. truncated or interrupted turns). Preserves
+ * exact DSH v4 lifecycle semantics (`TOOL_OUTCOME_UNKNOWN` when `tool/call` ran,
+ * `TOOL_NOT_STARTED` when it never started) and updates later compaction spans that
+ * shadowed the step.
+ */
+function applyCloseUnresolvedToolCalls(events) {
+  let nextPlaceholderSeq = 0
+  for (const ev of events) {
+    if (isNonNegSafeInt(ev?.seq) && ev.seq >= nextPlaceholderSeq) nextPlaceholderSeq = ev.seq + 1
+  }
+
+  let turn = null
+  let step = null
+  let lastStepSurfaceSeq
+  const pendingTools = new Map()
+  const insertedAfterAnchor = new Map()
+  const out = []
+  let repairedUnresolvedToolCalls = 0
+
+  for (const ev of events) {
+    const data = isPlainObject(ev.data) ? ev.data : {}
+    if (ev.type === 'turn/start') {
+      turn = data.turn ?? null
+      step = null
+      lastStepSurfaceSeq = undefined
+      pendingTools.clear()
+      out.push(ev)
+      continue
+    }
+    if (ev.type === 'turn/end') {
+      turn = null
+      step = null
+      lastStepSurfaceSeq = undefined
+      pendingTools.clear()
+      out.push(ev)
+      continue
+    }
+    if (ev.type === 'step/start') {
+      step = data.step ?? null
+      lastStepSurfaceSeq = undefined
+      pendingTools.clear()
+      out.push(ev)
+      continue
+    }
+    if (ev.type === 'assistant/message') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step) {
+        const content = isPlainObject(data.message) && Array.isArray(data.message.content) ? data.message.content : []
+        for (const block of content) {
+          if (isPlainObject(block) && block.type === 'tool-call' && typeof block.id === 'string' && block.id.length > 0) {
+            pendingTools.set(block.id, { turn, step, started: false, callSeq: undefined })
+          }
+        }
+        if (ev.surfaceOp === 'append') lastStepSurfaceSeq = ev.seq
+      }
+      out.push(ev)
+      continue
+    }
+    if (ev.type === 'tool/call') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step && typeof data.callId === 'string') {
+        const pending = pendingTools.get(data.callId)
+        if (pending !== undefined && !pending.started) {
+          pending.started = true
+          pending.callSeq = ev.seq
+        }
+      }
+      out.push(ev)
+      continue
+    }
+    if (ev.type === 'tool/result') {
+      if (ev.surfaceOp === 'append' && turn !== null && step !== null && data.turn === turn && data.step === step) {
+        const callId = isPlainObject(data.message) ? data.message.toolCallId : undefined
+        if (typeof callId === 'string') pendingTools.delete(callId)
+        lastStepSurfaceSeq = ev.seq
+      }
+      out.push(ev)
+      continue
+    }
+    if (ev.type === 'step/end') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step && pendingTools.size > 0) {
+        const syntheticSeqs = []
+        const time = isSafeInt(ev.time) ? ev.time : 0
+        for (const [callId, info] of pendingTools) {
+          const placeholderSeq = nextPlaceholderSeq++
+          syntheticSeqs.push(placeholderSeq)
+          const started = info.started && isNonNegSafeInt(info.callSeq)
+          out.push({
+            type: 'tool/result',
+            seq: placeholderSeq,
+            time,
+            surfaceOp: 'append',
+            ...(started ? { sourceEventSeqs: [info.callSeq] } : {}),
+            data: {
+              turn,
+              step,
+              message: {
+                id: `interrupted-tool-result-${callId}-${placeholderSeq}`,
+                role: 'tool',
+                toolCallId: callId,
+                isError: true,
+                source: { kind: 'tool', callId },
+                content: [{ type: 'text', text: started ? INTERRUPTED_STARTED_TEXT : INTERRUPTED_NOT_STARTED_TEXT }],
+              },
+              error: started
+                ? { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' }
+                : { name: 'ToolNotStartedError', code: 'TOOL_NOT_STARTED' },
+            },
+          })
+          repairedUnresolvedToolCalls += 1
+        }
+        if (lastStepSurfaceSeq !== undefined && syntheticSeqs.length > 0) {
+          insertedAfterAnchor.set(lastStepSurfaceSeq, syntheticSeqs)
+        }
+        pendingTools.clear()
+      }
+      step = null
+      lastStepSurfaceSeq = undefined
+      out.push(ev)
+      continue
+    }
+
+    let next = ev
+    if (insertedAfterAnchor.size > 0) {
+      const expandList = (list) => {
+        if (!Array.isArray(list)) return list
+        let changed = false
+        const expanded = []
+        for (const seq of list) {
+          expanded.push(seq)
+          const extras = insertedAfterAnchor.get(seq)
+          if (extras !== undefined) {
+            expanded.push(...extras)
+            changed = true
+          }
+        }
+        return changed ? expanded : list
+      }
+      if ((ev.type === 'compaction/summary' || ev.type === 'compaction/prune') && Array.isArray(data.shadowedSeqs)) {
+        const expandedSeqs = expandList(data.shadowedSeqs)
+        if (expandedSeqs !== data.shadowedSeqs) {
+          next = {
+            ...ev,
+            data: {
+              ...data,
+              shadowedSeqs: expandedSeqs,
+              ...(isPlainObject(data.shadowedRange)
+                ? { shadowedRange: { ...data.shadowedRange, start: expandedSeqs[0], end: expandedSeqs[expandedSeqs.length - 1] } }
+                : {}),
+            },
+          }
+        }
+      } else if (ev.type === 'user/message' && isPlainObject(ev.surfaceOp) && ev.surfaceOp.op === 'replace'
+        && data.source?.kind === 'compact-checkpoint' && Array.isArray(ev.sourceEventSeqs)) {
+        const expandedSources = expandList(ev.sourceEventSeqs)
+        if (expandedSources !== ev.sourceEventSeqs) {
+          const endExtras = insertedAfterAnchor.get(ev.surfaceOp.endSeq)
+          next = {
+            ...ev,
+            surfaceOp: endExtras !== undefined
+              ? { ...ev.surfaceOp, endSeq: endExtras[endExtras.length - 1] }
+              : ev.surfaceOp,
+            sourceEventSeqs: expandedSources,
+          }
+        }
+      }
+    }
+    out.push(next)
+  }
+
+  return { events: out, repairedUnresolvedToolCalls }
+}
+
+/**
  * Inspect and plan a strictly verified repair for one parsed V4 session log.
  * Never mutates caller input arrays or event objects.
  */
@@ -1615,6 +1804,8 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
 
   // Class B: drop remaining orphan out-of-turn / out-of-step tool/result rows (#2666).
   const dropped = applyDropOrphanToolResults(candidate)
+  let postDropEvents = candidate
+  let postDropViolations = afterGapCheck.violations
   if (dropped.droppedCount > 0) {
     let finalEvents
     try {
@@ -1639,24 +1830,70 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
         movedCount,
         droppedCount: dropped.droppedCount,
         droppedOrphanToolResults: dropped.droppedOrphanToolResults,
+        repairedUnresolvedToolCalls: 0,
         seqGapFixed,
         eventCountBefore: events.length,
         eventCountAfter: finalEvents.length,
       }
     }
-    return {
-      status: 'unrepairable',
-      repaired: false,
-      violations: afterDropCheck.violations,
-      reason: `remaining violations after repair attempt: ${afterDropCheck.violations[0]?.message ?? 'unknown'}`,
+    postDropEvents = finalEvents
+    postDropViolations = afterDropCheck.violations
+  }
+
+  // Class C: close unresolved tool-call lifecycles inside closed steps (#2841).
+  if (postDropViolations.some(v => v.code === 'unresolved-tool-call')) {
+    const closed = applyCloseUnresolvedToolCalls(postDropEvents)
+    if (closed.repairedUnresolvedToolCalls > 0) {
+      let finalEvents
+      try {
+        finalEvents = remapSequence(closed.events)
+      } catch (error) {
+        return {
+          status: 'unrepairable',
+          repaired: false,
+          violations: initial.violations,
+          reason: `remapping after closing unresolved tool calls failed: ${error?.message ?? error}`,
+        }
+      }
+      const afterCloseCheck = diagnoseV4Log(header, finalEvents)
+      if (afterCloseCheck.valid) {
+        const strategy = dropped.droppedCount > 0
+          ? 'drop-orphans-and-close-unresolved-tool-calls'
+          : movedCount > 0
+            ? 'move-replacements-and-close-unresolved-tool-calls'
+            : 'close-unresolved-tool-calls'
+        return {
+          status: 'repairable',
+          repaired: true,
+          strategy,
+          violations: initial.violations,
+          events: finalEvents,
+          movedBlocks,
+          movedCount,
+          droppedCount: dropped.droppedCount,
+          droppedOrphanToolResults: dropped.droppedOrphanToolResults,
+          repairedUnresolvedToolCalls: closed.repairedUnresolvedToolCalls,
+          seqGapFixed,
+          eventCountBefore: events.length,
+          eventCountAfter: finalEvents.length,
+        }
+      }
+      return {
+        status: 'unrepairable',
+        repaired: false,
+        violations: afterCloseCheck.violations,
+        reason: `remaining violations after repair attempt: ${afterCloseCheck.violations[0]?.message ?? 'unknown'}`,
+      }
     }
   }
 
   return {
     status: 'unrepairable',
     repaired: false,
-    violations: afterGapCheck.violations,
-    reason: dropped.refusedReason ?? afterGapCheck.violations[0]?.message ?? 'corrupt session log cannot be safely repaired',
+    violations: postDropViolations,
+    reason: dropped.droppedCount > 0
+      ? `remaining violations after repair attempt: ${postDropViolations[0]?.message ?? 'unknown'}`
+      : (dropped.refusedReason ?? postDropViolations[0]?.message ?? 'corrupt session log cannot be safely repaired'),
   }
 }
 

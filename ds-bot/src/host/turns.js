@@ -1345,6 +1345,7 @@ export function install(rt) {
     const currentId = rt.chatOf(bot.id)
     clearRunawayGuard(currentId)
     rt.clearAutoSwitchChain?.(currentId)
+    rt.clearToolHistoryRecovery?.(currentId)
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = bot.blocked?.code ?? bot.failures?.[currentId]?.code

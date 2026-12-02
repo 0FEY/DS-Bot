@@ -114,6 +114,7 @@ export function install(rt) {
         ...(inspection?.strategy === undefined ? {} : { strategy: inspection.strategy }),
         movedBlocks: inspection?.movedBlocks ?? 0,
         droppedOrphanToolResults: inspection?.droppedOrphanToolResults ?? 0,
+        repairedUnresolvedToolCalls: inspection?.repairedUnresolvedToolCalls ?? 0,
         violations,
         violationSummary,
         checkCommand,

@@ -368,6 +368,162 @@ export function normalizeNoteHeadings(raw, names) {
   return canonicalHeadings(normalized, names)
 }
 
+const ORPHAN_TOOL_USE_ELIGIBLE_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'INVALID_REPLAY_STATE', 'PI_AI_ERROR', 'UNKNOWN', ''])
+const ORPHAN_TOOL_USE_PATTERNS = [
+  // Anthropic Messages API & Anthropic-compatible gateways (#2841)
+  /`?tool_use`?\s+ids?\s+(?:were\s+found|found)\s+without\s+`?tool_result`?/i,
+  /unexpected\s+`?tool_use_id`?\s+found\s+in\s+`?tool_result`?/i,
+  /`?tool_result`?\s+blocks?\s+must\s+have\s+(?:a\s+)?corresponding\s+`?tool_use`?/i,
+  /`?tool_use`?\s+blocks?\s+must\s+(?:be\s+immediately\s+followed\s+by|have\s+(?:a\s+)?(?:matching|corresponding))\s+`?tool_result`?/i,
+  /duplicate\s+(?:`?tool_use`?|`?tool_call`?)\s*id/i,
+  // OpenAI Chat Completions / Responses API & OpenAI-compatible gateways
+  /assistant\s+message\s+with\s+['"`]?tool_calls['"`]?\s+must\s+be\s+followed\s+by\s+tool\s+messages/i,
+  /messages?\s+with\s+role\s+['"`]?tool['"`]?\s+must\s+be\s+a\s+response\s+to\s+a\s+prece{1,2}ding\s+message\s+with\s+['"`]?tool_calls['"`]?/i,
+  /insufficient\s+tool\s+messages\s+following\s+['"`]?tool_calls['"`]?/i,
+  /tool_call_ids?\s+(?:did\s+not\s+have\s+response\s+messages|not\s+found|missing|mismatch)/i,
+  /no\s+tool\s+(?:output|result)\s+found\s+for\s+(?:function|tool)\s+call/i,
+  /no\s+(?:tool|function)\s+call\s+found\s+for\s+(?:function|tool)\s+call\s+output/i,
+  // DeepSeek Messages adapter (dsh-llm-deepseek)
+  /DeepSeek\s+Messages\s+(?:tool\s+calls\s+need\s+immediate\s+results|history\s+ends\s+with\s+unresolved\s+tools|tool\s+result\s+has\s+no\s+matching\s+call|duplicate\s+tool\s+call\s+id)/i,
+  // AWS Bedrock Converse API
+  /Expected\s+`?toolResult`?\s+blocks?\s+at\s+messages\.\d+/i,
+  /number\s+of\s+`?toolResult`?\s+blocks?\s+at\s+messages\.\d+\s+exceeds/i,
+  // Google Gemini / Vertex AI
+  /number\s+of\s+function\s+response\s+parts\s+is\s+equal\s+to\s+the\s+number\s+of\s+function\s+call\s+parts/i,
+  /function\s+(?:response|call)\s+turn\s+comes?\s+immediately\s+after\s+a\s+function\s+call\s+turn/i,
+]
+
+// Detects provider/adapter 400 errors caused by orphan tool_use blocks without
+// immediately following tool_result blocks (or mismatched/duplicate tool call ids).
+export function isOrphanToolUseError(error) {
+  const seen = new Set()
+  let current = error
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    const candidate = typeof current === 'object' && current.failure !== undefined ? current.failure : current
+    if (candidate !== undefined && candidate !== null && typeof candidate === 'object') {
+      if (normalizeFailureCode(candidate) === INPUT_CONTENT_BLOCKED) return false
+    }
+    const code = candidate?.code ?? current?.code
+    const status = candidate?.status ?? candidate?.statusCode ?? current?.status ?? current?.statusCode
+    const message = typeof candidate === 'string'
+      ? candidate
+      : String(candidate?.message ?? current?.message ?? '')
+    const codeOk = code === undefined || (typeof code === 'string' && ORPHAN_TOOL_USE_ELIGIBLE_CODES.has(code))
+    const statusOk = status === undefined || status === 400 || status === 422
+    if (codeOk && statusOk && message !== '' && ORPHAN_TOOL_USE_PATTERNS.some(pattern => pattern.test(message))) {
+      return true
+    }
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+  }
+  return false
+}
+
+// Pure read-only check of derived session messages at a closed step boundary
+// (`agent/pre-step`). Returns `undefined` for healthy histories (zero mutation,
+// zero Prompt Cache impact), or a descriptor when a historical assistant tool-call
+// lacks immediately following matching tool results (or vice versa).
+export function findMalformedToolHistory(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return undefined
+  let pending = null
+  let pendingIndex = -1
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i]
+    if (message === null || typeof message !== 'object') continue
+    const role = message.role
+    const content = Array.isArray(message.content) ? message.content : []
+    if (role === 'assistant') {
+      if (pending !== null && pending.size > 0) {
+        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+      }
+      const calls = content.filter(block => block !== null && typeof block === 'object'
+        && (block.type === 'tool-call' || block.type === 'tool_use'))
+      if (calls.length > 0) {
+        const ids = new Set()
+        for (const call of calls) {
+          if (typeof call.id !== 'string' || call.id.trim() === '') {
+            return { kind: 'invalid-tool-call-id', messageIndex: i, callIds: [] }
+          }
+          if (ids.has(call.id)) {
+            return { kind: 'duplicate-tool-call-id', messageIndex: i, callIds: [call.id] }
+          }
+          ids.add(call.id)
+        }
+        pending = ids
+        pendingIndex = i
+      } else {
+        pending = null
+        pendingIndex = -1
+      }
+      continue
+    }
+    if (role === 'tool') {
+      const callId = typeof message.toolCallId === 'string' && message.toolCallId !== ''
+        ? message.toolCallId
+        : typeof message.source?.callId === 'string' && message.source.callId !== ''
+          ? message.source.callId
+          : undefined
+      if (callId === undefined) {
+        if (pending !== null && pending.size > 0) {
+          return { kind: 'orphan-tool-result', messageIndex: i, callIds: [] }
+        }
+        continue
+      }
+      if (pending === null || pending.size === 0 || !pending.has(callId)) {
+        return { kind: 'orphan-tool-result', messageIndex: i, callIds: [callId] }
+      }
+      pending.delete(callId)
+      if (pending.size === 0) {
+        pending = null
+        pendingIndex = -1
+      }
+      continue
+    }
+    if (role === 'user') {
+      const resultBlocks = content.filter(block => block !== null && typeof block === 'object'
+        && (block.type === 'tool-result' || block.type === 'tool_result'))
+      if (resultBlocks.length > 0) {
+        for (const block of resultBlocks) {
+          const callId = typeof block.toolCallId === 'string' && block.toolCallId !== ''
+            ? block.toolCallId
+            : typeof block.tool_use_id === 'string' && block.tool_use_id !== ''
+              ? block.tool_use_id
+              : undefined
+          if (pending === null || pending.size === 0 || callId === undefined || !pending.has(callId)) {
+            return { kind: 'orphan-tool-result', messageIndex: i, callIds: callId !== undefined ? [callId] : [] }
+          }
+          pending.delete(callId)
+        }
+        if (pending !== null && pending.size === 0) {
+          pending = null
+          pendingIndex = -1
+        } else if (pending !== null && pending.size > 0 && resultBlocks.length < content.length) {
+          return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+        }
+        continue
+      }
+      if (pending !== null && pending.size > 0) {
+        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+      }
+      continue
+    }
+    if ((role === 'system' || role === 'developer') && pending !== null && pending.size > 0) {
+      const hasContent = content.some(block => block !== null && typeof block === 'object'
+        && (block.type !== 'text' || (typeof block.text === 'string' && block.text.length > 0)))
+      if (hasContent) {
+        return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+      }
+    }
+  }
+  if (pending !== null && pending.size > 0) {
+    return { kind: 'missing-tool-result', messageIndex: pendingIndex, callIds: [...pending] }
+  }
+  return undefined
+}
+
 export function install(rt) {
   const { ctx, config, state } = rt
 
@@ -381,6 +537,7 @@ export function install(rt) {
   // Fallback output cap when neither the route nor resolveModelInfo declares one.
   const NOTE_RETRY_MAX_TOKENS = 16_384
   const NOTE_TIMEOUT_MS = 600_000
+  const TOOL_REPAIR_NOTE_TIMEOUT_MS = 45_000
   const NOTE_ATTEMPTS = 2
   // After a note fails below the hard line the part stays as it is, and tries again
   // only after a wait that grows with each failure in a row.
@@ -1313,7 +1470,7 @@ export function install(rt) {
         continue
       }
       const raw = Array.isArray(message?.content) ? message.content : []
-      const hasStrippableBlock = raw.some(block => block?.type === 'tool-call' || block?.type === 'tool-result' || block?.type === 'reasoning')
+      const hasStrippableBlock = raw.some(block => block?.type === 'tool-call' || block?.type === 'tool_use' || block?.type === 'tool-result' || block?.type === 'tool_result' || block?.type === 'reasoning')
       if (!hasStrippableBlock) {
         const text = textOf(raw)
         if (text !== '' || raw.some(block => block?.type === 'image')) {
@@ -1332,13 +1489,14 @@ export function install(rt) {
       for (const block of raw) {
         if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
           pieces.push(block.text)
-        } else if (block?.type === 'tool-call') {
+        } else if (block?.type === 'tool-call' || block?.type === 'tool_use') {
           const name = typeof block.name === 'string' ? block.name : 'tool'
           const arg = toolArgSummary(block.arguments ?? block.input)
           pieces.push(arg === '' ? `[tool call: ${name}]` : `[tool call: ${name}(${arg})]`)
-        } else if (block?.type === 'tool-result') {
+        } else if (block?.type === 'tool-result' || block?.type === 'tool_result') {
           const body = redactText(typeof block.content === 'string' ? block.content : textOf(block.content)).trim()
-          const label = `[tool result${block.toolCallId ? ` (${block.toolCallId})` : ''}${block.isError ? ', error' : ''}]`
+          const callId = block.toolCallId ?? block.tool_use_id
+          const label = `[tool result${callId ? ` (${callId})` : ''}${block.isError || block.is_error ? ', error' : ''}]`
           pieces.push(body === '' ? label : `${label}: ${clip(body, 2_000, 'truncated')}`)
         }
       }
@@ -1353,7 +1511,7 @@ export function install(rt) {
   // reasoningEffort and full route output room) so the provider serves the peak-context
   // prefix from KV cache without hitting an artificial output cap. Only on a max-tokens
   // retry or tool-stripped retry does it step down reasoning via notePlan.
-  async function noteThrough(session, header, messages, route, base, signal) {
+  async function noteThrough(session, header, messages, route, base, signal, { withoutTools: startWithoutTools = false } = {}) {
     let plan
     const planned = async (refresh = false) => {
       if (refresh || plan === undefined) plan = await notePlan(route)
@@ -1416,7 +1574,7 @@ export function install(rt) {
         throw err
       }
       return { text: assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim(), finish: finish.kind, usage: assembler.usage }
-    }, { signal, canCompact: true })
+    }, { signal, canCompact: true, initialWithoutTools: startWithoutTools })
   }
 
   // Requires at least half the canonical handoff sections AND non-trivial body text
@@ -1436,11 +1594,11 @@ export function install(rt) {
   // some headings — or even hit the output limit after writing a substantial set of
   // canonical sections — keep the best usable partial note (preferring a non-truncated
   // one) instead of discarding it back to an older part's stale note.
-  async function noteAttempts(session, route, base, request, { signal, canCompact = true } = {}) {
+  async function noteAttempts(session, route, base, request, { signal, canCompact = true, initialWithoutTools = false } = {}) {
     let retry
     let problem
-    let withoutTools = false
-    let lowerEffort = false
+    let withoutTools = initialWithoutTools
+    let lowerEffort = initialWithoutTools
     let compactInput = false
     let bestPartial
     let bestTruncated
@@ -1572,14 +1730,14 @@ export function install(rt) {
   // A note is written on the Session's own route — the provider the user chose for this
   // conversation. No other route is tried, so the conversation never leaves that
   // provider. Anything unusable is dropped, never used as a note.
-  async function writeNote(agent, signal, { folder = false } = {}) {
+  async function writeNote(agent, signal, { folder = false, withoutTools = false } = {}) {
     const session = agent.session
     const header = session.requestHeader()
     const route = header?.config
     if (!route?.provider || !route?.model) throw new Error('the Session has not called a model yet')
     const messages = session.deriveMessages()
     const base = folder ? FOLDER_PROMPT : HANDOFF_PROMPT
-    const written = await noteThrough(session, header, messages, route, base, signal)
+    const written = await noteThrough(session, header, messages, route, base, signal, { withoutTools })
     if (written.note !== undefined) return { note: written.note, attempts: written.attempts }
     throw new Error(`no usable note in ${NOTE_ATTEMPTS} attempts on ${route.provider}/${route.model}; the last one: ${written.problem}`)
   }
@@ -2358,18 +2516,19 @@ export function install(rt) {
     const why = segment.fallback === 'overflow' ? 'the part overflowed the model\'s window'
       : segment.fallback === 'cutoff' ? 'the part kept being cut off at the output limit'
         : segment.fallback === 'runtime-lost' ? 'the local agent session could no longer be resumed'
-          : segment.fallback === 'failure' ? 'a request in the previous part kept failing'
-            : segment.fallback === 'engine' ? 'what you run on changed'
-              : segment.fallback === 'trimmed' ? 'the handoff had to be trimmed to fit the model\'s window'
-              : segment.fallback === 'manual' ? 'a fresh conversation was started'
-                : 'the model did not write a usable note'
+          : segment.fallback === 'tool-history' ? 'an interrupted tool call in the previous part left the history incomplete'
+            : segment.fallback === 'failure' ? 'a request in the previous part kept failing'
+              : segment.fallback === 'engine' ? 'what you run on changed'
+                : segment.fallback === 'trimmed' ? 'the handoff had to be trimmed to fit the model\'s window'
+                : segment.fallback === 'manual' ? 'a fresh conversation was started'
+                  : 'the model did not write a usable note'
     const head = `(DS Bot put this note together without the model, because ${why}.`
     return note === undefined
       ? `${head} There was no earlier note to carry over. Go by the messages below, and look up anything else.)`
       : `${head} It is the note written at the end of part ${segment.noteFrom}, carried over unchanged; anything newer is in the messages below, and read_own_chat finds the rest.)\n\n${note}`
   }
 
-  function handoffPackage({ room, self = false, segment, lines, number, resume, overflow, cutoff, runtimeLost = false, failed, bare, folder, engine, preset }) {
+  function handoffPackage({ room, self = false, segment, lines, number, resume, overflow, cutoff, runtimeLost = false, toolHistoryRepair = false, failed, bare, folder, engine, preset }) {
     const where = room === undefined ? 'your own chat with the user'
       : self ? `the group chat "${room.name}"` : `your conversation in the group chat "${room.name}"`
     const lookup = room === undefined
@@ -2377,13 +2536,14 @@ export function install(rt) {
       : self ? 'the earlier part stays in the group\'s saved record.'
         : 'read_group_chat shows the group\'s latest messages, and read_own_chat your own chat (or pass group to search your earlier parts here, or call_id to recall a tool output).'
     const reason = failed !== undefined ? `a request in the previous part kept failing (${failed})`
-      : runtimeLost ? 'the local agent session could no longer be resumed'
-        : overflow ? 'the previous part overflowed the model\'s window'
-          : engine !== undefined ? `the user changed what you run on, to ${engine}`
-            : cutoff ? 'the previous part kept being cut off at the output limit'
-              : folder !== undefined ? `${self ? 'the group\'s' : 'your'} working folder changed to ${folder}`
-                : preset ? 'your agent preset changed'
-                  : 'the previous part grew long'
+      : toolHistoryRepair ? 'an interrupted tool call in the previous part left the history incomplete'
+        : runtimeLost ? 'the local agent session could no longer be resumed'
+          : overflow ? 'the previous part overflowed the model\'s window'
+            : engine !== undefined ? `the user changed what you run on, to ${engine}`
+              : cutoff ? 'the previous part kept being cut off at the output limit'
+                : folder !== undefined ? `${self ? 'the group\'s' : 'your'} working folder changed to ${folder}`
+                  : preset ? 'your agent preset changed'
+                    : 'the previous part grew long'
     const { recent, earlier, tools = [], unlisted, complete } = lines
     const omitted = [
       ...(unlisted > 0 ? [`(${unlisted} older messages are not listed.)`] : []),
@@ -2505,6 +2665,13 @@ export function install(rt) {
   // 'carried' brought the latest messages along, 'bare' left them out.
   /** @type {Map<string, 'carried'|'bare'>} */
   const rescued = new Map()
+  // Parts opened by orphan tool_use / malformed tool-history auto-recovery (#2841).
+  // Bounds recovery to 1 attempt per turn so a persistent provider/proxy error never loops.
+  /** @type {Map<string, { skipHandoffTurn: boolean }>} */
+  const toolHistoryRecovered = new Map()
+  const clearToolHistoryRecovery = (id) => {
+    if (typeof id === 'string' && id !== '') toolHistoryRecovered.delete(id)
+  }
   // Parts that have not started a turn yet, with their handoff package's size.
   const freshParts = new Map()
   // Context size where a part started, or where a checkpoint or a failed switch left
@@ -3013,6 +3180,7 @@ export function install(rt) {
       overflow: meta.overflow === true,
       cutoff: meta.cutoff === true,
       runtimeLost: meta.runtimeLost === true,
+      toolHistoryRepair: meta.toolHistoryRepair === true,
       failed: meta.failed,
       bare: meta.bare === true,
       folder,
@@ -3366,7 +3534,7 @@ export function install(rt) {
     if (typeof id === 'string' && id !== '') autoSwitchChains.delete(id)
   }
 
-  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, runtimeLost = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || runtimeLost || folder || engine || cutoff || preset } = {}) {
+  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
@@ -3378,7 +3546,7 @@ export function install(rt) {
       }
     }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, runtimeLost, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -3420,6 +3588,7 @@ export function install(rt) {
         }
         if (folder) folderRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
         if (job.engine) engineRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
+        if (job.toolHistoryRepair) toolHistoryRecovered.set(agent.id, { skipHandoffTurn: false })
         if (!job.noteFailed) partBase.set(agent.id, sizeOf(agent.session) ?? 0)
         const rollbackTarget = threadTargetOf(agent.id, job)
         if (job.contentBlocked) {
@@ -3704,12 +3873,16 @@ export function install(rt) {
     let failure
     const local = localPart(session)
     // The group's own Session only relays; it has no route a note could be written with.
-    if (!job.bare && !job.preset && !job.engine && !job.overflow && job.cutoff !== true && job.runtimeLost !== true && job.failed === undefined && !whole && bot !== undefined) {
+    // A tool-history repair rotation starts with tool blocks stripped into plain text so
+    // the handoff note succeeds even when the session contains orphan tool_use blocks.
+    const tryToolRepairNote = job.toolHistoryRepair === true && !local && !job.bare && bot !== undefined
+    if (tryToolRepairNote || (!job.bare && !job.preset && !job.engine && !job.overflow && job.cutoff !== true && job.runtimeLost !== true && job.failed === undefined && !whole && bot !== undefined)) {
       try {
-        const noteSignal = AbortSignal.any([signal, AbortSignal.timeout(NOTE_TIMEOUT_MS)])
+        const timeoutMs = tryToolRepairNote ? TOOL_REPAIR_NOTE_TIMEOUT_MS : NOTE_TIMEOUT_MS
+        const noteSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
         written = local
           ? await writeLocalNote(agent, noteSignal, { folder: job.folder, interruptSuspended: job.folder && job.resume })
-          : await writeNote(agent, noteSignal, { folder: job.folder })
+          : await writeNote(agent, noteSignal, { folder: job.folder, withoutTools: tryToolRepairNote })
       } catch (error) {
         if (signal.aborted) throw error
         failure = error
@@ -3732,6 +3905,7 @@ export function install(rt) {
     if (failure !== undefined) rt.warn('ds-bot: handoff note for %s failed past the hard line; moving on with the earlier note: %s', name, failure)
     const fallback = written !== undefined || job.contentBlocked ? undefined
       : job.engine ? 'engine'
+      : job.toolHistoryRepair === true ? 'tool-history'
       : job.runtimeLost === true ? 'runtime-lost'
       : whole ? 'whole' : job.failed !== undefined ? 'failure' : job.overflow ? 'overflow' : job.cutoff === true ? 'cutoff' : job.preset ? 'preset' : 'failed'
     const noteBody = written !== undefined ? written.note : earlierNote.note
@@ -3840,6 +4014,7 @@ export function install(rt) {
         overflow: job.overflow === true,
         cutoff: job.cutoff === true,
         runtimeLost: job.runtimeLost === true,
+        ...(job.toolHistoryRepair === true ? { toolHistoryRepair: true } : {}),
         ...(hasRuntimeLostUnread ? { runtimeLostHasUnread: true } : {}),
         ...(job.failed !== undefined ? { failed: job.failed } : {}),
         bare: job.bare === true,
@@ -3891,6 +4066,7 @@ export function install(rt) {
     const now = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
     if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
     if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
+    if (job.toolHistoryRepair === true) toolHistoryRecovered.set(freshId, { skipHandoffTurn: !handoffResume })
     job.moved = true
     // Transfer runaway-guard and auto-switch chain state only after the move commits so
     // a rollback on save/route failure leaves the old part's counters intact.
@@ -3960,7 +4136,7 @@ export function install(rt) {
           pinCurrentTurn: !hasRuntimeLostUnread,
         })
       }
-      const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
+      const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, toolHistoryRepair: job.toolHistoryRepair === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
       freshParts.set(freshId, estimateTokens(text))
       const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
       const matchesHandoff = (m) => m?.source?.handoff === true
@@ -4130,6 +4306,27 @@ export function install(rt) {
     // A local agent CLI condenses on its own inside a running turn, and DS Bot cannot
     // step in between its model calls: a part on one is checked when its turn ends.
     if (localPart(agent.session)) return next()
+    // Layer 1 (#2841): proactively detect malformed tool-call/tool-result history at
+    // this closed step boundary before sending a request that providers reject with 400.
+    // Pure read-only check: zero mutation and zero Prompt Cache impact on healthy parts.
+    if (!readOnly() && !toolHistoryRecovered.has(agent.id) && typeof agent.session?.deriveMessages === 'function') {
+      let malformed
+      try {
+        malformed = findMalformedToolHistory(agent.session.deriveMessages())
+      } catch {
+        malformed = undefined
+      }
+      if (malformed !== undefined) {
+        rt.warn(
+          'ds-bot: %s has malformed tool history (%s at message %d%s); rotating to a clean fresh part before the step',
+          agent.id,
+          malformed.kind,
+          malformed.messageIndex,
+          malformed.callIds.length > 0 ? `: ${malformed.callIds.join(', ')}` : '',
+        )
+        return switchBeforeStep(agent, payload, { toolHistoryRepair: true, hard: true })
+      }
+    }
     const lines = await contextLines(agent.session).catch(() => undefined)
     let tokens = tokensOf(agent.session)
     if (fresh === undefined && tokens !== undefined && tokens > 0) lowerPartBase(agent.id, tokens)
@@ -4399,6 +4596,33 @@ export function install(rt) {
       startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], runtimeLost: true, hard: true })
       return undefined
     }
+    // Layer 2 (#2841): reactively recover when an upstream provider/gateway rejects a
+    // turn with HTTP 400 for orphan tool_use / missing tool_result / mismatched tool_call_id.
+    // Runs ahead of dsh-llm-retry so broken payloads are never retried blindly, and bounds
+    // recovery to 1 attempt per turn via toolHistoryRecovered to prevent infinite loops.
+    if (isOrphanToolUseError(payload.failure)) {
+      await rt.load()
+      const { agent } = payload
+      if (!rt.isBotSession(agent.id) || readOnly() || localPart(agent.session)) return next()
+      if (switches.has(agent.id)) return undefined
+      if (toolHistoryRecovered.has(agent.id)) {
+        rt.warn(
+          'ds-bot: %s still rejected for orphan tool_use / mismatched tool_result after clean-part recovery (%s); stopping recovery to avoid a loop',
+          agent.id,
+          String(payload.failure?.message ?? payload.failure?.code ?? 'INVALID_REQUEST').slice(0, 200),
+        )
+        return undefined
+      }
+      rt.warn(
+        'ds-bot: %s rejected for orphan tool_use / mismatched tool_result (%s); rotating to a clean fresh part',
+        agent.id,
+        String(payload.failure?.message ?? payload.failure?.code ?? 'INVALID_REQUEST').slice(0, 200),
+      )
+      const entry = rt.liveOf(agent.id)
+      const started = startSwitch(agent, { resume: true, info: entry.info, joined: [...(entry.joined ?? [])], toolHistoryRepair: true, hard: true })
+      if (started !== false) entry.switched = true
+      return undefined
+    }
     if (code !== OVERFLOW && code !== 'INVALID_REQUEST') return next()
     await rt.load()
     const { agent } = payload
@@ -4636,6 +4860,16 @@ export function install(rt) {
     if (end !== undefined && end.data?.reason?.kind !== 'error') rescued.delete(agent.id)
   }
 
+  function releaseToolHistoryRecovery(agent, end = lastTurnEnd(agent)) {
+    const recovered = toolHistoryRecovered.get(agent.id)
+    if (recovered === undefined || end === undefined || end.data?.reason?.kind === 'error') return
+    if (recovered.skipHandoffTurn && end.data?.turn === 1) {
+      recovered.skipHandoffTurn = false
+      return
+    }
+    toolHistoryRecovered.delete(agent.id)
+  }
+
   function wakeFailedTurnInbox(agent, end) {
     if (agent.status !== 'idle' || lastTurnEnd(agent) !== end || readOnly() || ctx.fiber?.uid === null) return
     // Normalize the stored code before blocking: a local agent's capacity overload can
@@ -4644,7 +4878,7 @@ export function install(rt) {
     // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
     const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
     const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
-    if (failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === INPUT_CONTENT_BLOCKED)) return
+    if ((failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === INPUT_CONTENT_BLOCKED)) || isOrphanToolUseError(failError)) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
     const nextTurn = agent.inbox?.nextTurn ?? []
@@ -4690,6 +4924,7 @@ export function install(rt) {
     if (status === 'idle' && rt.isBotSession(agent.id)) {
       releaseRescued(agent)
       const end = lastTurnEnd(agent)
+      releaseToolHistoryRecovery(agent, end)
       if (end?.data?.reason?.kind === 'error') {
         // Let the old driver finish and replay any wake already latched on it.
         void Promise.resolve().then(() => wakeFailedTurnInbox(agent, end))
@@ -5610,6 +5845,7 @@ export function install(rt) {
     inFlightRouteEpoch.delete(sessionId)
     cutOffs.delete(sessionId)
     rescued.delete(sessionId)
+    toolHistoryRecovered.delete(sessionId)
     freshParts.delete(sessionId)
     tails.delete(sessionId)
     noteFailures.delete(sessionId)
@@ -5651,11 +5887,16 @@ export function install(rt) {
     const contentBlocked = normalizeFailureCode(lastFailure) === INPUT_CONTENT_BLOCKED
       || (end === undefined && recorded?.code === INPUT_CONTENT_BLOCKED)
     const overflow = !contentBlocked && (recorded?.code === OVERFLOW || await overflowed(agent, lastFailure))
-    if (!contentBlocked && !overflow) {
+    const toolHistoryBroken = !contentBlocked && !overflow && (
+      isOrphanToolUseError(lastFailure)
+      || isOrphanToolUseError(recorded)
+      || (!localPart(agent.session) && typeof agent.session?.deriveMessages === 'function' && findMalformedToolHistory(agent.session.deriveMessages()) !== undefined)
+    )
+    if (!contentBlocked && !overflow && !toolHistoryBroken) {
       throw new Error('This conversation does not need a recovery switch')
     }
     if (!isCurrent()) throw new Error('Unknown conversation part')
-    const moved = await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, bare: true, resume: false })
+    const moved = await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, toolHistoryRepair: toolHistoryBroken, bare: !toolHistoryBroken, resume: false })
     if (moved !== true) throw new Error('Could not start a new part right now')
     if (bot.failures?.[targetId] !== undefined) {
       delete bot.failures[targetId]
@@ -5782,5 +6023,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }
