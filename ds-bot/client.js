@@ -65071,10 +65071,32 @@ var Dot = ({ state }) => (0, import_react64.createElement)("span", { className: 
 var Tick2 = ({ on }) => (0, import_react64.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, on ? (0, import_react64.createElement)(CheckIcon) : null);
 function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = false }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
+  const [query, setQuery] = (0, import_react64.useState)("");
+  const search = (0, import_react64.useRef)(null);
+  const list = (0, import_react64.useRef)(null);
   const bot = value?.botId !== void 0 ? roster.bots.find((entry) => entry.id === value.botId) : void 0;
   const room2 = value?.roomId !== void 0 ? roster.rooms.find((entry) => entry.id === value.roomId) : void 0;
+  const groupChats = rooms ? roster.rooms : [];
+  const searchable = roster.bots.length + groupChats.length > 1;
+  (0, import_react64.useLayoutEffect)(() => {
+    if (isOpen && searchable) search.current?.focus({ preventScroll: true });
+  }, [isOpen, searchable]);
+  const needle = query.trim().toLowerCase();
+  const matches3 = (entry) => entry.name.toLowerCase().includes(needle);
+  const visibleBots = needle === "" ? roster.bots : roster.bots.filter(matches3);
+  const visibleRooms = needle === "" ? groupChats : groupChats.filter(matches3);
+  const canUnbind = rooms && needle === "";
+  const toggle = () => {
+    if (isOpen) {
+      close();
+      return;
+    }
+    setQuery("");
+    open();
+  };
   const pick2 = (next) => {
     close();
+    button.current?.focus();
     onPick(next);
   };
   const shown = bot ? (0, import_react64.createElement)(BotAvatar, { bot, size: 20, badge: false, live: false }) : room2 ? (0, import_react64.createElement)("span", { className: "bt-im-room" }, (0, import_react64.createElement)(ChatsIcon)) : null;
@@ -65083,7 +65105,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
     null,
     (0, import_react64.createElement)(
       "button",
-      { ref: button, type: "button", className: "bt-model-trigger bt-im-target", "aria-haspopup": "menu", "aria-expanded": isOpen, "aria-label": label, disabled, onClick: () => isOpen ? close() : open() },
+      { ref: button, type: "button", className: "bt-model-trigger bt-im-target", "aria-haspopup": "menu", "aria-expanded": isOpen, "aria-label": label, disabled, onClick: toggle },
       shown,
       (0, import_react64.createElement)("span", { className: "bt-model-name" }, bot?.name ?? room2?.name ?? t("Not bound")),
       (0, import_react64.createElement)(Caret)
@@ -65091,23 +65113,46 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
     shownPlace ? (0, import_react_dom13.createPortal)((0, import_react64.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu bt-im-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, role: "menu", "aria-label": label, style: shownPlace, "data-leaving": leaving || void 0 },
-      rooms ? (0, import_react64.createElement)("button", { type: "button", role: "menuitemradio", "aria-checked": !bot && !room2, onClick: () => pick2(null) }, (0, import_react64.createElement)("span", { className: "bt-menu-label" }, t("Not bound")), (0, import_react64.createElement)(Tick2, { on: !bot && !room2 })) : null,
-      rooms ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Bots")) : null,
-      roster.bots.map((entry) => (0, import_react64.createElement)(
-        "button",
-        { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === bot?.id, onClick: () => pick2({ botId: entry.id }) },
-        (0, import_react64.createElement)(BotAvatar, { bot: entry, size: 20, badge: false, live: false }),
-        (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
-        (0, import_react64.createElement)(Tick2, { on: entry.id === bot?.id })
-      )),
-      rooms && roster.rooms.length > 0 ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Group chats")) : null,
-      rooms ? roster.rooms.map((entry) => (0, import_react64.createElement)(
-        "button",
-        { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === room2?.id, onClick: () => pick2({ roomId: entry.id }) },
-        (0, import_react64.createElement)("span", { className: "bt-im-room" }, (0, import_react64.createElement)(ChatsIcon)),
-        (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
-        (0, import_react64.createElement)(Tick2, { on: entry.id === room2?.id })
-      )) : null
+      searchable ? (0, import_react64.createElement)("div", { className: "bt-model-search", role: "presentation" }, (0, import_react64.createElement)("input", {
+        ref: search,
+        type: "search",
+        className: "bt-input bt-model-search-input",
+        "aria-label": t("Search"),
+        placeholder: rooms ? t("Search") : t("Search Bots…"),
+        value: query,
+        autoComplete: "off",
+        spellCheck: false,
+        onChange: (event) => {
+          setQuery(event.target.value);
+          if (list.current) list.current.scrollTop = 0;
+        },
+        onKeyDown: (event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") stepMenuFocus(menu.current, event, event.currentTarget);
+        }
+      })) : null,
+      (0, import_react64.createElement)(
+        "div",
+        { ref: list, className: "bt-model-scroll" },
+        canUnbind ? (0, import_react64.createElement)("button", { type: "button", role: "menuitemradio", "aria-checked": !bot && !room2, onClick: () => pick2(null) }, (0, import_react64.createElement)("span", { className: "bt-menu-label" }, t("Not bound")), (0, import_react64.createElement)(Tick2, { on: !bot && !room2 })) : null,
+        rooms && visibleBots.length > 0 ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Bots")) : null,
+        visibleBots.map((entry) => (0, import_react64.createElement)(
+          "button",
+          { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === bot?.id, onClick: () => pick2({ botId: entry.id }) },
+          (0, import_react64.createElement)(BotAvatar, { bot: entry, size: 20, badge: false, live: false }),
+          (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
+          (0, import_react64.createElement)(Tick2, { on: entry.id === bot?.id })
+        )),
+        visibleRooms.length > 0 ? (0, import_react64.createElement)("div", { className: "bt-model-group", role: "presentation" }, t("Group chats")) : null,
+        visibleRooms.map((entry) => (0, import_react64.createElement)(
+          "button",
+          { key: entry.id, type: "button", role: "menuitemradio", "aria-checked": entry.id === room2?.id, onClick: () => pick2({ roomId: entry.id }) },
+          (0, import_react64.createElement)("span", { className: "bt-im-room" }, (0, import_react64.createElement)(ChatsIcon)),
+          (0, import_react64.createElement)("span", { className: "bt-menu-label" }, entry.name),
+          (0, import_react64.createElement)(Tick2, { on: entry.id === room2?.id })
+        )),
+        !canUnbind && visibleBots.length + visibleRooms.length === 0 ? (0, import_react64.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matches")) : null
+      )
     ), document.body) : null
   );
 }
