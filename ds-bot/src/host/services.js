@@ -14,22 +14,27 @@ export function serviceOf(ctx, name) {
   }
 }
 
-// `ctx.root` is an experimental convenience DSH 0.2.2 exposes on every context.
-// Under Cordis strict inject (DSH 0.2.3+) a plugin context has no inherited `root`,
-// so even reading it — with optional chaining or not — throws
-// `cannot get property "root" without inject` synchronously. Every root lookup in
-// the host must go through here: it yields the root context when DSH provides one
-// and `undefined` when the read is refused, never throwing either way.
+const CORDIS_ROOT = Symbol.for('cordis.root')
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+// In Cordis 4.2 (DSH 0.2.3+), the application root is exposed via the public symbol
+// `Context.root` (`Symbol.for('cordis.root')`), while reading the legacy string property
+// `ctx.root` throws `cannot get property "root" without inject` synchronously.
+// Check the symbol key first (never hits the string-property inject guard), then fall
+// back to guarded `ctx.root` for Cordis <= 4.1 hosts and synthetic test doubles.
 export function rootOf(ctx) {
+  if (ctx === null || typeof ctx !== 'object') return undefined
   try {
-    const root = ctx?.root
+    const symRoot = ctx[CORDIS_ROOT]
+    if (symRoot !== null && typeof symRoot === 'object') return symRoot
+  } catch { /* fall through to legacy string lookup */ }
+  try {
+    const root = ctx.root
     return root !== null && typeof root === 'object' ? root : undefined
   } catch {
     return undefined
   }
 }
-
-const CORDIS_ORIGINAL = Symbol.for('cordis.original')
 
 // Cordis returns a fresh traceable Proxy on every read of a tracked Service,
 // so keying a WeakMap by the raw proxy misses on the next read or plugin reload.

@@ -11,10 +11,14 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { symbols } from '@deepseek-ai/cordis'
 import { createRuntime } from '../index.js'
+import { sessionComplete } from '../src/host/browser/session-model.js'
+import { install as installMessageFeedback } from '../src/host/message-feedback.js'
 import { install as installProviderGate } from '../src/host/provider-gate.js'
 import { install as installSessionPool } from '../src/host/session-pool.js'
 import { rootOf, serviceOf, unwrapService } from '../src/host/services.js'
 import { fakeContext } from './fake-ctx.js'
+
+const CORDIS_ROOT = Symbol.for('cordis.root')
 
 const strictThrow = prop => new Error(`cannot get property "${String(prop)}" without inject`)
 
@@ -73,6 +77,11 @@ test('rootOf returns undefined instead of throwing when ctx.root throws, and the
   assert.equal(rootOf({ root }), root, 'a present root is returned unchanged')
   assert.equal(rootOf({ root: 'root' }), undefined, 'a non-object root is ignored')
   assert.equal(rootOf({ root: null }), undefined)
+  // Cordis 4.2 exposes the application root on `ctx[Symbol.for("cordis.root")]`
+  // (`Context.root`) while throwing on string `ctx.root`: `rootOf` must resolve it.
+  const strictWithSymbolRoot = strictProxyOf({ [CORDIS_ROOT]: root }, { fullStrict: true })
+  assert.throws(() => strictWithSymbolRoot.root, /cannot get property "root" without inject/)
+  assert.equal(rootOf(strictWithSymbolRoot), root, 'Symbol.for("cordis.root") resolves the root even when string ctx.root throws')
   // serviceOf still resolves services through a strict proxy without touching root,
   // and unwrapService recovers the underlying target across fresh Cordis proxies.
   const llm = { listProviders: () => [] }
@@ -429,4 +438,209 @@ test('full createRuntime boots cleanly on a full-strict context that throws on c
   assert.equal(typeof rt.sessionPoolStats, 'function', 'session pool is live')
   assert.doesNotThrow(() => rt.providerGateSnapshot())
   assert.doesNotThrow(() => rt.sessionPoolStats())
+})
+
+test('strict Cordis 4.2 hot reload: Context.root binds created and resumed Agents to the application root so fiber disposal keeps turns alive', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'ds-bot-strict-reload-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }))
+
+  const agentMap = new Map()
+  const ownerLog = []
+  const rootDisposers = []
+  const makeAgentsForCaller = (callerLabel, callerDisposers) => {
+    const bindHandle = (sessionId, agent) => {
+      let disposed = false
+      const handle = {
+        agent,
+        dispose: async () => {
+          if (disposed) return
+          disposed = true
+          agent.status = 'disposed'
+          agentMap.delete(sessionId)
+        },
+      }
+      // Mirror Cordis traceable ownership: disposing the caller fiber tears down every
+      // Agent created or resumed through that caller's `agents` lookup.
+      callerDisposers.push(() => handle.dispose())
+      agentMap.set(sessionId, agent)
+      return handle
+    }
+    return {
+      list: () => [...agentMap.values()],
+      get: id => agentMap.get(id),
+      requireFactory: () => {},
+      create: async ({ sessionId, meta }) => {
+        ownerLog.push({ op: 'create', sessionId, owner: callerLabel })
+        const agent = {
+          id: sessionId,
+          session: { id: sessionId, header: { id: sessionId, cwd: meta?.cwd ?? cwd, createdAt: 1 } },
+          status: 'idle',
+          inbox: { nextStep: [], nextTurn: [] },
+          async whenIdle() {},
+        }
+        return bindHandle(sessionId, agent)
+      },
+      resume: async ({ resumeSessionId }) => {
+        ownerLog.push({ op: 'resume', sessionId: resumeSessionId, owner: callerLabel })
+        const agent = {
+          id: resumeSessionId,
+          session: { id: resumeSessionId, header: { id: resumeSessionId, cwd, createdAt: 1 } },
+          status: 'running',
+          inbox: { nextStep: [], nextTurn: [] },
+          async whenIdle() {},
+        }
+        return bindHandle(resumeSessionId, agent)
+      },
+    }
+  }
+
+  const rootAgents = makeAgentsForCaller('app-root', rootDisposers)
+  const controllerTarget = {
+    resolveAgent: async sessionId => ({ agent: agentMap.get(sessionId) }),
+    create: async () => { throw new Error('should use managed session creation') },
+    fork: async () => ({ sessionId: 'f1' }),
+    prompt: async () => {},
+    selectModel: async () => {},
+    updateQueue: async () => {},
+    rename: async () => {},
+    async *follow() {},
+    listState: { summaryFor: session => ({ sessionId: session?.id, running: false }) },
+  }
+  const sharedServices = {
+    sessionController: controllerTarget,
+    sessions: { flush: async () => true, messageProjections: [], get: () => undefined, list: () => [] },
+    sessionQuery: {
+      observeSession: async sessionId => ({
+        header: { id: sessionId, cwd, createdAt: 1 },
+        projections: { values: {} },
+      }),
+    },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'm1' }) },
+    workspaceRegistry: { archivedSessionIds: [], get: () => undefined, list: () => [] },
+  }
+  // Application root context: string `root` still throws under Cordis 4.2, while
+  // `get('agents')` returns the root-owned registry.
+  const appRoot = strictProxyOf({
+    get: name => (name === 'agents' ? traceableProxyOf(rootAgents) : sharedServices[name]),
+    on: () => () => {},
+    emit: () => {},
+  }, { injected: ['get', 'on', 'emit'], fullStrict: true })
+
+  const mountStrictPlugin = (label) => {
+    const fiberDisposers = []
+    const fiberAgents = makeAgentsForCaller(label, fiberDisposers)
+    const target = {
+      [CORDIS_ROOT]: appRoot,
+      get sessionController() { return traceableProxyOf(controllerTarget) },
+      workspaceRegistry: sharedServices.workspaceRegistry,
+      on: () => () => {},
+      once: () => () => {},
+      emit: () => {},
+      effect: (fn) => {
+        const dispose = fn()
+        if (typeof dispose === 'function') fiberDisposers.push(dispose)
+      },
+      waterfall: async (_n, _p, next) => (typeof next === 'function' ? next() : undefined),
+      serial: async () => {},
+      parallel: async () => {},
+      fiber: { uid: 1, state: 1 },
+      get: (name) => {
+        if (name === 'agents') return traceableProxyOf(fiberAgents)
+        if (name === 'sessionController') return traceableProxyOf(controllerTarget)
+        return sharedServices[name]
+      },
+    }
+    const ctx = strictProxyOf(target, {
+      injected: ['sessionController', 'sessions', 'workspaceRegistry', 'on', 'once', 'emit', 'effect', 'waterfall', 'serial', 'parallel', 'fiber', 'get'],
+      fullStrict: true,
+    })
+    assert.throws(() => ctx.root, /cannot get property "root" without inject/, 'string ctx.root still throws under Cordis 4.2')
+    const rt = {
+      ctx,
+      state: { bots: {}, rooms: {}, switching: {} },
+      chatOwners: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      pastOwners: new Map(),
+      config: { idleUnloadMs: 60_000, sessionIdleSweepMs: 60_000 },
+      warn: () => {},
+    }
+    installSessionPool(rt)
+    return {
+      rt,
+      disposeFiber: async () => {
+        target.fiber.uid = null
+        for (const dispose of fiberDisposers.splice(0).reverse()) await dispose()
+      },
+    }
+  }
+
+  t.after(async () => {
+    for (const dispose of rootDisposers.splice(0).reverse()) await dispose()
+  })
+
+  const plugin1 = mountStrictPlugin('plugin-fiber-1')
+  const created = await plugin1.rt.createManagedSession({ cwd })
+  const resumedAgent = await plugin1.rt.resolveAgent('sess-resumed')
+  assert.equal(resumedAgent.status, 'running')
+  assert.deepEqual(
+    ownerLog.map(entry => [entry.op, entry.owner]),
+    [['create', 'app-root'], ['resume', 'app-root']],
+    'both create and resume must resolve agents through app-root, never the plugin fiber',
+  )
+
+  // Hot reload: dispose plugin fiber 1 while `sess-resumed` has a running turn.
+  await plugin1.disposeFiber()
+  assert.equal(agentMap.get(created.sessionId)?.status, 'idle', 'created Agent survived plugin fiber disposal')
+  assert.equal(agentMap.get('sess-resumed')?.status, 'running', 'running resumed Agent survived plugin fiber disposal without aborting its turn')
+
+  // Complete the turn after plugin 1 is gone, then mount replacement plugin 2.
+  resumedAgent.status = 'idle'
+  const plugin2 = mountStrictPlugin('plugin-fiber-2')
+  t.after(async () => { await plugin2.disposeFiber() })
+  const ownedIds = plugin2.rt.sessionPoolStats().ownedIds
+  assert.ok(ownedIds.includes(created.sessionId), 'replacement runtime adopted the created handle')
+  assert.ok(ownedIds.includes('sess-resumed'), 'replacement runtime adopted the resumed handle')
+})
+
+test('optional DSH services (messageFeedback, attachments) do not throw when absent on a full-strict Cordis context', async () => {
+  const ctx = strictProxyOf({
+    get: () => undefined,
+  }, { injected: ['get'], fullStrict: true })
+  assert.throws(() => ctx.messageFeedback, /cannot get property "messageFeedback" without inject/)
+  assert.throws(() => ctx.attachments, /cannot get property "attachments" without inject/)
+
+  const rt = {
+    ctx,
+    load: async () => {},
+    readOnly: () => undefined,
+    assembleLlm: async () => ({
+      finish: { kind: 'stop' },
+      blocks: () => [{ type: 'text', text: 'ok' }],
+    }),
+  }
+  installMessageFeedback(rt)
+  const listed = await rt.feedbackEndpoint('list', { sessionId: 'classic-1' })
+  assert.deepEqual(listed, { available: false, items: [] }, 'missing messageFeedback returns unavailable instead of throwing')
+
+  const exec = {
+    callId: 'c1',
+    signal: new AbortController().signal,
+    agent: {
+      session: {
+        id: 'sess-browser',
+        requestHeader: () => ({ config: { provider: 'mock', model: 'm1' } }),
+      },
+    },
+  }
+  const complete = sessionComplete(ctx, exec, rt)
+  const result = await complete({
+    messages: [{
+      role: 'user',
+      content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }],
+    }],
+    tools: [],
+  })
+  assert.equal(result.choices[0].message.content, 'ok')
+  assert.equal(result.vision, 'rejected', 'missing attachments degrades cleanly instead of throwing on ctx.attachments')
 })

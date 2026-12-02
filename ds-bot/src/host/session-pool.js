@@ -176,12 +176,12 @@ export function install(rt) {
     ? config.sessionIdleSweepMs
     : SESSION_IDLE_SWEEP_MS
 
-  const service = (name) => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
-  // Bind Agent ownership through the application root when available so in-place
-  // plugin hot reloads do not abort running Bot turns; explicit `handle.dispose()`
-  // still unfollows the shared registry cleanly on idle/archive unload. Under
-  // Cordis strict inject there is no readable `ctx.root`, but `ctx.get` bypasses
-  // the inject requirement, so `serviceOf` still reaches the shared `agents`.
+  const service = name => serviceOf(ctx, name)
+  // Bind Agent ownership through the application root so in-place plugin hot reloads
+  // do not abort running Bot turns; explicit `handle.dispose()` still unfollows the
+  // shared registry cleanly on idle/archive unload. `rootOf(ctx)` resolves Cordis
+  // 4.2+'s `Context.root` (`Symbol.for('cordis.root')`) and older hosts' `ctx.root`
+  // without triggering strict string-property inject guards.
   const ownerAgents = () => {
     const root = rootOf(ctx) ?? ctx
     return serviceOf(root, 'agents')
