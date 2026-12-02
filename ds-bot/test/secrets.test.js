@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -415,6 +415,33 @@ test('a rejected secret delivery is retried only on the original group work', as
   assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, true)
   assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work.workId]])
   assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 0)
+})
+
+for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} retries a failed vault write before resuming group work`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'GROUP_TEST_KEY'
+  const value = fresh()
+  const path = join(bench.home, 'secrets.json')
+  const allow = endpoint === 'secret-allow'
+  if (allow) {
+    assert.equal((await bench.call('secret-set', { name, value, scope: ['m1'] })).ok, true)
+    renameSync(path, `${path}.backup`)
+  }
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  mkdirSync(path)
+  const answer = () => bench.call(endpoint, { requestId: request.id, value, scope: 'bot' })
+  assert.equal((await answer()).ok, false)
+  assert.equal((await answer()).ok, false)
+  assert.deepEqual(bench.delivered, [])
+  assert.equal(rt.canUseSecret(name, 'b2'), false)
+  rmSync(path, { recursive: true })
+  if (allow) renameSync(`${path}.backup`, path)
+  assert.equal((await answer()).ok, true)
+  const [entry] = JSON.parse(readFileSync(path, 'utf8')).secrets
+  assert.equal(entry.scope.includes('b2'), true)
+  assert.deepEqual(bench.delivered.map(note => note.sessionId), ['g-b2'])
 })
 
 test('a persistently rejected private answer stays available for retry', async (t) => {

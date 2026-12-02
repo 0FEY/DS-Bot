@@ -964,9 +964,19 @@ export function install(rt) {
     }
   }
 
-  async function commit(notes) {
+  async function commit(name, previous, onPersisted) {
+    try {
+      await persist()
+    } catch (error) {
+      if (previous === undefined) secrets.delete(name)
+      else secrets.set(name, previous)
+      changed()
+      throw error
+    }
     changed()
-    await persist()
+    const notes = []
+    const except = onPersisted?.(notes)
+    reconcile(name, notes, except)
     await rt.save({ required: notes.some(([, , request]) => request?.roomId !== undefined) })
     for (const [botId, text, request, status] of notes) await tell(botId, text, request, status)
   }
@@ -1251,7 +1261,6 @@ export function install(rt) {
     // From a card (requestId) or from the settings page (name).
     async 'secret-set'(body) {
       const now = Date.now()
-      const notes = []
       const hasRefInput = typeof body.reference === 'string' && body.reference.trim() !== ''
       if (body.requestId !== undefined) {
         const { botId, request } = pendingRequest(body.requestId)
@@ -1327,11 +1336,12 @@ export function install(rt) {
             invalidateRefIfUnused(existing.providerId, existing.reference)
           }
         }
-        settle(botId, request, 'saved')
-        if (request.roomId !== undefined) request.answerPending = true
-        notes.push([botId, savedNote(request.name, `The user saved ${request.name} for ${scopeText(scope)}.`), request, 'saved'])
-        reconcile(request.name, notes, request)
-        await commit(notes)
+        await commit(request.name, existing, (notes) => {
+          settle(botId, request, 'saved')
+          if (request.roomId !== undefined) request.answerPending = true
+          notes.push([botId, savedNote(request.name, `The user saved ${request.name} for ${scopeText(scope)}.`), request, 'saved'])
+          return request
+        })
         return secretView(secrets.get(request.name))
       }
       const name = normalizeName(body.name)
@@ -1375,8 +1385,7 @@ export function install(rt) {
           invalidateRefIfUnused(existing.providerId, existing.reference)
         }
       }
-      reconcile(name, notes)
-      await commit(notes)
+      await commit(name, existing)
       return secretView(secrets.get(name))
     },
     async 'secret-refresh-external'(body) {
@@ -1390,15 +1399,17 @@ export function install(rt) {
     async 'secret-allow'(body) {
       const { botId, request } = pendingRequest(body.requestId)
       if ((request.delivery ?? 'vault') !== 'vault') throw new Error('This request cannot be answered with an existing key')
-      const secret = secrets.get(request.name)
-      if (secret === undefined) throw new Error(`${request.name} is not saved yet`)
-      if (!canUse(secret, botId)) secret.scope = [...new Set([...secret.scope, botId])]
-      secret.updatedAt = Date.now()
-      settle(botId, request, 'allowed')
-      if (request.roomId !== undefined) request.answerPending = true
-      const notes = [[botId, savedNote(request.name, `The user let you use ${request.name}.`), request, 'allowed']]
-      reconcile(request.name, notes, request)
-      await commit(notes)
+      const existing = secrets.get(request.name)
+      if (existing === undefined) throw new Error(`${request.name} is not saved yet`)
+      const scope = canUse(existing, botId) ? existing.scope : [...new Set([...existing.scope, botId])]
+      const secret = { ...existing, scope, updatedAt: Date.now() }
+      secrets.set(request.name, secret)
+      await commit(request.name, existing, (notes) => {
+        settle(botId, request, 'allowed')
+        if (request.roomId !== undefined) request.answerPending = true
+        notes.push([botId, savedNote(request.name, `The user let you use ${request.name}.`), request, 'allowed'])
+        return request
+      })
       return secretView(secret)
     },
     async 'secret-cancel'(body) {
@@ -1410,14 +1421,14 @@ export function install(rt) {
       return true
     },
     async 'secret-update'(body) {
-      const secret = secrets.get(normalizeName(body.name))
-      if (secret === undefined) throw new Error('No such key')
+      const name = normalizeName(body.name)
+      const existing = secrets.get(name)
+      if (existing === undefined) throw new Error('No such key')
+      const secret = { ...existing, updatedAt: Date.now() }
       if (body.scope !== undefined) secret.scope = cleanScope(body.scope)
       if (typeof body.purpose === 'string') secret.purpose = body.purpose.trim().slice(0, 300)
-      secret.updatedAt = Date.now()
-      const notes = []
-      reconcile(secret.name, notes)
-      await commit(notes)
+      secrets.set(name, secret)
+      await commit(name, existing)
       return secretView(secret)
     },
     async 'secret-delete'(body) {
@@ -1431,9 +1442,7 @@ export function install(rt) {
       if (existing.kind === 'external') {
         invalidateRefIfUnused(existing.providerId, existing.reference)
       }
-      const notes = []
-      reconcile(name, notes)
-      await commit(notes)
+      await commit(name, existing)
       return true
     },
   }
