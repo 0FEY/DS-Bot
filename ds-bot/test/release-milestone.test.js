@@ -1025,6 +1025,73 @@ describe('release milestone gate', () => {
     )
     assert.ok(state.revertedShas.has(fixSha.toLowerCase()))
   })
+
+  it('collectGitRangeState strips inner-quoted revert subjects and Markdown blockquotes without leaking Fixes', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-quoted-revert-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const g = (args) => {
+      const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Commit 1: original subject contains unescaped double quotes before Fixes #201.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: handle "Ready" label (Fixes #201)'])
+    const fix201Sha = g(['rev-parse', 'HEAD'])
+
+    // Standard revert of Commit 1 + Markdown blockquote quoting the original PR text.
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: handle "Ready" label (Fixes #201)"',
+      '-m', `This reverts commit ${fix201Sha}.\n\n> Original PR:\n> Fixes #201\n> Revert "fix: handle "Ready" label (Fixes #201)"`,
+    ])
+
+    // Commit 2: original subject has inner double quotes, and edited revert appends a quoted reason + Fixes #204.
+    writeFileSync(join(dir, 'file.txt'), 'fix-203\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: quote "Draft" state (Fixes #203)'])
+    const fix203Sha = g(['rev-parse', 'HEAD'])
+
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: quote "Draft" state (Fixes #203)" due to "flaky" CI (Fixes #204)',
+      '-m', `This reverts commit ${fix203Sha}.`,
+    ])
+
+    // Commit 3: external revert (target not in range) with inner double quotes in subject (tests fallback path).
+    writeFileSync(join(dir, 'file.txt'), 'ext\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: external "Beta" flag (Fixes #205)" (#999)',
+      '-m', 'This reverts commit deadbeef1234567890deadbeef1234567890dead.',
+    ])
+
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: dir })
+    assert.deepEqual(
+      [...state.closingIssues],
+      [204],
+      'reverted inner-quoted Fixes (#201, #203, #205) and > blockquote Fixes must be stripped while trailing Fixes #204 is preserved',
+    )
+    assert.ok(state.revertedShas.has(fix201Sha.toLowerCase()))
+    assert.ok(state.revertedShas.has(fix203Sha.toLowerCase()))
+  })
 })
 
 describe('Windows test shard runner', () => {

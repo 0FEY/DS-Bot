@@ -121,14 +121,16 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
 const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
 const REVERT_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
 const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/iu
+const BLOCKQUOTE_LINE_RE = /^\s*>/u
 
 /**
  * Strip the leading quoted original-subject span from a Git-generated `Revert "..."` /
- * `Reapply "..."` subject line (including nested reverts, bulleted squash lines, and
- * edited subjects with trailing explanations), while preserving any author-written text
- * outside the quoted span (e.g. a trailing `Fixes #N` explanation or commit body).
+ * `Reapply "..."` subject line (including nested reverts, subjects containing unescaped
+ * literal double quotes, bulleted squash lines, and edited subjects with trailing
+ * explanations), while preserving any author-written text outside the quoted span
+ * (e.g. a trailing `Fixes #N` explanation or commit body).
  */
-function stripRevertSubjectSpan(line) {
+function stripRevertSubjectSpan(line, targetSubjects = []) {
   let cursor = line.replace(/^\s*(?:[-*]\s+)?/u, '')
   let openQuotes = 0
   while (true) {
@@ -138,18 +140,37 @@ function stripRevertSubjectSpan(line) {
     openQuotes += 1
   }
   if (openQuotes === 0) return line
-  let i = 0
-  while (i < cursor.length && openQuotes > 0) {
-    if (cursor[i] === '\\' && i + 1 < cursor.length) {
-      i += 2
-      continue
+
+  // 1. When we know the reverted commit's exact original subject from git history,
+  // match and consume it literally so unescaped inner double quotes (e.g. `fix: handle
+  // "Ready" label (Fixes #201)`) never truncate the quoted span early, even if the
+  // author also wrote quotes in a trailing explanation.
+  if (targetSubjects.length > 0) {
+    const sorted = [...targetSubjects].filter(Boolean).sort((a, b) => b.length - a.length)
+    for (const subject of sorted) {
+      let strippedSubject = subject
+      let remainingQuotes = openQuotes
+      while (remainingQuotes > 1) {
+        const inner = REVERT_PREFIX_RE.exec(strippedSubject)
+        if (!inner) break
+        strippedSubject = strippedSubject.slice(inner[0].length)
+        remainingQuotes -= 1
+      }
+      const closing = '"'.repeat(remainingQuotes)
+      if (cursor.startsWith(strippedSubject + closing)) {
+        const remainder = cursor.slice(strippedSubject.length + closing.length)
+        if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return ''
+        return remainder
+      }
     }
-    if (cursor[i] === '"') {
-      openQuotes -= 1
-    }
-    i += 1
   }
-  const remainder = cursor.slice(i)
+
+  // 2. Fallback when the target commit is not in the local git range (e.g. PR titles/bodies
+  // inspected via the timeline API): locate the rightmost closing quote on the line so
+  // unescaped inner double quotes inside the original subject cannot leak reverted keywords.
+  const lastQuote = cursor.lastIndexOf('"')
+  if (lastQuote === -1) return ''
+  const remainder = cursor.slice(lastQuote + 1)
   if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return ''
   return remainder
 }
@@ -157,15 +178,16 @@ function stripRevertSubjectSpan(line) {
 /**
  * Strip auto-generated `Revert "<original subject>"` / `Reapply "<original subject>"` spans
  * (including edited subjects with trailing explanations, GitHub squash PR suffixes ` (#N)`,
- * bulleted squash lists, and merge-commit PR title lines) and `This reverts commit <sha>.`
- * lines so quoted original subjects never leak reverted closing keywords while author-written
- * `Fixes #N` outside the quoted span or in commit bodies still count.
+ * bulleted squash lists, and merge-commit PR title lines), `This reverts commit <sha>.`
+ * lines, and Markdown `>` blockquote lines so quoted original subjects or PR descriptions
+ * never leak reverted closing keywords while author-written `Fixes #N` outside the quoted
+ * span or in commit bodies still count.
  */
-function stripRevertBoilerplate(body) {
+function stripRevertBoilerplate(body, targetSubjects = []) {
   return body
     .split(/\r?\n/u)
-    .filter((line) => !THIS_REVERTS_LINE_RE.test(line))
-    .map((line) => stripRevertSubjectSpan(line))
+    .filter((line) => !THIS_REVERTS_LINE_RE.test(line) && !BLOCKQUOTE_LINE_RE.test(line))
+    .map((line) => stripRevertSubjectSpan(line, targetSubjects))
     .filter((line) => line.trim() !== '')
     .join('\n')
 }
@@ -248,6 +270,7 @@ export function collectGitRangeState({
     }
     const entry = {
       sha,
+      subject: body.split(/\r?\n/u, 1)[0] || '',
       body,
       revertedTargets,
       active: true,
@@ -266,9 +289,14 @@ export function collectGitRangeState({
       revertedShas.add(c.sha)
     } else {
       // Strip auto-quoted Revert/Reapply subject lines (including GitHub squash/merge
-      // revert PR titles) and `This reverts commit` trailers unconditionally while keeping
-      // author-written closing keywords in commit bodies intact.
-      const text = stripRevertBoilerplate(c.body)
+      // revert PR titles), `This reverts commit` trailers, and Markdown quote lines
+      // while keeping author-written closing keywords in commit bodies intact.
+      const targetSubjects = []
+      for (const refSha of c.revertedTargets) {
+        const target = findCommit(refSha)
+        if (target?.subject) targetSubjects.push(target.subject)
+      }
+      const text = stripRevertBoilerplate(c.body, targetSubjects)
       for (const num of extractClosingIssueNumbers(text, repo)) {
         closingIssues.add(num)
       }
