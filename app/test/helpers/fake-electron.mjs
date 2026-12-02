@@ -216,13 +216,25 @@ class FakeApp extends EventEmitter {
     this.exit = (code) => { state.exits.push(code); this.emit('exit', code) }
     this.quit = () => {
       state.quits += 1
-      let prevented = false
-      this.emit('before-quit', { preventDefault: () => { prevented = true } })
-      state.quitPrevented = prevented
-      if (prevented) return
-      this.emit('will-quit')
+      const beforeQuitEvent = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      }
+      this.emit('before-quit', beforeQuitEvent)
+      state.quitPrevented = beforeQuitEvent.defaultPrevented
+      if (beforeQuitEvent.defaultPrevented) return
+      const willQuitEvent = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      }
+      this.emit('will-quit', willQuitEvent)
+      if (willQuitEvent.defaultPrevented) {
+        state.quitPrevented = true
+        return
+      }
       // The windows go with the app, and their timers with them.
       for (const win of state.windows) if (!win.destroyed) win.destroy()
+      this.emit('quit', { defaultPrevented: false, preventDefault() {} }, 0)
     }
     this.show = () => { state.appShown = (state.appShown ?? 0) + 1 }
     this.hide = () => { state.appHidden = (state.appHidden ?? 0) + 1 }

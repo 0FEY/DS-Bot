@@ -420,6 +420,7 @@ export function openCoordinationDb({
   now = Date.now,
   idGenerator = randomUUID,
   onWarn,
+  onWorkSettled,
 } = {}) {
   const dbPath = explicitPath ?? (home ? join(home, 'coordination.sqlite') : undefined)
   if (!dbPath) {
@@ -840,7 +841,7 @@ export function openCoordinationDb({
     `),
     cancelStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ?'),
     cancelOtherStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ? AND target_work_id <> ?'),
-    cancelWaitingWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status = 'waiting')"),
+    cancelActiveWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))"),
     openWorkWaitTargets: db.prepare(
       "SELECT target_work_id, kind FROM waits WHERE work_id = ? AND status = 'open' AND target_work_id IS NOT NULL",
     ),
@@ -903,22 +904,43 @@ export function openCoordinationDb({
     ),
   }
 
+  const workSettledListeners = new Set()
+  if (typeof onWorkSettled === 'function') workSettledListeners.add(onWorkSettled)
+  let txSettledEvents = []
+  const flushSettledEvents = (events) => {
+    for (const ev of events) {
+      for (const listener of workSettledListeners) {
+        try {
+          listener(ev)
+        } catch (error) {
+          onWarn?.('ds-bot: coordination work settled listener failed: %s', error?.message ?? error)
+        }
+      }
+    }
+  }
+
   function transaction(fn) {
     ensureWritable()
     if (txDepth === 0) {
       db.exec('BEGIN IMMEDIATE')
       txDepth = 1
+      txSettledEvents = []
       try {
         const result = fn()
         db.exec('COMMIT')
         txDepth = 0
+        const committed = txSettledEvents
+        txSettledEvents = []
+        if (committed.length > 0) flushSettledEvents(committed)
         return result
       } catch (error) {
+        txSettledEvents = []
         try { db.exec('ROLLBACK') } finally { txDepth = 0 }
         throw error
       }
     }
     const sp = `sp_${txDepth}`
+    const settledMark = txSettledEvents.length
     db.exec(`SAVEPOINT ${sp}`)
     txDepth += 1
     try {
@@ -927,6 +949,7 @@ export function openCoordinationDb({
       txDepth -= 1
       return result
     } catch (error) {
+      txSettledEvents.length = settledMark
       try {
         db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
         db.exec(`RELEASE SAVEPOINT ${sp}`)
@@ -947,13 +970,16 @@ export function openCoordinationDb({
     && (workRow.origin_kind === 'group' || workRow.origin_kind === 'group_report')
 
   // Group-relay works (`groups.js`) manage paused children via user Continue / room messages,
-  // so they count every open required wait; non-group works (`foreground` / `task`) exclude
-  // held/dead call children so a paused or needs_verification wait never starves sibling results.
-  const blockingRequiredWaitsFor = workRow => (
-    isGroupRelayWork(workRow)
-      ? stmt.countOpenRequiredWaits.get(workRow.work_id).n
-      : stmt.countBlockingRequiredWaits.get(workRow.work_id).n
-  )
+  // so they count every open required wait; foreground chats NEVER block incoming results or
+  // answers behind required waits (`call`, `ask`, `approval`, `user_question`, `secret`) —
+  // active live turns/approvals are gated at session dispatch by `dsh-adapter.js` (#2808);
+  // other non-group works exclude held/dead call children so a paused or needs_verification
+  // wait never starves sibling results.
+  const blockingRequiredWaitsFor = workRow => {
+    if (isGroupRelayWork(workRow)) return stmt.countOpenRequiredWaits.get(workRow.work_id).n
+    if (workRow?.kind === 'foreground') return 0
+    return stmt.countBlockingRequiredWaits.get(workRow.work_id).n
+  }
 
   function detectWaitCycle(workId, targetWorkId, { kinds = ['call'] } = {}) {
     ensureOpen()
@@ -1157,19 +1183,48 @@ export function openCoordinationDb({
     })
   }
 
-  function rebindSession(workId, sessionId, { executionKind, workspaceDir } = {}) {
+  function clearPendingSessionBindMeta(existing, ts) {
+    if (!existing?.meta_json) return
+    const meta = fromJson(existing.meta_json)
+    if (!meta || meta.pendingSessionBind !== true) return
+    const next = { ...meta }
+    delete next.pendingSessionBind
+    db.prepare('UPDATE works SET meta_json = ?, updated_at = ? WHERE work_id = ?')
+      .run(Object.keys(next).length > 0 ? toJson(next) : null, ts, existing.work_id)
+  }
+
+  function rebindSession(workId, sessionId, { executionKind, workspaceDir, enqueue = false, clearPendingBind = enqueue, reason = 'session_bound' } = {}) {
     nonEmptyString(workId, 'workId')
     if (executionKind !== undefined) oneOf(executionKind, EXECUTION_KINDS, 'executionKind')
     return transaction(() => {
       const existing = stmt.getWork.get(workId)
       if (!existing) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
+      const ts = now()
       stmt.rebindSession.run(
         toSql(sessionId),
         toSql(executionKind),
         toSql(workspaceDir !== undefined ? canonicalizeWorkspaceDir(workspaceDir) : undefined),
-        now(),
+        ts,
         workId,
       )
+      if (clearPendingBind) {
+        clearPendingSessionBindMeta(existing, ts)
+      }
+      if (enqueue && (existing.status === 'idle' || existing.status === 'waiting')) {
+        db.prepare(`
+          UPDATE works
+          SET status = 'queued',
+              claim_token = NULL,
+              claim_owner = NULL,
+              claimed_at = NULL,
+              active_delivery_key = NULL,
+              active_turn = NULL,
+              updated_at = ?
+          WHERE work_id = ?
+        `).run(ts, workId)
+        const refreshed = stmt.getWork.get(workId)
+        enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, reason, ts)
+      }
       return mapWork(stmt.getWork.get(workId))
     })
   }
@@ -2591,16 +2646,26 @@ export function openCoordinationDb({
         settledCalls.push(mapCall(stmt.getCall.get(call.call_id)))
       }
 
-      return {
+      const settledWork = mapWork(stmt.getWork.get(workId))
+      const settledResult = {
         settled: true,
         alreadyTerminal: false,
         conflict: false,
-        work: mapWork(stmt.getWork.get(workId)),
+        work: settledWork,
         settledCalls,
         wokenParents,
         satisfiedParents,
         wokenAskers,
       }
+      txSettledEvents.push({
+        outcome,
+        ...settledResult,
+        ...(summary !== undefined ? { summary } : {}),
+        ...(error !== undefined ? { error } : {}),
+        notifyParents,
+        ...(suppressParentBotId !== undefined ? { suppressParentBotId } : {}),
+      })
+      return settledResult
     })
   }
 
@@ -2732,7 +2797,7 @@ export function openCoordinationDb({
         stmt.cancelStaleRequiredCallWaits.run(ts, ts, target.work_id)
         const openReqWaits = stmt.countOpenRequiredWaits.get(target.work_id).n
         const shouldQueue = openReqWaits === 0
-          || (blockingRequiredWaitsFor(target) === 0
+          || ((target.kind === 'foreground' || blockingRequiredWaitsFor(target) === 0)
             && stmt.hasUnreadWakingAfter.get(target.work_id, 0) !== undefined)
         if (shouldQueue) {
           markQueued.run(ts, target.work_id)
@@ -2865,6 +2930,7 @@ export function openCoordinationDb({
         return { requeued: false, reason: 'work_terminal', work: mapWork(work) }
       }
       const ts = now()
+      clearPendingSessionBindMeta(work, ts)
       db.prepare(`
         UPDATE works
         SET status = 'queued',
@@ -2941,77 +3007,109 @@ export function openCoordinationDb({
   // the repair for every starved waiter it finds instead of trusting that earlier repairs
   // always committed. One transaction covers the whole sweep, so the database is either
   // fully healed or untouched.
-  function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep' } = {}) {
+  function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep', includeStrandedIdleChildren = true, busySessionIds } = {}) {
+    const busySessions = busySessionIds instanceof Set
+      ? busySessionIds
+      : (Array.isArray(busySessionIds) && busySessionIds.length > 0 ? new Set(busySessionIds) : undefined)
+    const pendingBindClause = includeStrandedIdleChildren
+      ? ''
+      : "AND COALESCE(json_extract(w.meta_json, '$.pendingSessionBind'), 0) <> 1"
     return transaction(() => {
       const ts = now()
-      stmt.cancelWaitingWorksStaleRequiredCallWaits.run(ts, ts)
-      stmt.archiveOrphanedOpenCalls.run(ts, ts)
+      const cancelledWaits = stmt.cancelActiveWorksStaleRequiredCallWaits.run(ts, ts).changes
+      const archivedCalls = stmt.archiveOrphanedOpenCalls.run(ts, ts).changes
 
-      // Settle delegated non-group child works that already ran/consumed input yet fell
-      // stranded in `idle` with zero open waits, zero unread waking inbox items, no active
-      // delivery key, and no ready token. Never touch subagent rows (`meta.child`) or
-      // never-dispatched manual `openWork` tracking rows.
-      const strandedChildren = db.prepare(`
-        SELECT w.* FROM works w
-        WHERE w.status = 'idle'
-          AND w.kind <> 'foreground'
-          AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
-          AND w.api_run_id IS NULL
-          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
-          AND (w.last_consumed_seq > 0 OR w.delivery_attempt > 0)
-          AND w.active_delivery_key IS NULL
-          AND (w.meta_json IS NULL OR json_extract(w.meta_json, '$.child') IS NULL)
-          AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
-          AND NOT EXISTS (SELECT 1 FROM waits wt WHERE wt.work_id = w.work_id AND wt.status = 'open')
-          AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.work_id = w.work_id AND i.read_at IS NULL AND i.kind <> 'note')
-          AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
-      `).all()
-      for (const child of strandedChildren) {
-        settleWork({
-          workId: child.work_id,
-          outcome: 'stopped',
-          force: true,
-          summary: 'Work was stranded idle with no pending input.',
-          error: { code: 'coordination/abandoned_idle_child', message: 'Child work was stranded idle after restart with no pending work' },
-        })
+      const results = []
+      if (includeStrandedIdleChildren) {
+        // Clear any leftover `pendingSessionBind` reservations from a crashed process on boot.
+        const stalePendingBinds = db.prepare(`
+          SELECT w.* FROM works w
+          WHERE w.status NOT IN ('done', 'failed', 'stopped')
+            AND json_extract(w.meta_json, '$.pendingSessionBind') = 1
+        `).all()
+        for (const row of stalePendingBinds) {
+          clearPendingSessionBindMeta(row, ts)
+        }
+
+        // Settle delegated non-group child works that already ran/consumed input yet fell
+        // stranded in `idle` with zero open waits, zero unread waking inbox items, no active
+        // delivery key, and no ready token. Never touch subagent rows (`meta.child`) or
+        // never-dispatched manual `openWork` tracking rows.
+        const strandedChildren = db.prepare(`
+          SELECT w.* FROM works w
+          WHERE w.status = 'idle'
+            AND w.kind <> 'foreground'
+            AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+            AND w.api_run_id IS NULL
+            AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+            AND (w.last_consumed_seq > 0 OR w.delivery_attempt > 0)
+            AND w.active_delivery_key IS NULL
+            AND (w.meta_json IS NULL OR json_extract(w.meta_json, '$.child') IS NULL)
+            AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
+            AND NOT EXISTS (SELECT 1 FROM waits wt WHERE wt.work_id = w.work_id AND wt.status = 'open')
+            AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.work_id = w.work_id AND i.read_at IS NULL AND i.kind <> 'note')
+            AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
+        `).all()
+        for (const child of strandedChildren) {
+          settleWork({
+            workId: child.work_id,
+            outcome: 'stopped',
+            force: true,
+            summary: 'Work was stranded idle with no pending input.',
+            error: { code: 'coordination/abandoned_idle_child', message: 'Child work was stranded idle after restart with no pending work' },
+          })
+          results.push({ workId: child.work_id, action: 'settled_stranded_child', reason })
+        }
       }
 
       // Restore missing `ready` rows for non-group scheduler works marked `queued`.
-      // Exclude `/v1` API tracking rows (`api_run_id IS NOT NULL`) and `request_dedup` rows,
-      // which are reconciled by their own subsystems rather than the generic scheduler.
+      // Exclude `/v1` API tracking rows (`api_run_id IS NOT NULL`), `request_dedup` rows,
+      // and live works awaiting async session binding (`pendingSessionBind`).
       const missingReady = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status = 'queued'
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
           AND w.api_run_id IS NULL
           AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          ${pendingBindClause}
           AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
       `).all()
       for (const work of missingReady) {
         enqueueReadyInternal(work, work.kind === 'foreground' ? 'foreground' : work.priority, reason, ts)
+        results.push({ workId: work.work_id, action: 'restored_ready', reason })
       }
 
+      // Unstarve non-group scheduler works left in `waiting` with zero open required waits,
+      // skipping works whose session currently has active DSH background jobs, subagents, or
+      // approvals (`busySessionIds`) so live runtime reconciliation never spins them.
       const starved = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status = 'waiting'
+          AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
+          AND w.api_run_id IS NULL
+          AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          ${pendingBindClause}
           AND NOT EXISTS (SELECT 1 FROM waits WHERE waits.work_id = w.work_id AND waits.status = 'open' AND waits.required = 1)
       `).all()
-      const results = []
       for (const work of starved) {
+        if (busySessions !== undefined && work.session_id && busySessions.has(work.session_id)) continue
         results.push({ workId: work.work_id, ...unstarveWaitingWorkInternal(work, { reason, ts }) })
       }
 
       // Also wake any non-group `idle`/`waiting` scheduler work that has unread waking inbox
       // items (such as `result` or `answer` rows previously held behind a `paused` /
-      // `needs_verification` child) when zero live blocking required waits remain.
+      // `needs_verification` child, or a foreground result arriving alongside sibling waits)
+      // when zero live blocking required waits remain.
       // Exclude `/v1` API tracking rows (`api_run_id IS NOT NULL`, whose initial request is
-      // persisted with `wake: false`), `request_dedup` rows, and rows with an active delivery key.
+      // persisted with `wake: false`), `request_dedup` rows, rows with an active delivery key,
+      // and live works reserved for async session binding (`pendingSessionBind`).
       const unblockedUnread = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status IN ('idle', 'waiting')
           AND NOT (w.kind = 'room_work' AND w.origin_kind IN ('group', 'group_report'))
           AND w.api_run_id IS NULL
           AND COALESCE(w.origin_kind, '') <> 'request_dedup'
+          ${pendingBindClause}
           AND w.active_delivery_key IS NULL
           AND EXISTS (
             SELECT 1 FROM inbox i
@@ -3028,8 +3126,12 @@ export function openCoordinationDb({
         results.push({ workId: work.work_id, action: 'requeued', reason: 'held_wait_unblocked', work: mapWork(refreshed) })
       }
 
-      return { swept: results.length, results }
+      return { swept: results.length, cancelledWaits, archivedCalls, results }
     })
+  }
+
+  function reconcileRuntimeInvariants({ reason = 'runtime_reconcile', busySessionIds } = {}) {
+    return sweepStarvedWaitingWorks({ reason, includeStrandedIdleChildren: false, busySessionIds })
   }
 
   // Idempotent migration of legacy state.json / inflight.json / api-runs.json into SQLite.
@@ -3663,12 +3765,16 @@ export function openCoordinationDb({
     if (bounded) args.push(limit)
     return db.prepare(sql).all(...args).map(mapCall)
   }
-  function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, limit = 200 } = {}) {
+  function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, noteGeneration, limit = 200 } = {}) {
     ensureOpen()
     const where = ['work_id = ?', 'seq > ?']
     const args = [workId, Math.max(0, Math.trunc(afterSeq))]
     if (unreadOnly) where.push('read_at IS NULL')
     if (!includeNotes) where.push("kind <> 'note'")
+    if (noteGeneration !== undefined) {
+      where.push("(kind <> 'note' OR json_extract(payload_json, '$.foregroundGeneration') = ?)")
+      args.push(noteGeneration)
+    }
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
@@ -3718,6 +3824,7 @@ export function openCoordinationDb({
     if (closed) return
     closed = true
     db.close()
+    workSettledListeners.clear()
   }
 
   return {
@@ -3727,6 +3834,11 @@ export function openCoordinationDb({
     schemaVersion,
     transaction,
     close,
+    onWorkSettled(listener) {
+      if (typeof listener !== 'function') return () => {}
+      workSettledListeners.add(listener)
+      return () => workSettledListeners.delete(listener)
+    },
     ensureForegroundWork,
     createWork,
     rebindSession,
@@ -3757,6 +3869,7 @@ export function openCoordinationDb({
     requeueInterruptedWork,
     unstarveWaitingWork,
     sweepStarvedWaitingWorks,
+    reconcileRuntimeInvariants,
     importLegacyState,
     getWork,
     getWorkByRef,
@@ -3806,7 +3919,12 @@ export function install(rt) {
       return null
     }
     try {
-      handle = openCoordinationDb({ path: dbPath, readonly: isReadOnly, onWarn: rt.warn })
+      handle = openCoordinationDb({
+        path: dbPath,
+        readonly: isReadOnly,
+        onWarn: rt.warn,
+        onWorkSettled: payload => rt.emitWorkSettled?.(payload),
+      })
       lastError = null
       lastErrorIsReadOnly = null
     } catch (error) {
