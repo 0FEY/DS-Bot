@@ -7,7 +7,7 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { homeLock, pidAlive, processStartDefault, procStatStart, psLstart } from '../src/host/home-lock.js'
+import { createWinProcessTimeProbe, homeLock, pidAlive, processStartDefault, procStatStart, psLstart, WIN_NATIVE_UNAVAILABLE } from '../src/host/home-lock.js'
 import { fakeContext } from './fake-ctx.js'
 
 const tempHome = (t) => {
@@ -455,6 +455,52 @@ test('the Windows probe never spawns a shell for a malformed pid', () => {
     assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
   }
   assert.deepEqual(calls, [])
+})
+
+test('the native Windows kernel32 probe reads FILETIME directly and falls back to PowerShell when unavailable (#2857)', () => {
+  const makeFakeKoffi = ({ handle = { h: 1 }, lastError = 0, timesOk = 1, creation = 133820577300000000n, exit = 0n } = {}) => {
+    const closed = []
+    const api = {
+      OpenProcess: () => handle,
+      GetProcessTimes: (_h, lpCreation, lpExit) => {
+        if (!timesOk) return 0
+        lpCreation[0] = Number(creation & 0xffffffffn)
+        lpCreation[1] = Number((creation >> 32n) & 0xffffffffn)
+        lpExit[0] = Number(exit & 0xffffffffn)
+        lpExit[1] = Number((exit >> 32n) & 0xffffffffn)
+        return 1
+      },
+      CloseHandle: (h) => { closed.push(h); return 1 },
+      GetLastError: () => lastError,
+    }
+    return {
+      closed,
+      koffi: {
+        load(dll) {
+          assert.equal(dll, 'kernel32.dll')
+          return { func: sig => api[/\b(OpenProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)[1]] }
+        },
+      },
+    }
+  }
+
+  const live = makeFakeKoffi()
+  const { calls, execFile } = fakeExecFile(['999\n'])
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(live.koffi), execFile }), 'win:133820577300000000')
+  assert.equal(live.closed.length, 1)
+  assert.equal(calls.length, 0)
+
+  const exited = makeFakeKoffi({ exit: 133820577400000000n })
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(exited.koffi), execFile }), null)
+  assert.equal(exited.closed.length, 1)
+
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ handle: null, lastError: 87 }).koffi), execFile }), null)
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ handle: null, lastError: 5 }).koffi), execFile }), null)
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ handle: null, lastError: 1450 }).koffi), execFile }), undefined)
+
+  const fb = fakeExecFile(['133820577300000000\n'])
+  assert.equal(processStartDefault('win32', 101, { winNative: () => WIN_NATIVE_UNAVAILABLE, execFile: fb.execFile }), 'win:133820577300000000')
+  assert.equal(fb.calls.length, 1)
 })
 
 test('the macOS probe pins UTC, waits a loaded-runner budget and fails closed on timeout', () => {

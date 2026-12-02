@@ -11,9 +11,9 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { load } from 'js-yaml'
 import { parse } from 'yaml'
-import { processStartDefault as hostProcessStart, procStatStart as hostProcStatStart, psLstart as hostPsLstart } from '../../ds-bot/src/host/home-lock.js'
+import { createWinProcessTimeProbe as hostCreateWinProcessTimeProbe, processStartDefault as hostProcessStart, procStatStart as hostProcStatStart, psLstart as hostPsLstart, WIN_NATIVE_UNAVAILABLE as HOST_WIN_NATIVE_UNAVAILABLE } from '../../ds-bot/src/host/home-lock.js'
 import { disk } from '../src/copy-tree.mjs'
-import { copySessions, findTeam, importTeam, processStartDefault, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
+import { copySessions, createWinProcessTimeProbe, findTeam, importTeam, processStartDefault, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome, WIN_NATIVE_UNAVAILABLE } from '../src/import.mjs'
 
 const write = (path, text) => {
   mkdirSync(dirname(path), { recursive: true })
@@ -1059,6 +1059,87 @@ describe('finding the team', () => {
       assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
     }
     assert.deepEqual(calls, [])
+  })
+
+  test('the native Windows kernel32 probe reads FILETIME without spawning PowerShell and falls back cleanly when unavailable (#2857)', () => {
+    const makeFakeKoffi = ({ handle = { h: 1 }, lastError = 0, timesOk = 1, creation = 133820577300000000n, exit = 0n } = {}) => {
+      const closed = []
+      const opened = []
+      const api = {
+        OpenProcess: (access, inherit, pid) => {
+          opened.push({ access, inherit, pid })
+          return handle
+        },
+        GetProcessTimes: (_h, lpCreation, lpExit) => {
+          if (!timesOk) return 0
+          lpCreation[0] = Number(creation & 0xffffffffn)
+          lpCreation[1] = Number((creation >> 32n) & 0xffffffffn)
+          lpExit[0] = Number(exit & 0xffffffffn)
+          lpExit[1] = Number((exit >> 32n) & 0xffffffffn)
+          return 1
+        },
+        CloseHandle: (h) => { closed.push(h); return 1 },
+        GetLastError: () => lastError,
+      }
+      const koffi = {
+        load(dll) {
+          assert.equal(dll, 'kernel32.dll')
+          return {
+            func(sig) {
+              const name = /\b(OpenProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)?.[1]
+              assert.ok(name, `unexpected Win32 signature: ${sig}`)
+              return api[name]
+            },
+          }
+        },
+      }
+      return { koffi, opened, closed }
+    }
+
+    for (const [label, createProbe, startFn, unavailable] of [
+      ['app/import', createWinProcessTimeProbe, processStartDefault, WIN_NATIVE_UNAVAILABLE],
+      ['ds-bot/home-lock', hostCreateWinProcessTimeProbe, hostProcessStart, HOST_WIN_NATIVE_UNAVAILABLE],
+    ]) {
+      // Live process: exact 64-bit unsigned FILETIME string, handle closed, PowerShell untouched.
+      const live = makeFakeKoffi({ creation: 133820577300000000n, exit: 0n })
+      const liveProbe = createProbe(live.koffi)
+      const { calls: psCalls, execFile } = fakeExecFile(['999\n'])
+      assert.equal(startFn('win32', 4242, { winNative: liveProbe, execFile }), 'win:133820577300000000', `${label}: live FILETIME`)
+      assert.deepEqual(live.opened, [{ access: 0x1000, inherit: 0, pid: 4242 }])
+      assert.equal(live.closed.length, 1, `${label}: handle always closed`)
+      assert.equal(psCalls.length, 0, `${label}: PowerShell not spawned when native probe succeeds`)
+
+      // Exited process with lingering handle: non-zero ftExitTime confirms dead (null).
+      const exitedHandle = makeFakeKoffi({ creation: 133820577300000000n, exit: 133820577400000000n })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(exitedHandle.koffi), execFile }), null, `${label}: exited handle`)
+      assert.equal(exitedHandle.closed.length, 1)
+
+      // OpenProcess ERROR_INVALID_PARAMETER (87) -> confirmed exited (null).
+      const notFound = makeFakeKoffi({ handle: null, lastError: 87 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(notFound.koffi), execFile }), null, `${label}: ERROR_INVALID_PARAMETER`)
+
+      // OpenProcess ERROR_ACCESS_DENIED (5) -> foreign elevated process (null).
+      const denied = makeFakeKoffi({ handle: null, lastError: 5 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(denied.koffi), execFile }), null, `${label}: ERROR_ACCESS_DENIED`)
+
+      // Unknown Win32 error -> fail-closed (undefined) without spawning PowerShell.
+      const unknown = makeFakeKoffi({ handle: null, lastError: 1450 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(unknown.koffi), execFile }), undefined, `${label}: unknown error fails closed`)
+
+      // GetProcessTimes failure still closes handle and respects access denied vs fail-closed.
+      const timesFailed = makeFakeKoffi({ timesOk: 0, lastError: 1450 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(timesFailed.koffi), execFile }), undefined, `${label}: GetProcessTimes unknown error`)
+      assert.equal(timesFailed.closed.length, 1)
+      const timesDenied = makeFakeKoffi({ timesOk: 0, lastError: 5 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(timesDenied.koffi), execFile }), null, `${label}: GetProcessTimes access denied`)
+      assert.equal(timesDenied.closed.length, 1)
+      assert.equal(psCalls.length, 0)
+
+      // When koffi is unavailable, transparently falls back to PowerShell.
+      const fb = fakeExecFile(['133820577300000000\n'])
+      assert.equal(startFn('win32', 4242, { winNative: () => unavailable, execFile: fb.execFile }), 'win:133820577300000000', `${label}: fallback to PowerShell`)
+      assert.equal(fb.calls.length, 1)
+    }
   })
 
   test('the macOS probe pins UTC, waits a loaded-runner budget and fails closed on timeout', () => {
