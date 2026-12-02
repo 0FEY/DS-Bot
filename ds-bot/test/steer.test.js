@@ -1040,7 +1040,7 @@ test('group vault commands stay out of native job completion notices without dis
   const args = { description: 'Test vault shell', command, timeoutMs: 10 }
   env.setBehavior((proc, spec) => {
     if (spec.onExpiry === 'kill') {
-      proc.observed.stdout.push(spec.dshEnv.DSH_SECRET_JOB_TOKEN)
+      proc.observed.stdout.push(Object.entries(spec.dshEnv).map(([key, value]) => `${key}=${value}\n`).join(''))
       proc.timedOut = true
       proc.kill()
     } else {
@@ -1065,6 +1065,8 @@ test('group vault commands stay out of native job completion notices without dis
   const vault = await env.execShellRaw(escalated, { name: 'vault_shell' })
   assert.equal(vault.isError, false, vault.content[0].text)
   assert.match(vault.value, /\[secret\]/)
+  assert.match(vault.value, /\[secret\]=\[secret\]/)
+  assert.doesNotMatch(vault.value, /JOB_TOKEN/)
   assert.match(vault.value, /\[timed out\]/)
   assert.equal(vault.value.includes(value), false)
   assert.equal(env.resolvedSpecs[0].onExpiry, 'kill')

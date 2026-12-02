@@ -913,6 +913,20 @@ test('group vault shell masks short values inside stdout and stderr', async (t) 
   assert.deepEqual(result.value, { stdout: 'prefix[secret]suffix', stderr: 'errorPIN[secret]invalid' })
 })
 
+test('group shell results mask the vault environment name, bare key, and purpose', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'PRIVATE_KEY'
+  const value = fresh()
+  const purpose = 'private vault purpose'
+  assert.equal((await bench.call('secret-set', { name, value, purpose })).ok, true)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const result = await execute({ name: 'vault_shell', agent: { id: 'g-b2' } }, async () => ({
+    value: { stdout: `DSH_SECRET_${name}=${value}`, stderr: `${name}: ${purpose}; NOT_PRIVATE_KEY` },
+  }))
+  assert.deepEqual(result.value, { stdout: '[secret]=[secret]', stderr: '[secret]: [secret]; NOT_PRIVATE_KEY' })
+})
+
 test('settings can save a key after its linked group work fails', async (t) => {
   const bench = start()
   t.after(bench.stop)

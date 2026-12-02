@@ -1400,7 +1400,7 @@ for (const withRoomWork of [true, false]) test(`a group API run waiting on a pri
   }
 })
 
-test('vault shell approval exposes only generic information to group API callers and approval cards', async (t) => {
+async function checkGroupVaultApproval(t, tool) {
   const name = 'PRIVATE_VAULT_KEY'
   const purpose = 'private operation purpose'
   const command = 'echo $DSH_SECRET_' + name
@@ -1411,13 +1411,14 @@ test('vault shell approval exposes only generic information to group API callers
       h.ensureSession('g_b2')
       rt.callDetail = () => ({ command, description: purpose })
       approval = triggerApproval({
-        agent: agents.get('g_b2'), toolName: 'vault_shell', callId: 'vault-test',
+        agent: agents.get('g_b2'), toolName: tool, callId: 'vault-test',
         reason: purpose + ': ' + name, displayReason: { en: purpose, zh: name },
       })
     },
   })
   t.after(h.stop)
   await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', { name, purpose, value: 'synthetic vault value' })
   const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
@@ -1426,7 +1427,7 @@ test('vault shell approval exposes only generic information to group API callers
   }).then(res => res.json())
   try {
     assert.equal(run.pendingAction?.kind, 'approval')
-    assert.match(run.pendingAction.summary, /Run a vault command/)
+    assert.match(run.pendingAction.summary, tool === 'vault_shell' ? /Run a vault command/ : /bash: \[secret\]: \[secret\]/)
     for (const surface of [run, h.rt.approvalsView()]) {
       const projection = JSON.stringify(surface)
       assert.equal(projection.includes(name), false)
@@ -1437,7 +1438,10 @@ test('vault shell approval exposes only generic information to group API callers
     if (entry) h.rt.answerApproval(entry.id, 'reject')
     await approval
   }
-})
+}
+
+test('vault shell approval exposes only generic information to group API callers and approval cards', t => checkGroupVaultApproval(t, 'vault_shell'))
+test('native Bash approval masks vault metadata for group API callers', t => checkGroupVaultApproval(t, 'bash'))
 
 test('stopping a direct invite with a private action stops the group API run', async (t) => {
   const h = createHarness(undefined, {

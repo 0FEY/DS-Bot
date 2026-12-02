@@ -302,13 +302,13 @@ export function install(rt) {
     if (set.size > STOPPED_KEPT) set.delete(set.values().next().value)
   }
 
-  const subagentLabelFromCall = (entry) => {
+  const subagentLabelFromCall = (entry, redact) => {
     const call = [...(entry?.calls?.values() ?? [])].findLast(item => item.name === 'subagent')
     if (call === undefined) return undefined
     try {
       const args = JSON.parse(call.args || '{}')
       const raw = [args.description, args.label, args.prompt, args.task].find(value => typeof value === 'string' && value.trim() !== '')
-      return raw?.replace(/\s+/g, ' ').trim().slice(0, 120)
+      return redact(raw)?.replace(/\s+/g, ' ').trim().slice(0, 120)
     } catch {
       return undefined
     }
@@ -322,6 +322,7 @@ export function install(rt) {
     if (map === undefined) subagentsByParent.set(parentId, map = new Map())
     const existing = map.get(childId)
     const parentEntry = live.get(parentId)
+    const redact = rt.groupVaultMask?.(parentId) ?? (value => value)
     const entryWorkId = parentEntry?.info !== undefined
       ? (parentEntry.info.coordWorkId ?? rt.workOf?.(parentEntry.info))
       : undefined
@@ -334,7 +335,7 @@ export function install(rt) {
       ?? rt.subWorkRun?.(childId, new Set())?.parent
     map.set(childId, {
       childId,
-      label: label || existing?.label || subagentLabelFromCall(parentEntry),
+      label: redact(label) || existing?.label || subagentLabelFromCall(parentEntry, redact),
       since: existing?.since ?? since,
       ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
@@ -377,7 +378,8 @@ export function install(rt) {
   const noteSubagentFailure = (parentId, childId, { stopReason, helper, closing }) => {
     if (typeof childId !== 'string' || childId === '' || notedSubagentFailures.has(childId)) return
     rememberStopped(notedSubagentFailures, childId)
-    void rt.subagentFailureNotice(parentId, { stopReason, helper, closing })
+    const redact = rt.groupVaultMask?.(parentId) ?? (value => value)
+    void rt.subagentFailureNotice(parentId, { stopReason, helper: redact(helper), closing: redact(closing) })
       .catch(error => rt.warn('ds-bot: background helper failure not posted: %s', error))
   }
 
@@ -1065,14 +1067,15 @@ export function install(rt) {
     return merged
   }
 
-  const doingOf = (entry, group = false) => {
+  const doingOf = (entry, groupSessionId) => {
     const call = [...(entry.calls?.values() ?? [])].at(-1)
-    if (call === undefined) return entry.localDoing ?? {}
-    if (group && (call.name === 'request_secret' || call.name === VAULT_SHELL_TOOL)) return { tool: call.name }
-    const said = entry.step?.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const sanitize = value => rt.redactGroupVault?.(groupSessionId, value) ?? value
+    if (call === undefined) return sanitize(entry.localDoing ?? {})
+    if (groupSessionId !== undefined && (call.name === 'request_secret' || call.name === VAULT_SHELL_TOOL)) return { tool: call.name }
+    const said = sanitize(entry.step)?.replace(/\s+/g, ' ').trim().slice(0, 160)
     let args
     try { args = JSON.parse(call.args || '{}') } catch { args = {} }
-    const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')?.replace(/\s+/g, ' ').trim()
+    const first = keys => sanitize(keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== ''))?.replace(/\s+/g, ' ').trim()
     const note = first(['description', 'justification'])
     const path = first(['file_path', 'path'])
     const url = first(['url'])
@@ -1089,7 +1092,7 @@ export function install(rt) {
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined || (owner !== undefined && bots[botId] !== undefined)) continue
-      bots[botId] = { since: entry.since, ...doingOf(entry, owner !== undefined), ...(owner ? { roomId: owner.roomId } : {}) }
+      bots[botId] = { since: entry.since, ...doingOf(entry, owner === undefined ? undefined : id), ...(owner ? { roomId: owner.roomId } : {}) }
     }
     for (const [id] of subagentsByParent) {
       const sub = subagentDoingOf(id)
@@ -1126,7 +1129,7 @@ export function install(rt) {
     }
     for (const [id, entry] of live) {
       const owner = rt.groupOwners.get(id)
-      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry, true) })
+      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry, id) })
     }
     for (const [id] of subagentsByParent) {
       const owner = rt.groupOwners.get(id)
@@ -1142,12 +1145,13 @@ export function install(rt) {
     return rooms
   }
 
-  const callDetail = (sessionId, callId) => {
+  const callDetail = (sessionId, callId, ownerSessionId = sessionId) => {
     let args
     try { args = JSON.parse(live.get(sessionId)?.calls?.get(callId)?.args ?? '{}') } catch { args = {} }
     const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')
-    const text = first(['description', 'justification'])
-    const code = first(['command', 'cmd', 'file_path', 'path', 'url', 'query'])
+    const redact = rt.groupVaultMask?.(ownerSessionId) ?? (value => value)
+    const text = redact(first(['description', 'justification']))
+    const code = redact(first(['command', 'cmd', 'file_path', 'path', 'url', 'query']))
     return { ...(text ? { text: text.trim().slice(0, 300) } : {}), ...(code ? { code: code.trim().slice(0, 400) } : {}) }
   }
 

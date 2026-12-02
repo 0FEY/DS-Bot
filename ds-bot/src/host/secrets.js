@@ -72,7 +72,9 @@ const findNextMatch = (text, [needle, , short], from) => {
   while (at <= text.length - needle.length) {
     const pos = text.indexOf(needle, at)
     if (pos === -1) return -1
-    if (!short || (!isWordChar(prevCodePoint(text, pos)) && !isWordChar(nextCodePoint(text, pos + needle.length)))) {
+    const before = prevCodePoint(text, pos)
+    const after = nextCodePoint(text, pos + needle.length)
+    if (!short || (!isWordChar(before) && !isWordChar(after) && (short !== 'name' || (before !== '_' && after !== '_')))) {
       return pos
     }
     at = pos + 1
@@ -84,7 +86,7 @@ const findNextMatch = (text, [needle, , short], from) => {
 // that contains another is replaced whole. JSON-escaped, URL-encoded, CRLF/LF, and
 // space-folded multiline forms are covered too. Pure literal scanning avoids V8's
 // 32 KiB RegExp atom limit and keeps secret text out of SyntaxError messages.
-export function redactor(entries, { anonymous = false } = {}) {
+export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
   const pairs = []
   const minLength = anonymous ? 1 : MIN_VALUE
   const add = (seen, variant, label, short, priority) => {
@@ -134,6 +136,14 @@ export function redactor(entries, { anonymous = false } = {}) {
       if (collapsed.length >= WHOLE_VALUE) addEncoded(seen, collapsed, label, false, 1)
     }
   }
+  for (const { name, purpose } of metadata) {
+    if (name) {
+      for (const token of [name, envName(name), envFileName(name)]) {
+        pairs.push([token, '[secret]', 'name', 0])
+      }
+    }
+    if (purpose) addEncoded(new Set(), purpose, '[secret]', false, 0)
+  }
   // Longest first; when two secrets share a variant of equal length, exact forms win over
   // synthetic space-folded forms.
   pairs.sort((a, b) => b[0].length - a[0].length || a[3] - b[3])
@@ -182,14 +192,14 @@ export function redactor(entries, { anonymous = false } = {}) {
 }
 
 // Returns the same reference when nothing changed, so callers can tell cheaply.
-export function redactDeep(value, redact) {
+export function redactDeep(value, redact, keys = false) {
   if (typeof value === 'string') return redact(value)
   if (Array.isArray(value)) {
     let next = null
     for (let i = 0; i < value.length; i += 1) {
       if (!(i in value)) continue
       const item = value[i]
-      const replaced = redactDeep(item, redact)
+      const replaced = redactDeep(item, redact, keys)
       if (next !== null) {
         next[i] = replaced
       } else if (replaced !== item) {
@@ -208,16 +218,17 @@ export function redactDeep(value, redact) {
     for (const key in value) {
       if (!Object.hasOwn(value, key)) continue
       const item = value[key]
-      const replaced = redactDeep(item, redact)
+      const replaced = redactDeep(item, redact, keys)
+      const redactedKey = keys ? redact(key) : key
       if (next !== null) {
-        next[key] = replaced
-      } else if (replaced !== item) {
+        Object.defineProperty(next, redactedKey, { value: replaced, enumerable: true, configurable: true, writable: true })
+      } else if (replaced !== item || redactedKey !== key) {
         next = {}
         for (const prev in value) {
           if (prev === key) break
-          if (Object.hasOwn(value, prev)) next[prev] = value[prev]
+          if (Object.hasOwn(value, prev)) Object.defineProperty(next, prev, { value: value[prev], enumerable: true, configurable: true, writable: true })
         }
-        next[key] = replaced
+        Object.defineProperty(next, redactedKey, { value: replaced, enumerable: true, configurable: true, writable: true })
       }
     }
     return next ?? value
@@ -1617,9 +1628,23 @@ export function install(rt) {
     return undefined
   }
   const callerOf = exec => resolveBotId(exec)
-  const isGroupSession = id => rt.groupOwners?.has(id) === true || rt.taskOwners?.get(id)?.roomId !== undefined || rt.pastOwners?.get(id)?.roomId !== undefined
+  const isGroupSession = id => rt.groupOwners?.has(id) === true || rt.roomOwners?.has(id) === true
+    || rt.taskOwners?.get(id)?.roomId !== undefined || rt.pastOwners?.get(id)?.roomId !== undefined
   const executionIds = exec => [exec?.agent?.id, exec?.agent?.session?.header?.id, exec?.agent?.session?.id]
   const isGroupExecution = exec => executionIds(exec).some(isGroupSession)
+  const groupVaultMetadata = botId => [
+    ...[...secrets.values()].filter(secret => botId === undefined || canUse(secret, botId)),
+    ...(botId === undefined ? Object.values(state.secretRequests ?? {}).flat() : state.secretRequests?.[botId] ?? []),
+  ].map(({ name, purpose }) => ({ name, purpose }))
+  const groupVaultMask = (sessionId, values = redactionEntries, earlier = []) => {
+    if (!isGroupSession(sessionId)) return undefined
+    const metadata = [...earlier, ...groupVaultMetadata(rt.selfOf(sessionId))]
+    return metadata.length === 0 && values === redactionEntries ? redactAnonymous : redactor(values, { anonymous: true, metadata })
+  }
+  const redactGroupVault = (sessionId, value) => {
+    const mask = groupVaultMask(sessionId)
+    return mask === undefined ? value : redactDeep(value, mask, true)
+  }
 
   rt.teamTools.push(defineTool({
     name: VAULT_SHELL_TOOL,
@@ -1802,23 +1827,25 @@ export function install(rt) {
   // re-renders a changed success result from its redacted value.
   ctx.on('tools/execute', async (exec, next) => {
     const shell = SHELL_ENV_TOOLS.has(exec?.name)
+    const groupId = executionIds(exec).find(isGroupSession)
+    if (groupId !== undefined) await loadSecrets()
     if (hasExternalSecrets && shell && typeof exec?.arguments?.command === 'string') {
       const caseInsensitive = exec?.name === 'pwsh' || process.platform === 'win32'
       const botId = resolveBotId(exec)
       const names = botId === undefined ? [] : referencedExternalNames(botId, exec.arguments.command, caseInsensitive)
       if (names.length > 0) await resolveUncachedExternalForBot(botId, undefined, names)
     }
-    const anonymous = isGroupExecution(exec)
+    const metadata = groupId === undefined ? [] : groupVaultMetadata(rt.selfOf(groupId))
     const startedWith = redactionEntries
     const active = shell ? new Map(startedWith.map(entry => [entry.value, entry])) : undefined
     if (active !== undefined) activeShellRedactions.add(active)
     try {
       const result = await next()
       if (result === null || typeof result !== 'object') return result
-      const mask = active !== undefined && startedWith !== redactionEntries
-        ? redactor(active.values(), { anonymous })
-        : anonymous ? redactAnonymous : redact
-      return redactDeep(result, mask)
+      const rotated = active !== undefined && startedWith !== redactionEntries
+      const mask = groupId !== undefined ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metadata)
+        : rotated ? redactor(active.values()) : redact
+      return redactDeep(result, mask ?? redactAnonymous, groupId !== undefined)
     } finally {
       if (active !== undefined) activeShellRedactions.delete(active)
     }
@@ -2037,5 +2064,7 @@ export function install(rt) {
     resolveExternalForBot,
     onSecretPrefsChanged: onPrefsChanged,
     redactSecrets: text => redact(text),
+    groupVaultMask,
+    redactGroupVault,
   })
 }

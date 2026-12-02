@@ -541,14 +541,23 @@ test('a subagent\'s Session is read under its parent', () => {
 })
 
 test('group session pages and live events omit vault tool inputs', async (t) => {
-  const argumentsText = JSON.stringify({ command: 'echo PRIVATE_KEY', description: 'private vault purpose' })
-  const callEvent = { type: 'tool/call', seq: 1, data: { name: 'vault_shell', callId: 'vault', arguments: argumentsText } }
+  const argumentsText = JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose', nested: { PRIVATE_KEY: 'private vault purpose' } })
+  const callEvent = { type: 'tool/call', seq: 1, data: { name: 'bash', callId: 'native-shell', arguments: argumentsText } }
   const assistant = { type: 'assistant/message', seq: 2, data: {
-    message: { content: [{ type: 'tool-call', name: 'vault_shell', arguments: argumentsText }] },
+    message: { content: [{ type: 'tool-call', name: 'bash', arguments: argumentsText }, { type: 'tool-call', name: 'vault_shell', arguments: argumentsText }] },
     stream: [{ type: 'tool-call-chunks', args: [argumentsText] }],
   } }
-  const records = [callEvent, assistant].map(event => ({ type: 'event', event }))
-  const page = { cursor: 2, records }
+  const attempt = { type: 'assistant/attempt', seq: 3, data: { stream: [{ type: 'tool-call-chunks', args: [argumentsText] }] } }
+  const nestedCall = { type: 'tool/ptc-dispatch-start', seq: 4, data: {
+    name: 'pwsh', callId: 'parent', subCallId: 'parent:ptc:1', arguments: { description: 'private vault purpose', command: '$env:DSH_SECRET_PRIVATE_KEY' },
+  } }
+  const catalog = { type: 'subagent/catalog', seq: 5, data: { childId: 'helper', label: 'PRIVATE_KEY: private vault purpose' } }
+  const notice = { type: 'user/message', seq: 6, data: {
+    source: { kind: 'tool-jobs', summary: 'echo $DSH_SECRET_PRIVATE_KEY' },
+    content: [{ type: 'text', text: 'private vault purpose' }],
+  } }
+  const records = [callEvent, assistant, attempt, nestedCall, catalog, notice].map(event => ({ type: 'event', event }))
+  const page = { cursor: 6, records }
   const { call, open, asked, stop } = start({
     team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
     page: async () => page,
@@ -557,6 +566,7 @@ test('group session pages and live events omit vault tool inputs', async (t) => 
     }], signal),
   })
   t.after(stop)
+  assert.equal((await call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })).ok, true)
   const stats = await open('id=group-member&stats=1')
   assert.equal(stats.status, 403)
   assert.equal((await stats.json()).error.code, 'bot/refused')
@@ -566,6 +576,8 @@ test('group session pages and live events omit vault tool inputs', async (t) => 
     await events(await open('id=group-member')),
   ]) {
     assert.match(JSON.stringify(projection), /vault_shell/)
+    assert.match(JSON.stringify(projection), /bash/)
+    assert.match(JSON.stringify(projection), /pwsh/)
     assert.doesNotMatch(JSON.stringify(projection), /PRIVATE_KEY|private vault purpose/)
   }
   assert.match(JSON.stringify((await call('session-page', { sessionId: 'm1' })).value), /PRIVATE_KEY/)

@@ -2131,6 +2131,29 @@ test('numbered group answers keep the mention gate and resume the asking member'
   assert.equal(s.rt.roomHasImOrigin('r1'), true)
 })
 
+test('group question and view cards omit vault inputs before room and IM delivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { b: 'member-b' }
+  s.rt.groupOwners.set('member-b', { botId: 'b', roomId: 'r1' })
+  await s.rt.save()
+  await s.rt.secretEndpoint('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })
+  await gm(s, 'u1', 'ask')
+  s.imTurn('r1')
+  const execute = (name, args) => s.rt.teamTools.find(tool => tool.name === name).execute(args, { agent: { id: 'member-b' }, concludeTurn() {} })
+  await execute('show_view', { title: 'View PRIVATE_KEY', view: { type: 'metric', label: 'Status', value: 'private vault purpose' } })
+  await execute('ask_user', { question: 'Choose PRIVATE_KEY', options: [{ label: 'private vault purpose' }, { label: 'Other' }] })
+  await s.flush()
+  for (const surface of [room.log, s.fake.sent, s.rt.state.questions['member-b']]) {
+    const projection = JSON.stringify(surface)
+    assert.match(projection, /\[secret\]/)
+    assert.doesNotMatch(projection, /PRIVATE_KEY|private vault purpose/)
+  }
+})
+
 for (const result of ['calculated total: 431', '', undefined]) {
   test(`reply origin: #2033 a real background job settled within its IM turn keeps the reply (${result === undefined ? 'failed' : result === '' ? 'empty' : 'output'})`, async (t) => {
     const jobsCtx = new Context()

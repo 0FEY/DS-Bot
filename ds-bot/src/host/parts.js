@@ -949,7 +949,7 @@ export function install(rt) {
   const TOOL_TRAIL_SKIP = new Set(['ask_user', 'show_view', 'request_secret', 'group_relay', VAULT_SHELL_TOOL])
   const TOOL_ARG_KEYS = ['path', 'file_path', 'file', 'target', 'command', 'cmd', 'query', 'pattern', 'url', 'to', 'task', 'topic', 'dir', 'cwd', 'title']
   const redactText = text => (typeof rt.redactSecrets === 'function' ? rt.redactSecrets(String(text ?? '')) : String(text ?? ''))
-  const toolArgSummary = rawArgs => summarizeToolArg(rawArgs, { redact: redactText, argKeys: TOOL_ARG_KEYS })
+  const toolArgSummary = (rawArgs, redact) => summarizeToolArg(rawArgs, { redact, argKeys: TOOL_ARG_KEYS })
 
   // Concise, redacted trail of the most recent tool calls and outcomes in a part,
   // oldest first within budget, so checkpoints and handoffs retain file paths, commands,
@@ -960,7 +960,7 @@ export function install(rt) {
       maxTokens,
       skipNames: TOOL_TRAIL_SKIP,
       argKeys: TOOL_ARG_KEYS,
-      redact: redactText,
+      redact: rt.groupVaultMask?.(sessionId) ?? redactText,
       clock,
       estimateTokens,
     })
@@ -1289,7 +1289,8 @@ export function install(rt) {
   // Converts tool-call blocks and role:'tool' messages into plain text blocks so a
   // no-tools retry never sends raw tool_use/tool_result blocks without tool schemas
   // (which Anthropic Messages API and Bedrock reject with HTTP 400).
-  function stripToolBlocks(messages, route) {
+  function stripToolBlocks(messages, route, sessionId) {
+    const redact = rt.groupVaultMask?.(sessionId) ?? redactText
     const out = []
     const pushText = (role, text, source) => {
       const clean = text.trim()
@@ -1307,7 +1308,7 @@ export function install(rt) {
         continue
       }
       if (message?.role === 'tool') {
-        const body = redactText(textOf(message.content)).trim()
+        const body = redact(textOf(message.content)).trim()
         const label = `[tool result${message.toolCallId ? ` (${message.toolCallId})` : ''}${message.isError ? ', error' : ''}]`
         pushText('user', body === '' ? label : `${label}: ${clip(body, 2_000, 'truncated')}`)
         continue
@@ -1334,10 +1335,10 @@ export function install(rt) {
           pieces.push(block.text)
         } else if (block?.type === 'tool-call') {
           const name = typeof block.name === 'string' ? block.name : 'tool'
-          const arg = name === VAULT_SHELL_TOOL || name === 'request_secret' ? '' : toolArgSummary(block.arguments ?? block.input)
+          const arg = name === VAULT_SHELL_TOOL || name === 'request_secret' ? '' : toolArgSummary(block.arguments ?? block.input, redact)
           pieces.push(arg === '' ? `[tool call: ${name}]` : `[tool call: ${name}(${arg})]`)
         } else if (block?.type === 'tool-result') {
-          const body = redactText(typeof block.content === 'string' ? block.content : textOf(block.content)).trim()
+          const body = redact(typeof block.content === 'string' ? block.content : textOf(block.content)).trim()
           const label = `[tool result${block.toolCallId ? ` (${block.toolCallId})` : ''}${block.isError ? ', error' : ''}]`
           pieces.push(body === '' ? label : `${label}: ${clip(body, 2_000, 'truncated')}`)
         }
@@ -1366,7 +1367,7 @@ export function install(rt) {
       const dropTools = withoutTools || compactInput
       const keepPrefix = !dropTools && !lowerEffort
       const maxTokens = keepPrefix ? (route.maxTokens ?? limit) : (compactInput ? retryBudget : limit)
-      const stripped = dropTools ? stripToolBlocks(messages, route) : messages
+      const stripped = dropTools ? stripToolBlocks(messages, route, session.id) : messages
       const history = compactInput
         ? fitHistoryForOutput(stripped, { route, window, targetOutput: maxTokens, prompt, minimalSystem: 'You are writing a concise internal handoff note for this conversation.' })
         : stripped
@@ -1563,7 +1564,7 @@ export function install(rt) {
         }
         throw error
       })
-    if (written.note !== undefined) return { note: written.note, attempts: written.attempts }
+    if (written.note !== undefined) return { note: rt.redactGroupVault?.(agent.session.id, written.note) ?? written.note, attempts: written.attempts }
     const error = new Error(`no usable note in ${NOTE_ATTEMPTS} attempts from ${route.provider}/${route.model}; the last one: ${written.problem}`)
     error.reachedCli = true
     throw error
@@ -1580,7 +1581,7 @@ export function install(rt) {
     const messages = session.deriveMessages()
     const base = folder ? FOLDER_PROMPT : HANDOFF_PROMPT
     const written = await noteThrough(session, header, messages, route, base, signal)
-    if (written.note !== undefined) return { note: written.note, attempts: written.attempts }
+    if (written.note !== undefined) return { note: rt.redactGroupVault?.(session.id, written.note) ?? written.note, attempts: written.attempts }
     throw new Error(`no usable note in ${NOTE_ATTEMPTS} attempts on ${route.provider}/${route.model}; the last one: ${written.problem}`)
   }
 
@@ -1653,7 +1654,8 @@ export function install(rt) {
       tailText,
     })
     const checkpoint = (summary, kept, more, recent = [], tools = []) => checkpointText({ number: checkpointCount(input.messages) + 1, summary, kept, more, recent, tools })
-    let summary = written?.summary ?? NO_SUMMARY
+    const redact = rt.groupVaultMask?.(agent.id) ?? (value => value)
+    let summary = redact(written?.summary ?? NO_SUMMARY)
     let shownMore = more
     let text = checkpoint(summary, kept, shownMore, recent, tools)
     const meter = ctx.get('tokenMeter')
@@ -1696,7 +1698,7 @@ export function install(rt) {
     }
     return {
       summary: [{ type: 'text', text }],
-      rawOutput: written?.rawOutput ?? [{ type: 'text', text: NO_SUMMARY }],
+      rawOutput: rt.redactGroupVault?.(agent.id, written?.rawOutput) ?? written?.rawOutput ?? [{ type: 'text', text: NO_SUMMARY }],
       llmStreamCall: written !== undefined,
       provider: written?.provider ?? route.provider,
       model: written?.model ?? route.model,
@@ -1770,7 +1772,7 @@ export function install(rt) {
         const windowCap = Number.isInteger(plan.window) && plan.window > 0 ? Math.max(512, Math.floor(plan.window * 0.25)) : NOTE_RETRY_MAX_TOKENS
         const retryBudget = Math.min(NOTE_RETRY_MAX_TOKENS, plan.limit, windowCap)
         const callMaxTokens = shorter ? retryBudget : routeMaxTokens
-        const stripped = dropTools && !trimmed ? stripToolBlocks([...head, ...tail], one) : [...head, ...tail]
+        const stripped = dropTools && !trimmed ? stripToolBlocks([...head, ...tail], one, session.id) : [...head, ...tail]
         const baseHistory = compactInput && !trimmed
           ? fitHistoryForOutput(stripped, { route: one, window: plan.window, targetOutput: callMaxTokens ?? retryBudget, prompt: effectivePrompt, minimalSystem: 'You are writing a concise internal checkpoint summary for this conversation.' })
           : stripped
@@ -4806,6 +4808,7 @@ export function install(rt) {
         if (named === 'show_view' || named === 'ask_user') {
           let args = event.data?.arguments
           if (typeof args === 'string') { try { args = JSON.parse(args) } catch { args = undefined } }
+          args = rt.redactGroupVault?.(partId, args) ?? args
           const callId = event.data?.callId ?? null
           const closed = callId === null ? undefined : rt.own(rt.own(state.closedCards, partId), callId)
           if (named === 'ask_user') {

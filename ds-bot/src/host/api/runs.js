@@ -802,13 +802,14 @@ export function createRunCoordinator(rt, auth) {
     for (const sid of sessionIds) {
       const q = rt.own(state.questions, sid)
       if (q !== undefined) {
+        const safe = rt.redactGroupVault?.(sid, q) ?? q
         return {
           kind: 'question',
           actionId: q.id,
           botId: botId ?? rt.chatOwners.get(sid) ?? null,
           sessionId: sid,
-          summary: String(q.question ?? q.title ?? 'Bot asked a question'),
-          ...(Array.isArray(q.options) ? { options: q.options } : {}),
+          summary: String(safe.question ?? safe.title ?? 'Bot asked a question'),
+          ...(Array.isArray(safe.options) ? { options: safe.options } : {}),
           canRespondViaApi: true,
         }
       }
@@ -890,12 +891,13 @@ export function createRunCoordinator(rt, auth) {
           if (wait.kind === 'approval') {
             const approvalId = String(meta.approvalId ?? (wait.targetId.startsWith('approval:') ? wait.targetId.slice(9) : wait.waitId))
             const isPrivacy = meta.privacy === true || rt.isPrivacyApproval?.(approvalId) === true
+            const reason = rt.redactGroupVault?.(meta.sessionId, meta.reason) ?? meta.reason
             return {
               kind: 'approval',
               actionId: approvalId,
               botId: meta.botId ?? botId ?? null,
               sessionId: meta.sessionId ?? run.sessionId,
-              summary: `${meta.tool || 'tool'}${meta.reason ? `: ${meta.reason}` : ''}`,
+              summary: `${meta.tool || 'tool'}${reason ? `: ${reason}` : ''}`,
               options: ['allow', 'reject'],
               canRespondViaApi: !isPrivacy && rt.approvalById?.(approvalId)?.answer !== undefined,
             }

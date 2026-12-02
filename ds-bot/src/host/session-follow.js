@@ -100,34 +100,61 @@ export function install(rt) {
   const controller = () => ctx.sessionController
   /** @type {Set<() => void>} */
   const open = new Set()
+  const ownerSession = address => address.kind === 'session' ? address.sessionId : address.parentSessionId
   const groupAddress = address => {
-    const id = address.kind === 'session' ? address.sessionId : address.parentSessionId
+    const id = ownerSession(address)
     return rt.groupOwners.has(id) || rt.roomOwners.has(id)
       || rt.taskOwners.get(id)?.roomId !== undefined || rt.pastOwners.get(id)?.roomId !== undefined
   }
   const vaultTool = name => name === VAULT_SHELL_TOOL || name === 'request_secret'
   const withoutInputs = ({ arguments: _arguments, input: _input, ...rest }) => rest
-  const projectChunk = chunk => {
+  const projectArgument = (id, args) => {
+    if (typeof args === 'string') {
+      let parsed
+      try { parsed = JSON.parse(args) } catch { return rt.redactGroupVault(id, args) }
+      const masked = rt.redactGroupVault(id, parsed)
+      return masked === parsed ? args : JSON.stringify(masked)
+    }
+    return rt.redactGroupVault(id, args)
+  }
+  const projectInputs = (address, data) => {
+    if (vaultTool(data?.name ?? data?.toolName)) return withoutInputs(data)
+    const sessionId = ownerSession(address)
+    const inputs = Object.fromEntries(['arguments', 'input'].filter(key => Object.hasOwn(data ?? {}, key))
+      .map(key => [key, projectArgument(sessionId, data[key])]))
+    return { ...data, ...inputs }
+  }
+  const projectChunk = (address, chunk) => {
     if (chunk?.type === 'tool-call-delta') return { ...chunk, argumentsDelta: '' }
-    if (chunk?.block?.type === 'tool-call' && vaultTool(chunk.block.name)) {
-      return { ...chunk, block: withoutInputs(chunk.block) }
+    if (chunk?.block?.type === 'tool-call') {
+      return { ...chunk, block: projectInputs(address, chunk.block) }
     }
     return chunk
   }
+  const projectAttempt = (address, stream) => stream.map(frame => frame.type === 'tool-call-chunks'
+    ? { ...frame, args: frame.args.map(() => '') }
+    : frame.type === 'chunk' ? { ...frame, chunk: projectChunk(address, frame.chunk) } : frame)
   const projectEvent = (address, event) => {
     if (groupAddress(address)) {
-      if (['tool/call', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch'].includes(event?.type)
-        && vaultTool(event.data?.name ?? event.data?.toolName)) {
-        return { ...event, data: withoutInputs(event.data) }
+      if (event?.type === 'tool/call' || event?.type === 'tool/ptc-dispatch-start') {
+        return { ...event, data: projectInputs(address, event.data) }
+      }
+      if (event?.type === 'tool/result' || event?.type === 'tool/ptc-dispatch') {
+        return { ...event, data: rt.redactGroupVault(ownerSession(address), projectInputs(address, event.data)) }
+      }
+      if (event?.type === 'system/message' || event?.type === 'subagent/catalog'
+        || (event?.type === 'user/message' && ['tool-jobs', 'subagent-settled'].includes(event.data?.source?.kind))) {
+        event = { ...event, data: rt.redactGroupVault(ownerSession(address), event.data) }
+      }
+      if (event?.type === 'assistant/attempt' && Array.isArray(event.data?.stream)) {
+        return { ...event, data: { ...event.data, stream: projectAttempt(address, event.data.stream) } }
       }
       if (event?.type === 'assistant/message' && Array.isArray(event.data?.message?.content)) {
         const message = event.data.message
-        if (message.content.some(block => vaultTool(block?.name) && ['tool-call', 'tool_use'].includes(block.type))) {
-          const stream = Array.isArray(event.data.stream) ? event.data.stream.map(frame =>
-            frame.type === 'tool-call-chunks' ? { ...frame, args: [] }
-              : frame.type === 'chunk' ? { ...frame, chunk: projectChunk(frame.chunk) } : frame) : undefined
+        if (message.content.some(block => ['tool-call', 'tool_use'].includes(block?.type))) {
+          const stream = Array.isArray(event.data.stream) ? projectAttempt(address, event.data.stream) : undefined
           event = { ...event, data: { ...event.data, ...(stream === undefined ? {} : { stream }), message: { ...message, content: message.content.map(block =>
-            vaultTool(block?.name) && ['tool-call', 'tool_use'].includes(block.type) ? withoutInputs(block) : block) } } }
+            ['tool-call', 'tool_use'].includes(block?.type) ? projectInputs(address, block) : block) } } }
         }
       }
     }
@@ -146,7 +173,7 @@ export function install(rt) {
   const projectStream = (address, value) => {
     const chunk = value?.frame?.chunk
     if (value?.type !== 'assistant-stream' || !groupAddress(address) || !chunk) return value
-    const projected = projectChunk(chunk)
+    const projected = projectChunk(address, chunk)
     return projected === chunk ? value : { ...value, frame: { ...value.frame, chunk: projected } }
   }
 
@@ -217,6 +244,7 @@ export function install(rt) {
       ...(whole(body.throughSeq, 'throughSeq', -1) === undefined ? {} : { throughSeq: whole(body.throughSeq, 'throughSeq', -1) }),
       ...(whole(body.maxMessages, 'maxMessages', 1) === undefined ? {} : { maxMessages: whole(body.maxMessages, 'maxMessages', 1) }),
     }
+    if (groupAddress(request.address)) await rt.loadSecrets()
     // `events` is DSH's name for the page read (`page` stays for its own web client).
     const page = await controller().events(request, signal ?? AbortSignal.timeout(30_000)).catch((error) => { throw windowError(error) })
     return withMentionRecords(request.address, page)
@@ -235,6 +263,7 @@ export function install(rt) {
         const max = whole(query.get('max'), 'max', 1)
         const after = whole(query.get('after'), 'after', 0)
         const address = addressOf({ sessionId: query.get('id'), parent: query.get('parent'), mode: query.get('mode') })
+        if (groupAddress(address)) await rt.loadSecrets()
         follow = {
           request: { address, assistantStream: true, ...(max === undefined ? {} : { maxMessages: max }) },
           after,
