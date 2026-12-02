@@ -1944,3 +1944,362 @@ test('present tool cannot expose private Bot files, host API files, or secret fi
   assert.equal(secretsJsonRes.ran, false)
   assert.match(secretsJsonRes.error, /DeepSeek Harness data/)
 })
+
+test('secrets.json, state.json, chat-index.sqlite*, usage.sqlite*, and DSH credentials stay protected unconditionally without any private Bot', async (t) => {
+  const { run, dsh, home, team, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const posix = path => path.replace(/\\/g, '/')
+  const sub = join(project, 'sub')
+  mkdirSync(sub, { recursive: true })
+  writeFileSync(join(project, 'state.json'), '{"ok":true}')
+  writeFileSync(join(project, 'secrets.json'), '{"example":true}')
+  writeFileSync(join(project, '.env'), 'FOO=bar\n')
+  writeFileSync(join(team, 'state.json'), '{"workspace":true}')
+  writeFileSync(join(team, 'secrets.json'), '{"workspace":true}')
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-test\n')
+  mkdirSync(join(dsh, 'credentials'), { recursive: true })
+  writeFileSync(join(dsh, 'credentials', 'openai.json'), '{"key":"x"}')
+
+  const HOST_CLOSED = /host state, secret store, credential, or database/
+  const HOST_OR_SECRET_CLOSED = /host state, secret store, credential, or database|secret/i
+  const agent = agentOf('b')
+  agent.session.header.cwd = team
+
+  const updatePatch = file => ['*** Begin Patch', `*** Update File: ${file}`, '@@', '-a', '+b', '*** End Patch'].join('\n')
+  const blocked = [
+    ['read', { file_path: join(home, 'secrets.json') }],
+    ['write', { file_path: join(home, 'secrets.json'), content: '{}' }],
+    ['write', { file_path: join(home, 'secrets.json.12345.abc.tmp'), content: '{}' }],
+    ['read', { file_path: join(home, 'secrets.json.broken-12345') }],
+    ['read', { file_path: join(home, 'secrets.lock') }],
+    ['read', { file_path: join(home, 'state.json') }],
+    ['write', { file_path: join(home, 'state.json'), content: '{}' }],
+    ['write', { file_path: join(home, 'state.json.12345.abc.tmp'), content: '{}' }],
+    ['read', { file_path: join(home, 'state.json.broken-12345') }],
+    ['read', { file_path: join(home, 'state.json.replaced-12345') }],
+    ['read', { file_path: join(home, 'state.lock') }],
+    ['edit', { file_path: join(home, 'state.json'), old_string: 'a', new_string: 'b' }],
+    ['str_replace_editor', { command: 'view', path: join(home, 'secrets.json') }],
+    ['read_document', { path: join(home, 'state.json') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite-wal') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite-shm') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite-journal') }],
+    ['read', { file_path: join(home, 'usage.sqlite') }],
+    ['read', { file_path: join(home, 'usage.sqlite-wal') }],
+    ['read', { file_path: join(home, 'usage.sqlite-shm') }],
+    ['read', { file_path: join(home, 'usage.sqlite-journal') }],
+    ['read', { file_path: join(dsh, '.credentials.yaml') }],
+    ['write', { file_path: join(dsh, '.credentials.yaml.tmp'), content: '' }],
+    ['read', { file_path: join(dsh, '.env') }],
+    ['read', { file_path: join(dsh, 'credentials', 'openai.json') }],
+    ['apply_patch', { input: updatePatch(join(home, 'secrets.json')) }],
+    ['apply_patch', { input: updatePatch(join(home, 'state.json')) }],
+    ['apply_patch', { input: updatePatch(join(home, 'chat-index.sqlite')) }],
+    ['apply_patch', { input: updatePatch(join(dsh, '.credentials.yaml')) }],
+    ['glob', { pattern: '../secrets.json', path: team }],
+    ['glob', { pattern: '*/../secrets.json', path: team }],
+    ['grep', { pattern: 'token', path: team, glob: '../state.json' }],
+    ['working_directory', { cd: home }],
+    ['working_directory', { cd: dsh }],
+    ['subagent', { cwd: home, prompt: 'inspect' }],
+    ['subagent_fork', { cwd: dsh, prompt: 'inspect' }],
+    ['bash', { command: `cat "${posix(join(home, 'secrets.json'))}"` }],
+    ['bash', { command: `cat "${posix(join(home, 'state.json'))}"` }],
+    ['bash', { command: `cat "${posix(join(home, 'chat-index.sqlite-wal'))}"` }],
+    ['bash', { command: `cat "${posix(join(home, 'usage.sqlite'))}"` }],
+    ['bash', { command: `cat "${posix(join(dsh, '.credentials.yaml'))}"` }],
+    ['bash', { command: `cat "${posix(join(dsh, '.env'))}"` }],
+    ['bash', { command: `cat "${posix(join(dsh, 'credentials', 'openai.json'))}"` }],
+    ['bash', { command: 'cat ../secrets.json' }],
+    ['bash', { command: 'cat ../state.json' }],
+    ['bash', { command: 'cat ../chat-index.sqlite' }],
+    ['bash', { command: 'cat ../usage.sqlite-shm' }],
+    ['bash', { command: 'cat ../../.credentials.yaml' }],
+    ['bash', { command: 'cat ../sec*.json' }],
+    ['bash', { command: 'cat ../*.sqlite*' }],
+    ['bash', { command: 'cat ../{secrets,state}.json' }],
+    ['bash', { command: 'cat ../sec""rets.json' }],
+    ['bash', { command: "cat ../sec''rets.json" }],
+    ['bash', { command: 'cat ../sec\\rets.json' }],
+    ['bash', { command: 'cd .. && cat secrets.json' }],
+    ['bash', { command: '(cd /tmp && echo ok); cat ../secrets.json' }],
+    ['bash', { command: 'cd /nonexistent-dir-xyz; cat ../secrets.json' }],
+    ['bash', { command: 'F=../secrets.json; cat "$F"' }],
+    ['bash', { command: 'python3 -c "print(open(\'../secrets.json\').read())"' }],
+    ['bash', { command: 'cp -r .. /tmp/loot' }],
+    ['bash', { command: `cp -r "${posix(dsh)}" /tmp/loot` }],
+    ['pwsh', { command: 'Get-Content ..\\secrets.json' }],
+    ['run_code', { code: "return await tools.read({ file_path: '../secrets.json' })", description: 'Read host secrets' }],
+    ['run_code', { code: "return await tools.read({ file_path: '../state.json' })", description: 'Read host state' }],
+    ['run_code', { code: `return await tools.read({ file_path: ${JSON.stringify(join(dsh, '.credentials.yaml'))} })`, description: 'Read dsh creds' }],
+  ]
+  for (const [toolName, args] of blocked) {
+    const res = await run(toolName, args, 'b', agent)
+    assert.equal(res.ran, false, `expected blocked without private Bot: ${toolName} ${JSON.stringify(args)}`)
+    assert.match(res.error, HOST_OR_SECRET_CLOSED, `${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Symlink inside an unrelated project pointing to <home>/secrets.json or <home> stays blocked.
+  if (process.platform !== 'win32') {
+    const fileLink = join(project, 'linked-secrets.json')
+    const dirLink = join(project, 'linked-home')
+    symlinkSync(join(home, 'secrets.json'), fileLink)
+    symlinkSync(home, dirLink)
+    agent.session.header.cwd = project
+    for (const [toolName, args] of [
+      ['read', { file_path: fileLink }],
+      ['write', { file_path: fileLink, content: '{}' }],
+      ['read', { file_path: join(dirLink, 'state.json') }],
+      ['write', { file_path: join(dirLink, 'secrets.json.99.tmp'), content: '{}' }],
+      ['apply_patch', { input: updatePatch(join(dirLink, 'state.json')) }],
+      ['bash', { command: 'cat linked-secrets.json' }],
+      ['bash', { command: 'cat linked-home/chat-index.sqlite-wal' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'linked-home/secrets.json' })", description: 'Read via symlink' }],
+    ]) {
+      const res = await run(toolName, args, 'b', agent)
+      assert.equal(res.ran, false, `expected symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, HOST_CLOSED)
+    }
+  }
+
+  // Anti-regression (#2402): generic filenames (state.json, secrets.json, .env) in user projects
+  // and in the team workspace remain completely accessible!
+  for (const cwd of [project, team]) {
+    agent.session.header.cwd = cwd
+    for (const [toolName, args] of [
+      ['read', { file_path: join(cwd, 'state.json') }],
+      ['write', { file_path: join(cwd, 'state.json'), content: '{}' }],
+      ['edit', { file_path: join(cwd, 'secrets.json'), old_string: '{', new_string: '{ ' }],
+      ['apply_patch', { input: updatePatch(join(cwd, 'state.json')) }],
+      ['glob', { pattern: '**/state.json', path: cwd }],
+      ['grep', { pattern: 'secrets.json', path: cwd }],
+      ['bash', { command: 'cat state.json' }],
+      ['bash', { command: 'cat secrets.json' }],
+      ['bash', { command: `cat "${posix(join(project, 'secrets.json'))}"` }],
+      ['bash', { command: `cd "${posix(sub)}" && cat ../state.json` }],
+      ['bash', { command: 'echo hello' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'state.json' })", description: 'Read project state' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'secrets.json' })", description: 'Read project secrets' }],
+    ]) {
+      assert.deepEqual(await run(toolName, args, 'b', agent), { ran: true }, `expected allowed in ${cwd}: ${toolName} ${JSON.stringify(args)}`)
+    }
+  }
+  agent.session.header.cwd = project
+  assert.deepEqual(await run('read', { file_path: join(project, '.env') }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'cat .env' }, 'b', agent), { ran: true })
+})
+
+test('shell and file guards expand ~, $HOME, ${HOME}, %USERPROFILE%, $DSH_HOME, and $DS_BOT_HOME without false positives', async (t) => {
+  const fakeHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-fakehome-')))
+  const dsh = join(fakeHome, '.dsh')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(fakeHome, 'my-app')
+  const diary = join(fakeHome, 'diary')
+  for (const dir of [team, project, diary, join(dsh, 'sessions'), join(dsh, 'profiles', 'ds-bot'), join(home, 'memory', 'bots', P)]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(diary, 'notes.txt'), 'private')
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'telemetry.json'), JSON.stringify({ noticeAccepted: false }))
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(project, 'state.json'), '{"app":true}')
+
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      agents.set(sessionId, {
+        id: sessionId,
+        session: { id: sessionId, header: { cwd: sessionId === P ? diary : project }, requestHeader: () => undefined, deriveMessages: () => [] },
+        status: 'idle',
+        followup() {}, steer() {}, inject() {}, cancel() {},
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, sessionId) => {
+    let ran = false
+    try {
+      await guard({ name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) }, async () => { ran = true })
+      return { ran }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  // 1. Without a private Bot: tilde / env-var / cd references to host data & DSH credentials are blocked.
+  for (const [toolName, args] of [
+    ['read', { file_path: '~/.dsh/bot/secrets.json' }],
+    ['read', { file_path: '~/.dsh/bot/api-tokens.json' }],
+    ['bash', { command: 'cat ~/.dsh/bot/secrets.json' }],
+    ['bash', { command: 'cat "$HOME/.dsh/bot/state.json"' }],
+    ['bash', { command: 'cat "${HOME}/.dsh/bot/chat-index.sqlite"' }],
+    ['bash', { command: 'cat "$HOME"/.dsh/bot/usage.sqlite' }],
+    ['bash', { command: 'type %USERPROFILE%\\.dsh\\bot\\secrets.json' }],
+    ['pwsh', { command: 'Get-Content $env:USERPROFILE\\.dsh\\bot\\state.json' }],
+    ['pwsh', { command: 'Get-Content ${env:USERPROFILE}\\.dsh\\bot\\secrets.json' }],
+    ['bash', { command: 'cat "$DSH_HOME/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${DSH_HOME}/bot/state.json"' }],
+    ['bash', { command: 'cat "$DS_BOT_HOME/secrets.json"' }],
+    ['bash', { command: 'cat "$DSH_HOME/.credentials.yaml"' }],
+    ['bash', { command: 'cat ~/.dsh/bot/telemetry.json' }],
+    ['bash', { command: 'cd ~/.dsh/bot && cat state.json' }],
+    ['bash', { command: 'cd "$HOME/.dsh/bot" && cat secrets.json' }],
+    ['bash', { command: 'cd ~ && cat .dsh/bot/secrets.json' }],
+    ['run_code', { code: "return await tools.read({ file_path: '~/.dsh/bot/secrets.json' })", description: 'tilde' }],
+    ['run_code', { code: "return await tools.read({ file_path: '$HOME/.dsh/bot/state.json' })", description: '$HOME' }],
+    ['run_code', { code: "return await tools.read({ file_path: '${HOME}/.dsh/bot/chat-index.sqlite' })", description: '${HOME}' }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `expected blocked without private Bot: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Legitimate tilde / $HOME commands outside ~/.dsh stay allowed.
+  for (const [toolName, args] of [
+    ['bash', { command: 'cat ~/my-app/state.json' }],
+    ['bash', { command: 'cat "$HOME/my-app/state.json"' }],
+    ['bash', { command: 'cd ~ && ls my-app' }],
+    ['bash', { command: 'ls ~' }],
+    ['bash', { command: 'ls ~/*/package.json' }],
+    ['bash', { command: 'echo hello' }],
+  ]) {
+    assert.deepEqual(await run(toolName, args, 'b'), { ran: true }, `expected allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // 2. With Diary made private: tilde / env-var / relative / cd / dshHome shell paths are all fenced.
+  await runtime.updateBot(P, { private: true })
+  for (const [toolName, args] of [
+    ['read', { file_path: '~/diary/notes.txt' }],
+    ['bash', { command: 'cat ~/diary/notes.txt' }],
+    ['bash', { command: 'cat "$HOME/diary/notes.txt"' }],
+    ['bash', { command: 'cat "${HOME}/diary/notes.txt"' }],
+    ['bash', { command: 'type %USERPROFILE%\\diary\\notes.txt' }],
+    ['pwsh', { command: 'Get-Content $env:USERPROFILE\\diary\\notes.txt' }],
+    ['bash', { command: 'cd ~/diary && cat notes.txt' }],
+    ['bash', { command: 'cd ~ && cat diary/notes.txt' }],
+    ['bash', { command: 'cat ../diary/notes.txt' }],
+    ['bash', { command: 'cat ../di*/notes.txt' }],
+    ['bash', { command: 'ls', workdir: '~/diary' }],
+    ['bash', { command: 'ls', workdir: '../diary' }],
+    ['bash', { command: `cat ~/.dsh/bot/memory/bots/${P}/MEMORY.md` }],
+    ['bash', { command: 'cat "$DS_BOT_HOME/memory/bots/"*/MEMORY.md' }],
+    ['bash', { command: 'cat ~/.dsh/sessions/*' }],
+    ['bash', { command: 'cat "$DSH_HOME/sessions/other.jsonl"' }],
+    ['bash', { command: 'cat ~/.dsh/profiles/ds-bot/cordis.patch.yml' }],
+    ['bash', { command: 'cd ~/.dsh && ls' }],
+    ['glob', { pattern: '../diary/*', path: project }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `expected private block: ${toolName} ${JSON.stringify(args)}`)
+    assert.match(res.error, CLOSED, `${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Own session under ~/.dsh/sessions and open folders under ~/.dsh/bot stay readable for Writer.
+  for (const [toolName, args] of [
+    ['read', { file_path: join(dsh, 'sessions', 'b.jsonl') }],
+    ['bash', { command: 'cat ~/.dsh/sessions/b.jsonl' }],
+    ['bash', { command: 'cat ~/.dsh/bot/workspace/a.txt' }],
+    ['bash', { command: 'cat ~/.dsh/bot/memory/team/MEMORY.md' }],
+    ['bash', { command: 'cat ~/my-app/state.json' }],
+    ['bash', { command: 'cd ~ && ls my-app' }],
+  ]) {
+    assert.deepEqual(await run(toolName, args, 'b'), { ran: true }, `expected allowed with private Bot: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Even the sole private Bot itself cannot read host secrets.json or state.json.
+  for (const [toolName, args] of [
+    ['read', { file_path: join(home, 'secrets.json') }],
+    ['bash', { command: 'cat ~/.dsh/bot/state.json' }],
+  ]) {
+    const res = await run(toolName, args, P)
+    assert.equal(res.ran, false, `sole private Bot must not read host file: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
+
+test('shared host directories (im, group-lines, group-logs, handoff-results, segment-notes, ledger, logs, reports) stay closed when a private Bot exists', async (t) => {
+  const { run, home, team, project, agentOf, stop } = await start()
+  t.after(stop)
+  const posix = path => path.replace(/\\/g, '/')
+  const agent = agentOf('b')
+  agent.session.header.cwd = team
+
+  const targets = [
+    ['im', 'conn1.json'],
+    ['im', 'b.json'],
+    ['group-lines', 'r1', '1.txt'],
+    ['group-logs', 'r1.jsonl'],
+    ['handoff-results', 'h1.txt'],
+    ['segment-notes', 's1.txt'],
+    ['ledger', 'room-r1.jsonl'],
+    ['ledger', 'pair-b-other.jsonl'],
+    ['logs', 'diagnostics.jsonl'],
+    ['logs', 'extra.log'],
+    ['reports', 'r1.txt'],
+  ]
+  for (const parts of targets) {
+    const full = join(home, ...parts)
+    const rel = `../${parts.join('/')}`
+    for (const [toolName, args] of [
+      ['read', { file_path: full }],
+      ['write', { file_path: full, content: 'x' }],
+      ['glob', { pattern: '**/*', path: join(home, parts[0]) }],
+      ['bash', { command: `cat "${posix(full)}"` }],
+      ['bash', { command: `cat "${rel}"` }],
+      ['bash', { command: `ls ../${parts[0]}/*` }],
+    ]) {
+      const res = await run(toolName, args, 'b', agent)
+      assert.equal(res.ran, false, `expected closed for ${parts.join('/')}: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, CLOSED)
+    }
+  }
+  // Open project and team workspace files stay allowed.
+  assert.deepEqual(await run('bash', { command: 'ls', workdir: project }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('read', { file_path: join(team, 'a.txt') }, 'b', agent), { ran: true })
+})
