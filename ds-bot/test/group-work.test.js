@@ -2705,9 +2705,12 @@ test('after the round went on, lines a member writes close together reach the gr
   await settle(() => host.agentOf('r1').calls.length === 1)
   const done = host.takePost()
   assert.deepEqual([done.source.late, done.source.done, done.source.askedBy], [true, true, 'a'])
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '索引也改完了。'))
-  const batch = logLines(host).filter(line => line.botId === 'b')
+  // No settle-loop here: the held-step flush is awaited ahead of the final reply and
+  // both draw synchronously before the wake relay can be enqueued, so the in-memory
+  // room log is already final once the relay exists.
+  const batch = rt.roomOf('r1').log.filter(line => line.botId === 'b')
   assert.equal(batch.at(-1).text, '整理好了，在 docs/ 下。', 'the final bubble carries only the final answer')
+  assert.equal(batch.find(line => line.text === '索引也改完了。') !== undefined, true, 'the held step line went out as its own post')
   assert.ok(batch.find(line => line.text === '索引也改完了。')?.seq < batch.at(-1).seq, 'the held step line lands before the final answer')
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
   await settle(() => true)

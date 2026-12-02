@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clip, createClock, escapeRegExp, estimateTokens, excerpt, isColor, normalize, splitRef, textOf, unquote } from '../src/host/text.js'
+import { clip, createClock, escapeRegExp, estimateTokens, excerpt, isColor, normalize, splitRef, stripReasoning, textOf, unquote } from '../src/host/text.js'
 
 test('textOf joins the text blocks only', () => {
   assert.equal(textOf([{ type: 'text', text: ' a ' }, { type: 'image' }, { type: 'text', text: 'b' }, { type: 'text', text: 3 }]), 'a \nb')
@@ -99,4 +99,87 @@ test('createClock formats month, day, and 24-hour time', () => {
   assert.equal(clock(Date.UTC(2025, 0, 2, 0, 5)), '01-02 00:05')
   assert.equal(clock(undefined), '?')
   assert.equal(clock(Number.NaN), '?')
+})
+
+// #2731: reasoning markup a gateway inlines into the text stream is stripped by a linear
+// scanner — code (fenced or inline) shields it, everything else goes, and untouched text
+// is returned byte for byte.
+test('stripReasoning removes think markup and keeps the answer', () => {
+  assert.equal(stripReasoning('<think>internal plan</think>\n\nThe answer is 42.'), 'The answer is 42.')
+  assert.equal(stripReasoning('<think>only reasoning, no answer</think>'), '')
+  assert.equal(stripReasoning('<thinking>alternate tag</thinking>\n\nAnswer.'), 'Answer.')
+  assert.equal(stripReasoning('<think>cut off mid-reasoning never closed'), '')
+  assert.equal(stripReasoning('<THINK>upper case</THINK>answer'), 'answer')
+  assert.equal(stripReasoning('<think foo="bar">with attributes</think>answer'), 'answer')
+  assert.equal(stripReasoning('<think>x</think >answer'), 'answer')
+  assert.equal(stripReasoning('<think/>answer'), 'answer')
+  assert.equal(stripReasoning('</think>dangling closer'), 'dangling closer')
+  assert.equal(stripReasoning('plain text, nothing to strip'), 'plain text, nothing to strip')
+  assert.equal(stripReasoning(''), '')
+  assert.equal(stripReasoning(undefined), '')
+})
+
+test('stripReasoning joins words across a stripped span with one space', () => {
+  assert.equal(stripReasoning('prefix <think>middle</think> suffix'), 'prefix suffix')
+  assert.equal(stripReasoning('prefix<think>middle</think>suffix'), 'prefix suffix')
+  assert.equal(stripReasoning('a <think>x</think> b <think>y</think> c'), 'a b c')
+})
+
+test('stripReasoning strips nested spans completely', () => {
+  assert.equal(stripReasoning('<think>outer <think>inner</think> leaked outer</think>answer'), 'answer')
+  assert.equal(stripReasoning('<think>outer <think>inner</think> leaked outer</think>'), '')
+  assert.equal(stripReasoning(`${'<think>'.repeat(200)}deep${'</think>'.repeat(200)}answer`), 'answer')
+})
+
+test('stripReasoning keeps think tags inside inline code spans', () => {
+  assert.equal(stripReasoning('We strip `<think>` tags.'), 'We strip `<think>` tags.')
+  assert.equal(stripReasoning('``<think>shielded</think>`` after'), '``<think>shielded</think>`` after')
+  // A span still open at the end of the text is literal text and shields nothing.
+  assert.equal(stripReasoning('text `unclosed inline <think>stripped</think>'), 'text `unclosed inline')
+  // Only a run of the exact same length closes a span.
+  assert.equal(stripReasoning('``x` <think>stripped</think>'), '``x`')
+  // A span cannot cross a blank line.
+  assert.equal(stripReasoning('`open <think>in span\n\n` <think>stripped</think> end'), '`open')
+})
+
+test('stripReasoning keeps think tags inside fenced code blocks', () => {
+  assert.equal(stripReasoning('Use it like this:\n\n```html\n<think>not reasoning, literal html</think>\n```\n\nDone.'), 'Use it like this:\n\n```html\n<think>not reasoning, literal html</think>\n```\n\nDone.')
+  assert.equal(stripReasoning('~~~\n<think>tilde fence</think>\n~~~\nafter'), '~~~\n<think>tilde fence</think>\n~~~\nafter')
+  // An indented fence (inside a Markdown list) is a fence.
+  assert.equal(stripReasoning('  ```js\n<think>list indented</think>\n  ```\nafter'), '  ```js\n<think>list indented</think>\n  ```\nafter')
+  // A closing fence may be longer than the opening one; it does not shield what follows.
+  assert.equal(stripReasoning('```\n<think>in fence</think>\n````\nafter <think>real</think> done'), '```\n<think>in fence</think>\n````\nafter done')
+  // An unclosed fence shields through the end of the text.
+  assert.equal(stripReasoning('```\nnever closed fence\n<think>hidden</think>'), '```\nnever closed fence\n<think>hidden</think>')
+})
+
+test('stripReasoning never mutates text nothing was stripped from', () => {
+  assert.equal(stripReasoning('  indented untouched  '), '  indented untouched  ')
+  assert.equal(stripReasoning('x\n\n\ny'), 'x\n\n\ny')
+  assert.equal(stripReasoning('```\na\n\n\nb\n```'), '```\na\n\n\nb\n```')
+  assert.equal(stripReasoning('trailing newlines\n\n'), 'trailing newlines\n\n')
+})
+
+test('stripReasoning collapses blank lines only around stripped regions', () => {
+  assert.equal(stripReasoning('before\n\n\n<think>x</think>\n\n\nafter'), 'before\n\nafter')
+  assert.equal(stripReasoning('one\n\n<think>x</think>\n\ntwo'), 'one\n\ntwo')
+  assert.equal(stripReasoning('one<think>x</think>\n\n\ntwo'), 'one\n\ntwo')
+})
+
+test('stripReasoning stays linear on adversarial input', () => {
+  const measure = (input) => {
+    const start = performance.now()
+    const out = stripReasoning(input)
+    return { ms: performance.now() - start, out }
+  }
+  // 150k unclosed inline backtick runs: no quadratic rescanning of would-be spans.
+  const backticks = measure(`${'`a '.repeat(50_000)}<think>secret</think> tail`)
+  assert.equal(backticks.out.includes('secret'), false)
+  // 300k chars of whitespace-padded lines: indentation is consumed in one jump per line.
+  const padded = measure(`${'x\n'.concat(' '.repeat(100), '\n').repeat(3_000)}<think>secret</think>`)
+  assert.equal(padded.out.includes('secret'), false)
+  // 200k angle brackets that are not tags: no per-bracket rescan for the closing '>'.
+  const angles = measure(`${'x<'.repeat(100_000)}<think>secret</think>`)
+  assert.equal(angles.out.includes('secret'), false)
+  for (const { ms } of [backticks, padded, angles]) assert.ok(ms < 250, `adversarial input took ${ms}ms`)
 })

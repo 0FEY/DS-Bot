@@ -259,3 +259,137 @@ test('a final reply with a mention publishes the mention verbatim and nothing el
   assert.equal(finalLine.text.includes('Let me verify this first'), false)
   assert.equal(host.agentOf('gc').calls.length, 0, 'a mention in the final reply is display-only and wakes nobody')
 })
+
+// R1/P1-1: on a late turn the held-step flush serializes strictly ahead of the final
+// reply. While the step's ledger write is held open, NOTHING of the reply may reach
+// `onRoomLine` / `roomLineAdded` (IM relay, mobile push), and once it lands the step
+// precedes the answer in both emission order and seq.
+test('a late turn emits the held step strictly before the final reply', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const emitted = []
+  rt.onRoomLine((room, line) => {
+    if (line.botId === 'b' && line.kind === undefined) emitted.push({ seq: line.seq, text: line.text })
+  })
+  const added = []
+  rt.roomLineAdded = (room, line) => {
+    if (line.botId === 'b' && line.kind === undefined) added.push({ seq: line.seq, text: line.text })
+  }
+  const first = host.round('leak-order', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '收到，开始整理。' }, { type: 'tool-call', id: 'k1', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '索引也改完了。' }, { type: 'tool-call', id: 'k2', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
+  host.emit('gb', 'tool/result', { callId: 'k2' })
+  // Hold every ledger write open: the held step's post cannot complete, so the reply
+  // must not even start publishing. A fire-and-forget flush would let it race ahead.
+  const realWritten = rt.ledger.written
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  rt.ledger.written = (book) => gate.then(() => realWritten(book))
+  try {
+    host.finish('gb', '整理好了，在 docs/ 下。')
+    for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(emitted.some(line => line.text === '整理好了，在 docs/ 下。'), false, 'the reply is not emitted while the step write is held')
+    assert.equal(emitted.some(line => line.text === '索引也改完了。'), false, 'the held step is not emitted before its write lands')
+    assert.equal(host.agentOf('r1').calls.length, 0, 'no wake relay either')
+    release()
+    await settle(() => host.agentOf('r1').calls.length === 1)
+  } finally {
+    rt.ledger.written = realWritten
+    release()
+  }
+  const texts = emitted.map(line => line.text)
+  assert.deepEqual(texts, ['收到，开始整理。', '索引也改完了。', '整理好了，在 docs/ 下。'], 'IM relay sees the steps strictly before the final reply')
+  assert.deepEqual(added.map(line => line.text), texts, 'mobile push sees the same order')
+  assert.ok(emitted[1].seq < emitted[2].seq, 'the step seq precedes the reply seq')
+})
+
+// R1/P1-1 cold room: a turn that never went through a round (no ledger anchor) posts its
+// steps and reply through the group Session relay. The step relays must reach the inbox
+// strictly ahead of the reply relay, so their seqs cannot invert.
+test('a cold-room late turn enqueues its step post before the reply post', async (t) => {
+  const host = await start(t)
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'user/message', { content: [{ type: 'text', text: 'background job pwsh-3 finished' }], source: { kind: 'tool-jobs', form: 'notice' } })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '下载完了，开始解压。' }, { type: 'tool-call', id: 'k1', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '解压到一半。' }, { type: 'tool-call', id: 'k2', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
+  host.emit('gb', 'tool/result', { callId: 'k2' })
+  host.finish('gb', '解压好了。')
+  await settle(() => host.agentOf('r1').calls.length === 3)
+  const posts = host.agentOf('r1').calls.map(message => (message.content ?? []).filter(block => block?.type === 'text').map(block => block.text).join('\n'))
+  assert.equal(posts[0], '[Group post from Writer]\n下载完了，开始解压。')
+  assert.equal(posts[1], '[Group post from Writer]\n解压到一半。')
+  assert.equal(posts[2], '[Group post from Writer]\n解压好了。')
+})
+
+// R1/P1-2: a late final reply equal to the single line still held in the debounce buffer
+// is not a repeat — it never went out. It publishes as the final reply (carrying the
+// askedBy wake), not as a quiet step post, and never twice.
+test('a late final reply equal to the single held line publishes once as the final reply', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const host = await start(t)
+  const first = host.round('leak-single', host.say('@Chief 安排一下文档'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '收到，开始整理。' }, { type: 'tool-call', id: 'k1', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  t.mock.timers.tick(ROOM_WORK_GRACE_MS)
+  await settle(() => first() !== undefined)
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '整理好了，在 docs/ 下。' }, { type: 'tool-call', id: 'k2', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
+  host.emit('gb', 'tool/result', { callId: 'k2' })
+  host.finish('gb', '整理好了，在 docs/ 下。')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const done = host.agentOf('r1').calls[0]
+  assert.deepEqual([done.source.late, done.source.done, done.source.askedBy], [true, true, 'a'], 'the caller is woken for the result')
+  const batch = rt.roomOf('r1').log.filter(line => line.botId === 'b' && line.kind === undefined)
+  assert.deepEqual(batch.map(line => line.text), ['收到，开始整理。', '整理好了，在 docs/ 下。'], 'the line publishes exactly once, as the final reply')
+  const finalLine = batch.at(-1)
+  assert.equal(finalLine.route?.kind, 'result', 'it goes out as the result-routed final reply, not a quiet step post')
+  assert.equal(typeof finalLine.duration, 'number', 'the final reply carries its turn duration')
+  const work = rt.coordDb.listWorks({ botId: 'b', limit: 200 }).find(item => item.workId.startsWith('rw_call'))
+  assert.equal(work?.resultRef, `G${finalLine.seq}`, 'the settled work cites the reply line')
+  const caller = rt.coordDb.listWorks({ botId: 'a', limit: 200 }).find(item => item.workId.startsWith('rw_caller'))
+  assert.deepEqual((caller?.apiMeta?.results ?? []).map(item => item.seq), [finalLine.seq], 'the caller work records the reply seq')
+})
+
+// R1/P1-2 in round: the same single-line promotion applies while the round is live, and
+// the turn counts as posted — never passed — because its narration went out.
+test('an in-round final reply equal to the single held line publishes as the final reply', async (t) => {
+  const host = await start(t)
+  const first = host.round('leak-inround', host.say('@Writer 看一下'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: 'Tests passed' }, { type: 'tool-call', id: 'k1', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: 'Rechecking after another change' }, { type: 'tool-call', id: 'k2', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
+  host.emit('gb', 'tool/result', { callId: 'k2' })
+  host.finish('gb', 'Rechecking after another change')
+  await settle(() => first() !== undefined)
+  const lines = rt.roomOf('r1').log.filter(line => line.botId === 'b' && line.kind === undefined)
+  assert.deepEqual(lines.map(line => line.text), ['Tests passed', 'Rechecking after another change'], 'the line publishes exactly once')
+  assert.deepEqual(first().passed ?? [], [], 'a turn whose narration all went out is posted, not passed')
+  const finalLine = lines.at(-1)
+  assert.equal(typeof finalLine.duration, 'number', 'the promoted line is the final reply, not an undated step post')
+})
