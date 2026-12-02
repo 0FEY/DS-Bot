@@ -904,7 +904,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'styles.js': 'export const installStyles = () => {}',
     'text.js': 'export const MENTION_ORIGIN = "https://bot.mention.invalid/"; export const currentPart = x => x?.sessionId ?? x?.id ?? ""',
     'themes.js': 'export const allThemes = () => ({ deepseek: {} }); export const effectsOf = () => "full"; export const flatWidthOf = () => 100; export const layoutOf = () => "bubbles"; export const themeCss = () => ""; export const themesOf = () => ({}); export const widthOf = () => 100',
-    'appearance.js': 'export const appearanceCss = () => ""; export const onSafeAppearance = () => () => {}; export const pictureUrl = () => ""; export const safeAppearance = () => false; export const watchSafeAppearance = () => () => {}',
+    'appearance.js': 'export const appearanceCss = () => ""; export const effectiveBackground = () => undefined; export const onSafeAppearance = () => () => {}; export const pictureUrl = () => ""; export const safeAppearance = () => false; export const setPinnedPicture = () => {}; export const watchSafeAppearance = () => () => {}',
     'api.js': 'export const call = async () => ({})',
     'shared-appearance.js': 'export const readAppearance = () => ({})',
     'mode.js': 'export const paintMode = () => {}',

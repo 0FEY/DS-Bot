@@ -17,7 +17,7 @@ import {
   teamActions,
 } from './team-core/index.js'
 import { themeCss, shellTokens, surfaceColors, registry, registerShape, registerTheme, allThemes, themesOf, layoutOf, effectsOf, widthOf, flatWidthOf } from './themes.js'
-import { appearanceCss, backgroundShown, onSafeAppearance, pictureUrl, safeAppearance, userCss, watchSafeAppearance } from './appearance.js'
+import { appearanceCss, backgroundShown, disposePictureCache, effectiveBackground, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, userCss, watchSafeAppearance } from './appearance.js'
 import { dshAppearanceCss } from './appearance-dsh.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart } from './text.js'
@@ -347,6 +347,7 @@ export function apply(ctx) {
     let key = ''
     let releaseTokens = null
     let activeTheme = null
+    const pictureOwner = {}
     // A third-party skin's glass sliders change DSH's background tokens; the surfaces
     // follow them through --bt-skin-*, and nothing is set while the tokens are opaque.
     // DS Bot's own background sets the panes itself (appearance.js); the skin bridge then stays out.
@@ -389,6 +390,8 @@ export function apply(ctx) {
       const open = shownSessionId()
       const chat = open === undefined ? undefined : snapshot.byId?.[open] ?? snapshot.roomsById?.[open]
       const safe = safeAppearance()
+      const shownBackground = effectiveBackground(prefs.appearance, chat?.background, safe)
+      setPinnedPicture(pictureOwner, shownBackground?.kind === 'image' ? shownBackground.image : undefined)
       const lookCss = [
         appearanceCss({ appearance: prefs.appearance, theme: themes[id], background: chat?.background, pictureUrl: picture => pictureUrl(picture, call, render), safe, user: false }),
         dshAppearanceCss({ appearance: prefs.appearance, fonts: false }),
@@ -437,6 +440,8 @@ export function apply(ctx) {
       offShown()
       offSafe()
       stopSafe()
+      setPinnedPicture(pictureOwner, undefined)
+      disposePictureCache()
       look.remove()
       userSheet.remove()
       offTheme()
@@ -657,6 +662,8 @@ export function apply(ctx) {
     // before the navigation so the Bot skin never flashes.
     openAgentSession: (sessionId) => {
       nav.bumpNavSeq()
+      cancelMessageJump?.()
+      cancelMessageJump = null
       const fromInbox = ui.getSnapshot().inbox === true
       ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
       setPlain(true)

@@ -99,12 +99,15 @@ export { clearFailedSends, pruneFailedSends }
 
 let failedSendSeq = 0
 const liveWithdrawByChat = new Map()
-// Per-chat monotonic revision tracking ownership of the saved draft slot so a late
-// unmounted send failure never overwrites a newer draft written after switching chats.
+// Per-chat revision tracking ownership of the saved draft slot so a late unmounted send
+// failure never overwrites a newer draft written after switching chats. Values come from
+// one module-level sequence: evicting a chat's slot can never make a later revision reuse 1.
 const draftRevisions = new Map()
 const MAX_DRAFT_REVISIONS = 256
+let draftRevisionSeq = 0
+const nextDraftRevision = () => ++draftRevisionSeq
 const writeDraft = (entry) => {
-  const next = (draftRevisions.get(entry.chatId) ?? 0) + 1
+  const next = nextDraftRevision()
   lruSet(draftRevisions, entry.chatId, next, MAX_DRAFT_REVISIONS)
   keepDraft(entry)
   return next
@@ -124,7 +127,7 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
   }
   if (!chatId) return
   const merged = mergeRescuedDraft(readSavedDraftText(chatId), incoming)
-  lruSet(draftRevisions, chatId, (draftRevisions.get(chatId) ?? 0) + 1, MAX_DRAFT_REVISIONS)
+  lruSet(draftRevisions, chatId, nextDraftRevision(), MAX_DRAFT_REVISIONS)
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
 

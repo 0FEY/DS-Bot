@@ -432,8 +432,8 @@ test('pictureUrl decodes data URLs into blob URLs without calling fetch and noti
 })
 
 
-test('pictureUrl keeps a bounded LRU, revokes inactive object URLs, and protects the active background', async (t) => {
-  const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
+test('pictureUrl keeps a bounded LRU, revokes inactive object URLs, and protects pinned backgrounds', async (t) => {
+  const { pictureUrl, disposePictureCache, setPinnedPicture } = await import('../src/client/appearance.js')
   disposePictureCache()
   const origCreate = URL.createObjectURL
   const origRevoke = URL.revokeObjectURL
@@ -458,30 +458,76 @@ test('pictureUrl keeps a bounded LRU, revokes inactive object URLs, and protects
   }
 
   const activeId = 'a'.repeat(64)
+  const firstOwner = {}
+  const secondOwner = {}
+  setPinnedPicture(firstOwner, activeId)
+  setPinnedPicture(secondOwner, activeId)
   const activeUrl = await load(activeId)
-  for (let i = 1; i <= 18; i += 1) {
-    if (i % 2 === 0) assert.equal(pictureUrl(activeId, call), activeUrl)
-    await load(`${i}`.padStart(64, 'b'))
-  }
+  for (let i = 1; i <= 20; i += 1) await load(`${i}`.padStart(64, 'b'))
 
-  assert.equal(made, 19)
-  assert.equal(revoked.length, 3, 'the cache holds at most 16 ready or loading pictures')
+  assert.equal(made, 21)
+  assert.equal(revoked.length, 5, 'the cache holds at most 16 ready object URLs')
   assert.ok(revoked.includes('blob:bounded-2'), 'the least recently used inactive picture is evicted')
-  assert.ok(!revoked.includes(activeUrl), 'the background still being painted is never revoked by eviction')
-  assert.equal(pictureUrl(activeId, call), activeUrl)
+  assert.ok(!revoked.includes(activeUrl), 'a pinned background is never revoked by eviction')
+
+  setPinnedPicture(firstOwner, undefined)
+  await load('c'.repeat(64))
+  assert.equal(revoked.length, 6)
+  assert.ok(!revoked.includes(activeUrl), 'the second reference keeps the pinned background alive')
+
+  setPinnedPicture(secondOwner, undefined)
+  await load('d'.repeat(64))
+  assert.ok(revoked.includes(activeUrl), 'the background is revoked once unpinned and evicted')
 
   disposePictureCache()
-  assert.ok(revoked.includes(activeUrl), 'the dispose path revokes an active URL when the window tears down')
   assert.equal(revoked.length, made, 'every created object URL is eventually revoked')
 })
 
-test('disposePictureCache revokes a late object URL instead of caching it', async (t) => {
+test('failed picture retries live outside the object URL cache cap', async (t) => {
   const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
   disposePictureCache()
   const origCreate = URL.createObjectURL
   const origRevoke = URL.revokeObjectURL
+  let made = 0
   const revoked = []
-  URL.createObjectURL = () => 'blob:late-picture'
+  URL.createObjectURL = () => `blob:valid-${++made}`
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  t.after(() => {
+    disposePictureCache()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const call = async (endpoint, payload) => ({ id: payload.id, mime: 'image/png', image: PNG })
+  const load = async (id) => {
+    pictureUrl(id, call, () => {})
+    await tick()
+  }
+  for (let i = 0; i < 16; i += 1) await load(`${i}`.padStart(64, 'b'))
+  assert.equal(made, 16)
+  assert.deepEqual(revoked, [])
+
+  let badCalls = 0
+  const badCall = async () => { badCalls += 1; return { image: 'https://example.invalid/bg.png' } }
+  for (let i = 0; i < 6; i += 1) {
+    pictureUrl(`${i}`.padStart(64, 'f'), badCall, () => {})
+    await tick()
+  }
+  assert.equal(badCalls, 6)
+  pictureUrl('0'.padStart(64, 'f'), badCall, () => {})
+  assert.equal(badCalls, 6, 'a failed load is not retried inside its retry window')
+  assert.equal(made, 16)
+  assert.deepEqual(revoked, [], 'failed loads never evict valid cached blobs')
+})
+
+test('disposePictureCache leaves a late load undecoded and uncached', async (t) => {
+  const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
+  disposePictureCache()
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  let created = 0
+  const revoked = []
+  URL.createObjectURL = () => { created += 1; return 'blob:late-picture' }
   URL.revokeObjectURL = (url) => { revoked.push(url) }
   t.after(() => {
     disposePictureCache()
@@ -496,7 +542,8 @@ test('disposePictureCache revokes a late object URL instead of caching it', asyn
   disposePictureCache()
   resolvePicture({ id, mime: 'image/png', image: PNG })
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(revoked, ['blob:late-picture'])
+  assert.equal(created, 0, 'staleness is checked before decoding and creating an object URL')
+  assert.deepEqual(revoked, [])
   assert.equal(loaded, 0, 'a disposed load has no live view to repaint')
 })
 

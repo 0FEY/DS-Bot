@@ -104,7 +104,7 @@ export function jumpToMountedMessage(root, target, currentSession, isCurrent) {
     if (!isCurrent() || Date.now() - started >= 2000) { finish(); return }
     const row = currentSession() === target.sessionId ? findMessageRow(root, target) : undefined
     if (row) { highlightMessage(row); finish(); return }
-    timer = setTimeout(find, 50)
+    if (!cancelled) timer = setTimeout(find, 50)
   }
   if (root !== null && typeof root === 'object') jumps.set(root, cancel)
   timer = setTimeout(find, 0)

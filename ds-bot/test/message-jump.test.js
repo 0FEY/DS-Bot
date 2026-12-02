@@ -143,6 +143,14 @@ test('jumpToMountedMessage cancels a prior jump and its cancel stops later DOM q
   assert.equal(timers.size, 1)
   cancelJumpToMountedMessage(root)
   assert.equal(timers.size, 0, 'the root-level cancel path clears the in-flight jump')
+
+  let cancelDuringQuery
+  const cancellingRoot = { querySelectorAll: () => { cancelDuringQuery?.(); return [] } }
+  cancelDuringQuery = jumpToMountedMessage(cancellingRoot, target, () => 'session', () => true)
+  assert.equal(timers.size, 1)
+  const [cancelId] = timers.keys()
+  fire(cancelId)
+  assert.equal(timers.size, 0, 'a cancel during the DOM query does not schedule another poll')
   first()
   second()
 })

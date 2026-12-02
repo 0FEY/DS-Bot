@@ -8,7 +8,7 @@
 // one in the layer while it is open.
 import { FONT_SIZE, fontStack, readAppearance, SURFACE } from '../shared/appearance.js'
 import { surfaceVars, veilColors, washColor } from './themes.js'
-import { lruGet } from './lru.js'
+import { lruGet, lruSet } from './lru.js'
 import { mountUserStylesheet } from './theme-css.js'
 
 const DENSITY = {
@@ -112,10 +112,16 @@ export function userCss(appearance, safe = false, doc = globalThis.document) {
   return ''
 }
 
+/** The background a window paints: a chat's own valid background first, then the team's. */
+export function effectiveBackground(appearance, background, safe = false) {
+  if (safe) return undefined
+  return readAppearance({ background }).background ?? readAppearance(appearance).background
+}
+
 // The background in effect and its paint. A picture still loading, missing or broken has no
 // paint, and then nothing lets the page through: the panes keep their solid colors.
 function painted({ appearance, background, pictureUrl = () => undefined, safe = false }) {
-  const shown = safe ? undefined : (readAppearance({ background }).background ?? readAppearance(appearance).background)
+  const shown = effectiveBackground(appearance, background, safe)
   return { shown, paint: shown === undefined ? undefined : backgroundPaint(shown, pictureUrl) }
 }
 
@@ -152,21 +158,18 @@ function dataUrlToBlob(url, fallbackMime = '') {
 }
 
 // Pictures, loaded once per id and kept as object URLs: the id is the hash of the bytes.
-// The cache is a bounded LRU. A key asked for on the current paint is active while a few
-// newer paints replace it, so eviction cannot revoke the URL underneath the background that
-// is still being painted; once inactive, eviction revokes the object URL it pinned. A
-// picture that could not be read is asked for again only after a while, not on every redraw.
+// Ready object URLs are a bounded LRU. Views pin the picture they paint; eviction skips a
+// pinned picture even when it is the oldest, because revoking its URL would blank the
+// background underneath the current paint. A load still in flight holds no blob yet, so it
+// does not evict one; failed loads live outside the blob cache and never displace one either.
 const pictures = new Map()
-const activePictures = new Set()
+const failedPictures = new Map()
+const pinnedByOwner = new Map()
+const pinCounts = new Map()
 const MAX_PICTURES = 16
-const MAX_ACTIVE_PICTURES = 4
+const MAX_LOADING_PICTURES = 16
+const MAX_FAILED_PICTURES = 32
 const RETRY_MS = 60_000
-
-const markActivePicture = (id) => {
-  activePictures.delete(id)
-  activePictures.add(id)
-  while (activePictures.size > MAX_ACTIVE_PICTURES) activePictures.delete(activePictures.values().next().value)
-}
 
 const revokePicture = (url) => {
   if (typeof URL?.revokeObjectURL !== 'function') return
@@ -181,20 +184,62 @@ const retirePicture = (id) => {
 }
 
 const evictPictures = () => {
-  while (pictures.size > MAX_PICTURES) {
+  let loading = 0
+  let ready = 0
+  for (const entry of pictures.values()) {
+    if (entry.state === 'loading') loading += 1
+    if (entry.state === 'ready') ready += 1
+  }
+  while (loading > MAX_LOADING_PICTURES) {
     let victim
-    for (const id of pictures.keys()) {
-      if (!activePictures.has(id)) { victim = id; break }
+    for (const [id, entry] of pictures) {
+      if (entry.state === 'loading' && !pinCounts.has(id)) { victim = id; break }
+    }
+    if (victim === undefined) break
+    retirePicture(victim)
+    loading -= 1
+  }
+  while (ready > MAX_PICTURES) {
+    let victim
+    for (const [id, entry] of pictures) {
+      if (entry.state === 'ready' && !pinCounts.has(id)) { victim = id; break }
     }
     if (victim === undefined) return
     retirePicture(victim)
+    ready -= 1
   }
+}
+
+/**
+ * Pin the picture a view paints. Changing an owner's picture holds the new pin before
+ * releasing the old one, so eviction never sees the current background unpinned.
+ * @param {unknown} owner - the view holding the pin
+ * @param {string | undefined} id - the picture id, or undefined to release the owner's pin
+ */
+export function setPinnedPicture(owner, id) {
+  const next = typeof id === 'string' && id !== '' ? id : undefined
+  const previous = pinnedByOwner.get(owner)
+  if (previous === next) return
+  if (next !== undefined) {
+    pinCounts.set(next, (pinCounts.get(next) ?? 0) + 1)
+    pinnedByOwner.set(owner, next)
+  } else {
+    pinnedByOwner.delete(owner)
+  }
+  if (previous !== undefined) {
+    const count = (pinCounts.get(previous) ?? 0) - 1
+    if (count > 0) pinCounts.set(previous, count)
+    else pinCounts.delete(previous)
+  }
+  evictPictures()
 }
 
 /** Drop every cached picture URL, and revoke a late load instead of caching it. */
 export function disposePictureCache() {
-  for (const id of [...pictures.keys()]) retirePicture(id)
-  activePictures.clear()
+  for (const id of pictures.keys()) retirePicture(id)
+  pinnedByOwner.clear()
+  pinCounts.clear()
+  failedPictures.clear()
 }
 
 /**
@@ -205,37 +250,38 @@ export function disposePictureCache() {
  */
 export function pictureUrl(id, call, loaded) {
   const known = lruGet(pictures, id)
-  markActivePicture(id)
   if (known?.state === 'ready') return known.url
   if (known?.state === 'loading') {
     if (typeof loaded === 'function') known.waiters.add(loaded)
     return undefined
   }
-  if (known === undefined || (known.state === 'failed' && Date.now() - known.at > RETRY_MS)) {
-    const entry = { state: 'loading', waiters: new Set() }
-    if (typeof loaded === 'function') entry.waiters.add(loaded)
+  const failedAt = lruGet(failedPictures, id)
+  if (failedAt !== undefined && Date.now() - failedAt <= RETRY_MS) return undefined
+  if (failedAt !== undefined) failedPictures.delete(id)
+  const entry = { state: 'loading', waiters: new Set() }
+  if (typeof loaded === 'function') entry.waiters.add(loaded)
+  pictures.delete(id)
+  pictures.set(id, entry)
+  evictPictures()
+  const failed = () => {
+    if (pictures.get(id) !== entry) return
     pictures.delete(id)
-    pictures.set(id, entry)
-    evictPictures()
-    const failed = () => {
-      if (pictures.get(id) !== entry) return
-      pictures.delete(id)
-      pictures.set(id, { state: 'failed', at: Date.now() })
-    }
-    void call('background-picture', { id }).then((picture) => {
-      const blob = dataUrlToBlob(picture?.image, picture?.mime)
-      if (blob === null) { failed(); return }
-      let objectUrl
-      try { objectUrl = URL.createObjectURL(blob) } catch { failed(); return }
-      if (pictures.get(id) !== entry) { revokePicture(objectUrl); return }
-      pictures.delete(id)
-      pictures.set(id, { state: 'ready', url: objectUrl })
-      evictPictures()
-      for (const notify of entry.waiters) {
-        try { notify() } catch { /* isolate one view's repaint error from other waiters */ }
-      }
-    }, failed)
+    lruSet(failedPictures, id, Date.now(), MAX_FAILED_PICTURES)
   }
+  void call('background-picture', { id }).then((picture) => {
+    if (pictures.get(id) !== entry) return
+    const blob = dataUrlToBlob(picture?.image, picture?.mime)
+    if (blob === null) { failed(); return }
+    let objectUrl
+    try { objectUrl = URL.createObjectURL(blob) } catch { failed(); return }
+    if (pictures.get(id) !== entry) { revokePicture(objectUrl); return }
+    pictures.delete(id)
+    pictures.set(id, { state: 'ready', url: objectUrl })
+    evictPictures()
+    for (const notify of entry.waiters) {
+      try { notify() } catch { /* isolate one view's repaint error from other waiters */ }
+    }
+  }, failed)
   return undefined
 }
 

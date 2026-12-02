@@ -18,7 +18,7 @@ import { BotReturn, TeamSidebar, YouAvatar } from '../../../ds-bot/src/client/si
 import { installStyles } from '../../../ds-bot/src/client/styles.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
 import { allThemes, effectsOf, flatWidthOf, layoutOf, themeCss, themesOf, widthOf } from '../../../ds-bot/src/client/themes.js'
-import { appearanceCss, onSafeAppearance, pictureUrl, safeAppearance, watchSafeAppearance } from '../../../ds-bot/src/client/appearance.js'
+import { appearanceCss, effectiveBackground, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, watchSafeAppearance } from '../../../ds-bot/src/client/appearance.js'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { readAppearance } from '../../../ds-bot/src/shared/appearance.js'
 import { paintMode } from './mode.js'
@@ -104,6 +104,10 @@ const CLASSIC_BROWSER_OWNER = 'classic'
 function useTheme(prefs, chat, actions, registryVersion) {
   const [loaded, setLoaded] = useState(0)
   const [safe, setSafe] = useState(safeAppearance)
+  const pictureOwnerRef = useRef(null)
+  if (pictureOwnerRef.current === null) pictureOwnerRef.current = {}
+  const pinnedBackground = effectiveBackground(prefs?.appearance, chat?.background, safe)
+  const pinnedPicture = pinnedBackground?.kind === 'image' ? pinnedBackground.image : undefined
   useEffect(() => onSafeAppearance((on) => {
     setSafe(on)
     if (on) actions.notice?.(t('Safe appearance: the background and your stylesheet are off in this window. Turn them back on in Settings → Appearance.'))
@@ -118,8 +122,8 @@ function useTheme(prefs, chat, actions, registryVersion) {
       pictureUrl: id => pictureUrl(id, call, () => setLoaded(count => count + 1)),
     })
     document.head.append(style)
-    const effectiveBackground = safe ? undefined : (chat?.background ?? appearance.background)
-    document.body.dataset.btMaterial = (appearance.material === false || Boolean(effectiveBackground)) ? 'off' : 'on'
+    const visibleBackground = effectiveBackground(prefs?.appearance, chat?.background, safe)
+    document.body.dataset.btMaterial = (appearance.material === false || Boolean(visibleBackground)) ? 'off' : 'on'
     if (prefs?.motion) document.body.dataset.btMotion = prefs.motion
     else delete document.body.dataset.btMotion
     document.body.dataset.btEffects = effectsOf(prefs)
@@ -140,6 +144,11 @@ function useTheme(prefs, chat, actions, registryVersion) {
       style.remove()
     }
   }, [prefs, chat?.background, safe, loaded, registryVersion])
+  useLayoutEffect(() => {
+    const owner = pictureOwnerRef.current
+    setPinnedPicture(owner, pinnedPicture)
+    return () => setPinnedPicture(owner, undefined)
+  }, [pinnedPicture])
   const mode = readAppearance(prefs?.appearance).mode
   useEffect(() => paintMode(mode), [mode])
 }

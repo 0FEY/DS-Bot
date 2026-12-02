@@ -9,7 +9,7 @@ import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, S
 import { BotAvatar } from './mark.js'
 import { accentIn, BACKGROUND_STARTS, deriveThemeMode, moveBasics, themesOf, effectsOf, flatWidthOf, layoutOf, thinkingShown, widthOf, MESSAGE_WIDTH } from './themes.js'
 import { parseVscodeTheme } from './vscode-theme-import.js'
-import { backgroundPaint, DEFAULT_APPEARANCE_CHANGE, leaveSafeAppearance, onSafeAppearance, pictureUrl, safeAppearance, triggerColorMorph } from './appearance.js'
+import { backgroundPaint, DEFAULT_APPEARANCE_CHANGE, leaveSafeAppearance, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, triggerColorMorph } from './appearance.js'
 import { call } from './api.js'
 import { BLUR, contrast, DENSITIES, DIM, FONT_SIZE, fontStack, LINE_HEIGHT, MAX_BACKGROUND_BYTES, MAX_CSS, MAX_FONT, READABLE, readAppearance, readThemeFile, SURFACE, themeFile, utf8Length } from '../shared/appearance.js'
 import { Segmented, useLinger } from './motion.js'
@@ -132,6 +132,12 @@ function ColorInput({ label, value, save, hint, scope, disabled = false }) {
 // reads the live theme and background.
 function LookPreview({ roster, prefs, background }) {
   const [, setLoaded] = useState(0)
+  const owner = useId()
+  const pinnedPicture = background?.kind === 'image' ? background.image : undefined
+  useLayoutEffect(() => {
+    setPinnedPicture(owner, pinnedPicture)
+    return () => setPinnedPicture(owner, undefined)
+  }, [owner, pinnedPicture])
   const paint = background === undefined ? undefined : backgroundPaint(background, id => pictureUrl(id, call, () => setLoaded(count => count + 1)))
   const bots = roster.bots ?? []
   const main = roster.byId?.[roster.mainBotIds?.[0]] ?? bots[0]

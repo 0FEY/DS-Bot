@@ -34096,8 +34096,12 @@ function userCss(appearance, safe2 = false, doc = globalThis.document) {
   mountUserStylesheet(doc, safe2 ? "" : css ?? "");
   return "";
 }
+function effectiveBackground(appearance, background, safe2 = false) {
+  if (safe2) return void 0;
+  return readAppearance({ background }).background ?? readAppearance(appearance).background;
+}
 function painted({ appearance, background, pictureUrl: pictureUrl2 = () => void 0, safe: safe2 = false }) {
-  const shown = safe2 ? void 0 : readAppearance({ background }).background ?? readAppearance(appearance).background;
+  const shown = effectiveBackground(appearance, background, safe2);
   return { shown, paint: shown === void 0 ? void 0 : backgroundPaint(shown, pictureUrl2) };
 }
 var backgroundShown = (options) => painted(options).paint !== void 0;
@@ -34128,15 +34132,13 @@ function dataUrlToBlob(url, fallbackMime = "") {
   }
 }
 var pictures = /* @__PURE__ */ new Map();
-var activePictures = /* @__PURE__ */ new Set();
+var failedPictures = /* @__PURE__ */ new Map();
+var pinnedByOwner = /* @__PURE__ */ new Map();
+var pinCounts = /* @__PURE__ */ new Map();
 var MAX_PICTURES = 16;
-var MAX_ACTIVE_PICTURES = 4;
+var MAX_LOADING_PICTURES = 16;
+var MAX_FAILED_PICTURES = 32;
 var RETRY_MS = 6e4;
-var markActivePicture = (id) => {
-  activePictures.delete(id);
-  activePictures.add(id);
-  while (activePictures.size > MAX_ACTIVE_PICTURES) activePictures.delete(activePictures.values().next().value);
-};
 var revokePicture = (url) => {
   if (typeof URL?.revokeObjectURL !== "function") return;
   try {
@@ -34151,69 +34153,108 @@ var retirePicture = (id) => {
   if (entry.state === "ready") revokePicture(entry.url);
 };
 var evictPictures = () => {
-  while (pictures.size > MAX_PICTURES) {
+  let loading = 0;
+  let ready = 0;
+  for (const entry of pictures.values()) {
+    if (entry.state === "loading") loading += 1;
+    if (entry.state === "ready") ready += 1;
+  }
+  while (loading > MAX_LOADING_PICTURES) {
     let victim;
-    for (const id of pictures.keys()) {
-      if (!activePictures.has(id)) {
+    for (const [id, entry] of pictures) {
+      if (entry.state === "loading" && !pinCounts.has(id)) {
+        victim = id;
+        break;
+      }
+    }
+    if (victim === void 0) break;
+    retirePicture(victim);
+    loading -= 1;
+  }
+  while (ready > MAX_PICTURES) {
+    let victim;
+    for (const [id, entry] of pictures) {
+      if (entry.state === "ready" && !pinCounts.has(id)) {
         victim = id;
         break;
       }
     }
     if (victim === void 0) return;
     retirePicture(victim);
+    ready -= 1;
   }
 };
+function setPinnedPicture(owner, id) {
+  const next = typeof id === "string" && id !== "" ? id : void 0;
+  const previous = pinnedByOwner.get(owner);
+  if (previous === next) return;
+  if (next !== void 0) {
+    pinCounts.set(next, (pinCounts.get(next) ?? 0) + 1);
+    pinnedByOwner.set(owner, next);
+  } else {
+    pinnedByOwner.delete(owner);
+  }
+  if (previous !== void 0) {
+    const count = (pinCounts.get(previous) ?? 0) - 1;
+    if (count > 0) pinCounts.set(previous, count);
+    else pinCounts.delete(previous);
+  }
+  evictPictures();
+}
 function disposePictureCache() {
-  for (const id of [...pictures.keys()]) retirePicture(id);
-  activePictures.clear();
+  for (const id of pictures.keys()) retirePicture(id);
+  pinnedByOwner.clear();
+  pinCounts.clear();
+  failedPictures.clear();
 }
 function pictureUrl(id, call2, loaded) {
   const known = lruGet(pictures, id);
-  markActivePicture(id);
   if (known?.state === "ready") return known.url;
   if (known?.state === "loading") {
     if (typeof loaded === "function") known.waiters.add(loaded);
     return void 0;
   }
-  if (known === void 0 || known.state === "failed" && Date.now() - known.at > RETRY_MS) {
-    const entry = { state: "loading", waiters: /* @__PURE__ */ new Set() };
-    if (typeof loaded === "function") entry.waiters.add(loaded);
+  const failedAt = lruGet(failedPictures, id);
+  if (failedAt !== void 0 && Date.now() - failedAt <= RETRY_MS) return void 0;
+  if (failedAt !== void 0) failedPictures.delete(id);
+  const entry = { state: "loading", waiters: /* @__PURE__ */ new Set() };
+  if (typeof loaded === "function") entry.waiters.add(loaded);
+  pictures.delete(id);
+  pictures.set(id, entry);
+  evictPictures();
+  const failed = () => {
+    if (pictures.get(id) !== entry) return;
     pictures.delete(id);
-    pictures.set(id, entry);
+    lruSet(failedPictures, id, Date.now(), MAX_FAILED_PICTURES);
+  };
+  void call2("background-picture", { id }).then((picture) => {
+    if (pictures.get(id) !== entry) return;
+    const blob = dataUrlToBlob(picture?.image, picture?.mime);
+    if (blob === null) {
+      failed();
+      return;
+    }
+    let objectUrl;
+    try {
+      objectUrl = URL.createObjectURL(blob);
+    } catch {
+      failed();
+      return;
+    }
+    if (pictures.get(id) !== entry) {
+      revokePicture(objectUrl);
+      return;
+    }
+    pictures.delete(id);
+    pictures.set(id, { state: "ready", url: objectUrl });
     evictPictures();
-    const failed = () => {
-      if (pictures.get(id) !== entry) return;
-      pictures.delete(id);
-      pictures.set(id, { state: "failed", at: Date.now() });
-    };
-    void call2("background-picture", { id }).then((picture) => {
-      const blob = dataUrlToBlob(picture?.image, picture?.mime);
-      if (blob === null) {
-        failed();
-        return;
-      }
-      let objectUrl;
+    for (const notify of entry.waiters) {
       try {
-        objectUrl = URL.createObjectURL(blob);
+        notify();
       } catch {
-        failed();
-        return;
       }
-      if (pictures.get(id) !== entry) {
-        revokePicture(objectUrl);
-        return;
-      }
-      pictures.delete(id);
-      pictures.set(id, { state: "ready", url: objectUrl });
-      evictPictures();
-      for (const notify of entry.waiters) {
-        try {
-          notify();
-        } catch {
-        }
-      }
-    }, failed);
-  }
+    }
+  }, failed);
   return void 0;
 }
 var SAFE_KEY = "ds-bot.safe-appearance";
@@ -34506,7 +34547,7 @@ function jumpToMountedMessage(root, target, currentSession, isCurrent) {
       finish();
       return;
     }
-    timer2 = setTimeout(find, 50);
+    if (!cancelled) timer2 = setTimeout(find, 50);
   };
   if (root !== null && typeof root === "object") jumps.set(root, cancel);
   timer2 = setTimeout(find, 0);
@@ -48645,6 +48686,12 @@ function ColorInput({ label, value, save, hint, scope, disabled = false }) {
 }
 function LookPreview({ roster, prefs, background }) {
   const [, setLoaded] = (0, import_react33.useState)(0);
+  const owner = (0, import_react33.useId)();
+  const pinnedPicture = background?.kind === "image" ? background.image : void 0;
+  (0, import_react33.useLayoutEffect)(() => {
+    setPinnedPicture(owner, pinnedPicture);
+    return () => setPinnedPicture(owner, void 0);
+  }, [owner, pinnedPicture]);
   const paint = background === void 0 ? void 0 : backgroundPaint(background, (id) => pictureUrl(id, call, () => setLoaded((count) => count + 1)));
   const bots = roster.bots ?? [];
   const main = roster.byId?.[roster.mainBotIds?.[0]] ?? bots[0];
@@ -85741,6 +85788,7 @@ function apply(ctx) {
     let key = "";
     let releaseTokens = null;
     let activeTheme = null;
+    const pictureOwner = {};
     let ownBackground = false;
     const skin = writeSkinSurfaceVars(document, () => activeTheme === null || ownBackground ? {} : readSkinSurfaceVars(document, activeTheme));
     let skinRaf = 0;
@@ -85780,6 +85828,8 @@ function apply(ctx) {
       const open = shownSessionId();
       const chat = open === void 0 ? void 0 : snapshot.byId?.[open] ?? snapshot.roomsById?.[open];
       const safe2 = safeAppearance();
+      const shownBackground = effectiveBackground(prefs.appearance, chat?.background, safe2);
+      setPinnedPicture(pictureOwner, shownBackground?.kind === "image" ? shownBackground.image : void 0);
       const lookCss = [
         appearanceCss({ appearance: prefs.appearance, theme: themes[id], background: chat?.background, pictureUrl: (picture) => pictureUrl(picture, call, render), safe: safe2, user: false }),
         dshAppearanceCss({ appearance: prefs.appearance, fonts: false })
@@ -85828,6 +85878,8 @@ function apply(ctx) {
       offShown();
       offSafe();
       stopSafe();
+      setPinnedPicture(pictureOwner, void 0);
+      disposePictureCache();
       look.remove();
       userSheet.remove();
       offTheme();
@@ -86044,6 +86096,8 @@ function apply(ctx) {
     // before the navigation so the Bot skin never flashes.
     openAgentSession: (sessionId) => {
       nav.bumpNavSeq();
+      cancelMessageJump?.();
+      cancelMessageJump = null;
       const fromInbox = ui.getSnapshot().inbox === true;
       ui.set((state) => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: "details", renaming: false, tab: null, task: null, taskDeck: null }));
       setPlain(true);
