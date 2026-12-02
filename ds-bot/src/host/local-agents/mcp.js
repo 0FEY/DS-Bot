@@ -193,12 +193,13 @@ export function packMcpTools(listed, { schemaBudget, coreTools = DEFAULT_CORE_TO
 export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
-  constructor(tools, onCall, { onToolsListed, onStreamsEmpty, schemaBudget, coreTools } = {}) {
+  constructor(tools, onCall, { onToolsListed, onStreamsEmpty, onCallClosed, schemaBudget, coreTools } = {}) {
     this.token = randomBytes(32).toString('hex')
     this.tools = tools
     this.onCall = onCall
     this.onToolsListed = onToolsListed
     this.onStreamsEmpty = onStreamsEmpty
+    this.onCallClosed = onCallClosed
     this.schemaBudget = Number.isSafeInteger(schemaBudget) && schemaBudget > 0 ? schemaBudget : undefined
     this.coreTools = Array.isArray(coreTools) ? coreTools : DEFAULT_CORE_TOOLS
     this.calls = new Map()
@@ -500,7 +501,11 @@ export class LoopbackMcp {
       send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: entry.progress * KEEPALIVE_MS, message: 'waiting for the tool result' } })
     }, KEEPALIVE_MS)
     timer.unref?.()
-    response.on('close', cleanup)
+    response.on('close', () => {
+      if (settled) return
+      cleanup()
+      this.onCallClosed?.(callId)
+    })
     this.calls.set(callId, entry)
     Promise.resolve()
       .then(() => this.onCall({ name: targetName, arguments: targetArgs, callId }))
