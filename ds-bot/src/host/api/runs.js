@@ -1035,6 +1035,16 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  function stopBlockedPartRuns(messages) {
+    for (const message of messages) {
+      const runId = byRequestId.get(message?.source?.rpcId)
+      const tracker = active.get(runId)
+      if (tracker?.run.status === 'queued' && tracker.run.target.kind === 'bot' && tracker.run.mode === 'chat') {
+        finishRun(tracker, 'stopped', { error: { code: 'api/stopped', message: 'The queued prompt stayed in the previous part after a provider content block' } })
+      }
+    }
+  }
+
   function handleSessionEvent(session, event) {
     const sid = session?.id
     if (!sid || !event) return
@@ -1424,7 +1434,13 @@ export function createRunCoordinator(rt, auth) {
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey }) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
-    const cleanMode = mode === 'task' ? 'task' : 'chat'
+    if (mode === 'task') {
+      throw Object.assign(
+        new Error('External API mode="task" was retired because per-Bot background task sessions were removed (#2808). Use mode="chat" instead.'),
+        { status: 410, code: 'bot/unsupported' },
+      )
+    }
+    const cleanMode = 'chat'
     const cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
@@ -2052,6 +2068,7 @@ export function createRunCoordinator(rt, auth) {
     disposed = true
     if (rt.reconcileApiRuns === reconcileInterruptedApiRunsAsync) rt.reconcileApiRuns = undefined
     if (rt.onApiCardClosed === onApiCardClosed) rt.onApiCardClosed = undefined
+    if (rt.stopBlockedPartRuns === stopBlockedPartRuns) rt.stopBlockedPartRuns = undefined
     detachListeners()
     offApproval?.()
     offTaskEvent?.()
@@ -2070,6 +2087,7 @@ export function createRunCoordinator(rt, auth) {
 
   rt.reconcileApiRuns = reconcileInterruptedApiRunsAsync
   rt.onApiCardClosed = onApiCardClosed
+  rt.stopBlockedPartRuns = stopBlockedPartRuns
   reconcileInterruptedApiRuns()
 
   return {
