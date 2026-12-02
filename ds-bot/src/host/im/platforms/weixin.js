@@ -65,7 +65,7 @@ const hasMatchingOrigin = (url, bases) => {
 const trustedIlinkBase = (raw, configuredBases = []) => {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
-  if (trimmed === '') return undefined
+  if (trimmed === '' || trimmed.includes('?') || trimmed.includes('#')) return undefined
   let url
   try {
     url = new URL(trimmed)
@@ -167,6 +167,9 @@ export default {
       signal: AbortSignal.timeout?.(POLL_TIMEOUT_MS) ?? undefined,
     }).catch(() => undefined)
     const body = await response?.json().catch(() => ({})) ?? {}
+    // Re-check that this loginId was not invalidated or consumed by another
+    // concurrent poll while our status request was in flight.
+    if (logins.get(String(loginId)) !== held) return { status: 'expired' }
     const status = String(body.status ?? 'wait')
     if (status === 'expired' || status === 'invalid') { logins.delete(String(loginId)); return { status: 'expired' } }
     if (status === 'scaned' || status === 'scaned_but_redirect' || status === 'binded_redirect') return { status: 'scanned' }

@@ -629,4 +629,61 @@ test('QR login accepts official iLink HTTPS origins and exact configured baseUrl
     () => runLogin('http://relay.example.com/', { baseUrl: 'https://relay.example.com/' }),
     error => /untrusted server address/i.test(error?.message ?? '') && error.permanent === true,
   )
+
+  // Empty query or empty fragment (`?` / `#`) must also be rejected so path concatenation never lands in query/hash.
+  for (const bad of ['https://ilinkai.weixin.qq.com/?', 'https://ilinkai.weixin.qq.com/#', 'https://ilinkai.weixin.qq.com?']) {
+    await assert.rejects(
+      () => runLogin(bad),
+      error => /untrusted server address/i.test(error?.message ?? '') && error.permanent === true,
+      `empty query/fragment baseurl ${bad} must be rejected`,
+    )
+  }
+})
+
+test('weixin QR login: in-flight concurrent poll cannot complete after another poll invalidates loginId', async () => {
+  let pollCount = 0
+  let releaseSecondPoll
+  const secondPollGate = new Promise((resolve) => { releaseSecondPoll = resolve })
+  const fetchMock = async (url) => {
+    const href = String(url)
+    if (href.includes('/ilink/bot/get_bot_qrcode')) {
+      return new Response(JSON.stringify({ qrcode: 'qr-race', qrcode_img_content: 'weixin://qr/race' }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })
+    }
+    pollCount += 1
+    if (pollCount === 1) {
+      return new Response(JSON.stringify({
+        status: 'confirmed',
+        baseurl: 'http://127.0.0.1:8080/',
+        bot_token: 'bad-tok',
+        ilink_bot_id: 'bot-1',
+        ilink_user_id: 'owner-1',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    await secondPollGate
+    return new Response(JSON.stringify({
+      status: 'confirmed',
+      baseurl: 'https://ilinkai.weixin.qq.com/',
+      bot_token: 'good-tok',
+      ilink_bot_id: 'bot-1',
+      ilink_user_id: 'owner-1',
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const env = {
+    fetch: fetchMock,
+    config: {},
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+  const { loginId } = await weixin.loginStart(env)
+  const first = weixin.loginWait(loginId, env)
+  const second = weixin.loginWait(loginId, env)
+  await assert.rejects(
+    () => first,
+    error => /untrusted server address/i.test(error?.message ?? '') && error.permanent === true,
+  )
+  releaseSecondPoll()
+  const secondRes = await second
+  assert.equal(secondRes.status, 'expired', 'in-flight poll must see expired once loginId was invalidated')
 })
