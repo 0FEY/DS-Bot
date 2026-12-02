@@ -850,6 +850,9 @@ export function install(rt) {
               : listClassicSubagents(rt, body.sessionId, readSignal)))
           } catch (error) {
             if (readSignal.aborted) return fail('The Classic session read was cancelled or timed out', 'bot/unavailable')
+            if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+              return fail('The Classic session journal could not be read', 'bot/unavailable')
+            }
             throw windowError(error)
           }
         }
