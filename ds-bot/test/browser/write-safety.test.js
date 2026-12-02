@@ -124,6 +124,10 @@ async function fixtureServer() {
     } else if (path === '/bigform') {
       const pad = Number.parseInt(new URL(request.url ?? '/', `http://${request.headers.host}`).searchParams.get('pad') ?? '10', 10)
       html('Big form', `<div>${'A'.repeat(pad)}</div><a href="/link">Read more</a>`)
+    } else if (path === '/same-tab-truncate-form') {
+      html('Truncate form', `<form method="post" action="/truncate">
+        <button type="submit">Publish broken same tab</button>
+      </form>`)
     } else if (path === '/upload-on-change') {
       html('Immediate upload', `<input type="file" aria-label="Send file" onchange="fetch('/upload', {method:'POST', body:this.files[0]})">`)
     } else if (path === '/review-form') {
@@ -925,6 +929,51 @@ test('a cross-origin truncated popup carries the write observation', { timeout: 
   await gateScope.run(gate, () => session.click(findRef(page, 'Publish cross blank')))
   assert.equal(actions.length, 2)
   await waitFor(() => fixture.counters.xtruncate === 2)
+})
+
+test('cross-origin popup bindings expire after observation and do not unlock later writes', { timeout: 25_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish cross blank')))
+  assert.match(result, /was sent, but its result is unknown/)
+
+  // Observe the cross-origin popup (localhost) to lift the first 127.0.0.1 lock.
+  const popupTab = (await session.tabs()).findIndex(tab => tab.url !== fixture.url)
+  assert.notEqual(popupTab, -1)
+  await session.selectTab(popupTab)
+
+  // Trigger a second, unrelated unknown write on 127.0.0.1 (no popup).
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const backOnOriginal = await session.selectTab(originalTab)
+  const secondUnknown = await gateScope.run(gate, () => session.click(findRef(backOnOriginal, 'Publish delayed')))
+  assert.match(secondUnknown, /was sent, but its result is unknown/)
+
+  // Returning to the old cross-origin popup without navigating it must NOT unlock
+  // the second write: its binding belonged only to the first unknown write.
+  await session.selectTab(popupTab)
+  await session.open('about:blank')
+  const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
+  assert.match(blocked, /An earlier "Publish delayed" action on 127\.0\.0\.1 has an unknown result/)
+})
+
+test('explicit session.open to an unrelated origin after chrome-error does not unlock the write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('same-tab-truncate-form', fixture.url).href)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish broken same tab')))
+  assert.match(result, /was sent, but its result is unknown/)
+
+  // Explicitly navigating away to another origin (localhost) must drop the
+  // chrome-error fallback binding rather than adopting localhost as evidence for
+  // the 127.0.0.1 write.
+  await session.open(fixture.url.replace('127.0.0.1', 'localhost'))
+  await session.open('about:blank')
+  const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
+  assert.match(blocked, /An earlier "Publish broken same tab" action on 127\.0\.0\.1 has an unknown result/)
 })
 
 test('a truncated snapshot only resolves refs the model can see', { timeout: 15_000 }, async (t) => {

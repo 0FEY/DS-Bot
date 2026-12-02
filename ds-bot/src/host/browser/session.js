@@ -265,6 +265,13 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     const live = new URL(target.url()).origin
     const binding = unknownPageOrigins.get(target)
     if (!binding) return live
+    // The binding lives only while the exact unknown write it was recorded for is
+    // still awaiting observation; once observed, cleared, or superseded, drop it so
+    // old popups never unlock later writes or mask their own live origin.
+    if (unknownByOrigin.get(binding.origin) !== binding.entry || binding.entry.observed) {
+      unknownPageOrigins.delete(target)
+      return live
+    }
     // The binding is the fallback for a page whose own origin is null, the way a
     // chrome-error page's is.
     if (live === 'null') return binding.origin
@@ -279,7 +286,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       return binding.origin
     }
     // A tab that moved on to another origin no longer carries the write's evidence,
-    // so it must not report the write's origin forever.
+    // so remove the binding rather than letting it revive later.
+    unknownPageOrigins.delete(target)
     return live
   }
 
@@ -587,14 +595,15 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   }
 
   async function unknownResult(action, error, target, resultPages = []) {
-    unknownByOrigin.set(action.origin, {
+    const entry = {
       origin: action.origin,
       host: action.host,
       kind: action.kind,
       label: action.label,
       at: Date.now(),
       observed: false,
-    })
+    }
+    unknownByOrigin.set(action.origin, entry)
     // Evidence of the write lives in the action's page or in a popup it opened. The
     // binding is what lets a snapshot of one of them count as observing the write,
     // even after the page ended on a chrome-error page whose own origin is null.
@@ -605,10 +614,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     const safeOrigin = page => {
       try { return new URL(page.url()).origin } catch { return 'null' }
     }
-    unknownPageOrigins.set(target, { origin: action.origin, at: safeOrigin(target) })
+    unknownPageOrigins.set(target, { origin: action.origin, at: safeOrigin(target), entry })
     for (const resultPage of resultPages) {
       if (resultPage.isClosed()) continue
-      unknownPageOrigins.set(resultPage, { origin: action.origin, at: safeOrigin(resultPage) })
+      unknownPageOrigins.set(resultPage, { origin: action.origin, at: safeOrigin(resultPage), entry })
     }
     const detail = String(error?.message ?? error ?? 'page did not respond').replace(/\s+/g, ' ').slice(0, 120)
     const text = `The "${action.label}" action on ${action.host} was sent, but its result is unknown (${detail || 'page did not respond'}). Do not repeat it. Call browser_snapshot and look for evidence that it went through (a confirmation, the new item, an order number) before doing anything else.`
@@ -787,7 +796,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       // never appears at all and no page event can report it: only the browser target
       // list shows it. Watching the targets opened from this page through CDP is what
       // keeps such a write from looking finished while its result cannot be reached.
-      const targetWatch = { openerId: undefined, pending: new Map(), destroyedUncommitted: false, available: false }
+      const targetWatch = { openerId: undefined, pending: new Map(), destroyedUncommitted: false, destroyedError: false, available: false }
       let browserCdp
       try {
         const opener = await context.newCDPSession(target)
@@ -827,7 +836,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
           browserCdp.on('Target.targetDestroyed', ({ targetId }) => {
             if (targetWatch.pending.has(targetId)) {
               const lastUrl = targetWatch.pending.get(targetId)
-              if (!lastUrl || lastUrl === 'about:blank') targetWatch.destroyedUncommitted = true
+              if (lastUrl?.startsWith('chrome-error://')) targetWatch.destroyedError = true
+              else if (!lastUrl || lastUrl === 'about:blank') targetWatch.destroyedUncommitted = true
               targetWatch.pending.delete(targetId)
             }
           })
@@ -841,16 +851,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         if (target.isClosed() || crashedPages.has(target)) throw new Error('the browser page closed or crashed during the action')
         await waitForWriteRequests(requests)
         await settle()
-        // A window created during the action that has not committed its navigation yet
-        // gets one shared deadline to commit. An empty target url past the deadline is
-        // a write whose page never arrived: its outcome cannot be observed.
-        if (targetWatch.available) {
-          const deadline = Date.now() + actionTimeout
-          while ([...targetWatch.pending.values()].some(url => !url) && Date.now() < deadline) {
-            await new Promise(resolve => setTimeout(resolve, 25))
-          }
-          if ([...targetWatch.pending.values()].some(url => !url)) throw new Error('the page the action opened did not finish loading')
-          if ([...targetWatch.pending.values()].some(url => url.startsWith('chrome-error://'))) throw new Error('the browser page navigated to an error page')
+        const checkDestroyedPopups = async () => {
+          if (targetWatch.destroyedError) throw new Error('the browser page navigated to an error page')
           if (targetWatch.destroyedUncommitted) {
             const hasDownload = () => (activeDownloads?.items.length ?? 0) > 0 || downloadsByPage.size > 0
             if (!hasDownload()) {
@@ -861,6 +863,18 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
             }
             if (!hasDownload()) throw new Error('the page the action opened closed before finishing')
           }
+        }
+        // A window created during the action that has not committed its navigation yet
+        // gets one shared deadline to commit. An empty target url past the deadline is
+        // a write whose page never arrived: its outcome cannot be observed.
+        if (targetWatch.available) {
+          const deadline = Date.now() + actionTimeout
+          while ([...targetWatch.pending.values()].some(url => !url) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
+          if ([...targetWatch.pending.values()].some(url => !url)) throw new Error('the page the action opened did not finish loading')
+          if ([...targetWatch.pending.values()].some(url => url.startsWith('chrome-error://'))) throw new Error('the browser page navigated to an error page')
+          await checkDestroyedPopups()
           // Playwright surfaces a committed target as a page of its own only once
           // its attach finishes, which can trail the target's url update. The popup
           // checks below skip a popup Playwright has not attached yet, so within
@@ -888,6 +902,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
             if ([...targetWatch.pending.keys()].every(surfaced)) break
             await new Promise(resolve => setTimeout(resolve, 25))
           }
+          await checkDestroyedPopups()
           if (![...targetWatch.pending.keys()].every(surfaced)) throw new Error('the page the action opened could not be observed')
         }
         // Popup waits run together: serially, every hanging popup would cost the whole
@@ -897,6 +912,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         if (target.isClosed() || crashedPages.has(target)) throw new Error('the browser page closed or crashed during the action')
         // The posts the page sent while it settled.
         await waitForWriteRequests(requests)
+        await checkDestroyedPopups()
         // A navigation that failed into an error page or crashed is not observed,
         // whether it happened in the action's own tab or in a popup it opened.
         if (target.url().startsWith('chrome-error://')) throw new Error('the browser page navigated to an error page')
@@ -965,6 +981,10 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       trackPage(target)
       current = target
       ready()
+      // An explicit navigation replaces whatever page held an earlier unknown write's
+      // fallback binding; navigating back to the write's origin still unlocks via its
+      // live origin, while opening an unrelated site must never unlock it.
+      unknownPageOrigins.delete(target)
       return finishAction(() => target.goto(String(url), { waitUntil: 'domcontentloaded', timeout: 30_000 }), target, false)
     },
     tabs,
