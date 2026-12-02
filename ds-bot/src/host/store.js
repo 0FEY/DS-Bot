@@ -1464,7 +1464,8 @@ export function install(rt) {
   const groupSessionsOf = botId => Object.values(state.rooms).map(room => room.sessions?.[botId]).filter(Boolean)
   const hasGroupVaultHistory = botId => groupSessionsOf(botId).length > 0
     || Object.values(state.rooms).some(room => room.segments?.[botId]?.length > 0)
-    || [...taskOwners.values()].some(owner => owner.botId === botId && owner.roomId !== undefined)
+    || (botOf(botId)?.tasks ?? []).some(task => typeof task?.roomId === 'string' && task.roomId !== ''
+      && (sessionIdOf(task.sessionId) !== undefined || task.segments?.some(segment => sessionIdOf(segment?.sessionId) !== undefined)))
   const dropGroupSession = (room, botId) => {
     rt.clearGroupPresented?.(room.id, botId)
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]

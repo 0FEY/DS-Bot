@@ -1979,8 +1979,13 @@ test('room-chat masks vault text in full history and in session-page deltas', as
   const { room, chief } = await team(call)
   const vault = { name: 'GUARDED_KEY', purpose: 'private mobile purpose', value: 'synthetic mobile vault value' }
   await rt.secretEndpoint('secret-set', vault)
+  const ref = await ctx.get('attachments').saveFile({ data: Buffer.from('hello'), name: `${vault.name}.txt` })
   const record = seq => ({ seq, type: 'user/message', data: {
-    source: { kind: 'user' }, content: [{ type: 'text', text: `Request ${vault.name}: ${vault.purpose}: ${vault.value}` }],
+    source: { kind: 'user' }, content: [
+      { type: 'text', text: `Request ${vault.name}: ${vault.purpose}: ${vault.value}` },
+      { type: 'file', attachment: ref },
+      { type: 'image', attachment: { attachmentId: 'image-1', name: `${vault.purpose}.png`, mediaType: 'image/png' } },
+    ],
   } })
   history[room.id] = [record(1)]
   ctx.sessions.get = () => ({ seq: history[room.id].length + 1 })
@@ -1991,6 +1996,14 @@ test('room-chat masks vault text in full history and in session-page deltas', as
   for (const { items } of [page, delta]) {
     assert.equal(items.length, 1)
     assert.equal(items[0].text, 'Request [secret]: [secret]: [secret]')
+    assert.deepEqual(items[0].fileRefs, [{ attachmentId: ref.attachmentId, name: '[secret].txt', bytes: 5 }])
+    assert.deepEqual(items[0].imageRefs, [{ attachmentId: 'image-1', name: '[secret].png', mime: 'image/png' }])
+  }
+  for (const options of [{}, { offset: 0 }, { offset: 1 }]) {
+    const download = await call('file-download', { sessionId: room.id, attachmentId: ref.attachmentId, ...options })
+    assert.equal(download.ok, true)
+    assert.equal(download.value.name, '[secret].txt')
+    assert.equal(Buffer.from(download.value.bytes, 'base64').toString(), options.offset === 1 ? 'ello' : 'hello')
   }
   const raw = `${vault.name}: ${vault.purpose}: ${vault.value}`
   rt.logRoom(rt.roomOf(room.id), { botId: chief, text: raw })

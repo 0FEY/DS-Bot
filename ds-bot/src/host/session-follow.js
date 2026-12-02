@@ -130,6 +130,9 @@ export function install(rt) {
     if (chunk?.block?.type === 'tool-call') {
       return { ...chunk, block: projectInputs(address, chunk.block) }
     }
+    if (chunk?.block?.type === 'file' || chunk?.block?.type === 'image') {
+      return { ...chunk, block: projectBlock(ownerSession(address), chunk.block) }
+    }
     return chunk
   }
   const projectAttempt = (address, stream, liveText, attemptId) => {
@@ -157,9 +160,14 @@ export function install(rt) {
         event = { ...event, data: rt.redactGroupVault(ownerSession(address), event.data) }
       }
       if (event?.type === 'user/message' && event.data) {
-        const { content, ...fields } = event.data
+        const { content, source, ...fields } = event.data
         const id = ownerSession(address)
-        event = { ...event, data: { ...rt.redactGroupVault(id, fields), content: projectContent(id, content) } }
+        const projectedSource = source === undefined ? {} : { source: projectSource(id, source) }
+        event = { ...event, data: { ...rt.redactGroupVault(id, fields), ...projectedSource, content: projectContent(id, content) } }
+      }
+      if (event?.type === 'deliverables/presented' && Array.isArray(event.data?.files)) {
+        const id = ownerSession(address)
+        event = { ...event, data: { ...event.data, files: event.data.files.map(file => rt.projectGroupFile(id, file)) } }
       }
       if (event?.type === 'assistant/attempt' && Array.isArray(event.data?.stream)) {
         return { ...event, data: { ...event.data, stream: projectAttempt(address, event.data.stream) } }
@@ -177,8 +185,20 @@ export function install(rt) {
     const botMentions = rt.sessionMentionData?.(sessionId, event.seq)
     return botMentions === undefined ? event : { ...event, botMentions }
   }
-  const projectContent = (id, content) => Array.isArray(content) ? content.map(block => typeof block?.text === 'string'
-    ? { ...block, text: rt.redactGroupVault(id, block.text) } : block) : rt.redactGroupVault(id, content)
+  const projectSource = (id, source) => {
+    if (source === null || typeof source !== 'object') return source
+    const { kind: _kind, role: _role, senderSessionId: _sender, exchangeId: _exchange, via: _via, presented, ...display } = source
+    return { ...source, ...rt.redactGroupVault(id, display),
+      ...(Array.isArray(presented) ? { presented: presented.map(file => rt.projectGroupFile(id, file)) } : {}) }
+  }
+  const projectBlock = (id, block) => {
+    if (block?.type === 'tool-call' || block?.type === 'tool_use' || block === null || typeof block !== 'object') return block
+    const { type: _type, attachment, ...display } = block
+    return { ...block, ...rt.redactGroupVault(id, display),
+      ...(attachment === undefined ? {} : { attachment: rt.projectGroupFile(id, attachment) }) }
+  }
+  const projectContent = (id, content) => Array.isArray(content)
+    ? content.map(block => projectBlock(id, block)) : rt.redactGroupVault(id, content)
   rt.projectGroupSessionEvent = (sessionId, event) => projectEvent({ kind: 'session', sessionId }, event)
   const withMentionRecords = (address, page, projectText) => {
     const baseline = page.assistantStream

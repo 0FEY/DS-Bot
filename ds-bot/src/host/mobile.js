@@ -846,6 +846,11 @@ export function install(rt) {
     const pastOwner = rt.pastOwners.get(sessionId)
     const memberBotId = groupOwner?.botId ?? (pastOwner?.roomId !== undefined ? pastOwner.botId : undefined)
     const room = rt.roomOf(sessionId) ?? rt.roomOf(groupOwner?.roomId ?? pastOwner?.roomId)
+    const projectDownload = async download => {
+      const result = await download
+      if (room === undefined) return result
+      return { ...result, name: rt.redactGroupVault(rt.sessionOfRoom(room), result.name) }
+    }
     const botId = memberBotId ?? (room === undefined
       ? rt.chatOwners.get(sessionId) ?? pastOwner?.botId ?? rt.botOf(sessionId)?.id
       : undefined)
@@ -864,7 +869,7 @@ export function install(rt) {
     const locatorKey = chunked && attachmentId !== undefined && presentedSeq === undefined ? `${sessionId}\n${attachmentId}` : undefined
     const locator = fileLocators.get(locatorKey)
     if (locator !== undefined && locator.expires > Date.now() && sessions.includes(locator.targetId)) {
-      return attachmentChunk(attachments, locator.ref, offset)
+      return projectDownload(attachmentChunk(attachments, locator.ref, offset))
     }
     for (const targetId of sessions) {
       const throughSeq = await throughSeqOf(targetId)
@@ -896,12 +901,12 @@ export function install(rt) {
                 const bytes = Buffer.alloc(Math.min(FILE_CHUNK_BYTES, info.size - offset))
                 const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset)
                 if (bytesRead !== bytes.length) throw unavailable()
-                return { name: file.name || nameOf(file.path), mime: mimeOf(file.path), bytes: bytes.toString('base64'), size: info.size, version, nextOffset: offset + bytesRead, done: offset + bytesRead === info.size }
+                return projectDownload({ name: file.name || nameOf(file.path), mime: mimeOf(file.path), bytes: bytes.toString('base64'), size: info.size, version, nextOffset: offset + bytesRead, done: offset + bytesRead === info.size })
               } finally { await handle.close() }
             }
             if (info.size > FILE_DOWNLOAD_MAX) throw tooLarge()
             const bytes = await readFile(realPath ?? file.path)
-            return { name: typeof file.name === 'string' && file.name !== '' ? file.name : nameOf(file.path), mime: mimeOf(file.path), bytes: bytes.toString('base64'), size: bytes.length }
+            return projectDownload({ name: typeof file.name === 'string' && file.name !== '' ? file.name : nameOf(file.path), mime: mimeOf(file.path), bytes: bytes.toString('base64'), size: bytes.length })
           }
           if (attachmentId === undefined) continue
           const content = Array.isArray(event?.data?.content) ? event.data.content : []
@@ -913,7 +918,7 @@ export function install(rt) {
                 fileLocators.set(locatorKey, { targetId, ref: block.attachment, expires: Date.now() + FILE_LOCATOR_TTL })
                 if (fileLocators.size > FILE_LOCATORS_KEPT) fileLocators.delete(fileLocators.keys().next().value)
               }
-              return attachmentChunk(attachments, block.attachment, offset)
+              return projectDownload(attachmentChunk(attachments, block.attachment, offset))
             }
             const chunks = []
             let size = 0
@@ -923,7 +928,7 @@ export function install(rt) {
               chunks.push(Buffer.from(chunk))
             }
             const bytes = Buffer.concat(chunks)
-            return { name: nameOf(block.attachment.name ?? 'file'), mime: mediaOf(block.attachment) ?? mimeOf(block.attachment.name ?? ''), bytes: bytes.toString('base64'), size: bytes.length }
+            return projectDownload({ name: nameOf(block.attachment.name ?? 'file'), mime: mediaOf(block.attachment) ?? mimeOf(block.attachment.name ?? ''), bytes: bytes.toString('base64'), size: bytes.length })
           }
         }
         if (page.hasMore !== true) break

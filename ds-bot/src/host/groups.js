@@ -591,23 +591,31 @@ export function install(rt) {
   // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
   // Exported so a test can pin the key space without pretending to drive the whole round.
   const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
-  const maskRoomLine = (line, mask) => {
+  const maskRoomLine = (line, mask, fileMask = mask) => {
     let projected = line
-    for (const field of ['text', 'message', 'detail', 'helper', 'path', 'title', 'next', 'presented']) {
+    for (const field of ['text', 'message', 'detail', 'helper', 'path', 'title', 'next', 'changes']) {
       if (line[field] === undefined) continue
       const value = mask(line[field])
       if (value !== line[field]) projected = { ...projected, [field]: value }
     }
+    for (const field of ['presented', 'files', 'images']) {
+      if (!Array.isArray(line[field])) continue
+      const files = line[field].map(fileMask)
+      if (files.some((file, index) => file !== line[field][index])) projected = { ...projected, [field]: files }
+    }
     return projected.text === line.text ? projected : { ...projected, mentionRefs: undefined }
   }
-  const projectRoomLine = (room, line) => maskRoomLine(line, value =>
-    rt.redactGroupVault?.(rt.sessionOfRoom(room), value) ?? value)
+  const projectRoomLine = (room, line, options) => {
+    const id = rt.sessionOfRoom(room)
+    return maskRoomLine(line, value => rt.redactGroupVault?.(id, value, options) ?? value, file =>
+      rt.projectGroupFile?.(id, file, options) ?? file)
+  }
   // Read-only observation point for tests: it only reads the keys already in the table, never
   // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
   rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
   const appendLine = (room, line, references) => {
     ensureRoomLog(room)
-    const projected = projectRoomLine(room, line)
+    const projected = projectRoomLine(room, line, { storage: true })
     if (projected !== line) line = { ...projected, eventSeq: undefined }
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
@@ -638,7 +646,8 @@ export function install(rt) {
     return record
   }
   const drawLine = (room, record) => {
-    rt.roomLineAdded?.(room, record)
+    const projected = projectRoomLine(room, record)
+    rt.roomLineAdded?.(room, projected)
     if (!memberLine(record)) return record
     // Insert in seq order, not plain append: a ledger-gated line draws after its write
     // resolves while an ungated line with a higher seq may already be in the window — the
@@ -647,7 +656,7 @@ export function install(rt) {
     const at = Number.isInteger(line.seq) ? room.log.findIndex(other => Number.isInteger(other.seq) && other.seq > line.seq) : -1
     room.log = (at === -1 ? [...room.log, line] : [...room.log.slice(0, at), line, ...room.log.slice(at)]).slice(-ROOM_LOG_MAX)
     for (const listener of roomLineListeners) {
-      try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
+      try { listener(room, projected) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
     return record
   }
@@ -849,7 +858,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch,
+    keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch, projectRoomLine,
     logRoom: (room, line) => say(room, line),
     scrubGroupVaultPosts: async (mask) => {
       for (const room of Object.values(rt.state.rooms)) {
@@ -5071,7 +5080,7 @@ export function install(rt) {
   // Posting into a room, late replies/failures, step flushing, stopping.
 
   async function postToRoom(room, sender, text, extra = {}, files = []) {
-    text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text) ?? text
+    text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text, { storage: true }) ?? text
     const { imOrigin, callerOrigin, ...postExtra } = extra
     const presented = presentedFiles(postExtra.presented)
     if (presented.length > 0) postExtra.presented = presented

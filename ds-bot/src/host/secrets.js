@@ -215,7 +215,12 @@ export function streamVaultText(getMask) {
   return (chunk, attempt = '') => {
     const key = `${attempt}:${chunk.index}`
     const mask = getMask()
-    if (mask === undefined) return chunk
+    if (mask === undefined) {
+      const prefix = pending.get(key)
+      pending.delete(key)
+      return prefix !== undefined && (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta')
+        ? { ...chunk, text: prefix + chunk.text } : chunk
+    }
     if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
       const text = (pending.get(key) ?? '') + chunk.text
       const cut = mask.pendingAt?.(text) ?? text.length
@@ -1354,6 +1359,11 @@ export function install(rt) {
       blocked = undefined
       fillSecrets(payload)
       changed()
+      if (rt.readOnly() === undefined) {
+        for (const botId of new Set(groupTombstones.flatMap(entry => entry.bots))) {
+          await purgeGroupTombstones(botId).catch(error => rt.warn('ds-bot: could not purge group vault history: %s', error?.code ?? error?.name))
+        }
+      }
       // A reading host cannot save; unlocking still works in this process.
       await rt.save().catch(() => {})
       return secretStoreStatus()
@@ -1715,18 +1725,26 @@ export function install(rt) {
     ...groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId)),
     ...(botId === undefined ? Object.values(state.secretRequests ?? {}).flat() : state.secretRequests?.[botId] ?? []),
   ].map(({ name, purpose }) => ({ name, purpose }))
-  const groupVaultMask = (sessionId, values = redactionEntries, earlier = []) => {
+  const groupVaultMask = (sessionId, values = redactionEntries, earlier = [], { storage = false } = {}) => {
     if (!isGroupSession(sessionId)) return undefined
-    if (store.locked || blocked !== undefined) return value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
+    if (store.locked || blocked !== undefined) return storage ? undefined
+      : value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
     const botId = rt.selfOf(sessionId)
     const historical = groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId))
     const metadata = [...earlier, ...groupVaultMetadata(botId)]
     return metadata.length === 0 && values === redactionEntries ? redactAnonymous
       : redactor([...values, ...historical], { anonymous: true, metadata })
   }
-  const redactGroupVault = (sessionId, value) => {
-    const mask = groupVaultMask(sessionId)
+  const redactGroupVault = (sessionId, value, options) => {
+    const mask = groupVaultMask(sessionId, undefined, undefined, options)
     return mask === undefined ? value : redactDeep(value, mask)
+  }
+  const projectGroupFile = (sessionId, file, options) => {
+    if (file === null || typeof file !== 'object') return file
+    const { attachmentId: _attachmentId, sessionId: _sessionId, mediaType: _mediaType, mime: _mime, mimeType: _mimeType, ...display } = file
+    const masked = redactGroupVault(sessionId, display, options)
+    if (masked === display) return file
+    return { ...file, ...masked }
   }
   const redactGroupVaultArgument = (sessionId, value) => {
     if (!isGroupSession(sessionId)) return value
@@ -1934,7 +1952,7 @@ export function install(rt) {
       const result = await next()
       if (result === null || typeof result !== 'object') return result
       const rotated = active !== undefined && startedWith !== redactionEntries
-      const mask = groupId !== undefined ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metadata)
+      const mask = groupId !== undefined ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metadata, { storage: true })
         : rotated ? redactor(active.values()) : redact
       return redactDeep(result, mask ?? redactAnonymous)
     } finally {
@@ -2002,7 +2020,7 @@ export function install(rt) {
     const id = rt.originalSessionId?.(options) ?? options.sessionId
     const stream = llmInput(options, next)
     if (!isGroupSession(id)) return stream
-    const project = streamVaultText(() => groupVaultMask(id))
+    const project = streamVaultText(() => groupVaultMask(id, undefined, undefined, { storage: true }))
     return (async function* () {
       for await (const chunk of stream) yield project(chunk)
     })()
@@ -2165,6 +2183,7 @@ export function install(rt) {
     onSecretPrefsChanged: onPrefsChanged,
     redactSecrets: text => redact(text),
     groupVaultMask,
+    projectGroupFile,
     redactGroupVault,
     redactGroupVaultArgument,
     purgeGroupTombstones: botId => mutate(async () => {

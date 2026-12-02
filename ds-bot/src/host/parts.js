@@ -5059,6 +5059,8 @@ export function install(rt) {
     .trim()
 
   function displayItems(partId, events, session, seedTurn, options = {}) {
+    const fileMetadata = file => rt.projectGroupFile?.(partId, file) ?? file
+    const safeText = text => rt.redactGroupVault?.(partId, text) ?? text
     const hidden = options.taskView === true ? new Set() : new Set(state.exchangeTurns[partId] ?? [])
     // Files a turn presented, attached to its closing Bot row so the phone can save
     // them: the card shows name and type, the save action names seq and index.
@@ -5093,7 +5095,7 @@ export function install(rt) {
       }
       if (event.type === 'deliverables/presented') {
         const files = Array.isArray(event.data?.files) ? event.data.files.flatMap((file, index) => (
-          typeof file?.path === 'string' && file.path.trim() !== '' ? [{ ...file, index }] : []
+          typeof file?.path === 'string' && file.path.trim() !== '' ? [{ ...fileMetadata(file), index }] : []
         )) : []
         const deliveryTurn = event.data?.turn ?? turn
         if (files.length > 0 && options.deliverables === true) {
@@ -5116,7 +5118,7 @@ export function install(rt) {
         const step = typeof event.data?.step === 'number' && Number.isInteger(event.data.step) ? event.data.step : undefined
         const refs = rt.assistantMentionRefs?.(partId, event.seq)
         const texts = content.filter(block => block?.type === 'text' && typeof block.text === 'string')
-          .map(block => stripToolCallTags(block.text)).filter(text => text.trim() !== '')
+          .map(block => stripToolCallTags(safeText(block.text))).filter(text => text.trim() !== '')
         for (const [index, text] of texts.entries()) {
           stamp(event, { kind: 'bot', text, time: event.time, ...(refs === undefined ? {} : { mentionRefs: refs[index] }), ...(step !== undefined ? { step } : {}) })
         }
@@ -5194,7 +5196,7 @@ export function install(rt) {
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
           if (turn !== undefined) item.turn = turn
-          if (reply.kind === 'user') items.push({ kind: 'user', text: reply.text, ...(reply.mentionRefs === undefined ? {} : { mentionRefs: reply.mentionRefs }), ...(reply.via ? { via: reply.via } : {}), ...item })
+          if (reply.kind === 'user') items.push({ kind: 'user', text: safeText(reply.text), ...(reply.mentionRefs === undefined ? {} : { mentionRefs: reply.mentionRefs }), ...(reply.via ? { via: reply.via } : {}), ...item })
           else if (reply.kind === undefined) {
             const messageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : undefined
             const messageIds = roomSeqs.length > 1 ? roomSeqs.map(seq => `line:${seq}`) : undefined
@@ -5202,10 +5204,10 @@ export function install(rt) {
               kind: 'post',
               botId: reply.botId ?? null,
               name: reply.name ?? null,
-              texts,
+              texts: texts.map(safeText),
               ...(mentionTimesByText.length > 1 ? { mentionTimesByText } : {}),
               ...(mentionRefsByText === undefined ? {} : { mentionRefsByText }),
-              ...(files.length > 0 ? { presented: files } : {}),
+              ...(files.length > 0 ? { presented: files.map(fileMetadata) } : {}),
               ...(claims === undefined ? {} : { claims }),
               ...(changes === undefined ? {} : { changes }),
               ...(messageId !== undefined ? { messageId } : {}),
@@ -5232,13 +5234,15 @@ export function install(rt) {
       if (source?.kind === 'user') {
         const content = Array.isArray(event.data.content) ? event.data.content : []
         const imageRefs = content.filter(block => block?.type === 'image' && block.attachment !== undefined)
-          .map(block => ({ attachmentId: block.attachment.attachmentId, mime: block.attachment.mediaType ?? block.attachment.mime ?? block.attachment.mimeType, name: block.attachment.name }))
+          .map(({ attachment }) => fileMetadata({ attachmentId: attachment.attachmentId, mime: attachment.mediaType ?? attachment.mime ?? attachment.mimeType, name: attachment.name }))
         const fileRefs = content.filter(block => block?.type === 'file' && block.attachment !== undefined)
-          .map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
+          .map(({ attachment }) => fileMetadata({ attachmentId: attachment.attachmentId, name: attachment.name, bytes: attachment.bytes }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
         const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
-        stamp(event, { kind: 'user', text: textOf(content), ...(mentionRefs === undefined ? {} : { mentionRefs }), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        const raw = textOf(content)
+        const text = safeText(raw)
+        stamp(event, { kind: 'user', text, ...(mentionRefs === undefined || text !== raw ? {} : { mentionRefs }), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(fileRefs.length > 0 ? { fileRefs } : {}), ...(via ? { via } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
@@ -5251,7 +5255,7 @@ export function install(rt) {
         // messages. A post past what a message holds came as a file, with its start.
         const content = Array.isArray(event.data.content) ? event.data.content : []
         const file = source.length === undefined ? undefined : content.find(block => block?.type === 'file')?.attachment
-        const presented = presentedFiles(source.presented)
+        const presented = presentedFiles(source.presented).map(fileMetadata)
         const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
         stamp(event, {
           kind: 'post',
@@ -5260,20 +5264,20 @@ export function install(rt) {
           ...(typeof source.exchangeId === 'string' && source.exchangeId !== '' ? { messageId: `post:${source.exchangeId}` } : {}),
           ...(source.claims === undefined ? {} : { claims: source.claims }),
           ...(source.changes === undefined ? {} : { changes: source.changes }),
-          text: textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''),
+          text: safeText(textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')),
           ...(mentionRefs === undefined ? {} : { mentionRefs }),
           ...(file ? { file, length: source.length, ...(source.wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs: source.wholePostMentionRefs }) } : {}),
           ...(presented.length > 0 ? { presented } : {}),
           time: event.time,
         })
       } else if (options.taskView === true && source?.kind === SOURCE_KIND && source.role === 'task') {
-        const brief = cleanTaskBrief(textOf(event.data.content))
+        const brief = safeText(cleanTaskBrief(textOf(event.data.content)))
         if (brief !== '') stamp(event, { kind: 'task-brief', text: brief, time: event.time })
       } else if (options.taskView === true && source?.kind === SOURCE_KIND && source.role === 'task-followup') {
-        const body = stripRelayHeader(textOf(event.data.content))
+        const body = safeText(stripRelayHeader(textOf(event.data.content)))
         if (body !== '') stamp(event, { kind: 'user', text: body, time: event.time })
       } else if (options.taskView === true && source?.kind === SOURCE_KIND && source.role === 'request') {
-        const body = stripRelayHeader(textOf(event.data.content))
+        const body = safeText(stripRelayHeader(textOf(event.data.content)))
         if (body !== '') stamp(event, { kind: 'task-brief', name: source.senderName ?? null, text: body, time: event.time })
       } else if (source?.kind === SOURCE_KIND && source.handoff !== true && source.deferred !== true && source.silent !== true && ['request', 'reply', 'report', 'stopped', 'ask_back', 'answer'].includes(source.role)) {
         stamp(event, { kind: 'event', role: source.role, botId: source.senderSessionId ?? null, name: source.senderName ?? null, roomId: source.roomId ?? null, time: event.time })

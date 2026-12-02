@@ -257,11 +257,12 @@ export function installReview(rt, memory) {
     let externalTurn = false
     const log = []
     for (const entry of reached) {
+      const line = rt.projectRoomLine?.(rt.roomOf(room.id) ?? room, entry) ?? entry
       if (entry.botId === undefined && entry.who === 'User') {
         externalTurn = entry.via !== undefined
-        if (!externalTurn) log.push(entry)
+        if (!externalTurn) log.push(line)
       } else if (!externalTurn) {
-        log.push(entry)
+        log.push(line)
       }
     }
     // A first review reads back at least to the user's latest line, which a round of

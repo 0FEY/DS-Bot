@@ -613,6 +613,32 @@ for (const locked of [false, true]) {
   })
 }
 
+test('deleted keys stay masked in settled group task pages and snapshots', async (t) => {
+  const entry = { name: 'SETTLED_KEY', purpose: 'private settled purpose', value: 'synthetic settled value' }
+  const sessionId = 'settled-task'
+  const team = { ...TEAM, bots: { m1: { ...TEAM.bots.m1, tasks: [{ id: 'task', sessionId, roomId: 'room', status: 'done' }] } }, rooms: {
+    room: { id: 'room', members: ['m1'] },
+  } }
+  const page = { cursor: 1, records: [{ type: 'event', event: { type: 'tool/call', seq: 1, data: {
+    callId: 'shell', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_SETTLED_KEY', description: entry.purpose, value: entry.value }),
+  } } }] }
+  const { call, open, stop } = start({ team, page: async () => page, follow: (_, signal) => frames([{ type: 'snapshot', ...page }], signal) })
+  t.after(stop)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  const check = async () => {
+    const result = await call('session-page', { sessionId })
+    assert.equal(result.ok, true)
+    for (const projection of [result.value, await events(await open(`id=${sessionId}`))]) {
+      const serialized = JSON.stringify(projection)
+      assert.doesNotMatch(serialized, /SETTLED_KEY|private settled purpose|synthetic settled value/)
+      assert.match(serialized, /\[secret\]/)
+    }
+  }
+  await check()
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+  await check()
+})
+
 test('group assistant streams and checkpoint request records mask vault phrases', async (t) => {
   const entry = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
   const raw = `Echo: ${entry.name}, ${entry.value}, ${entry.purpose}.`
