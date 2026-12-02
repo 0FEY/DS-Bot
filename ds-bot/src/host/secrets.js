@@ -82,7 +82,7 @@ const findNextMatch = (text, [needle, , short], from) => {
 // that contains another is replaced whole. JSON-escaped, URL-encoded, CRLF/LF, and
 // space-folded multiline forms are covered too. Pure literal scanning avoids V8's
 // 32 KiB RegExp atom limit and keeps secret text out of SyntaxError messages.
-export function redactor(entries) {
+export function redactor(entries, { anonymous = false } = {}) {
   const pairs = []
   const add = (seen, variant, label, short, priority) => {
     if (variant.length < MIN_VALUE || seen.has(variant)) return
@@ -99,7 +99,7 @@ export function redactor(entries) {
   }
   for (const { name, value } of entries) {
     if (typeof value !== 'string' || value.length < MIN_VALUE) continue
-    const label = `[secret:${name}]`
+    const label = anonymous ? '[secret]' : `[secret:${name}]`
     const multiline = /[\r\n]/.test(value)
     const lf = multiline ? value.replace(/\r\n?/g, '\n') : value
     const short = lf.length < WHOLE_VALUE
@@ -317,6 +317,9 @@ export function install(rt) {
     return removed
   }
   let writingPreviousPlaintext
+  let redactionEntries = []
+  let redactAnonymous = text => text
+  const activeShellRedactions = new Set()
   const rebuildRedactor = () => {
     pruneExpiredEphemeral()
     const entries = []
@@ -340,7 +343,14 @@ export function install(rt) {
       }
     }
     hasRedactions = entries.length > 0
+    for (const active of activeShellRedactions) {
+      for (const entry of entries) {
+        if (!active.has(entry.value)) active.set(entry.value, entry)
+      }
+    }
+    redactionEntries = entries
     redact = redactor(entries)
+    redactAnonymous = redactor(entries, { anonymous: true })
     redactedMessages = new WeakMap()
   }
   const trackEphemeralPlaintext = (value, label, { id, expiresAt } = {}) => {
@@ -1543,6 +1553,8 @@ export function install(rt) {
     return undefined
   }
   const callerOf = exec => resolveBotId(exec)
+  const isGroupExecution = exec => [exec?.agent?.id, exec?.agent?.session?.header?.id, exec?.agent?.session?.id]
+    .some(id => rt.groupOwners.has(id) || rt.taskOwners?.get(id)?.roomId !== undefined)
 
   rt.teamTools.push(defineTool({
     name: 'request_secret',
@@ -1639,8 +1651,7 @@ export function install(rt) {
       if (store.locked) return LOCKED
       const self = callerOf(exec)
       if (rt.botOf(self) === undefined) return 'Only Bots on the team can use list_secrets.'
-      const sessionId = exec.agent?.id
-      const group = rt.groupOwners.has(sessionId) || rt.taskOwners?.get(sessionId)?.roomId !== undefined
+      const group = isGroupExecution(exec)
       const visible = secretsView().filter(secret => {
         const saved = secrets.get(secret.name)
         return !saved.groupPrivate || (!group && saved.requestedBy === self && canUse(saved, self))
@@ -1659,15 +1670,27 @@ export function install(rt) {
   // result (its `content`, `meta`, and `additionalContexts` too), and the registry
   // re-renders a changed success result from its redacted value.
   ctx.on('tools/execute', async (exec, next) => {
-    if (hasExternalSecrets && SHELL_ENV_TOOLS.has(exec?.name) && typeof exec?.arguments?.command === 'string') {
+    const shell = SHELL_ENV_TOOLS.has(exec?.name)
+    if (hasExternalSecrets && shell && typeof exec?.arguments?.command === 'string') {
       const caseInsensitive = exec?.name === 'pwsh' || process.platform === 'win32'
       const botId = resolveBotId(exec)
       const names = botId === undefined ? [] : referencedExternalNames(botId, exec.arguments.command, caseInsensitive)
       if (names.length > 0) await resolveUncachedExternalForBot(botId, undefined, names)
     }
-    const result = await next()
-    if (!hasRedactions || result === null || typeof result !== 'object') return result
-    return redactDeep(result, redact)
+    const anonymous = isGroupExecution(exec)
+    const startedWith = redactionEntries
+    const active = shell ? new Map(startedWith.map(entry => [entry.value, entry])) : undefined
+    if (active !== undefined) activeShellRedactions.add(active)
+    try {
+      const result = await next()
+      if (result === null || typeof result !== 'object') return result
+      const mask = active !== undefined && startedWith !== redactionEntries
+        ? redactor(active.values(), { anonymous })
+        : anonymous ? redactAnonymous : redact
+      return redactDeep(result, mask)
+    } finally {
+      if (active !== undefined) activeShellRedactions.delete(active)
+    }
   })
 
   // Anything that still carries a value (the user pasted it, an earlier part kept it)

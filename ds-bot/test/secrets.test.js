@@ -728,6 +728,38 @@ for (const { endpoint, duplicate, fail } of [
   if (fail) assert.ok((await redactOutput(replacement)) !== replacement)
 })
 
+test('group shell results hide key names and values across a completed rotation', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'GROUP_TEST_KEY'
+  const initial = fresh()
+  const replacement = fresh()
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  assert.equal((await bench.call('secret-set', { requestId: request.id, value: initial })).ok, true)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const command = 'echo $DSH_SECRET_GROUP_TEST_KEY'
+  const exec = { name: 'bash', agent: { id: 'g-b2' }, arguments: { command } }
+  const output = stdout => ({ isError: false, value: { stdout } })
+  const ordinary = await execute(exec, async () => output(initial))
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const running = execute(exec, async () => {
+    const value = bench.env('g-b2', command).DSH_SECRET_GROUP_TEST_KEY
+    started.resolve()
+    await resume.promise
+    return output(value)
+  })
+  await started.promise
+  try {
+    assert.equal((await bench.call('secret-set', { name, value: replacement })).ok, true)
+  } finally {
+    resume.resolve()
+    await running
+  }
+  assert.deepEqual([ordinary.value.stdout === '[secret]', (await running).value.stdout === '[secret]'], [true, true])
+})
+
 test('tool results and model requests lose the values', async (t) => {
   const bench = start()
   t.after(bench.stop)
