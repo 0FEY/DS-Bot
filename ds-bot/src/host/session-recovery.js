@@ -113,6 +113,7 @@ export function install(rt) {
         repairable,
         ...(inspection?.strategy === undefined ? {} : { strategy: inspection.strategy }),
         movedBlocks: inspection?.movedBlocks ?? 0,
+        rehomedToolResults: inspection?.rehomedToolResults ?? 0,
         droppedOrphanToolResults: inspection?.droppedOrphanToolResults ?? 0,
         repairedUnresolvedToolCalls: inspection?.repairedUnresolvedToolCalls ?? 0,
         violations,

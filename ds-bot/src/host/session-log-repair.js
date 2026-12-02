@@ -1419,6 +1419,254 @@ function applyMoveReplacementsBeforeTurnEnd(events) {
   return { ordered, movedBlocks, movedCount, prefixChanges }
 }
 
+const REHOME_FORBIDDEN_INTERVENING_TYPES = new Set([
+  'session/end-seed',
+  'assistant/message',
+  'assistant/attempt',
+  'request/header',
+  'request/context',
+  'tool/call',
+  'system/message',
+  'developer/message',
+  'compaction/start',
+  'compaction/summary',
+  'compaction/prune',
+  'compaction/end',
+  DELIVERY_ACCEPTED,
+])
+
+/**
+ * Pre-Class-B rehoming (#2841): before Class B drops out-of-step `tool/result` rows,
+ * detect any late `tool/result` (`surfaceOp: 'append'`) that references an unresolved
+ * `tool/call` from a closed step. When the match is unique within the same segment
+ * (`session/end-seed` boundary) with verifiable event order, turn/step coordinates,
+ * and `sourceEventSeqs` references, move the original `tool/result` back immediately
+ * before `step/end` to preserve the real persisted tool output. When any late
+ * `tool/result` references an unresolved `tool/call` ambiguously or unverifiably,
+ * fail closed (`refusedReason`) rather than letting Class B discard it and Class C
+ * overwrite it with `TOOL_OUTCOME_UNKNOWN`.
+ */
+function applyRehomeLateToolResults(events) {
+  let segmentId = 0
+  let turn = null
+  let step = null
+  const pendingTools = new Map()
+  const unresolvedCalls = []
+  const lateResults = []
+
+  const flushUnresolvedWithoutStepEnd = () => {
+    for (const info of pendingTools.values()) {
+      unresolvedCalls.push({ ...info, stepEndIdx: -1, stepEndSeq: undefined })
+    }
+    pendingTools.clear()
+  }
+
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]
+    const data = isPlainObject(ev.data) ? ev.data : {}
+    if (ev.type === 'session/end-seed') {
+      flushUnresolvedWithoutStepEnd()
+      segmentId += 1
+      turn = null
+      step = null
+      continue
+    }
+    if (ev.type === 'turn/start') {
+      flushUnresolvedWithoutStepEnd()
+      turn = data.turn ?? null
+      step = null
+      continue
+    }
+    if (ev.type === 'turn/end') {
+      flushUnresolvedWithoutStepEnd()
+      turn = null
+      step = null
+      continue
+    }
+    if (ev.type === 'step/start') {
+      flushUnresolvedWithoutStepEnd()
+      step = data.step ?? null
+      continue
+    }
+    if (ev.type === 'step/end') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step && pendingTools.size > 0) {
+        for (const info of pendingTools.values()) {
+          unresolvedCalls.push({ ...info, stepEndIdx: i, stepEndSeq: ev.seq })
+        }
+        pendingTools.clear()
+      } else {
+        flushUnresolvedWithoutStepEnd()
+      }
+      step = null
+      continue
+    }
+    if (ev.type === 'assistant/message') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step) {
+        const content = isPlainObject(data.message) && Array.isArray(data.message.content) ? data.message.content : []
+        for (const block of content) {
+          if (isPlainObject(block) && block.type === 'tool-call' && typeof block.id === 'string' && block.id.length > 0) {
+            pendingTools.set(block.id, {
+              callId: block.id,
+              turn,
+              step,
+              started: false,
+              callSeq: undefined,
+              segmentId,
+            })
+          }
+        }
+      }
+      continue
+    }
+    if (ev.type === 'tool/call') {
+      if (turn !== null && step !== null && data.turn === turn && data.step === step && typeof data.callId === 'string') {
+        const pending = pendingTools.get(data.callId)
+        if (pending !== undefined && !pending.started) {
+          pending.started = true
+          pending.callSeq = ev.seq
+        }
+      }
+      continue
+    }
+    if (ev.type === 'tool/result' && ev.surfaceOp === 'append') {
+      const msg = isPlainObject(data.message) ? data.message : undefined
+      const callId = typeof msg?.toolCallId === 'string' && msg.toolCallId.length > 0 ? msg.toolCallId : undefined
+      const sourceCallId = isPlainObject(msg?.source) && typeof msg.source.callId === 'string' && msg.source.callId.length > 0
+        ? msg.source.callId
+        : undefined
+      const matchesStep = turn !== null && step !== null && data.turn === turn && data.step === step
+      if (matchesStep && callId !== undefined && pendingTools.has(callId)) {
+        pendingTools.delete(callId)
+      } else {
+        lateResults.push({
+          index: i,
+          event: ev,
+          segmentId,
+          callId,
+          sourceCallId,
+          turn: data.turn,
+          step: data.step,
+          sourceEventSeqs: Array.isArray(ev.sourceEventSeqs) ? ev.sourceEventSeqs : [],
+        })
+      }
+    }
+  }
+  flushUnresolvedWithoutStepEnd()
+
+  if (unresolvedCalls.length === 0 || lateResults.length === 0) {
+    return { ordered: events, rehomedCount: 0, prefixChanges: new Set() }
+  }
+
+  const refuse = reason => ({ ordered: events, rehomedCount: 0, prefixChanges: new Set(), refusedReason: reason })
+  const matchesByTarget = new Map()
+  const matchedPairs = []
+
+  for (const late of lateResults) {
+    const related = []
+    for (const u of unresolvedCalls) {
+      const matchesCallId = (late.callId !== undefined && u.callId === late.callId)
+        || (late.sourceCallId !== undefined && u.callId === late.sourceCallId)
+      const matchesCallSeq = u.callSeq !== undefined && late.sourceEventSeqs.includes(u.callSeq)
+      if (matchesCallId || matchesCallSeq) related.push(u)
+    }
+    if (related.length === 0) continue
+    if (related.length > 1) {
+      return refuse(`ambiguous late tool/result at seq ${late.event.seq} matches multiple unresolved tool calls (${related.map(u => u.callId).join(', ')})`)
+    }
+    const target = related[0]
+    if (target.stepEndIdx < 0 || !isNonNegSafeInt(target.stepEndSeq)) {
+      return refuse(`late tool/result at seq ${late.event.seq} references unresolved tool call ${target.callId} whose step lacks a closing step/end`)
+    }
+    if (late.segmentId !== target.segmentId) {
+      return refuse(`late tool/result at seq ${late.event.seq} crosses a session/end-seed segment boundary from unresolved tool call ${target.callId}`)
+    }
+    if (late.index <= target.stepEndIdx) {
+      return refuse(`late tool/result at seq ${late.event.seq} does not follow step/end seq ${target.stepEndSeq} of unresolved tool call ${target.callId}`)
+    }
+    if (late.callId !== target.callId || (late.sourceCallId !== undefined && late.sourceCallId !== target.callId)) {
+      return refuse(`late tool/result at seq ${late.event.seq} has mismatched toolCallId for unresolved tool call ${target.callId}`)
+    }
+    if (late.turn !== target.turn || late.step !== target.step) {
+      return refuse(`late tool/result at seq ${late.event.seq} has turn/step (${String(late.turn)}/${String(late.step)}) that does not match unresolved tool call ${target.callId} (${String(target.turn)}/${String(target.step)})`)
+    }
+    if (target.started) {
+      if (!isNonNegSafeInt(target.callSeq) || late.sourceEventSeqs.length === 0 || !late.sourceEventSeqs.includes(target.callSeq)) {
+        return refuse(`late tool/result at seq ${late.event.seq} does not verifiably reference tool/call seq ${String(target.callSeq)} for unresolved tool call ${target.callId}`)
+      }
+    } else if (!checkNotStartedRepair(late.event, late.event.data, late.event.data?.message, target.callId)) {
+      return refuse(`late tool/result at seq ${late.event.seq} references unstarted tool call ${target.callId} without a recorded tool/call event`)
+    }
+    if (structuralReferencedSeqs(late.event).some(seq => seq >= target.stepEndSeq)) {
+      return refuse(`late tool/result at seq ${late.event.seq} references an event at or after step/end seq ${target.stepEndSeq}`)
+    }
+    if (matchesByTarget.has(target)) {
+      return refuse(`ambiguous late tool/result: multiple late tool/result rows reference unresolved tool call ${target.callId}`)
+    }
+    matchesByTarget.set(target, late)
+    matchedPairs.push({ late, target })
+  }
+
+  if (matchedPairs.length === 0) {
+    return { ordered: events, rehomedCount: 0, prefixChanges: new Set() }
+  }
+
+  const movingToStepEnd = new Map(matchedPairs.map(({ late, target }) => [late.index, target.stepEndIdx]))
+  const lateIndexSet = new Set(lateResults.map(l => l.index))
+
+  for (const { late, target } of matchedPairs) {
+    for (let k = target.stepEndIdx + 1; k < late.index; k += 1) {
+      if (movingToStepEnd.get(k) === target.stepEndIdx) continue
+      const between = events[k]
+      if (REHOME_FORBIDDEN_INTERVENING_TYPES.has(between.type)) {
+        return refuse(`late tool/result at seq ${late.event.seq} for ${target.callId} cannot safely move across intervening ${between.type} at seq ${between.seq}`)
+      }
+      if (isPlainObject(between.surfaceOp) && between.surfaceOp.op === 'replace') {
+        return refuse(`late tool/result at seq ${late.event.seq} for ${target.callId} cannot safely move across intervening surface replacement at seq ${between.seq}`)
+      }
+      if (between.type === 'step/end') {
+        return refuse(`late tool/result at seq ${late.event.seq} for ${target.callId} cannot safely move across later step/end at seq ${between.seq}`)
+      }
+      if (between.type === 'turn/end' && between.data?.turn !== target.turn) {
+        return refuse(`late tool/result at seq ${late.event.seq} for ${target.callId} cannot safely move across later turn/end at seq ${between.seq}`)
+      }
+      if (between.type === 'tool/result') {
+        const isUnrelatedLate = between.surfaceOp === 'append' && lateIndexSet.has(k) && !movingToStepEnd.has(k)
+        if (!isUnrelatedLate) {
+          return refuse(`late tool/result at seq ${late.event.seq} for ${target.callId} cannot safely move across intervening tool/result at seq ${between.seq}`)
+        }
+      }
+    }
+  }
+
+  const insertBeforeStepEnd = new Map()
+  const removedIndices = new Set()
+  const prefixChanges = new Set()
+  for (const { late, target } of matchedPairs) {
+    removedIndices.add(late.index)
+    let list = insertBeforeStepEnd.get(target.stepEndIdx)
+    if (list === undefined) {
+      list = []
+      insertBeforeStepEnd.set(target.stepEndIdx, list)
+    }
+    list.push(late.event)
+    // Any delivery-accepted watermark pointing inside [stepEndIdx..late.index] would have
+    // its prefix membership or boundary altered by moving the late tool/result earlier.
+    for (let j = target.stepEndIdx; j <= late.index; j += 1) {
+      prefixChanges.add(events[j].seq)
+    }
+  }
+
+  const ordered = []
+  for (let i = 0; i < events.length; i += 1) {
+    if (removedIndices.has(i)) continue
+    const toInsert = insertBeforeStepEnd.get(i)
+    if (toInsert !== undefined) ordered.push(...toInsert)
+    ordered.push(events[i])
+  }
+
+  return { ordered, rehomedCount: matchedPairs.length, prefixChanges }
+}
+
 /**
  * Class B repair (#2666): drop orphan out-of-turn / out-of-step / unadvertised `tool/result`
  * records (and any exclusively dependent `compaction/prune`, replacement `tool/result`, or
@@ -1873,8 +2121,10 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
       events,
       movedBlocks: 0,
       movedCount: 0,
+      rehomedToolResults: 0,
       droppedCount: 0,
       droppedOrphanToolResults: 0,
+      repairedUnresolvedToolCalls: 0,
       seqGapFixed: false,
     }
   }
@@ -1930,8 +2180,10 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
       events: working,
       movedBlocks: 0,
       movedCount: 0,
+      rehomedToolResults: 0,
       droppedCount: 0,
       droppedOrphanToolResults: 0,
+      repairedUnresolvedToolCalls: 0,
       seqGapFixed,
       eventCountBefore: events.length,
       eventCountAfter: working.length,
@@ -1950,6 +2202,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
 
   const moved = applyMoveReplacementsBeforeTurnEnd(working)
   let candidate = working
+  let currentViolations = afterGapCheck.violations
   const movedBlocks = moved.movedBlocks
   const movedCount = moved.movedCount
   if (movedCount > 0) {
@@ -1964,6 +2217,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
       }
     }
     const afterMoveCheck = diagnoseV4Log(header, candidate)
+    currentViolations = afterMoveCheck.violations
     if (afterMoveCheck.valid) {
       if (!seqGapFixed && originalMessages !== undefined) {
         let repairedMessages
@@ -1994,8 +2248,76 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
         events: candidate,
         movedBlocks,
         movedCount,
+        rehomedToolResults: 0,
         droppedCount: 0,
         droppedOrphanToolResults: 0,
+        repairedUnresolvedToolCalls: 0,
+        seqGapFixed,
+        eventCountBefore: events.length,
+        eventCountAfter: candidate.length,
+      }
+    }
+  }
+
+  // Pre-Class-B (#2841): rehome late persisted tool/result rows that uniquely and verifiably
+  // match an orphan tool/call in the same segment before Class B can drop them. Reject
+  // auto-repair on ambiguous/unverifiable matches rather than discarding real tool output.
+  const rehomed = applyRehomeLateToolResults(candidate)
+  if (rehomed.refusedReason !== undefined) {
+    return {
+      status: 'unrepairable',
+      repaired: false,
+      violations: currentViolations,
+      reason: rehomed.refusedReason,
+    }
+  }
+  const rehomedToolResults = rehomed.rehomedCount
+  if (rehomedToolResults > 0) {
+    try {
+      candidate = remapSequence(rehomed.ordered, rehomed.prefixChanges)
+    } catch (error) {
+      return {
+        status: 'unrepairable',
+        repaired: false,
+        violations: initial.violations,
+        reason: `remapping rehomed late tool/result rows failed: ${error?.message ?? error}`,
+      }
+    }
+    const afterRehomeCheck = diagnoseV4Log(header, candidate)
+    currentViolations = afterRehomeCheck.violations
+    if (afterRehomeCheck.valid) {
+      let repairedMessages
+      try {
+        repairedMessages = deriveVisibleMessages(candidate)
+      } catch (error) {
+        return {
+          status: 'unrepairable',
+          repaired: false,
+          violations: initial.violations,
+          reason: `repaired messages could not be derived: ${error?.message ?? error}`,
+        }
+      }
+      const malformed = findMalformedToolHistory(repairedMessages)
+      if (malformed !== undefined) {
+        return {
+          status: 'unrepairable',
+          repaired: false,
+          violations: initial.violations,
+          reason: `repaired visible message history has malformed tool pairing (${malformed.kind} at message ${malformed.messageIndex}${malformed.callIds.length > 0 ? `: ${malformed.callIds.join(', ')}` : ''})`,
+        }
+      }
+      return {
+        status: 'repairable',
+        repaired: true,
+        strategy: movedCount > 0 ? 'move-replacements-and-rehome-tool-results' : 'rehome-late-tool-results',
+        violations: initial.violations,
+        events: candidate,
+        movedBlocks,
+        movedCount,
+        rehomedToolResults,
+        droppedCount: 0,
+        droppedOrphanToolResults: 0,
+        repairedUnresolvedToolCalls: 0,
         seqGapFixed,
         eventCountBefore: events.length,
         eventCountAfter: candidate.length,
@@ -2006,7 +2328,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
   // Class B: drop remaining orphan out-of-turn / out-of-step tool/result rows (#2666).
   const dropped = applyDropOrphanToolResults(candidate)
   let postDropEvents = candidate
-  let postDropViolations = afterGapCheck.violations
+  let postDropViolations = currentViolations
   if (dropped.droppedCount > 0) {
     let finalEvents
     try {
@@ -2021,14 +2343,20 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
     }
     const afterDropCheck = diagnoseV4Log(header, finalEvents)
     if (afterDropCheck.valid) {
+      const strategy = rehomedToolResults > 0
+        ? 'rehome-and-drop-orphans'
+        : movedCount > 0
+          ? 'move-replacements-and-drop-orphans'
+          : 'drop-orphan-tool-results'
       return {
         status: 'repairable',
         repaired: true,
-        strategy: movedCount > 0 ? 'move-replacements-and-drop-orphans' : 'drop-orphan-tool-results',
+        strategy,
         violations: initial.violations,
         events: finalEvents,
         movedBlocks,
         movedCount,
+        rehomedToolResults,
         droppedCount: dropped.droppedCount,
         droppedOrphanToolResults: dropped.droppedOrphanToolResults,
         repairedUnresolvedToolCalls: 0,
@@ -2078,11 +2406,13 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
             reason: `repaired visible message history has malformed tool pairing (${malformed.kind} at message ${malformed.messageIndex}${malformed.callIds.length > 0 ? `: ${malformed.callIds.join(', ')}` : ''})`,
           }
         }
-        const strategy = dropped.droppedCount > 0
-          ? 'drop-orphans-and-close-unresolved-tool-calls'
-          : movedCount > 0
-            ? 'move-replacements-and-close-unresolved-tool-calls'
-            : 'close-unresolved-tool-calls'
+        const strategy = rehomedToolResults > 0
+          ? 'rehome-and-close-unresolved-tool-calls'
+          : dropped.droppedCount > 0
+            ? 'drop-orphans-and-close-unresolved-tool-calls'
+            : movedCount > 0
+              ? 'move-replacements-and-close-unresolved-tool-calls'
+              : 'close-unresolved-tool-calls'
         return {
           status: 'repairable',
           repaired: true,
@@ -2091,6 +2421,7 @@ export function planSessionLogRepair(header, events, { frameIssues = [] } = {}) 
           events: finalEvents,
           movedBlocks,
           movedCount,
+          rehomedToolResults,
           droppedCount: dropped.droppedCount,
           droppedOrphanToolResults: dropped.droppedOrphanToolResults,
           repairedUnresolvedToolCalls: closed.repairedUnresolvedToolCalls,

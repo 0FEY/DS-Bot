@@ -1457,3 +1457,419 @@ test('P2-2 user-input clearing: new human user input clears toolHistoryRecovered
   await part2.whenIdle()
   assert.equal(calls.filter(c => c.sessionId === 'part-2').length, 1)
 })
+
+test('R3 P1-1 heldBack() re-enqueue: new-part init failure re-enqueues original message without clearing recovery guard or rolling over to part-2', async (t) => {
+  for (const simulateRestartBeforeHeldBack of [false, true]) {
+    let failFirstPart1Init = true
+    let allowPart2Success = false
+    const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+      onTurn: (_index, req) => {
+        const lastMsg = req.messages.at(-1)
+        const isHandoffAckTurn = lastMsg?.role === 'user'
+          && Array.isArray(lastMsg.content)
+          && lastMsg.content.some(b => b.type === 'text' && b.text.includes('Part 2 starts'))
+        if (req.logicalSessionId === 'part-1') {
+          if (isHandoffAckTurn) return { text: 'Ready.' }
+          return {
+            error: {
+              code: 'INVALID_REQUEST',
+              status: 400,
+              message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_heldback_loop',
+            },
+          }
+        }
+        if (req.logicalSessionId === 'part-2' && allowPart2Success) {
+          return { text: 'Recovered on part-2 after fresh human message!' }
+        }
+        return { text: 'Unexpected reply' }
+      },
+    })
+
+    // Fail new-part initialization once AFTER bot.sessionId moves to part-1 so moveOn
+    // keeps the original user message in dm-b1's inbox and defers forwarding to heldBack().
+    const origEnsureCapabilities = rt.ensureCapabilities
+    rt.ensureCapabilities = async (sessionId, ...rest) => {
+      if (sessionId === 'part-1' && failFirstPart1Init) {
+        failFirstPart1Init = false
+        throw new Error('simulated transient part-1 init failure')
+      }
+      return origEnsureCapabilities(sessionId, ...rest)
+    }
+
+    // Seed dm-b1 with an orphan tool-call in history so Layer 1 pre-step parks the user
+    // message in dm-b1's inbox and triggers a toolHistoryRepair rotation to part-1.
+    const orphanAssistant = createAssistantMessage({
+      content: [{ type: 'tool-call', id: 'call_seed_orphan', name: 'inspect_status', arguments: '{}' }],
+      source: { provider: 'mock', model: 'm' },
+    })
+    dmAgent.session.append('turn/start', { turn: 1 })
+    dmAgent.session.append('step/start', { turn: 1, step: 1 })
+    dmAgent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Earlier turn' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    dmAgent.session.append('assistant/message', { turn: 1, step: 1, message: orphanAssistant, stream: [] }, { surfaceOp: 'append' })
+    dmAgent.session.append('step/end', { turn: 1, step: 1 })
+    dmAgent.session.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+
+    // Send the user prompt that triggers Layer 1 rotation; moveOn creates part-1, flips
+    // bot.sessionId to part-1, then fails inside new-part init (ensureCapabilities('part-1')),
+    // leaving the original prompt held in dm-b1's inbox for heldBack().
+    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Original user prompt before init failure' }], source: { kind: 'user' } }))
+    assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-1', 5_000), true, 'must move pointer to part-1')
+    assert.equal(
+      await waitFor(() => warnings.some(w => w.includes('simulated transient part-1 init failure')) && !rt.isSwitchingPart('dm-b1'), 5_000),
+      true,
+      'must observe simulated new-part init failure and finish switch cleanup',
+    )
+    await dmAgent.whenIdle()
+    assert.equal(
+      [...dmAgent.inbox.nextStep, ...dmAgent.inbox.nextTurn].some(m => m.content?.some(b => b.text?.includes('Original user prompt before init failure'))),
+      true,
+      'original prompt must remain parked in dm-b1 inbox for heldBack()',
+    )
+
+    // Optionally clear in-memory guard to simulate a host restart before heldBack() runs.
+    if (simulateRestartBeforeHeldBack) {
+      rt.clearToolHistoryRecovery('part-1')
+    }
+
+    // Now run heldBack(): it must deliver the tool-history handoff AND re-enqueue the
+    // original message with its forwarded ID registered so recovery guard stays intact!
+    await rt.heldBack()
+    const part1 = agents.get('part-1')
+    assert.ok(part1, 'part-1 agent must exist')
+    assert.equal(
+      await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')), 5_000),
+      true,
+      `heldBack() re-enqueued prompt must NOT clear guard or roll over to part-2 (restart=${simulateRestartBeforeHeldBack})`,
+    )
+    await part1.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 60))
+
+    assert.equal(rt.chatOf('b1'), 'part-1', `must stay on part-1 without rolling over to part-2 (restart=${simulateRestartBeforeHeldBack})`)
+    assert.equal(agents.get('part-2'), undefined, `part-2 must not be created by re-enqueued original prompt (restart=${simulateRestartBeforeHeldBack})`)
+    assert.equal(
+      part1.session.deriveMessages().some(
+        m => m.role === 'user' && m.content.some(b => b.type === 'text' && b.text.includes('an interrupted tool call in the previous part left the history incomplete')),
+      ),
+      true,
+      'planPendingHandoffs must preserve toolHistoryRepair handoff reason',
+    )
+
+    // A genuinely fresh user message sent afterwards must still clear the guard and recover cleanly on part-2.
+    allowPart2Success = true
+    part1.followup(createUserMessage({ content: [{ type: 'text', text: 'Brand-new user prompt after heldBack stop' }], source: { kind: 'user' } }))
+    assert.equal(await waitFor(() => rt.chatOf('b1') === 'part-2', 5_000), true, 'fresh user prompt must clear guard and rotate to part-2')
+    const part2 = agents.get('part-2')
+    assert.equal(await waitFor(() => part2.session.deriveMessages().some(
+      m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered on part-2 after fresh human message!')),
+    ), 5_000), true)
+    await part2.whenIdle()
+    assert.ok(calls.some(c => c.sessionId === 'part-2'))
+  }
+})
+
+test('R3 P1-2 late tool/result rehoming: uniquely matched late tool/result is moved back before step/end, preserves real output, and passes DSH strict recovery', async (t) => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-2841-p1-2-rehome-')))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+
+  // Subcase A: single orphan tool/call with a uniquely matched late tool/result right after turn/end + a later Turn 2.
+  const header = { version: 4, id: 's-p1-2-rehome-real', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  const u1 = createUserMessage({ content: [{ type: 'text', text: 'Write report file' }], source: { kind: 'user' } })
+  const a1 = createAssistantMessage({
+    content: [{ type: 'tool-call', id: 'call_real_1', name: 'inspect_status', arguments: '{"target":"prod"}' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const realToolResult = {
+    id: 'real-tool-res-1',
+    role: 'tool',
+    toolCallId: 'call_real_1',
+    isError: false,
+    source: { kind: 'tool', callId: 'call_real_1' },
+    content: [{ type: 'text', text: 'REAL_PERSISTED_TOOL_OUTPUT_42: report written successfully' }],
+  }
+  const u2 = createUserMessage({ content: [{ type: 'text', text: 'Follow-up after late result' }], source: { kind: 'user' } })
+  const a2 = createAssistantMessage({
+    content: [{ type: 'text', text: 'Turn 2 answer.' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+
+  const rawRows = [
+    { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+    { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: a1, stream: [] } },
+    { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_real_1', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+    { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+    { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    // Late real tool/result persisted after turn/end, explicitly referencing seq 4 (tool/call call_real_1).
+    { seq: 7, type: 'tool/result', time: 1008, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: realToolResult } },
+    // Subsequent healthy Turn 2.
+    { seq: 8, type: 'turn/start', time: 1009, data: { turn: 2 } },
+    { seq: 9, type: 'step/start', time: 1010, data: { turn: 2, step: 1 } },
+    { seq: 10, type: 'user/message', time: 1011, surfaceOp: 'append', data: u2 },
+    { seq: 11, type: 'assistant/message', time: 1012, surfaceOp: 'append', data: { turn: 2, step: 1, message: a2, stream: [] } },
+    { seq: 12, type: 'step/end', time: 1013, data: { turn: 2, step: 1 } },
+    { seq: 13, type: 'turn/end', time: 1014, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+
+  const logPath = join(home, 'rehome.v4.jsonl.zstd')
+  writeV4ZstdLog(logPath, header, rawRows)
+
+  const parsed = parseSessionLogBuffer(readFileSync(logPath))
+  const plan = planSessionLogRepair(parsed.header, parsed.events)
+  assert.equal(plan.status, 'repairable', `expected repairable, got: ${JSON.stringify(plan)}`)
+  assert.equal(plan.rehomedToolResults, 1)
+  assert.equal(plan.droppedOrphanToolResults, 0, 'must NOT drop the real late tool/result')
+  assert.equal(plan.repairedUnresolvedToolCalls, 0, 'must NOT overwrite real result with synthetic TOOL_OUTCOME_UNKNOWN')
+
+  const movedResult = plan.events.find(ev => ev.type === 'tool/result' && ev.data?.message?.toolCallId === 'call_real_1')
+  const turn1StepEnd = plan.events.find(ev => ev.type === 'step/end' && ev.data?.turn === 1 && ev.data?.step === 1)
+  assert.ok(movedResult && turn1StepEnd)
+  assert.equal(movedResult.seq, 5, 'late tool/result must move directly before step/end')
+  assert.ok(movedResult.seq < turn1StepEnd.seq, 'moved tool/result must precede step/end')
+  assert.deepEqual(movedResult.sourceEventSeqs, [4])
+  assert.equal(movedResult.data.message.id, 'real-tool-res-1', 'original message id must be preserved')
+  assert.equal(movedResult.data.message.content[0].text, 'REAL_PERSISTED_TOOL_OUTPUT_42: report written successfully', 'real persisted tool result must be preserved verbatim')
+  assert.equal(movedResult.data.error, undefined, 'must NOT synthesize TOOL_OUTCOME_UNKNOWN error')
+
+  // CLI check & repair must pass DSH's own strict v4 restore validator.
+  const preCheck = checkSessionLog(logPath)
+  assert.equal(preCheck.valid, false)
+  assert.equal(preCheck.repairable, true)
+  assert.equal(preCheck.rehomedToolResults, 1)
+
+  const repairedPath = join(home, 'rehome-repaired.v4.jsonl.zstd')
+  const repaired = repairSessionDetailed(logPath, repairedPath)
+  assert.equal(repaired.repaired, true)
+  assert.equal(repaired.rehomedToolResults, 1)
+  assert.equal(checkSessionLog(repairedPath).valid, true)
+
+  // Cold-resume in a real DSH runtime to verify strict v4 recovery preserves the real result.
+  const storageRoot = join(home, 'sessions')
+  mkdirSync(storageRoot, { recursive: true })
+  const seedRoot = new Context()
+  await mountAgentLoopTestDependencies(seedRoot)
+  await applyJsonlPersistence(seedRoot, { root: storageRoot })
+  await mountAgentLoopTestHarness(seedRoot)
+  const { agents: seedAgents } = await new Promise(resolve => seedRoot.inject(['agents'], resolve))
+  const { agent: seeded } = await seedAgents.create({
+    sessionId: SessionId('s-p1-2-rehome-real'),
+    agentOptions: { provider: 'mock', model: 'm' },
+    meta: { cwd: home },
+  })
+  await seedRoot.sessions.flush(seeded.session)
+  const { location } = await seedRoot.sessionPersistence.stat(SessionId('s-p1-2-rehome-real'))
+  await seedRoot.fiber.dispose()
+  writeFileSync(location.path, readFileSync(repairedPath))
+
+  const coldRoot = new Context()
+  t.after(() => coldRoot.fiber.dispose())
+  await mountAgentLoopTestDependencies(coldRoot)
+  await applyJsonlPersistence(coldRoot, { root: storageRoot })
+  await mountAgentLoopTestHarness(coldRoot)
+  const { agents: coldAgents } = await new Promise(resolve => coldRoot.inject(['agents'], resolve))
+  const { agent: resumed } = await coldAgents.resume({
+    resumeSessionId: SessionId('s-p1-2-rehome-real'),
+    agentOptions: { provider: 'mock', model: 'm' },
+  })
+  const derived = resumed.session.deriveMessages()
+  assert.equal(findMalformedToolHistory(derived), undefined)
+  assert.equal(
+    derived.some(m => m.role === 'tool' && m.toolCallId === 'call_real_1' && m.content?.[0]?.text === 'REAL_PERSISTED_TOOL_OUTPUT_42: report written successfully'),
+    true,
+    'cold-resumed DSH session must preserve the real persisted tool result',
+  )
+
+  // Subcase B: parallel calls where call_real_1 has a verifiable late result and call_missing_2 genuinely has none.
+  // Rehome must preserve call_real_1's real output while Class C closes ONLY call_missing_2 with TOOL_OUTCOME_UNKNOWN.
+  const headerParallel = { version: 4, id: 's-p1-2-rehome-parallel', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  const aParallel = createAssistantMessage({
+    content: [
+      { type: 'tool-call', id: 'call_real_1', name: 'inspect_status', arguments: '{"target":"one"}' },
+      { type: 'tool-call', id: 'call_missing_2', name: 'inspect_status', arguments: '{"target":"two"}' },
+    ],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const parallelRows = [
+    { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+    { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: aParallel, stream: [] } },
+    { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_real_1', name: 'inspect_status', arguments: '{"target":"one"}' } },
+    { seq: 5, type: 'tool/call', time: 1006, data: { turn: 1, step: 1, callId: 'call_missing_2', name: 'inspect_status', arguments: '{"target":"two"}' } },
+    { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+    { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    { seq: 8, type: 'tool/result', time: 1009, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: realToolResult } },
+  ]
+  const parallelLogPath = join(home, 'rehome-parallel.v4.jsonl.zstd')
+  writeV4ZstdLog(parallelLogPath, headerParallel, parallelRows)
+  const parallelParsed = parseSessionLogBuffer(readFileSync(parallelLogPath))
+  const parallelPlan = planSessionLogRepair(parallelParsed.header, parallelParsed.events)
+  assert.equal(parallelPlan.status, 'repairable', `expected parallel repairable, got: ${JSON.stringify(parallelPlan)}`)
+  assert.equal(parallelPlan.rehomedToolResults, 1)
+  assert.equal(parallelPlan.repairedUnresolvedToolCalls, 1)
+  const realAfter = parallelPlan.events.find(ev => ev.type === 'tool/result' && ev.data?.message?.toolCallId === 'call_real_1')
+  const synthAfter = parallelPlan.events.find(ev => ev.type === 'tool/result' && ev.data?.message?.toolCallId === 'call_missing_2')
+  assert.equal(realAfter?.data?.message?.content?.[0]?.text, 'REAL_PERSISTED_TOOL_OUTPUT_42: report written successfully')
+  assert.equal(synthAfter?.data?.error?.code, 'TOOL_OUTCOME_UNKNOWN')
+  const parallelRepairedPath = join(home, 'rehome-parallel-repaired.v4.jsonl.zstd')
+  assert.equal(repairSessionDetailed(parallelLogPath, parallelRepairedPath).repaired, true)
+  assert.equal(checkSessionLog(parallelRepairedPath).valid, true)
+})
+
+test('R3 P1-2 late tool/result rehoming: ambiguous or unverifiable late tool/result rejects auto-repair rather than silently overwriting real output', async (t) => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-2841-p1-2-reject-')))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+
+  const u1 = createUserMessage({ content: [{ type: 'text', text: 'Run command' }], source: { kind: 'user' } })
+  const makeCallAssistant = callId => createAssistantMessage({
+    content: [{ type: 'tool-call', id: callId, name: 'inspect_status', arguments: '{"target":"prod"}' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const makeRealResult = (id, callId, text) => ({
+    id,
+    role: 'tool',
+    toolCallId: callId,
+    isError: false,
+    source: { kind: 'tool', callId },
+    content: [{ type: 'text', text }],
+  })
+  const baseHeader = (id, isSeeded = false) => ({
+    type: 'session',
+    version: 4,
+    id,
+    createdAt: 1000,
+    cwd: home,
+    isSeeded,
+    delegationDepth: 0,
+  })
+
+  // Case 1: Ambiguous — two competing late tool/result rows reference the same orphan tool/call.
+  {
+    const header = baseHeader('s-ambig-dup-late')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_ambig'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_ambig', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+      { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { seq: 7, type: 'tool/result', time: 1008, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: makeRealResult('r1', 'call_ambig', 'REAL OUTPUT A') } },
+      { seq: 8, type: 'tool/result', time: 1009, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: makeRealResult('r2', 'call_ambig', 'REAL OUTPUT B') } },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'duplicate late tool/results for one orphan call must reject auto-repair')
+    assert.equal(plan.repaired, false)
+    assert.match(plan.reason, /ambiguous|multiple/i)
+
+    const logPath = join(home, 'ambig-dup.v4.jsonl.zstd')
+    writeV4ZstdLog(logPath, { version: 4, id: header.id, createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }, events)
+    assert.equal(checkSessionLog(logPath).repairable, false)
+    assert.throws(() => repairSessionDetailed(logPath, join(home, 'should-not-write.zstd')), /ambiguous|multiple/i)
+  }
+
+  // Case 2: Unverifiable reference — late tool/result matches callId but omits sourceEventSeqs.
+  {
+    const header = baseHeader('s-unverifiable-no-ref')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_no_ref'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_no_ref', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+      { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { seq: 7, type: 'tool/result', time: 1008, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeRealResult('r-noref', 'call_no_ref', 'REAL OUTPUT WITHOUT REF') } },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'late tool/result missing sourceEventSeqs must reject auto-repair rather than dropping real output')
+    assert.equal(plan.repaired, false)
+  }
+
+  // Case 3: Unverifiable turn/step mismatch — sourceEventSeqs cites tool/call seq 4, but turn/step disagrees.
+  {
+    const header = baseHeader('s-unverifiable-turn-step')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_bad_step'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_bad_step', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+      { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { seq: 7, type: 'tool/result', time: 1008, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 2, step: 1, message: makeRealResult('r-badstep', 'call_bad_step', 'REAL OUTPUT BAD STEP') } },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'late tool/result with mismatched turn/step must reject auto-repair')
+    assert.equal(plan.repaired, false)
+  }
+
+  // Case 4: Unverifiable event order — a later turn already produced an assistant reply before the late tool/result arrived.
+  {
+    const header = baseHeader('s-unverifiable-order')
+    const u2 = createUserMessage({ content: [{ type: 'text', text: 'Next turn' }], source: { kind: 'user' } })
+    const a2 = createAssistantMessage({ content: [{ type: 'text', text: 'Replied without tool result' }], source: { provider: 'mock', model: 'm' } })
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_late_order'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_late_order', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+      { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { seq: 7, type: 'turn/start', time: 1008, data: { turn: 2 } },
+      { seq: 8, type: 'step/start', time: 1009, data: { turn: 2, step: 1 } },
+      { seq: 9, type: 'user/message', time: 1010, surfaceOp: 'append', data: u2 },
+      { seq: 10, type: 'assistant/message', time: 1011, surfaceOp: 'append', data: { turn: 2, step: 1, message: a2, stream: [] } },
+      { seq: 11, type: 'step/end', time: 1012, data: { turn: 2, step: 1 } },
+      { seq: 12, type: 'turn/end', time: 1013, data: { turn: 2, reason: { kind: 'completed' } } },
+      { seq: 13, type: 'tool/result', time: 1014, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: makeRealResult('r-lateorder', 'call_late_order', 'REAL OUTPUT AFTER TURN 2') } },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'late tool/result arriving after a subsequent assistant reply/turn must reject auto-repair')
+    assert.equal(plan.repaired, false)
+  }
+
+  // Case 5: Cross-segment boundary — late tool/result appears after session/end-seed.
+  {
+    const header = baseHeader('s-unverifiable-cross-segment', true)
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_cross_seg'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_cross_seg', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+      { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { seq: 7, type: 'session/end-seed', time: 1008, data: { inherited: true } },
+      { seq: 8, type: 'tool/result', time: 1009, surfaceOp: 'append', sourceEventSeqs: [4], data: { turn: 1, step: 1, message: makeRealResult('r-crossseg', 'call_cross_seg', 'REAL OUTPUT ACROSS SEED') } },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'late tool/result crossing session/end-seed boundary must reject auto-repair')
+    assert.equal(plan.repaired, false)
+  }
+
+  // Case 6: Ambiguous — two unresolved steps in the same segment share the same callId.
+  {
+    const header = baseHeader('s-ambig-same-callid')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_dup'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_dup', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+      { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted' } } },
+      { seq: 7, type: 'turn/start', time: 1008, data: { turn: 2 } },
+      { seq: 8, type: 'step/start', time: 1009, data: { turn: 2, step: 1 } },
+      { seq: 9, type: 'assistant/message', time: 1010, surfaceOp: 'append', data: { turn: 2, step: 1, message: makeCallAssistant('call_dup'), stream: [] } },
+      { seq: 10, type: 'tool/call', time: 1011, data: { turn: 2, step: 1, callId: 'call_dup', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      { seq: 11, type: 'step/end', time: 1012, data: { turn: 2, step: 1 } },
+      { seq: 12, type: 'turn/end', time: 1013, data: { turn: 2, reason: { kind: 'aborted' } } },
+      { seq: 13, type: 'tool/result', time: 1014, surfaceOp: 'append', sourceEventSeqs: [10], data: { turn: 2, step: 1, message: makeRealResult('r-dup', 'call_dup', 'REAL OUTPUT DUP CALLID') } },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'late tool/result matching duplicate callId across multiple unresolved steps must reject auto-repair')
+    assert.equal(plan.repaired, false)
+  }
+})

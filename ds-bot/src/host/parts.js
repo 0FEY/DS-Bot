@@ -2589,6 +2589,16 @@ export function install(rt) {
     const key = transferKeyOf(message)
     if (key !== undefined) keys.add(key)
     if (message.id !== undefined) keys.add(message.id)
+    const src = message.source
+    if (src?.transferId !== undefined) keys.add(src.transferId)
+    if (src?.rpcId !== undefined) keys.add(src.rpcId)
+    if (src?.exchangeId !== undefined) keys.add(src.exchangeId)
+  }
+  const registerToolHistoryRecoveryMessages = (id, messages) => {
+    if (typeof id !== 'string' || id === '' || !Array.isArray(messages) || messages.length === 0) return
+    const recovered = toolHistoryRecovered.get(id)
+    if (recovered === undefined) return
+    for (const message of messages) addToolHistoryRecoveryKeys(recovered.forwardedTransferIds, message)
   }
   const armToolHistoryRecovery = (id, { minReleaseTurn, messages = [], extraKeys = [] }) => {
     if (typeof id !== 'string' || id === '') return
@@ -2823,19 +2833,21 @@ export function install(rt) {
 
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
-  async function forward(owner, messages, target = currentOf(owner)) {
+  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false } = {}) {
     if (target === undefined || messages.length === 0) return
     await rt.ensureCapabilities(target)
     const agent = await rt.resolveAgent(target)
     // A retry after a forward that stopped halfway must not deliver the same input twice,
     // including prompts the target already claimed out of its inbox before flush failed.
     const { seenTransferIds, seenExchangeIds } = collectTargetSeen(agent)
+    const recoveryEntry = recordToolHistoryRecovery ? toolHistoryRecovered.get(target) : undefined
     let flushNeeded = false
     for (const message of messages) {
       const kind = message.source?.kind
       // DSH's notice of a folder change is about the Session it was queued in; the part
       // that goes on has its own folder, which its handoff names.
       if (kind === 'working-directory') continue
+      if (recoveryEntry !== undefined) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, message)
       const explicitTransfer = message.source?.transferId
       const key = transferKeyOf(message)
       const exchangeId = message.source?.exchangeId
@@ -2849,6 +2861,9 @@ export function install(rt) {
       }
       const source = forwardedSourceOf(message, key)
       const copy = createUserMessage({ content: message.content, source })
+      // Register forwarded copy IDs before enqueueing so pre-step / user/message never
+      // misclassify a recovery re-enqueue as fresh user input that clears the guard.
+      if (recoveryEntry !== undefined) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, copy)
       if (isSilentRelay(message)) {
         if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
       } else if (isWakingSource(message.source)) {
@@ -3172,6 +3187,7 @@ export function install(rt) {
       let cutoff = false
       let runtimeLost = false
       let runtimeLostHasUnread = false
+      let toolHistoryRepair = false
       let folder = newestMeta.folder === true
       let engine = newestMeta.engine === true
       let preset = newestMeta.preset === true
@@ -3190,6 +3206,7 @@ export function install(rt) {
         if (meta.cutoff === true) cutoff = true
         if (meta.runtimeLost === true) runtimeLost = true
         if (meta.runtimeLostHasUnread === true) runtimeLostHasUnread = true
+        if (meta.toolHistoryRepair === true || entry.owner.toolHistoryRepair === true) toolHistoryRepair = true
         if (meta.folder === true) folder = true
         if (meta.engine === true) engine = true
         if (meta.preset === true) preset = true
@@ -3213,6 +3230,7 @@ export function install(rt) {
         overflow,
         cutoff,
         runtimeLost,
+        ...(toolHistoryRepair ? { toolHistoryRepair: true } : {}),
         ...(runtimeLostHasUnread ? { runtimeLostHasUnread: true } : {}),
         folder,
         engine,
@@ -3282,6 +3300,14 @@ export function install(rt) {
         if (owner.contentBlocked !== true) {
           const agent = await rt.resolveAgent(sessionId)
           if (switches.has(sessionId)) continue
+          if (owner.toolHistoryRepair === true && !toolHistoryRecovered.has(sessionId)) {
+            const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+            const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
+            armToolHistoryRecovery(sessionId, {
+              minReleaseTurn: currentTurn + 1,
+              messages: pending,
+            })
+          }
           try { wake(agent) } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
         }
         delete state.switching[sessionId]
@@ -3340,10 +3366,26 @@ export function install(rt) {
       }
 
       try {
+        // Re-arm tool-history recovery on `target` before delivering handoffs or held
+        // input so a retry after new-part init failure or host restart keeps the 1-attempt
+        // bound intact and never misclassifies re-enqueued prompts as fresh user input.
+        const isToolHistoryRepair = toolHistoryRecovered.has(target)
+          || ready.some(entry => entry.owner.toolHistoryRepair === true || entry.owner.handoffMeta?.toolHistoryRepair === true)
+        const pendingHandoffs = ready.filter(entry => entry.owner.handoffPending === true)
+        if (isToolHistoryRepair && !toolHistoryRecovered.has(target)) {
+          const anyNonResuming = ready.some((entry) => {
+            const meta = entry.owner.handoffMeta
+            if (meta === undefined) return false
+            const hasUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
+            const handoffResume = !hasUnread && (meta.resume === true || meta.overflow === true || meta.runtimeLost === true)
+            return !handoffResume
+          })
+          armToolHistoryRecovery(target, { minReleaseTurn: anyNonResuming ? 2 : 1 })
+        }
+
         // Deliver pending handoffs for this target before forwarding held input.
         // Distinct interrupted primary requests stay separate handoffs (preserving full
         // source transcripts and reply routing); trailing non-resuming hops consolidate.
-        const pendingHandoffs = ready.filter(entry => entry.owner.handoffPending === true)
         if (pendingHandoffs.length > 0) {
           let handoffDeferred = false
           for (const { entries, newest, resumedEntry, mergedMeta } of planPendingHandoffs(pendingHandoffs)) {
@@ -3397,7 +3439,8 @@ export function install(rt) {
             if (!superseded) toForward.push(msg)
           }
         }
-        await forward(ready[ready.length - 1].owner, toForward, target)
+        if (isToolHistoryRepair) registerToolHistoryRecoveryMessages(target, toForward)
+        await forward(ready[ready.length - 1].owner, toForward, target, { recordToolHistoryRecovery: isToolHistoryRepair })
         // Target admission is now durable on disk: remove acknowledged originals at once
         // so a later switch of `target` before reminder/archive cleanup cannot replay
         // prompts `target` already answered.
@@ -3578,10 +3621,13 @@ export function install(rt) {
           const inboxAccepted = toPrepend.length === 0
             || [...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(m => toPrepend.some(p => p.id === m.id))
           if (!inboxAccepted) {
-            await forward(job, toPrepend, rollbackTarget).then(() => {
+            await forward(job, toPrepend, rollbackTarget, { recordToolHistoryRecovery: job.toolHistoryRepair === true }).then(() => {
               delete state.switching[agent.id]
             }).catch((error) => {
               job.kept = true
+              if (job.toolHistoryRepair === true && state.switching[agent.id] !== undefined) {
+                state.switching[agent.id].toolHistoryRepair = true
+              }
               if (unloaded(error)) {
                 job.unloaded = true
                 return noteInfo('ds-bot: plugin unloaded during the switch of %s; input kept in part %s', agent.id, agent.id)
@@ -3601,6 +3647,9 @@ export function install(rt) {
               delete state.switching[agent.id]
             }).catch((error) => {
               job.kept = true
+              if (job.toolHistoryRepair === true && state.switching[agent.id] !== undefined) {
+                state.switching[agent.id].toolHistoryRepair = true
+              }
               if (unloaded(error)) {
                 job.unloaded = true
                 return noteInfo('ds-bot: plugin unloaded during the switch of %s; input kept in part %s', agent.id, agent.id)
@@ -3632,10 +3681,13 @@ export function install(rt) {
               messages: back,
             })
           }
-          await forward(job, back, rollbackTarget).then(() => {
+          await forward(job, back, rollbackTarget, { recordToolHistoryRecovery: job.toolHistoryRepair === true }).then(() => {
             delete state.switching[agent.id]
           }).catch((error) => {
             job.kept = true
+            if (job.toolHistoryRepair === true && state.switching[agent.id] !== undefined) {
+              state.switching[agent.id].toolHistoryRepair = true
+            }
             try { restore(agent, back) } catch {}
             if (unloaded(error)) {
               job.unloaded = true
@@ -3664,6 +3716,7 @@ export function install(rt) {
       botId: job.botId,
       ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
       ...(job.contentBlocked ? { contentBlocked: true } : {}),
+      ...(job.toolHistoryRepair === true ? { toolHistoryRepair: true } : {}),
     }
     await rt.save()
     for (let attempt = 1; ; attempt += 1) {
@@ -3958,6 +4011,7 @@ export function install(rt) {
     // handoff package (including reply routing & joined requests, without stale rpcId).
     if (!job.contentBlocked && state.switching[agent.id] !== undefined) {
       const sanitizedInfo = resume && job.info ? carryOriginSource({}, job.info) : undefined
+      if (job.toolHistoryRepair === true) state.switching[agent.id].toolHistoryRepair = true
       if (hasRuntimeLostUnread) {
         state.switching[agent.id].runtimeLost = true
         state.switching[agent.id].runtimeLostContext = {
@@ -4028,6 +4082,8 @@ export function install(rt) {
     if (job.toolHistoryRepair === true) {
       armToolHistoryRecovery(freshId, {
         minReleaseTurn: handoffResume ? 1 : 2,
+        messages: [...agent.inbox.nextStep, ...agent.inbox.nextTurn, ...job.carry],
+        extraKeys: [...job.carriedIds],
       })
     }
     // Transfer runaway-guard and auto-switch chain state only after the move commits so
@@ -4131,12 +4187,9 @@ export function install(rt) {
         : []
       const toForward = [...runtimeLostUnread, ...carry, ...held]
       if (job.toolHistoryRepair === true) {
-        const recoveryEntry = toolHistoryRecovered.get(freshId)
-        if (recoveryEntry !== undefined) {
-          for (const msg of toForward) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, msg)
-        }
+        registerToolHistoryRecoveryMessages(freshId, toForward)
       }
-      await forward(job, toForward, freshId)
+      await forward(job, toForward, freshId, { recordToolHistoryRecovery: job.toolHistoryRepair === true })
       // Migrate buffered silent entries after forward succeeds so entry.ledger stays
       // intact until freshId actually flushes (or takes them on pre-step), and a failed
       // forward never leaves duplicate silent notes on both old and new parts.
@@ -4154,7 +4207,9 @@ export function install(rt) {
     job.carriedIds.clear()
     // Input the old part claimed while the rest moved goes on after it.
     for (let late = job.carry.splice(0); late.length > 0; late = job.carry.splice(0)) {
-      await forward(job, late, threadTargetOf(agent.id, job)).catch((error) => {
+      const lateTarget = threadTargetOf(agent.id, job)
+      if (job.toolHistoryRepair === true) registerToolHistoryRecoveryMessages(lateTarget, late)
+      await forward(job, late, lateTarget, { recordToolHistoryRecovery: job.toolHistoryRepair === true }).catch((error) => {
         job.kept = true
         try { restore(agent, late) } catch {}
         throw error
@@ -4248,7 +4303,21 @@ export function install(rt) {
     if (past !== undefined && !rt.isBotSession(agent.id)) {
       const target = threadTargetOf(agent.id, past)
       if (target !== undefined && target !== agent.id) {
-        await forward(past, payload.messages, target).catch(error => rt.warn('ds-bot: input for %s was not handed on: %s', agent.id, error))
+        const switchingOwner = state.switching[agent.id]
+        const switchingRepair = switchingOwner !== undefined && (
+          switchingOwner.toolHistoryRepair === true
+          || switchingOwner.handoffMeta?.toolHistoryRepair === true
+          || toolHistoryRecovered.has(target)
+        )
+        if (switchingRepair) {
+          if (!toolHistoryRecovered.has(target)) {
+            armToolHistoryRecovery(target, { minReleaseTurn: 1, messages: payload.messages })
+          } else {
+            registerToolHistoryRecoveryMessages(target, payload.messages)
+          }
+        }
+        await forward(past, payload.messages, target, { recordToolHistoryRecovery: switchingRepair })
+          .catch(error => rt.warn('ds-bot: input for %s was not handed on: %s', agent.id, error))
       }
       return takeOverStep(agent, payload)
     }
@@ -4589,6 +4658,7 @@ export function install(rt) {
         running.resume = true
         running.toolHistoryRepair = true
         running.hard = true
+        if (state.switching[agent.id] !== undefined) state.switching[agent.id].toolHistoryRepair = true
         if (running.info === undefined && entry.info !== undefined) running.info = entry.info
         if ((running.joined === undefined || running.joined.length === 0) && entry.joined?.length) running.joined = [...entry.joined]
         if (running.resumeOrigin === undefined) running.resumeOrigin = rt.holdImOrigin?.(agent.id)
