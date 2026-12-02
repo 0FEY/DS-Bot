@@ -16,6 +16,7 @@ import {
   SOURCE_KIND,
   TASK_HIDDEN_TEAM_TOOLS,
   TEXT_KEPT,
+  VAULT_SHELL_TOOL,
 } from './constants.js'
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
@@ -1939,14 +1940,16 @@ export function install(rt) {
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}:${groupVaultShell(id) ? 1 : 0}`
   }
 
+  const groupVaultShell = id => rt.groupOwners.has(id) && rt.isLocalAgentSession?.(id) !== true
   const hiddenTeamToolsFor = (id) => {
     const hidden = new Set()
     if (!rt.isBotSession(id)) return hidden
     const s = scopeOf(id)
     hidden.add(RELAY_ONLY_TOOL)
+    if (!groupVaultShell(id)) hidden.add(VAULT_SHELL_TOOL)
     if (!s.main) {
       for (const name of MAIN_ONLY_TOOLS) hidden.add(name)
       if (!s.inRoom) {

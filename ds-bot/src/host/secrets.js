@@ -5,9 +5,11 @@
 import { randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, readFileSync, statSync } from 'node:fs'
 import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
+import { approveEscalation, ESCALATION_TARGETS, validateEscalationArgs } from '@deepseek-ai/dsh-sandbox'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { carryPrefixReusableCompaction } from './cache-prefix.js'
+import { VAULT_SHELL_TOOL } from './constants.js'
 import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { cleanPassphrase, decryptSecrets, encryptSecrets, isEncryptedSecretsFile, passphraseFromEnv } from './secrets-crypto.js'
 import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js'
@@ -30,7 +32,7 @@ const MAX_REQUESTS = 20
 const MAX_EPHEMERAL_REDACTIONS = 256
 const USED_SAVE_MS = 5000
 const DELIVERIES = new Set(['vault', 'ref', 'file'])
-const SHELL_ENV_TOOLS = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send'])
+const SHELL_ENV_TOOLS = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send', VAULT_SHELL_TOOL])
 
 export const envName = name => `${ENV_PREFIX}${name}`
 export const envFileName = name => `${ENV_FILE_PREFIX}${name}`
@@ -1192,6 +1194,7 @@ export function install(rt) {
   async function prepareSecretEnvForSession(sessionId, signal) {
     signal?.throwIfAborted()
     if (rt.hasLoaded?.() === false) await rt.load()
+    if (isGroupSession(sessionId)) return
     if (shouldReload()) await loadSecrets()
     let botId = botForSecretSession(sessionId)
     if (botId === undefined && rt.readOnly() !== undefined) {
@@ -1578,8 +1581,72 @@ export function install(rt) {
     return undefined
   }
   const callerOf = exec => resolveBotId(exec)
-  const isGroupExecution = exec => [exec?.agent?.id, exec?.agent?.session?.header?.id, exec?.agent?.session?.id]
-    .some(id => rt.groupOwners.has(id) || rt.taskOwners?.get(id)?.roomId !== undefined)
+  const isGroupSession = id => rt.groupOwners?.has(id) === true || rt.taskOwners?.get(id)?.roomId !== undefined || rt.pastOwners?.get(id)?.roomId !== undefined
+  const executionIds = exec => [exec?.agent?.id, exec?.agent?.session?.header?.id, exec?.agent?.session?.id]
+  const isGroupExecution = exec => executionIds(exec).some(isGroupSession)
+
+  rt.teamTools.push(defineTool({
+    name: VAULT_SHELL_TOOL,
+    description: 'Run a group command that uses a vault variable in the foreground. The command is killed on timeout.',
+    parameters: {
+      command: { type: 'string', required: true },
+      description: { type: 'string', required: true },
+      workdir: { type: 'string' },
+      timeoutMs: { type: 'number' },
+      sandbox_permissions: { type: 'string', enum: [...ESCALATION_TARGETS] },
+      justification: { type: 'string' },
+    },
+    output,
+    async execute(args, exec) {
+      if (!executionIds(exec).some(id => rt.groupOwners.has(id) && rt.isLocalAgentSession?.(id) !== true)) {
+        throw new Error('This tool is only available in model-backed group member sessions.')
+      }
+      if (args.run_in_background === true) throw new Error('Run vault commands in the foreground.')
+      if (!args.command.trim() || !args.description.trim()) throw new Error('Provide a command and description.')
+      if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) throw new Error('timeoutMs must be positive.')
+      const nativeTool = process.platform === 'win32' ? 'pwsh' : 'bash'
+      if (!ctx.tools.executable?.(nativeTool, exec.agent, exec.toolSet)) throw new Error('The shell is unavailable in this session.')
+      const shell = serviceOf(ctx, 'shell')
+      const directories = serviceOf(ctx, 'workingDirectory')
+      const shellEnv = serviceOf(ctx, 'shellEnv')
+      if (!shell || !directories || !shellEnv) throw new Error('The shell is unavailable in this session.')
+      const policy = shell.sandboxMode === undefined ? undefined
+        : serviceOf(ctx, 'sandboxPolicy')?.resolve({ session: exec.agent.session })
+      if (shell.sandboxMode !== undefined && policy === undefined) throw new Error('The shell sandbox policy is unavailable.')
+      if (nativeTool === 'pwsh' || args.sandbox_permissions === undefined || args.sandbox_permissions !== policy?.mode) {
+        const justification = nativeTool === 'bash' && args.sandbox_permissions === undefined && args.justification?.trim() === ''
+          ? undefined : args.justification
+        validateEscalationArgs(args.sandbox_permissions, justification)
+      }
+      if (args.sandbox_permissions !== undefined && policy === undefined) throw new Error('Sandbox escalation is unavailable in this session.')
+      const mode = args.sandbox_permissions === undefined ? undefined : await approveEscalation({
+        requestedMode: args.sandbox_permissions,
+        justification: args.justification,
+        effectiveMode: policy?.mode,
+        subject: 'command',
+      }, {
+        approver: serviceOf(ctx, 'approval'),
+        agent: exec.agent,
+        callId: exec.callId,
+        toolName: VAULT_SHELL_TOOL,
+        signal: exec.signal,
+      })
+      const cwd = await directories.ensure(exec.agent, exec.signal)
+      const workdir = args.workdir === undefined ? cwd : isAbsolute(args.workdir) ? args.workdir : join(cwd, args.workdir)
+      const spec = shell.resolve({
+        command: args.command,
+        workdir,
+        timeoutMs: args.timeoutMs,
+        dshEnv: shellEnv.collect(exec),
+        ...(policy === undefined ? {} : { sandboxPolicy: mode === undefined ? policy : { ...policy, mode } }),
+        onExpiry: 'kill',
+        signal: exec.signal,
+      })
+      const result = await (await shell.execute(spec)).result()
+      exec.signal.throwIfAborted()
+      return [result.stdout.text, result.stderr.text, result.timedOut ? '[timed out]' : '', `[exit code: ${result.exitCode}]`].filter(Boolean).join('\n')
+    },
+  }))
 
   rt.teamTools.push(defineTool({
     name: 'request_secret',
@@ -1775,7 +1842,7 @@ export function install(rt) {
     return llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: fresh, ...(system !== undefined ? { system } : {}) }))
   })
 
-  function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false } = {}) {
+  function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false, refusal } = {}) {
     if (rt.hasLoaded?.() === false) void rt.load()
     if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) {
       if (loaded === null || fileStamp() !== seenStamp || (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false)) {
@@ -1800,6 +1867,8 @@ export function install(rt) {
       if (declaredKeys !== undefined && !declaredKeys.has(key)) continue
       const referenced = secretKeyReferenced(command, key, { caseInsensitive })
       if (referencedOnly && !referenced) continue
+      const denied = refusal?.()
+      if (denied !== undefined) throw new Error(denied)
       if (mode === 'file') {
         try {
           values[key] = secretRefs.ensureShellFileSync(botId, secret.name, secretVal)
@@ -1850,6 +1919,9 @@ export function install(rt) {
             typeof execution.arguments?.command === 'string' ? execution.arguments.command : '', {
               referencedOnly: true,
               caseInsensitive: execution?.name === 'pwsh' || process.platform === 'win32',
+              refusal: () => !isGroupExecution(execution) ? undefined : execution.name !== VAULT_SHELL_TOOL
+                ? `Use ${VAULT_SHELL_TOOL} to run this vault command in the foreground.`
+                : execution.arguments?.run_in_background === true ? 'Run vault commands in the foreground.' : undefined,
             }),
         })
       } catch (error) {
@@ -1914,7 +1986,7 @@ export function install(rt) {
     secretValue: name => resolvedValueOf(secrets.get(name)),
     canUseSecret: (name, botId) => canUse(secrets.get(name), botId),
     prepareSecretEnvForSession,
-    secretEnvForSession: sessionId => resolveEnv(() => botForSecretSession(sessionId)),
+    secretEnvForSession: sessionId => resolveEnv(() => isGroupSession(sessionId) ? undefined : botForSecretSession(sessionId)),
     secretEndpoint,
     groupSecretSession,
     actionableGroupSecretSession,

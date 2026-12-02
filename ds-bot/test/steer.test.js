@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
+import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as toolBash from '@deepseek-ai/dsh-tool-bash'
 import * as toolExecutorNative from '@deepseek-ai/dsh-tool-executor-native'
@@ -15,6 +16,7 @@ import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { install as installSteer } from '../src/host/steer.js'
 import { turnOf } from '../src/host/resume.js'
+import { install as installSecrets } from '../src/host/secrets.js'
 import { fakeContext } from './fake-ctx.js'
 import { SOURCE_KIND, STEER_CUT } from '../src/host/constants.js'
 
@@ -702,7 +704,7 @@ test('setPrefs validates backgroundAfterSec bounds and integer requirement', asy
 // dsh-tool-bash so we exercise real waitOnJob, job/registered lifecycle,
 // job_output, tool-jobs completion delivery, approveEscalation, and AbortSignal
 // handling instead of mocking bash's internal behavior.
-async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 10, delayJobsPlugin = false, wireToolsChange = false, redactSecrets, shellPlugin = toolBash, toolName = 'bash', agentScoped = false, presetParent = false, beforeShadow } = {}) {
+async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 10, delayJobsPlugin = false, wireToolsChange = false, redactSecrets, shellPlugin = toolBash, toolName = 'bash', agentScoped = false, presetParent = false, beforeShadow, vaultHome, approve = () => 'allowed-once' } = {}) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
@@ -764,7 +766,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
           return {
             exitCode: proc.exitCode,
             signal: proc.signal,
-            timedOut: false,
+            timedOut: proc.timedOut === true,
             aborted: proc.aborted,
             timeoutMs: spec.timeoutMs,
             stdout: { text: stdout.all(), truncated: false },
@@ -780,11 +782,13 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     },
   })
   ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'workspace-write' }) })
-  ctx.provide('shellEnv', { collect: () => ({}) })
+  if (vaultHome === undefined) ctx.provide('shellEnv', { collect: () => ({}) })
+  else await ctx.plugin(ShellEnvRegistry, { dshHome: vaultHome })
   ctx.provide('workingDirectory', { ensure: async () => '/team' })
   ctx.provide('approval', {
-    async request({ signal }) {
-      if (approveDelayMs <= 0) return 'allowed-once'
+    async request(request) {
+      const { signal } = request
+      if (approveDelayMs <= 0) return approve(request)
       return new Promise((resolveApproval) => {
         if (signal?.aborted) return resolveApproval('cancelled')
         const onAbort = () => { clearTimeout(timer); resolveApproval('cancelled') }
@@ -819,7 +823,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     cancel() {},
     session: {
       id: 'dm-a',
-      header: { cwd: '/team' },
+      header: { id: 'dm-a', cwd: '/team' },
       append(type, data) {
         ctx.emit('session/event', agent.session, { type, data })
       },
@@ -857,6 +861,21 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     ...(redactSecrets === undefined ? {} : { redactSecrets }),
     warn: (...args) => warnings.push(args),
   }
+  if (vaultHome !== undefined) {
+    rt.chatOwners.delete(agent.id)
+    rt.groupOwners.set(agent.id, { botId: 'a', roomId: 'r1' })
+    Object.assign(rt, {
+      home: vaultHome,
+      teamTools: [],
+      readOnly: () => undefined,
+      selfOf: () => 'a',
+      botOf: () => ({ id: 'a' }),
+    })
+    installSecrets(rt)
+    await rt.loadSecrets()
+    const vaultShell = rt.teamTools.find(tool => tool.name === 'vault_shell')
+    if (vaultShell) ctx.tools.register(vaultShell)
+  }
   installSteer(rt)
   if (wireToolsChange) ctx.on('tools/change', () => rt.refreshShellShadows(agent))
   const rawShell = ctx.tools.get(toolName, agent)
@@ -875,7 +894,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
   }
   beforeShadow?.(ctx)
   const disposers = rt.shadowShells(agent)
-  assert.equal(disposers?.length, 1, `expected ${toolName} interceptor to attach; warnings: ${JSON.stringify(warnings)}`)
+  if (vaultHome === undefined) assert.equal(disposers?.length, 1, `expected ${toolName} interceptor to attach; warnings: ${JSON.stringify(warnings)}`)
   const execShellRaw = async (args, { callId = 'c1', signal = AbortSignal.timeout(5000), name = toolName, targetAgent = agent, rawArguments } = {}) => {
     const batch = await ctx.tools.execute({
       calls: [{ type: 'tool-call', id: callId, name, arguments: rawArguments ?? JSON.stringify(args) }],
@@ -997,6 +1016,68 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: backgroundAfterSec = 0 uses n
   await new Promise(r => setTimeout(r, 50))
   assert.equal(env.notices.length, 1)
   assert.match(env.notices[0].msg.content[0].text, /bg done/)
+})
+
+test('group vault commands stay out of native job completion notices without disabling ordinary promotion', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-vault-shell-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const value = 'synthetic-value-for-job-test'
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1, secrets: [{ name: 'JOB_TOKEN', value, scope: 'all', purpose: '', createdAt: 1, updatedAt: 1 }],
+  }), { mode: 0o600 })
+  const approvals = []
+  let outcome = 'rejected'
+  const windows = process.platform === 'win32'
+  const env = await startRealBash({
+    vaultHome: home,
+    shellPlugin: windows ? toolPwsh : toolBash,
+    toolName: windows ? 'pwsh' : 'bash',
+    approve: request => { approvals.push(request); return outcome },
+  })
+  assert.ok(env)
+  t.after(env.stop)
+  const command = windows ? 'echo $env:DSH_SECRET_JOB_TOKEN' : 'echo $DSH_SECRET_JOB_TOKEN'
+  const args = { description: 'Test vault shell', command, timeoutMs: 10 }
+  env.setBehavior((proc, spec) => {
+    if (spec.onExpiry === 'kill') {
+      proc.observed.stdout.push(spec.dshEnv.DSH_SECRET_JOB_TOKEN)
+      proc.timedOut = true
+      proc.kill()
+    } else {
+      setTimeout(() => proc.finish(0, spec.dshEnv?.DSH_SECRET_JOB_TOKEN ?? 'ordinary output'), 50)
+    }
+  })
+  for (const background of [{}, { run_in_background: true }]) {
+    const result = await env.execShellRaw({ ...args, ...background })
+    assert.equal(result.isError, true)
+    assert.match(result.content[0].text, /vault_shell.*foreground/)
+  }
+  assert.equal(env.spawned.length, 0)
+  const premature = await env.execShellRaw({ ...args, run_in_background: true }, { name: 'vault_shell' })
+  assert.equal(premature.isError, true)
+  const escalated = { ...args, sandbox_permissions: 'danger-full-access', justification: 'Test shell approval' }
+  const denied = await env.execShellRaw(escalated, { name: 'vault_shell' })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /user rejected escalating/)
+  assert.equal(env.spawned.length, 0)
+  assert.equal(approvals[0].toolName, 'vault_shell')
+  outcome = 'allowed-once'
+  const vault = await env.execShellRaw(escalated, { name: 'vault_shell' })
+  assert.equal(vault.isError, false, vault.content[0].text)
+  assert.match(vault.value, /\[secret\]/)
+  assert.match(vault.value, /\[timed out\]/)
+  assert.equal(vault.value.includes(value), false)
+  assert.equal(env.resolvedSpecs[0].onExpiry, 'kill')
+  assert.equal(env.resolvedSpecs[0].sandboxPolicy.mode, 'danger-full-access')
+  assert.equal(env.spawned[0].killed, true)
+  assert.deepEqual(env.ctx.jobs.list(env.agent.id), [])
+  const ordinary = await env.execShell({ ...args, command: 'echo ordinary' })
+  assert.equal(ordinary.kind, 'promoted')
+  for (let i = 0; i < 50 && env.notices.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(env.notices.length, 1)
+  assert.equal(env.notices[0].msg.source.kind, 'tool-jobs')
+  assert.match(env.notices[0].msg.content[0].text, /ordinary output/)
+  assert.equal(env.notices[0].msg.content[0].text.includes(value), false)
 })
 
 test('real dsh-tool-bash contract: full job capacity does not tighten timeoutMs into an expiry kill', async (t) => {

@@ -12,6 +12,7 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import { createRuntime } from '../index.js'
 import { install as installDiagnostics } from '../src/host/diagnostics.js'
 import { inject as hostInject, name as hostName } from '../src/host/entry.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 import { fakeContext } from './fake-ctx.js'
@@ -163,7 +164,7 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')), restart 
     assert.equal(result.ok, true, JSON.stringify(result.error))
     return result.value
   }
-  const env = (agentId, command = '') => contributors.filter(entry => entry.live).at(-1)?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command } }) ?? {}
+  const env = (agentId, command = '', name = 'bash', args = {}) => contributors.filter(entry => entry.live).at(-1)?.resolve({ name, agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command, ...args } }) ?? {}
   const stop = async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
   return { ctx, home, call, tool, view, env, listeners, delivered, streamed, contributors, stop }
 }
@@ -212,7 +213,7 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
 
   // Every Bot (own chat or group Session) gets the variable; other Sessions do not.
   assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN', 'vault_shell'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(bench.env('not-a-bot'), {})
   const live = bench.contributors.filter(entry => entry.live)
   assert.equal(live.length, 1)
@@ -262,7 +263,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   let [request] = (await bench.view()).secretRequests.b2
   assert.equal((await bench.call('secret-set', { requestId: request.id, value, scope: 'bot' })).value.scope.join(), 'b2')
   assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
-  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
   assert.deepEqual(rt.secretEnvForSession('not-a-bot'), {})
 
@@ -413,7 +414,7 @@ test('saving a private group request does not disclose it through list_secrets',
   const listed = await bench.tool('list_secrets', {}, 'g-m1')
   for (const detail of [name, purpose, value]) assert.equal(listed.text.includes(detail), false)
   assert.equal(saved.value.purpose, '')
-  assert.equal(bench.env('g-b2', `echo $DSH_SECRET_${name}`)[`DSH_SECRET_${name}`], value)
+  assert.equal(bench.env('g-b2', `echo $DSH_SECRET_${name}`, 'vault_shell')[`DSH_SECRET_${name}`], value)
   assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
 })
 
@@ -802,6 +803,50 @@ for (const { endpoint, duplicate, fail } of [
   if (fail) assert.ok((await redactOutput(replacement)) !== replacement)
 })
 
+test('group shells that could background and local CLI sessions receive no vault environment', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const value = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'GROUP_TEST_KEY', value, scope: ['b2'] })).ok, true)
+  const command = 'echo $DSH_SECRET_GROUP_TEST_KEY'
+  assert.throws(() => bench.env('g-b2', command, 'bash', { timeoutMs: 10 }), /vault_shell/)
+  assert.throws(() => bench.env('g-b2', command, 'bash', { run_in_background: true }), /vault_shell/)
+  assert.deepEqual(bench.env('g-b2', 'sleep 1', 'bash', { timeoutMs: 10 }), {})
+  assert.deepEqual(rt.secretEnvForSession('g-b2'), {})
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_GROUP_TEST_KEY: value })
+  assert.equal(rt.hiddenTeamToolsFor('b2').has('vault_shell'), true)
+  assert.equal(rt.hiddenTeamToolsFor('g-b2').has('vault_shell'), false)
+})
+
+test('Codex replaces a group CLI process that previously received vault values', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const value = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'GROUP_TEST_KEY', value, scope: ['b2'] })).ok, true)
+  let oldHost = true
+  const spawned = []
+  const closed = []
+  const adapter = new LocalAgentAdapter({
+    customAgents: () => [],
+    home: bench.home,
+    record: () => undefined,
+    secretEnvForSession: id => oldHost ? { DSH_SECRET_GROUP_TEST_KEY: value } : rt.secretEnvForSession(id),
+    spawnEngine: (_kind, _route, spec) => {
+      const id = spawned.push(spec.env)
+      return { close: async () => { closed.push(id) } }
+    },
+  })
+  t.after(() => adapter.dispose())
+  const options = { sessionId: 'g-b2', provider: 'local-codex-cli', model: 'default' }
+  const first = await adapter.liveFor(options, 'default')
+  assert.equal(spawned[0].DSH_SECRET_GROUP_TEST_KEY, value)
+  oldHost = false
+  const next = await adapter.liveFor(options, 'default')
+  assert.notEqual(next, first)
+  assert.deepEqual(closed, [1])
+  assert.equal(spawned[1]?.DSH_SECRET_GROUP_TEST_KEY, undefined)
+})
+
 test('group shell results hide key names and values across a completed rotation', async (t) => {
   const bench = start()
   t.after(bench.stop)
@@ -813,13 +858,13 @@ test('group shell results hide key names and values across a completed rotation'
   assert.equal((await bench.call('secret-set', { requestId: request.id, value: initial })).ok, true)
   const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
   const command = 'echo $DSH_SECRET_GROUP_TEST_KEY'
-  const exec = { name: 'bash', agent: { id: 'g-b2' }, arguments: { command } }
+  const exec = { name: 'vault_shell', agent: { id: 'g-b2' }, arguments: { command } }
   const output = stdout => ({ isError: false, value: { stdout } })
   const ordinary = await execute(exec, async () => output(initial))
   const started = Promise.withResolvers()
   const resume = Promise.withResolvers()
   const running = execute(exec, async () => {
-    const value = bench.env('g-b2', command).DSH_SECRET_GROUP_TEST_KEY
+    const value = bench.env('g-b2', command, 'vault_shell').DSH_SECRET_GROUP_TEST_KEY
     started.resolve()
     await resume.promise
     return output(value)
@@ -1057,7 +1102,7 @@ test('a restarted host resolves its team Sessions and their keys before the firs
   // apply() has just returned: no endpoint or tool has run yet, but a restored
   // Session's first shell call already resolves its Bot and its variables.
   assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN', 'vault_shell'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(bench.env('elsewhere', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
 })
 
@@ -1090,7 +1135,7 @@ test('secretEnvForSession returns empty when the encrypted store is locked and r
   assert.equal(saved.ok, true, JSON.stringify(saved.error))
   const encrypted = await first.call('secret-encrypt', { passphrase })
   assert.equal(encrypted.ok, true, JSON.stringify(encrypted.error))
-  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_LOCKED_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_LOCKED_TOKEN: value })
   await first.ctx.dispose()
 
   const second = start({ home })
@@ -1102,7 +1147,7 @@ test('secretEnvForSession returns empty when the encrypted store is locked and r
 
   const unlocked = await second.call('secret-unlock', { passphrase })
   assert.equal(unlocked.ok, true, JSON.stringify(unlocked.error))
-  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_LOCKED_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_LOCKED_TOKEN: value })
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
 })
 
@@ -1186,7 +1231,7 @@ test('real Cordis ShellEnvRegistry resolves secrets after restart and reload acr
     rmSync(dshHome, { recursive: true, force: true })
   })
 
-  const collect = agent => ctx.shellEnv.collect({ agent, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_CODER_KEY' } })
+  const collect = (agent, name = 'bash') => ctx.shellEnv.collect({ name, agent, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_CODER_KEY' } })
   const checkAll = () => {
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_API_KEY, apiKey)
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_CODER_KEY, undefined)
@@ -1195,7 +1240,7 @@ test('real Cordis ShellEnvRegistry resolves secrets after restart and reload acr
     assert.equal(collect({ session: { header: { id: 'sess-coder-1' } } }).DSH_SECRET_CODER_KEY, coderKey)
     assert.equal(collect({ session: { header: { id: 'sess-coder-open' } } }).DSH_SECRET_CODER_KEY, coderKey)
     assert.equal(collect({ session: { header: { id: 'sess-coder-open-old' } } }).DSH_SECRET_CODER_KEY, coderKey)
-    assert.equal(collect({ session: { header: { id: 'grp-main-1' } } }).DSH_SECRET_API_KEY, apiKey)
+    assert.equal(collect({ session: { header: { id: 'grp-main-1' } } }, 'vault_shell').DSH_SECRET_API_KEY, apiKey)
     assert.equal(collect({ session: { header: { id: 'unrelated-chat' } } }).DSH_SECRET_API_KEY, undefined)
   }
 
