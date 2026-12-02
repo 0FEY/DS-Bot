@@ -125,9 +125,12 @@ async function fixtureServer() {
       const pad = Number.parseInt(new URL(request.url ?? '/', `http://${request.headers.host}`).searchParams.get('pad') ?? '10', 10)
       html('Big form', `<div>${'A'.repeat(pad)}</div><a href="/link">Read more</a>`)
     } else if (path === '/same-tab-truncate-form') {
-      html('Truncate form', `<form method="post" action="/truncate">
+      html('Truncate form', `<form method="post" action="/drop-before-headers">
         <button type="submit">Publish broken same tab</button>
       </form>`)
+    } else if (path === '/drop-before-headers' && request.method === 'POST') {
+      request.resume()
+      request.on('end', () => request.socket.destroy())
     } else if (path === '/upload-on-change') {
       html('Immediate upload', `<input type="file" aria-label="Send file" onchange="fetch('/upload', {method:'POST', body:this.files[0]})">`)
     } else if (path === '/review-form') {
@@ -966,6 +969,7 @@ test('explicit session.open to an unrelated origin after chrome-error does not u
   const snapshot = await session.open(new URL('same-tab-truncate-form', fixture.url).href)
   const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish broken same tab')))
   assert.match(result, /was sent, but its result is unknown/)
+  assert.match(session.url(), /^chrome-error:\/\//)
 
   // Explicitly navigating away to another origin (localhost) must drop the
   // chrome-error fallback binding rather than adopting localhost as evidence for
