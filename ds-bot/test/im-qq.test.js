@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import qq from '../src/host/im/platforms/qq.js'
 import { fakeWsServer } from './fake-ws.js'
 
@@ -28,7 +28,7 @@ async function fakeQq() {
       let answer = replies[req.url]
       if (answer === undefined && req.url === '/app/getAppAccessToken') answer = { result: { access_token: 'qqtok', expires_in: 7200 } }
       if (answer === undefined && req.url === '/gateway') answer = { result: { url: wss.url } }
-      if (typeof answer === 'function') answer = answer(params)
+      if (typeof answer === 'function') answer = answer(params, call)
       if (answer === undefined) answer = { result: { id: '900' } }
       if (answer.error) {
         res.writeHead(answer.status ?? 400, { 'content-type': 'application/json' })
@@ -592,4 +592,232 @@ test('QQ degrades unsupported BMP to files, keeps text on 500 download, and pres
   assert.equal(messages[0].images[0].mediaType, 'image/png')
   assert.equal(messages[0].files.length, 1, 'unsupported BMP degrades to files instead of breaking DSH admission')
   assert.equal(messages[0].files[0].name, 'old.bmp')
+})
+
+// A token endpoint that rotates the token on every call: the first answer is
+// the startup token, and counting /app/getAppAccessToken calls in fake.calls
+// tells exactly how often the platform was asked for a new one.
+const rotatingTokens = (fake, { expiresIn = 7200, firstExpiresIn } = {}) => {
+  fake.replies['/app/getAppAccessToken'] = () => {
+    const count = fake.calls.filter(call => call.path === '/app/getAppAccessToken').length
+    return { result: { access_token: `qqtok-${count}`, expires_in: count === 1 ? (firstExpiresIn ?? expiresIn) : expiresIn } }
+  }
+}
+
+const tokenCalls = fake => fake.calls.filter(call => call.path === '/app/getAppAccessToken')
+
+test('a send after OS sleep past the token expiry refreshes proactively before posting', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { mock.timers.reset(); handle.stop(); fake.close() })
+  mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  assert.equal(tokenCalls(fake).length, 1, 'only the startup token so far')
+  // The wall clock jumps two hours past the expiry while the refresh timer
+  // froze with the OS: the timer cannot help this send.
+  mock.timers.tick(7_200_000)
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after sleep' })
+  const posts = fake.calls.filter(call => call.path === '/v2/users/u1/messages')
+  assert.equal(posts.length, 1, 'the message was posted exactly once, with no 401 detour')
+  assert.equal(posts[0].auth, 'QQBot qqtok-2', 'the send used a refreshed token')
+  assert.equal(tokenCalls(fake).length, 2, 'exactly one proactive refresh')
+  assert.equal(posts[0].params.msg_seq, 1)
+})
+
+test('a token already inside the 30s margin is refreshed before a media upload and send', async (t) => {
+  const fake = await fakeQq()
+  // 320s of life minus the 300s safety margin leaves 20s: inside the 30s
+  // proactive margin from the moment it is issued.
+  rotatingTokens(fake, { firstExpiresIn: 320 })
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/users/u1/files'] = { result: { file_info: 'img-file' } }
+  const image = { name: 'a.png', mediaType: 'image/png', data: Buffer.from('89504e470d0a1a0a', 'hex') }
+  await handle.sendImage({ key: 'u1', kind: 'direct' }, image)
+  const outbound = fake.calls.filter(call => call.path.startsWith('/v2/'))
+  assert.deepEqual(outbound.map(call => call.auth), ['QQBot qqtok-2', 'QQBot qqtok-2'], 'upload and message both used the refreshed token')
+  assert.equal(tokenCalls(fake).length, 2, 'exactly one proactive refresh for both calls')
+})
+
+test('a 401 on send force-refreshes the token and retries the same body and msg_seq once', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/users/u1/messages'] = (params, call) => (
+    call.auth === 'QQBot qqtok-1'
+      ? { status: 401, error: 11244, message: 'token expired' }
+      : { result: { id: 'fresh-1' } })
+  assert.deepEqual(await handle.send({ key: 'u1', kind: 'direct' }, { text: 'retry me' }), { messageId: 'fresh-1' })
+  const posts = fake.calls.filter(call => call.path === '/v2/users/u1/messages')
+  assert.equal(posts.length, 2, 'one refused attempt and one retry')
+  assert.deepEqual(posts.map(call => call.auth), ['QQBot qqtok-1', 'QQBot qqtok-2'])
+  assert.deepEqual(posts.map(call => call.params.msg_seq), [1, 1], 'the 401 retry reuses the same msg_seq instead of burning one')
+  assert.equal(posts[0].params.markdown.content, 'retry me')
+  assert.equal(posts[1].params.markdown.content, 'retry me', 'the retry posts the exact same body')
+  assert.equal(tokenCalls(fake).length, 2, 'exactly one refresh')
+  // The retry consumed exactly one sequence number: the next send continues at 2.
+  fake.replies['/v2/users/u1/messages'] = { result: { id: 'next' } }
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'next' })
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').at(-1).params.msg_seq, 2)
+  assert.equal(tokenCalls(fake).length, 2, 'no further refresh with a healthy token')
+})
+
+test('a 401 on the markdown-refusal plain-text fallback also refreshes and retries', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/users/u1/messages'] = (params, call) => {
+    if (params.msg_type === 2) return { result: { err_code: 40034090, message: 'markdown not allowed' } }
+    return call.auth === 'QQBot qqtok-1'
+      ? { status: 401, error: 11244, message: 'token expired' }
+      : { result: { id: 'plain-fresh' } }
+  }
+  assert.deepEqual(await handle.send({ key: 'u1', kind: 'direct' }, { text: '**bold**' }), { messageId: 'plain-fresh' })
+  const posts = fake.calls.filter(call => call.path === '/v2/users/u1/messages')
+  assert.equal(posts.length, 3, 'markdown attempt, refused plain-text attempt, plain-text retry')
+  assert.equal(posts[0].params.msg_type, 2)
+  assert.equal(posts[1].params.msg_type, 0)
+  assert.equal(posts[2].params.msg_type, 0)
+  assert.deepEqual(posts.map(call => call.params.msg_seq), [1, 1, 1], 'markdown fallback and 401 retry share the one reply slot')
+  assert.deepEqual(posts.map(call => call.auth), ['QQBot qqtok-1', 'QQBot qqtok-1', 'QQBot qqtok-2'])
+  assert.equal(tokenCalls(fake).length, 2)
+})
+
+test('a 401 on the media upload refreshes and re-uploads; a 401 after it reuses file_info', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  const image = { name: 'a.png', mediaType: 'image/png', data: Buffer.from('89504e470d0a1a0a', 'hex') }
+  // First round: the upload itself is refused with the stale token.
+  fake.replies['/v2/users/u1/files'] = (params, call) => (
+    call.auth === 'QQBot qqtok-1'
+      ? { status: 401, error: 11244, message: 'token expired' }
+      : { result: { file_info: 'info-1' } })
+  fake.replies['/v2/users/u1/messages'] = { result: { id: 'media-1' } }
+  assert.deepEqual(await handle.sendImage({ key: 'u1', kind: 'direct' }, image), { messageId: 'media-1' })
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/files').length, 2, 'the upload itself is retried once')
+  assert.equal(tokenCalls(fake).length, 2)
+
+  // Second round: the upload passes but the message send hits a 401 — the
+  // retry must reuse file_info without re-uploading.
+  const uploadsBefore = fake.calls.filter(call => call.path === '/v2/users/u1/files').length
+  fake.replies['/v2/users/u1/files'] = { result: { file_info: 'info-2' } }
+  fake.replies['/v2/users/u1/messages'] = (params, call) => (
+    call.auth === 'QQBot qqtok-2'
+      ? { status: 401, error: 11244, message: 'token expired' }
+      : { result: { id: 'media-2' } })
+  assert.deepEqual(await handle.sendImage({ key: 'u1', kind: 'direct' }, image), { messageId: 'media-2' })
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/files').length, uploadsBefore + 1, 'the message retry does not re-upload the file')
+  const secondMedia = fake.calls.filter(call => call.path === '/v2/users/u1/messages' && call.params.msg_type === 7 && call.params.media.file_info === 'info-2')
+  assert.equal(secondMedia.length, 2, 'refused message plus its retry')
+  assert.deepEqual(secondMedia.map(call => call.params.msg_seq), [2, 2], 'the retry reuses the same msg_seq')
+  assert.equal(secondMedia[1].auth, 'QQBot qqtok-3')
+  assert.equal(tokenCalls(fake).length, 3, 'startup plus one refresh per round')
+})
+
+test('concurrent 401 sends coalesce into a single token refresh and both succeed', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/users/u1/messages'] = (params, call) => (
+    call.auth === 'QQBot qqtok-1'
+      ? { status: 401, error: 11244, message: 'token expired' }
+      : { result: { id: `ok-${params.markdown.content}` } })
+  const [first, second] = await Promise.all([
+    handle.send({ key: 'u1', kind: 'direct' }, { text: 'one' }),
+    handle.send({ key: 'u1', kind: 'direct' }, { text: 'two' }),
+  ])
+  assert.deepEqual(first, { messageId: 'ok-one' })
+  assert.deepEqual(second, { messageId: 'ok-two' })
+  assert.equal(tokenCalls(fake).length, 2, 'both 401s shared one in-flight refresh')
+  const posts = fake.calls.filter(call => call.path === '/v2/users/u1/messages')
+  assert.equal(posts.filter(call => call.auth === 'QQBot qqtok-1').length, 2, 'both first attempts went out with the stale token')
+  assert.equal(posts.filter(call => call.auth === 'QQBot qqtok-2').length, 2, 'both retries went out with the fresh token')
+})
+
+test('401 errors are not permanent while other 4xx refusals still are', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  // Even the refreshed token is refused: the retry is not looped, the 401
+  // surfaces once, and it is transient so the send layer may try again later.
+  fake.replies['/v2/users/u1/messages'] = { status: 401, error: 11244, message: 'token expired' }
+  await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'x' }), error => {
+    assert.equal(error.status, 401)
+    assert.equal(error.permanent, false, 'a 401 is transient, not a permanent refusal')
+    return true
+  })
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 2, 'exactly one retry, no loop')
+  assert.equal(tokenCalls(fake).length, 2)
+  for (const status of [400, 403]) {
+    fake.replies['/v2/users/u1/messages'] = { status, error: 11245, message: 'refused' }
+    await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'x' }), error => {
+      assert.equal(error.status, status)
+      assert.equal(error.permanent, true, `a ${status} refusal stays permanent`)
+      return true
+    })
+  }
+  assert.equal(tokenCalls(fake).length, 2, 'non-401 refusals trigger no refresh')
+})
+
+test('a permanent credential refusal during a 401 refresh fails the send without looping', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  // The startup token was fine, but the platform now refuses these credentials.
+  fake.replies['/app/getAppAccessToken'] = { status: 400, error: 1, message: 'invalid credentials' }
+  fake.replies['/v2/users/u1/messages'] = { status: 401, error: 11244, message: 'token expired' }
+  await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'x' }), error => {
+    assert.equal(error.permanent, true, 'the credential refusal surfaces as the permanent failure')
+    assert.match(error.message, /refused/)
+    return true
+  })
+  assert.equal(tokenCalls(fake).length, 2, 'the refusal is not retried in a loop')
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 1, 'the message is not re-posted without a token')
 })
