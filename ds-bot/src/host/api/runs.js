@@ -814,7 +814,7 @@ export function createRunCoordinator(rt, auth) {
             actionId: String(s.id ?? s.name ?? sid),
             botId: botId ?? rt.chatOwners.get(sid) ?? null,
             sessionId: sid,
-            summary: `Bot requested secret "${s.name ?? ''}" — complete on computer or phone`,
+            summary: s.roomId === undefined ? `Bot requested secret "${s.name ?? ''}" — complete on computer or phone` : 'Waiting for the user to answer a private request.',
             canRespondViaApi: false,
           }
         }
@@ -831,7 +831,7 @@ export function createRunCoordinator(rt, auth) {
           actionId: String(pendingSecret.id ?? pendingSecret.name ?? botId),
           botId,
           sessionId: pendingSecret.sessionId ?? run.sessionId,
-          summary: `Bot requested secret "${pendingSecret.name ?? ''}" — complete on computer or phone`,
+          summary: pendingSecret.roomId === undefined ? `Bot requested secret "${pendingSecret.name ?? ''}" — complete on computer or phone` : 'Waiting for the user to answer a private request.',
           canRespondViaApi: false,
         }
       }
@@ -869,7 +869,7 @@ export function createRunCoordinator(rt, auth) {
               actionId: String(meta.requestId ?? wait.targetId),
               botId: meta.botId ?? botId ?? null,
               sessionId: meta.sessionId ?? run.sessionId,
-              summary: `Bot requested secret "${meta.name ?? ''}" — complete on computer or phone`,
+              summary: meta.roomId === undefined ? `Bot requested secret "${meta.name ?? ''}" — complete on computer or phone` : 'Waiting for the user to answer a private request.',
               canRespondViaApi: false,
             }
           }

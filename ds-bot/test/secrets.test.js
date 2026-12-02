@@ -310,12 +310,9 @@ test('a key\'s purpose can be changed or cleared on its own', async (t) => {
   assert.equal(saved.scope, 'all')
 })
 
-test('cards stay in a Bot\'s own chat; canceling tells the Bot', async (t) => {
+test('own-chat cards supersede earlier requests; canceling tells the Bot', async (t) => {
   const bench = start()
   t.after(bench.stop)
-  const group = await bench.tool('request_secret', { name: 'DEMO_TOKEN', purpose: 'x' }, 'g-b2')
-  assert.equal(group.concluded, false)
-  assert.match(group.text, /only work in your own chat/)
   assert.match((await bench.tool('request_secret', { name: '9bad', purpose: 'x' }, 'b2')).text, /capitals, digits, and underscores/)
   assert.match((await bench.tool('request_secret', { name: 'X_KEY', purpose: 'x' }, 'stranger')).text, /Only Bots/)
 
@@ -328,6 +325,85 @@ test('cards stay in a Bot\'s own chat; canceling tells the Bot', async (t) => {
   assert.equal((await bench.view()).secretRequests.b2[1].status, 'canceled')
   assert.match(bench.delivered.at(-1).text, /^\[Secret card\]\nThe user canceled your request for DEMO_TOKEN\./)
   assert.match((await bench.call('secret-allow', { requestId: 'gone' })).error.message, /request is gone/)
+})
+
+for (const outcome of ['save', 'allow', 'cancel', 'reconcile']) {
+  test(`group secret cards stay private and ${outcome} resumes only the original group Session`, async (t) => {
+    const bench = start()
+    t.after(bench.stop)
+    await bench.view()
+    const db = rt.coordDb
+    const own = db.ensureForegroundWork({ botId: 'b2', sessionId: 'b2' }).work
+    const group = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+    const name = 'GROUP_TEST_KEY'
+    const purpose = 'private group test purpose'
+    const value = fresh()
+    if (outcome === 'allow') assert.equal((await bench.call('secret-set', { name, value, scope: ['m1'] })).ok, true)
+    const result = await bench.tool('request_secret', { name, purpose }, 'g-b2')
+    assert.equal(result.concluded, true)
+    assert.match(result.text, /wait/i)
+    const team = await bench.view()
+    const [request] = team.secretRequests.b2
+    assert.equal(request.sessionId, 'g-b2')
+    assert.equal(request.status, 'pending')
+    assert.equal(request.kind, outcome === 'allow' ? 'allow' : 'fill')
+    assert.equal(request.purpose, purpose)
+    const card = team.inbox.items.find(item => item.kind === 'secret' && item.ref === request.id)
+    assert.equal(card?.botId, 'b2')
+    assert.equal(card.roomId, undefined)
+    const [wait] = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}` })
+    assert.equal(wait?.workId, group.workId)
+    assert.deepEqual(bench.delivered, [])
+    if (outcome === 'save') {
+      await bench.tool('request_secret', { name, purpose }, 'b2')
+      assert.equal((await bench.view()).secretRequests.b2[0].status, 'pending')
+    }
+
+    const body = outcome === 'reconcile' ? { name, value, scope: ['b2'] } : { requestId: request.id, ...(outcome === 'save' ? { value } : {}) }
+    const answer = await bench.call(outcome === 'reconcile' || outcome === 'save' ? 'secret-set' : `secret-${outcome}`, body)
+    assert.equal(answer.ok, true, answer.error?.message)
+    const settled = await bench.view()
+    assert.equal(settled.inbox.items.some(item => item.ref === request.id), false)
+    if (outcome === 'save') assert.equal(settled.secretRequests.b2[1].status, 'pending')
+    assert.deepEqual(bench.delivered.map(message => message.sessionId), ['g-b2'])
+    assert.equal(bench.delivered[0].source.work, group.workId)
+    assert.equal(db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}` }).length, 0)
+    assert.deepEqual(db.listInbox(own.workId), [])
+    const inbox = db.listInbox(group.workId)
+    assert.equal(inbox.length, 1)
+    const room = rt.roomOf('r1')
+    const groupData = JSON.stringify([result, room.log, bench.delivered, inbox, db.listWaits({ workId: group.workId })])
+    for (const detail of [name, purpose, value]) assert.equal(groupData.includes(detail), false, 'group output exposed a private request detail')
+  })
+}
+
+test('group secret requests never fall back to a foreground work or expose non-vault delivery', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const own = db.ensureForegroundWork({ botId: 'b2', sessionId: 'b2' }).work
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  rt.taskOwners.set('t-b2', { botId: 'b2', roomId: 'r1', taskId: 'task-b2' })
+  const task = await bench.tool('request_secret', { name, purpose }, 't-b2', { agent: { id: 't-b2', session: { header: { id: 'b2' } } } })
+  assert.equal(task.concluded, false)
+  assert.match(task.text, /^Background tasks cannot show secret cards directly/)
+  for (const delivery of ['ref', 'file']) {
+    const result = await bench.tool('request_secret', { name, purpose, delivery, value: fresh() }, 'g-b2')
+    assert.equal(result.concluded, false)
+    assert.match(result.text, /vault/i)
+    assert.equal(result.text.includes(name), false)
+    assert.equal(result.text.includes(purpose), false)
+  }
+  assert.equal((await bench.view()).secretRequests.b2, undefined)
+  assert.equal((await bench.tool('request_secret', { name, purpose }, 'g-b2')).concluded, true)
+  assert.equal(db.listWaits({ workId: own.workId, kind: 'secret' }).length, 0)
+  const [request] = (await bench.view()).secretRequests.b2
+  delete rt.roomOf('r1').sessions.b2
+  rt.groupOwners.delete('g-b2')
+  assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, true)
+  assert.deepEqual(bench.delivered, [])
 })
 
 test('a deleted Bot leaves every scope list and takes its cards along', async (t) => {

@@ -1351,6 +1351,35 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.ok(run.output.text.includes('Here is the analysis'))
 })
 
+test('a group API run waiting on a private secret exposes only generic waiting text', async (t) => {
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name, purpose }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'waiting_human')
+  assert.equal(run.pendingAction?.summary, 'Waiting for the user to answer a private request.')
+  assert.equal(run.pendingAction.canRespondViaApi, false)
+  assert.equal(JSON.stringify(run).includes(name), false)
+  assert.equal(JSON.stringify(run).includes(purpose), false)
+})
+
 test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {
   const deliverablePath = join(tmpdir(), `dsb-deliv-${Date.now()}.txt`)
   writeFileSync(deliverablePath, 'Quarterly report content')

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -966,6 +967,38 @@ test('a pending secret request sends text without buttons', async (t) => {
   const card = s.fake.sent.at(-1)
   assert.match(card.text, /MY_KEY/)
   assert.equal(card.buttons, undefined)
+})
+
+test('a group secret request sends only a generic waiting line to IM', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', title: 'G1', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { a: 'member-a' }
+  s.rt.groupOwners.set('member-a', { botId: 'a', roomId: 'r1' })
+  await s.rt.save()
+  await dm(s, 'u1', 'private hello')
+  s.imTurn('a')
+  await gm(s, 'u1', 'work in the group')
+  s.imTurn('r1')
+  s.fake.sent.length = 0
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const value = randomUUID()
+  const ask = s.rt.teamTools.find(tool => tool.name === 'request_secret')
+  assert.match(await ask.execute({ name, purpose }, { agent: { id: 'member-a' }, concludeTurn() {} }), /wait/i)
+  const [request] = s.rt.state.secretRequests.a
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => entry.chat.key), ['g1'])
+  assert.match(s.fake.sent[0].text, /wait/i)
+
+  const settled = await s.rt.secretEndpoint('secret-set', { requestId: request.id, value })
+  assert.equal(settled.name, name)
+  await s.rt.imWhenIdle()
+  const groupOutput = JSON.stringify([s.fake.sent, room.log, s.agentOf('member-a').lastFollowup])
+  for (const detail of [name, purpose, value]) assert.equal(groupOutput.includes(detail), false, 'group output exposed a private request detail')
+  assert.equal(s.agentOf('a').lastFollowup, undefined)
 })
 
 test('a read-only host runs no adapter; becoming writable starts it', async (t) => {

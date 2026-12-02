@@ -112,7 +112,7 @@ export function install(rt) {
       return [{ ...owner, botId, sessionId: request.sessionId }, task(owner)]
     }
     pending(state.secretRequests, (botId, request) => {
-      const [place, extra] = requestPlace(botId, request)
+      const [place, extra] = request.roomId === undefined ? requestPlace(botId, request) : [{ botId }, {}]
       add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'fill' ? 'fill' : 'allow', ...extra })
     })
     pending(state.connectorRequests, (botId, request) => {

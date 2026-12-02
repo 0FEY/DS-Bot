@@ -707,10 +707,15 @@ export function install(rt) {
     const db = writableCoordDb()
     if (!db) return
     try {
-      const work = db.getWorkBySessionId(sessionId)
-        ?? db.getForegroundWork(botId)
-        ?? db.ensureForegroundWork({ botId, sessionId }).work
+      const turn = rt.live.get(sessionId)
+      const group = request.roomId !== undefined
+      const groupWorkId = group && turn !== undefined ? rt.activeRoomBatchKey?.(sessionId, turn.info) : undefined
+      const work = group && turn !== undefined
+        ? (groupWorkId === undefined ? undefined : db.getWork(groupWorkId))
+        : db.getWorkBySessionId(sessionId)
+          ?? (group ? undefined : (db.getForegroundWork(botId) ?? db.ensureForegroundWork({ botId, sessionId }).work))
       if (!work) return
+      if (group && (work.kind !== 'room_work' || work.roomId !== request.roomId || work.botId !== botId)) return
       db.addWait({
         waitId: `wt_sec_${request.id}`,
         workId: work.workId,
@@ -721,8 +726,7 @@ export function install(rt) {
           requestId: request.id,
           botId,
           sessionId,
-          name: request.name,
-          purpose: request.purpose,
+          ...(group ? { roomId: request.roomId } : { name: request.name, purpose: request.purpose }),
           kind: request.kind,
           askedAt: request.askedAt,
         },
@@ -746,23 +750,35 @@ export function install(rt) {
 
   async function tell(botId, text, request, status) {
     if (rt.botOf(botId) === undefined) return
+    const group = request?.roomId !== undefined
+    const db = existingWritableCoordDb()
+    let wait
     let delivered = false
     try {
-      await rt.deliver({
-        toId: botId,
-        role: 'secret',
-        text,
-        ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
-      })
-      delivered = true
+      if (group) {
+        text = status === 'canceled'
+          ? 'The user canceled your private request. Do not ask again unless the user brings it up; carry on without it or explain what is blocked without naming the key.'
+          : groupKeyReady('The key you requested privately is ready.')
+        wait = db?.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
+      }
+      const owner = group ? rt.groupOwners.get(request.sessionId) : undefined
+      if (!group || (owner?.roomId === request.roomId && owner.botId === botId)) {
+        await rt.deliver({
+          toId: botId,
+          role: 'secret',
+          text,
+          ...(group ? { sessionId: request.sessionId, roomId: request.roomId, work: wait?.workId } : {}),
+          ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
+        })
+        delivered = true
+      }
     } catch (error) {
       rt.warn('ds-bot: secret note to %s failed: %s', botId, error)
     }
-    const db = existingWritableCoordDb()
     if (!db || !request?.id) return
     let wokeWorkId
     try {
-      const wait = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
+      wait ??= db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
       if (wait !== undefined) {
         const renderedText = `[Secret card]\n${text}`
         db.transaction(() => {
@@ -771,7 +787,7 @@ export function install(rt) {
             status: status === 'canceled' ? 'cancelled' : 'resolved',
             resolution: {
               requestId: request.id,
-              name: request.name,
+              ...(group ? {} : { name: request.name }),
               status: status ?? request.status,
               ...(request.scope !== undefined ? { scope: request.scope } : {}),
             },
@@ -784,12 +800,12 @@ export function install(rt) {
                 text,
                 renderedText,
                 role: 'secret',
-                secretName: request.name,
+                ...(group ? {} : { secretName: request.name }),
                 requestId: request.id,
                 status: status ?? request.status,
               },
             },
-            wake: !delivered,
+            wake: !delivered && !group,
           })
           if (delivered && res?.message?.seq !== undefined) {
             db.ackInboxSeq(wait.workId, res.message.seq)
@@ -810,6 +826,7 @@ export function install(rt) {
     `${lead} Use it as ${usage(name)}.`,
     'You cannot see the value. Never print, echo, or log it, and never ask the user to paste it into the chat. Carry on with what you needed it for.',
   ].join(' ')
+  const groupKeyReady = lead => savedNote('<NAME>', `${lead} Replace <NAME> below with the name you requested; do not reveal the name or purpose in the group.`)
 
   function settle(botId, request, status) {
     request.status = status
@@ -825,7 +842,7 @@ export function install(rt) {
       for (const request of list) {
         if (request.status !== 'pending' || request.name !== name || request === except) continue
         if ((request.delivery ?? 'vault') !== 'vault') continue
-        if (canUse(secret, botId)) {
+        if (except?.roomId === undefined && canUse(secret, botId)) {
           settle(botId, request, 'saved')
           notes.push([botId, savedNote(name, `The user saved ${name}, and you may use it now.`), request, 'saved'])
         } else {
@@ -1348,7 +1365,7 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'request_secret',
-    description: 'Ask the user for a key, token, or password through a secure card in your own chat. The user types it into the card; you never see the value. Default delivery ("vault") saves it to Secrets and exposes it to your shell. Use delivery="ref" for a one-time secret-ref handle (not saved to Secrets) to pass to Bot host tools that consume secret-ref handles (such as save_capability), or delivery="file" for a private 0600 temporary file deleted after 24 hours. Showing a card ends your turn; a note arrives when the user saves or cancels.',
+    description: 'Ask the user for a key, token, or password through a secure card. From a group, the card goes privately to the Inbox; use only vault delivery and never tell the group the key name or purpose. The user types the value into the card; you never see it. Default delivery ("vault") saves it to Secrets and exposes it to your shell. In your own chat, use delivery="ref" for a one-time secret-ref handle (not saved to Secrets) to pass to Bot host tools that consume secret-ref handles (such as save_capability), or delivery="file" for a private 0600 temporary file deleted after 24 hours. Showing a card ends your turn; a note arrives when the user saves or cancels.',
     parameters: {
       name: { type: 'string', required: true, description: 'Key name in capitals, digits, and underscores, e.g. GITHUB_TOKEN' },
       purpose: { type: 'string', required: true, description: 'One short line for the user: what you need it for' },
@@ -1367,6 +1384,10 @@ export function install(rt) {
       if (!SECRET_NAME.test(name)) return 'Name the key with capitals, digits, and underscores, starting with a letter (for example GITHUB_TOKEN).'
       const delivery = args.delivery === undefined ? 'vault' : String(args.delivery)
       if (!DELIVERIES.has(delivery)) return 'Delivery must be vault, ref, or file.'
+      const roomId = rt.groupOwners.get(id)?.roomId
+      if (roomId !== undefined && (delivery !== 'vault' || (typeof args.value === 'string' && args.value !== ''))) {
+        return 'Group requests support vault cards only. Never put a secret value in the group.'
+      }
       if (typeof args.value === 'string' && args.value !== '') {
         if (delivery !== 'file') return 'Direct value saving is only supported with delivery="file".'
         const readOnly = rt.readOnly()
@@ -1382,16 +1403,18 @@ export function install(rt) {
         return `Saved ${name} to a private temporary file (0600): ${filePath} (expires at ${new Date(expiresAt).toISOString()}). Read it from that path in your command and never print, echo, or log its contents.`
       }
       const secret = delivery === 'vault' ? secrets.get(name) : undefined
-      if (delivery === 'vault' && canUse(secret, bot.id)) return `${name} is already saved and you may use it: ${usage(name)}. You cannot see the value; never print it.`
+      if (delivery === 'vault' && canUse(secret, bot.id)) return roomId === undefined
+        ? `${name} is already saved and you may use it: ${usage(name)}. You cannot see the value; never print it.`
+        : groupKeyReady('The key you requested is already available.')
       if (rt.taskOwners?.has(id)) return `Background tasks cannot show secret cards directly. End or report back to your own chat naming ${name} and why you need it, so your own chat can request it from the user.`
-      if (rt.groupOwners.has(id)) return 'Secret cards only work in your own chat. Tell the group you will ask the user in your own chat, and call request_secret there.'
-      if (!rt.chatOwners.has(id)) return 'Secret cards only work in your current own chat.'
+      if (roomId === undefined && !rt.chatOwners.has(id)) return 'Secret cards only work in your current own chat.'
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) return `No card can be shown now. ${readOnly}`
       const list = requestsOf(bot.id)
       const now = Date.now()
       for (const request of list) {
-        if (request.status === 'pending' && request.name === name) {
+        if (request.status === 'pending' && request.name === name
+          && (roomId === undefined ? request.roomId === undefined : request.sessionId === id)) {
           request.status = 'canceled'
           request.settledAt = now
           cancelCoordSecretWait(request.id, 'superseded')
@@ -1401,6 +1424,7 @@ export function install(rt) {
         id: randomUUID(),
         ...(exec.callId ? { callId: exec.callId } : {}),
         sessionId: id,
+        ...(roomId === undefined ? {} : { roomId }),
         name,
         purpose: String(args.purpose ?? '').trim().slice(0, 300),
         kind: secret ? 'allow' : 'fill',
@@ -1411,9 +1435,12 @@ export function install(rt) {
       list.push(entry)
       trimRequests(list)
       openCoordSecretWait(bot.id, id, entry)
+      const waiting = 'Waiting for the user to answer a private request.'
+      if (roomId !== undefined) rt.logRoom(rt.roomOf(roomId), { who: bot.name, botId: bot.id, text: waiting })
       await rt.save()
       if (typeof rt.yieldToolTurn === 'function') rt.yieldToolTurn(exec, 'waiting_secret')
       else exec.concludeTurn?.()
+      if (roomId !== undefined) return waiting
       return secret
         ? `The card asking the user to let you use ${name} is on screen. A note arrives when the user answers; you will not see the value.`
         : `The card asking the user for ${name} is on screen. A note arrives when the user saves or cancels; you will not see the value.`

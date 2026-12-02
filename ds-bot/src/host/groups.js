@@ -1833,6 +1833,7 @@ export function install(rt) {
   const activeWorkIdForSession = (sessionId, info) => {
     const explicit = info?.workId ?? info?.work ?? info?.batchKey
     if (typeof explicit === 'string' && explicit !== '') return explicit
+    if (info?.role === 'secret') return undefined
     const owner = rt.groupOwners.get(sessionId)
     if (owner === undefined) return undefined
     const waiter = info?.role === 'room' ? rt.roomWaiters.get(info.exchangeId) : undefined
