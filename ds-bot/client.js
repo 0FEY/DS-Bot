@@ -2986,7 +2986,52 @@ var init_zh = __esm({
       "A delay must be at most 2147483647 ms": "等待时间最长 2147483647 毫秒",
       "The first delay cannot be longer than the longest delay": "首次等待不能长于最长等待",
       "Custom…": "自定义…",
-      "Choose a context window": "选择上下文窗口"
+      "Choose a context window": "选择上下文窗口",
+      "Agent message": "Agent 消息",
+      "Authentication failed": "认证失败",
+      "Background job update": "后台任务更新",
+      "Continued": "已继续",
+      "Could not open this file": "无法打开此文件",
+      "Could not reveal this file": "无法在文件夹中显示此文件",
+      "Created file": "新建文件",
+      "Delay": "等待",
+      "Deleted file": "已删除文件",
+      "Diff truncated to first {count} lines": "差异已截断，仅显示前 {count} 行",
+      "Diff view": "差异视图",
+      "Disable word wrap": "关闭自动换行",
+      "Feedback submitted": "反馈已提交",
+      "GitHub event": "GitHub 事件",
+      "Goal update": "目标更新",
+      "Image actions": "图片操作",
+      "Injected context": "注入上下文",
+      "Large diff — showing full replacement": "改动较大，显示完整替换",
+      "Open externally": "用外部应用打开",
+      'Output token limit reached — send "continue" to resume': "已达输出上限，发送“继续”可接着生成",
+      "Plugin trigger": "插件触发",
+      "Reason": "原因",
+      "Recalled context": "已召回上下文",
+      "Retried ({attempt}/{max}) after {seconds}s": "等待 {seconds} 秒后已重试（{attempt}/{max}）",
+      "Retry cancelled ({attempt}/{max})": "已取消重试（{attempt}/{max}）",
+      "Retrying ({attempt}/{max}) in {seconds}s…": "{seconds} 秒后重试（{attempt}/{max}）…",
+      "Reveal in folder": "在文件夹中显示",
+      "Save image as…": "图片另存为…",
+      "Show all {count} files": "展开全部 {count} 个文件",
+      "Show fewer files": "收起文件列表",
+      "Split": "分栏",
+      "Subagent completed": "子代理已完成",
+      "Subagent failed": "子代理失败",
+      "Subagent finished": "子代理已结束",
+      "Subagent reached output limit": "子代理已达输出上限",
+      "Subagent refused": "子代理已拒绝",
+      "Subagent stopped": "子代理已停止",
+      "Submitting feedback includes this conversation log to help improve responses.": "提交反馈将附带本次对话记录，以帮助改进回复质量。",
+      "Team message": "团队消息",
+      "This file diff is no longer available": "此文件差异已不可用",
+      "Triggered turn": "自动触发的对话",
+      "Unified": "合并",
+      "Webhook event": "Webhook 事件",
+      "Wrap": "换行",
+      "… ({count} chars total)": "…（共 {count} 个字符）"
     };
     HOST_ERRORS = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "这些外观设置只能在电脑上修改：$1"],
@@ -6754,7 +6799,52 @@ var init_ja = __esm({
       "Engine diagnostics": "エンジン診断",
       "Credential name": "認証情報名",
       "Custom endpoint": "カスタムエンドポイント",
-      "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください"
+      "Enter letters, numbers, and underscores only": "英数字とアンダースコアのみ入力してください",
+      "Agent message": "エージェントメッセージ",
+      "Authentication failed": "認証に失敗しました",
+      "Background job update": "バックグラウンドジョブの更新",
+      "Continued": "続行しました",
+      "Could not open this file": "このファイルを開けませんでした",
+      "Could not reveal this file": "このファイルをフォルダーで表示できませんでした",
+      "Created file": "新規作成ファイル",
+      "Delay": "待機",
+      "Deleted file": "削除されたファイル",
+      "Diff truncated to first {count} lines": "差分は先頭 {count} 行で省略されています",
+      "Diff view": "差分表示",
+      "Disable word wrap": "折り返しをオフ",
+      "Feedback submitted": "フィードバックを送信しました",
+      "GitHub event": "GitHub イベント",
+      "Goal update": "目標の更新",
+      "Image actions": "画像操作",
+      "Injected context": "追加コンテキスト",
+      "Large diff — showing full replacement": "差分が大きいため全体を置換表示しています",
+      "Open externally": "外部アプリで開く",
+      'Output token limit reached — send "continue" to resume': "出力トークン上限に達しました。「continue」を送信して続行してください",
+      "Plugin trigger": "プラグイントリガー",
+      "Reason": "理由",
+      "Recalled context": "呼び出されたコンテキスト",
+      "Retried ({attempt}/{max}) after {seconds}s": "{seconds} 秒後に再試行しました（{attempt}/{max}）",
+      "Retry cancelled ({attempt}/{max})": "再試行がキャンセルされました（{attempt}/{max}）",
+      "Retrying ({attempt}/{max}) in {seconds}s…": "{seconds} 秒後に再試行します（{attempt}/{max}）…",
+      "Reveal in folder": "フォルダーで表示",
+      "Save image as…": "名前を付けて画像を保存…",
+      "Show all {count} files": "すべての {count} ファイルを表示",
+      "Show fewer files": "表示を減らす",
+      "Split": "分割",
+      "Subagent completed": "サブエージェントが完了しました",
+      "Subagent failed": "サブエージェントが失敗しました",
+      "Subagent finished": "サブエージェントが終了しました",
+      "Subagent reached output limit": "サブエージェントが出力上限に達しました",
+      "Subagent refused": "サブエージェントが拒否しました",
+      "Subagent stopped": "サブエージェントが停止しました",
+      "Submitting feedback includes this conversation log to help improve responses.": "フィードバック送信には応答品質向上のためこの会話ログが含まれます。",
+      "Team message": "チームメッセージ",
+      "This file diff is no longer available": "このファイルの差分は利用できなくなりました",
+      "Triggered turn": "自動トリガーされたターン",
+      "Unified": "統合",
+      "Webhook event": "Webhook イベント",
+      "Wrap": "折り返し",
+      "… ({count} chars total)": "…（合計 {count} 文字）"
     };
     HOST_ERRORS_JA = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "これらの外観設定はこのコンピューターでのみ変更できます: $1"],
@@ -10754,7 +10844,52 @@ var init_ko = __esm({
       "Engine diagnostics": "엔진 진단",
       "Credential name": "자격 증명 이름",
       "Custom endpoint": "사용자 지정 엔드포인트",
-      "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요"
+      "Enter letters, numbers, and underscores only": "영문자, 숫자, 밑줄만 입력하세요",
+      "Agent message": "에이전트 메시지",
+      "Authentication failed": "인증에 실패했습니다",
+      "Background job update": "백그라운드 작업 업데이트",
+      "Continued": "계속됨",
+      "Could not open this file": "이 파일을 열 수 없습니다",
+      "Could not reveal this file": "폴더에서 이 파일을 표시할 수 없습니다",
+      "Created file": "새로 만든 파일",
+      "Delay": "대기",
+      "Deleted file": "삭제된 파일",
+      "Diff truncated to first {count} lines": "차이가 길어 처음 {count}줄만 표시됩니다",
+      "Diff view": "차이 보기",
+      "Disable word wrap": "줄 바꿈 끄기",
+      "Feedback submitted": "피드백이 제출되었습니다",
+      "GitHub event": "GitHub 이벤트",
+      "Goal update": "목표 업데이트",
+      "Image actions": "이미지 작업",
+      "Injected context": "주입된 컨텍스트",
+      "Large diff — showing full replacement": "변경 폭이 커서 전체 대체를 표시합니다",
+      "Open externally": "외부 앱으로 열기",
+      'Output token limit reached — send "continue" to resume': '출력 토큰 한도에 도달했습니다. 계속하려면 "continue"를 보내세요',
+      "Plugin trigger": "플러그인 트리거",
+      "Reason": "사유",
+      "Recalled context": "불러온 컨텍스트",
+      "Retried ({attempt}/{max}) after {seconds}s": "{seconds}초 후 재시도됨 ({attempt}/{max})",
+      "Retry cancelled ({attempt}/{max})": "재시도 취소됨 ({attempt}/{max})",
+      "Retrying ({attempt}/{max}) in {seconds}s…": "{seconds}초 후 재시도 중 ({attempt}/{max})…",
+      "Reveal in folder": "폴더에서 보기",
+      "Save image as…": "이미지를 다른 이름으로 저장…",
+      "Show all {count} files": "모든 {count}개 파일 보기",
+      "Show fewer files": "간략히 보기",
+      "Split": "분할",
+      "Subagent completed": "하위 에이전트 완료됨",
+      "Subagent failed": "하위 에이전트 실패",
+      "Subagent finished": "하위 에이전트 종료됨",
+      "Subagent reached output limit": "하위 에이전트가 출력 한도에 도달함",
+      "Subagent refused": "하위 에이전트 거부됨",
+      "Subagent stopped": "하위 에이전트 중지됨",
+      "Submitting feedback includes this conversation log to help improve responses.": "피드백을 제출하면 응답 개선을 위해 이 대화 로그가 포함됩니다.",
+      "Team message": "팀 메시지",
+      "This file diff is no longer available": "이 파일의 차이를 더 이상 볼 수 없습니다",
+      "Triggered turn": "자동 트리거된 턴",
+      "Unified": "통합",
+      "Webhook event": "Webhook 이벤트",
+      "Wrap": "줄 바꿈",
+      "… ({count} chars total)": "… (총 {count}자)"
     };
     HOST_ERRORS_KO = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "이러한 모양 설정은 이 컴퓨터에서만 변경할 수 있습니다: $1"],
@@ -14755,7 +14890,52 @@ var init_es = __esm({
       "Engine diagnostics": "Diagnóstico del motor",
       "Credential name": "Nombre de credencial",
       "Custom endpoint": "Endpoint personalizado",
-      "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos"
+      "Enter letters, numbers, and underscores only": "Usa solo letras, números y guiones bajos",
+      "Agent message": "Mensaje del agente",
+      "Authentication failed": "Error de autenticación",
+      "Background job update": "Actualización de tarea en segundo plano",
+      "Continued": "Continuado",
+      "Could not open this file": "No se pudo abrir este archivo",
+      "Could not reveal this file": "No se pudo mostrar este archivo en la carpeta",
+      "Created file": "Archivo creado",
+      "Delay": "Espera",
+      "Deleted file": "Archivo eliminado",
+      "Diff truncated to first {count} lines": "Diferencia truncada a las primeras {count} líneas",
+      "Diff view": "Vista de diferencias",
+      "Disable word wrap": "Desactivar ajuste de línea",
+      "Feedback submitted": "Comentarios enviados",
+      "GitHub event": "Evento de GitHub",
+      "Goal update": "Actualización de objetivo",
+      "Image actions": "Acciones de imagen",
+      "Injected context": "Contexto inyectado",
+      "Large diff — showing full replacement": "Cambio extenso: se muestra reemplazo completo",
+      "Open externally": "Abrir externamente",
+      'Output token limit reached — send "continue" to resume': 'Se alcanzó el límite de tokens de salida — envía "continue" para reanudar',
+      "Plugin trigger": "Disparador de plugin",
+      "Reason": "Motivo",
+      "Recalled context": "Contexto recuperado",
+      "Retried ({attempt}/{max}) after {seconds}s": "Reintentado ({attempt}/{max}) tras {seconds} s",
+      "Retry cancelled ({attempt}/{max})": "Reintento cancelado ({attempt}/{max})",
+      "Retrying ({attempt}/{max}) in {seconds}s…": "Reintentando ({attempt}/{max}) en {seconds} s…",
+      "Reveal in folder": "Mostrar en carpeta",
+      "Save image as…": "Guardar imagen como…",
+      "Show all {count} files": "Mostrar los {count} archivos",
+      "Show fewer files": "Mostrar menos archivos",
+      "Split": "Dividido",
+      "Subagent completed": "Subagente completado",
+      "Subagent failed": "Error del subagente",
+      "Subagent finished": "Subagente finalizado",
+      "Subagent reached output limit": "El subagente alcanzó el límite de salida",
+      "Subagent refused": "Subagente rechazado",
+      "Subagent stopped": "Subagente detenido",
+      "Submitting feedback includes this conversation log to help improve responses.": "Enviar comentarios incluye el registro de esta conversación para mejorar las respuestas.",
+      "Team message": "Mensaje del equipo",
+      "This file diff is no longer available": "La diferencia de este archivo ya no está disponible",
+      "Triggered turn": "Turno activado",
+      "Unified": "Unificado",
+      "Webhook event": "Evento de webhook",
+      "Wrap": "Ajustar",
+      "… ({count} chars total)": "… ({count} caracteres en total)"
     };
     HOST_ERRORS_ES = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Estos ajustes de apariencia solo se pueden cambiar en este ordenador: $1"],
@@ -18712,7 +18892,52 @@ var init_fr = __esm({
       "Engine diagnostics": "Diagnostics du moteur",
       "Credential name": "Nom de l’identifiant",
       "Custom endpoint": "Point de terminaison personnalisé",
-      "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores"
+      "Enter letters, numbers, and underscores only": "Utilisez uniquement des lettres, des chiffres et des underscores",
+      "Agent message": "Message de l’agent",
+      "Authentication failed": "Échec de l’authentification",
+      "Background job update": "Mise à jour de tâche en arrière-plan",
+      "Continued": "Poursuivi",
+      "Could not open this file": "Impossible d’ouvrir ce fichier",
+      "Could not reveal this file": "Impossible d’afficher ce fichier dans le dossier",
+      "Created file": "Fichier créé",
+      "Delay": "Délai",
+      "Deleted file": "Fichier supprimé",
+      "Diff truncated to first {count} lines": "Diff tronqué aux {count} premières lignes",
+      "Diff view": "Vue des différences",
+      "Disable word wrap": "Désactiver le retour à la ligne",
+      "Feedback submitted": "Commentaire envoyé",
+      "GitHub event": "Événement GitHub",
+      "Goal update": "Mise à jour de l’objectif",
+      "Image actions": "Actions sur l’image",
+      "Injected context": "Contexte injecté",
+      "Large diff — showing full replacement": "Diff volumineux — affichage du remplacement complet",
+      "Open externally": "Ouvrir en externe",
+      'Output token limit reached — send "continue" to resume': "Limite de jetons atteinte — envoyez « continue » pour reprendre",
+      "Plugin trigger": "Déclencheur de plugin",
+      "Reason": "Motif",
+      "Recalled context": "Contexte rappelé",
+      "Retried ({attempt}/{max}) after {seconds}s": "Nouvel essai ({attempt}/{max}) après {seconds} s",
+      "Retry cancelled ({attempt}/{max})": "Nouvel essai annulé ({attempt}/{max})",
+      "Retrying ({attempt}/{max}) in {seconds}s…": "Nouvel essai ({attempt}/{max}) dans {seconds} s…",
+      "Reveal in folder": "Afficher dans le dossier",
+      "Save image as…": "Enregistrer l’image sous…",
+      "Show all {count} files": "Afficher les {count} fichiers",
+      "Show fewer files": "Afficher moins de fichiers",
+      "Split": "Côte à côte",
+      "Subagent completed": "Sous-agent terminé",
+      "Subagent failed": "Échec du sous-agent",
+      "Subagent finished": "Sous-agent arrêté",
+      "Subagent reached output limit": "Le sous-agent a atteint la limite de sortie",
+      "Subagent refused": "Sous-agent refusé",
+      "Subagent stopped": "Sous-agent interrompu",
+      "Submitting feedback includes this conversation log to help improve responses.": "L’envoi du commentaire inclut ce journal de conversation pour aider à améliorer les réponses.",
+      "Team message": "Message d’équipe",
+      "This file diff is no longer available": "Le diff de ce fichier n’est plus disponible",
+      "Triggered turn": "Tour déclenché",
+      "Unified": "Unifié",
+      "Webhook event": "Événement webhook",
+      "Wrap": "Retour à la ligne",
+      "… ({count} chars total)": "… ({count} caractères au total)"
     };
     HOST_ERRORS_FR = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Ces réglages d’apparence ne peuvent être modifiés que sur cet ordinateur : $1"],
@@ -22712,7 +22937,52 @@ var init_de = __esm({
       "Engine diagnostics": "Engine-Diagnose",
       "Credential name": "Name der Zugangsdaten",
       "Custom endpoint": "Benutzerdefinierter Endpunkt",
-      "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben"
+      "Enter letters, numbers, and underscores only": "Nur Buchstaben, Ziffern und Unterstriche eingeben",
+      "Agent message": "Agent-Nachricht",
+      "Authentication failed": "Authentifizierung fehlgeschlagen",
+      "Background job update": "Hintergrundjob-Update",
+      "Continued": "Fortgesetzt",
+      "Could not open this file": "Diese Datei konnte nicht geöffnet werden",
+      "Could not reveal this file": "Diese Datei konnte nicht im Ordner angezeigt werden",
+      "Created file": "Neue Datei",
+      "Delay": "Verzögerung",
+      "Deleted file": "Gelöschte Datei",
+      "Diff truncated to first {count} lines": "Diff auf die ersten {count} Zeilen gekürzt",
+      "Diff view": "Diff-Ansicht",
+      "Disable word wrap": "Zeilenumbruch deaktivieren",
+      "Feedback submitted": "Feedback gesendet",
+      "GitHub event": "GitHub-Ereignis",
+      "Goal update": "Ziel-Update",
+      "Image actions": "Bildaktionen",
+      "Injected context": "Eingefügter Kontext",
+      "Large diff — showing full replacement": "Großer Diff — vollständige Ersetzung wird angezeigt",
+      "Open externally": "Extern öffnen",
+      'Output token limit reached — send "continue" to resume': "Ausgabetoken-Limit erreicht — sende „continue“, um fortzufahren",
+      "Plugin trigger": "Plugin-Auslöser",
+      "Reason": "Grund",
+      "Recalled context": "Abgerufener Kontext",
+      "Retried ({attempt}/{max}) after {seconds}s": "Nach {seconds} s erneut versucht ({attempt}/{max})",
+      "Retry cancelled ({attempt}/{max})": "Wiederholung abgebrochen ({attempt}/{max})",
+      "Retrying ({attempt}/{max}) in {seconds}s…": "Erneuter Versuch ({attempt}/{max}) in {seconds} s…",
+      "Reveal in folder": "Im Ordner anzeigen",
+      "Save image as…": "Bild speichern unter…",
+      "Show all {count} files": "Alle {count} Dateien anzeigen",
+      "Show fewer files": "Weniger Dateien anzeigen",
+      "Split": "Geteilt",
+      "Subagent completed": "Subagent abgeschlossen",
+      "Subagent failed": "Subagent fehlgeschlagen",
+      "Subagent finished": "Subagent beendet",
+      "Subagent reached output limit": "Subagent hat Ausgabelimit erreicht",
+      "Subagent refused": "Subagent abgelehnt",
+      "Subagent stopped": "Subagent gestoppt",
+      "Submitting feedback includes this conversation log to help improve responses.": "Beim Senden von Feedback wird dieses Gesprächsprotokoll zur Verbesserung der Antworten beigefügt.",
+      "Team message": "Team-Nachricht",
+      "This file diff is no longer available": "Dieser Datei-Diff ist nicht mehr verfügbar",
+      "Triggered turn": "Ausgelöster Durchlauf",
+      "Unified": "Vereinigt",
+      "Webhook event": "Webhook-Ereignis",
+      "Wrap": "Umbruch",
+      "… ({count} chars total)": "… ({count} Zeichen insgesamt)"
     };
     HOST_ERRORS_DE = [
       [/^These appearance fields can only be changed on this computer: (.+)$/, "Diese Darstellungseinstellungen können nur auf diesem Computer geändert werden: $1"],
@@ -38400,44 +38670,68 @@ function ChangesCard({ changes, actions }) {
   const shown = files.slice(0, NAMES);
   const rest = total - shown.length;
   return (0, import_react6.createElement)(
-    "button",
-    {
-      type: "button",
-      className: "bt-changes",
-      "data-bt-changes": "",
-      title: t("Review these changes"),
-      onClick: () => actions.openChanges?.(changes)
-    },
+    "div",
+    { className: "bt-changes-card" },
     (0, import_react6.createElement)(
-      "span",
-      { className: "bt-changes-head" },
-      (0, import_react6.createElement)("span", { className: "bt-changes-ico", "aria-hidden": true }, (0, import_react6.createElement)(DiffIcon)),
-      (0, import_react6.createElement)("span", { className: "bt-changes-label" }, t(total === 1 ? "{count} file changed" : "{count} files changed", { count: total })),
-      added > 0 ? (0, import_react6.createElement)("span", { className: "bt-changes-add" }, `+${added}`) : null,
-      deleted > 0 ? (0, import_react6.createElement)("span", { className: "bt-changes-del" }, `−${deleted}`) : null
+      "button",
+      {
+        type: "button",
+        className: "bt-changes",
+        "data-bt-changes": "",
+        title: t("Review these changes"),
+        onClick: () => actions.openChanges?.(changes)
+      },
+      (0, import_react6.createElement)(
+        "span",
+        { className: "bt-changes-head" },
+        (0, import_react6.createElement)("span", { className: "bt-changes-ico", "aria-hidden": true }, (0, import_react6.createElement)(DiffIcon)),
+        (0, import_react6.createElement)("span", { className: "bt-changes-label" }, t(total === 1 ? "{count} file changed" : "{count} files changed", { count: total })),
+        added > 0 ? (0, import_react6.createElement)("span", { className: "bt-changes-add" }, `+${added}`) : null,
+        deleted > 0 ? (0, import_react6.createElement)("span", { className: "bt-changes-del" }, `−${deleted}`) : null
+      )
     ),
     (0, import_react6.createElement)(
-      "span",
+      "div",
       { className: "bt-changes-files" },
-      shown.map((file, index) => (0, import_react6.createElement)("span", { key: index, className: "bt-changes-file" }, file.path)),
-      rest > 0 ? (0, import_react6.createElement)("span", { className: "bt-changes-file bt-changes-more" }, t("and {count} more", { count: rest })) : null
+      shown.map((file, index) => (0, import_react6.createElement)("button", {
+        key: `${file.index ?? index}:${file.path}`,
+        type: "button",
+        className: "bt-changes-file bt-changes-file-btn",
+        "data-bt-changes-file": file.path,
+        title: file.path,
+        onClick: () => actions.openChanges?.({
+          ...changes,
+          initialFileIndex: Number.isInteger(file.index) ? file.index : index,
+          initialPath: file.rawPath ?? file.path
+        })
+      }, file.path)),
+      rest > 0 ? (0, import_react6.createElement)("button", {
+        type: "button",
+        className: "bt-changes-file bt-changes-more bt-changes-file-btn",
+        onClick: () => actions.openChanges?.(changes)
+      }, t("and {count} more", { count: rest })) : null
     )
   );
 }
 var CHANGES_CSS = `
-.bt-changes{display:flex;flex-direction:column;gap:4px;width:max-content;max-width:min(560px,100%);box-sizing:border-box;margin:6px 0 0 30px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;cursor:pointer;font-family:inherit}
-.bt-changes:hover{border-color:var(--bt-accent);background:var(--bt-hover)}
-.bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-changes-card{display:flex;flex-direction:column;gap:4px;width:max-content;max-width:min(560px,100%);box-sizing:border-box;margin:6px 0 0 30px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;font-family:inherit}
+.bt-changes-card:hover{border-color:var(--bt-accent)}
+.bt-changes{display:flex;flex-direction:column;gap:4px;width:100%;padding:0;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.bt-changes:hover .bt-changes-label{color:var(--bt-accent)}
+.bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-changes-head{display:flex;align-items:center;gap:6px;min-width:0}
 .bt-changes-ico{display:inline-flex;color:var(--bt-ink-2)}
 .bt-changes-label{font-weight:540;white-space:nowrap}
 .bt-changes-add{color:var(--bt-green);font-variant-numeric:tabular-nums}
 .bt-changes-del{color:var(--bt-danger);font-variant-numeric:tabular-nums}
-.bt-changes-files{display:flex;flex-wrap:wrap;gap:0 10px;min-width:0;color:var(--bt-ink-2)}
+.bt-changes-files{display:flex;flex-wrap:wrap;gap:2px 8px;min-width:0;color:var(--bt-ink-2)}
 .bt-changes-file{font-family:var(--bt-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:5px;background:none;color:inherit;text-align:left;cursor:pointer}
+.bt-changes-file-btn:hover{background:var(--bt-hover);color:var(--bt-accent)}
+.bt-changes-file-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-changes-more{font-family:inherit}
-[data-bt-layout=flat] .bt-changes{margin-left:0}
-@media (max-width:640px){.bt-changes{margin-left:0}}
+[data-bt-layout=flat] .bt-changes-card{margin-left:0}
+@media (max-width:640px){.bt-changes-card{margin-left:0}}
 `;
 
 // src/client/goal.js
@@ -38984,7 +39278,7 @@ function CellEmpty({ className }) {
   return (0, import_react8.createElement)("span", { ref, className, hidden: true, "data-bt-empty": true });
 }
 
-// node_modules/deep-view/src/react/ui.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/ui.js
 var import_react9 = require("react");
 var FallbackMarkdown = ({ text }) => (0, import_react9.createElement)("span", null, String(text ?? ""));
 var ViewUi = (0, import_react9.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
@@ -39051,7 +39345,7 @@ function useOptionKeys(count, onPick, ownRef) {
   return count > 0 && listening2 <= 1;
 }
 
-// node_modules/deep-view/src/core/formula.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/core/formula.js
 var FUNCTIONS = {
   min: { args: [1, Infinity], run: (...values) => Math.min(...values.map(num)) },
   max: { args: [1, Infinity], run: (...values) => Math.max(...values.map(num)) },
@@ -39332,7 +39626,7 @@ function evaluate(tree, lookup) {
   }
 }
 
-// node_modules/deep-view/src/core/views.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/core/views.js
 var LAYOUT = ["stack", "row"];
 var DISPLAY = ["text", "metric", "table", "chart", "progress", "callout", "sources", "html"];
 var INPUT_TYPES = ["slider", "choice", "toggle", "number"];
@@ -39964,7 +40258,7 @@ function validateForm(node, values) {
   return { fields };
 }
 
-// node_modules/deep-view/src/react/chart.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/chart.js
 var import_react10 = require("react");
 var PALETTE = ["var(--dv-accent)", "var(--dv-ink-tangerine)", "var(--dv-ink-green)", "var(--dv-ink-violet)", "var(--dv-ink-sky)", "var(--dv-ink-rose)", "var(--dv-ink-yellow)", "var(--dv-ink-cyan)", "var(--dv-ink-magenta)"];
 var colorAt = (index) => PALETTE[index % PALETTE.length];
@@ -40403,7 +40697,7 @@ var CHART_CSS = `
 @media (prefers-reduced-motion:reduce){.dv-chart-mark,.dv-chart-dot{transition:none}.dv-chart-tip{animation:none}}
 `;
 
-// node_modules/deep-view/src/react/frame.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/frame.js
 var import_react11 = require("react");
 var THEME_VARS = [
   ["--view-ink", "--bt-ink", "--dv-ink"],
@@ -40485,7 +40779,7 @@ var HTML_CSS = `
 .dv-view-frame-stopped{margin:0;font-size:13px;line-height:18px;color:var(--dv-ink-2)}
 `;
 
-// node_modules/deep-view/src/react/card.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/card.js
 var import_react12 = require("react");
 var mdLabels2 = (ui) => ({ code: { copyLabel: ui.t("Copy"), copiedLabel: ui.t("Copied") }, footnotes: ui.t("Footnotes") });
 var TONES2 = ["good", "warn", "bad"];
@@ -41227,7 +41521,7 @@ ${CHART_CSS}
 ${HTML_CSS}
 `;
 
-// node_modules/deep-view/src/react/styles.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/styles.js
 var THEME_CSS = `
 body{
 --dv-ink:var(--dsw-alias-label-primary);
@@ -41325,7 +41619,7 @@ button.dv-q-opt:active{background:var(--dv-active)}
 @media (prefers-reduced-motion:reduce){.dv-q,.dv-view-bare,.dv-q-submit,.dv-menu,.dv-q-check{animation:none}}
 `;
 
-// node_modules/deep-view/src/react/index.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/react/index.js
 var DEEP_VIEW_CSS = THEME_CSS + QUESTION_CSS + WIDGET_CSS;
 
 // src/shared/im-platforms.js
@@ -43159,7 +43453,7 @@ var COMPUTER_CSS = `
 @media (max-width:768px){.bt-sel.bt-level-pick{width:100%;min-width:0;max-width:100%}}
 `;
 
-// node_modules/deep-view/src/core/reply.js
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/deep-view/src/core/reply.js
 var REPLY_KIND = "user-question-reply";
 var REPLY_SOURCE_KIND = "deep-view-reply";
 function viewCardText(args) {
@@ -63394,7 +63688,7 @@ var GROUP_SETTINGS_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-gs-pick{animation:none}}
 `;
 
-// node_modules/qrcode-generator/dist/qrcode.mjs
+// ../../../DS Bot/DeepSeek-Bot/ds-bot/node_modules/qrcode-generator/dist/qrcode.mjs
 var qrcode = function(typeNumber, errorCorrectionLevel) {
   const PAD0 = 236;
   const PAD1 = 17;

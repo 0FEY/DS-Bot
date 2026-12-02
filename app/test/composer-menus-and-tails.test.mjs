@@ -12,6 +12,7 @@ const stubs = {
   'cells.js': `
     export const Bubbles = ({ texts }) => ({ type: 'bubbles', props: { texts, children: texts } })
     export const ThinkingRow = ({ text }) => ({ type: 'thinking', props: { text, children: [text] } })
+    export const AgentActivityRow = ({ items }) => ({ type: 'agent-activity', props: { items, children: items ?? [] } })
     export const EarlierParts = () => null
     export const PartLine = () => null
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
@@ -29,6 +30,7 @@ const stubs = {
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
     export const MarkdownText = ({ text }) => ({ type: 'markdown', props: { text, children: [text] } })
+    export const JsonBlock = ({ value }) => ({ type: 'json-block', props: { value, children: [] } })
     export const writeClipboard = async () => true
     export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
     export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -669,7 +671,7 @@ test('Bot deliverables show Save in the image viewer and keep file cards for fai
     zoom.props.onClick()
     const [lightbox] = all(inst.render(), node => node.props?.role === 'dialog')
     assert.equal(lightbox.props['aria-label'], 'shot.PNG')
-    const [save] = all(lightbox, node => node.type === 'a' && textOf(node) === 'Save')
+    const [save] = all(lightbox, node => node.type === 'a' && textOf(node).trim() === 'Save')
     assert.equal(save.props.download, 'shot.PNG')
     assert.equal(save.props.href, src)
     preview.props.onError()

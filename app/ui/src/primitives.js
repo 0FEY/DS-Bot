@@ -1,12 +1,15 @@
 // The window's own versions of the DSH interface primitives the Bot views draw with (see
 // ds-bot/src/client/dsh-primitives.js and vite.config.js).
 import { Fragment, createContext, createElement as h, isValidElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { t } from '../../../ds-bot/src/client/i18n.js'
 import { splitMarkdownBlocks } from '../../../ds-bot/src/client/markdown-blocks.js'
+import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
-import { ArchiveIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIcon, StackIcon } from '../../../ds-bot/src/client/icons.js'
+import { ArchiveIcon, CloseIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIcon, StackIcon } from '../../../ds-bot/src/client/icons.js'
 import { renderHighlightedBlock, useHighlightedCode } from './code-highlight.js'
 import { FileRefChip, isInlineCodeFilePath, matchFileMention, parseLocalFileHref, remarkFileReferences } from './file-references.js'
 import { fileSizeText } from './image-cache.js'
@@ -268,6 +271,7 @@ function extractFenceMeta(children) {
 
 function CodeBlock({ children, labels, startLine }) {
   const [copied, setCopied] = useState(false)
+  const [wrapped, setWrapped] = useState(false)
   const block = useRef(null)
   const tailState = useContext(StreamingTailContext)
   const { className, rawLang, isMath, codeText } = extractFenceMeta(children)
@@ -291,15 +295,39 @@ function CodeBlock({ children, labels, startLine }) {
     })
   }
   const langLabel = rawLang ? rawLang.toLowerCase() : ''
-  return h('div', { className: 'md-code', 'data-has-lang': langLabel ? '' : undefined },
+  const wrapLabel = wrapped ? t('Disable word wrap') : t('Wrap lines')
+  return h('div', { className: 'md-code', 'data-has-lang': langLabel ? '' : undefined, 'data-wrap': wrapped ? '' : undefined },
     h('div', { className: 'md-code-bar' },
       langLabel ? h('span', { className: 'md-code-lang' }, langLabel) : null,
-      h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? labels?.code?.copiedLabel : labels?.code?.copyLabel)),
+      h('div', { className: 'md-code-actions' },
+        h('button', {
+          type: 'button',
+          className: 'md-wrap',
+          'aria-pressed': wrapped,
+          'aria-label': wrapLabel,
+          title: wrapLabel,
+          onClick: () => setWrapped(value => !value),
+        }, t('Wrap')),
+        h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? (labels?.code?.copiedLabel ?? t('Copied')) : (labels?.code?.copyLabel ?? t('Copy'))))),
     h(InPreContext.Provider, { value: true },
       h('pre', { ref: block },
         highlighted !== null
           ? h('code', { className: className ? `${className} hljs` : 'hljs' }, renderHighlightedBlock(highlighted))
           : children)))
+}
+
+const INLINE_CODE_URL_RE = /^https?:\/\/[^\s<>"]+$/i
+
+function parseInlineCodeUrl(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!INLINE_CODE_URL_RE.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null
+  } catch {
+    return null
+  }
 }
 
 function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMentions, ...rest }) {
@@ -309,6 +337,17 @@ function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMenti
   const cls = typeof className === 'string' ? className : ''
   if (!inPre && cls.split(/\s+/).includes('math-inline')) {
     return h(MathExpression, { tex: text, display: false })
+  }
+  if (!inPre && !inLink) {
+    const codeUrl = parseInlineCodeUrl(text)
+    if (codeUrl !== null) {
+      return h('a', {
+        href: codeUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        className: 'dsb-code-url',
+      }, h('code', { className, ...rest }, children))
+    }
   }
   if (!inPre && !inLink && (typeof onOpenFile === 'function' || typeof onRevealFolder === 'function')) {
     const mention = matchFileMention(text, fileMentions)
@@ -341,16 +380,18 @@ function MarkdownImg(props) {
   return h(MarkdownImage, { ...props, inLink: useContext(InLinkContext) })
 }
 
-// Links open outside the window; mention links stay for the chat's own click handler;
-// local file/folder links open in the workspace right panel.
+// External http(s) links open outside the window; in-page hash anchors (including GFM
+// footnotes), mailto: links, and Bot mention links stay in-page; local file/folder links
+// open in the workspace right panel.
 const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
   img: MarkdownImg,
   a: ({ node: _node, children, ...props }) => {
-    if (props.href?.startsWith(MENTION_ORIGIN)) {
+    const href = typeof props.href === 'string' ? props.href.trim() : ''
+    if (href.startsWith(MENTION_ORIGIN) || href.startsWith('#')) {
       return h(InLinkContext.Provider, { value: true }, h('a', props, children))
     }
     if (typeof onOpenFile === 'function' || typeof onRevealFolder === 'function') {
-      const local = parseLocalFileHref(props.href)
+      const local = parseLocalFileHref(href)
       if (local) {
         const label = plainChildrenText(children).trim()
         return h(FileRefChip, {
@@ -362,32 +403,42 @@ const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
         })
       }
     }
-    return h(InLinkContext.Provider, { value: true }, h('a', { ...props, target: '_blank', rel: 'noreferrer' }, children))
+    if (/^https?:/i.test(href)) {
+      return h(InLinkContext.Provider, { value: true }, h('a', { ...props, target: '_blank', rel: 'noopener noreferrer' }, children))
+    }
+    return h(InLinkContext.Provider, { value: true }, h('a', props, children))
   },
+  table: ({ node: _node, children, ...props }) => h('div', { className: 'md-table-wrap', tabIndex: 0 }, h('table', props, children)),
   pre: ({ node, children }) => h(CodeBlock, { labels, startLine: node?.position?.start?.line }, children),
   code: ({ node: _node, ...props }) => h(InlineCode, { ...props, onOpenFile, onRevealFolder, fileMentions }),
 })
 
 const SAFE_URL_PROTOCOL_RE = /^(https?|ircs?|mailto|xmpp)$/i
 
-// Matches react-markdown's `defaultUrlTransform` without requiring a named import
-// (test harnesses replace `react-markdown` with a default-export-only stub).
-function defaultSafeUrlTransform(value) {
+// Allowlists explicit safe schemes and in-page `#` anchors (including GFM footnotes).
+// Non-file relative link paths are stripped rather than navigating to broken `http://127.0.0.1/...` tabs,
+// while `<img src>` preserves protocol-relative network URLs and local image paths for `MarkdownImage`.
+function defaultSafeUrlTransform(value, key, node) {
   if (typeof value !== 'string') return ''
-  const colon = value.indexOf(':')
-  const questionMark = value.indexOf('?')
-  const numberSign = value.indexOf('#')
-  const slash = value.indexOf('/')
+  const trimmed = value.trim()
+  if (trimmed === '') return ''
+  if (key === 'src' && node?.tagName === 'img') {
+    if (trimmed.startsWith('//') || isLocalMarkdownImage(trimmed)) return trimmed
+  }
+  if (trimmed.startsWith('#')) return trimmed
+  const colon = trimmed.indexOf(':')
+  if (colon === -1) return ''
+  const questionMark = trimmed.indexOf('?')
+  const numberSign = trimmed.indexOf('#')
+  const slash = trimmed.indexOf('/')
   if (
-    colon === -1
-    || (slash !== -1 && colon > slash)
+    (slash !== -1 && colon > slash)
     || (questionMark !== -1 && colon > questionMark)
     || (numberSign !== -1 && colon > numberSign)
-    || SAFE_URL_PROTOCOL_RE.test(value.slice(0, colon))
   ) {
-    return value
+    return ''
   }
-  return ''
+  return SAFE_URL_PROTOCOL_RE.test(trimmed.slice(0, colon)) ? trimmed : ''
 }
 
 // Preserves recognized local file/folder destinations (prose `dsb-file://`, `file://`,
@@ -398,7 +449,7 @@ export function markdownUrlTransform(url, key, node) {
   if (typeof url === 'string' && key === 'href' && (!node || node.tagName === 'a') && parseLocalFileHref(url) !== null) {
     return url
   }
-  return defaultSafeUrlTransform(url)
+  return defaultSafeUrlTransform(url, key, node)
 }
 
 const withWorkspaceImages = transform => (url, key, node) => (
@@ -564,18 +615,110 @@ export const IconAgentPresetOutlineMedium = sized(StackIcon)
 export const IconDownloadOutlineRegular = sized(DownloadIcon)
 export const IconLoadingOutlineRegular = sized(SpinnerIcon)
 
+// Accessible body-portaled dialog matching `@deepseek-ai/dsh-client-ui-primitives` `Modal`.
+export function Modal({
+  open,
+  onClose,
+  title,
+  closeLabel,
+  description,
+  children,
+  footer,
+  className,
+  contentClassName,
+  onKeyDownCapture,
+  headless = false,
+  backdropBlur = true,
+  shortcutModal,
+  tone,
+}) {
+  const dialogRef = useRef(null)
+  const active = Boolean(open)
+  useEscape(() => onClose?.(), active, { priority: ESCAPE_PRIORITY.DIALOG })
+  useModalFocusTrap(dialogRef, active)
+
+  if (!active) return null
+
+  const closeText = closeLabel || t('Close')
+  const dialogClass = ['dsb-modal-dialog', !headless && tone === 'warning' ? 'is-warning' : '', className].filter(Boolean).join(' ')
+  const contentClass = ['dsb-modal-content', contentClassName].filter(Boolean).join(' ')
+
+  const node = h('div', { className: 'dsb-modal-layer', role: 'presentation', onKeyDownCapture },
+    h('div', {
+      className: 'dsb-modal-mask',
+      style: backdropBlur ? undefined : { backdropFilter: 'none', WebkitBackdropFilter: 'none' },
+      'aria-hidden': true,
+      onClick: () => onClose?.(),
+    }),
+    h('div', {
+      ref: dialogRef,
+      tabIndex: -1,
+      'data-shortcut-modal': shortcutModal,
+      className: dialogClass,
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': title,
+    },
+    headless
+      ? children
+      : h(Fragment, null,
+        h('div', { className: contentClass },
+          h('div', { className: 'dsb-modal-header' },
+            h('h2', { className: 'dsb-modal-title' }, title),
+            h('button', {
+              type: 'button',
+              className: 'bt-icon-btn dsb-modal-close',
+              'aria-label': closeText,
+              title: closeText,
+              onClick: () => onClose?.(),
+            }, h(CloseIcon))),
+          description !== undefined && description !== ''
+            ? h('p', { className: 'dsb-modal-desc' }, description)
+            : null,
+          children !== undefined ? h('div', { className: 'dsb-modal-body' }, children) : null),
+        footer !== undefined ? h('div', { className: 'dsb-modal-footer' }, footer) : null)))
+
+  const target = typeof document !== 'undefined' && document?.body ? document.body : null
+  return target ? createPortal(node, target) : node
+}
+
+const JSON_BLOCK_MAX_CHARS = 20_000
+
+// Lightweight collapsible JSON block for non-text/non-attachment content blocks (`row.rest`).
+export function JsonBlock({ label, payload, defaultOpen = false, truncatedLabel }) {
+  const [open, setOpen] = useState(defaultOpen)
+  const body = useMemo(() => {
+    if (!open) return ''
+    let serialized
+    try { serialized = JSON.stringify(payload, null, 2) ?? String(payload) } catch { serialized = String(payload) }
+    if (serialized.length > JSON_BLOCK_MAX_CHARS) {
+      const footer = typeof truncatedLabel === 'function'
+        ? truncatedLabel(serialized.length)
+        : t('… ({count} chars total)', { count: serialized.length })
+      return `${serialized.slice(0, JSON_BLOCK_MAX_CHARS)}\n${footer}`
+    }
+    return serialized
+  }, [open, payload, truncatedLabel])
+  return h('div', { className: 'dsb-json-block', 'data-open': open || undefined },
+    h('button', {
+      type: 'button',
+      className: 'dsb-json-toggle',
+      'aria-expanded': open,
+      onClick: () => setOpen(value => !value),
+    }, `${open ? '▾' : '▸'} ${label ?? t('Content')}`),
+    open ? h('pre', { className: 'dsb-json-body' }, body) : null)
+}
+
 // Only DSH's own settings rows use these (settings-preferences.js, settings-shell.js); the
 // window has none of them, so nothing asks for them here. They stay so the names resolve.
 export const RiskConfirmation = () => null
 export const Button = () => null
 export const ConnectionIndicator = () => null
-export const Modal = () => null
 export const Tooltip = () => null
 
 // A user message's files: the extension and the size, written out. Exported as undefined
 // so shared `user-message.js` cleanly takes its own fallback paths with zero Vite warnings.
 export const projectUserText = undefined
 export const FileTypeIcon = undefined
-export const JsonBlock = undefined
 export const fileExtension = name => /\.([^./\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
 export { fileSizeText }

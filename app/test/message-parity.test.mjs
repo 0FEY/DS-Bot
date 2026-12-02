@@ -231,10 +231,10 @@ test('expanding a desktop group post links an attachment-only mention under the 
   }
 })
 
-test('primitives exports projectUserText, FileTypeIcon, and JsonBlock to prevent Vite warnings', () => {
+test('primitives exports projectUserText, FileTypeIcon, and real JsonBlock to prevent Vite warnings', () => {
   assert.equal(projectUserText, undefined)
   assert.equal(FileTypeIcon, undefined)
-  assert.equal(JsonBlock, undefined)
+  assert.equal(typeof JsonBlock, 'function')
 })
 
 test('UserRow masks credentials in Bot chat and Classic session, supports per-secret reveal, and Copy keeps mask unless revealed', async () => {
