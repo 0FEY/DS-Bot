@@ -246,6 +246,9 @@ export function install(rt) {
       ...(info?.resultRef ? { resultRef: info.resultRef } : {}),
       ...(info?.replyTo ? { replyTo: info.replyTo } : {}),
       ...(info?.workRef ? { workRef: info.workRef } : {}),
+      ...(info?.coordWorkId ? { coordWorkId: info.coordWorkId } : {}),
+      ...(Number.isInteger(info?.coordThroughSeq) ? { coordThroughSeq: info.coordThroughSeq } : {}),
+      ...(Number.isInteger(info?.coordExactSeq) ? { coordExactSeq: info.coordExactSeq } : {}),
       ...(keeps && info.senderRoomId ? { fromRoomId: info.senderRoomId } : {}),
       ...(keeps && info.senderPart ? { fromPart: info.senderPart } : {}),
       note,
@@ -2116,6 +2119,17 @@ export function install(rt) {
           const onRetryFailed = (label, error) => {
             entry.retrying = false
             rt.warn(label, id, error)
+            if (typeof info?.coordWorkId === 'string' && info.coordWorkId !== '') {
+              try {
+                rt.coordDb?.settleWork?.({
+                  workId: info.coordWorkId,
+                  outcome: 'failed',
+                  force: true,
+                  error: { code: error?.code ?? 'coordination/retry_dispatch_failed', message: error?.message ?? String(error) },
+                })
+                void rt.kickScheduler?.().catch(() => {})
+              } catch {}
+            }
             if (rt.groupOwners.has(id)) {
               void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
             }

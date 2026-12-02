@@ -545,6 +545,8 @@ export function install(rt) {
     const decision = await next()
     if (decision?.kind === 'reject' || signal?.aborted || !Array.isArray(decision?.messages)) return decision
     if (step !== 1 || id === undefined) return decision
+    const gated = gateCoordinationStep(id, step, messages, decision)
+    if (gated !== undefined) return gated
     if (!decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) {
       return decision
     }
@@ -1192,6 +1194,187 @@ export function install(rt) {
     return claimRecord
   }
 
+  const PENDING_DIRECT_CONTINUATIONS = 'pendingDirectContinuations'
+  const pendingContinuationsOf = work => (
+    Array.isArray(work?.meta?.[PENDING_DIRECT_CONTINUATIONS])
+      ? work.meta[PENDING_DIRECT_CONTINUATIONS].filter(item => item && typeof item === 'object')
+      : []
+  )
+  const updatePendingContinuations = (coordDb, workId, update) => {
+    if (typeof coordDb.updateWorkMeta !== 'function') return undefined
+    return coordDb.updateWorkMeta(workId, (meta) => {
+      const nextMeta = { ...(meta ?? {}) }
+      const current = Array.isArray(nextMeta[PENDING_DIRECT_CONTINUATIONS]) ? nextMeta[PENDING_DIRECT_CONTINUATIONS] : []
+      const next = update(current.slice())
+      if (next.length > 0) nextMeta[PENDING_DIRECT_CONTINUATIONS] = next
+      else delete nextMeta[PENDING_DIRECT_CONTINUATIONS]
+      return nextMeta
+    })
+  }
+  const putPendingContinuation = (coordDb, item) => {
+    updatePendingContinuations(coordDb, item.workId, (items) => {
+      const rest = items.filter(existing => existing.idempotencyKey !== item.idempotencyKey)
+      return [...rest, item]
+    })
+  }
+  const dropPendingContinuation = (coordDb, workId, idempotencyKey) => {
+    updatePendingContinuations(coordDb, workId, items => items.filter(item => item.idempotencyKey !== idempotencyKey))
+  }
+  const continuationTerminal = work => work === undefined || work.status === 'done' || work.status === 'failed' || work.status === 'stopped'
+  const releaseUncommittedClaim = (coordDb, active) => {
+    if (!active) return
+    try {
+      const work = coordDb.getWork(active.workId)
+      if (work?.status === 'running' && work.claimToken === active.claimToken) {
+        coordDb.yieldWork({
+          workId: active.workId,
+          claimToken: active.claimToken,
+          expectedRevision: active.claimedRevision,
+          expectedInboxSeq: active.claimedInboxSeq,
+        })
+      }
+    } catch {}
+    for (const [sid, claim] of activeClaims.entries()) {
+      if (claim === active || (claim.workId === active.workId && claim.claimToken === active.claimToken)) activeClaims.delete(sid)
+    }
+    if (activeWorkClaims.get(active.workId) !== undefined) activeWorkClaims.delete(active.workId)
+  }
+
+  const continuationPumps = new Map()
+  async function pumpDirectContinuation(workId, wantedKey) {
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return { sent: false, held: false, stopped: true }
+    const pumpKey = `${workId}:${wantedKey ?? '*'}`
+    const existing = continuationPumps.get(pumpKey)
+    if (existing !== undefined) return existing
+    const run = (async () => {
+      const work = coordDb.getWork(workId)
+      const item = pendingContinuationsOf(work).find(candidate => wantedKey === undefined || candidate.idempotencyKey === wantedKey)
+      if (item === undefined) return { sent: false, held: false, missing: true }
+      if (continuationTerminal(work)) {
+        dropPendingContinuation(coordDb, workId, item.idempotencyKey)
+        return { sent: false, held: false, terminal: true }
+      }
+      if (work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
+        return { sent: false, held: true, status: work.status }
+      }
+      const source = {
+        ...(item.source ?? {}),
+        coordWorkId: workId,
+        coordDirectContinuation: true,
+        ...(item.coordWaitTarget ? { coordWaitTarget: item.coordWaitTarget } : {}),
+        idempotencyKey: item.idempotencyKey,
+      }
+      const claim = adoptDirectContinuation(item.sessionId, source)
+      if (claim === undefined) return { sent: false, held: true, status: coordDb.getWork(workId)?.status }
+      let enqueued = false
+      try {
+        await rt.ensureCapabilities?.(item.sessionId)
+        const agent = await rt.resolveAgent(item.sessionId)
+        const latest = coordDb.getWork(workId)
+        if (!latest || latest.status !== 'running' || latest.claimToken !== claim.claimToken || latest.activeDeliveryKey !== claim.deliveryKey) {
+          if (activeClaims.get(item.sessionId)?.claimToken === claim.claimToken) activeClaims.delete(item.sessionId)
+          if (activeWorkClaims.get(workId) === item.sessionId) activeWorkClaims.delete(workId)
+          return { sent: false, held: true, status: latest?.status }
+        }
+        agent.followup(createUserMessage({ content: item.content, source }), { idempotencyKey: item.idempotencyKey })
+        enqueued = true
+        await ctx.sessions?.flush?.(agent.session)
+      } catch (error) {
+        if (!enqueued) releaseUncommittedClaim(coordDb, claim)
+        return { sent: false, held: true, error }
+      }
+      dropPendingContinuation(coordDb, workId, item.idempotencyKey)
+      return { sent: true, held: false }
+    })().finally(() => {
+      if (continuationPumps.get(pumpKey) === run) continuationPumps.delete(pumpKey)
+    })
+    continuationPumps.set(pumpKey, run)
+    return run
+  }
+
+  let pendingContinuationScan = null
+  const scanPendingDirectContinuations = () => {
+    if (pendingContinuationScan !== null) return pendingContinuationScan
+    pendingContinuationScan = (async () => {
+      const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      if (isStopped(coordDb)) return
+      let works = []
+      try { works = coordDb.listWorks({ activeOnly: true, limit: 500 }) } catch { return }
+      for (const work of works) {
+        for (const item of pendingContinuationsOf(work)) {
+          await pumpDirectContinuation(work.workId, item.idempotencyKey).catch(() => {})
+        }
+      }
+    })().finally(() => { pendingContinuationScan = null })
+    return pendingContinuationScan
+  }
+
+  async function sendDirectContinuation({ sessionId, workId, coordWaitTarget, content, source, idempotencyKey }) {
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb) || typeof workId !== 'string' || workId === '') return { sent: false, held: false, unavailable: true }
+    const item = {
+      idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey !== '' ? idempotencyKey : `coord-direct:${workId}:${randomUUID()}`,
+      sessionId,
+      workId,
+      ...(typeof coordWaitTarget === 'string' && coordWaitTarget !== '' ? { coordWaitTarget } : {}),
+      content,
+      source: source ?? {},
+      createdAt: Date.now(),
+    }
+    putPendingContinuation(coordDb, item)
+    return pumpDirectContinuation(workId, item.idempotencyKey)
+  }
+
+  const preserveDirectContinuationMessage = (coordDb, sessionId, message) => {
+    const src = message?.source
+    if (src?.coordDirectContinuation !== true || typeof src.coordWorkId !== 'string' || src.coordWorkId === '') return false
+    const work = coordDb.getWork(src.coordWorkId)
+    if (continuationTerminal(work)) return false
+    const key = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : `coord-direct:${src.coordWorkId}:${randomUUID()}`
+    putPendingContinuation(coordDb, {
+      idempotencyKey: key,
+      sessionId,
+      workId: src.coordWorkId,
+      ...(typeof src.coordWaitTarget === 'string' && src.coordWaitTarget !== '' ? { coordWaitTarget: src.coordWaitTarget } : {}),
+      content: message.content,
+      source: { ...src, idempotencyKey: key },
+      createdAt: Date.now(),
+    })
+    return true
+  }
+
+  // Last pre-model gate for coordination-owned input. A queue race must never execute a
+  // continuation after its work was paused/cancelled or after another work reserved the session.
+  const gateCoordinationStep = (sessionId, step, claimed, decision) => {
+    if (step !== 1 || !Array.isArray(claimed) || decision?.kind !== 'enter') return undefined
+    const coordMessages = claimed.filter(message => message?.source?.coordDirectContinuation === true && typeof message?.source?.coordWorkId === 'string' && message.source.coordWorkId !== '')
+    if (coordMessages.length === 0) return undefined
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return undefined
+    for (const message of coordMessages) {
+      const src = message.source
+      if (src.coordDirectContinuation === true) {
+        const active = activeClaims.get(sessionId)
+        if (active?.workId !== src.coordWorkId) adoptDirectContinuation(sessionId, src)
+      }
+    }
+    const firstWorkId = coordMessages[0].source.coordWorkId
+    const active = activeClaims.get(sessionId)
+    const work = coordDb.getWork(firstWorkId)
+    const owns = active !== undefined
+      && active.workId === firstWorkId
+      && work?.status === 'running'
+      && work.claimToken === active.claimToken
+    if (owns) return undefined
+    for (const message of coordMessages) preserveDirectContinuationMessage(coordDb, sessionId, message)
+    if (active !== undefined && active.workId === firstWorkId) releaseUncommittedClaim(coordDb, active)
+    const invalid = new Set(coordMessages)
+    const messages = decision.messages.filter(message => !invalid.has(message))
+    if (messages.some(message => message?.source?.kind !== 'runtime-context')) return { ...decision, messages }
+    return { kind: 'enter', messages: [] }
+  }
+
   const watchBusySessionsForIdle = () => {
     const agentsSvc = ctx.get?.('agents')
     if (typeof agentsSvc?.get !== 'function') return
@@ -1660,6 +1843,9 @@ export function install(rt) {
         let madeProgress = false
         try {
           while (!disposed && (pendingPumpAll || pendingWorkIds.size > 0 || pendingBotIds.size > 0)) {
+            // Direct user-card continuations are user input, not synthetic `(continue work)`
+            // batches: pump them through the same session-claim arbitration before ready work.
+            await scanPendingDirectContinuations()
             const runAll = pendingPumpAll
             const runWorkIds = [...pendingWorkIds]
             const runBotIds = [...pendingBotIds]
@@ -1719,6 +1905,7 @@ export function install(rt) {
           }
         } finally {
           pumping = null
+          void scanPendingDirectContinuations()
           scheduleRetryIfReady({ madeProgress })
         }
       })()
@@ -1989,6 +2176,7 @@ export function install(rt) {
       clearTurnDeliveryEvidence(sessionId, event.turn)
       activeClaims.delete(sessionId)
       if (activeWorkClaims.get(active.workId) === sessionId) activeWorkClaims.delete(active.workId)
+      void scanPendingDirectContinuations()
 
       const work = coordDb.getWork(active.workId)
       if (!work) return
@@ -2021,16 +2209,16 @@ export function install(rt) {
         || (event.info?.coordWorkId !== undefined && (event.info.coordWorkId === active.workId || rt.workOf?.(event.info) === active.workId))
       if (event.type === 'turn/ended' || event.type === 'turn/yielded') resetTransientRetryCount(coordDb, active.workId)
 
-      const buildResultMeta = (outcome, bodyText, failure, long) => {
-        const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
+      const buildResultMeta = (outcome, bodyText, failure, long, targetWork = work) => {
+        const senderName = rt.botOf?.(targetWork.botId)?.name ?? 'The other Bot'
         const displayBody = long?.text ?? bodyText
-        const parentWork = work.parentWorkId ? coordDb.getWork(work.parentWorkId) : undefined
+        const parentWork = targetWork.parentWorkId ? coordDb.getWork(targetWork.parentWorkId) : undefined
         const grandAsker = parentWork && parentWork.kind !== 'foreground'
           ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
           : undefined
         const renderedText = terminalWorkResultText({
           outcome,
-          workRef: work.workRef,
+          workRef: targetWork.workRef,
           senderName,
           grandAsker,
           body: displayBody,
@@ -2039,15 +2227,15 @@ export function install(rt) {
         })
         return {
           role: 'reply',
-          replyTo: work.workId,
-          ...(work.workRef ? { workRef: work.workRef } : {}),
+          replyTo: targetWork.workId,
+          ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
           senderName,
           renderedText,
           ...(long?.files?.length ? { files: long.files } : {}),
           ...(long?.length !== undefined ? { length: long.length } : {}),
           source: {
-            replyTo: work.workId,
-            ...(work.workRef ? { workRef: work.workRef } : {}),
+            replyTo: targetWork.workId,
+            ...(targetWork.workRef ? { workRef: targetWork.workRef } : {}),
             senderName,
             ...(long?.length !== undefined ? { length: long.length } : {}),
           },
@@ -2183,7 +2371,7 @@ export function install(rt) {
               outcome: 'failed',
               force: true,
               error: failure,
-              resultMeta: buildResultMeta('failed', '', failure),
+              resultMeta: buildResultMeta('failed', '', failure, undefined, queued),
             })
             if (qRes.settled) {
               emitWorkSettled({ outcome: 'failed', ...qRes })
@@ -2758,6 +2946,8 @@ export function install(rt) {
     },
     adoptActiveDelivery,
     adoptDirectContinuation,
+    sendDirectContinuation,
+    scanPendingDirectContinuations,
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,
     emitWorkSettled,

@@ -250,35 +250,42 @@ export function install(rt) {
     }
   }
 
-  const findUserQuestionWaits = ({ sessionId, kind, cardId }) => {
+  const findUserQuestionWaits = ({ kind, cardId, callId }) => {
     const db = existingCoord()
     if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
-    const candidateTargets = new Set([
-      ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
-      ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
-    ])
-    const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
+    const cardIdsOf = w => [w.meta?.cardId, w.meta?.questionId, w.meta?.viewId, w.meta?.question?.id, w.meta?.view?.id]
+      .filter(value => typeof value === 'string' && value !== '')
+      .map(String)
     const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
+    const targetIs = (w, id) => w.targetId === id || w.targetId === `${kind}:${id}`
+    if (typeof cardId === 'string' && cardId !== '') {
+      const exact = open.filter(w => cardIdsOf(w).includes(cardId) || targetIs(w, cardId))
+      if (exact.length > 0) return { db, matches: exact }
+    }
+    if (typeof callId !== 'string' || callId === '') return { db, matches: [] }
+    // `callId` is only a legacy fallback: a wait that names a different card must never
+    // be captured merely because two cards reused one tool-call id.
     const matches = open.filter((w) => {
-      if (candidateTargets.has(w.targetId)) return true
-      if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
-      if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
-      if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
-      return false
+      if (cardIdsOf(w).length > 0) return false
+      return w.meta?.callId === callId || targetIs(w, callId)
     })
-    return { db, matches, workBySession }
+    return { db, matches }
   }
 
   // The card answer is sent as a real user/card reply, not as a coordination relay batch.
   // Carry the owning work on that reply so the continuation turn can rejoin the delegation
   // tree; only non-foreground works need lifecycle adoption.
-  const userQuestionReplySource = ({ sessionId, kind, cardId }) => {
-    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId })
-    if (!db || matches.length === 0) return {}
-    const exactTarget = `${kind}:${cardId}`
-    const ordered = [...matches].sort((a, b) => Number(b.targetId === exactTarget) - Number(a.targetId === exactTarget))
+  const userQuestionReplySource = ({ sessionId, kind, cardId, callId }) => {
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    if (!db) return {}
+    const foregroundSource = () => {
+      const botId = rt.chatOwners?.get?.(sessionId) ?? rt.selfOf?.(sessionId)
+      const work = botId === undefined ? undefined : (db.getForegroundWork?.(botId) ?? rt.ensureForegroundWorkForBot?.(botId))
+      return work === undefined ? {} : { coordWorkId: work.workId }
+    }
+    if (matches.length === 0) return foregroundSource()
     let fallback
-    for (const wait of ordered) {
+    for (const wait of matches) {
       const work = db.getWork(wait.workId)
       if (!work || work.status === 'done' || work.status === 'failed' || work.status === 'stopped') continue
       const base = { coordWorkId: work.workId, coordWaitTarget: wait.targetId }
@@ -292,13 +299,13 @@ export function install(rt) {
         idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
       }
     }
-    return fallback ?? {}
+    return fallback ?? foregroundSource()
   }
 
   // Closes any open `waits(kind='user_question')` matching a question or view card when the
   // user submits or dismisses it. Runs only on the writable lock-holding host.
-  const resolveUserQuestionWait = ({ sessionId, kind, cardId, status = 'resolved', resolution }) => {
-    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId })
+  const resolveUserQuestionWait = ({ sessionId, kind, cardId, callId, status = 'resolved', resolution }) => {
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId, callId })
     if (!db || db.readonly || db.isClosed?.()) return undefined
     try {
       if (matches.length === 0) return { matches: [], resolvedWorkIds: [] }
@@ -1929,14 +1936,27 @@ export function install(rt) {
     if (question === undefined || question.id !== questionId) throw Object.assign(new Error('This question is no longer open'), { code: 'bot/stale' })
     const reply = questionReply(question, answer)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
-    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'question', cardId: questionId })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'question', cardId: questionId, callId: question.callId })
     // Claim the question before queueing so a second answer is refused.
     delete state.questions[sessionId]
     try {
-      await rt.ensureCapabilities(sessionId)
-      const agent = await rt.resolveAgent(sessionId)
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        await rt.ensureCapabilities(sessionId)
+        const agent = await rt.resolveAgent(sessionId)
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       state.questions[sessionId] ??= question
       throw error
@@ -1945,6 +1965,7 @@ export function install(rt) {
       sessionId,
       kind: 'question',
       cardId: questionId,
+      callId: question.callId,
       status: 'resolved',
       resolution: { answer },
     })
@@ -1960,7 +1981,7 @@ export function install(rt) {
     if (checked.error !== undefined) throw Object.assign(new Error(checked.error), { code: 'bot/invalid' })
     const reply = viewReply(pending, action, values)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
-    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'view', cardId: viewId })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'view', cardId: viewId, callId: pending.callId })
     // Claim the view before queueing so a second answer is refused.
     delete state.views[sessionId]
     let consumed = false
@@ -1975,8 +1996,21 @@ export function install(rt) {
         issueReportResult = await rt.settleIssueReport(sessionId, pending.issueDraft)
         reply.text = JSON.stringify({ ...JSON.parse(reply.text), issueReportResult })
       }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       if (!consumed) state.views[sessionId] ??= pending
       throw error
@@ -1985,6 +2019,7 @@ export function install(rt) {
       sessionId,
       kind: 'view',
       cardId: viewId,
+      callId: pending.callId,
       status: 'resolved',
       resolution: { action, ...(values !== undefined ? { values } : {}) },
     })

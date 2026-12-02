@@ -3,7 +3,7 @@
 // - #2921: timely flush of completed/failed reports under 429/paused siblings and queued parents
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -26,6 +26,8 @@ import { install as installLedger } from '../src/host/ledger.js'
 import { install as installResume } from '../src/host/resume.js'
 import { install as installTools } from '../src/host/tools.js'
 import { install as installChannel } from '../src/host/channel.js'
+import { createRuntime } from '../index.js'
+import { fakeContext } from './fake-ctx.js'
 import { REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { textOf } from '../src/host/text.js'
 
@@ -155,7 +157,17 @@ function makeFakeCtx(agentsMap) {
     },
     sessions: { async flush() {} },
     tools: { guard: () => () => {} },
-    on: () => () => {},
+    listeners: new Map(),
+    on(event, fn) {
+      const list = this.listeners.get(event) ?? []
+      list.push(fn)
+      this.listeners.set(event, list)
+      return () => {
+        const current = this.listeners.get(event) ?? []
+        const at = current.indexOf(fn)
+        if (at !== -1) current.splice(at, 1)
+      }
+    },
     effect(fn) {
       const cleanup = fn()
       if (typeof cleanup === 'function') cleanups.push(cleanup)
@@ -1513,4 +1525,448 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     )
   })
 
+})
+
+
+describe('PR #2951 concurrency review regressions', () => {
+  function bootFakeChannelHost(tag, sessionId = 'sess-worker') {
+    const home = makeHome(tag)
+    const agent = makeFakeAgent(sessionId)
+    const ctx = makeFakeCtx(new Map([[sessionId, agent]]))
+    ctx.connection ??= { fetch: { register: () => () => {} } }
+    const rt = {
+      ctx,
+      home,
+      live: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      chatOwners: new Map([[sessionId, 'worker']]),
+      pastOwners: new Map(),
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', sessionId },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+        questions: {},
+        views: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      bots: () => Object.values(rt.state.bots),
+      selfOf: sid => (sid === sessionId ? 'worker' : sid === 'sess-main' ? 'main' : undefined),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
+      own: (owner, key) => owner?.[key],
+      ensureCapabilities: async () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      phoneServe: () => {},
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    installChannel(rt)
+    activeEnvs.push({ ctx, rt })
+    return { home, ctx, rt, agent, sessionId }
+  }
+
+  function addCardWork(rt, { workId, sessionId, cardId, callId, status = 'waiting' }) {
+    const work = rt.coordDb.createWork({
+      workId,
+      botId: 'worker',
+      kind: 'task',
+      status,
+      sessionId,
+    }).work
+    rt.coordDb.addWait({
+      workId,
+      kind: 'user_question',
+      targetId: `question:${cardId}`,
+      required: true,
+      meta: { cardKind: 'question', sessionId, questionId: cardId, callId },
+    })
+    return work
+  }
+
+  const waitOf = (rt, workId) => rt.coordDb.listWaits({ workId, kind: 'user_question', limit: 10 })[0]
+  const pendingCount = work => work?.meta?.pendingDirectContinuations?.length ?? 0
+
+  it('cross-card replies resolve only their exact wait, and an unpaired foreground card stays on fg work', async () => {
+    const { rt, ctx, agent, sessionId } = bootFakeChannelHost('exact-card-isolation')
+    const fg = rt.coordDb.ensureForegroundWork({ botId: 'worker', sessionId }).work
+    const first = addCardWork(rt, { workId: 'w-card-one', sessionId, cardId: 'card-one', callId: 'call-one' })
+    const second = addCardWork(rt, { workId: 'w-card-two', sessionId, cardId: 'card-two', callId: 'call-two' })
+
+    rt.state.questions[sessionId] = {
+      id: 'card-two',
+      callId: 'call-two',
+      question: 'Second card?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-two', { selected: ['Yes'] })
+
+    assert.equal(waitOf(rt, first.workId).status, 'open', 'first card wait must not be resolved by second card')
+    assert.equal(waitOf(rt, second.workId).status, 'resolved')
+    const delegatedReply = agent.followups.at(-1).msg.source
+    assert.equal(delegatedReply.coordWorkId, second.workId)
+    assert.equal(delegatedReply.coordDirectContinuation, true)
+
+    rt.state.questions[sessionId] = {
+      id: 'card-foreground',
+      callId: 'call-foreground',
+      question: 'Foreground card?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-foreground', { selected: ['Yes'] })
+    const foregroundMessage = agent.followups.at(-1).msg
+    const foregroundReply = foregroundMessage.source
+    assert.equal(foregroundReply.coordWorkId, fg.workId, 'foreground card must not bind to the older delegated wait')
+    assert.notEqual(foregroundReply.coordWorkId, first.workId)
+    assert.equal(waitOf(rt, first.workId).status, 'open')
+    const preStep = ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    const foregroundDecision = await preStep(
+      { agent, step: 1, messages: [foregroundMessage], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [foregroundMessage] }),
+    )
+    assert.deepEqual(foregroundDecision, { kind: 'enter', messages: [foregroundMessage] }, 'foreground card replies need no coordination claim')
+
+    const sharedOld = addCardWork(rt, { workId: 'w-card-shared-old', sessionId, cardId: 'card-shared-old', callId: 'call-shared' })
+    const sharedCurrent = addCardWork(rt, { workId: 'w-card-shared-current', sessionId, cardId: 'card-shared-current', callId: 'call-shared' })
+    rt.state.questions[sessionId] = {
+      id: 'card-shared-current',
+      callId: 'call-shared',
+      question: 'Reused call id?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-shared-current', { selected: ['Yes'] })
+    assert.equal(waitOf(rt, sharedCurrent.workId).status, 'resolved')
+    assert.equal(waitOf(rt, sharedOld.workId).status, 'open', 'a reused call id must not capture another exact card wait')
+  })
+
+  it('paused card continuations are preserved and resume before synthetic scheduler input; pre-model pause or cancel never executes them', async () => {
+    const { rt, ctx, agent, sessionId } = bootFakeChannelHost('paused-card-race')
+    const paused = addCardWork(rt, { workId: 'w-card-paused', sessionId, cardId: 'card-paused', callId: 'call-paused' })
+    rt.coordDb.pauseWork(paused.workId, { reason: 'manual_pause' })
+    rt.state.questions[sessionId] = {
+      id: 'card-paused',
+      callId: 'call-paused',
+      question: 'Paused card?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-paused', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, 0, 'paused work must not receive a live model turn')
+    assert.equal(pendingCount(rt.coordDb.getWork(paused.workId)), 1, 'reply must be preserved while paused')
+
+    rt.coordDb.resumeWork(paused.workId, { resumeChain: false })
+    await rt.kickScheduler({ workId: paused.workId })
+    assert.equal(agent.followups.length, 1, 'resumed continuation must be the first input dispatched')
+    assert.equal(agent.followups[0].msg.source.coordWorkId, paused.workId)
+    assert.match(agent.followups[0].msg.content[0].text, /answer_to_pending_question/)
+    const firstSource = agent.followups[0].msg.source
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId, turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 1, source: firstSource })
+    rt.notifyTurnLifecycle({
+      type: 'turn/ended',
+      sessionId,
+      turn: 1,
+      reasonKind: 'completed',
+      text: 'paused continuation done',
+      info: firstSource,
+      hadUserMessage: true,
+    })
+
+    // Pause after DSH enqueue but before the first model step: the pre-step gate consumes no
+    // model call and re-persists the exact reply for the next resume.
+    const latePaused = addCardWork(rt, { workId: 'w-card-late-pause', sessionId, cardId: 'card-late-pause', callId: 'call-late-pause' })
+    rt.state.questions[sessionId] = {
+      id: 'card-late-pause',
+      callId: 'call-late-pause',
+      question: 'Late pause?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-late-pause', { selected: ['Yes'] })
+    const lateMessage = agent.followups.at(-1).msg
+    rt.coordDb.pauseWork(latePaused.workId, { reason: 'manual_pause' })
+    const preStep = ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    const pausedDecision = await preStep(
+      { agent, step: 1, messages: [lateMessage], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [lateMessage] }),
+    )
+    assert.deepEqual(pausedDecision, { kind: 'enter', messages: [] })
+    assert.equal(pendingCount(rt.coordDb.getWork(latePaused.workId)), 1, 'pre-model pause must preserve the claimed reply')
+
+    // Terminal work is the opposite case: the stale reply is discarded rather than resurrecting it.
+    const cancelled = addCardWork(rt, { workId: 'w-card-cancelled', sessionId, cardId: 'card-cancelled', callId: 'call-cancelled' })
+    rt.state.questions[sessionId] = {
+      id: 'card-cancelled',
+      callId: 'call-cancelled',
+      question: 'Cancelled card?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-cancelled', { selected: ['Yes'] })
+    const cancelledMessage = agent.followups.at(-1).msg
+    rt.coordDb.stopWork(cancelled.workId, { reason: 'cancelled by test' })
+    const cancelledDecision = await preStep(
+      { agent, step: 1, messages: [cancelledMessage], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [cancelledMessage] }),
+    )
+    assert.deepEqual(cancelledDecision, { kind: 'enter', messages: [] })
+    assert.equal(pendingCount(rt.coordDb.getWork(cancelled.workId)), 0, 'terminal work must drop the stale reply')
+    assert.equal(rt.coordDb.getWork(cancelled.workId).status, 'stopped')
+  })
+
+  it('a continuation waits for another work\'s session claim, then owns the session and can settle done', async () => {
+    const { rt, agent, sessionId } = bootFakeChannelHost('session-claim-contention')
+    const busy = rt.coordDb.createWork({
+      workId: 'w-session-busy',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId,
+    }).work
+    rt.coordDb.receiveMessage({ workId: busy.workId, kind: 'request', bodyPreview: 'busy work', wake: true })
+    await rt.kickScheduler({ workId: busy.workId })
+    assert.equal(agent.followups.length, 1)
+    const busySource = agent.followups[0].msg.source
+
+    const continuation = addCardWork(rt, { workId: 'w-card-contention', sessionId, cardId: 'card-contention', callId: 'call-contention' })
+    rt.state.questions[sessionId] = {
+      id: 'card-contention',
+      callId: 'call-contention',
+      question: 'Continue?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-contention', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, 1, 'continuation must not bypass the busy session claim')
+    assert.equal(pendingCount(rt.coordDb.getWork(continuation.workId)), 1)
+
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId, turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 1, source: busySource })
+    rt.notifyTurnLifecycle({
+      type: 'turn/ended',
+      sessionId,
+      turn: 1,
+      reasonKind: 'completed',
+      text: 'busy work done',
+      info: busySource,
+      hadUserMessage: true,
+    })
+    await waitUntil(() => agent.followups.length === 2, 2_000)
+    const continuationSource = agent.followups[1].msg.source
+    assert.equal(continuationSource.coordWorkId, continuation.workId)
+    assert.equal(continuationSource.coordDirectContinuation, true)
+
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId, turn: 2 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 2, source: continuationSource })
+    rt.notifyTurnLifecycle({
+      type: 'turn/ended',
+      sessionId,
+      turn: 2,
+      reasonKind: 'completed',
+      text: 'continuation done',
+      info: continuationSource,
+      hadUserMessage: true,
+    })
+    await new Promise(r => setImmediate(r))
+    assert.equal(rt.coordDb.getWork(continuation.workId).status, 'done')
+  })
+
+
+  async function bootTurnsRetryHost(tag) {
+    const home = makeHome(tag)
+    writeFileSync(join(home, 'state.json'), JSON.stringify({
+      version: 1,
+      mainBotIds: ['main'],
+      bots: {
+        main: { id: 'main', name: 'Chief', sessionId: 'sess-main', createdAt: 1 },
+        worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker', createdAt: 2 },
+      },
+      rooms: {},
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+      prefs: {},
+      revision: 0,
+    }))
+    const agents = new Map()
+    const agentOf = (sessionId) => {
+      if (!agents.has(sessionId)) {
+        const calls = []
+        agents.set(sessionId, {
+          id: sessionId,
+          session: { id: sessionId, requestHeader: () => undefined, snapshotEvents: () => [] },
+          status: 'idle',
+          calls,
+          inbox: { nextStep: [], nextTurn: [], remove: () => false },
+          followup(message) { calls.push(message); this.inbox.nextTurn.push(message) },
+          steer(message) { calls.push(message); this.inbox.nextStep.push(message) },
+          cancel() {},
+        })
+      }
+      return agents.get(sessionId)
+    }
+    const ctx = fakeContext({ services: { agents } })
+    Object.assign(ctx, {
+      llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+      workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
+      sessionController: {
+        create: async () => ({ sessionId: 's1' }),
+        resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+        selectModel: async () => {},
+        page: async () => ({ records: [], hasMore: false }),
+        inspect: async () => ({ events: [] }),
+      },
+      sessionTitle: { rename: async () => {} },
+      sessions: { flush: async () => {} },
+    })
+    const rt = createRuntime(ctx, { home })
+    await rt.adoptLiveWork()
+    let seq = 0
+    const emit = (sessionId, type, data) => {
+      const session = agents.get(sessionId)?.session ?? { id: sessionId }
+      for (const listener of ctx.listeners.get('session/event') ?? []) {
+        if (listener.length >= 2) listener(session, { type, seq: ++seq, data })
+      }
+    }
+    const run = (sessionId, turn, message) => {
+      emit(sessionId, 'turn/start', { turn })
+      emit(sessionId, 'user/message', { content: message.content, source: message.source })
+    }
+    activeEnvs.push({ ctx, rt })
+    return { home, ctx, rt, agents, agentOf, emit, run }
+  }
+
+  async function startRetryableWork(host, workId) {
+    const work = host.rt.coordDb.createWork({
+      workId,
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId: 'sess-worker',
+    }).work
+    host.rt.coordDb.receiveMessage({ workId, kind: 'request', bodyPreview: 'retryable work', wake: true })
+    await host.rt.kickScheduler({ workId })
+    const first = host.agentOf('sess-worker').calls[0]
+    assert.ok(first, 'initial coordination delivery must be queued')
+    host.run('sess-worker', 1, first)
+    host.emit('sess-worker', 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit('sess-worker', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await waitUntil(() => host.agentOf('sess-worker').calls.length === 2, 2_000)
+    return { work, first, retry: host.agentOf('sess-worker').calls[1] }
+  }
+
+  it('auto-retry preserves coordination ownership and the retry turn settles the work done', async () => {
+    const host = await bootTurnsRetryHost('auto-retry-claim-handoff')
+    const { work, first, retry } = await startRetryableWork(host, 'w-retry-owned')
+    assert.equal(retry.source.coordWorkId, work.workId)
+    assert.equal(retry.source.coordThroughSeq, first.source.coordThroughSeq)
+    assert.equal(retry.source.retried, true)
+
+    host.run('sess-worker', 2, retry)
+    host.emit('sess-worker', 'assistant/message', { message: { content: [{ type: 'text', text: 'Retry finished the work.' }] } })
+    host.emit('sess-worker', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await waitUntil(() => host.rt.coordDb.getWork(work.workId).status === 'done', 2_000)
+  })
+
+  it('auto-retry dispatch failure fails the claimed work instead of stranding it running', async () => {
+    const host = await bootTurnsRetryHost('auto-retry-dispatch-failure')
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-retry-dispatch-fails',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId: 'sess-worker',
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'retryable work', wake: true })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const first = host.agentOf('sess-worker').calls[0]
+    host.run('sess-worker', 1, first)
+    host.rt.resolveAgent = async () => { throw Object.assign(new Error('agent offline'), { code: 'EIO' }) }
+    host.emit('sess-worker', 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit('sess-worker', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await waitUntil(() => host.rt.coordDb.getWork(work.workId).status === 'failed', 2_000)
+    assert.notEqual(host.rt.coordDb.getWork(work.workId).status, 'running')
+  })
+
+  it('batch provider failure builds each sibling result header and replyTo from that sibling work', async () => {
+    const home = makeHome('batch-failure-attribution')
+    const agentOne = makeFakeAgent('sess-w1')
+    const ctx = makeFakeCtx(new Map([['sess-w1', agentOne]]))
+    const rt = {
+      ctx,
+      home,
+      live: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-w1' },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      bots: () => Object.values(rt.state.bots),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    activeEnvs.push({ ctx, rt })
+
+    const parent = rt.coordDb.createWork({ workId: 'w-batch-parent', botId: 'main', kind: 'task', status: 'waiting', sessionId: 'sess-main' }).work
+    const active = rt.coordDb.createWork({ workId: 'w-batch-active', workRef: 'W101', botId: 'worker', kind: 'task', status: 'queued', parentWorkId: parent.workId, sessionId: 'sess-w1' }).work
+    rt.coordDb.createCall({ parentWorkId: parent.workId, childWorkId: active.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'active task' } })
+    await rt.kickScheduler({ workId: active.workId })
+    assert.equal(agentOne.followups.length, 1)
+    const activeSource = agentOne.followups[0].msg.source
+
+    const sibling = rt.coordDb.createWork({ workId: 'w-batch-sibling', workRef: 'W102', botId: 'worker', kind: 'task', status: 'queued', parentWorkId: parent.workId, sessionId: 'sess-w2' }).work
+    rt.coordDb.createCall({ parentWorkId: parent.workId, childWorkId: sibling.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'sibling task' } })
+
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-w1', turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-w1', turn: 1, source: activeSource })
+    rt.notifyTurnLifecycle({
+      type: 'turn/failed',
+      sessionId: 'sess-w1',
+      turn: 1,
+      reasonKind: 'error',
+      failure: { code: 'LOCAL_AGENT_QUOTA', message: 'quota exhausted' },
+      text: '',
+      info: activeSource,
+      hadUserMessage: true,
+      toolCount: 0,
+    })
+
+    assert.equal(rt.coordDb.getWork(sibling.workId).status, 'failed')
+    const parentRows = rt.coordDb.listInbox(parent.workId, { unreadOnly: false })
+    const siblingResult = parentRows.find(row => row.payload?.replyTo === sibling.workId)
+    assert.ok(siblingResult, 'sibling failure result must reply to the sibling work itself')
+    assert.equal(siblingResult.payload.source.replyTo, sibling.workId)
+    assert.equal(siblingResult.payload.workRef, 'W102')
+    assert.match(siblingResult.payload.renderedText, /\[Work #W102 failed/)
+    assert.doesNotMatch(siblingResult.payload.renderedText, /\[Work #W101 failed/)
+  })
 })

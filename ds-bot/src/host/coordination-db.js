@@ -1338,6 +1338,18 @@ export function openCoordinationDb({
     })
   }
 
+  function updateWorkMeta(workId, patch) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const existing = stmt.getWork.get(workId)
+      if (!existing) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
+      const current = fromJson(existing.meta_json) ?? {}
+      const next = typeof patch === 'function' ? patch(current) : { ...current, ...patch }
+      db.prepare('UPDATE works SET meta_json = ?, updated_at = ? WHERE work_id = ?').run(toJson(next), now(), workId)
+      return mapWork(stmt.getWork.get(workId))
+    })
+  }
+
   function receiveMessage({
     workId,
     kind,
@@ -4078,6 +4090,7 @@ export function openCoordinationDb({
     createWork,
     rebindSession,
     updateApiMeta,
+    updateWorkMeta,
     receiveMessage,
     addWait,
     createCall,
