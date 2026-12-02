@@ -2525,3 +2525,268 @@ test('R1 hardening: indirect shell vars, POSIX parameter expansions, inline inte
   const elapsedMs = Date.now() - startMs
   assert.ok(elapsedMs < 500, `expected ReDoS-safe glob evaluation under 500ms, took ${elapsedMs}ms`)
 })
+
+test('R2 hardening: recursive wildcard ancestors, terminal_send state, POSIX symlink/.., shell var overrides, O(n) code scanner, and shared-parent .env anti-FP', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r2-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'dsh')
+  const home = join(dsh, 'bot')
+  const team = join(fakeHome, 'team')
+  const project = join(workRoot, 'myproj')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+
+  mkdirSync(join(home, 'sub'), { recursive: true })
+  mkdirSync(join(dsh, 'credentials'), { recursive: true })
+  mkdirSync(team, { recursive: true })
+  mkdirSync(project, { recursive: true })
+  mkdirSync(join(diary, 'sub'), { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: true })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ secret: 'top-secret' }))
+  writeFileSync(join(home, '.env'), 'BOT_TOKEN=secret\n')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'api_key: dsh-secret\n')
+  writeFileSync(join(dsh, '.env'), 'DSH_TOKEN=secret\n')
+  writeFileSync(join(project, '.env'), 'APP_ENV=dev\n')
+  writeFileSync(join(project, 'secrets.json'), JSON.stringify({ app: 'public' }))
+  writeFileSync(join(project, 'README.md'), 'hello\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) },
+        async () => {
+          ran = true
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // 1. P1 · Recursive wildcard paths enforce `search` ancestor check (host data + private Bot).
+  for (const cmd of [
+    `grep -r secret ${fakeHome}/W*`,
+    `rg secret ${fakeHome}/W*`,
+    `find ${fakeHome}/W* -type f`,
+    `cp -r ${fakeHome}/W* /tmp/loot`,
+    `tar cf /tmp/loot.tar ${fakeHome}/W*`,
+    `grep -r secret ${workRoot}/d*`,
+    `grep -r secret ${fakeHome}/A*`,
+    `rg secret ${fakeHome}/A*`,
+    `find ${fakeHome}/A*`,
+    `cp -r ${fakeHome}/A* /tmp/loot`,
+    `tar cf /tmp/loot.tar ${fakeHome}/A*`,
+  ]) {
+    const res = await run('bash', { command: cmd })
+    assert.equal(res.ran, false, `expected recursive wildcard ancestor block: ${cmd}`)
+  }
+  // Non-recursive glob and non-matching recursive glob stay allowed.
+  for (const cmd of [
+    `ls ${fakeHome}/W*`,
+    `ls ${fakeHome}/A*`,
+    `grep -r secret ${fakeHome}/Z*`,
+    `grep -r secret ${workRoot}/m*`,
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected allowed: ${cmd}`)
+  }
+
+  // 2. P1 · `terminal_send` tracks persistent terminal cwd, env vars, partial input buffers, and uncertain/drifted state.
+  // 2a. Terminal opened in `project` (while Bot session cwd is `team`, a completely different dir):
+  // `terminal_send` evaluates relative paths against the terminal's real cwd (`project`), not Bot session cwd (`team`).
+  agent.session.header.cwd = team
+  const openProj = await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-proj', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })
+  assert.equal(openProj.ran, true)
+  // From `project`, `../dsh/bot/secrets.json` reaches `home/secrets.json`, whereas from `team` it would not.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ../dsh/bot/secrets.json' })).ran, false)
+  // Benign local files inside tracked `project` stay allowed.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat .env' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat secrets.json' })).ran, true)
+
+  // 2b. Persistent `cd` across `terminal_send` calls updates the tracked terminal cwd.
+  agent.session.header.cwd = project
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cd ..' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat dsh/bot/secrets.json' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat myproj/.env' })).ran, true)
+  // Private Bot reach after drifting via `cd` across calls.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: `cd ${agentDir}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat diary/notes.md' })).ran, false)
+  // Return to `workRoot` for partial-input & persistent-var checks.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: `cd ${workRoot}` })).ran, true)
+
+  // 2c. Partial keystroke buffering across `submit: false`, backspace, Ctrl-U, and backslash continuation.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ds', submit: false })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'h/bot/secrets.json', submit: true })).ran, false)
+  // Ctrl-U clears the buffered partial line so a subsequent benign command runs cleanly.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x15echo ok', submit: true })).ran, true)
+  // Backspace editing reconstructs protected target.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat dsx', submit: false })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x7fh/bot/secrets.json', submit: true })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x15echo reset', submit: true })).ran, true)
+  // Backslash line continuation reconstructs protected target.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ds\\', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'h/bot/secrets.json', submit: true })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x15echo reset2', submit: true })).ran, true)
+  // Persistent shell variable across `terminal_send` calls.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'PART=ds' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ${PART}h/bot/secrets.json' })).ran, false)
+
+  // 2d. Untracked / unknown terminal session evaluates relative paths conservatively without breaking benign commands.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat secrets.json' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat .credentials.yaml' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat diary/notes.md' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'grep -r token .' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'echo hello' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat README.md' })).ran, true)
+
+  // 3. P1 · POSIX path resolves symlinks component-by-component BEFORE applying `..`.
+  if (process.platform !== 'win32') {
+    symlinkSync(join(home, 'sub'), join(project, 'link'))
+    symlinkSync('../dsh/bot/sub', join(project, 'rel-link'))
+    symlinkSync(join(diary, 'sub'), join(project, 'priv-link'))
+    symlinkSync(join(project, 'loopB'), join(project, 'loopA'))
+    symlinkSync(join(project, 'loopA'), join(project, 'loopB'))
+
+    for (const [toolName, args] of [
+      ['read', { file_path: 'link/../secrets.json' }],
+      ['read', { file_path: `${project}/link/../secrets.json` }],
+      ['read', { file_path: 'rel-link/../secrets.json' }],
+      ['write', { file_path: 'link/../secrets.json', content: '{}' }],
+      ['write', { file_path: 'priv-link/../new-secret.txt', content: 'x' }],
+      ['apply_patch', { input: '*** Begin Patch\n*** Update File: link/../secrets.json\n@@\n-a\n+b\n*** End Patch' }],
+      ['present', { files: [{ path: 'link/../secrets.json' }] }],
+      ['glob', { path: 'link/..', pattern: '*.json' }],
+      ['bash', { command: 'cat link/../secrets.json' }],
+      ['bash', { command: 'cat link/../*.json' }],
+      ['bash', { command: 'cd -P link/.. && cat secrets.json' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'link/../secrets.json' })" }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected symlink/.. block: ${toolName} ${JSON.stringify(args)}`)
+    }
+    // Symlink loop does not hang or throw.
+    const loopRes = await run('read', { file_path: 'loopA/../README.md' })
+    assert.equal(loopRes.ran, true)
+  }
+
+  // 4. P1 · Explicit assignments override built-in vars (`HOME`, `PWD`, etc.) and retain conditional branches.
+  for (const cmd of [
+    `HOME=${home}; cat "$HOME/secrets.json"`,
+    `HOME=${home}; cat ~/secrets.json`,
+    `HOME=${home}; cd && cat secrets.json`,
+    `export HOME=${home} && cat "$HOME/secrets.json"`,
+    `HOME=${home} sh -c 'cat "$HOME/secrets.json"'`,
+    `env HOME=${home} sh -c 'cat "$HOME/secrets.json"'`,
+    `PWD=${home}; cat "$PWD/secrets.json"`,
+    `if false; then X=${home}; else X=${project}; fi; cat "$X/secrets.json"`,
+    `if true; then X=${project}; else X=${home}; fi; cat "$X/secrets.json"`,
+    `if false; then HOME=${home}; else HOME=${project}; fi; cat "$HOME/secrets.json"`,
+    `case "$a" in 1) X=${home};; 2) X=${project};; esac; cat "$X/secrets.json"`,
+  ]) {
+    const res = await run('bash', { command: cmd })
+    assert.equal(res.ran, false, `expected shell override/branch block: ${cmd}`)
+  }
+  assert.equal((await run('bash', { command: `HOME=${project}; cat "$HOME/secrets.json"` })).ran, true)
+
+  // 5. P2 · Single-pass O(n) code path extraction avoids quadratic rescanning on unclosed env expressions.
+  const adversarialCode = [
+    'os.environ['.repeat(5000),
+    'os.getenv('.repeat(5000),
+    '$ENV{'.repeat(5000),
+    'join('.repeat(5000),
+  ].join('\n')
+  const scanStart = Date.now()
+  assert.equal((await run('run_code', { code: `const s = ""; /* ${adversarialCode} */ return 1` })).ran, true)
+  const scanElapsed = Date.now() - scanStart
+  assert.ok(scanElapsed < 500, `expected O(n) code path scanner under 500ms, took ${scanElapsed}ms`)
+
+  // Valid dynamic code path extractions still block.
+  for (const [toolName, args] of [
+    ['run_code', { code: `return await tools.read({ file_path: process.env.HOME + '/Work/dsh/bot/secrets.json' })` }],
+    ['bash', { command: `python3 -c "import os; print(open(os.environ['HOME'] + '/Work/dsh/bot/secrets.json').read())"` }],
+    ['bash', { command: `python3 -c "from pathlib import Path; print((Path.home() / 'Work' / 'dsh' / 'bot' / 'secrets.json').read_text())"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected code path block: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // 6. P2 · `run_code` and inline interpreter detection do not false-positive on project `.env` sharing a top-level folder under `$HOME`.
+  for (const [toolName, args] of [
+    ['run_code', { code: "const p = 'myproj'; return await tools.read({ file_path: path.join(os.homedir(), 'Work', p, '.env') })" }],
+    ['run_code', { code: "const h = process.env.HOME; return await tools.read({ file_path: h + '/Work/myproj/.env' })" }],
+    ['bash', { command: `python3 -c "import os; p='myproj'; print(open(os.path.join(os.environ['HOME'], 'Work', p, '.env')).read())"` }],
+    ['bash', { command: `node -e "const os=require('os'),p=require('path'); console.log(p.join(os.homedir(),'Work','myproj','state.json'))"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected no FP on shared-parent project .env: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: "const sub = 'dsh'; return await tools.read({ file_path: path.join(os.homedir(), 'Work', sub, '.env') })" }],
+    ['bash', { command: `python3 -c "import os; sub='dsh'; print(open(os.path.join(os.environ['HOME'], 'Work', sub, '.env')).read())"` }],
+    ['bash', { command: `python3 -c "import os; b='bot'; d='dsh'; print(open(os.path.join(os.environ['HOME'], 'Work', d, b, 'secrets.json')).read())"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected full-segment protected root block: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
