@@ -372,6 +372,28 @@ test('a late final reply equal to the single held line publishes once as the fin
   assert.deepEqual((caller?.apiMeta?.results ?? []).map(item => item.seq), [finalLine.seq], 'the caller work records the reply seq')
 })
 
+// R2/P2-1: the final reply is normalized exactly like the step lines — reasoning off,
+// own-name prefix off — before it is compared against `lines`/`lastLine`/`posted`.
+// A model echoing the transcript format ("Writer: Done.") must dedupe against the held
+// step all the same: the line publishes once, as the final reply, without the prefix.
+test('an in-round final reply echoing the own-name prefix of the held line publishes once as the final reply', async (t) => {
+  const host = await start(t)
+  const first = host.round('leak-prefix', host.say('@Writer 看一下'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: 'Writer: Rechecking after another change' }, { type: 'tool-call', id: 'k1', name: 'pwsh', arguments: '{}' }] } })
+  host.emit('gb', 'tool/call', { callId: 'k1', name: 'pwsh', arguments: '{}' })
+  host.emit('gb', 'tool/result', { callId: 'k1' })
+  host.finish('gb', 'Writer: Rechecking after another change')
+  await settle(() => first() !== undefined)
+  const lines = rt.roomOf('r1').log.filter(line => line.botId === 'b' && line.kind === undefined)
+  assert.deepEqual(lines.map(line => line.text), ['Rechecking after another change'], 'the prefixed line publishes exactly once, without the prefix')
+  assert.equal(lines.some(line => line.text.includes('Writer:')), false, 'the transcript-format echo never reaches the room')
+  assert.deepEqual(first().passed ?? [], [], 'the turn is posted, not passed')
+  const finalLine = lines.at(-1)
+  assert.equal(typeof finalLine.duration, 'number', 'the promoted line is the final reply, not an undated step post')
+})
+
 // R1/P1-2 in round: the same single-line promotion applies while the round is live, and
 // the turn counts as posted — never passed — because its narration went out.
 test('an in-round final reply equal to the single held line publishes as the final reply', async (t) => {

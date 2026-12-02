@@ -5660,12 +5660,16 @@ export function install(rt) {
   // the answer goes out, and either way the step lines land strictly before the reply.
   rt.withRoomSteps = (sessionId, lines, reply, { local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
+    const member = memberIn(sessionId, info)?.member
     const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
     if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
-      const member = memberIn(sessionId, info)?.member
       if (member !== undefined && !isPass(stripOwnName(member.name, stripReasoning(lastTextBlock)))) reply = replay.last
     }
-    const text = stripReasoning(typeof reply === 'string' ? reply : '')
+    // The dedupe comparisons below run against `lines`/`lastLine`/`posted`, which
+    // roomStepText already normalized with stripReasoning + stripOwnName — the reply
+    // must be normalized the same way or a `Name:` echo never compares equal (#2731).
+    const raw = stripReasoning(typeof reply === 'string' ? reply : '')
+    const text = member !== undefined ? stripOwnName(member.name, raw) : raw
     // A reply that is exactly one narration line still held in the buffer is no repeat
     // at all — it simply never went out. It publishes as the final reply (with the
     // reply's route, claims and wakes), and only the earlier narration is steps.

@@ -166,6 +166,30 @@ test('stripReasoning collapses blank lines only around stripped regions', () => 
   assert.equal(stripReasoning('one<think>x</think>\n\n\ntwo'), 'one\n\ntwo')
 })
 
+// R2/P1-1: a stray backtick or an unclosed fence INSIDE a reasoning span is not code —
+// the single-pass scan ignores code syntax while depth > 0, so neither can shield the
+// reasoning itself or a later <think> block from stripping.
+test('stripReasoning ignores stray backticks and fences inside reasoning', () => {
+  assert.equal(stripReasoning('<think>stray `tick</think> answer <think>LEAKED</think> `tick2'), 'answer `tick2')
+  assert.equal(stripReasoning('<think>\n```\nunclosed\n</think>\nanswer\n<think>LEAKED</think>'), 'answer')
+  // The mirror image: code outside reasoning still shields what is inside it.
+  assert.equal(stripReasoning('`<think>in code</think>` <think>stripped</think> done'), '`<think>in code</think>` done')
+})
+
+// R2/P1-2: a CRLF line ending is not content — the trailing CR can neither keep a
+// closing fence from matching nor leak the markup after the fence.
+test('stripReasoning closes fenced blocks ending in CRLF', () => {
+  assert.equal(stripReasoning('```\r\n<think>in fence</think>\r\n```\r\n<think>LEAKED</think>answer'), '```\r\n<think>in fence</think>\r\n```\nanswer')
+  assert.equal(stripReasoning('```js\r\ncode\r\n```\r\nplain'), '```js\r\ncode\r\n```\r\nplain')
+})
+
+// R2/P1-3: a closed inline span is copied verbatim in one jump — runs inside it never
+// close it early and never open spans of their own, so nested-looking markup stays literal.
+test('stripReasoning copies nested-looking inline spans verbatim', () => {
+  assert.equal(stripReasoning('`<think>literal</think> ``x`` `'), '`<think>literal</think> ``x`` `')
+  assert.equal(stripReasoning('`a ``b`` c` <think>stripped</think> done'), '`a ``b`` c` done')
+})
+
 test('stripReasoning stays linear on adversarial input', () => {
   const measure = (input) => {
     const start = performance.now()
@@ -181,5 +205,12 @@ test('stripReasoning stays linear on adversarial input', () => {
   // 200k angle brackets that are not tags: no per-bracket rescan for the closing '>'.
   const angles = measure(`${'x<'.repeat(100_000)}<think>secret</think>`)
   assert.equal(angles.out.includes('secret'), false)
-  for (const { ms } of [backticks, padded, angles]) assert.ok(ms < 250, `adversarial input took ${ms}ms`)
+  // R2/P1-4: 50k unclosed `</think ` tokens each ask for the closing '>'. The answer
+  // is the same far-away '>' every time, so a per-token indexOf is quadratic; the
+  // forward-only cursor answers every query after the first in O(1). Only the final
+  // token parses (whitespace-only up to the one '>'), and it strips as a dangling closer.
+  const closers = measure(`${'</think '.repeat(50_000)}>`)
+  assert.equal(closers.out, `${'</think '.repeat(49_998)}</think`)
+  assert.equal(closers.out.includes('>'), false)
+  for (const { ms } of [backticks, padded, angles, closers]) assert.ok(ms < 250, `adversarial input took ${ms}ms`)
 })
