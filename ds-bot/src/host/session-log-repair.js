@@ -1126,7 +1126,7 @@ function structuralReferencedSeqs(event) {
   return refs
 }
 
-function remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges) {
+function remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges, remappedMessageIds) {
   const mapRef = (oldSeq, label) => {
     if (!isNonNegSafeInt(oldSeq)) throw new Error(`${label} is not a non-negative integer`)
     const mapped = mapping.get(oldSeq)
@@ -1213,32 +1213,56 @@ function remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges
       case 'tool/result': {
         const error = data.error
         const message = data.message
-        if (isPlainObject(error)
-          && isPlainObject(message) && typeof message.id === 'string'
-          && isPlainObject(message.source) && typeof message.source.callId === 'string') {
-          if (error.code === 'TOOL_NOT_STARTED') {
-            const forkPrefix = `forked-tool-result-${message.source.callId}-`
-            if (message.id.startsWith(forkPrefix)) {
-              const suffix = message.id.slice(forkPrefix.length)
-              if (/^(0|[1-9]\d*)$/.test(suffix)) {
-                const replacement = isPlainObject(event.surfaceOp) && event.surfaceOp.op === 'replace'
-                const nextSuffix = replacement
-                  ? mapRef(Number(suffix), 'forked-tool-result replacement id')
-                  : newSeq
-                data = { ...data, message: { ...message, id: `${forkPrefix}${nextSuffix}` } }
+        const replacement = isPlainObject(event.surfaceOp) && event.surfaceOp.op === 'replace'
+        if (isPlainObject(message) && typeof message.id === 'string') {
+          const originalId = message.id
+          let nextId = originalId
+          if (isPlainObject(error)
+            && isPlainObject(message.source) && typeof message.source.callId === 'string') {
+            if (error.code === 'TOOL_NOT_STARTED') {
+              const forkPrefix = `forked-tool-result-${message.source.callId}-`
+              if (nextId.startsWith(forkPrefix)) {
+                const suffix = nextId.slice(forkPrefix.length)
+                if (/^(0|[1-9]\d*)$/.test(suffix)) {
+                  const nextSuffix = replacement
+                    ? mapRef(Number(suffix), 'forked-tool-result replacement id')
+                    : newSeq
+                  nextId = `${forkPrefix}${nextSuffix}`
+                }
+              }
+            }
+            if ((error.code === 'TOOL_NOT_STARTED' || error.code === 'TOOL_OUTCOME_UNKNOWN')
+              && event.surfaceOp === 'append') {
+              const interruptedPrefix = `interrupted-tool-result-${message.source.callId}-`
+              if (nextId.startsWith(interruptedPrefix)) {
+                const suffix = nextId.slice(interruptedPrefix.length)
+                if (/^(0|[1-9]\d*)$/.test(suffix)) {
+                  nextId = `${interruptedPrefix}${newSeq}`
+                }
               }
             }
           }
-          if ((error.code === 'TOOL_NOT_STARTED' || error.code === 'TOOL_OUTCOME_UNKNOWN')
-            && event.surfaceOp === 'append') {
-            const interruptedPrefix = `interrupted-tool-result-${message.source.callId}-`
-            if (message.id.startsWith(interruptedPrefix)) {
-              const suffix = message.id.slice(interruptedPrefix.length)
-              if (/^(0|[1-9]\d*)$/.test(suffix)) {
-                data = { ...data, message: { ...message, id: `${interruptedPrefix}${newSeq}` } }
-              }
-            }
+          if (replacement && nextId === originalId && remappedMessageIds?.has(originalId)) {
+            nextId = remappedMessageIds.get(originalId)
           }
+          if (nextId !== originalId) {
+            if (!replacement && remappedMessageIds !== undefined) {
+              remappedMessageIds.set(originalId, nextId)
+            }
+            data = { ...data, message: { ...message, id: nextId } }
+          }
+        }
+        break
+      }
+      case 'feedback/message-put': {
+        if (isPlainObject(data.item) && typeof data.item.messageId === 'string' && remappedMessageIds?.has(data.item.messageId)) {
+          data = { ...data, item: { ...data.item, messageId: remappedMessageIds.get(data.item.messageId) } }
+        }
+        break
+      }
+      case 'feedback/message-delete': {
+        if (typeof data.messageId === 'string' && remappedMessageIds?.has(data.messageId)) {
+          data = { ...data, messageId: remappedMessageIds.get(data.messageId) }
         }
         break
       }
@@ -1262,12 +1286,13 @@ function remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges
 function remapSequence(orderedEvents, movedPrefixChanges) {
   const mapping = new Map()
   const survivingOldSeqs = []
+  const remappedMessageIds = new Map()
   for (let i = 0; i < orderedEvents.length; i += 1) {
     const oldSeq = orderedEvents[i].seq
     mapping.set(oldSeq, i)
     survivingOldSeqs.push(oldSeq)
   }
-  return orderedEvents.map((event, newSeq) => remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges))
+  return orderedEvents.map((event, newSeq) => remapEvent(event, newSeq, mapping, survivingOldSeqs, movedPrefixChanges, remappedMessageIds))
 }
 
 function isPairedPrune(pruneEvent, resultEvent) {

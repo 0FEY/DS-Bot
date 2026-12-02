@@ -213,6 +213,7 @@ async function bootRealBotRuntime(t, {
             members: ['b1'],
             sessions: { b1: 'grp-b1' },
             seen: {},
+            log: [],
             seq: 1,
             createdAt: 1,
           },
@@ -1087,39 +1088,317 @@ test('Layer 2 concurrent switch (P2-1): orphan tool_use 400 while a switch is al
   assert.equal(bot.blocked, undefined, 'bot must not be marked blocked by switched error turn')
 })
 
-test('P2-2 rollback non-arming: a failed tool-history recovery switch that rolls back does NOT arm toolHistoryRecovered on the old part', async (t) => {
-  let createAttempts = 0
-  const { rt, agents, dmAgent } = await bootRealBotRuntime(t, {
-    onCreate: async () => {
-      createAttempts += 1
-      if (createAttempts === 1) throw new Error('transient sessionController.create failure')
-    },
+test('R2 P1-1 rollback loop guard: failed new-part creation arms rollback guard on old part (stops after 1 attempt) and clears on new human input or resumeBot', async (t) => {
+  // Part A: persistent create failure stops at 1 attempt; new human input re-arms and recovers once create succeeds.
+  {
+    let createAttempts = 0
+    let failCreate = true
+    const { rt, agents, dmAgent, calls, warnings } = await bootRealBotRuntime(t, {
+      onCreate: async () => {
+        createAttempts += 1
+        if (failCreate) throw new Error('persistent sessionController.create failure')
+      },
+      onTurn: (_index, req) => {
+        if (req.logicalSessionId === 'dm-b1') {
+          return {
+            error: {
+              code: 'INVALID_REQUEST',
+              status: 400,
+              message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_rollback_loop',
+            },
+          }
+        }
+        return { text: 'Recovered after new human input!' }
+      },
+    })
+
+    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'First prompt with failing create' }], source: { kind: 'user' } }))
+    const stoppedOnOldPart = await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')), 5_000)
+    assert.equal(stoppedOnOldPart, true, 'rolled-back old part must hit rollback guard and stop looping')
+    await dmAgent.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 80))
+
+    assert.equal(createAttempts, 1, `must stop after exactly 1 failed create attempt instead of looping; got ${createAttempts}`)
+    assert.equal(rt.chatOf('b1'), 'dm-b1', 'session must remain on old part after failed create')
+    assert.equal(calls.filter(c => c.sessionId === 'dm-b1').length, 2, 'old part runs initial failed turn + 1 rolled-back turn, then stops')
+
+    // Once create recovers, a fresh human message clears the rollback guard and rotates cleanly.
+    failCreate = false
+    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Fresh human follow-up after rollback' }], source: { kind: 'user' } }))
+    const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
+    assert.equal(rotated, true, 'fresh human input must clear rollback guard and rotate to a clean part')
+    assert.equal(createAttempts, 2)
+    const freshId = rt.chatOf('b1')
+    const freshAgent = agents.get(freshId)
+    const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
+      m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered after new human input!')),
+    ), 5_000)
+    assert.equal(answered, true)
+    await freshAgent.whenIdle()
+  }
+
+  // Part B: resumeBot also clears the rollback guard and recovers cleanly.
+  {
+    let createAttempts = 0
+    let failCreate = true
+    const { rt, agents, dmAgent, warnings } = await bootRealBotRuntime(t, {
+      onCreate: async () => {
+        createAttempts += 1
+        if (failCreate) throw new Error('persistent sessionController.create failure')
+      },
+      onTurn: (_index, req) => {
+        if (req.logicalSessionId === 'dm-b1') {
+          return {
+            error: {
+              code: 'INVALID_REQUEST',
+              status: 400,
+              message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_rollback_resume',
+            },
+          }
+        }
+        return { text: 'Recovered after resumeBot!' }
+      },
+    })
+
+    dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Prompt before resumeBot' }], source: { kind: 'user' } }))
+    assert.equal(await waitFor(() => warnings.some(w => w.includes('stopping recovery to avoid a loop')), 5_000), true)
+    await dmAgent.whenIdle()
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.equal(createAttempts, 1, 'must stop after 1 failed create attempt before resumeBot')
+
+    failCreate = false
+    await rt.resumeBot(rt.botOf('b1'))
+    const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
+    assert.equal(rotated, true, 'resumeBot must clear rollback guard and rotate cleanly')
+    assert.equal(createAttempts, 2)
+    const freshAgent = agents.get(rt.chatOf('b1'))
+    const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
+      m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered after resumeBot!')),
+    ), 5_000)
+    assert.equal(answered, true)
+    await freshAgent.whenIdle()
+  }
+})
+
+test('R2 P1-2 Class C remapSequence: updates subsequent compaction/prune replacement IDs for remapped interrupted-tool-result rows and passes DSH strict restore', async (t) => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-2841-p1-2-')))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+
+  const header = { version: 4, id: 's-p1-2-interrupted-prune', createdAt: 1000, cwd: home, isSeeded: false, delegationDepth: 0 }
+  const u1 = createUserMessage({ content: [{ type: 'text', text: 'Turn 1 unresolved call' }], source: { kind: 'user' } })
+  const a1 = createAssistantMessage({
+    content: [{ type: 'tool-call', id: 'call_earlier_unresolved', name: 'inspect_status', arguments: '{"target":"one"}' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+  const u2 = createUserMessage({ content: [{ type: 'text', text: 'Turn 2 interrupted tool later pruned' }], source: { kind: 'user' } })
+  const a2 = createAssistantMessage({
+    content: [{ type: 'tool-call', id: 'call_interrupted', name: 'inspect_status', arguments: '{"target":"two"}' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+  // Existing interrupted-tool-result at old seq 12 (will shift to seq 13 after Class C inserts synthetic result in Turn 1).
+  const interruptedOrig = {
+    id: 'interrupted-tool-result-call_interrupted-12',
+    role: 'tool',
+    toolCallId: 'call_interrupted',
+    isError: true,
+    source: { kind: 'tool', callId: 'call_interrupted' },
+    content: [{ type: 'text', text: 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.' }],
+  }
+  const interruptedPruned1 = {
+    ...interruptedOrig,
+    content: [{ type: 'text', text: '[pruned once]' }],
+  }
+  const interruptedPruned2 = {
+    ...interruptedOrig,
+    content: [{ type: 'text', text: '[pruned twice]' }],
+  }
+  const interruptedError = { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' }
+  const u3 = createUserMessage({ content: [{ type: 'text', text: 'Turn 3 prune and reply' }], source: { kind: 'user' } })
+  const a3 = createAssistantMessage({
+    content: [{ type: 'text', text: 'Done after prune.' }],
+    source: { provider: 'mock', model: 'm' },
+  })
+
+  const rawRows = [
+    // Turn 1: call_earlier_unresolved has NO tool/result before step/end -> Class C prepends 1 row (+1 seq shift).
+    { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+    { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: a1, stream: [] } },
+    { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_earlier_unresolved', name: 'inspect_status', arguments: '{"target":"one"}' } },
+    { seq: 5, type: 'step/end', time: 1006, data: { turn: 1, step: 1 } },
+    { seq: 6, type: 'turn/end', time: 1007, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    // Turn 2: existing interrupted-tool-result at seq 12.
+    { seq: 7, type: 'turn/start', time: 1008, data: { turn: 2 } },
+    { seq: 8, type: 'step/start', time: 1009, data: { turn: 2, step: 1 } },
+    { seq: 9, type: 'user/message', time: 1010, surfaceOp: 'append', data: u2 },
+    { seq: 10, type: 'assistant/message', time: 1011, surfaceOp: 'append', data: { turn: 2, step: 1, message: a2, stream: [] } },
+    { seq: 11, type: 'tool/call', time: 1012, data: { turn: 2, step: 1, callId: 'call_interrupted', name: 'inspect_status', arguments: '{"target":"two"}' } },
+    { seq: 12, type: 'tool/result', time: 1013, surfaceOp: 'append', sourceEventSeqs: [11], data: { turn: 2, step: 1, message: interruptedOrig, error: interruptedError } },
+    { seq: 13, type: 'step/end', time: 1014, data: { turn: 2, step: 1 } },
+    { seq: 14, type: 'turn/end', time: 1015, data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    // Turn 3: compaction/prune replacement (and a chained second prune replacement) referencing seq 12's interrupted-tool-result ID!
+    { seq: 15, type: 'turn/start', time: 1016, data: { turn: 3 } },
+    { seq: 16, type: 'compaction/prune', time: 1017, data: { shadowedRange: { start: 12, end: 12 }, shadowedSeqs: [12], shadowedTokenCount: 60 } },
+    { seq: 17, type: 'tool/result', time: 1018, surfaceOp: { op: 'replace', startSeq: 12, endSeq: 12 }, sourceEventSeqs: [12], data: { turn: 2, step: 1, message: interruptedPruned1, error: interruptedError } },
+    { seq: 18, type: 'compaction/prune', time: 1019, data: { shadowedRange: { start: 17, end: 17 }, shadowedSeqs: [17], shadowedTokenCount: 15 } },
+    { seq: 19, type: 'tool/result', time: 1020, surfaceOp: { op: 'replace', startSeq: 17, endSeq: 17 }, sourceEventSeqs: [17], data: { turn: 2, step: 1, message: interruptedPruned2, error: interruptedError } },
+    { seq: 20, type: 'step/start', time: 1021, data: { turn: 3, step: 1 } },
+    { seq: 21, type: 'user/message', time: 1022, surfaceOp: 'append', data: u3 },
+    { seq: 22, type: 'assistant/message', time: 1023, surfaceOp: 'append', data: { turn: 3, step: 1, message: a3, stream: [] } },
+    { seq: 23, type: 'step/end', time: 1024, data: { turn: 3, step: 1 } },
+    { seq: 24, type: 'turn/end', time: 1025, data: { turn: 3, reason: { kind: 'completed' } } },
+  ]
+
+  const logPath = join(home, 'session.v4.jsonl.zstd')
+  writeV4ZstdLog(logPath, header, rawRows)
+
+  const parsed = parseSessionLogBuffer(readFileSync(logPath))
+  const plan = planSessionLogRepair(parsed.header, parsed.events)
+  assert.equal(plan.status, 'repairable', `expected repairable, got: ${JSON.stringify(plan)}`)
+  assert.equal(plan.repairedUnresolvedToolCalls, 1)
+
+  const interruptedEvents = plan.events.filter(ev => ev.type === 'tool/result' && ev.data?.message?.toolCallId === 'call_interrupted')
+  assert.equal(interruptedEvents.length, 3, 'expected original append + 2 chained compaction/prune replacements')
+  assert.equal(interruptedEvents[0].seq, 13)
+  assert.equal(interruptedEvents[0].data.message.id, 'interrupted-tool-result-call_interrupted-13')
+  assert.equal(interruptedEvents[1].data.message.id, 'interrupted-tool-result-call_interrupted-13', 'first prune replacement must match remapped original ID')
+  assert.equal(interruptedEvents[2].data.message.id, 'interrupted-tool-result-call_interrupted-13', 'chained prune replacement must also match remapped original ID')
+
+  // CLI repair & check must pass DSH's own strict v4 restore validator.
+  const repairedPath = join(home, 'repaired-p1-2.v4.jsonl.zstd')
+  const repaired = repairSessionDetailed(logPath, repairedPath)
+  assert.equal(repaired.repaired, true, `CLI repair must succeed; got ${JSON.stringify(repaired)}`)
+  assert.equal(checkSessionLog(repairedPath).valid, true)
+
+  // Cold-resume in a real DSH runtime to verify full strict restore (`assertToolResultRewrite`).
+  const storageRoot = join(home, 'sessions')
+  mkdirSync(storageRoot, { recursive: true })
+  const seedRoot = new Context()
+  await mountAgentLoopTestDependencies(seedRoot)
+  await applyJsonlPersistence(seedRoot, { root: storageRoot })
+  await mountAgentLoopTestHarness(seedRoot)
+  const { agents: seedAgents } = await new Promise(resolve => seedRoot.inject(['agents'], resolve))
+  const { agent: seeded } = await seedAgents.create({
+    sessionId: SessionId('s-p1-2-interrupted-prune'),
+    agentOptions: { provider: 'mock', model: 'm' },
+    meta: { cwd: home },
+  })
+  await seedRoot.sessions.flush(seeded.session)
+  const { location } = await seedRoot.sessionPersistence.stat(SessionId('s-p1-2-interrupted-prune'))
+  await seedRoot.fiber.dispose()
+  writeFileSync(location.path, readFileSync(repairedPath))
+
+  const coldRoot = new Context()
+  t.after(() => coldRoot.fiber.dispose())
+  await mountAgentLoopTestDependencies(coldRoot)
+  await applyJsonlPersistence(coldRoot, { root: storageRoot })
+  await mountAgentLoopTestHarness(coldRoot)
+  const { agents: coldAgents } = await new Promise(resolve => coldRoot.inject(['agents'], resolve))
+  const { agent: resumed } = await coldAgents.resume({
+    resumeSessionId: SessionId('s-p1-2-interrupted-prune'),
+    agentOptions: { provider: 'mock', model: 'm' },
+  })
+  assert.equal(findMalformedToolHistory(resumed.session.deriveMessages()), undefined)
+})
+
+test('R2 P2 group chat reset: fresh user-originated bot/room messages clear toolHistoryRecovered while automated room retries/forwards do not', async (t) => {
+  let allowPart2Success = false
+  const { rt, agents, calls } = await bootRealBotRuntime(t, {
+    withGroup: true,
     onTurn: (_index, req) => {
-      if (req.logicalSessionId === 'dm-b1') {
+      if (req.logicalSessionId === 'grp-b1') {
         return {
           error: {
             code: 'INVALID_REQUEST',
             status: 400,
-            message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_rollback',
+            message: '400 INVALID_REQUEST: messages.3.1: tool_use ids were found without tool_result blocks immediately after: call_grp_1',
           },
         }
       }
-      return { text: 'Recovered after rollback!' }
+      if (req.logicalSessionId === 'part-1') {
+        return {
+          error: {
+            code: 'INVALID_REQUEST',
+            status: 400,
+            message: '400 INVALID_REQUEST: messages.4.1: tool_use ids were found without tool_result blocks immediately after: call_grp_2',
+          },
+        }
+      }
+      if (allowPart2Success) return { text: 'Group member recovered cleanly on part-2!' }
+      return { text: 'Unexpected recovery' }
     },
   })
 
-  dmAgent.followup(createUserMessage({ content: [{ type: 'text', text: 'Trigger recovery with transient rollback' }], source: { kind: 'user' } }))
-  const rotated = await waitFor(() => rt.chatOf('b1') !== 'dm-b1', 5_000)
-  assert.equal(rotated, true, 'old part must NOT stay locked out after rollback; retry must succeed onto a fresh part')
-  assert.ok(createAttempts >= 2, `expected at least 2 create attempts (1 rollback + 1 success), got ${createAttempts}`)
+  // Create the room's own session and trigger real groups.js rounds via group_relay
+  // so fresh user messages flow through groups.js:3244 -> rt.deliver(role: 'room', userOriginated: true).
+  const { agent: roomAgent } = await agents.create({
+    sessionId: 'room-r1',
+    agentOptions: { provider: 'mock', model: 'm', maxTokens: 4_000 },
+    meta: { cwd: rt.teamFolder() },
+  })
+  const groupRelay = rt.teamTools.find(tool => tool.name === 'group_relay')
+  assert.ok(groupRelay, 'expected real group_relay tool registered by groups.js')
+  const postUserToGroup = async (text, roundId) => {
+    rt.roomInbox.set('r1', [{ text }])
+    await groupRelay.execute(
+      { roundId },
+      { agent: { id: 'room-r1', session: roomAgent.session, inbox: roomAgent.inbox }, callId: roundId, concludeTurn: () => {} },
+    )
+  }
 
-  const freshId = rt.chatOf('b1')
-  const freshAgent = agents.get(freshId)
-  const answered = await waitFor(() => freshAgent.session.deriveMessages().some(
-    m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Recovered after rollback!')),
-  ), 5_000)
-  assert.equal(answered, true)
-  await freshAgent.whenIdle()
+  // Round 1: User posts in the group -> grp-b1 fails 400, rotates to part-1, part-1 also fails 400 and stops (bounded to 1 recovery).
+  await postUserToGroup('Alpha, first group question', 'round-p2-1')
+  assert.equal(await waitFor(() => rt.roomOf('r1').sessions.b1 === 'part-1', 5_000), true, 'must rotate grp-b1 to part-1 on first 400')
+  const part1 = agents.get('part-1')
+  assert.equal(await waitFor(() => part1.session.snapshotEvents().some(
+    e => e.type === 'turn/end' && e.data?.reason?.kind === 'error',
+  ), 5_000), true, 'part-1 must settle with error after 1 recovery attempt')
+  await part1.whenIdle()
+  assert.equal(await waitFor(() => rt.roomProgress.size === 0, 5_000), true, 'round 1 must finish cleanly')
+  assert.equal(rt.roomOf('r1').sessions.b1, 'part-1', 'must stay on part-1 after hitting 1-attempt bound')
+
+  // Automated/non-user bot/room deliveries (e.g. deferred retry or bot-to-bot call without userOriginated) must NOT reset toolHistoryRecovered.
+  const callsBeforeAutomated = calls.filter(c => c.sessionId === 'part-1').length
+  await rt.deliver({
+    toId: 'b1',
+    sessionId: 'part-1',
+    role: 'room',
+    roomId: 'r1',
+    exchangeId: 'ex-auto-deferred',
+    deferred: true,
+    userOriginated: true,
+    text: 'Deferred retry delivery',
+  })
+  assert.equal(await waitFor(() => calls.filter(c => c.sessionId === 'part-1').length > callsBeforeAutomated, 5_000), true)
+  await part1.whenIdle()
+  assert.equal(rt.roomOf('r1').sessions.b1, 'part-1', 'deferred bot/room retry must NOT reset toolHistoryRecovered')
+
+  const callsBeforeBotCall = calls.filter(c => c.sessionId === 'part-1').length
+  await rt.deliver({
+    toId: 'b1',
+    sessionId: 'part-1',
+    role: 'room',
+    roomId: 'r1',
+    exchangeId: 'ex-bot-delegation',
+    askedBy: 'b2',
+    text: 'Automated peer delegation without userOriginated',
+  })
+  assert.equal(await waitFor(() => calls.filter(c => c.sessionId === 'part-1').length > callsBeforeBotCall, 5_000), true)
+  await part1.whenIdle()
+  assert.equal(rt.roomOf('r1').sessions.b1, 'part-1', 'non-user bot/room delegation must NOT reset toolHistoryRecovered')
+
+  // Round 2: Fresh user message in the group flows through groups.js (userOriginated: true) -> resets toolHistoryRecovered -> rotates to part-2 and answers!
+  allowPart2Success = true
+  await postUserToGroup('Alpha, fresh user message for round 2', 'round-p2-2')
+  assert.equal(await waitFor(() => rt.roomOf('r1').sessions.b1 === 'part-2', 5_000), true, 'fresh user group message must reset toolHistoryRecovered and rotate to part-2')
+  const part2 = agents.get('part-2')
+  assert.equal(await waitFor(() => part2.session.deriveMessages().some(
+    m => m.role === 'assistant' && m.content.some(b => b.type === 'text' && b.text.includes('Group member recovered cleanly on part-2!')),
+  ), 5_000), true)
+  await part2.whenIdle()
+  assert.equal(await waitFor(() => rt.roomProgress.size === 0, 5_000), true, 'round 2 must finish cleanly')
+  assert.ok(rt.roomOf('r1').log.some(line => line.text?.includes('Group member recovered cleanly on part-2!')), 'group chat log must receive the recovered reply')
 })
 
 test('P2-2 user-input clearing: new human user input clears toolHistoryRecovered and re-arms one clean recovery attempt', async (t) => {

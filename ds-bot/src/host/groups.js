@@ -3258,6 +3258,7 @@ export function install(rt) {
         ...(slot.resultRef ? { resultRef: slot.resultRef } : {}),
         ...(slot.workId ? { work: slot.workId, batchKey: slot.workId } : {}),
         ...(slot.resumedUpstream ? { resumedUpstream: true } : {}),
+        ...(slot.userOriginated ? { userOriginated: true } : {}),
       })
       room.seen[member.id] = seenAt
       if (meta !== undefined) rt.contextRuntime?.setGroupMeta?.(sessionId, meta, { persist: false })
@@ -3338,6 +3339,7 @@ export function install(rt) {
     inviteText,
     invitePosterId,
     dedupExcludeExchangeId,
+    userOriginated = false,
   } = {}) {
     if (callees.length === 0) return { ok: true }
     // An invite (no explicit delegation call, no result, no resume) wakes its members
@@ -3394,6 +3396,7 @@ export function install(rt) {
       if (moves && waiting !== -1) round.slots.splice(waiting, 1)
       slot.note = note
       slot.batch = round.batches
+      if (userOriginated === true) slot.userOriginated = true
       if (workId !== undefined) slot.workId = workId
       if (effectiveBy === undefined) delete slot.by
       else slot.by = effectiveBy
@@ -3466,6 +3469,7 @@ export function install(rt) {
         if (peer === undefined || !room.members.includes(peer.id)) continue
         callIn(round, [peer], 'the user continued after a pause', work.meta?.callerBotId, {
           existingChildren: new Map([[peer.id, work.workId]]),
+          userOriginated: true,
         })
       }
     }
@@ -3570,7 +3574,7 @@ export function install(rt) {
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       const speakers = addressedMembers(invite, members)
       const note = mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user'
-      callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '' })
+      callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '', userOriginated: true })
     }
     resumePausedRoomWorks(room, round, { reason: 'user_message' })
     saveSoon()
@@ -4088,6 +4092,7 @@ export function install(rt) {
           if (peer && room.members.includes(peer.id)) {
             callIn(round, [peer], 'the user continued after a pause', work.meta?.callerBotId, {
               existingChildren: new Map([[peer.id, work.workId]]),
+              userOriginated: true,
             })
           }
         }
@@ -4131,7 +4136,7 @@ export function install(rt) {
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
-      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '' })
+      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '', userOriginated: true })
       resumePausedRoomWorks(room, round, { reason: 'user_message' })
       clearDequeuedPost(round, room.id, post)
     }
@@ -4384,6 +4389,7 @@ export function install(rt) {
           if (peer && room.members.includes(peer.id)) {
             callIn(round, [peer], 'the user continued after a pause', work.meta?.callerBotId, {
               existingChildren: new Map([[peer.id, work.workId]]),
+              userOriginated: true,
             })
           }
         }
@@ -4487,6 +4493,7 @@ export function install(rt) {
             ordered,
             inviteText: post.fullText ?? post.text ?? '',
             ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
+            ...(userPost(post) || post.goal === 'draft' || post.goal === 'resume' ? { userOriginated: true } : {}),
           })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)

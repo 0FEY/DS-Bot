@@ -2566,17 +2566,51 @@ export function install(rt) {
   // 'carried' brought the latest messages along, 'bare' left them out.
   /** @type {Map<string, 'carried'|'bare'>} */
   const rescued = new Map()
-  // Parts opened by orphan tool_use / malformed tool-history auto-recovery (#2841).
-  // Bounds recovery to 1 attempt per turn so a persistent provider/proxy error never loops.
+  // Parts opened or rolled back by orphan tool_use / malformed tool-history auto-recovery (#2841).
+  // Bounds recovery to 1 attempt per turn so a persistent provider/proxy or create-part error never loops.
   /** @type {Map<string, { minReleaseTurn: number, forwardedTransferIds: Set<string> }>} */
   const toolHistoryRecovered = new Map()
-  const clearToolHistoryRecovery = (id, { turn, source, respectHandoffTurn = false } = {}) => {
+  const isToolHistoryResetSource = (source) => {
+    if (source == null || source.handoff === true) return false
+    if (source.kind === 'user') return true
+    if (source.kind !== SOURCE_KIND) return false
+    if (source.role === 'continue') return true
+    if (source.role === 'room') {
+      return source.userOriginated === true
+        && source.deferred !== true
+        && source.retried !== true
+        && source.resumed !== true
+        && source.resumedUpstream !== true
+    }
+    return false
+  }
+  const addToolHistoryRecoveryKeys = (keys, message) => {
+    if (!message) return
+    const key = transferKeyOf(message)
+    if (key !== undefined) keys.add(key)
+    if (message.id !== undefined) keys.add(message.id)
+  }
+  const armToolHistoryRecovery = (id, { minReleaseTurn, messages = [], extraKeys = [] }) => {
+    if (typeof id !== 'string' || id === '') return
+    const existing = toolHistoryRecovered.get(id)
+    const forwardedTransferIds = existing?.forwardedTransferIds ?? new Set()
+    for (const message of messages) addToolHistoryRecoveryKeys(forwardedTransferIds, message)
+    for (const key of extraKeys) {
+      if (key !== undefined) forwardedTransferIds.add(key)
+    }
+    toolHistoryRecovered.set(id, {
+      minReleaseTurn: existing !== undefined ? Math.max(existing.minReleaseTurn, minReleaseTurn) : minReleaseTurn,
+      forwardedTransferIds,
+    })
+  }
+  const clearToolHistoryRecovery = (id, { turn, source, messageId, respectHandoffTurn = false } = {}) => {
     if (typeof id !== 'string' || id === '') return
     const recovered = toolHistoryRecovered.get(id)
     if (recovered === undefined) return
-    if (source !== undefined) {
-      if (source.handoff === true) return
-      if (source.transferId !== undefined && recovered.forwardedTransferIds.has(source.transferId)) return
+    if (source !== undefined || messageId !== undefined) {
+      if (!isToolHistoryResetSource(source)) return
+      const keys = [source?.transferId, source?.rpcId, messageId, source?.exchangeId]
+      if (keys.some(key => key !== undefined && recovered.forwardedTransferIds.has(key))) return
     }
     if (respectHandoffTurn && (!Number.isInteger(turn) || turn < recovered.minReleaseTurn)) return
     toolHistoryRecovered.delete(id)
@@ -3528,6 +3562,16 @@ export function install(rt) {
           if (pauseMessage !== undefined && !toPrepend.some(message => textOf(message.content) === PAUSE_NOTE)) {
             toPrepend.unshift(pauseMessage)
           }
+          if (job.toolHistoryRepair === true) {
+            const parkedMessages = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+              .filter(m => (m?.id !== undefined && job.carriedIds.has(m.id)) || textOf(m?.content) === PAUSE_NOTE)
+            const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(agent.id)?.turn ?? 0)
+            armToolHistoryRecovery(rollbackTarget, {
+              minReleaseTurn: currentTurn + 1,
+              messages: [...parkedMessages, ...toPrepend],
+              extraKeys: [...job.carriedIds],
+            })
+          }
           const priorityIds = new Set([...job.carriedIds, ...toPrepend.map(m => m?.id).filter(Boolean)])
           job.carriedIds.clear()
           restore(agent, toPrepend)
@@ -3581,6 +3625,12 @@ export function install(rt) {
           const back = [...parked, ...job.carry.splice(0)]
           if (pauseMessage !== undefined && !back.some(message => textOf(message.content) === PAUSE_NOTE)) {
             back.unshift(pauseMessage)
+          }
+          if (job.toolHistoryRepair === true && rollbackTarget !== undefined) {
+            armToolHistoryRecovery(rollbackTarget, {
+              minReleaseTurn: 1,
+              messages: back,
+            })
           }
           await forward(job, back, rollbackTarget).then(() => {
             delete state.switching[agent.id]
@@ -3976,9 +4026,8 @@ export function install(rt) {
     if (job.failed !== undefined) rescued.set(freshId, job.bare ? 'bare' : 'carried')
     job.moved = true
     if (job.toolHistoryRepair === true) {
-      toolHistoryRecovered.set(freshId, {
+      armToolHistoryRecovery(freshId, {
         minReleaseTurn: handoffResume ? 1 : 2,
-        forwardedTransferIds: new Set(),
       })
     }
     // Transfer runaway-guard and auto-switch chain state only after the move commits so
@@ -4084,10 +4133,7 @@ export function install(rt) {
       if (job.toolHistoryRepair === true) {
         const recoveryEntry = toolHistoryRecovered.get(freshId)
         if (recoveryEntry !== undefined) {
-          for (const msg of toForward) {
-            const key = transferKeyOf(msg)
-            if (key !== undefined) recoveryEntry.forwardedTransferIds.add(key)
-          }
+          for (const msg of toForward) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, msg)
         }
       }
       await forward(job, toForward, freshId)
@@ -4233,9 +4279,8 @@ export function install(rt) {
     // before Layer 1 inspects the session history.
     if (toolHistoryRecovered.has(agent.id) && Array.isArray(payload.messages)) {
       for (const msg of payload.messages) {
-        const source = msg?.source
-        if (source?.handoff !== true && (source?.kind === 'user' || (source?.kind === SOURCE_KIND && source?.role === 'continue'))) {
-          clearToolHistoryRecovery(agent.id, { source })
+        if (msg?.source !== undefined) {
+          clearToolHistoryRecovery(agent.id, { source: msg.source, messageId: msg.id })
         }
       }
     }
