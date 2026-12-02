@@ -11,6 +11,8 @@ body[data-ds-dark-theme]{color-scheme:dark}
 
 .dsb-frame{display:grid;grid-template-columns:var(--dsb-side-w,280px) minmax(0,1fr);height:100%}
 .dsb-frame[data-surface=bot],.dsb-frame[data-surface=agent][data-collapsed]{grid-template-columns:minmax(0,1fr)}
+.bt-leftcol,.dsb-chat{contain:style}
+.bt-umsg,.bt-group-msg{content-visibility:auto;contain-intrinsic-block-size:auto 96px}
 
 /* The window has no title bar. A band along the top of the sidebar and of the conversation
    moves the window (BAND in src/main.mjs); its first row of controls sits centered in it.
@@ -66,6 +68,7 @@ html[data-windows-titlebar] body[data-bt-os=macos][data-bt-material=on] .bt-sett
 .dsb-flow{display:flex;flex-direction:column;gap:6px;min-width:0}
 /* Skip offscreen layout/paint for settled transcript rows and cards while keeping floating hover tools outside containment. */
 .bt-ubody,.dsb-dsh-user-bubble{content-visibility:auto;contain-intrinsic-block-size:auto 72px}
+.bt-bubble{content-visibility:auto;contain-intrinsic-block-size:auto 100px}
 .dsb-dsh-asst-body{content-visibility:auto;contain-intrinsic-block-size:auto 160px}
 .dsb-tool{content-visibility:auto;contain-intrinsic-block-size:auto 44px}
 .dsb-deliverables{content-visibility:auto;contain-intrinsic-block-size:auto 64px}
@@ -139,7 +142,7 @@ html[data-windows-titlebar] body[data-bt-os=macos][data-bt-material=on] .bt-sett
 /* An empty idle composer offers voice chat where the send button goes; a group chat, dictation. */
 [data-bt-composer]:has(.dsb-send:disabled):not([data-running]) .bt-voice{display:inline-grid}
 [data-bt-composer][data-running] .bt-voice{display:none!important}
-body[data-bt-room] [data-bt-composer]:has(.dsb-send:disabled):not([data-running]) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
+:is(body[data-bt-room],.dsb-chat[data-bt-room]) [data-bt-composer]:has(.dsb-send:disabled):not([data-running]) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
 .dsb-composer-error{margin:0 0 6px 4px;font-size:12px;line-height:16px;color:var(--bt-danger)}
 
 /* User image attachments and click-to-zoom lightbox. */

@@ -5,7 +5,7 @@
 // picker backend (never DSH Web's `dsh-client-ui-directory-picker-*` rows).
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync } from 'node:fs'
-import { readFile, realpath } from 'node:fs/promises'
+import { lstat, readFile, realpath } from 'node:fs/promises'
 import { delimiter, dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import BrowseDirectoryPicker from '@deepseek-ai/dsh-host-directory-picker-browse'
@@ -46,6 +46,9 @@ const MIME = {
 
 const STATIC_MISS_CODES = new Set(['ENOENT', 'EISDIR', 'ENOTDIR'])
 const SECURITY_HEADERS = { 'x-content-type-options': 'nosniff' }
+const IMMUTABLE_ASSET_RE = /^\/assets\/.+-[A-Za-z0-9_-]{8}\.(?:js|mjs|css|woff|woff2|ttf|svg|png|jpe?g|webp|gif|ico|wasm)$/u
+const MAX_STATIC_CACHE_ENTRIES = 160
+const MAX_STATIC_CACHE_BYTES = 24 * 1024 * 1024
 
 /** Resolve DS Bot's built UI directory in dev, asar, or unpacked layouts. */
 export function resolveDistDir(config, { env = process.env, moduleUrl = import.meta.url, exists = existsSync } = {}) {
@@ -84,15 +87,6 @@ export function shouldUseNativeDirectoryPicker({
     if (executable(join(dir, 'zenity')) || executable(join(dir, 'kdialog'))) return true
   }
   return false
-}
-
-function bytesBody(bytes) {
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(bytes)
-      controller.close()
-    },
-  })
 }
 
 function withSep(dir) {
@@ -152,6 +146,36 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
     return realDistRootPromise
   }
 
+  // Bounded in-memory static asset cache keyed by resolved path and validated by
+  // lstat stamp (dev/ino/size/mtimeMs) so repeated loads skip disk reads and SHA-1 hashing
+  // while immediately noticing rebuilt files or replaced symlinks.
+  const staticCache = new Map()
+  let staticCacheBytes = 0
+  let cachedIndex = null
+
+  const touchCache = (key, entry) => {
+    staticCache.delete(key)
+    staticCache.set(key, entry)
+  }
+  const putCache = (key, entry) => {
+    const prev = staticCache.get(key)
+    if (prev) {
+      staticCacheBytes -= prev.body.byteLength
+      staticCache.delete(key)
+    }
+    if (entry.body.byteLength > MAX_STATIC_CACHE_BYTES / 2) return
+    while (staticCache.size >= MAX_STATIC_CACHE_ENTRIES || staticCacheBytes + entry.body.byteLength > MAX_STATIC_CACHE_BYTES) {
+      const oldestKey = staticCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = staticCache.get(oldestKey)
+      staticCacheBytes -= oldest?.body?.byteLength ?? 0
+      staticCache.delete(oldestKey)
+    }
+    staticCache.set(key, entry)
+    staticCacheBytes += entry.body.byteLength
+  }
+  const statStamp = st => `${st.ino}:${st.size}:${st.mtimeMs}:${st.isSymbolicLink() ? 1 : 0}`
+
   return async (request, peer) => {
     if (uiPluginsResource !== null) {
       let rawPathname = ''
@@ -187,34 +211,60 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
     let headers
     try {
       if (isIndex) {
-        body = await readFile(distIndex, 'utf8')
+        const st = checkRealpath ? await lstat(distIndex) : null
+        const stamp = st ? statStamp(st) : 'asar'
+        if (cachedIndex !== null && cachedIndex.stamp === stamp) {
+          body = cachedIndex.body
+        } else {
+          body = await readFile(distIndex, 'utf8')
+          cachedIndex = { stamp, body }
+        }
         headers = { ...SECURITY_HEADERS, 'content-type': HTML_MIME, 'cache-control': 'no-store' }
       } else {
         const target = resolve(distRoot, decodedPath.slice(1))
         if (!target.startsWith(distRootPrefix) || target.toLowerCase() === distIndex.toLowerCase()) {
           return new Response(null, { status: 403, headers: SECURITY_HEADERS })
         }
-        if (checkRealpath) {
-          const realRoot = await getRealDistRoot()
-          if (realRoot === null) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
-          const realTarget = await realpath(target)
-          if (!realTarget.startsWith(withSep(realRoot))) {
-            return new Response(null, { status: 403, headers: SECURITY_HEADERS })
-          }
-        }
-        body = await readFile(target)
-        if (isHtml) {
-          headers = { ...SECURITY_HEADERS, 'content-type': HTML_MIME, 'cache-control': 'no-store' }
-        } else {
-          const etag = `W/"${createHash('sha1').update(body).digest('base64url')}"`
-          const cache = { 'cache-control': 'no-cache', etag }
-          if (etagMatches(request.headers.get('if-none-match'), etag)) {
+        const st = checkRealpath ? await lstat(target) : null
+        if (st && st.isDirectory()) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
+        const stamp = st ? statStamp(st) : 'asar'
+        const cached = !isHtml && (!st || !st.isSymbolicLink()) ? staticCache.get(target) : undefined
+        if (cached && cached.stamp === stamp) {
+          touchCache(target, cached)
+          const cache = { 'cache-control': cached.cacheControl, etag: cached.etag }
+          if (etagMatches(request.headers.get('if-none-match'), cached.etag)) {
             return new Response(null, { status: 304, headers: { ...SECURITY_HEADERS, ...cache } })
           }
-          headers = {
-            ...SECURITY_HEADERS,
-            'content-type': MIME[extname(target).toLowerCase()] ?? 'application/octet-stream',
-            ...cache,
+          body = cached.body
+          headers = { ...SECURITY_HEADERS, 'content-type': cached.contentType, ...cache }
+        } else {
+          if (checkRealpath) {
+            const realRoot = await getRealDistRoot()
+            if (realRoot === null) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
+            const realTarget = await realpath(target)
+            if (!realTarget.startsWith(withSep(realRoot))) {
+              return new Response(null, { status: 403, headers: SECURITY_HEADERS })
+            }
+          }
+          body = await readFile(target)
+          if (isHtml) {
+            headers = { ...SECURITY_HEADERS, 'content-type': HTML_MIME, 'cache-control': 'no-store' }
+          } else {
+            const etag = `W/"${createHash('sha1').update(body).digest('base64url')}"`
+            const cacheControl = IMMUTABLE_ASSET_RE.test(decodedPath) ? 'public, max-age=31536000, immutable' : 'no-cache'
+            const contentType = MIME[extname(target).toLowerCase()] ?? 'application/octet-stream'
+            if (!st || !st.isSymbolicLink()) {
+              putCache(target, { stamp, body, etag, cacheControl, contentType })
+            }
+            const cache = { 'cache-control': cacheControl, etag }
+            if (etagMatches(request.headers.get('if-none-match'), etag)) {
+              return new Response(null, { status: 304, headers: { ...SECURITY_HEADERS, ...cache } })
+            }
+            headers = {
+              ...SECURITY_HEADERS,
+              'content-type': contentType,
+              ...cache,
+            }
           }
         }
       }
@@ -224,7 +274,7 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
     }
 
     if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
-    return new Response(typeof body === 'string' ? body : bytesBody(body), { status: 200, headers })
+    return new Response(body, { status: 200, headers })
   }
 }
 
