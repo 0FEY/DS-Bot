@@ -254,7 +254,7 @@ export function install(rt) {
     }
   }
 
-  async function composeAgent(presetId) {
+  async function composeAgent(presetId, { fallbackSessionId } = {}) {
     const installSelection = await loadInstallModelSelection()
     const presets = service('agentPresets')
     if (presets === undefined) {
@@ -262,7 +262,28 @@ export function install(rt) {
         setup: (agentCtx) => { installSelection(agentCtx) },
       }
     }
-    const resolvedId = (await presets.resolve(presetId)).id
+    const resolve = async id => presets.resolve(id)
+    const fallback = async (reason, originalError) => {
+      const fallbackId = fallbackSessionId === undefined
+        ? undefined
+        : await rt.resolveOwnedPreset?.(fallbackSessionId, presetId, { reason })
+      if (fallbackId === undefined || fallbackId === presetId) {
+        if (originalError !== undefined) throw originalError
+        return undefined
+      }
+      return resolve(fallbackId)
+    }
+    let resolved
+    try {
+      resolved = await resolve(presetId)
+    } catch (error) {
+      if (error?.code !== 'agent-preset/not-found') throw error
+      resolved = await fallback('it is not available in this DeepSeek Harness', error)
+    }
+    if (resolved?.broken !== undefined) {
+      resolved = await fallback(resolved.broken) ?? resolved
+    }
+    const resolvedId = resolved.id
     return {
       agentPreset: resolvedId,
       setup: async (agentCtx) => {
@@ -492,7 +513,7 @@ export function install(rt) {
         throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
       }
       const presetId = observation.projections?.values?.agentPreset ?? undefined
-      const composition = await composeAgent(presetId)
+      const composition = await composeAgent(presetId, { fallbackSessionId: sessionId })
       assertActiveContext()
       const published = service('sessions')?.get?.(sessionId)
       if (published?.header?.origin === 'subagent') {
@@ -706,7 +727,7 @@ export function install(rt) {
       const seed = buildForkSeed(source.events, boundary)
       const workspace = await forkWorkspace(source.header)
       assertActiveContext()
-      const composition = await composeAgent(source.projections?.values?.agentPreset ?? undefined)
+      const composition = await composeAgent(source.projections?.values?.agentPreset ?? undefined, { fallbackSessionId: fromSessionId })
       assertActiveContext()
       const agents = ownerAgents()
       const childId = `session-${randomUUID()}`
@@ -723,6 +744,16 @@ export function install(rt) {
         setup: composition.setup,
       }))
       try {
+        // The inherited prefix replays every `agent-preset/selected` the source logged
+        // over the child header, so a composition that fell back past the source's dead
+        // pick would project right back onto it: after an idle unload the fork could no
+        // longer reopen (only owning team Sessions resolve past a dead preset). Record
+        // the mounted composition as the child's own selection event — DSH's existing
+        // preset-selection mechanism — whenever the replayed projection disagrees.
+        if (composition.agentPreset !== undefined
+          && service('agentPresets')?.presetForSession?.(handle.agent.session) !== composition.agentPreset) {
+          handle.agent.session.append?.('agent-preset/selected', { agentPreset: composition.agentPreset })
+        }
         await service('sessions')?.flush?.(handle.agent.session)
       } catch (error) {
         await handle.dispose().catch(() => {})
