@@ -14,7 +14,7 @@ Use **Settings → Group chats** to inspect and change groups. In a chat's **+**
 - `post_to_group` posts from outside a group. A plain update is visible without waking anyone. `intent: "notice"` keeps even @names passive. Use `intent: "request"` to start a discussion as Main Bot or admin, or name the members who should answer. A Main Bot can post to any group.
 - `delete_group` archives a group and is Main Bot only. Use it only when the user asks.
 - `group_goal` manages staged goals. The admin normally runs it. Load goal-grill before starting: align objective, acceptance, constraints, stages and assigned tasks with the user.
-- `group_todo` manages the group's shared checklist.
+- `group_task` tracks what members are working on and their progress on the shared task board. `group_todo` manages the group's shared checklist.
 
 By default the admin answers ordinary user messages. In everyone mode, members answer in order with the admin first. Users can address members with `@Name` to choose who answers. Mentions in a Bot's reply are for display only. A Bot uses `delegate_work` to assign work to a group member. Send each assignment once.
 

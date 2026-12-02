@@ -348,6 +348,17 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(wakingDecision.messages[0].source.coordNoteSeq, 2)
     assert.equal(rt.coordDb.listInbox(work.workId, { unreadOnly: true }).length, 2)
 
+    // The saved generation takes effect even before old notes are acknowledged.
+    rt.state.bots.botA.foregroundNoteGeneration = 'clean-part'
+    await rt.dispatchNote(work.workId, 'New note', { idempotencyKey: 'new-note' })
+    const afterRecovery = await ctx.runHook('agent/pre-step', {
+      agent,
+      step: 1,
+      messages: [{ source: { kind: 'user' } }],
+    }, async () => ({ kind: 'enter', messages: [{ source: { kind: 'user' } }] }))
+    assert.deepEqual(afterRecovery.messages[0].content, [{ type: 'text', text: 'New note' }])
+    assert.equal(afterRecovery.messages.length, 2)
+
     // Acking note seq 2 via `turn/user-message` must mark ONLY seq 2 read, leaving seq 1 unread!
     rt.notifyTurnLifecycle({
       type: 'turn/user-message',
@@ -356,9 +367,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       source: wakingDecision.messages[0].source,
     })
     const remaining = rt.coordDb.listInbox(work.workId, { unreadOnly: true })
-    assert.equal(remaining.length, 1)
-    assert.equal(remaining[0].seq, 1)
-    assert.equal(remaining[0].kind, 'request')
+    assert.deepEqual(remaining.map(row => [row.seq, row.kind]), [[1, 'request'], [3, 'note']])
     ctx.dispose()
   })
 
@@ -382,6 +391,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     installDelivery(rt)
 
     const { work } = rt.coordDb.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-fg-2' })
+    rt.state.bots.botA.foregroundNoteGeneration = 'clean-part'
     const res = await rt.dispatchNote(work.workId, 'Native zero-wake note', { idempotencyKey: 'note-1' })
     assert.equal(res.delivered, true)
     assert.equal(res.queuedInDb, true)

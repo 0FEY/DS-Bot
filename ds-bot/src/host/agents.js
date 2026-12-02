@@ -42,7 +42,7 @@ export function install(rt) {
     const preset = typeof agentPreset === 'string' && agentPreset.trim() !== '' && agentPreset.trim().length <= 128
       ? agentPreset.trim()
       : undefined
-    const { sessionId } = await ctx.sessionController.create({
+    const { sessionId } = await (rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController))({
       workspaceId: target,
       ...(preset ? { agentPreset: preset } : {}),
     })
@@ -58,7 +58,17 @@ export function install(rt) {
     writeCheck()
     const agent = record(agentId)
     if (agent.sessions.includes(sessionId)) return sessionId
-    await rt.resolveAgent(sessionId)
+    if (rt.readSessionHeader !== undefined && (ctx.get?.('sessionPersistence') !== undefined || ctx.get?.('sessionQuery') !== undefined)) {
+      const header = await rt.readSessionHeader(sessionId)
+      if (header?.id !== sessionId || header?.cwd === undefined) {
+        throw Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' })
+      }
+      if (header.origin === 'subagent') {
+        throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
+      }
+    } else {
+      await rt.resolveAgent(sessionId)
+    }
     const owned = rt.selfOf(sessionId) !== undefined || rt.botOf(sessionId) !== undefined
       || rt.roomOf(sessionId) !== undefined || agentOf(sessionId) !== undefined
     if (owned) throw new Error('Session already belongs to the team')
@@ -150,8 +160,10 @@ export function install(rt) {
     if (!agent.sessions.includes(sessionId)) throw new Error('Session does not belong to the DSH Agent')
     const clean = String(title ?? '').trim()
     if (clean === '') throw new Error('A session needs a title')
-    const agent_ = await rt.resolveAgent(sessionId)
-    await ctx.sessionTitle.rename(agent_.session, clean.slice(0, AGENT_SESSION_TITLE_MAX))
+    await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
+      const agent_ = await rt.resolveAgent(sessionId)
+      await ctx.sessionTitle.rename(agent_.session, clean.slice(0, AGENT_SESSION_TITLE_MAX))
+    })
   }
 
   async function removeAgent(agentId) {

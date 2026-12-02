@@ -1175,7 +1175,7 @@ export function install(rt) {
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
       for (const sessionId of nonTaskRunning) {
-        const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+        const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
         agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
       }
       if (places.length === 0 && openWorks.length > 0) {
@@ -2009,6 +2009,11 @@ export function install(rt) {
       try { dispose() } catch (error) { rt.warn('ds-bot: a scoped tool of %s was not removed: %s', id, error) }
     }
   }
+  const isAgentInactive = (agent) => agent === undefined
+    || agent.ctx?.fiber?.uid === null
+    || agent.ctx?.fiber?.disposed === true
+    || (agent.session?.id !== undefined && rt.isSessionDisposing?.(agent.session.id) === true)
+
   const syncScopedSession = (id) => {
     if (id === undefined) return
     const held = scoped.get(id)
@@ -2018,13 +2023,19 @@ export function install(rt) {
     for (const id of scoped.keys()) {
       if (!rt.isBotSession(id) && rt.roomOf(id) === undefined) unscope(id)
     }
+    const agents = ctx.get?.('agents')
     const seen = new Set()
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
+    for (const agent of agents?.list?.() ?? []) {
       if (agent?.session?.id !== undefined) seen.add(agent.session.id)
       hideBotUnusedTools(agent)
     }
-    for (const [id, held] of scoped) {
-      if (!seen.has(id) && held.agent !== undefined) hideBotUnusedTools(held.agent)
+    for (const [id, held] of Array.from(scoped.entries())) {
+      if (seen.has(id) || held.agent === undefined) continue
+      if (isAgentInactive(held.agent)) {
+        unscope(id)
+        continue
+      }
+      hideBotUnusedTools(held.agent)
     }
   }
   ctx.effect(() => () => { for (const id of scoped.keys()) unscope(id) }, 'ds-bot: scoped team tools')
@@ -2042,7 +2053,7 @@ export function install(rt) {
 
   const registerless = new WeakSet()
   const shareBotTools = (agent) => {
-    if (agent === undefined) return
+    if (isAgentInactive(agent)) return
     const id = agent.session?.id
     const owns = rt.isBotSession(id)
     const relayOnly = !owns && rt.roomOf(id) !== undefined
@@ -2567,13 +2578,17 @@ export function install(rt) {
   }
 
   const hideBotUnusedTools = (agent) => {
+    const id = agent?.session?.id
+    if (isAgentInactive(agent)) {
+      if (id !== undefined && scoped.get(id)?.agent === agent) unscope(id)
+      return
+    }
     try {
       rt.scopeCodeMode?.(agent)
     } catch (error) {
-      rt.warn?.('ds-bot: scoping code-mode for %s failed: %s', agent?.session?.id, error)
+      rt.warn?.('ds-bot: scoping code-mode for %s failed: %s', id, error)
     }
     shareBotTools(agent)
-    const id = agent?.session?.id
     const shadows = rt.shadowShells?.(agent) ?? []
     if (shadows.length > 0) {
       const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
@@ -2779,8 +2794,9 @@ export function install(rt) {
     setTimeout(() => void blockGoal(id), 0)
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
-    const id = agent?.id
+    const id = agent?.id ?? agent?.session?.id
     if (id === undefined) return
+    if (scoped.get(id)?.agent === agent) unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
@@ -2800,7 +2816,7 @@ export function install(rt) {
       const self = rt.selfOf(exec.agent?.id)
       const bot = rt.botOf(self)
       if (!bot) return 'Only Bots on the team can use list_capabilities.'
-      const items = Object.values(state.capabilities?.items ?? {})
+      const items = rt.capabilityLibraryView()
       if (items.length === 0) return 'No shared capabilities are saved yet.'
       const statuses = rt.capabilityStatusesView()[bot.id] ?? {}
       const lines = items.map((item) => {
@@ -2808,8 +2824,9 @@ export function install(rt) {
           : item.kind === 'mcp' && item.transport === 'stdio' ? `; ${item.approved ? 'allowed' : 'needs user approval'}` : ''
         const itemStatus = statuses[item.name]
         const st = itemStatus ? ` (${itemStatus.state}${itemStatus.error ? `: ${itemStatus.error}` : ''})` : ''
-        const status = bot.capabilities?.includes(item.name) ? `; attached to you${st}` : ''
-        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${status}`
+        const status = bot.capabilities?.includes(item.name) ? `; attached to you${st}` : bot.packs?.includes(item.name) ? '; in your catalog' : ''
+        const builtin = item.builtin ? '; built in, catalog only' : ''
+        return `- ${item.name} (${item.kind})${item.description ? ` — ${item.description}` : ''}${extra}${builtin}${status}`
       })
       return ['Shared capabilities:', ...lines].join('\n')
     },

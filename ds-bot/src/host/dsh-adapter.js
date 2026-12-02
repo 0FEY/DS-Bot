@@ -532,6 +532,9 @@ export function install(rt) {
     }
   }
 
+  const foregroundNoteGeneration = work => work?.kind === 'foreground' ? rt.botOf?.(work.botId)?.foregroundNoteGeneration : undefined
+  const currentNote = (work, note) => work?.kind !== 'foreground' || note?.payload?.foregroundGeneration === foregroundNoteGeneration(work)
+
   // D1 fallback + D4 fallback pre-step hook (never marks SQLite notes read in pre-step; waits for user/message).
   ctx.on('agent/pre-step', async ({ agent, step, messages, signal }, next) => {
     const id = agent?.id ?? agent?.session?.id
@@ -561,8 +564,8 @@ export function install(rt) {
     if (noteWorks.length === 0) return decision
     const unreadNotes = []
     for (const w of noteWorks) {
-      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true })) {
-        if (m.kind === 'note') unreadNotes.push({ workId: w.workId, note: m })
+      for (const m of coordDb.listInbox(w.workId, { unreadOnly: true, noteGeneration: foregroundNoteGeneration(w) })) {
+        if (m.kind === 'note' && currentNote(w, m)) unreadNotes.push({ workId: w.workId, note: m })
       }
     }
     if (unreadNotes.length === 0) return decision
@@ -605,36 +608,38 @@ export function install(rt) {
     const idempotencyKey = opts.idempotencyKey ?? opts.dedupKey ?? msgSpec?.source?.idempotencyKey ?? msgSpec?.source?.exchangeId ?? `note_${randomUUID()}`
     let workId = opts.workId
     let sessionId = opts.sessionId
+    let work = workId && coordDb && !coordDb.isClosed() ? coordDb.getWork(workId) : undefined
     if (!workId && coordDb && !coordDb.isClosed()) {
       if (typeof target === 'string' && target !== '') {
         const byId = coordDb.getWork(target)
         const byAddr = byId ?? coordDb.getWorkByLogicalAddress(target)
         const bySess = byAddr ?? coordDb.getWorkBySessionId(target)
-        workId = bySess?.workId
-        sessionId ??= bySess?.sessionId
+        work = bySess
+        workId = work?.workId
         if (!workId && !coordDb.readonly) {
           const fgBotId = target.startsWith('fg:') ? target.slice(3)
             : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : undefined)
           const fgBot = fgBotId ? rt.botOf?.(fgBotId) : undefined
           if (fgBot !== undefined) {
-            const ensured = coordDb.ensureForegroundWork({
+            work = coordDb.ensureForegroundWork({
               botId: fgBot.id,
               sessionId: sessionId ?? rt.chatOf?.(fgBot.id) ?? fgBot.sessionId ?? null,
               privacyScoped: fgBot.private === true,
               visibility: fgBot.private === true ? 'private' : 'private',
             }).work
-            workId = ensured.workId
-            sessionId ??= ensured.sessionId
+            workId = work.workId
           }
         }
       }
     }
+    const generation = foregroundNoteGeneration(work)
+    sessionId ??= (generation !== undefined ? rt.chatOf?.(work.botId) : undefined) ?? (opts.workId ? undefined : work?.sessionId)
     if (!sessionId && typeof target === 'string') {
       sessionId = rt.resolveLogicalSession?.(target) ?? target
     }
 
     let queuedInDb = false
-    let noteSeq
+    let note
     if (workId && coordDb && !coordDb.readonly && !coordDb.isClosed()) {
       const renderedText = typeof msgSpec === 'string'
         ? msgSpec
@@ -646,18 +651,18 @@ export function install(rt) {
         senderAddress: opts.senderAddress,
         senderBotId: opts.senderBotId,
         bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
-        payload: { ...(opts.payload ?? {}), renderedText },
+        payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
         dshIdempotencyKey: idempotencyKey,
         wake: false,
       })
-      noteSeq = recv?.message?.seq
+      note = recv?.message
       queuedInDb = true
     }
 
     if (sessionId) {
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
       const agent = liveAgent ?? (dshCapabilities().zeroWakeNote ? await rt.resolveAgent?.(sessionId).catch(() => undefined) : undefined)
-      if (agent && typeof agent.appendNote === 'function') {
+      if (agent && typeof agent.appendNote === 'function' && (note === undefined || currentNote(work, note))) {
         const baseMsg = typeof msgSpec === 'string'
           ? createUserMessage({
               content: [{ type: 'text', text: msgSpec }],
@@ -675,7 +680,7 @@ export function install(rt) {
             ...(baseMsg?.source ?? { kind: SOURCE_KIND, form: 'relay', role: 'note', silent: true }),
             idempotencyKey,
             ...(workId ? { coordWorkId: workId } : {}),
-            ...(Number.isInteger(noteSeq) ? { coordNoteSeq: noteSeq } : {}),
+            ...(Number.isInteger(note?.seq) ? { coordNoteSeq: note.seq } : {}),
           },
         }
         agent.appendNote(userMessage, { idempotencyKey })
@@ -1409,6 +1414,7 @@ export function install(rt) {
 
       if (notes.length > 0 && caps.zeroWakeNote && typeof agent.appendNote === 'function') {
         for (const note of notes) {
+          if (!currentNote(work, note)) continue
           const text = note.payload?.renderedText ?? note.bodyPreview ?? ''
           if (text === '') continue
           const noteKey = note.dshIdempotencyKey ?? note.dedupKey ?? `coord-note:${work.workId}:${note.seq}`
@@ -2652,6 +2658,19 @@ export function install(rt) {
     } catch { /* best-effort */ }
   }
 
+  function retireForegroundNotes(botId, freshId) {
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (!coordDb || coordDb.readonly || coordDb.isClosed()) return
+    const work = coordDb.getForegroundWork(botId)
+    if (work === undefined) return
+    coordDb.transaction(() => {
+      for (const note of coordDb.listInbox(work.workId, { unreadOnly: true, limit: Infinity })) {
+        if (note.kind === 'note' && !currentNote(work, note)) coordDb.ackInboxSeq(work.workId, note.seq)
+      }
+      coordDb.rebindSession(work.workId, freshId)
+    })
+  }
+
   Object.assign(rt, {
     dshCapabilities,
     kickScheduler,
@@ -2664,6 +2683,7 @@ export function install(rt) {
     },
     dispatchNote,
     moveSilentNotes,
+    retireForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,
     registerPromptGate,
@@ -2678,6 +2698,10 @@ export function install(rt) {
       const claim = activeClaims.get(sid)
       if (claim === undefined || claim.workId !== workId) return false
       return claimToken === undefined || claim.claimToken === claimToken
+    },
+    hasActiveSessionClaim(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return false
+      return pruneStaleActiveClaim(sessionId) !== undefined
     },
     adoptActiveDelivery,
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
