@@ -78,7 +78,14 @@ const react = {
   },
   useRef: initial => slot(() => ({ current: initial === null ? field : initial })),
   useEffect: effect, useLayoutEffect: effect,
-  useMemo: make => make(),
+  useMemo: (make, deps) => {
+    const cell = slot(() => ({}))
+    if (!cell.deps || !deps || deps.some((value, index) => !Object.is(value, cell.deps[index]))) {
+      cell.deps = deps
+      cell.value = make()
+    }
+    return cell.value
+  },
   useCallback: fn => fn,
   useId: () => slot(() => ({ id: 'card-id' })).id,
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
@@ -251,6 +258,8 @@ const view = (prefs, ready = true, question, { ui = {} } = {}) => {
 
 test('with Enter sending on, a plain Enter sends the draft and clears it', async () => {
   const { sent, tree } = view({ enterToSend: true })
+  assert.equal(all(tree(), node => node.props?.role === 'tablist').length, 0)
+  assert.equal(new URL(sse.get('b1').url, 'http://localhost').searchParams.has('stats'), false)
   const event = enter()
   textarea(tree()).props.onKeyDown(event)
   await tick()
@@ -956,6 +965,21 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
   }
 
   const view = mount({ sessionId: 'agent-s1', team })
+  const calls = []
+  sandbox.__testCall = async (endpoint, payload) => {
+    calls.push([endpoint, plain(payload)])
+    if (endpoint === 'session-subagents') return { sessionId: 'agent-s1', descendants: [
+      { id: 'child', parentId: 'agent-s1', depth: 1, title: 'Inspect', mode: 'continuable', status: 'running', transcriptAvailable: true },
+      { id: 'nested', parentId: 'child', depth: 2, title: 'Check', mode: 'one-shot', status: 'inactive', transcriptAvailable: true },
+      { id: 'external', parentId: 'agent-s1', depth: 1, external: true, transcriptAvailable: false },
+    ] }
+    if (endpoint === 'session-trace') {
+      const step = { turn: 1, step: 1 }
+      return { sessionId: 'agent-s1', steps: [step], nextBeforeSeq: payload.beforeSeq ? null : 16, selected: step,
+        prompt: { omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
+    }
+    return defaultCall()
+  }
   try {
     let tree = view.render()
     await tick()
@@ -995,8 +1019,43 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.equal(menuItems.length, 3, 'DSH Agent + menu offers Add files, Files, and Terminal')
     menuItems[2].props.onClick()
     assert.equal(openedTerminals.length, 1)
+
+    assert.equal(new URL(sse.get('agent-s1').url, 'http://localhost').searchParams.get('stats'), '1')
+    assert.equal(calls.some(([endpoint]) => endpoint === 'session-trace'), false, 'trace is loaded on demand')
+    sse.get('agent-s1').push('classic-stats', { kind: 'snapshot', sessionId: 'agent-s1', asOfSeq: 4,
+      values: { tokenUsage: { outputTokens: 12 }, contextPressure: { percent: 32 } } })
+    sse.get('agent-s1').push('classic-stats', { kind: 'delta', sessionId: 'agent-s1', asOfSeq: 5,
+      values: { tokenUsage: { outputTokens: 25 } } })
+    await tick()
+    tree = view.render()
+    const stats = all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats')[0]
+    assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '25'))
+    assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '32%'))
+    assert.doesNotMatch(JSON.stringify(stats), /cost|currency/i)
+
+    all(tree, n => n.props.role === 'tab' && n.props.children[0] === 'Prompt trace')[0].props.onClick()
+    view.render()
+    await tick()
+    tree = view.render()
+    assert.ok(all(tree, n => n.type === 'pre' && n.props.children[0] === 'Recorded prompt text').length)
+    assert.ok(all(tree, n => n.type === 'p' && /omitted/.test(n.props.children[0])).length)
+    all(tree, n => n.type === 'button' && n.props.children[0] === 'Older steps')[0].props.onClick()
+    view.render()
+    await tick()
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1', beforeSeq: 16 }])
+    tree = view.render()
+    assert.equal(all(tree, n => n.type === 'option' && n.props.value === 'external')[0].props.disabled, true)
+    const bar = all(tree, n => n.props.className === 'dsb-classic-session-bar')[0]
+    all(bar, n => n.type === 'select')[0].props.onChange({ target: { value: 'nested' } })
+    tree = view.render()
+    const follow = new URL(sse.get('nested').url, 'http://localhost').searchParams
+    assert.equal(follow.get('parent'), 'child')
+    assert.equal(follow.get('mode'), 'one-shot')
+    assert.equal(follow.has('stats'), false)
+    assert.equal(all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats').length, 0)
   } finally {
     view.unmount()
+    sandbox.__testCall = defaultCall
   }
 })
 
