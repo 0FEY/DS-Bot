@@ -575,6 +575,18 @@ export function createRunCoordinator(rt, auth) {
   const awaitsGroupSecretReply = ({ run }) => run.target.kind === 'group'
     && run.pendingAction?.kind === 'secret'
     && rt.groupOwners.get(run.pendingAction.sessionId)?.roomId === run.target.id
+  const pendingGroupSecrets = function* (roomId) {
+    for (const [sessionId, owner] of rt.groupOwners) {
+      if (owner.roomId !== roomId) continue
+      const requests = rt.own(state.secretRequests, owner.botId)
+      if (!Array.isArray(requests)) continue
+      for (const request of requests) {
+        if (request?.status === 'pending' && request.roomId === roomId && request.sessionId === sessionId) {
+          yield { request, botId: owner.botId, sessionId }
+        }
+      }
+    }
+  }
 
   // Reactive active-tracker helpers (no duplicate bySession/byRoom/byTaskId index maps).
   const activeGroupTrackers = (roomId) => {
@@ -807,51 +819,45 @@ export function createRunCoordinator(rt, auth) {
     }
 
     // 4. Secret request cards (never answerable via API; supports both array-by-botId and object-by-sessionId shapes)
-    for (const sid of sessionIds) {
-      const raw = rt.own(state.secretRequests, sid)
-      if (raw !== undefined) {
-        const s = Array.isArray(raw) ? raw.find(item => item?.status === 'pending') : raw
-        if (s !== undefined) {
+    if (roomId !== undefined) {
+      for (const { request, botId, sessionId } of pendingGroupSecrets(roomId)) {
+        if (tracker.priorGroupSecretIds?.has(request.id)) continue
+        return {
+          kind: 'secret',
+          actionId: request.id,
+          botId,
+          sessionId,
+          summary: 'Waiting for the user to answer a private request.',
+          canRespondViaApi: false,
+        }
+      }
+    } else {
+      for (const sid of sessionIds) {
+        const raw = rt.own(state.secretRequests, sid)
+        if (raw === undefined) continue
+        const s = Array.isArray(raw) ? raw.find(item => item?.status === 'pending' && item.roomId === undefined) : raw
+        if (s !== undefined && s.roomId === undefined) {
           return {
             kind: 'secret',
             actionId: String(s.id ?? s.name ?? sid),
             botId: botId ?? rt.chatOwners.get(sid) ?? null,
             sessionId: sid,
-            summary: s.roomId === undefined ? `Bot requested secret "${s.name ?? ''}" — complete on computer or phone` : 'Waiting for the user to answer a private request.',
+            summary: `Bot requested secret "${s.name ?? ''}" — complete on computer or phone`,
             canRespondViaApi: false,
           }
         }
       }
-    }
-    if (roomId !== undefined) {
-      for (const [sid, owner] of rt.groupOwners) {
-        if (owner.roomId !== roomId) continue
-        const requests = rt.own(state.secretRequests, owner.botId)
-        const secret = Array.isArray(requests) && requests.find(item =>
-          item?.status === 'pending' && item.roomId === roomId && item.sessionId === sid)
-        if (secret) {
-          return {
-            kind: 'secret',
-            actionId: secret.id,
-            botId: owner.botId,
-            sessionId: sid,
-            summary: 'Waiting for the user to answer a private request.',
-            canRespondViaApi: false,
-          }
-        }
-      }
-    } else if (botId !== undefined) {
       const byBot = rt.own(state.secretRequests, botId)
       const pendingSecret = Array.isArray(byBot)
-        ? byBot.find(item => item?.status === 'pending' && (item.sessionId === undefined || sessionIds.includes(item.sessionId)))
+        ? byBot.find(item => item?.status === 'pending' && item.roomId === undefined && (item.sessionId === undefined || sessionIds.includes(item.sessionId)))
         : (byBot && typeof byBot === 'object' ? byBot : undefined)
-      if (pendingSecret !== undefined) {
+      if (pendingSecret !== undefined && pendingSecret.roomId === undefined) {
         return {
           kind: 'secret',
           actionId: String(pendingSecret.id ?? pendingSecret.name ?? botId),
           botId,
           sessionId: pendingSecret.sessionId ?? run.sessionId,
-          summary: pendingSecret.roomId === undefined ? `Bot requested secret "${pendingSecret.name ?? ''}" — complete on computer or phone` : 'Waiting for the user to answer a private request.',
+          summary: `Bot requested secret "${pendingSecret.name ?? ''}" — complete on computer or phone`,
           canRespondViaApi: false,
         }
       }
@@ -884,12 +890,13 @@ export function createRunCoordinator(rt, auth) {
             }
           }
           if (wait.kind === 'secret') {
+            if (roomId !== undefined || meta.roomId !== undefined) continue
             return {
               kind: 'secret',
               actionId: String(meta.requestId ?? wait.targetId),
               botId: meta.botId ?? botId ?? null,
               sessionId: meta.sessionId ?? run.sessionId,
-              summary: meta.roomId === undefined ? `Bot requested secret "${meta.name ?? ''}" — complete on computer or phone` : 'Waiting for the user to answer a private request.',
+              summary: `Bot requested secret "${meta.name ?? ''}" — complete on computer or phone`,
               canRespondViaApi: false,
             }
           }
@@ -934,7 +941,7 @@ export function createRunCoordinator(rt, auth) {
     run.usage.calls += 1
   }
 
-  function isRoomSettled(roomId) {
+  function isRoomSettled(roomId, priorSecretIds) {
     if (rt.roomActive?.(roomId) === true) return false
     const working = rt.roomWorkView?.()[roomId] ?? []
     if (working.length > 0) return false
@@ -947,7 +954,13 @@ export function createRunCoordinator(rt, auth) {
       try {
         const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: 50 })
           .filter(w => w.apiRunId === null && w.originKind !== 'request_dedup' && w.status !== 'idle')
-        if (activeRoomWorks.length > 0) return false
+        for (const work of activeRoomWorks) {
+          if (work.status !== 'waiting' || !priorSecretIds?.size) return false
+          const waits = db.listWaits({ workId: work.workId, status: 'open', limit: 200 })
+          const required = waits.filter(wait => wait.required)
+          if (waits.length === 200 || required.length === 0
+            || required.some(wait => wait.kind !== 'secret' || !priorSecretIds.has(wait.meta?.requestId))) return false
+        }
       } catch { /* best-effort */ }
     }
     return true
@@ -1012,7 +1025,7 @@ export function createRunCoordinator(rt, auth) {
       }
       if (awaitsGroupSecretReply(tracker)) return
       if (!tracker.roomHeardActivity) return
-      if (isRoomSettled(roomId)) {
+      if (isRoomSettled(roomId, tracker.priorGroupSecretIds)) {
         syncRoomLines(tracker)
         finishRun(tracker, 'completed')
       }
@@ -1137,6 +1150,7 @@ export function createRunCoordinator(rt, auth) {
             tracker.sessions.add(sid)
             const room = rt.roomOf(tracker.run.target.id)
             tracker.lastRoomSeq = Math.max(tracker.lastRoomSeq, Number(room?.seq ?? 0))
+            tracker.priorGroupSecretIds ??= new Set(Array.from(pendingGroupSecrets(tracker.run.target.id), ({ request }) => request.id))
             tracker.run.status = 'running'
             tracker.run.startedAtMs ??= Date.now()
             syncRoomFeedTap()

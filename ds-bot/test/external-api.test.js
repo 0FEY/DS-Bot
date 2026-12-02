@@ -1400,6 +1400,36 @@ for (const withRoomWork of [true, false]) test(`a group API run waiting on a pri
   }
 })
 
+for (const withRoomWork of [true, false]) test(`a new group API run ignores a prior private secret request (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      rt.logRoom(room, { who: 'Analyst', botId: 'b2', text: 'New work completed.' })
+      emitSessionEvent('g_b2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  if (withRoomWork) h.rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+  const tool = h.rt.teamTools.find(entry => entry.name === 'request_secret')
+  await tool.execute({ name: 'EARLIER_REQUEST', purpose: 'Earlier group work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+  const [prior] = h.rt.state.secretRequests.b2
+  assert.equal(h.rt.coordDb.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${prior.id}` }).length, Number(withRoomWork))
+
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'New work unrelated to the key', mentions: ['b2'], wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'completed')
+  assert.equal(run.output.text, 'Analyst: New work completed.')
+  assert.equal(prior.status, 'pending')
+})
+
 test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {
   const deliverablePath = join(tmpdir(), `dsb-deliv-${Date.now()}.txt`)
   writeFileSync(deliverablePath, 'Quarterly report content')
