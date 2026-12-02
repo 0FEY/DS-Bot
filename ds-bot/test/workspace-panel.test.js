@@ -1836,8 +1836,8 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
   writeFileSync(join(extraDir, 'docs', 'guide.md'), '# Project B Guide\n')
   writeFileSync(join(outsideDir, 'secret.txt'), 'nope')
 
-  const realPrimary = realpathSync(primaryDir)
-  const realExtra = realpathSync(extraDir)
+  const realPrimary = realpathSync.native(primaryDir)
+  const realExtra = realpathSync.native(extraDir)
   const ipc = new EventEmitter()
   const replies = []
   ipc.send = (msg) => { replies.push(msg) }
