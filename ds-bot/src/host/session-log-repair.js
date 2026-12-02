@@ -1529,13 +1529,14 @@ function applyRehomeLateToolResults(events) {
       }
       continue
     }
-    if (ev.type === 'tool/result' && ev.surfaceOp === 'append') {
+    if (ev.type === 'tool/result' && (ev.surfaceOp === 'append' || turn === null)) {
       const msg = isPlainObject(data.message) ? data.message : undefined
       const callId = typeof msg?.toolCallId === 'string' && msg.toolCallId.length > 0 ? msg.toolCallId : undefined
       const sourceCallId = isPlainObject(msg?.source) && typeof msg.source.callId === 'string' && msg.source.callId.length > 0
         ? msg.source.callId
         : undefined
-      const matchesStep = turn !== null && step !== null && data.turn === turn && data.step === step
+      const isReplace = ev.surfaceOp !== 'append'
+      const matchesStep = !isReplace && turn !== null && step !== null && data.turn === turn && data.step === step
       if (matchesStep && callId !== undefined && pendingTools.has(callId)) {
         const resolved = pendingTools.get(callId)
         pendingTools.delete(callId)
@@ -1553,6 +1554,9 @@ function applyRehomeLateToolResults(events) {
           index: i,
           event: ev,
           segmentId,
+          isReplace,
+          replaceStartSeq: isPlainObject(ev.surfaceOp) ? ev.surfaceOp.startSeq : undefined,
+          replaceEndSeq: isPlainObject(ev.surfaceOp) ? ev.surfaceOp.endSeq : undefined,
           callId,
           sourceCallId,
           turn: data.turn,
@@ -1577,7 +1581,12 @@ function applyRehomeLateToolResults(events) {
       const matchesCallId = (late.callId !== undefined && closed.callId === late.callId)
         || (late.sourceCallId !== undefined && closed.callId === late.sourceCallId)
       const matchesCallSeq = closed.callSeq !== undefined && late.sourceEventSeqs.includes(closed.callSeq)
-      if (matchesCallId || (closed.isInterruptedSynthetic && matchesCallSeq)) {
+      const matchesReplaceResult = late.isReplace && (
+        late.sourceEventSeqs.includes(closed.resultSeq)
+        || (isNonNegSafeInt(late.replaceStartSeq) && isNonNegSafeInt(late.replaceEndSeq)
+          && closed.resultSeq >= late.replaceStartSeq && closed.resultSeq <= late.replaceEndSeq)
+      )
+      if (matchesCallId || matchesReplaceResult || (closed.isInterruptedSynthetic && matchesCallSeq)) {
         const detail = closed.isInterruptedSynthetic
           ? `synthetic ${closed.errorCode} at seq ${closed.resultSeq}`
           : `a tool/result at seq ${closed.resultSeq}`
@@ -1592,6 +1601,9 @@ function applyRehomeLateToolResults(events) {
       if (matchesCallId || matchesCallSeq) related.push(u)
     }
     if (related.length === 0) continue
+    if (late.isReplace) {
+      return refuse(`out-of-turn replacement tool/result at seq ${late.event.seq} references unresolved tool call ${related[0].callId}; refusing to drop tool output`)
+    }
     if (related.length > 1) {
       return refuse(`ambiguous late tool/result at seq ${late.event.seq} matches multiple unresolved tool calls (${related.map(u => u.callId).join(', ')})`)
     }

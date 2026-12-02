@@ -2140,4 +2140,44 @@ test('R4 P1-2 late real tool/result after synthetic TOOL_OUTCOME_UNKNOWN or prio
     assert.equal(plan.status, 'unrepairable', 'conflicting late tool/result for a callId that already received a prior tool/result must fail closed')
     assert.equal(plan.repaired, false)
   }
+
+  // Case D (R5 P1): Real tool/result with surfaceOp: 'replace' arriving out-of-turn after TOOL_OUTCOME_UNKNOWN and session/end-seed must NOT be dropped by Class B.
+  {
+    const header = baseHeader('s-unknown-end-seed-then-replace-real')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_replace_after_seed'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_replace_after_seed', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      {
+        seq: 5,
+        type: 'tool/result',
+        time: 1006,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: {
+          turn: 1,
+          step: 1,
+          message: makeUnknownResult(5, 'call_replace_after_seed'),
+          error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' },
+        },
+      },
+      { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+      { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+      { seq: 8, type: 'session/end-seed', time: 1009, data: {} },
+      {
+        seq: 9,
+        type: 'tool/result',
+        time: 1010,
+        surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 },
+        sourceEventSeqs: [5],
+        data: { turn: 1, step: 1, message: makeRealResult('real-replace-after-seed', 'call_replace_after_seed', 'REAL_REPLACE_OUTPUT_AFTER_SEED') },
+      },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'out-of-turn replace tool/result after TOOL_OUTCOME_UNKNOWN + session/end-seed must fail closed instead of being dropped by Class B')
+    assert.equal(plan.repaired, false)
+    assert.match(plan.reason, /TOOL_OUTCOME_UNKNOWN/)
+  }
 })
