@@ -901,6 +901,18 @@ test('group shell results hide key names and values across a completed rotation'
   assert.deepEqual([ordinary.value.stdout === '[secret]', (await running).value.stdout === '[secret]'], [true, true])
 })
 
+test('group vault shell masks short values inside stdout and stderr', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const value = '1749'
+  assert.equal((await bench.call('secret-set', { name: 'PIN_KEY', value })).ok, true)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const result = await execute({ name: 'vault_shell', agent: { id: 'g-b2' } }, async () => ({
+    value: { stdout: `prefix${value}suffix`, stderr: `errorPIN${value}invalid` },
+  }))
+  assert.deepEqual(result.value, { stdout: 'prefix[secret]suffix', stderr: 'errorPIN[secret]invalid' })
+})
+
 test('tool results and model requests lose the values', async (t) => {
   const bench = start()
   t.after(bench.stop)

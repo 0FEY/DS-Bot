@@ -86,10 +86,11 @@ const findNextMatch = (text, [needle, , short], from) => {
 // 32 KiB RegExp atom limit and keeps secret text out of SyntaxError messages.
 export function redactor(entries, { anonymous = false } = {}) {
   const pairs = []
+  const minLength = anonymous ? 1 : MIN_VALUE
   const add = (seen, variant, label, short, priority) => {
-    if (variant.length < MIN_VALUE || seen.has(variant)) return
+    if (variant.length < minLength || seen.has(variant)) return
     seen.add(variant)
-    pairs.push([variant, label, short, priority])
+    pairs.push([variant, label, !anonymous && short, priority])
   }
   const addEncoded = (seen, raw, label, short, priority) => {
     add(seen, raw, label, short, priority)
@@ -100,7 +101,7 @@ export function redactor(entries, { anonymous = false } = {}) {
     if (encoded !== raw && encoded !== escaped) add(seen, encoded, label, short, priority)
   }
   for (const { name, value } of entries) {
-    if (typeof value !== 'string' || value.length < MIN_VALUE) continue
+    if (typeof value !== 'string' || value.length < minLength) continue
     const label = anonymous ? '[secret]' : `[secret:${name}]`
     const multiline = /[\r\n]/.test(value)
     const lf = multiline ? value.replace(/\r\n?/g, '\n') : value
@@ -279,7 +280,7 @@ export function install(rt) {
     return secret.value
   }
   const retireExternalValue = (name, value) => {
-    if (typeof value === 'string' && value.length >= MIN_VALUE) {
+    if (typeof value === 'string' && value.length > 0) {
       retiredExternalRedactions.set(value, name)
     }
   }
@@ -329,13 +330,13 @@ export function install(rt) {
     for (const secret of secrets.values()) {
       if (secret.kind === 'external') hasExternalSecrets = true
       const value = resolvedValueOf(secret)
-      if (typeof value === 'string' && value.length >= MIN_VALUE) {
+      if (typeof value === 'string' && value.length > 0) {
         entries.push({ name: secret.name, value })
       }
     }
     if (writingPreviousPlaintext !== undefined) entries.push(writingPreviousPlaintext)
     for (const [value, name] of retiredExternalRedactions.entries()) {
-      if (typeof value === 'string' && value.length >= MIN_VALUE) {
+      if (typeof value === 'string' && value.length > 0) {
         entries.push({ name, value })
       }
     }
