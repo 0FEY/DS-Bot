@@ -776,8 +776,15 @@ var init_zh = __esm({
       "Agent preset: {preset}": "Agent 预设：{preset}",
       "Default (Standard)": "默认（标准）",
       "Default (DSH default)": "默认（DSH 默认）",
+      "DS Bot default ({name})": "DS Bot 默认（{name}）",
       "The standard agent preset": "标准 Agent 预设",
       "The default for new tasks in DeepSeek Harness.": "DeepSeek Harness 为新任务选择的默认预设。",
+      "Using {name} because Standard is unavailable.": "标准预设不可用，当前改用 {name}。",
+      "Using {name} because Standard is unavailable ({reason}).": "标准预设不可用（{reason}），当前改用 {name}。",
+      "Standard is unavailable; DeepSeek Harness will choose the preset.": "标准预设不可用，将由 DeepSeek Harness 选择预设。",
+      "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "标准预设不可用（{reason}），将由 DeepSeek Harness 选择预设。",
+      "The default agent preset cannot be used for a Bot. Pick another one.": "默认 Agent 预设不能用于 Bot。请换一个。",
+      "Standard is not available in this DeepSeek Harness": "当前 DeepSeek Harness 中没有标准预设",
       "Missing preset": "找不到这个预设",
       "This preset cannot start.": "这个预设无法启动。",
       "This preset cannot start. Pick another one.": "这个预设无法启动。请换一个。",
@@ -3629,8 +3636,15 @@ var init_ja = __esm({
       "Agent preset: {preset}": "Agent プリセット: {preset}",
       "Default (Standard)": "デフォルト（標準）",
       "Default (DSH default)": "デフォルト（DSH の既定値）",
+      "DS Bot default ({name})": "DS Bot デフォルト（{name}）",
       "The standard agent preset": "標準の Agent プリセット",
       "The default for new tasks in DeepSeek Harness.": "DeepSeek Harness の新しいタスク用の既定プリセット。",
+      "Using {name} because Standard is unavailable.": "標準が利用できないため {name} を使用します。",
+      "Using {name} because Standard is unavailable ({reason}).": "標準が利用できないため（{reason}）、{name} を使用します。",
+      "Standard is unavailable; DeepSeek Harness will choose the preset.": "標準が利用できないため、DeepSeek Harness がプリセットを選びます。",
+      "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "標準が利用できないため（{reason}）、DeepSeek Harness がプリセットを選びます。",
+      "The default agent preset cannot be used for a Bot. Pick another one.": "既定の Agent プリセットは Bot に使用できません。別のものを選んでください。",
+      "Standard is not available in this DeepSeek Harness": "この DeepSeek Harness では標準が利用できません",
       "Missing preset": "プリセットが見つかりません",
       "This preset cannot start.": "このプリセットは起動できません。",
       "This preset cannot start. Pick another one.": "このプリセットは起動できません。別のものを選んでください。",
@@ -7585,8 +7599,15 @@ var init_ko = __esm({
       "Agent preset: {preset}": "Agent 프리셋: {preset}",
       "Default (Standard)": "기본값 (표준)",
       "Default (DSH default)": "기본값 (DSH 기본값)",
+      "DS Bot default ({name})": "DS Bot 기본값 ({name})",
       "The standard agent preset": "표준 Agent 프리셋",
       "The default for new tasks in DeepSeek Harness.": "DeepSeek Harness의 새 작업에 사용하는 기본 프리셋입니다.",
+      "Using {name} because Standard is unavailable.": "표준을 사용할 수 없어 {name}을(를) 사용합니다.",
+      "Using {name} because Standard is unavailable ({reason}).": "표준을 사용할 수 없어({reason}) {name}을(를) 사용합니다.",
+      "Standard is unavailable; DeepSeek Harness will choose the preset.": "표준을 사용할 수 없어 DeepSeek Harness가 프리셋을 선택합니다.",
+      "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "표준을 사용할 수 없어({reason}) DeepSeek Harness가 프리셋을 선택합니다.",
+      "The default agent preset cannot be used for a Bot. Pick another one.": "기본 Agent 프리셋은 Bot에 사용할 수 없습니다. 다른 프리셋을 선택하세요.",
+      "Standard is not available in this DeepSeek Harness": "이 DeepSeek Harness에서는 표준을 사용할 수 없습니다",
       "Missing preset": "프리셋을 찾을 수 없음",
       "This preset cannot start.": "이 프리셋을 시작할 수 없습니다.",
       "This preset cannot start. Pick another one.": "이 프리셋을 시작할 수 없습니다. 다른 프리셋을 선택하세요.",
@@ -11586,8 +11607,15 @@ var init_es = __esm({
       "Agent preset: {preset}": "Preajuste de Agent: {preset}",
       "Default (Standard)": "Predeterminado (estándar)",
       "Default (DSH default)": "Predeterminado (de DSH)",
+      "DS Bot default ({name})": "Predeterminado de DS Bot ({name})",
       "The standard agent preset": "El preajuste estándar de Agent",
       "The default for new tasks in DeepSeek Harness.": "El preajuste predeterminado para nuevas tareas en DeepSeek Harness.",
+      "Using {name} because Standard is unavailable.": "Usando {name} porque Estándar no está disponible.",
+      "Using {name} because Standard is unavailable ({reason}).": "Usando {name} porque Estándar no está disponible ({reason}).",
+      "Standard is unavailable; DeepSeek Harness will choose the preset.": "Estándar no está disponible; DeepSeek Harness elegirá el preajuste.",
+      "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "Estándar no está disponible ({reason}); DeepSeek Harness elegirá el preajuste.",
+      "The default agent preset cannot be used for a Bot. Pick another one.": "El preajuste predeterminado de Agent no se puede usar en un Bot. Elige otro.",
+      "Standard is not available in this DeepSeek Harness": "Estándar no está disponible en este DeepSeek Harness",
       "Missing preset": "Preajuste no encontrado",
       "This preset cannot start.": "Este preajuste no puede iniciarse.",
       "This preset cannot start. Pick another one.": "Este preajuste no puede iniciarse. Elige otro.",
@@ -15587,8 +15615,15 @@ var init_fr = __esm({
       "Agent preset: {preset}": "Préréglage Agent : {preset}",
       "Default (Standard)": "Par défaut (standard)",
       "Default (DSH default)": "Par défaut (DSH)",
+      "DS Bot default ({name})": "Par défaut DS Bot ({name})",
       "The standard agent preset": "Le préréglage Agent standard",
       "The default for new tasks in DeepSeek Harness.": "Le préréglage par défaut des nouvelles tâches dans DeepSeek Harness.",
+      "Using {name} because Standard is unavailable.": "Utilisation de {name} car Standard n’est pas disponible.",
+      "Using {name} because Standard is unavailable ({reason}).": "Utilisation de {name} car Standard n’est pas disponible ({reason}).",
+      "Standard is unavailable; DeepSeek Harness will choose the preset.": "Standard n’est pas disponible ; DeepSeek Harness choisira le préréglage.",
+      "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "Standard n’est pas disponible ({reason}) ; DeepSeek Harness choisira le préréglage.",
+      "The default agent preset cannot be used for a Bot. Pick another one.": "Le préréglage Agent par défaut ne peut pas servir pour un Bot. Choisissez-en un autre.",
+      "Standard is not available in this DeepSeek Harness": "Standard n’est pas disponible dans ce DeepSeek Harness",
       "Missing preset": "Préréglage introuvable",
       "This preset cannot start.": "Ce préréglage ne peut pas démarrer.",
       "This preset cannot start. Pick another one.": "Ce préréglage ne peut pas démarrer. Choisissez-en un autre.",
@@ -19543,8 +19578,15 @@ var init_de = __esm({
       "Agent preset: {preset}": "Agent-Voreinstellung: {preset}",
       "Default (Standard)": "Standard (Standardprofil)",
       "Default (DSH default)": "Standard (DSH-Standard)",
+      "DS Bot default ({name})": "DS-Bot-Standard ({name})",
       "The standard agent preset": "Die Standardvoreinstellung für Agents",
       "The default for new tasks in DeepSeek Harness.": "Die Voreinstellung für neue Aufgaben in DeepSeek Harness.",
+      "Using {name} because Standard is unavailable.": "Verwendet {name}, weil Standard nicht verfügbar ist.",
+      "Using {name} because Standard is unavailable ({reason}).": "Verwendet {name}, weil Standard nicht verfügbar ist ({reason}).",
+      "Standard is unavailable; DeepSeek Harness will choose the preset.": "Standard ist nicht verfügbar; DeepSeek Harness wählt die Voreinstellung.",
+      "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "Standard ist nicht verfügbar ({reason}); DeepSeek Harness wählt die Voreinstellung.",
+      "The default agent preset cannot be used for a Bot. Pick another one.": "Die Standard-Agent-Voreinstellung kann für einen Bot nicht verwendet werden. Wähle eine andere.",
+      "Standard is not available in this DeepSeek Harness": "Standard ist in diesem DeepSeek Harness nicht verfügbar",
       "Missing preset": "Voreinstellung nicht gefunden",
       "This preset cannot start.": "Diese Voreinstellung kann nicht starten.",
       "This preset cannot start. Pick another one.": "Diese Voreinstellung kann nicht starten. Wähle eine andere.",
@@ -45445,10 +45487,87 @@ function displayOf(row) {
   };
 }
 var DEFAULT_PRESET = null;
-function defaultPreset(presets) {
-  if (presets === null || presets === void 0) return { name: t("Default"), description: void 0 };
-  const standard = normalizePresets(presets).some((entry) => entry.id === "standard" && entry.broken === void 0);
-  return standard ? { name: t("Default (Standard)"), description: t("The standard agent preset") } : { name: t("Default (DSH default)"), description: t("The default for new tasks in DeepSeek Harness.") };
+function normalizeDefault(value) {
+  if (value === null || value === void 0 || typeof value !== "object") return null;
+  const id = typeof value.id === "string" && value.id !== "" ? value.id : "standard";
+  const name = typeof value.name === "string" && value.name !== "" ? value.name : id;
+  const raw = value.effective;
+  let effective = null;
+  if (raw !== null && raw !== void 0 && typeof raw === "object" && typeof raw.id === "string" && raw.id !== "") {
+    effective = {
+      id: raw.id,
+      name: typeof raw.name === "string" && raw.name !== "" ? raw.name : raw.id,
+      usable: raw.usable === true,
+      problem: typeof raw.problem === "string" && raw.problem !== "" ? raw.problem : void 0
+    };
+  }
+  const fallbackReason = typeof value.fallbackReason === "string" && value.fallbackReason !== "" ? value.fallbackReason : void 0;
+  return { id, name, effective, fallbackReason };
+}
+function resolveDefaultArg(presets, dsBotDefault) {
+  if (dsBotDefault !== void 0) return normalizeDefault(dsBotDefault);
+  if (presets !== null && presets !== void 0 && !Array.isArray(presets) && typeof presets === "object") {
+    return normalizeDefault(presets.dsBotDefault);
+  }
+  return null;
+}
+function defaultLabelName(meta) {
+  if (meta && (meta.id !== "standard" || meta.name !== "Standard")) return meta.name;
+  return t("Standard");
+}
+function effectiveDisplayName(effective, list) {
+  const entry = list.find((row) => row.id === effective.id);
+  if (entry !== void 0) return displayOf(entry).name;
+  if (effective.id === "standard" && effective.name === "Standard") return presetText("presetStandardName") ?? t("Standard");
+  return effective.name;
+}
+function defaultPreset(presets, dsBotDefault) {
+  if (presets === null || presets === void 0) {
+    return { name: t("Default"), description: void 0, fallback: false, error: false };
+  }
+  const list = normalizePresets(presets);
+  const meta = resolveDefaultArg(presets, dsBotDefault);
+  const name = t("DS Bot default ({name})", { name: defaultLabelName(meta) });
+  if (meta !== null) {
+    const { effective, fallbackReason } = meta;
+    if (effective !== null) {
+      if (!effective.usable) {
+        return {
+          name,
+          description: effective.problem ? hostText(effective.problem) : t("The default agent preset cannot be used for a Bot. Pick another one."),
+          fallback: false,
+          error: true
+        };
+      }
+      if (effective.id === meta.id) {
+        return { name, description: t("The standard agent preset"), fallback: false, error: false };
+      }
+      const effectiveName = effectiveDisplayName(effective, list);
+      return {
+        name,
+        description: fallbackReason ? t("Using {name} because Standard is unavailable ({reason}).", { name: effectiveName, reason: hostText(fallbackReason) }) : t("Using {name} because Standard is unavailable.", { name: effectiveName }),
+        fallback: true,
+        error: false
+      };
+    }
+    return {
+      name,
+      description: fallbackReason ? t("Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.", { reason: hostText(fallbackReason) }) : t("Standard is unavailable; DeepSeek Harness will choose the preset."),
+      fallback: true,
+      error: false
+    };
+  }
+  const standard = list.find((entry) => entry.id === "standard");
+  if (standard !== void 0 && standard.broken === void 0) {
+    return { name, description: t("The standard agent preset"), fallback: false, error: false };
+  }
+  const reason = standard?.broken;
+  return {
+    name,
+    description: reason ? t("Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.", { reason: hostText(reason) }) : t("Standard is unavailable; DeepSeek Harness will choose the preset."),
+    fallback: true,
+    error: false
+  };
 }
 var brokenReason = (value) => {
   if (value === void 0 || value === null || value === false) return void 0;
@@ -45464,19 +45583,22 @@ function normalizePresets(value) {
     broken: brokenReason(entry.broken)
   }));
 }
-function presetState(saved, presets) {
+function presetState(saved, presets, dsBotDefault) {
   const id = typeof saved === "string" && saved !== "" ? saved : DEFAULT_PRESET;
-  if (id === DEFAULT_PRESET) return { id: null, name: defaultPreset(presets).name, missing: false, broken: void 0, pending: false };
-  if (presets === null || presets === void 0) return { id, name: id, missing: false, broken: void 0, pending: true };
+  if (id === DEFAULT_PRESET) {
+    const info = defaultPreset(presets, dsBotDefault);
+    return { id: null, name: info.name, description: info.description, missing: false, broken: void 0, pending: false, error: info.error };
+  }
+  if (presets === null || presets === void 0) return { id, name: id, missing: false, broken: void 0, pending: true, error: false };
   const found = normalizePresets(presets).find((entry) => entry.id === id);
-  if (found === void 0) return { id, name: t("Missing preset"), missing: true, broken: void 0, pending: false };
-  return { id, ...displayOf(found), missing: false, broken: found.broken, pending: false };
+  if (found === void 0) return { id, name: t("Missing preset"), missing: true, broken: void 0, pending: false, error: false };
+  return { id, ...displayOf(found), missing: false, broken: found.broken, pending: false, error: false };
 }
-function presetRows(saved, presets) {
+function presetRows(saved, presets, dsBotDefault) {
   const list = normalizePresets(presets);
-  const state = presetState(saved, presets === null || presets === void 0 ? null : list);
-  const fallback = defaultPreset(presets);
-  const rows2 = [{ id: null, name: fallback.name, description: fallback.description, broken: void 0, disabled: false, missing: false }];
+  const state = presetState(saved, presets === null || presets === void 0 ? null : list, dsBotDefault);
+  const fallback = defaultPreset(presets, dsBotDefault);
+  const rows2 = [{ id: null, name: fallback.name, description: fallback.description, broken: void 0, disabled: false, missing: false, error: fallback.error }];
   for (const entry of list) {
     const broken = entry.broken !== void 0;
     const display = displayOf(entry);
@@ -45485,10 +45607,11 @@ function presetRows(saved, presets) {
       ...display,
       description: broken ? entry.broken !== "" ? hostText(entry.broken) : t("This preset cannot start.") : display.description,
       disabled: broken,
-      missing: false
+      missing: false,
+      error: false
     });
   }
-  if (state.missing) rows2.push({ id: state.id, name: t("Missing preset"), description: state.id, broken: void 0, disabled: true, missing: true });
+  if (state.missing) rows2.push({ id: state.id, name: t("Missing preset"), description: state.id, broken: void 0, disabled: true, missing: true, error: false });
   return rows2;
 }
 function presetUpdate(id, saved) {
@@ -45496,13 +45619,13 @@ function presetUpdate(id, saved) {
   const current2 = typeof saved === "string" && saved !== "" ? saved : DEFAULT_PRESET;
   return next === current2 ? void 0 : next;
 }
-function presetHint(bot, presets, error) {
+function presetHint(bot, presets, error, dsBotDefault) {
   if (error) return t("The preset list could not be loaded.");
   if (presets === null || presets === void 0) return t("Loading…");
-  const state = presetState(bot.agentPreset, presets);
+  const state = presetState(bot.agentPreset, presets, dsBotDefault);
   if (state.missing) return t("This preset is not in the profile anymore. Pick another one.");
   if (state.broken !== void 0) return state.broken === "" ? t("This preset cannot start. Pick another one.") : t("This preset cannot start ({reason}). Pick another one.", { reason: hostText(state.broken) });
-  if (state.id === null) return defaultPreset(presets).description;
+  if (state.id === null) return defaultPreset(presets, dsBotDefault).description;
   return t("Applies from the next conversation segment.");
 }
 function createReader(ask) {
@@ -45511,9 +45634,10 @@ function createReader(ask) {
     const current2 = ++ticket;
     let answer;
     try {
-      answer = { presets: normalizePresets(await ask()), error: "" };
+      const raw = await ask();
+      answer = { presets: normalizePresets(raw), dsBotDefault: normalizeDefault(raw?.dsBotDefault), error: "" };
     } catch (failure) {
-      answer = { presets: null, error: failure?.message ?? String(failure) };
+      answer = { presets: null, dsBotDefault: null, error: failure?.message ?? String(failure) };
     }
     return current2 === ticket ? answer : void 0;
   };
@@ -45523,7 +45647,7 @@ function createReader(ask) {
 var import_react26 = require("react");
 var import_react_dom3 = require("react-dom");
 function useAgentPresets(actions) {
-  const [state, setState] = (0, import_react26.useState)({ presets: null, error: "" });
+  const [state, setState] = (0, import_react26.useState)({ presets: null, dsBotDefault: null, error: "" });
   const ask = actions?.presets;
   const live = (0, import_react26.useRef)(true);
   const reader = (0, import_react26.useMemo)(() => typeof ask === "function" ? createReader(ask) : void 0, [ask]);
@@ -45557,6 +45681,7 @@ function presetRow(row, current2, pick2) {
       disabled: row.disabled,
       "data-broken": row.broken !== void 0 || void 0,
       "data-missing": row.missing || void 0,
+      "data-error": row.error || void 0,
       title: row.description ?? void 0,
       onClick: () => pick2(row.id)
     },
@@ -45569,10 +45694,10 @@ function presetRow(row, current2, pick2) {
     (0, import_react26.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, row.id === current2 ? (0, import_react26.createElement)(CheckIcon) : null)
   );
 }
-function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick, wide = false, disabled = false, portalRef }) {
+function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRefresh, onPick, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
-  const state = presetState(value, presets);
-  const rows2 = presetRows(value, presets);
+  const state = presetState(value, presets, dsBotDefault);
+  const rows2 = presetRows(value, presets, dsBotDefault);
   const current2 = state.id;
   const toggle = () => {
     if (isOpen) {
@@ -45620,7 +45745,7 @@ function AgentPresetMenu({ value, presets = null, error = "", onRefresh, onPick,
         "aria-expanded": isOpen,
         "aria-label": t("Agent preset: {preset}", { preset: state.name }),
         "data-missing": state.missing || void 0,
-        "data-error": error || void 0,
+        "data-error": error || state.error || void 0,
         onClick: toggle,
         disabled
       },
@@ -45644,8 +45769,9 @@ var AGENT_PRESET_CSS = `
 .bt-menu .bt-preset-item:disabled{cursor:default;opacity:.6}
 .bt-menu .bt-preset-item:disabled:hover{background:none}
 .bt-menu .bt-preset-item[data-broken] .bt-preset-name,.bt-menu .bt-preset-item[data-missing] .bt-preset-name{color:var(--bt-danger)}
-.bt-menu .bt-preset-item[data-broken] .bt-preset-desc{color:var(--bt-danger)}
+.bt-menu .bt-preset-item[data-broken] .bt-preset-desc,.bt-menu .bt-preset-item[data-error] .bt-preset-desc{color:var(--bt-danger)}
 .bt-preset-trigger[data-missing] .bt-model-name,.bt-preset-trigger[data-error] .bt-model-name{color:var(--bt-danger)}
+.bt-set-hint[data-error]{color:var(--bt-danger)}
 `;
 
 // src/client/bot-draft.js
@@ -49764,7 +49890,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const [editing, setEditing] = (0, import_react35.useState)(false);
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120);
   const [confirming, setConfirming] = (0, import_react35.useState)(false);
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
   const [savingPreset, setSavingPreset] = (0, import_react35.useState)(false);
   const closeEditor = (0, import_react35.useCallback)(() => setEditing(false), []);
   (0, import_react35.useEffect)(() => {
@@ -49844,10 +49970,20 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
       (0, import_react35.createElement)(
         "div",
         { className: "bt-set-row bt-bs-row" },
-        (0, import_react35.createElement)("span", { className: "bt-set-copy" }, (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("Agent preset")), (0, import_react35.createElement)("span", { className: "bt-set-hint" }, presetHint(bot, presets, presetError))),
+        (0, import_react35.createElement)(
+          "span",
+          { className: "bt-set-copy" },
+          (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("Agent preset")),
+          (0, import_react35.createElement)("span", {
+            className: "bt-set-hint",
+            "data-error": presetError || presetState(bot.agentPreset, presets, dsBotDefault).error || void 0,
+            role: presetError || presetState(bot.agentPreset, presets, dsBotDefault).error ? "alert" : void 0
+          }, presetHint(bot, presets, presetError, dsBotDefault))
+        ),
         (0, import_react35.createElement)(AgentPresetMenu, {
           value: bot.agentPreset,
           presets,
+          dsBotDefault,
           error: presetError,
           onRefresh: refreshPresets,
           disabled: readOnly || savingPreset,
@@ -62662,7 +62798,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const [effort, setEffort] = (0, import_react61.useState)(void 0);
   const [agentEffort, setAgentEffort] = (0, import_react61.useState)(void 0);
   const [agentPreset, setAgentPreset] = (0, import_react61.useState)(null);
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
   const [busy, setBusy] = (0, import_react61.useState)(false);
   const [error, setError] = (0, import_react61.useState)("");
   const fileRef = (0, import_react61.useRef)(null);
@@ -62704,6 +62840,9 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
     }
     readModels(agent.route);
   };
+  const defaultInfo = defaultPreset(presets, dsBotDefault);
+  const createPresetError = Boolean(presetError) || agentPreset === null && defaultInfo.error;
+  const createPresetNote = presetError ? t("The preset list could not be loaded.") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets, dsBotDefault).name }) : defaultInfo.fallback || defaultInfo.error ? defaultInfo.description : t("The Bot runs on the default agent preset.");
   const worn = local && chosen !== "" && !ownLook ? agentAvatar(routeOf(chosen))?.image : void 0;
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look;
   const card = (0, import_react61.createElement)(
@@ -62812,8 +62951,8 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       "div",
       { className: "bt-field" },
       (0, import_react61.createElement)("span", { className: "bt-field-label" }, t("Agent preset")),
-      (0, import_react61.createElement)(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
-      (0, import_react61.createElement)("span", { className: presetError ? "bt-note bt-danger" : "bt-note" }, presetError ? t("The preset list could not be loaded.") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets).name }) : t("The Bot runs on the default agent preset."))
+      (0, import_react61.createElement)(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
+      (0, import_react61.createElement)("span", { className: createPresetError ? "bt-note bt-danger" : "bt-note", role: createPresetError ? "alert" : void 0 }, createPresetNote)
     ) : null,
     error ? (0, import_react61.createElement)("div", { className: "bt-error", role: "alert", style: { padding: 0 } }, error) : null,
     (0, import_react61.createElement)(
