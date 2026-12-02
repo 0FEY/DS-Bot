@@ -998,6 +998,7 @@ export function install(rt) {
         if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
       } else if (db.getWork(wait.workId)?.status !== 'stopped') continue
       settle(botId, request, 'canceled')
+      request.closedByStop = true
       delete request.answerPending
       cancelCoordSecretWait(request.id, 'group_work_stopped')
       canceled = true

@@ -572,12 +572,16 @@ export function createRunCoordinator(rt, auth) {
   // A group can have unrelated work while this Run's prompt is queued. Only the
   // matching user/message starts attribution, even after submission to DSH.
   const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
-  const awaitsGroupSecretReply = ({ run }) => {
+  const groupSecretForAction = ({ run }) => {
     const action = run.pendingAction
-    if (run.target.kind !== 'group' || action?.kind !== 'secret') return false
+    if (run.target.kind !== 'group' || action?.kind !== 'secret') return undefined
     const requests = rt.own(state.secretRequests, action.botId)
-    const request = Array.isArray(requests) && requests.find(item => item.id === action.actionId && item.roomId === run.target.id)
+    return Array.isArray(requests) ? requests.find(item => item.id === action.actionId && item.roomId === run.target.id) : undefined
+  }
+  const awaitsGroupSecretReply = tracker => {
+    const request = groupSecretForAction(tracker)
     if (!request) return false
+    const action = tracker.run.pendingAction
     if (rt.actionableGroupSecretSession(action.botId, request) !== undefined) return true
     return request.answerDelivered === true && request.answerSessionId !== undefined
       && rt.groupSecretSession(action.botId, request) !== undefined
@@ -1024,6 +1028,10 @@ export function createRunCoordinator(rt, auth) {
     queueMicrotask(() => {
       tracker.settleCheckQueued = false
       if (disposed || isTerminal(tracker.run.status)) return
+      if (groupSecretForAction(tracker)?.closedByStop === true) {
+        stopForClosedCard(tracker)
+        return
+      }
       const roomId = tracker.run.target.id
       const pending = detectPendingAction(tracker)
       if (pending !== null) {
@@ -1509,6 +1517,10 @@ export function createRunCoordinator(rt, auth) {
   const offSaved = rt.onSaved?.(() => {
     for (const tracker of active.values()) {
       if (isTerminal(tracker.run.status)) continue
+      if (groupSecretForAction(tracker)?.closedByStop === true) {
+        stopForClosedCard(tracker)
+        continue
+      }
       const action = tracker.run.pendingAction
       const waitsForCard = tracker.waitingReply?.callId !== undefined && (action?.kind === 'question' || action?.kind === 'view')
       if (tracker.run.status === 'waiting_human' && !waitsForCard && !awaitsGroupSecretReply(tracker)) {

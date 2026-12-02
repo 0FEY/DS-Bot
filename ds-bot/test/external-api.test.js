@@ -1400,7 +1400,7 @@ for (const withRoomWork of [true, false]) test(`a group API run waiting on a pri
   }
 })
 
-test('stopping a direct invite clears its closed private action from the group API run', async (t) => {
+test('stopping a direct invite with a private action stops the group API run', async (t) => {
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
       if (rt.roomOf(sessionId) === undefined) return
@@ -1426,7 +1426,8 @@ test('stopping a direct invite clears its closed private action from the group A
   h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 20, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted' } } })
   await h.rt.save()
   const after = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
-  assert.notEqual(after.status, 'waiting_human')
+  assert.equal(after.status, 'stopped')
+  assert.equal(after.error?.code, 'api/cancelled')
   assert.equal(after.pendingAction ?? null, null)
 })
 
