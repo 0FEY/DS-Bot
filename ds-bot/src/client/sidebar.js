@@ -91,6 +91,7 @@ const sameBotRow = (a, b) => a.bot === b.bot
   && a.onDragStart === b.onDragStart
   && a.onDragOverRow === b.onDragOverRow
   && a.onDropRow === b.onDropRow
+  && a.onKeyDownRow === b.onKeyDownRow
   && a.useSessions === b.useSessions
   && a.useBotCompletions === b.useBotCompletions
   && a.useSessionStatus === b.useSessionStatus
@@ -105,7 +106,7 @@ const sameBotRow = (a, b) => a.bot === b.bot
   && a.roster.botTails?.[a.bot.id]?.preview === b.roster.botTails?.[b.bot.id]?.preview
   && a.roster.inbox === b.roster.inbox
 
-const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow }) {
+const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow, onKeyDownRow }) {
   const id = bot.id
   const part = currentPart(bot)
   const livePreview = useSessions(list => previewOf(list, part, roster.exchangeTurns[part]))
@@ -177,6 +178,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
     onDragStart: draggable ? event => onDragStart(event, id) : undefined,
     onDragOver: canDropPin ? event => onDragOverRow(event, id) : undefined,
     onDrop: canDropPin ? event => onDropRow(event, id) : undefined,
+    onKeyDown: canDropPin && onKeyDownRow ? event => onKeyDownRow(event, id) : undefined,
     onMouseEnter: wide ? nameIfCut : undefined, onClick: () => actions.openSession(id), onContextMenu,
   },
   h(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
@@ -204,6 +206,7 @@ const sameRoomRow = (a, b) => a.room === b.room
   && a.onDragStart === b.onDragStart
   && a.onDragOverRow === b.onDragOverRow
   && a.onDropRow === b.onDropRow
+  && a.onKeyDownRow === b.onKeyDownRow
   && a.useSessions === b.useSessions
   && a.useSessionStatus === b.useSessionStatus
   && a.useSessionRetainInfo === b.useSessionRetainInfo
@@ -211,7 +214,7 @@ const sameRoomRow = (a, b) => a.room === b.room
   && a.roster.byId === b.roster.byId
   && a.roster.inbox === b.roster.inbox
 
-const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useSessionStatus, useSessionRetainInfo, useWork, wide, marked, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow }) {
+const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useSessionStatus, useSessionRetainInfo, useWork, wide, marked, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow, onKeyDownRow }) {
   const id = room.id
   // The group's own Session is a chain of parts; the row shows the current one.
   const sessionId = room.sessionId ?? id
@@ -241,6 +244,7 @@ const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useS
     onDragStart: draggable ? event => onDragStart(event, id) : undefined,
     onDragOver: canDropPin ? event => onDragOverRow(event, id) : undefined,
     onDrop: canDropPin ? event => onDropRow(event, id) : undefined,
+    onKeyDown: canDropPin && onKeyDownRow ? event => onKeyDownRow(event, id) : undefined,
     onMouseEnter: wide ? nameIfCut : undefined, onClick: () => actions.openSession(id),
     onContextMenu: (event) => { event.preventDefault(); actions.openMenu({ kind: 'room', id, x: event.clientX, y: event.clientY }) },
   },
@@ -307,7 +311,7 @@ function AgentSessionRow({ session, agent, actions, renaming, index }) {
 
 // The DSH Agent row: a plain dsh Session list lives in the Bot workspace, so it
 // sits among the Bots with the harness's own whale mark.
-function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow }) {
+function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow, onKeyDownRow }) {
   const info = useSessions(list => JSON.stringify(agent.sessions.map((id) => {
     const row = list.byId[id]
     return {
@@ -351,6 +355,7 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
       onDragStart: draggable ? event => onDragStart(event, agent.id) : undefined,
       onDragOver: canDropPin ? event => onDragOverRow(event, agent.id) : undefined,
       onDrop: canDropPin ? event => onDropRow(event, agent.id) : undefined,
+      onKeyDown: canDropPin && onKeyDownRow ? event => onKeyDownRow(event, agent.id) : undefined,
       onClick: () => actions.openAgent(agent.id),
       onContextMenu: (event) => { event.preventDefault(); actions.openMenu({ kind: 'agent', id: agent.id, x: event.clientX, y: event.clientY }) },
     },
@@ -381,6 +386,7 @@ function renderSidebarEntry(entry, rowProps, markedUnread, rowDrag) {
     onDragStart: rowDrag.onDragStart,
     onDragOverRow: rowDrag.onDragOverRow,
     onDropRow: rowDrag.onDropRow,
+    onKeyDownRow: rowDrag.onKeyDownRow,
   } : null
   return entry.kind === 'bot'
     ? h(BotRow, { key: id, ...rowProps, ...dragProps, bot: entry.item, marked: markedUnread[id] === true })
@@ -395,7 +401,7 @@ const entrySessionIds = entry => (
       : entry.item.sessions ?? []
 )
 
-function SectionBlock({ section, entries, rowProps, markedUnread, renaming, dropTarget, dragging, canDragSection, rowDrag, onDragStartSec, onDragOverSec, onDropSec }) {
+function SectionBlock({ section, entries, rowProps, markedUnread, renaming, dropTarget, dragging, canDragSection, rowDrag, onDragStartSec, onDragOverSec, onDropSec, onKeyDownSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps
   const input = useRef(null)
   useLayoutEffect(() => {
@@ -518,6 +524,7 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
           type: 'button', className: 'bt-sec-head', 'aria-expanded': !section.collapsed,
           draggable: headDraggable ? true : undefined,
           onDragStart: headDraggable ? event => onDragStartSec(event, section.id) : undefined,
+          onKeyDown: headDraggable && onKeyDownSec ? event => onKeyDownSec(event, section.id) : undefined,
           onClick: toggle,
           onDoubleClick: (event) => { event.stopPropagation(); actions.beginSectionRename(section.id) },
           onContextMenu: (event) => { event.preventDefault(); event.stopPropagation(); openSecMenu('section', event.clientX, event.clientY) },
@@ -753,8 +760,28 @@ export function TeamSidebar(props) {
     const next = reorderIdList(ids, active.id, targetId, pos)
     clearDrag()
     if (!next) return
-    void Promise.resolve(ctx.actions.reorderPinned(next, targetSec)).catch(error => ctx.actions.reportError(error, 'pin-order'))
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: active.id, targetId, position: pos, sectionId: targetSec }))
+      .catch(error => ctx.actions.reportError(error, 'pin-order'))
   }, [clearDrag])
+  const onKeyDownRow = useCallback((event, id) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+    const ctx = dragCtx.current
+    if (!ctx || ctx.readOnly) return
+    const entry = ctx.order.find(item => item.item.id === id)
+    if (!entry || entry.item.pinned !== true) return
+    const secId = ownerSectionOf(entry, ctx.sectionSet)
+    const ids = pinnedIdsIn(ctx.order, ctx.sectionSet, secId, new Set([id]))
+    const index = ids.indexOf(id)
+    const targetIndex = event.key === 'ArrowUp' ? index - 1 : index + 1
+    if (index < 0 || targetIndex < 0 || targetIndex >= ids.length) return
+    event.preventDefault()
+    event.stopPropagation()
+    const targetId = ids[targetIndex]
+    const position = event.key === 'ArrowUp' ? 'before' : 'after'
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: id, targetId, position, sectionId: secId }))
+      .catch(error => ctx.actions.reportError(error, 'pin-order'))
+  }, [])
   const onDragStartSec = useCallback((event, secId) => {
     const ctx = dragCtx.current
     if (!ctx || ctx.readOnly || ctx.sections.length < 2) return
@@ -765,6 +792,21 @@ export function TeamSidebar(props) {
     event.dataTransfer?.setData?.('text/plain', secId)
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
   }, [])
+  const onKeyDownSec = useCallback((event, secId) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+    const ctx = dragCtx.current
+    if (!ctx || ctx.readOnly || ctx.sections.length < 2) return
+    const ids = ctx.sections.map(s => s.id)
+    const index = ids.indexOf(secId)
+    const targetIndex = event.key === 'ArrowUp' ? index - 1 : index + 1
+    if (index < 0 || targetIndex < 0 || targetIndex >= ids.length) return
+    event.preventDefault()
+    event.stopPropagation()
+    const next = reorderIdList(ids, secId, ids[targetIndex], event.key === 'ArrowUp' ? 'before' : 'after')
+    if (!next) return
+    void Promise.resolve(ctx.actions.reorderSections(next)).catch(error => ctx.actions.reportError(error, 'section'))
+  }, [])
   const onDragOverSec = useCallback((event, secId) => {
     const active = dragItemRef.current
     const ctx = dragCtx.current
@@ -772,6 +814,7 @@ export function TeamSidebar(props) {
     if (active.kind === 'section') {
       if (secId === '__none__') { updateDrop(null); return }
       event.preventDefault()
+      event.stopPropagation()
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
       if (active.id === secId) { updateDrop(null); return }
       const pos = dropHalf(event)
@@ -782,6 +825,7 @@ export function TeamSidebar(props) {
     const destSec = secId === '__none__' ? null : secId
     if ((active.sectionId ?? null) === destSec) { updateDrop(null); return }
     event.preventDefault()
+    event.stopPropagation()
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
     updateDrop({ kind: 'section-box', id: secId })
   }, [updateDrop])
@@ -1285,6 +1329,7 @@ export function TeamSidebar(props) {
     onDragStart,
     onDragOverRow,
     onDropRow,
+    onKeyDownRow,
   } : null
   const canDragSection = wideContent && !roster.readOnly && sections.length > 1
   const content = h('div', { className: wideContent ? 'bt-side' : 'bt-side bt-rail', onKeyDown: typeToSearch },
@@ -1292,6 +1337,7 @@ export function TeamSidebar(props) {
     wideContent && roster.readOnly ? h('div', { className: 'bt-hint bt-read-only', role: 'status' }, hostText(roster.readOnly)) : null,
     h('div', {
       ref: listRef, className: 'bt-list', role: 'region', 'aria-label': t('Bot list'),
+      onDragOver: () => { if (dragItemRef.current) updateDrop(null) },
       onDragEnd: clearDrag,
       onDragLeave: (event) => {
         const nextTarget = event.relatedTarget
@@ -1325,6 +1371,7 @@ export function TeamSidebar(props) {
         onDragStartSec,
         onDragOverSec,
         onDropSec,
+        onKeyDownSec,
       }))),
     foot)
   const hideTitleToggle = props.hideTitleToggle === true

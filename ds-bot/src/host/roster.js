@@ -7,7 +7,7 @@ import { agentAvatar } from '../client/agent-routes.js'
 import { cleanAvatarImage } from './avatar.js'
 import { ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, ROOM_TODO_MAX, ROOM_TODO_TEXT_MAX, ROLE_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
 import { currentColor, isColor, normalize, unquote } from './text.js'
-import { comparePinOrder } from '../shared/conversation-order.js'
+import { comparePinOrder, reorderIdList } from '../shared/conversation-order.js'
 import { nameProblem } from '../shared/mentions.js'
 
 const BROWSER_GRANT_KINDS = new Set(['post', 'upload', 'download', 'delete', '*'])
@@ -1051,37 +1051,106 @@ export function install(rt) {
       }
     }
     for (const sec of byId.values()) next.push(sec)
-    state.sections = next
-    await rt.save()
+    const prev = state.sections
+    const apply = () => { state.sections = next }
+    await rt.save({
+      required: true,
+      stage: () => { apply(); return () => { state.sections = prev } },
+      commit: apply,
+    })
     return state.sections
   }
 
-  async function reorderPinned(ids, sectionId = null) {
-    if (!Array.isArray(ids)) throw new Error('Pinned order must be an array of conversation ids')
-    let targetSec = null
-    if (sectionId !== undefined && sectionId !== null && sectionId !== '') {
-      if (typeof sectionId !== 'string' || !(state.sections ?? []).some(sec => sec.id === sectionId)) {
-        throw new Error('Unknown section')
-      }
-      targetSec = sectionId
+  async function reorderPinned(input) {
+    const req = Array.isArray(input) ? { ids: input } : (input && typeof input === 'object' ? input : null)
+    if (!req) throw new Error('Pinned order request must specify moveId/targetId/position or ids')
+    let expectedSec
+    if (req.sectionId !== undefined) {
+      if (req.sectionId === null || req.sectionId === '') expectedSec = null
+      else if (typeof req.sectionId === 'string' && (state.sections ?? []).some(sec => sec.id === req.sectionId)) expectedSec = req.sectionId
+      else throw new Error('Unknown section')
     }
-    const seen = new Set()
-    const ordered = []
-    for (const id of ids) {
-      if (typeof id !== 'string' || seen.has(id) || id === state.mainBotIds[0]) continue
-      const entry = rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id)
-      if (entry === undefined || entry.pinned !== true) continue
-      seen.add(id)
-      if (targetSec === null) delete entry.sectionId
-      else entry.sectionId = targetSec
-      ordered.push(entry)
-    }
-    const remaining = allSidebarEntries()
-      .filter(entry => entry.id !== state.mainBotIds[0] && entry.pinned === true && (entry.sectionId ?? null) === targetSec && !seen.has(entry.id))
+    const entryOf = id => (typeof id === 'string' && id !== '' && id !== state.mainBotIds[0]
+      ? (rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id))
+      : undefined)
+    const pinnedIn = secId => allSidebarEntries()
+      .filter(entry => entry.id !== state.mainBotIds[0] && entry.pinned === true && (entry.sectionId ?? null) === secId)
       .sort((a, b) => comparePinOrder(a.pinOrder, b.pinOrder) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
-    for (const entry of remaining) ordered.push(entry)
-    ordered.forEach((entry, index) => { entry.pinOrder = index })
-    await rt.save()
+
+    let targetSec
+    let ordered
+    let movingEntry = null
+
+    if (req.moveId !== undefined || req.targetId !== undefined || req.position !== undefined) {
+      if (typeof req.moveId !== 'string' || req.moveId === '' || typeof req.targetId !== 'string' || req.targetId === '') {
+        throw new Error('Pinned move requires moveId and targetId')
+      }
+      if (req.position !== 'before' && req.position !== 'after') {
+        throw new Error('Pinned move position must be "before" or "after"')
+      }
+      const mover = entryOf(req.moveId)
+      const anchor = entryOf(req.targetId)
+      // A concurrent unpin, deletion, or section move of the anchor makes this drag stale;
+      // leave live state intact rather than pulling another conversation across sections.
+      if (mover === undefined || mover.pinned !== true || anchor === undefined || anchor.pinned !== true) return []
+      targetSec = anchor.sectionId ?? null
+      if (expectedSec !== undefined && targetSec !== expectedSec) return []
+      const live = pinnedIn(targetSec)
+      const nextIds = reorderIdList(live.map(entry => entry.id), mover.id, anchor.id, req.position)
+      if (!nextIds) return live
+      const byId = new Map(live.map(entry => [entry.id, entry]))
+      byId.set(mover.id, mover)
+      ordered = nextIds.map(id => byId.get(id)).filter(Boolean)
+      movingEntry = mover
+    } else if (Array.isArray(req.ids)) {
+      // Explicit ids mode only reorders entries already belonging to targetSec;
+      // it never reassigns another entry's sectionId so stale lists cannot undo concurrent moves.
+      targetSec = expectedSec ?? null
+      const live = pinnedIn(targetSec)
+      const byId = new Map(live.map(entry => [entry.id, entry]))
+      const seen = new Set()
+      ordered = []
+      for (const id of req.ids) {
+        if (typeof id !== 'string' || seen.has(id)) continue
+        const entry = byId.get(id)
+        if (entry === undefined) continue
+        seen.add(id)
+        ordered.push(entry)
+      }
+      for (const entry of live) {
+        if (!seen.has(entry.id)) ordered.push(entry)
+      }
+    } else {
+      throw new Error('Pinned order must specify moveId/targetId/position or an ids array')
+    }
+
+    const plan = ordered.map((entry, index) => ({
+      entry,
+      prevSectionId: entry.sectionId,
+      prevPinOrder: entry.pinOrder,
+      nextSectionId: entry === movingEntry ? (targetSec === null ? undefined : targetSec) : entry.sectionId,
+      nextPinOrder: index,
+    }))
+    const apply = () => {
+      for (const step of plan) {
+        if (step.nextSectionId === undefined) delete step.entry.sectionId
+        else step.entry.sectionId = step.nextSectionId
+        step.entry.pinOrder = step.nextPinOrder
+      }
+    }
+    const revert = () => {
+      for (const step of plan) {
+        if (step.prevSectionId === undefined) delete step.entry.sectionId
+        else step.entry.sectionId = step.prevSectionId
+        if (step.prevPinOrder === undefined) delete step.entry.pinOrder
+        else step.entry.pinOrder = step.prevPinOrder
+      }
+    }
+    await rt.save({
+      required: true,
+      stage: () => { apply(); return revert },
+      commit: apply,
+    })
     return ordered
   }
 
@@ -1089,9 +1158,9 @@ export function install(rt) {
     const list = (state.sections ??= [])
     if (!list.some(sec => sec.id === id)) throw new Error('Unknown section')
     state.sections = list.filter(sec => sec.id !== id)
-    const ungroupedOrders = allSidebarEntries()
-      .filter(entry => entry.id !== state.mainBotIds[0] && entry.pinned === true && !entry.sectionId && typeof entry.pinOrder === 'number' && Number.isFinite(entry.pinOrder))
-      .map(entry => entry.pinOrder)
+    const existingUngrouped = allSidebarEntries()
+      .filter(entry => entry.id !== state.mainBotIds[0] && entry.pinned === true && !entry.sectionId)
+      .sort((a, b) => comparePinOrder(a.pinOrder, b.pinOrder) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
     const movedPinned = []
     for (const entry of allSidebarEntries()) {
       if (entry.sectionId === id) {
@@ -1100,11 +1169,11 @@ export function install(rt) {
       }
     }
     movedPinned.sort((a, b) => comparePinOrder(a.pinOrder, b.pinOrder) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
-    if (ungroupedOrders.length === 0) {
-      for (const entry of movedPinned) delete entry.pinOrder
-    } else {
-      let nextOrder = Math.max(...ungroupedOrders) + 1
-      for (const entry of movedPinned) entry.pinOrder = nextOrder++
+    const hasManualOrder = [...existingUngrouped, ...movedPinned]
+      .some(entry => typeof entry.pinOrder === 'number' && Number.isFinite(entry.pinOrder))
+    if (hasManualOrder) {
+      const merged = [...existingUngrouped, ...movedPinned]
+      merged.forEach((entry, index) => { entry.pinOrder = index })
     }
     await rt.save()
   }

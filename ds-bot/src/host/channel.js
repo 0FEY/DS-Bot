@@ -1088,7 +1088,7 @@ export function install(rt) {
           return ok(view())
         case 'pin-order':
           await rt.load()
-          await rt.reorderPinned(body.ids, body.sectionId)
+          await rt.reorderPinned(body)
           return ok(view())
         case 'section-delete':
           await rt.load()

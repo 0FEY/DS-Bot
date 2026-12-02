@@ -78,7 +78,7 @@ function start(saved) {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
-  return { call, tool, stop, home }
+  return { call, tool, stop, home, rt }
 }
 
 const baseTeam = () => ({
@@ -379,8 +379,8 @@ test('orderConversations respects pinOrder among pinned items and reorderIdList 
   assert.deepEqual(reorderIdList(['x', 'y'], 'a', 'y', 'after'), ['x', 'y', 'a'])
 })
 
-test('pin-order persists pinned order per section, supports cross-section insert, and cleans up on unpin/main/section-delete/load', async (t) => {
-  const { call, stop } = start(baseTeam())
+test('pin-order persists pinned order per section, supports cross-section insert, guards concurrent moves, preserves hidden rows, rolls back failed saves, and cleans up on unpin/main/section-delete/load', async (t) => {
+  const { call, stop, rt } = start(baseTeam())
   t.after(stop)
 
   const sec1 = (await call('section-save', { name: 'Alpha' })).value
@@ -391,32 +391,70 @@ test('pin-order persists pinned order per section, supports cross-section insert
   await call('set-flags', { id: 'editor', pinned: true })
   await call('set-flags', { id: 'r1', pinned: true })
 
-  // Reorder pinned entries in ungrouped (skips unknown, unpinned, and main bot chief)
+  // Reorder pinned entries in ungrouped via ids mode (only reorders entries already in targetSec)
   const reordered = await call('pin-order', { ids: ['r1', 'chief', 'missing', 'writer'], sectionId: null })
   assert.equal(reordered.ok, true)
   const byId = Object.fromEntries([...reordered.value.bots, ...reordered.value.rooms].map(e => [e.id, e]))
   assert.equal(byId.r1.pinOrder, 0)
   assert.equal(byId.writer.pinOrder, 1)
-  // Unlisted pinned entry editor is preserved after listed ones
   assert.equal(byId.editor.pinOrder, 2)
   assert.equal(byId.chief.pinOrder, undefined)
 
   // Reject invalid payloads cleanly
   assert.equal((await call('pin-order', { ids: 'bad' })).ok, false)
-  assert.equal((await call('pin-order', { ids: ['r1'], sectionId: 'sec-missing' })).ok, false)
+  assert.equal((await call('pin-order', { moveId: 'r1', targetId: 'writer', position: 'sideways' })).ok, false)
+  assert.equal((await call('pin-order', { moveId: 'r1', targetId: 'writer', position: 'before', sectionId: 'sec-missing' })).ok, false)
 
-  // Move writer + editor into sec1 via atomic cross-section pin-order
-  const moved = await call('pin-order', { ids: ['editor', 'writer'], sectionId: sec1.id })
+  // Hidden pinned row keeps its leading slot when visible peers reorder via moveId/targetId/position
+  await call('set-flags', { id: 'r1', hidden: true })
+  const hiddenPreserved = await call('pin-order', { moveId: 'editor', targetId: 'writer', position: 'before', sectionId: null })
+  assert.equal(hiddenPreserved.ok, true)
+  const hiddenById = Object.fromEntries([...hiddenPreserved.value.bots, ...hiddenPreserved.value.rooms].map(e => [e.id, e]))
+  assert.equal(hiddenById.r1.pinOrder, 0)
+  assert.equal(hiddenById.editor.pinOrder, 1)
+  assert.equal(hiddenById.writer.pinOrder, 2)
+  await call('set-flags', { id: 'r1', hidden: false })
+
+  // Move editor into sec1, then cross-section insert writer before editor atomically
+  await call('set-flags', { id: 'editor', sectionId: sec1.id })
+  const moved = await call('pin-order', { moveId: 'writer', targetId: 'editor', position: 'before', sectionId: sec1.id })
   assert.equal(moved.ok, true)
   const movedById = Object.fromEntries([...moved.value.bots, ...moved.value.rooms].map(e => [e.id, e]))
-  assert.equal(movedById.editor.sectionId, sec1.id)
-  assert.equal(movedById.editor.pinOrder, 0)
   assert.equal(movedById.writer.sectionId, sec1.id)
-  assert.equal(movedById.writer.pinOrder, 1)
+  assert.equal(movedById.writer.pinOrder, 0)
+  assert.equal(movedById.editor.sectionId, sec1.id)
+  assert.equal(movedById.editor.pinOrder, 1)
 
-  // Newly pinning into a ranked section lands at the top (min - 1)
-  await call('set-flags', { id: 'r1', sectionId: sec1.id })
+  // Concurrent race guard: if anchor moved to sec2 before client's drag landed in sec1, stale drag is a no-op
+  await call('set-flags', { id: 'editor', sectionId: sec2.id })
+  await call('pin-order', { moveId: 'writer', targetId: 'editor', position: 'after', sectionId: sec1.id })
   let state = (await call('state', {})).value
+  assert.equal(state.bots.find(b => b.id === 'editor').sectionId, sec2.id)
+  assert.equal(state.bots.find(b => b.id === 'writer').sectionId, sec1.id)
+  // Stale ids list for sec1 never pulls editor back from sec2
+  await call('pin-order', { ids: ['editor', 'writer'], sectionId: sec1.id })
+  state = (await call('state', {})).value
+  assert.equal(state.bots.find(b => b.id === 'editor').sectionId, sec2.id)
+  assert.equal(state.bots.find(b => b.id === 'writer').sectionId, sec1.id)
+  // Put editor back in sec1 after writer (writer: 0, editor: 1)
+  await call('pin-order', { moveId: 'editor', targetId: 'writer', position: 'after', sectionId: sec1.id })
+
+  // Failed save leaves in-memory state untouched (transactional stage/commit)
+  const realSave = rt.save
+  rt.save = async () => { throw new Error('disk full') }
+  const failedPin = await call('pin-order', { moveId: 'editor', targetId: 'writer', position: 'before', sectionId: sec1.id })
+  assert.equal(failedPin.ok, false)
+  const failedSec = await call('section-order', { ids: [sec2.id, sec1.id] })
+  assert.equal(failedSec.ok, false)
+  rt.save = realSave
+  state = (await call('state', {})).value
+  assert.deepEqual(state.sections.map(s => s.id), [sec1.id, sec2.id])
+  assert.equal(state.bots.find(b => b.id === 'writer').pinOrder, 0)
+  assert.equal(state.bots.find(b => b.id === 'editor').pinOrder, 1)
+
+  // Newly moving a pinned item into a ranked section lands at the top (min - 1)
+  await call('set-flags', { id: 'r1', sectionId: sec1.id })
+  state = (await call('state', {})).value
   assert.equal(state.rooms.find(r => r.id === 'r1').pinOrder, -1)
 
   // Unpinning clears pinOrder
@@ -424,17 +462,14 @@ test('pin-order persists pinned order per section, supports cross-section insert
   state = (await call('state', {})).value
   assert.equal(state.rooms.find(r => r.id === 'r1').pinOrder, undefined)
 
-  // Ungrouping sec1 while ungrouped has ranked pinned r1 appends sec1's pinned items after it
-  await call('set-flags', { id: 'r1', pinned: true, sectionId: null })
-  await call('pin-order', { ids: ['r1'], sectionId: null })
+  // Dissolving sec1 when ungrouped has NO pinned entries preserves sec1's manual pinned order (writer: 0, editor: 1)
   await call('section-delete', { id: sec1.id })
   state = (await call('state', {})).value
   const afterDel = Object.fromEntries([...state.bots, ...state.rooms].map(e => [e.id, e]))
-  assert.equal(afterDel.r1.pinOrder, 0)
-  assert.equal(afterDel.editor.sectionId, undefined)
   assert.equal(afterDel.writer.sectionId, undefined)
+  assert.equal(afterDel.editor.sectionId, undefined)
+  assert.equal(afterDel.writer.pinOrder, 0)
   assert.equal(afterDel.editor.pinOrder, 1)
-  assert.equal(afterDel.writer.pinOrder, 2)
 
   // Promoting a pinned Bot to first Main Bot clears both sectionId and pinOrder
   await call('set-flags', { id: 'writer', sectionId: sec2.id })
@@ -444,14 +479,15 @@ test('pin-order persists pinned order per section, supports cross-section insert
   assert.equal(promoted.sectionId, undefined)
   assert.equal(promoted.pinOrder, undefined)
 
-  // Loading state.json drops invalid/stale pinOrder values
+  // Loading state.json drops invalid pinOrder AND drops section-local pinOrder when an orphan sectionId is removed
   const dirty = baseTeam()
   dirty.bots.chief.pinned = true
   dirty.bots.chief.pinOrder = 0
   dirty.bots.writer.pinned = false
   dirty.bots.writer.pinOrder = 1
   dirty.bots.editor.pinned = true
-  dirty.bots.editor.pinOrder = 'bad'
+  dirty.bots.editor.sectionId = 'sec-missing'
+  dirty.bots.editor.pinOrder = 0
   dirty.rooms.r1.pinned = true
   dirty.rooms.r1.pinOrder = 2
   const loaded = start(dirty)
@@ -459,8 +495,12 @@ test('pin-order persists pinned order per section, supports cross-section insert
   const cleanState = (await loaded.call('state', {})).value
   assert.equal(cleanState.bots.find(b => b.id === 'chief').pinOrder, undefined)
   assert.equal(cleanState.bots.find(b => b.id === 'writer').pinOrder, undefined)
+  assert.equal(cleanState.bots.find(b => b.id === 'editor').sectionId, undefined)
   assert.equal(cleanState.bots.find(b => b.id === 'editor').pinOrder, undefined)
   assert.equal(cleanState.rooms.find(r => r.id === 'r1').pinOrder, 2)
+  const persisted = JSON.parse(readFileSync(join(loaded.home, 'state.json'), 'utf8'))
+  assert.equal(persisted.bots.editor.pinOrder, undefined)
+  assert.equal(persisted.bots.writer.pinOrder, undefined)
 })
 
 test('TeamSidebar drags section headers to reorder sections and pinned rows to reorder within or across sections', () => {
@@ -502,7 +542,7 @@ test('TeamSidebar drags section headers to reorder sections and pinned rows to r
       saveSection() {},
       setFlags: (id, patch) => calls.flags.push([id, patch]),
       reorderSections: ids => calls.sections.push(ids),
-      reorderPinned: (ids, secId) => calls.pins.push([ids, secId]),
+      reorderPinned: payload => calls.pins.push(payload),
     }
     const tree = TeamSidebar({
       wide: true,
@@ -560,18 +600,25 @@ test('TeamSidebar drags section headers to reorder sections and pinned rows to r
   assert.deepEqual(JSON.parse(JSON.stringify(calls.sections)), [['sec-3', 'sec-1', 'sec-2']])
   assert.equal(calls.flags.length, 0)
 
-  // 2) Drag pinned b1 onto bottom half of pinned b2 in ungrouped -> ['b2', 'b1']
+  // 2) Drag pinned b1 onto bottom half of pinned b2 in ungrouped -> intent payload
   const rowOf = id => nodes.find(n => n.props?.['data-bot-id'] === id || n.props?.['data-room-id'] === id)
   rowOf('b1').props.onDragStart(dragEvent(10))
   rowOf('b2').props.onDragOver(dragEvent(35, 0, 40))
   rowOf('b2').props.onDrop(dragEvent(35, 0, 40))
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[0])), [['b2', 'b1'], null])
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[0])), { moveId: 'b1', targetId: 'b2', position: 'after', sectionId: null })
 
-  // 3) Cross-section drag pinned b1 onto top half of pinned r2 inside sec-1 -> ['r1', 'b1', 'r2'], 'sec-1'
+  // 3) Cross-section drag pinned b1 onto top half of pinned r2 inside sec-1 -> intent payload
   rowOf('b1').props.onDragStart(dragEvent(10))
   rowOf('r2').props.onDragOver(dragEvent(5, 0, 40))
   rowOf('r2').props.onDrop(dragEvent(5, 0, 40))
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[1])), [['r1', 'b1', 'r2'], 'sec-1'])
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[1])), { moveId: 'b1', targetId: 'r2', position: 'before', sectionId: 'sec-1' })
+
+  // 3b) Keyboard Alt+ArrowDown on pinned row b1 and Alt+ArrowUp on section sec-2
+  const keyEvent = key => ({ key, altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, preventDefault() {}, stopPropagation() {} })
+  rowOf('b1').props.onKeyDown(keyEvent('ArrowDown'))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[2])), { moveId: 'b1', targetId: 'b2', position: 'after', sectionId: null })
+  secHeads['sec-2'].props.onKeyDown(keyEvent('ArrowUp'))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.sections[1])), ['sec-2', 'sec-1', 'sec-3'])
 
   // 4) Dropping an entry onto its own section is a no-op; dropping onto another section updates sectionId
   rowOf('r1').props.onDragStart(dragEvent(10))

@@ -30465,11 +30465,20 @@ function comparePinOrder(a, b2) {
   if (bHas) return 1;
   return 0;
 }
-function orderConversations(entries2, activityOf) {
+function orderConversations(entries2, activityOf, options) {
+  const sections = options?.sections;
+  const sectionIndex = Array.isArray(sections) && sections.length > 0 ? new Map(sections.map((section, index) => [section.id, index])) : null;
+  const bucketOf = (item) => {
+    if (!sectionIndex) return 0;
+    const secId = item.sectionId;
+    return typeof secId === "string" && sectionIndex.has(secId) ? sectionIndex.get(secId) : -1;
+  };
   return entries2.map((entry) => ({ entry, at: activityTime(activityOf(entry)) || activityTime(entry.item.createdAt) })).sort((a, b2) => {
     const pinnedDiff = Number(Boolean(b2.entry.item.pinned)) - Number(Boolean(a.entry.item.pinned));
     if (pinnedDiff !== 0) return pinnedDiff;
     if (a.entry.item.pinned && b2.entry.item.pinned) {
+      const bucketDiff = bucketOf(a.entry.item) - bucketOf(b2.entry.item);
+      if (bucketDiff !== 0) return bucketDiff;
       const orderDiff = comparePinOrder(a.entry.item.pinOrder, b2.entry.item.pinOrder);
       if (orderDiff !== 0) return orderDiff;
     }
@@ -32178,7 +32187,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     setFlags: (id, flags) => after(call2("set-flags", { id, ...flags })),
     saveSection,
     reorderSections: (ids) => after(call2("section-order", { ids })),
-    reorderPinned: (ids, sectionId = null) => after(call2("pin-order", { ids, sectionId })),
+    reorderPinned: (payload) => after(call2("pin-order", payload)),
     deleteSection: (id) => after(call2("section-delete", { id })),
     beginSectionRename: (id) => ui.set((state) => ({ ...state, renameSection: id })),
     endSectionRename: () => ui.set((state) => state.renameSection ? { ...state, renameSection: null } : state),
@@ -37730,7 +37739,7 @@ function orderedTeamEntries(roster, updatedAtOf) {
     }
     const ids = Array.isArray(item.sessions) ? item.sessions : [];
     return ids.reduce((latest, id) => Math.max(latest, activityTime(updatedAtOf(id))), 0);
-  });
+  }, { sections: roster.sections });
 }
 
 // src/client/icons.js
@@ -55910,8 +55919,8 @@ function dropHalf(event) {
   if (!rect || rect.height <= 0 || typeof event.clientY !== "number") return "before";
   return event.clientY < rect.top + rect.height / 2 ? "before" : "after";
 }
-var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.canDrag === b2.canDrag && a.dragging === b2.dragging && a.dropPos === b2.dropPos && a.onDragStart === b2.onDragStart && a.onDragOverRow === b2.onDragOverRow && a.onDropRow === b2.onDropRow && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.inbox === b2.roster.inbox;
-var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow }) {
+var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.canDrag === b2.canDrag && a.dragging === b2.dragging && a.dropPos === b2.dropPos && a.onDragStart === b2.onDragStart && a.onDragOverRow === b2.onDragOverRow && a.onDropRow === b2.onDropRow && a.onKeyDownRow === b2.onKeyDownRow && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.inbox === b2.roster.inbox;
+var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow, onKeyDownRow }) {
   const id = bot.id;
   const part = currentPart(bot);
   const livePreview = useSessions((list) => previewOf(list, part, roster.exchangeTurns[part]));
@@ -55989,6 +55998,7 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
       onDragStart: draggable ? (event) => onDragStart(event, id) : void 0,
       onDragOver: canDropPin ? (event) => onDragOverRow(event, id) : void 0,
       onDrop: canDropPin ? (event) => onDropRow(event, id) : void 0,
+      onKeyDown: canDropPin && onKeyDownRow ? (event) => onKeyDownRow(event, id) : void 0,
       onMouseEnter: wide ? nameIfCut : void 0,
       onClick: () => actions.openSession(id),
       onContextMenu
@@ -56004,8 +56014,8 @@ var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCo
     wide && alert && !active ? (0, import_react50.createElement)("span", { className: "bt-unread bt-unread-wait", "aria-hidden": true }) : wide && unread && !active ? (0, import_react50.createElement)("span", { className: "bt-unread", "aria-hidden": true }) : !wide && !active && (alert || unread) ? (0, import_react50.createElement)("span", { className: `bt-dot${alert ? " bt-dot-wait" : ""}`, "aria-hidden": true }) : null
   );
 }, sameBotRow, "BotRow");
-var sameRoomRow = (a, b2) => a.room === b2.room && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.canDrag === b2.canDrag && a.dragging === b2.dragging && a.dropPos === b2.dropPos && a.onDragStart === b2.onDragStart && a.onDragOverRow === b2.onDragOverRow && a.onDropRow === b2.onDropRow && a.useSessions === b2.useSessions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useWork === b2.useWork && a.roster.byId === b2.roster.byId && a.roster.inbox === b2.roster.inbox;
-var RoomRow = memo(function RoomRow2({ room: room2, roster, actions, useSessions, useSessionStatus, useSessionRetainInfo, useWork, wide, marked: marked2, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow }) {
+var sameRoomRow = (a, b2) => a.room === b2.room && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.canDrag === b2.canDrag && a.dragging === b2.dragging && a.dropPos === b2.dropPos && a.onDragStart === b2.onDragStart && a.onDragOverRow === b2.onDragOverRow && a.onDropRow === b2.onDropRow && a.onKeyDownRow === b2.onKeyDownRow && a.useSessions === b2.useSessions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useWork === b2.useWork && a.roster.byId === b2.roster.byId && a.roster.inbox === b2.roster.inbox;
+var RoomRow = memo(function RoomRow2({ room: room2, roster, actions, useSessions, useSessionStatus, useSessionRetainInfo, useWork, wide, marked: marked2, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow, onKeyDownRow }) {
   const id = room2.id;
   const sessionId = room2.sessionId ?? id;
   const fallback = useSessions((list) => previewOf(list, sessionId));
@@ -56039,6 +56049,7 @@ var RoomRow = memo(function RoomRow2({ room: room2, roster, actions, useSessions
       onDragStart: draggable ? (event) => onDragStart(event, id) : void 0,
       onDragOver: canDropPin ? (event) => onDragOverRow(event, id) : void 0,
       onDrop: canDropPin ? (event) => onDropRow(event, id) : void 0,
+      onKeyDown: canDropPin && onKeyDownRow ? (event) => onKeyDownRow(event, id) : void 0,
       onMouseEnter: wide ? nameIfCut : void 0,
       onClick: () => actions.openSession(id),
       onContextMenu: (event) => {
@@ -56115,7 +56126,7 @@ function AgentSessionRow({ session, agent, actions, renaming, index }) {
     (0, import_react50.createElement)("span", { className: "bt-agent-sub-time" }, session.at > 0 ? relativeShort(session.at) : "")
   );
 }
-function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked: marked2, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow }) {
+function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, marked: marked2, canDrag, dragging, dropPos, onDragStart, onDragOverRow, onDropRow, onKeyDownRow }) {
   const info = useSessions((list) => JSON.stringify(agent.sessions.map((id) => {
     const row = list.byId[id];
     return {
@@ -56169,6 +56180,7 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
         onDragStart: draggable ? (event) => onDragStart(event, agent.id) : void 0,
         onDragOver: canDropPin ? (event) => onDragOverRow(event, agent.id) : void 0,
         onDrop: canDropPin ? (event) => onDropRow(event, agent.id) : void 0,
+        onKeyDown: canDropPin && onKeyDownRow ? (event) => onKeyDownRow(event, agent.id) : void 0,
         onClick: () => actions.openAgent(agent.id),
         onContextMenu: (event) => {
           event.preventDefault();
@@ -56220,12 +56232,13 @@ function renderSidebarEntry(entry, rowProps, markedUnread, rowDrag) {
     dropPos: rowDrag.dropRow?.id === id ? rowDrag.dropRow.pos : null,
     onDragStart: rowDrag.onDragStart,
     onDragOverRow: rowDrag.onDragOverRow,
-    onDropRow: rowDrag.onDropRow
+    onDropRow: rowDrag.onDropRow,
+    onKeyDownRow: rowDrag.onKeyDownRow
   } : null;
   return entry.kind === "bot" ? (0, import_react50.createElement)(BotRow, { key: id, ...rowProps, ...dragProps, bot: entry.item, marked: markedUnread[id] === true }) : entry.kind === "room" ? (0, import_react50.createElement)(RoomRow, { key: id, ...rowProps, ...dragProps, room: entry.item, marked: markedUnread[id] === true }) : (0, import_react50.createElement)(AgentRow, { key: id, ...rowProps, ...dragProps, agent: entry.item, marked: markedUnread[id] === true });
 }
 var entrySessionIds = (entry) => entry.kind === "bot" ? [currentPart(entry.item)] : entry.kind === "room" ? [entry.item.sessionId ?? entry.item.id] : entry.item.sessions ?? [];
-function SectionBlock({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, dragging, canDragSection, rowDrag, onDragStartSec, onDragOverSec, onDropSec }) {
+function SectionBlock({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, dragging, canDragSection, rowDrag, onDragStartSec, onDragOverSec, onDropSec, onKeyDownSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps;
   const input = (0, import_react50.useRef)(null);
   (0, import_react50.useLayoutEffect)(() => {
@@ -56377,6 +56390,7 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
           "aria-expanded": !section.collapsed,
           draggable: headDraggable ? true : void 0,
           onDragStart: headDraggable ? (event) => onDragStartSec(event, section.id) : void 0,
+          onKeyDown: headDraggable && onKeyDownSec ? (event) => onKeyDownSec(event, section.id) : void 0,
           onClick: toggle,
           onDoubleClick: (event) => {
             event.stopPropagation();
@@ -56625,8 +56639,26 @@ function TeamSidebar(props) {
     const next = reorderIdList(ids, active.id, targetId, pos);
     clearDrag();
     if (!next) return;
-    void Promise.resolve(ctx.actions.reorderPinned(next, targetSec)).catch((error) => ctx.actions.reportError(error, "pin-order"));
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: active.id, targetId, position: pos, sectionId: targetSec })).catch((error) => ctx.actions.reportError(error, "pin-order"));
   }, [clearDrag]);
+  const onKeyDownRow = (0, import_react50.useCallback)((event, id) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    const ctx = dragCtx.current;
+    if (!ctx || ctx.readOnly) return;
+    const entry = ctx.order.find((item) => item.item.id === id);
+    if (!entry || entry.item.pinned !== true) return;
+    const secId = ownerSectionOf(entry, ctx.sectionSet);
+    const ids = pinnedIdsIn(ctx.order, ctx.sectionSet, secId, /* @__PURE__ */ new Set([id]));
+    const index = ids.indexOf(id);
+    const targetIndex = event.key === "ArrowUp" ? index - 1 : index + 1;
+    if (index < 0 || targetIndex < 0 || targetIndex >= ids.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const targetId = ids[targetIndex];
+    const position = event.key === "ArrowUp" ? "before" : "after";
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: id, targetId, position, sectionId: secId })).catch((error) => ctx.actions.reportError(error, "pin-order"));
+  }, []);
   const onDragStartSec = (0, import_react50.useCallback)((event, secId) => {
     const ctx = dragCtx.current;
     if (!ctx || ctx.readOnly || ctx.sections.length < 2) return;
@@ -56636,6 +56668,21 @@ function TeamSidebar(props) {
     setDragItem(payload);
     event.dataTransfer?.setData?.("text/plain", secId);
     if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  }, []);
+  const onKeyDownSec = (0, import_react50.useCallback)((event, secId) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    const ctx = dragCtx.current;
+    if (!ctx || ctx.readOnly || ctx.sections.length < 2) return;
+    const ids = ctx.sections.map((s) => s.id);
+    const index = ids.indexOf(secId);
+    const targetIndex = event.key === "ArrowUp" ? index - 1 : index + 1;
+    if (index < 0 || targetIndex < 0 || targetIndex >= ids.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = reorderIdList(ids, secId, ids[targetIndex], event.key === "ArrowUp" ? "before" : "after");
+    if (!next) return;
+    void Promise.resolve(ctx.actions.reorderSections(next)).catch((error) => ctx.actions.reportError(error, "section"));
   }, []);
   const onDragOverSec = (0, import_react50.useCallback)((event, secId) => {
     const active = dragItemRef.current;
@@ -56647,6 +56694,7 @@ function TeamSidebar(props) {
         return;
       }
       event.preventDefault();
+      event.stopPropagation();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
       if (active.id === secId) {
         updateDrop(null);
@@ -56663,6 +56711,7 @@ function TeamSidebar(props) {
       return;
     }
     event.preventDefault();
+    event.stopPropagation();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
     updateDrop({ kind: "section-box", id: secId });
   }, [updateDrop]);
@@ -57134,7 +57183,8 @@ function TeamSidebar(props) {
     dropRow: dropTarget?.kind === "row-line" ? dropTarget : null,
     onDragStart,
     onDragOverRow,
-    onDropRow
+    onDropRow,
+    onKeyDownRow
   } : null;
   const canDragSection = wideContent && !roster.readOnly && sections.length > 1;
   const content = (0, import_react50.createElement)(
@@ -57149,6 +57199,9 @@ function TeamSidebar(props) {
         className: "bt-list",
         role: "region",
         "aria-label": t("Bot list"),
+        onDragOver: () => {
+          if (dragItemRef.current) updateDrop(null);
+        },
         onDragEnd: clearDrag,
         onDragLeave: (event) => {
           const nextTarget = event.relatedTarget;
@@ -57179,7 +57232,8 @@ function TeamSidebar(props) {
         rowDrag,
         onDragStartSec,
         onDragOverSec,
-        onDropSec
+        onDropSec,
+        onKeyDownSec
       }))
     ),
     foot
