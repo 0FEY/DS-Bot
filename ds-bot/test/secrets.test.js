@@ -99,8 +99,8 @@ const TEAM = {
 }
 
 let rt
-function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')) } = {}) {
-  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')), restart = false } = {}) {
+  if (!restart) writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
   const contributors = []
   const shellEnv = {
     register(contributor) {
@@ -396,6 +396,70 @@ test('saving a private group request does not disclose it through list_secrets',
   assert.equal(saved.value.purpose, '')
   assert.equal(bench.env('g-b2', `echo $DSH_SECRET_${name}`)[`DSH_SECRET_${name}`], value)
   assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
+})
+
+test('a rejected secret delivery is retried only on the original group work', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const deliver = rt.deliver
+  let calls = 0
+  rt.deliver = async options => {
+    if (++calls === 1) throw new Error('Injected delivery rejection')
+    return deliver(options)
+  }
+  assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, true)
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work.workId]])
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 0)
+})
+
+test('a persistently rejected private answer stays available for retry', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const answer = () => bench.call('secret-cancel', { requestId: request.id })
+  const deliver = rt.deliver
+  rt.deliver = async () => { throw new Error('Injected delivery rejection') }
+  assert.equal((await answer()).ok, false)
+  const team = await bench.view()
+  assert.equal(team.secretRequests.b2[0].status, 'pending')
+  assert.equal(team.inbox.items.some(item => item.ref === request.id), true)
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 1)
+  rt.deliver = deliver
+  assert.equal((await answer()).ok, true)
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work.workId]])
+})
+
+for (const withWork of [true, false]) test(`restart delivers a settled private answer once (${withWork ? 'room work' : 'direct invite'})`, async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  const work = withWork && rt.coordDb.createWork({
+    botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2', meta: { kind: 'room_call' },
+  }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const stored = rt.state.secretRequests.b2[0]
+  stored.status = 'canceled'
+  stored.settledAt = Date.now()
+  await rt.save({ required: true })
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  await bench.view()
+  rt.queryDeliveryStatus = async () => ({ status: bench.delivered.length ? 'running' : 'not_found' })
+  await rt.settleRoomBatches()
+  await rt.settleRoomBatches()
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work ? work.workId : undefined]])
+  if (work) assert.equal(rt.coordDb.getWork(work.workId).activeDeliveryKey, `secret:${request.id}`)
 })
 
 for (const endpoint of ['update-room', 'delete-room']) test(`${endpoint} silently closes private requests for the dropped group Session`, async (t) => {

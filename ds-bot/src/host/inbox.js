@@ -101,7 +101,7 @@ export function install(rt) {
     const pending = (map, each, sessionOf = (_botId, request) => request.sessionId) => {
       for (const [botId, list] of Object.entries(map ?? {})) {
         for (const request of Array.isArray(list) ? list : []) {
-          if (request?.status !== 'pending' || request.id === undefined || request.id === '') continue
+          if ((request?.status !== 'pending' && request?.answerPending !== true) || request.id === undefined || request.id === '') continue
           const sessionId = sessionOf(botId, request)
           if (sessionId !== undefined && archived(sessionId)) continue
           each(botId, request)

@@ -689,8 +689,10 @@ export function install(rt) {
   }
   const trimRequests = (list) => {
     while (list.length > MAX_REQUESTS) {
-      const settled = list.findIndex(entry => entry.status !== 'pending')
-      list.splice(settled === -1 ? 0 : settled, 1)
+      const settled = list.findIndex(entry => entry.status !== 'pending' && entry.answerPending !== true)
+      const drop = settled === -1 ? list.findIndex(entry => entry.answerPending !== true) : settled
+      if (drop === -1) return
+      list.splice(drop, 1)
     }
   }
 
@@ -750,39 +752,124 @@ export function install(rt) {
     return `$${envName(name)} in bash, or $env:${envName(name)} in PowerShell`
   }
 
+  const groupAnswerText = status => status === 'canceled'
+    ? 'The user canceled your private request. Do not ask again unless the user brings it up; carry on without it or explain what is blocked without naming the key.'
+    : groupKeyReady('The key you requested privately is ready.')
+
+  const groupAnswerWait = (db, request) => db?.listWaits({ kind: 'secret', targetId: `secret:${request.id}`, limit: 1 })[0]
+
+  async function deliverGroupAnswer(botId, request, { recover = false } = {}) {
+    const db = existingWritableCoordDb()
+    const wait = groupAnswerWait(db, request)
+    const work = wait === undefined ? undefined : db.getWork(wait.workId)
+    const sessionId = groupSecretSession(botId, request)
+    if (sessionId === undefined || (wait !== undefined && (!work || TERMINAL_WORK_STATUSES.has(work.status)))) {
+      throw new Error('The group work for this request is gone')
+    }
+    const text = groupAnswerText(request.status)
+    const key = `secret:${request.id}`
+    const resume = async () => {
+      const priorSession = request.answerSessionId ?? (recover ? request.sessionId : undefined)
+      if (priorSession !== undefined) {
+        const delivery = await rt.queryDeliveryStatus(priorSession, { idempotencyKey: key })
+        if (delivery?.consumed === true || ['queued', 'running', 'completed', 'yielded'].includes(delivery?.status)) return false
+      }
+      request.answerSessionId = sessionId
+      await rt.save({ required: true })
+      if (groupSecretSession(botId, request) !== sessionId) throw new Error('The group part changed; retry answering the request')
+      if (work) {
+        const attempt = db.recordDirectDeliveryAttempt({ workId: work.workId, idempotencyKey: key, sessionId })
+        if (TERMINAL_WORK_STATUSES.has(attempt.status)) throw new Error('The group work for this request is gone')
+      }
+      let enqueued = false
+      await rt.deliver({
+        toId: botId, role: 'secret', text, sessionId, roomId: request.roomId, work: work?.workId, idempotencyKey: key,
+        shouldEnqueue: () => (enqueued = groupSecretSession(botId, request) === sessionId
+          && (!work || db.getWork(work.workId)?.activeDeliveryKey === key)),
+      })
+      if (!enqueued) throw new Error('The group work for this request changed; retry answering the request')
+      return true
+    }
+    let resumed
+    try {
+      resumed = await resume()
+    } catch {
+      resumed = await resume()
+    }
+    if (wait?.status === 'open') {
+      const renderedText = `[Secret card]\n${text}`
+      db.transaction(() => {
+        const res = db.resolveWait({
+          waitId: wait.waitId,
+          status: request.status === 'canceled' ? 'cancelled' : 'resolved',
+          resolution: { requestId: request.id, status: request.status },
+          inboxMessage: {
+            kind: 'answer',
+            senderAddress: 'user',
+            dedupKey: key,
+            bodyPreview: renderedText,
+            payload: { text, renderedText, role: 'secret', requestId: request.id, status: request.status },
+          },
+          wake: false,
+        })
+        if (res.message) db.ackInboxSeq(wait.workId, res.message.seq)
+      })
+    }
+    request.answerDelivered = true
+    delete request.answerPending
+    await rt.save({ required: true })
+    return resumed
+  }
+
+  async function recoverGroupSecretAnswers() {
+    const db = existingWritableCoordDb()
+    const recovering = new Set()
+    await mutate(async () => {
+      for (const [botId, requests] of Object.entries(state.secretRequests ?? {})) {
+        for (const request of requests) {
+          if (request.roomId === undefined || request.status === 'pending' || request.answerDelivered
+            || groupSecretSession(botId, request) === undefined) continue
+          const wait = groupAnswerWait(db, request)
+          if (wait?.resolution?.reason) continue
+          if (wait) {
+            const work = db.getWork(wait.workId)
+            if (!work || TERMINAL_WORK_STATUSES.has(work.status)) continue
+            if (wait.status !== 'open' && db.listInbox(wait.workId, { limit: Infinity })
+              .some(message => message.waitId === wait.waitId && message.readAt != null)) continue
+          }
+          try {
+            if (await deliverGroupAnswer(botId, request, { recover: true }) && wait) recovering.add(wait.workId)
+          } catch (error) {
+            if (wait) recovering.add(wait.workId)
+            rt.warn('ds-bot: recovering private group request %s failed: %s', request.id, error?.message ?? error)
+          }
+        }
+      }
+    })
+    return recovering
+  }
+
   async function tell(botId, text, request, status) {
     if (rt.botOf(botId) === undefined) return
-    const group = request?.roomId !== undefined
+    if (request?.roomId !== undefined) return deliverGroupAnswer(botId, request)
     const db = existingWritableCoordDb()
     let wait
     let delivered = false
     try {
-      if (group) {
-        text = status === 'canceled'
-          ? 'The user canceled your private request. Do not ask again unless the user brings it up; carry on without it or explain what is blocked without naming the key.'
-          : groupKeyReady('The key you requested privately is ready.')
-        wait = db?.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
-      }
-      const sessionId = group ? groupSecretSession(botId, request) : undefined
-      if (!group || sessionId !== undefined) {
-        const work = wait === undefined ? undefined : db.getWork(wait.workId)
-        if (work !== undefined && work.sessionId !== sessionId) db.rebindSession(work.workId, sessionId)
-        await rt.deliver({
-          toId: botId,
-          role: 'secret',
-          text,
-          ...(group ? { sessionId, roomId: request.roomId, work: wait?.workId } : {}),
-          ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
-        })
-        delivered = true
-      }
+      await rt.deliver({
+        toId: botId,
+        role: 'secret',
+        text,
+        ...(request?.id ? { idempotencyKey: `secret:${request.id}` } : {}),
+      })
+      delivered = true
     } catch (error) {
       rt.warn('ds-bot: secret note to %s failed: %s', botId, error)
     }
     if (!db || !request?.id) return
     let wokeWorkId
     try {
-      wait ??= db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
+      wait = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}`, limit: 1 })[0]
       if (wait !== undefined) {
         const renderedText = `[Secret card]\n${text}`
         db.transaction(() => {
@@ -791,7 +878,7 @@ export function install(rt) {
             status: status === 'canceled' ? 'cancelled' : 'resolved',
             resolution: {
               requestId: request.id,
-              ...(group ? {} : { name: request.name }),
+              name: request.name,
               status: status ?? request.status,
               ...(request.scope !== undefined ? { scope: request.scope } : {}),
             },
@@ -804,12 +891,12 @@ export function install(rt) {
                 text,
                 renderedText,
                 role: 'secret',
-                ...(group ? {} : { secretName: request.name }),
+                secretName: request.name,
                 requestId: request.id,
                 status: status ?? request.status,
               },
             },
-            wake: !delivered && !group,
+            wake: !delivered,
           })
           if (delivered && res?.message?.seq !== undefined) {
             db.ackInboxSeq(wait.workId, res.message.seq)
@@ -849,8 +936,11 @@ export function install(rt) {
 
   function cancelGroupSecretRequests(roomId, botId, sessionIds) {
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
-      if (request.roomId !== roomId || !sessionIds.includes(request.sessionId) || request.status !== 'pending') continue
+      if (request.roomId !== roomId || !sessionIds.includes(request.sessionId)
+        || (request.status !== 'pending' && request.answerPending !== true)) continue
       settle(botId, request, 'canceled')
+      request.answerDelivered = true
+      delete request.answerPending
       cancelCoordSecretWait(request.id, 'group_session_removed')
     }
   }
@@ -865,6 +955,7 @@ export function install(rt) {
         if ((request.delivery ?? 'vault') !== 'vault') continue
         if (except?.roomId === undefined && canUse(secret, botId)) {
           settle(botId, request, 'saved')
+          if (request.roomId !== undefined) request.answerPending = true
           notes.push([botId, savedNote(name, `The user saved ${name}, and you may use it now.`), request, 'saved'])
         } else {
           request.kind = secret ? 'allow' : 'fill'
@@ -876,7 +967,7 @@ export function install(rt) {
   async function commit(notes) {
     changed()
     await persist()
-    await rt.save()
+    await rt.save({ required: notes.some(([, , request]) => request?.roomId !== undefined) })
     for (const [botId, text, request, status] of notes) await tell(botId, text, request, status)
   }
 
@@ -1237,6 +1328,7 @@ export function install(rt) {
           }
         }
         settle(botId, request, 'saved')
+        if (request.roomId !== undefined) request.answerPending = true
         notes.push([botId, savedNote(request.name, `The user saved ${request.name} for ${scopeText(scope)}.`), request, 'saved'])
         reconcile(request.name, notes, request)
         await commit(notes)
@@ -1303,6 +1395,7 @@ export function install(rt) {
       if (!canUse(secret, botId)) secret.scope = [...new Set([...secret.scope, botId])]
       secret.updatedAt = Date.now()
       settle(botId, request, 'allowed')
+      if (request.roomId !== undefined) request.answerPending = true
       const notes = [[botId, savedNote(request.name, `The user let you use ${request.name}.`), request, 'allowed']]
       reconcile(request.name, notes, request)
       await commit(notes)
@@ -1311,7 +1404,8 @@ export function install(rt) {
     async 'secret-cancel'(body) {
       const { botId, request } = pendingRequest(body.requestId)
       settle(botId, request, 'canceled')
-      await rt.save()
+      if (request.roomId !== undefined) request.answerPending = true
+      await rt.save({ required: request.roomId !== undefined })
       await tell(botId, `The user canceled your request for ${request.name}. Do not ask for it again unless the user brings it up; carry on without it, or tell the user what you cannot do without it.`, request, 'canceled')
       return true
     },
@@ -1350,6 +1444,15 @@ export function install(rt) {
   function secretEndpoint(endpoint, body) {
     return mutate(async () => {
       await loadSecrets()
+      if (['secret-set', 'secret-allow', 'secret-cancel'].includes(endpoint) && body?.requestId !== undefined) {
+        const found = findRequest(String(body.requestId))
+        if (found?.request.answerPending === true) {
+          await deliverGroupAnswer(found.botId, found.request)
+          if (endpoint === 'secret-cancel') return true
+          const secret = secrets.get(found.request.name)
+          return secret === undefined ? { status: found.request.status } : secretView(secret)
+        }
+      }
       if (store.locked && LOCKED_ENDPOINTS.has(endpoint)) throw new Error(LOCKED)
       return endpoints[endpoint](body ?? {})
     })
@@ -1724,6 +1827,7 @@ export function install(rt) {
     secretEnvForSession: sessionId => resolveEnv(() => botForSecretSession(sessionId)),
     secretEndpoint,
     groupSecretSession,
+    recoverGroupSecretAnswers,
     cancelGroupSecretRequests,
     forgetBotSecrets,
     loadSecrets,

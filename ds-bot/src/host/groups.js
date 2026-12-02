@@ -2864,6 +2864,7 @@ export function install(rt) {
   // restarts recover completed results, adopt queued/running turns via group-owned observers,
   // or visibly pause yielded/interrupted work as `needs_verification` instead of blindly stopping.
   rt.settleRoomBatches = async () => {
+    const resumedSecrets = await rt.recoverGroupSecretAnswers?.()
     if (typeof rt.hasExistingCoordDb === 'function' && !rt.hasExistingCoordDb()) return
     const handle = writableDb()
     if (handle === null) return
@@ -2879,9 +2880,11 @@ export function install(rt) {
     })
     const wokenThisPass = new Set()
     for (const snapshot of active) {
+      if (resumedSecrets?.has(snapshot.workId)) continue
       const work = handle.getWork(snapshot.workId)
       if (!work || TERMINAL_STATUSES.has(work.status)) continue
       if (isHeldRoomStatus(work.status)) continue
+      if (handle.listWaits({ workId: work.workId, kind: 'secret', status: 'open', limit: 1 }).length > 0) continue
       const room = rt.roomOf(work.roomId)
       const member = rt.botOf(work.botId)
       if (room === undefined || member === undefined) {

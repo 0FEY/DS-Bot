@@ -583,7 +583,8 @@ export function createRunCoordinator(rt, auth) {
       const requests = rt.own(state.secretRequests, owner.botId)
       if (!Array.isArray(requests)) continue
       for (const request of requests) {
-        if (request?.status === 'pending' && request.roomId === roomId && rt.groupSecretSession(owner.botId, request) === sessionId) {
+        if ((request?.status === 'pending' || request?.answerPending === true)
+          && request.roomId === roomId && rt.groupSecretSession(owner.botId, request) === sessionId) {
           yield { request, botId: owner.botId, sessionId }
         }
       }
