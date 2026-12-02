@@ -1489,6 +1489,7 @@ export function install(rt) {
     if (state.views !== undefined) delete state.views[sessionId]
     if (state.closedCards !== undefined) delete state.closedCards[sessionId]
     if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sessionId]
+    rt.cancelGroupSecretRequests?.(room.id, botId, sessionId)
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)
     rt.renewMemory?.(sessionId)
@@ -1506,6 +1507,7 @@ export function install(rt) {
   const retireGroupSession = (room, botId) => {
     const sessionId = room.sessions?.[botId]
     if (sessionId === undefined) return
+    rt.cancelGroupSecretRequests?.(room.id, botId, sessionId)
     delete room.sessions[botId]
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)

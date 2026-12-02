@@ -834,6 +834,14 @@ export function install(rt) {
     if (status === 'saved' || status === 'allowed') request.scope = secrets.get(request.name)?.scope ?? 'all'
   }
 
+  function cancelGroupSecretRequests(roomId, botId, sessionId) {
+    for (const request of rt.own(state.secretRequests, botId) ?? []) {
+      if (request.roomId !== roomId || request.sessionId !== sessionId || request.status !== 'pending') continue
+      settle(botId, request, 'canceled')
+      cancelCoordSecretWait(request.id, 'group_session_removed')
+    }
+  }
+
   // After any change to `name`, every pending card for it either resolves (its Bot can
   // use the key now) or shows the form that still applies.
   function reconcile(name, notes, except) {
@@ -1681,6 +1689,7 @@ export function install(rt) {
     prepareSecretEnvForSession,
     secretEnvForSession: sessionId => resolveEnv(() => botForSecretSession(sessionId)),
     secretEndpoint,
+    cancelGroupSecretRequests,
     forgetBotSecrets,
     loadSecrets,
     resolveExternalForBot,

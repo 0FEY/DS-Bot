@@ -377,6 +377,40 @@ for (const outcome of ['save', 'allow', 'cancel', 'reconcile']) {
   })
 }
 
+for (const endpoint of ['update-room', 'delete-room']) test(`${endpoint} silently closes private requests for the dropped group Session`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  await bench.tool('request_secret', { name: 'OWN_CHAT_KEY', purpose: 'Own chat work' }, 'b2')
+  const before = await bench.view()
+  const [group, own] = before.secretRequests.b2
+  assert.equal(before.inbox.items.some(item => item.ref === group.id), true)
+  assert.equal(db.listWaits({ workId: work.workId, kind: 'secret' })[0]?.status, 'open')
+
+  const result = await bench.call(endpoint, { id: 'r1', members: ['m1', 'c3'] })
+  assert.equal(result.ok, true, result.error?.message)
+  const after = await bench.view()
+  assert.equal(after.inbox.items.some(item => item.ref === group.id), false)
+  assert.equal(after.inbox.items.some(item => item.ref === own.id), true)
+  assert.equal(after.secretRequests.b2.find(entry => entry.id === group.id)?.status, 'canceled')
+  assert.equal(db.listWaits({ workId: work.workId, kind: 'secret' })[0]?.status, 'cancelled')
+  assert.equal((await bench.call('secret-cancel', { requestId: group.id })).ok, false)
+  assert.deepEqual(bench.delivered, [])
+})
+
+test('the Inbox hides a legacy private group request whose Session no longer exists', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  rt.state.secretRequests = {
+    b2: [{ id: 'stale-request', roomId: 'r1', sessionId: 'g-old', status: 'pending' }],
+  }
+  assert.equal((await bench.view()).inbox.items.some(item => item.ref === 'stale-request'), false)
+})
+
 test('group secret requests never fall back to a foreground work or expose non-vault delivery', async (t) => {
   const bench = start()
   t.after(bench.stop)
