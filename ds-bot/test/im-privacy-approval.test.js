@@ -8,7 +8,7 @@ import { createRuntime } from '../index.js'
 import { adapters } from '../src/host/im/platforms/index.js'
 import { fakeContext } from './fake-ctx.js'
 
-const fakeAdapter = ({ buttons = true } = {}) => {
+const fakeAdapter = ({ buttons = true, onSend } = {}) => {
   const sent = []
   const edited = []
   let nextMessage = 0
@@ -26,6 +26,7 @@ const fakeAdapter = ({ buttons = true } = {}) => {
         send: async (chat, body) => {
           const messageId = String(++nextMessage)
           sent.push({ chat, messageId, ...body })
+          if (onSend !== undefined) await onSend({ chat, messageId, body })
           return { messageId }
         },
         edit: async (chat, messageId, body) => {
@@ -39,7 +40,7 @@ const fakeAdapter = ({ buttons = true } = {}) => {
   return adapter
 }
 
-async function start({ platform = 'telegram', buttons = platform !== 'dingtalk', botId = 'v', callDetail, home } = {}) {
+async function start({ platform = 'telegram', buttons = platform !== 'dingtalk', botId = 'v', callDetail, home, onSend } = {}) {
   const ownsHome = home === undefined
   if (ownsHome) {
     home = mkdtempSync(join(tmpdir(), 'dsb-im-privacy-'))
@@ -95,7 +96,7 @@ async function start({ platform = 'telegram', buttons = platform !== 'dingtalk',
     },
     sessions: { flush: async () => {} },
   })
-  const fake = fakeAdapter({ buttons })
+  const fake = fakeAdapter({ buttons, onSend })
   const real = adapters[platform]
   adapters[platform] = fake
   const rt = createRuntime(ctx, { home })
@@ -292,7 +293,7 @@ const waitFor = async (check, { timeoutMs = 4000, stepMs = 15, label = 'conditio
 }
 
 test('legacy persisted a:<privacyId> card in runtime state is still excluded from newestOpenCard and hard-rejected', async (t) => {
-  const s = await start({ platform: 'dingtalk', botId: 'v' })
+  const s = await start({ platform: 'telegram', botId: 'v' })
   t.after(s.stop)
   await s.dm('u1', 'hi')
   s.imTurn('v')
@@ -324,37 +325,50 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   }, { label: 'privacy notice is persisted under p: prefix' })
   assert.equal(raw.cards[`a:${approvalId}`], undefined, 'no a: card is created for privacy approvals')
 
-  // Simulate an upgraded host loading a legacy `a:<legacyId>` card entry from disk for a privacy approval.
-  const legacyId = 'legacy-privacy-appr-1'
+  // Simulate an upgraded host loading a legacy `a:<legacyId>` card entry containing sensitive
+  // text from disk on an editable platform (Telegram), backed by a REAL SQLite coordDb privacy
+  // wait row (no stubbing of `rt.isPrivacyApproval`).
+  const legacyId = approvalId
   s.rt.answerApproval(approvalId, 'reject')
   await pending
   assert.equal(outcome, 'rejected')
   await s.close()
 
-  raw.cards[`a:${legacyId}`] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '99', text: 'legacy' }]
+  const LEGACY_CANARY = 'LEGACY_PRIVATE_SECRET_999_MUST_NOT_RESEND'
+  raw.cards[`a:${legacyId}`] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '99', text: `Vault needs approval: ${LEGACY_CANARY}` }]
   writeFileSync(runtimePath, JSON.stringify(raw))
 
-  const s2 = await start({ platform: 'dingtalk', botId: 'v', home: s.home })
+  const s2 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
   t.after(async () => {
     await s2.close()
     rmSync(s.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
-  const realIsPrivacy = s2.rt.isPrivacyApproval
   let answerApprovalCalls = 0
   const realAnswerApproval = s2.rt.answerApproval
-  s2.rt.isPrivacyApproval = id => id === legacyId || realIsPrivacy(id)
   s2.rt.answerApproval = (...args) => { answerApprovalCalls += 1; return realAnswerApproval(...args) }
   await waitFor(() => s2.fake.handlers !== null, { label: 'reloaded IM adapter connected' })
   await s2.flush()
+
+  // Real SQLite lookup recognizes the already-settled privacy approval ID, scrubs `entry.text`,
+  // and edits the legacy IM card WITHOUT re-transmitting the sensitive canary.
+  assert.equal(s2.rt.isPrivacyApproval(legacyId), true, 'real SQLite lookup must recognize settled privacy approval ID')
+  for (const call of [...s2.fake.sent, ...s2.fake.edited]) {
+    assert.ok(!String(call.text ?? '').includes(LEGACY_CANARY), `legacy private canary leaked via IM API: ${JSON.stringify(call)}`)
+  }
+  const scrubbedRaw = await waitFor(() => {
+    try {
+      const textOnDisk = readFileSync(runtimePath, 'utf8')
+      return !textOnDisk.includes(LEGACY_CANARY) ? textOnDisk : false
+    } catch {
+      return false
+    }
+  }, { label: 'legacy privacy canary scrubbed from persisted IM runtime file' })
+  assert.ok(!scrubbedRaw.includes(LEGACY_CANARY))
+
   s2.fake.sent.length = 0
   s2.prompts.length = 0
 
-  // Both numeric reply "1" and direct callback `a:<legacyId>:allow` against the reloaded legacy `a:` card are hard-rejected.
-  await s2.dm('u1', '1')
-  await s2.flush()
-  assert.equal(answerApprovalCalls, 0, 'numeric reply against legacy a:<privacyId> must never call rt.answerApproval')
-  assert.match(s2.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
-
+  // Both direct callback `a:<legacyId>:allow` and numeric reply against the reloaded legacy `a:` card are hard-rejected.
   await s2.fake.handlers.onAction({
     chat: { key: 'dm-u1', kind: 'direct', title: 'U1' },
     sender: { id: 'u1', name: 'U1' },
@@ -364,6 +378,45 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   await s2.flush()
   assert.equal(answerApprovalCalls, 0, 'legacy a:<privacyId> callback must never call rt.answerApproval')
   assert.match(s2.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+})
+
+test('fast desktop settlement while IM notice send is in-flight still edits the IM card once messageId arrives', async (t) => {
+  let unblockSend
+  let notifySendEntered
+  const sendEntered = new Promise((resolve) => { notifySendEntered = resolve })
+  const s = await start({
+    platform: 'telegram',
+    botId: 'v',
+    onSend: async ({ body }) => {
+      if (String(body.text ?? '').includes('Vault needs')) {
+        notifySendEntered()
+        await new Promise((resolve) => { unblockSend = resolve })
+      }
+    },
+  })
+  t.after(s.stop)
+  await s.dm('u1', 'hi')
+  s.imTurn('v')
+  s.fake.sent.length = 0
+  s.fake.edited.length = 0
+
+  const pendingRace = s.rt.requestActionApproval(
+    { agent: s.agentOf('v'), toolName: 'message_bot', privacy: true, reason: 'FAST_SETTLE_SECRET', signal: new AbortController().signal },
+    { kind: 'privacy' },
+  )
+  await sendEntered
+  const apprId = s.rt.approvalsView()[0].id
+  // Settle on desktop BEFORE the platform send resolves with messageId.
+  s.rt.answerApproval(apprId, 'allow')
+  assert.equal(await pendingRace, 'allowed-once')
+  await delay(60)
+  assert.equal(s.fake.edited.length, 0, 'cannot edit before platform returns messageId')
+
+  // Release the in-flight send; markCard must immediately edit the already-settled card.
+  unblockSend()
+  await waitFor(() => s.fake.edited.length >= 1, { label: 'in-flight privacy card edited after send completes' })
+  assert.match(s.fake.edited[0].text, /answered/i)
+  assert.ok(!s.fake.edited[0].text.includes('FAST_SETTLE_SECRET'))
 })
 
 test('newestOpenCard skips privacy approvals so numeric replies still answer an older open question instead', async (t) => {

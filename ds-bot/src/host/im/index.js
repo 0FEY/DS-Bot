@@ -313,6 +313,8 @@ export function install(rt) {
   // ---------------------------------------------------------------- runtime file
   const runtimes = new Map() // id → { data: {runtime, cards, sent}, timer }
   const resendCards = new WeakSet()
+  const inFlightCards = new Set()
+  const inFlightCardKey = (connId, cardKey, chatKey) => `${connId}\0${cardKey}\0${chatKey}`
   const MAX_SEEN_INBOUND_IDS = 1000
   const seenInboundIds = new Set()
   const markInboundSeen = (key) => {
@@ -337,8 +339,14 @@ export function install(rt) {
       if (!Number.isSafeInteger(number) || number < 1) continue
       viewCodeSeq = Math.max(viewCodeSeq, number)
     }
-    for (const entries of Object.values(cards)) {
+    let scrubbedLegacyPrivacy = false
+    for (const [cardKey, entries] of Object.entries(cards)) {
+      const legacyPrivacy = cardKey.startsWith('a:') && rt.isPrivacyApproval?.(cardKey.slice(2)) === true
       for (const entry of entries) {
+        if (legacyPrivacy && entry.text !== undefined) {
+          entry.text = undefined
+          scrubbedLegacyPrivacy = true
+        }
         const code = /^V([1-9]\d*)$/.exec(entry.code ?? '')
         const number = code === null ? 0 : Number(code[1])
         if (code !== null && Number.isSafeInteger(number)) {
@@ -360,7 +368,7 @@ export function install(rt) {
       timer: undefined,
     }
     runtimes.set(id, held)
-    if (!hasLegacyCutoff) await writeRuntime(id)
+    if (!hasLegacyCutoff || scrubbedLegacyPrivacy) await writeRuntime(id)
     return held
   }
   const DISPOSE_DRAIN_MS = 2_000
@@ -422,21 +430,33 @@ export function install(rt) {
   // Sent cards: cardKey → [{ chatKey, messageId, answer? }]. Persisted so a restart
   // does not send a card twice; an `answer` marks it settled from this side.
   const markCard = async (id, cardKey, chatKey, messageId, body) => {
+    inFlightCards.delete(inFlightCardKey(id, cardKey, chatKey))
     const data = await dataOf(id)
     const entries = data.cards[cardKey] ?? []
     const held = entries.find(entry => entry.chatKey === chatKey)
+    const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
+    const safeBody = legacyPrivacy ? undefined : body
     if (held !== undefined) {
       held.messageId = messageId ?? held.messageId
-      held.text = body ?? held.text
+      held.text = legacyPrivacy ? undefined : (safeBody ?? held.text)
       held.delivered = true
     } else {
-      entries.push({ chatKey, messageId, text: body })
+      entries.push({ chatKey, messageId, text: safeBody, delivered: true })
     }
     data.cards[cardKey] = entries
     scheduleWrite(id)
     if (held?.code !== undefined) await writeRuntime(id)
+    // If the card was already settled while its platform send was in-flight,
+    // immediately run settledEdits now that `messageId` is recorded so IM does
+    // not keep showing a stale "needs approval" card.
+    const updated = held ?? entries.at(-1)
+    if (updated?.answer !== undefined && updated.edited !== true && updated.messageId !== undefined) {
+      const conn = connections()[id]
+      if (conn !== undefined) await settledEdits(conn)
+    }
   }
   const unmarkCard = async (id, cardKey, chatKey) => {
+    inFlightCards.delete(inFlightCardKey(id, cardKey, chatKey))
     const data = await dataOf(id)
     const entries = data.cards[cardKey]
     if (entries === undefined) return
@@ -2018,6 +2038,7 @@ export function install(rt) {
         }
       }
       const message = entries.find(entry => entry.chatKey === chatKey).text
+      inFlightCards.add(inFlightCardKey(conn.id, cardKey, chatKey))
       enqueueAfterStage(conn, chatKey, {
         chat: { key: chatKey, kind: chat.kind, title: chat.title },
         text: message,
@@ -2105,17 +2126,24 @@ export function install(rt) {
     const runner = runners.get(conn.id)
     const data = runtimes.get(conn.id)?.data
     if (runner?.handle.edit === undefined || data === undefined) return
-    for (const entries of Object.values(data.cards)) {
+    for (const [cardKey, entries] of Object.entries(data.cards)) {
+      const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
       for (const entry of entries) {
+        if (legacyPrivacy && entry.text !== undefined) {
+          // Scrub pre-upgrade legacy `a:<privacyId>` text before any edit or save so
+          // private outbound content is never re-transmitted to third-party IM APIs.
+          entry.text = undefined
+          scheduleWrite(conn.id)
+        }
         if (entry.answer === undefined || entry.messageId === undefined || entry.edited === true) continue
         const chat = conn.chats?.[entry.chatKey]
         if (chat === undefined) continue
         entry.edited = true
-        const body = entry.text !== undefined ? `${entry.text}\n— ${entry.answer}` : `(${text('answered')})`
+        const body = !legacyPrivacy && entry.text !== undefined ? `${entry.text}\n— ${entry.answer}` : `(${text('answered')})`
         // The platform sent the card as its own final chunk; tell the adapter how much of
         // `body` was already on screen so an edit rewrites that chunk instead of the head
         // of the card.
-        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: entry.text?.length }).catch(() => {})
+        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: legacyPrivacy ? undefined : entry.text?.length }).catch(() => {})
         scheduleWrite(conn.id)
       }
     }
@@ -2136,6 +2164,15 @@ export function install(rt) {
             : cardKey.startsWith('s:') ? openSecret.has(cardKey)
               : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
       for (const [cardKey, entries] of Object.entries(data.cards)) {
+        const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
+        if (legacyPrivacy) {
+          for (const entry of entries) {
+            if (entry.text !== undefined) {
+              entry.text = undefined
+              touched = true
+            }
+          }
+        }
         if (openCard(cardKey)) continue
         for (const entry of entries) {
           if (entry.answer === undefined) {
@@ -2155,6 +2192,7 @@ export function install(rt) {
       for (const [cardKey, entries] of Object.entries(data.cards)) {
         if (openCard(cardKey)) continue
         const droppable = entries.length === 0 || entries.every(entry => entry.answer !== undefined
+          && !inFlightCards.has(inFlightCardKey(conn.id, cardKey, entry.chatKey))
           && (entry.edited === true || entry.messageId === undefined || !editable || conn.chats?.[entry.chatKey] === undefined))
         const recentCode = entries.some(entry => entry.code !== undefined && Number(entry.code.slice(1)) > data.viewCodeSeq - RECENT_VIEW_CODES_KEEP)
         if (droppable && !recentCode) {
