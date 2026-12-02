@@ -1370,28 +1370,35 @@ export function install(rt) {
       const history = compactInput
         ? fitHistoryForOutput(stripped, { route, window, targetOutput: maxTokens, prompt, minimalSystem: 'You are writing a concise internal handoff note for this conversation.' })
         : stripped
+      // A handoff note is no compaction checkpoint: it is written once per part switch,
+      // so purpose stays 'handoff' (third-party gateways reserve 'compaction' for the
+      // checkpoints they replace). Keep its messages untagged by `rt.tagUsage` so
+      // `rt.ownRequest()` remains false and `images.js` still converts live image blocks
+      // in history for text-only models; `usage.js` buckets `purpose: 'handoff'` into
+      // `'compaction'` directly.
+      const noteMessages = () => [...history, { role: 'user', content: [{ type: 'text', text: prompt }] }]
       const callOptions = keepPrefix
         ? {
             ...route,
             provider: route.provider,
             model: route.model,
-            messages: [...history, { role: 'user', content: [{ type: 'text', text: prompt }] }],
+            messages: noteMessages(),
             toolHistory: session.toolHistory(),
             ...(header.tools ? { tools: [...header.tools] } : {}),
             ...(maxTokens !== undefined ? { maxTokens } : {}),
             sessionId: session.id,
-            purpose: 'compaction',
+            purpose: 'handoff',
             signal,
           }
         : {
             provider: route.provider,
             model: route.model,
             ...(effort === undefined ? {} : { reasoningEffort: effort }),
-            messages: [...history, { role: 'user', content: [{ type: 'text', text: prompt }] }],
+            messages: noteMessages(),
             ...(dropTools ? {} : { toolHistory: session.toolHistory(), ...(header.tools ? { tools: [...header.tools] } : {}) }),
             maxTokens,
             sessionId: session.id,
-            purpose: 'compaction',
+            purpose: 'handoff',
             signal,
           }
       if (keepPrefix) markPrefixReusableCompaction(callOptions)
@@ -1911,7 +1918,10 @@ export function install(rt) {
       messages: rt.tagUsage([{ role: 'user', content: [{ type: 'text', text: request }] }], { sessionId: agent.id, kind: 'compaction' }),
       maxTokens: Math.min(STEWARD_MAX_TOKENS, limit),
       sessionId: session.id,
-      purpose: 'compaction',
+      // The steward decides whether and how room is made; it is no compaction
+      // checkpoint itself, so gateways that refuse 'compaction' still answer it,
+      // while its usage stays in the "Compaction and handoff" bucket through the tag.
+      purpose: 'steward',
       signal: AbortSignal.timeout(STEWARD_TIMEOUT_MS),
     }
     const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))

@@ -71,7 +71,7 @@ async function bootRealDshBot(t, {
     }
     async *stream(req) {
       const sys = req.system ?? ''
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const lastText = (req.messages?.at(-1)?.content ?? []).map(b => b.text ?? '').join('\n')
         const isSteward = sys.includes('context steward')
         const isNote = !isSteward && /handoff note/i.test(lastText)
@@ -1517,7 +1517,7 @@ test('real DSH JSONL persistence flushes buffered handoff out of drainPaused on 
       }
     }
     async *stream(req) {
-      const text = req.purpose === 'compaction'
+      const text = ['compaction', 'handoff', 'steward'].includes(req.purpose)
         ? (req.system?.includes('context steward')
           ? JSON.stringify({ action: 'switch', reason: 'move on' })
           : validNote('jsonl-handoff-marker'))
@@ -1701,7 +1701,7 @@ test('real DSH agent-loop paused after inbox.claim() keeps handoffPending set un
       }
     }
     async *stream(req) {
-      const text = req.purpose === 'compaction'
+      const text = ['compaction', 'handoff', 'steward'].includes(req.purpose)
         ? (req.system?.includes('context steward')
           ? JSON.stringify({ action: 'switch', reason: 'move on' })
           : validNote('claim-window-marker'))
