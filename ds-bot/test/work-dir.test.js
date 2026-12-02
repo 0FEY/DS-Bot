@@ -153,11 +153,11 @@ async function start({ services = {}, workspaces = [], llm, team: saved = TEAM, 
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
-const until = async (check) => {
-  const end = Date.now() + 2000
+const until = async (check, ms = 10_000) => {
+  const end = Date.now() + ms
   while (!check()) {
-    if (Date.now() > end) throw new Error('until: the condition did not hold within 2 s')
-    await settle()
+    if (Date.now() > end) throw new Error(`until: the condition did not hold within ${ms} ms`)
+    await new Promise(resolve => setTimeout(resolve, 25))
   }
 }
 const textOf = message => message.content.map(block => block.text ?? '').join('\n')

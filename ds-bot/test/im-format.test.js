@@ -19,6 +19,15 @@ test('Markdown becomes Telegram HTML', () => {
   assert.equal(toTelegramHtml('done ~~deal~~'), 'done <s>deal</s>')
 })
 
+test('Telegram escapes link destinations once in the quoted HTML attribute', () => {
+  const url = 'https://example.com/?a=1&b=<x>&c="two"&literal=&amp;'
+  const link = '[A & B](' + url + ')'
+  assert.deepEqual(chunkTelegram(link), [{
+    html: '<a href="https://example.com/?a=1&amp;b=&lt;x&gt;&amp;c=&quot;two&quot;&amp;literal=&amp;amp;">A &amp; B</a>',
+    text: 'A & B (' + url + ')',
+  }])
+})
+
 test('Telegram preserves headings and tables inside tilde and backtick code fences', () => {
   for (const [open, shorter, other, close] of [
     ['~~~sh', '~~', '   ```', '~~~'],
@@ -328,8 +337,8 @@ test('Telegram leaves an empty ATX heading as literal text', () => {
 test('an oversized Telegram heading keeps legacy chunks with its inline code intact', () => {
   const markdown = '# Run `**keep**` ' + 'x'.repeat(4096)
   assert.deepEqual(chunkTelegram(markdown), [
-    { html: '# Run <code>**keep**</code> ' + 'x'.repeat(4068), text: '# Run keep ' + 'x'.repeat(4085) },
-    { html: 'x'.repeat(28), text: 'x'.repeat(11) },
+    { html: '# Run <code>**keep**</code> ' + 'x'.repeat(4068), text: '# Run **keep** ' + 'x'.repeat(4081) },
+    { html: 'x'.repeat(28), text: 'x'.repeat(15) },
   ])
 })
 
@@ -349,6 +358,11 @@ test('Markdown becomes plain text', () => {
   assert.equal(toPlain('```\nlet x = 1\n```'), 'let x = 1')
 })
 
+test('plain text preserves the literal content of inline code spans', () => {
+  const code = '**bold** __name__ *glob* _key_ ~~strike~~ [label](https://example.invalid)'
+  assert.equal(toPlain('**Run `' + code + '` now**'), 'Run ' + code + ' now')
+})
+
 test('long Telegram table cells use legacy HTML and plain-text cuts', () => {
   const value = '😀 & < '.repeat(500).trim()
   const header = 'Bot | Status\n--- | ---'
@@ -365,13 +379,12 @@ test('Telegram preserves legacy chunks for an oversized table cell with inline c
   const value = 'cat *.log *.txt ' + 'x'.repeat(4200)
   const header = 'Command | Output\n--- | ---'
   const html = 'Run | <code>' + value + '</code>'
-  const text = 'Run | cat .log .txt ' + 'x'.repeat(4200)
+  const text = 'Run | ' + value
   assert.deepEqual(chunkTelegram(header + '\nRun | `' + value + '`'), [
     { html: header, text: header },
     { html: html.slice(0, 4096), text: text.slice(0, 4096) },
     { html: html.slice(4096), text: text.slice(4096) },
   ])
-  assert.equal(toPlain('**Run `cat *.log *.txt` now**'), '*Run cat .log .txt now*')
 })
 
 test('Telegram converts a table only when all of its formatted rows fit together', () => {
@@ -421,8 +434,8 @@ test('an oversized unconverted line preserves the legacy HTML and plain chunk cu
   const markdown = '~~~sh\necho `**keep**` ' + 'x'.repeat(4096) + '\n~~~'
   assert.deepEqual(chunkTelegram(markdown), [
     { html: '~~~sh', text: '~~~sh' },
-    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo keep ' + 'x'.repeat(4086) },
-    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(10) + '\n~~~' },
+    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo **keep** ' + 'x'.repeat(4082) },
+    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(14) + '\n~~~' },
   ])
 })
 

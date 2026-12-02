@@ -34,8 +34,6 @@ const DEFAULT_CORE_TOOLS = [
   'group_goal',
   'schedule_create',
   'schedule_list',
-  'task_start',
-  'task_list',
 ]
 
 // Several CLIs refuse schemas with unions, refs or const, so every schema is

@@ -900,7 +900,9 @@ test('dismissing a question carried to a new chat part stops its API run', async
   }
   h.ctx.workspaceRegistry.archiveSession = async () => {}
   h.rt.botOf('b1').failures = { [oldId]: { code: 'CONTEXT_WINDOW_EXCEEDED' } }
-  assert.deepEqual(await h.rt.recoverOverflowPart('b1', oldId), { sessionId: freshId })
+  assert.deepEqual(await h.rt.recoverNewPart('b1', oldId), { sessionId: freshId })
+  const { value: roster } = await h.rt.channelCall('state', {})
+  assert.equal(roster.bots.find(bot => bot.id === 'b1').cleanParts, undefined)
   assert.equal(h.rt.state.questions[oldId], undefined)
   assert.equal(h.rt.state.questions[freshId].id, run.pendingAction.actionId)
   assert.equal(h.rt.state.questions[freshId].callSessionId, oldId)
@@ -911,6 +913,153 @@ test('dismissing a question carried to a new chat part stops its API run', async
   assert.equal(stopped.status, 'stopped')
   assert.equal(stopped.pendingAction, null)
   assert.equal(stopped.error.code, 'api/cancelled')
+})
+
+test('new-part after an input-content block keeps old history and waits for new input', async t => {
+  const oldId = 'b1-old'
+  const freshId = 'b1-fresh'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, text, emitSessionEvent, nextSeq }) {
+      const failure = {
+        code: 'INVALID_REQUEST',
+        message: '400 {"error":{"code":"data_inspection_failed","message":"Blocked input"}}',
+      }
+      const reason = text === 'Blocked historical message'
+        ? { kind: 'error', error: failure }
+        : { kind: 'completed' }
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason } })
+    },
+  })
+  t.after(h.stop)
+  const archived = []
+  h.ctx.workspaceRegistry.archiveSession = async id => { archived.push(id) }
+  await h.rt.load()
+  const bot = h.rt.botOf('b1')
+  bot.sessionId = oldId
+  bot.segments = [{ sessionId: 'b1-older', endedAt: 1, note: 'Do not carry this prior summary' }]
+  await h.rt.save()
+  const part = id => {
+    const session = h.ensureSession(id)
+    session.eventAt = seq => session.events.find(event => event.seq === seq)
+    const agent = h.agents.get(id)
+    agent.inbox = {
+      nextStep: [],
+      nextTurn: [],
+      remove(messageId) { this.nextTurn = this.nextTurn.filter(message => message.id !== messageId) },
+    }
+    agent.whenIdle = async () => {}
+    agent.runMaintenance = async job => job(AbortSignal.timeout(5000))
+    return agent
+  }
+  const old = part(oldId)
+  h.rt.teamFolder = () => old.session.header.cwd
+  h.rt.createSession = async () => { part(freshId); return freshId }
+  const recover = (botId, sessionId) => h.rt.channelCall('new-part', { botId, sessionId })
+  const send = (sessionId, text) => h.rt.channelCall('send', { sessionId, requestId: `test-${sessionId}`, text, ownerComposer: true })
+
+  assert.equal((await send(oldId, 'Blocked historical message')).ok, true)
+  assert.equal(bot.failures?.[oldId]?.code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal((await recover('b2', oldId)).ok, false)
+  old.status = 'running'
+  assert.match((await recover('b1', oldId)).error.message, /finish/)
+  old.status = 'idle'
+  const readOnly = h.rt.readOnly
+  h.rt.readOnly = () => 'test read-only'
+  assert.match((await recover('b1', oldId)).error.message, /read-only/)
+  h.rt.readOnly = readOnly
+
+  const queued = { id: 'parked', content: [{ type: 'text', text: 'Input queued before recovery' }], source: { kind: 'user' } }
+  old.inbox.nextTurn.push(queued)
+  const apiText = 'API input queued before recovery'
+  const prompt = h.ctx.sessionController.prompt
+  h.ctx.sessionController.prompt = async request => {
+    if (request.content[0]?.text !== apiText) return prompt(request)
+    old.inbox.nextTurn.push({ id: 'parked-api', content: request.content, source: { kind: 'user', rpcId: request.requestId } })
+  }
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const { runId, status } = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: apiText, wait: 0 }),
+  }).then(response => response.json())
+  assert.equal(status, 'queued')
+  const parked = [...old.inbox.nextTurn]
+  assert.equal((await h.rt.dispatchNote('fg:b1', 'Unread note from the old part', { idempotencyKey: 'note-before-clean' })).queuedInDb, true)
+  const foreground = h.rt.coordDb.getForegroundWork('b1')
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean'])
+  const save = h.rt.save
+  let beforeSave
+  const notedSessions = []
+  old.appendNote = () => notedSessions.push(oldId)
+  h.rt.save = async (...args) => {
+    if (beforeSave === undefined && (args[0]?.stage || h.rt.chatOf('b1') === freshId)) {
+      beforeSave = {
+        current: JSON.parse(readFileSync(join(h.home, 'state.json'), 'utf8')).bots.b1.sessionId,
+        unread: h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey),
+      }
+      h.agents.get(freshId).appendNote = () => notedSessions.push(freshId)
+      const target = h.rt.chatOf('b1')
+      await h.rt.dispatchNote('fg:b1', 'New note during recovery', { sessionId: target, idempotencyKey: 'note-during-clean' })
+      throw new Error('simulated recovery save failure')
+    }
+    return save(...args)
+  }
+  assert.equal((await h.rt.channelCall('new-part', { botId: 'b1', sessionId: oldId })).ok, false)
+  h.rt.save = save
+  assert.deepEqual(beforeSave, { current: oldId, unread: ['note-before-clean'] })
+  assert.deepEqual(notedSessions, [oldId])
+  assert.equal(h.rt.chatOf('b1'), oldId)
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean', 'note-during-clean'])
+
+  const moveSchedules = h.rt.moveSchedules
+  const schedulesPending = h.rt.schedulesPending
+  const retireNotes = h.rt.retireForegroundNotes
+  let committedNotes
+  h.rt.retireForegroundNotes = (...args) => {
+    committedNotes = JSON.parse(readFileSync(join(h.home, 'state.json'), 'utf8')).bots.b1
+    return retireNotes(...args)
+  }
+  h.rt.schedulesPending = () => true
+  h.rt.moveSchedules = async () => { throw Object.assign(new Error('Schedules pending'), { code: 'schedule/pending' }) }
+  assert.deepEqual(await recover('b1', oldId), { ok: true, value: { sessionId: freshId } })
+  assert.equal(bot.sessionId, freshId)
+  assert.equal(bot.failures, undefined)
+  assert.equal(committedNotes.sessionId, freshId)
+  assert.equal(committedNotes.foregroundNoteGeneration, freshId)
+  assert.equal(committedNotes.segments.at(-1).cleanPart, true)
+  const { value: roster } = await h.rt.channelCall('state', {})
+  const rosterBot = roster.bots.find(entry => entry.id === 'b1')
+  assert.deepEqual(rosterBot.parts, ['b1-older', oldId])
+  assert.deepEqual(rosterBot.cleanParts, [oldId])
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }), [])
+  assert.equal(h.rt.coordDb.listInbox(foreground.workId)[0]?.dedupKey, 'note-before-clean')
+  assert.equal(h.rt.coordDb.getForegroundWork('b1').sessionId, freshId)
+  await h.rt.dispatchNote('fg:b1', 'New note after recovery', { idempotencyKey: 'note-after-clean' })
+  assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-after-clean'])
+  assert.deepEqual(archived, [])
+  assert.equal(h.rt.state.switching[oldId]?.contentBlocked, true)
+  h.rt.moveSchedules = moveSchedules
+  h.rt.schedulesPending = schedulesPending
+  await h.rt.heldBack()
+  assert.deepEqual(archived, [oldId])
+  assert.equal(h.rt.state.switching[oldId], undefined)
+  const earlier = await h.rt.channelCall('earlier', { sessionId: freshId })
+  assert.equal(earlier.ok, true)
+  assert.match(JSON.stringify(earlier.value.items), /Blocked historical message/)
+  assert.equal(bot.segments[0].note, 'Do not carry this prior summary')
+  assert.equal(bot.segments.at(-1).note, undefined)
+  const run = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(response => response.json())
+  assert.equal(run.status, 'stopped')
+  assert.equal(run.error.code, 'api/stopped')
+  assert.deepEqual(old.inbox.nextTurn, parked)
+  assert.deepEqual(h.agents.get(freshId).followups, [])
+  assert.deepEqual(h.ensureSession(freshId).events, [])
+  assert.deepEqual(h.prompted.map(prompt => prompt.sessionId), [oldId])
+  assert.equal((await recover('b1', oldId)).ok, false)
+  assert.equal((await recover('b1', freshId)).ok, false)
+
+  assert.equal((await send(freshId, 'A new ordinary question')).ok, true)
+  assert.deepEqual(h.prompted.at(-1).content, [{ type: 'text', text: 'A new ordinary question' }])
 })
 
 test('group chat multi-member batch settlement collects ordered replies', async (t) => {
