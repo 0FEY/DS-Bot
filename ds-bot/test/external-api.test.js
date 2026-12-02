@@ -661,6 +661,41 @@ test('attachment dispatch respects cancellation or a part change while an upload
   }
 })
 
+test('a group launch deferred after staging reuses the receipt for the same session', async t => {
+  let busy = false
+  const prompted = Promise.withResolvers()
+  const h = createHarness(undefined, {
+    onUpload: () => { busy = true },
+    onPrompt: () => { prompted.resolve() },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  h.rt.roomActive = id => id === 'r1' && busy
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Attachment sender', scopes: ['message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}` }
+  const upload = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST', headers: { ...headers, 'X-Filename': 'notes.txt' }, body: 'Meeting notes',
+  })
+  assert.equal(upload.status, 201)
+  const { uploadId } = await upload.json()
+  const send = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Review the notes', attachments: [uploadId] }),
+  })
+  assert.equal(send.status, 202)
+  assert.equal((await send.json()).status, 'queued')
+  assert.equal(h.uploads.size, 1)
+  assert.deepEqual(h.prompted, [])
+  busy = false
+  await Promise.race([prompted.promise, delay(2000).then(() => assert.fail('The queued prompt was not sent'))])
+  assert.equal(h.prompted.length, 1)
+  assert.equal(h.uploads.size, 1)
+  assert.deepEqual(h.prompted[0].content[1], { type: 'file', receiptId: h.uploads.keys().next().value })
+})
+
 test('API file staging rechecks token authorization before dispatch', async (t) => {
   const started = Promise.withResolvers()
   const complete = Promise.withResolvers()
