@@ -1586,7 +1586,7 @@ function applyRehomeLateToolResults(events) {
         || (isNonNegSafeInt(late.replaceStartSeq) && isNonNegSafeInt(late.replaceEndSeq)
           && closed.resultSeq >= late.replaceStartSeq && closed.resultSeq <= late.replaceEndSeq)
       )
-      if (matchesCallId || matchesReplaceResult || (closed.isInterruptedSynthetic && matchesCallSeq)) {
+      if (matchesCallId || matchesReplaceResult || ((closed.isInterruptedSynthetic || late.isReplace) && matchesCallSeq)) {
         const detail = closed.isInterruptedSynthetic
           ? `synthetic ${closed.errorCode} at seq ${closed.resultSeq}`
           : `a tool/result at seq ${closed.resultSeq}`

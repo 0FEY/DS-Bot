@@ -2180,4 +2180,38 @@ test('R4 P1-2 late real tool/result after synthetic TOOL_OUTCOME_UNKNOWN or prio
     assert.equal(plan.repaired, false)
     assert.match(plan.reason, /TOOL_OUTCOME_UNKNOWN/)
   }
+
+  // Case E (R6 P1): Out-of-turn replace tool/result whose sourceEventSeqs references a normally closed tool/call (even with mismatched callId and targeting an earlier replacement) must fail closed.
+  {
+    const header = baseHeader('s-normal-call-then-post-seed-replace-by-callseq')
+    const events = [
+      { seq: 0, type: 'turn/start', time: 1001, data: { turn: 1 } },
+      { seq: 1, type: 'step/start', time: 1002, data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'user/message', time: 1003, surfaceOp: 'append', data: u1 },
+      { seq: 3, type: 'assistant/message', time: 1004, surfaceOp: 'append', data: { turn: 1, step: 1, message: makeCallAssistant('call_normal_1'), stream: [] } },
+      { seq: 4, type: 'tool/call', time: 1005, data: { turn: 1, step: 1, callId: 'call_normal_1', name: 'inspect_status', arguments: '{"target":"prod"}' } },
+      {
+        seq: 5,
+        type: 'tool/result',
+        time: 1006,
+        surfaceOp: 'append',
+        sourceEventSeqs: [4],
+        data: { turn: 1, step: 1, message: makeRealResult('res-1', 'call_normal_1', 'FIRST_OUTPUT') },
+      },
+      { seq: 6, type: 'step/end', time: 1007, data: { turn: 1, step: 1 } },
+      { seq: 7, type: 'turn/end', time: 1008, data: { turn: 1, reason: { kind: 'completed' } } },
+      { seq: 8, type: 'session/end-seed', time: 1009, data: {} },
+      {
+        seq: 9,
+        type: 'tool/result',
+        time: 1010,
+        surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+        sourceEventSeqs: [4],
+        data: { turn: 1, step: 1, message: makeRealResult('res-2', 'other_id', 'LATEST_OUTPUT_BY_CALLSEQ') },
+      },
+    ]
+    const plan = planSessionLogRepair(header, events)
+    assert.equal(plan.status, 'unrepairable', 'out-of-turn replace referencing a normally closed tool/call via sourceEventSeqs must fail closed')
+    assert.equal(plan.repaired, false)
+  }
 })
