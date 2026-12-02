@@ -1819,13 +1819,14 @@ export function install(rt) {
     try {
       const sendPrompt = async (modeToUse) => {
         try {
-          beforeGroupPrompt?.()
+          if (beforeGroupPrompt?.(sessionId) === false) return false
           await ctx.sessionController.prompt({
             requestId,
             sessionId,
             mode: modeToUse,
             content: blocks,
           }, AbortSignal.timeout(30_000))
+          return true
         } catch (error) {
           if (rt.isCorruptSessionError?.(error)) {
             throw await rt.decorateCorruptSessionError(sessionId, error)
@@ -1834,10 +1835,10 @@ export function install(rt) {
         }
       }
       try {
-        await sendPrompt(promptMode)
+        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await sendPrompt('queue')
+        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
