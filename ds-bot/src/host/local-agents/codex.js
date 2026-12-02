@@ -273,7 +273,7 @@ export class CodexEngine {
       }
     }
     const resolvedInstructions = typeof instructions === 'function' ? instructions() : instructions
-    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 60_000 })
+    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 120_000 })
     thread.threadId = reply?.thread?.id ?? reply?.threadId
     thread.cwd = cwd
     thread.resumed = false

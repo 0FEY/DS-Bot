@@ -388,7 +388,7 @@ test('writeCheckpoint shrinks an oversized model summary during normal steward c
       return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 20_000 }, defaultMaxTokens: 2_000 }
     }
     async *stream(req) {
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const sys = req.system ?? ''
         const isSteward = sys.includes('context steward')
         if (!isSteward) checkpointCalls += 1

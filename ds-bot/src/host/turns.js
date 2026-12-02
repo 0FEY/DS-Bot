@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
 import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -467,7 +467,7 @@ export function install(rt) {
 
   const liveAgentInMemory = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
-    return serviceOf(ctx, 'agents')?.get?.(sessionId)
+    return rt.liveAgent?.(sessionId) ?? serviceOf(ctx, 'agents')?.get?.(sessionId)
   }
 
   const cancelAgentKeepingInbox = (sessionId, reason) => {
@@ -476,7 +476,7 @@ export function install(rt) {
       try { liveAgent.cancel?.(reason, { keepInbox: true }) } catch {}
       return
     }
-    void rt.resolveAgent(sessionId).then(agent => agent?.cancel?.(reason, { keepInbox: true })).catch(() => {})
+    void (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).then(agent => agent?.cancel?.(reason, { keepInbox: true })).catch(() => {})
   }
 
   function clearQueuedToolJobNotices(sessionId) {
@@ -608,7 +608,7 @@ export function install(rt) {
       rt.cancelApprovals?.(childId)
     }
     const parent = liveAgentInMemory(sessionId)
-      ?? (serviceOf(ctx, 'agents') === undefined ? await rt.resolveAgent(sessionId).catch(() => undefined) : undefined)
+      ?? (serviceOf(ctx, 'agents') === undefined ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined) : undefined)
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
       const senderId = message?.source?.senderSessionId
       const shouldRemove = scoped
@@ -741,7 +741,7 @@ export function install(rt) {
     if (groupOwner !== undefined) {
       await rt.stopMemberRoomTasks?.(groupOwner.roomId, groupOwner.botId, 'group round stopped')
     }
-    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
     if (agent === undefined) return
     const entry = live.get(sessionId)
     if (entry?.turn !== undefined && entry.info?.exchangeId === exchangeId) {
@@ -773,7 +773,7 @@ export function install(rt) {
       : owned
     const running = scope.filter(id => live.get(id)?.turn !== undefined)
     for (const sid of running) {
-      const agent = await rt.resolveAgent(sid).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return running.length > 0
@@ -789,7 +789,7 @@ export function install(rt) {
     if (!turnRunning && !subRunning) return false
     await stopSubagents(sessionId)
     if (turnRunning) {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return true
@@ -1177,6 +1177,12 @@ export function install(rt) {
     const keys = Object.keys(failures)
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]
+    }
+    if (failure.code === INPUT_CONTENT_BLOCKED) {
+      const owner = rt.groupOwners.get(id) ?? rt.taskOwners?.get(id) ?? rt.pastOwners?.get(id)
+      const room = rt.roomOf(owner?.roomId)
+      // The group ledger outlives any member's part. The provider did not identify which line it rejected.
+      if (Number.isSafeInteger(room?.seq)) room.memoryReviewBlockedThrough = Math.max(room.memoryReviewBlockedThrough ?? 0, room.seq)
     }
     void rt.save().catch(() => {})
   }
@@ -1893,7 +1899,7 @@ export function install(rt) {
             if (inserted?.source?.kind === 'subagent-settled' || stoppedSubagents.has(inserted?.source?.senderSessionId)) {
               const liveAgent = liveAgentInMemory(id)
               if (liveAgent !== undefined) liveAgent.inbox?.remove(inserted.id)
-              else void rt.resolveAgent(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+              else void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
             }
           }
         }
@@ -1905,7 +1911,7 @@ export function install(rt) {
                 isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })
               }
             } else if (serviceOf(ctx, 'agents') === undefined) {
-              void rt.resolveAgent(id).then((agent) => {
+              void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then((agent) => {
                 if (agent?.inbox?.remove(inserted.id)) {
                   isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })
                 }
