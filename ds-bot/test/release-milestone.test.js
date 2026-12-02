@@ -875,6 +875,30 @@ describe('release milestone gate', () => {
       [244],
       'revert without author-written Fixes must strip the quoted subject and close nothing new',
     )
+
+    // Squash-merged GitHub Revert PR (`Revert "..." (#501)`), merge-commit Revert PR
+    // (`Merge pull request #502 ...\n\nRevert "..."`), and external-target `Reapply "..."`
+    // must never leak reverted closing keywords from their quoted subjects.
+    writeFileSync(join(dir, 'sq.txt'), 'a\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: squash target (Fixes #246) (#500)'])
+    const sqSha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'sq.txt'), '')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "fix: squash target (Fixes #246) (#500)" (#501)', '-m', `This reverts commit ${sqSha}.`])
+    writeFileSync(join(dir, 'mg.txt'), 'b\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #502 from acme/revert-247', '-m', 'Revert "fix: merge target (Fixes #247)"'])
+    writeFileSync(join(dir, 'reapply.txt'), 'c\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Reapply "fix: shipped earlier (Fixes #248)"', '-m', 'This reverts commit deadbeef1234.'])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual(
+      [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
+      [244],
+      'squash revert PRs, merge-commit revert PRs, and external Reapply commits must not leak quoted Fixes',
+    )
   })
 
   it('processes reverts strictly after their targets inside merge topologies despite skewed committer dates', async (t) => {

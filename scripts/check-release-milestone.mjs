@@ -119,14 +119,14 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
 }
 
 const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
-const REVERT_SUBJECT_LINE_RE = /^Revert "[^\r\n]*"[^\S\r\n]*$/u
-const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/u
+const REVERT_SUBJECT_LINE_RE = /^(?:Revert|Reapply) "[^\r\n]*"(?:\s*\(#\d+\))?[^\S\r\n]*$/u
+const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/iu
 
 /**
- * Strip the auto-generated `Revert "<original subject>"` subject line and `This reverts
- * commit <sha>.` lines from a revert commit message. `git revert` quotes only the ORIGINAL
- * SUBJECT (never the body) in the first line, so any closing keywords in the remaining text
- * were written by the revert author and must still count as genuine `Fixes #N` references.
+ * Strip auto-generated `Revert "<original subject>"` / `Reapply "<original subject>"` lines
+ * (including GitHub squash PR suffixes ` (#N)` and merge-commit PR title lines) and
+ * `This reverts commit <sha>.` lines so quoted original subjects never leak reverted closing
+ * keywords while author-written `Fixes #N` in commit bodies still count.
  */
 function stripRevertBoilerplate(body) {
   return body
@@ -231,10 +231,10 @@ export function collectGitRangeState({
     if (!c.active) {
       revertedShas.add(c.sha)
     } else {
-      // Active revert commits still count closing keywords the author wrote themselves
-      // (e.g. `Fixes #<id>` covering the revert), but never the keywords git auto-quotes
-      // from the reverted commit subject or the `This reverts commit` trailer.
-      const text = c.isRevert ? stripRevertBoilerplate(c.body) : c.body
+      // Strip auto-quoted Revert/Reapply subject lines (including GitHub squash/merge
+      // revert PR titles) and `This reverts commit` trailers unconditionally while keeping
+      // author-written closing keywords in commit bodies intact.
+      const text = stripRevertBoilerplate(c.body)
       for (const num of extractClosingIssueNumbers(text, repo)) {
         closingIssues.add(num)
       }

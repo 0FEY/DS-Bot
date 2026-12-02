@@ -521,7 +521,7 @@ describe('CI workflow separation and path classification', () => {
       const preBumpedReleaseArgs = runReleaseValidate({})
       assert.ok(preBumpedReleaseArgs.includes('--daily-train'), 'release.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
     } finally {
-      rmSync(gateDir, { recursive: true, force: true })
+      rmSync(gateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
 
@@ -690,7 +690,7 @@ describe('CI workflow separation and path classification', () => {
         assert.equal(same.status, 0, `${mode} rerun over ${flavor} branch must succeed, got:\n${same.out}`)
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
 
