@@ -209,6 +209,7 @@ function mapInbox(row) {
     bodyPreview: row.body_preview,
     payload: fromJson(row.payload_json),
     readAt: row.read_at,
+    archived: row.archived === 1,
     dshIdempotencyKey: row.dsh_idempotency_key,
     createdAt: row.created_at,
   }
@@ -363,6 +364,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   body_preview TEXT,
   payload_json TEXT,
   read_at INTEGER,
+  archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
   dsh_idempotency_key TEXT,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (work_id, seq)
@@ -649,6 +651,12 @@ export function openCoordinationDb({
             throw error
           }
         }
+        // Additive column for already-initialized v4 databases: distinguishes late messages
+        // archived on a terminal work from consumed/delivered messages without bumping SCHEMA_VERSION.
+        const inboxColumns = new Set(conn.prepare('PRAGMA table_info(inbox)').all().map(col => col.name))
+        if (!inboxColumns.has('archived')) {
+          conn.exec('ALTER TABLE inbox ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+        }
         if (!inMemory && targetJournalMode === 'DELETE') {
           // On Windows, DELETE rollback journal avoids lingering NTFS WAL/SHM locks
           // while preserving full atomic crash-safe transactions. Switch only after
@@ -682,6 +690,7 @@ export function openCoordinationDb({
   }
 
   let db = openAndInit(true)
+  const hasInboxArchived = db.prepare('PRAGMA table_info(inbox)').all().some(col => col.name === 'archived')
   let closed = false
   let txDepth = 0
 
@@ -758,7 +767,14 @@ export function openCoordinationDb({
     ackInboxByIdempotencyKey: db.prepare(
       'UPDATE inbox SET read_at = COALESCE(read_at, ?) WHERE work_id = ? AND dsh_idempotency_key = ?',
     ),
-    contiguousConsumedSeq: db.prepare(`
+    contiguousConsumedSeq: db.prepare(hasInboxArchived
+      ? `
+      SELECT COALESCE(
+        (SELECT MIN(seq) - 1 FROM inbox WHERE work_id = ? AND read_at IS NULL),
+        (SELECT COALESCE(MAX(seq), 0) FROM inbox WHERE work_id = ? AND archived = 0)
+      ) AS contiguous_seq
+    `
+      : `
       SELECT COALESCE(
         (SELECT MIN(seq) - 1 FROM inbox WHERE work_id = ? AND read_at IS NULL),
         (SELECT COALESCE(MAX(seq), 0) FROM inbox WHERE work_id = ?)
@@ -774,7 +790,15 @@ export function openCoordinationDb({
     hasUnreadForegroundInterruptingAfter: db.prepare(
       "SELECT seq FROM inbox WHERE work_id = ? AND seq > ? AND read_at IS NULL AND kind <> 'note' ORDER BY seq ASC LIMIT 1",
     ),
-    insertInbox: db.prepare(`
+    insertInbox: db.prepare(hasInboxArchived
+      ? `
+      INSERT INTO inbox (
+        work_id, seq, dedup_key, kind, sender_address, sender_bot_id,
+        call_id, wait_id, target_revision, body_ref, body_preview,
+        payload_json, read_at, archived, dsh_idempotency_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `
+      : `
       INSERT INTO inbox (
         work_id, seq, dedup_key, kind, sender_address, sender_bot_id,
         call_id, wait_id, target_revision, body_ref, body_preview,
@@ -1321,9 +1345,7 @@ export function openCoordinationDb({
       if (dedupKey !== undefined && dedupKey !== null) {
         const existing = stmt.getInboxByDedup.get(workId, dedupKey)
         if (existing) {
-          const wasArchived = TERMINAL_WORK_STATUSES.has(work.status)
-            && existing.read_at !== null
-            && existing.seq > (work.last_consumed_seq ?? 0)
+          const wasArchived = existing.archived === 1
           return {
             accepted: true,
             deduplicated: true,
@@ -1354,6 +1376,7 @@ export function openCoordinationDb({
             toSql(bodyPreview),
             toJson(payload),
             ts,
+            1,
             toSql(dshIdempotencyKey),
             ts,
           )
@@ -1398,6 +1421,7 @@ export function openCoordinationDb({
         toSql(bodyPreview),
         toJson(payload),
         null,
+        0,
         toSql(dshIdempotencyKey),
         ts,
       )
@@ -2453,6 +2477,7 @@ export function openCoordinationDb({
             toSql(summary),
             toJson({ lateOutcome: outcome, error: error ?? null }),
             ts,
+            1,
             null,
             ts,
           )
@@ -2590,6 +2615,7 @@ export function openCoordinationDb({
               `Target work ${workId} ended (${outcome}) before answering.`,
               toJson({ targetTerminal: true, targetWorkId: workId, outcome }),
               null,
+              0,
               null,
               ts,
             )
@@ -2663,6 +2689,7 @@ export function openCoordinationDb({
                 ...(error !== undefined ? { error } : {}),
               }),
               shouldNotifyParent ? null : ts,
+              shouldNotifyParent ? 0 : 1,
               null,
               ts,
             )

@@ -1087,13 +1087,16 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     ctx.sessions.flush = origFlush
     assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exFlush), false, 'flush failure before durability must leave ledger undelivered for crash recovery')
 
-    // 2) wake: false on a terminal work with no live agent archives the note (`queuedInDb: false`) -> must NOT mark ledger delivered, even on duplicate retry with same exchangeId.
+    // 2) wake: false on a terminal work with no live agent archives the note (`queuedInDb: false`) -> must NOT mark ledger delivered,
+    //    even after an earlier unread note is acked (advancing `last_consumed_seq`) and the archived note is retried with the same exchangeId.
     const wTerm = rt.coordDb.createWork({ workId: 'w-term-note', botId: 'worker', kind: 'task', sessionId: 'sess-gone' }).work
+    const earlierNote = rt.coordDb.receiveMessage({ workId: wTerm.workId, kind: 'note', bodyPreview: 'Earlier unread note', wake: false }).message
     rt.coordDb.settleWork({ workId: wTerm.workId, outcome: 'done', force: true, summary: 'Already done' })
     const exNoteDrop = 'ex-note-archived-terminal'
     await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-gone', logicalAddress: wTerm.logicalAddress, text: 'Late note', exchangeId: exNoteDrop, role: 'note', wake: false })
+    rt.coordDb.ackInboxSeq(wTerm.workId, earlierNote.seq)
     await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-gone', logicalAddress: wTerm.logicalAddress, text: 'Late note', exchangeId: exNoteDrop, role: 'note', wake: false })
-    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'archived note (and its dedup retry) on terminal work must not mark ledger delivered')
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'archived note (and its dedup retry even after earlier note ack) must not mark ledger delivered')
 
     // 3) closeWork with empty callerMeta.renderedText preserves canonical `[Work #W99 completed ...]` text.
     const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
