@@ -528,7 +528,15 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     const db = ensureForeground ? (hasCoordDb() ? rt.coordDb : null) : existingCoordDb()
     if (db === null) return undefined
-    const liveInfo = rt.live?.get(sessionId)?.info
+    const liveEntry = rt.live?.get(sessionId)
+    const liveInfo = liveEntry?.info
+    // Honor an explicit `coordWorkId` on the active turn (including `fg:<botId>` foreground
+    // turns) before falling back to session-wide lookup so an unrelated queued/waiting task
+    // work sharing the Bot's chat session can never hijack `parentWorkId`.
+    if (typeof liveInfo?.coordWorkId === 'string' && liveInfo.coordWorkId !== '') {
+      const fromCoord = db.getWork(liveInfo.coordWorkId)
+      if (fromCoord !== undefined && !TERMINAL_STATUSES.has(fromCoord.status)) return fromCoord
+    }
     const activeId = workOf(liveInfo)
     if (activeId !== undefined) {
       const fromLive = findDbWork(activeId)
@@ -539,14 +547,33 @@ export function install(rt) {
       const taskWork = db.getWork(`task:${taskOwner.taskId}`) ?? db.getWorkBySessionId(sessionId)
       if (taskWork !== undefined && !TERMINAL_STATUSES.has(taskWork.status)) return taskWork
     }
+    const groupOwner = rt.groupOwners?.get(sessionId)
+    const ownChatBotId = !taskOwner && !groupOwner
+      ? (rt.chatOwners?.get(sessionId) ?? (() => {
+          const sidBot = rt.selfOf?.(sessionId)
+          return sidBot !== undefined && rt.chatOf?.(sidBot) === sessionId ? sidBot : undefined
+        })())
+      : undefined
+    if (ownChatBotId !== undefined) {
+      // A direct user turn in a Bot's own chat always belongs to its foreground work, never
+      // to a queued/waiting/paused delegated `task` work bound to the same chat session.
+      const isDirectUserTurn = liveEntry?.turn !== undefined && (liveEntry.userInput === true || liveInfo === undefined)
+      if (!isDirectUserTurn) {
+        const runningBySession = db.getWorkBySessionId(sessionId)
+        if (runningBySession !== undefined && runningBySession.status === 'running') return runningBySession
+      }
+      const fg = db.getForegroundWork(ownChatBotId)
+      if (fg !== undefined) return fg
+      if (ensureForeground) return ensureForegroundWorkForBot(ownChatBotId)
+      return undefined
+    }
     const bySession = db.getWorkBySessionId(sessionId)
     if (bySession !== undefined && !TERMINAL_STATUSES.has(bySession.status)) return bySession
-    const groupOwner = rt.groupOwners?.get(sessionId)
     if (groupOwner?.roomId && groupOwner?.botId) {
       const roomWork = db.getWorkByLogicalAddress(roomMemberAddress(groupOwner.roomId, groupOwner.botId))
       if (roomWork !== undefined && !TERMINAL_STATUSES.has(roomWork.status)) return roomWork
     }
-    const botId = rt.chatOwners?.get(sessionId) ?? rt.selfOf?.(sessionId)
+    const botId = rt.selfOf?.(sessionId)
     if (botId !== undefined) {
       const fg = db.getForegroundWork(botId)
       if (fg !== undefined) return fg
@@ -1410,7 +1437,7 @@ export function install(rt) {
     })
   }
 
-  function closeWork(id, _name, text, extra = {}) {
+  function closeWork(id, name, text, extra = {}) {
     if (!writableCoordDb()) return undefined
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status) || work.kind === 'foreground') return undefined
@@ -1420,6 +1447,44 @@ export function install(rt) {
       try { rt.coordDb.updateApiMeta?.(work.workId, { resultLength: body.length }) } catch {}
     }
     const outcome = extra?.abandoned === true ? 'stopped' : extra?.failed === true ? 'failed' : 'done'
+    const callerMeta = extra?.resultMeta && typeof extra.resultMeta === 'object' ? extra.resultMeta : undefined
+    let resultMeta = callerMeta
+    if (extra?.deliverDirect !== true && (callerMeta === undefined || typeof callerMeta.renderedText !== 'string' || callerMeta.renderedText === '')) {
+      const senderName = callerMeta?.senderName ?? name ?? nameOf(work.botId) ?? 'The other Bot'
+      const tag = work.workRef ? ` #${work.workRef}` : ''
+      const parentWork = work.parentWorkId ? rt.coordDb.getWork(work.parentWorkId) : undefined
+      const grandAsker = parentWork && parentWork.kind !== 'foreground'
+        ? nameOf(rt.coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)
+        : undefined
+      const goesOn = grandAsker === undefined ? '' : ` · for the work ${grandAsker} asked you for; your answer goes to ${grandAsker} once everything you handed on is back`
+      let renderedText
+      if (outcome === 'done') {
+        const header = `[Work${tag} completed by ${senderName} · closed${goesOn}; reply [PASS] if nothing needs to be told to the user]`
+        renderedText = body !== '' ? `${header}\n${body}` : header
+      } else if (outcome === 'failed') {
+        const errDetail = extra?.error?.code
+          ? ` (${extra.error.code}${extra.error.message ? `: ${extra.error.message}` : ''})`
+          : ''
+        renderedText = `[Work${tag} failed · ${senderName}]\n${body || `${senderName} could not complete this work${errDetail}.`}`
+      } else {
+        renderedText = `[Work${tag} stopped · ${senderName}]\n${body || `${senderName} was stopped before this work finished.`}`
+      }
+      resultMeta = {
+        role: 'reply',
+        replyTo: work.workId,
+        ...(work.workRef ? { workRef: work.workRef } : {}),
+        senderName,
+        renderedText,
+        ...(body.length > TEXT_KEPT ? { resultLength: body.length } : {}),
+        ...callerMeta,
+        source: {
+          replyTo: work.workId,
+          ...(work.workRef ? { workRef: work.workRef } : {}),
+          senderName,
+          ...callerMeta?.source,
+        },
+      }
+    }
     const res = rt.coordDb.settleWork({
       workId: work.workId,
       outcome,
@@ -1427,11 +1492,11 @@ export function install(rt) {
       summary: headOf(body, TEXT_KEPT),
       ...(file ? { resultRef: file } : {}),
       ...(extra?.error ? { error: extra.error } : {}),
-      ...(extra?.resultMeta && typeof extra.resultMeta === 'object' ? { resultMeta: extra.resultMeta } : {}),
+      ...(resultMeta !== undefined ? { resultMeta } : {}),
       ...(extra?.deliverDirect === true ? { notifyParents: false } : {}),
     })
     if (res.settled && file !== undefined) uncommittedStartupResults.delete(file)
-    if (extra?.deliverDirect !== true && (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0)) {
+    if (res.wokenAskers?.length > 0 || (extra?.deliverDirect !== true && res.wokenParents?.length > 0)) {
       void rt.kickScheduler?.().catch(() => {})
     }
     return work.parentWorkId ?? undefined
@@ -1872,11 +1937,24 @@ export function install(rt) {
             const label = child?.roomId
               ? `group "${rt.roomOf(child.roomId)?.name ?? 'a group'}"`
               : (nameOf(child?.botId) ?? child?.title ?? 'a teammate')
+            const childStrandedWaiting = child !== undefined
+              && child.status === 'waiting'
+              && child.kind !== 'foreground'
+              && child.activeDeliveryKey === null
+              && (child.lastConsumedSeq ?? 0) > 0
+              && db.listWaits({ workId: child.workId, status: 'open', limit: 1 }).length === 0
+              && (child.sessionId === null || (
+                (rt.runningJobs?.(child.sessionId)?.length ?? 0) === 0
+                && rt.hasSubagents?.(child.sessionId) !== true
+                && rt.waitsForApproval?.(child.sessionId) !== true
+              ))
             const stalledStatus = !child || TERMINAL_STATUSES.has(child.status)
               ? 'stalled'
               : ['paused', 'needs_verification', 'idle', 'stopping'].includes(child.status)
                 ? child.status
-                : undefined
+                : childStrandedWaiting
+                  ? 'waiting'
+                  : undefined
             if (stalledStatus === undefined) return label
             stalledWaitCount += 1
             const ref = child?.workRef ? ` #${child.workRef}` : ''

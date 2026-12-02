@@ -451,7 +451,7 @@ export function install(rt) {
       throw error
     }
 
-    if (ledgerMeta !== undefined) {
+    if (enqueued && ledgerMeta !== undefined) {
       await markLedgerDelivered(ledgerMeta, targetSessionId)
     }
     return exchangeId

@@ -1,0 +1,1036 @@
+// Regression & real-runtime contract tests for:
+// - #2903: v0.4.5 delegate_work completion settlement & parent wakeup (Main->Member & Member->Main)
+// - #2921: timely flush of completed/failed reports under 429/paused siblings and queued parents
+import { describe, it, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { Context } from '@deepseek-ai/cordis'
+import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolsService from '@deepseek-ai/dsh-tools'
+import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { install as installCoordDb } from '../src/host/coordination-db.js'
+import { install as installAdapter } from '../src/host/dsh-adapter.js'
+import { install as installDelivery } from '../src/host/delivery.js'
+import { install as installHandoffs } from '../src/host/handoffs.js'
+import { install as installLedger } from '../src/host/ledger.js'
+import { install as installResume } from '../src/host/resume.js'
+import { install as installTools } from '../src/host/tools.js'
+import { SOURCE_KIND } from '../src/host/constants.js'
+import { textOf } from '../src/host/text.js'
+
+const tempDirs = []
+const activeEnvs = []
+
+function makeHome(tag) {
+  const dir = mkdtempSync(join(tmpdir(), `dsb-2903-2921-${tag}-`))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  while (activeEnvs.length > 0) {
+    const env = activeEnvs.pop()
+    try { await env.rt?.ledger?.flush?.() } catch {}
+    try { env.rt?.coordDb?.close?.() } catch {}
+    try { await env.ctx?.fiber?.dispose?.() } catch {}
+    try { await env.ctx?.scope?.dispose?.() } catch {}
+    try { env.ctx?.dispose?.() } catch {}
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop(), { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 15) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const value = await predicate()
+    if (value) return value
+    await new Promise(r => setTimeout(r, intervalMs))
+  }
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
+}
+
+async function* textStream(text) {
+  yield { type: 'block-start', index: 0, blockType: 'text' }
+  yield { type: 'text-delta', index: 0, text }
+  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
+async function* toolCallStream(id, name, args = {}) {
+  yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+  yield {
+    type: 'block-end',
+    index: 0,
+    block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) },
+  }
+  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+}
+
+class RecordingStreamAdapter extends LlmAdapter {
+  constructor(calls, handler) {
+    super()
+    this.calls = calls
+    this.handler = handler
+  }
+
+  providerInfo(provider) {
+    return { id: provider, name: provider }
+  }
+
+  async *stream(options) {
+    const messages = options.messages ?? []
+    const userTexts = messages.filter(m => m.role === 'user').map(m => textOf(m.content))
+    const hasToolResults = messages.some(m => m.role === 'tool')
+    const entry = {
+      sessionId: options.sessionId,
+      userTexts,
+      hasToolResults,
+      callIndex: this.calls.filter(c => c.sessionId === options.sessionId).length + 1,
+    }
+    this.calls.push(entry)
+    yield* this.handler(options, entry)
+  }
+}
+
+class RealSessionQuery extends SessionQueryEngine {
+  async searchSessions() { return { items: [], hasMore: false } }
+  async searchEvents() { throw new Error('unused') }
+}
+
+function makeFakeAgent(sessionId, { status = 'idle' } = {}) {
+  const followups = []
+  let idleLatch = Promise.withResolvers()
+  if (status === 'idle') idleLatch.resolve()
+  return {
+    id: sessionId,
+    status,
+    session: { id: sessionId, snapshotEvents: () => [] },
+    inbox: { nextStep: [], nextTurn: [], remove: () => false },
+    capabilities: { zeroWakeNote: false },
+    followup(msg, opts) { followups.push({ msg, opts }) },
+    steer(msg, opts) { followups.push({ msg, opts, steer: true }) },
+    whenIdle() { return idleLatch.promise },
+    setRunning() {
+      this.status = 'running'
+      idleLatch = Promise.withResolvers()
+    },
+    setIdle() {
+      this.status = 'idle'
+      idleLatch.resolve()
+    },
+    followups,
+  }
+}
+
+function makeFakeCtx(agentsMap) {
+  const cleanups = []
+  return {
+    sessionController: {
+      capabilities: {},
+      async resolveAgent(id) {
+        const agent = agentsMap.get(id)
+        return agent ? { agent } : { error: { code: 'session/not-found', message: `missing ${id}` } }
+      },
+    },
+    sessions: { async flush() {} },
+    tools: { guard: () => () => {} },
+    on: () => () => {},
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return () => cleanup?.()
+    },
+    get(service) {
+      if (service === 'agents') {
+        return { get: id => agentsMap.get(id), list: () => [...agentsMap.values()] }
+      }
+      return undefined
+    },
+    dispose() {
+      while (cleanups.length > 0) cleanups.pop()()
+    },
+  }
+}
+
+async function bootRealRuntime(tag, { bots, llmHandler, warn } = {}) {
+  const home = makeHome(tag)
+  const ctx = new Context()
+  await ctx.plugin(LlmRuntime)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
+  await ctx.plugin(RealSessionQuery)
+  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
+  await ctx.plugin(ToolsService)
+  await ctx.plugin(nativeToolExecutor)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentLoop, { agents: [] })
+
+  const llmCalls = []
+  ctx.llm.registerAdapter(['mock'], new RecordingStreamAdapter(llmCalls, llmHandler))
+
+  const state = {
+    bots,
+    rooms: {},
+    exchanges: [],
+    works: {},
+    questions: {},
+    views: {},
+    switching: {},
+  }
+  const rt = {
+    ctx,
+    home,
+    state,
+    live: new Map(),
+    teamTools: [],
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    readOnly: () => undefined,
+    warn: warn ?? (() => {}),
+    load: async () => {},
+    save: async () => {},
+    botOf: id => state.bots[id],
+    bots: () => Object.values(state.bots),
+    findBot: name => Object.values(state.bots).find(b => b.name === name || b.id === name),
+    roomOf: () => undefined,
+    groupSessionsOf: () => [],
+    isBotSession: sid => Object.values(state.bots).some(b => b.sessionId === sid || b.parts?.includes(sid)),
+    selfOf: sid => Object.values(state.bots).find(b => b.sessionId === sid || b.parts?.includes(sid))?.id,
+    isMain: id => state.bots[id]?.main === true,
+    chatOf: id => state.bots[id]?.sessionId,
+    attachLong: async text => ({ text, files: [] }),
+    shouldSpawnPeerTask: () => false,
+    ensureCapabilities: async () => {},
+    resolveAgent: async (sessionId) => {
+      const live = ctx.agents.get(sessionId)
+      if (live) return live
+      return (await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'm' } })).agent
+    },
+  }
+
+  installLedger(rt)
+  installCoordDb(rt)
+  installAdapter(rt)
+  installDelivery(rt)
+  installHandoffs(rt)
+  rt.resolveAgent = async (sessionId) => {
+    const live = ctx.agents.get(sessionId)
+    if (live) return live
+    return (await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'm' } })).agent
+  }
+  installTools(rt)
+
+  for (const tool of rt.teamTools) {
+    ctx.tools.register(tool)
+  }
+
+  // Forward real DSH session lifecycle events to `rt.live` and `rt.notifyTurnLifecycle`,
+  // matching `turns.js` (`kind: 'direct'` for plain user messages, `coordWorkId` for coord turns).
+  const openTurn = new Map()
+  const lastText = new Map()
+  ctx.on('session/event', (session, event) => {
+    const sid = session.id
+    if (event.type === 'turn/start') {
+      openTurn.set(sid, event.data.turn)
+      lastText.delete(sid)
+      rt.live.set(sid, { turn: event.data.turn, kind: 'direct' })
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: sid, turn: event.data.turn })
+    } else if (event.type === 'user/message') {
+      const src = event.data.source
+      const entry = rt.live.get(sid)
+      if (entry) {
+        if (src?.kind === SOURCE_KIND) {
+          entry.info = src
+          entry.kind = src.role === 'reply' ? 'reply' : 'request'
+        } else if (src?.kind === 'user') {
+          entry.kind = 'direct'
+          entry.userInput = true
+        }
+      }
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: sid, turn: openTurn.get(sid), source: src })
+    } else if (event.type === 'assistant/message') {
+      const text = textOf(event.data.message.content).trim()
+      if (text !== '') lastText.set(sid, text)
+    } else if (event.type === 'turn/end') {
+      const text = lastText.get(sid) ?? ''
+      openTurn.delete(sid)
+      rt.live.delete(sid)
+      const kind = event.data.reason.kind
+      rt.notifyTurnLifecycle({
+        type: kind === 'yielded' ? 'turn/yielded' : kind === 'error' ? 'turn/failed' : kind === 'aborted' ? 'turn/aborted' : 'turn/ended',
+        sessionId: sid,
+        turn: event.data.turn,
+        reasonKind: kind,
+        text,
+      })
+    }
+  })
+
+  for (const bot of Object.values(state.bots)) {
+    const h = await ctx.agents.create({ sessionId: bot.sessionId, agentOptions: { provider: 'mock', model: 'm' } })
+    await ctx.sessions.flush(h.agent.session)
+  }
+
+  activeEnvs.push({ ctx, rt })
+  return { home, ctx, rt, llmCalls }
+}
+
+describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () => {
+  it('#2903 real-runtime contract (Main -> Member): direct user turn with unrelated task work on Main session parents to fg:main and wakes Main automatically', async () => {
+    const { ctx, rt, llmCalls } = await bootRealRuntime('main-to-member', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+        helper: { id: 'helper', name: 'Helper', parts: ['sess-helper'], sessionId: 'sess-helper' },
+      },
+      llmHandler(options, entry) {
+        if (options.sessionId === 'sess-main') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-delegate-1', 'delegate_work', {
+              to: 'Builder',
+              goal: 'Write the release summary file',
+            })
+          }
+          if (entry.callIndex === 2) {
+            return textStream('I delegated the release summary to Builder.')
+          }
+          return textStream('Got Builder completion report and closed the loop.')
+        }
+        if (options.sessionId === 'sess-worker') {
+          return textStream('Release summary file written at /tmp/summary.md.')
+        }
+        return textStream('ok')
+      },
+    })
+
+    // Reproduce the post-#2808 shared-session state: Main already has `fg:main` AND a newer
+    // non-running incoming `task` work bound to Main's own chat session (`sess-main`).
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    const fgHelper = rt.coordDb.ensureForegroundWork({ botId: 'helper', sessionId: 'sess-helper' }).work
+    const unrelatedTask = rt.coordDb.createWork({
+      workId: 'w-unrelated-on-main',
+      workRef: 'W99',
+      botId: 'main',
+      kind: 'task',
+      status: 'waiting',
+      parentWorkId: fgHelper.workId,
+      sessionId: 'sess-main',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: fgHelper.workId,
+      childWorkId: unrelatedTask.workId,
+      callerBotId: 'helper',
+      calleeBotId: 'main',
+      initialMessage: { bodyPreview: 'Older waiting task on main' },
+    })
+    rt.coordDb.parkWaiting(unrelatedTask.workId)
+
+    // User sends a direct message to Chief (source.kind === 'user', matching real user chat).
+    const mainAgent = ctx.agents.get('sess-main')
+    mainAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: 'Ask Builder to write the release summary' }],
+      source: { kind: 'user' },
+    }))
+
+    // Without ANY extra user message, Builder must finish, its work must settle to `done`,
+    // and Chief must automatically wake with `[Work #... completed by Builder ...]`.
+    await waitUntil(
+      () => llmCalls.some(
+        c => c.sessionId === 'sess-main'
+          && c.userTexts.some(t => t.includes('completed by Builder') && t.includes('Release summary file written')),
+      ),
+      8_000,
+    )
+
+    const delegatedWorks = rt.coordDb.listWorks({ botId: 'worker', kind: 'task', limit: 10 })
+    assert.equal(delegatedWorks.length, 1)
+    assert.equal(delegatedWorks[0].parentWorkId, fgMain.workId, 'delegation during direct chat must parent to fg:main, not unrelated task work')
+    assert.equal(delegatedWorks[0].status, 'done', 'completed delegated work must close instead of lingering in waiting')
+    assert.equal(rt.coordDb.listWaits({ workId: unrelatedTask.workId, status: 'open' }).length, 0, 'unrelated task work must not receive a hijacked wait')
+    assert.equal(ctx.agents.get('sess-worker').status, 'idle')
+  })
+
+  it('#2903 real-runtime contract (Member -> Main + foreground reply follow-up): reverse delegation settles and wakes Member automatically', async () => {
+    let mainDelegationDone = false
+    const { ctx, rt, llmCalls } = await bootRealRuntime('member-to-main', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+        reviewer: { id: 'reviewer', name: 'Reviewer', parts: ['sess-reviewer'], sessionId: 'sess-reviewer' },
+      },
+      llmHandler(options, entry) {
+        if (options.sessionId === 'sess-worker') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-rev-1', 'delegate_work', {
+              to: 'Chief',
+              goal: 'Approve the rollout checklist',
+            })
+          }
+          if (entry.callIndex === 2) {
+            return textStream('Sent checklist to Chief.')
+          }
+          return textStream('Received Chief approval.')
+        }
+        if (options.sessionId === 'sess-main') {
+          const lastUser = entry.userTexts.at(-1) ?? ''
+          if (lastUser.includes('Approve the rollout checklist')) {
+            mainDelegationDone = true
+            return textStream('Checklist approved by Chief.')
+          }
+          return textStream('Chief follow-up acknowledged.')
+        }
+        return textStream('ok')
+      },
+    })
+
+    // Seed a paused task work on Builder's own chat session (`sess-worker`) so Builder's direct
+    // user turn would previously have mis-resolved to the paused task instead of `fg:worker`.
+    const fgWorker = rt.coordDb.ensureForegroundWork({ botId: 'worker', sessionId: 'sess-worker' }).work
+    const fgReviewer = rt.coordDb.ensureForegroundWork({ botId: 'reviewer', sessionId: 'sess-reviewer' }).work
+    const pausedOnWorker = rt.coordDb.createWork({
+      workId: 'w-paused-on-worker',
+      workRef: 'W77',
+      botId: 'worker',
+      kind: 'task',
+      status: 'paused',
+      parentWorkId: fgReviewer.workId,
+      sessionId: 'sess-worker',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: fgReviewer.workId,
+      childWorkId: pausedOnWorker.workId,
+      callerBotId: 'reviewer',
+      calleeBotId: 'worker',
+      initialMessage: { bodyPreview: 'Paused unrelated work' },
+    })
+
+    // Direct user chat to Member Bot (Builder) -> Builder delegates to Main Bot (Chief).
+    const workerAgent = ctx.agents.get('sess-worker')
+    workerAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: 'Have Chief approve the rollout checklist' }],
+      source: { kind: 'user' },
+    }))
+
+    await waitUntil(
+      () => mainDelegationDone && llmCalls.some(
+        c => c.sessionId === 'sess-worker'
+          && c.userTexts.some(t => t.includes('completed by Chief') && t.includes('Checklist approved by Chief')),
+      ),
+      8_000,
+    )
+
+    const chiefTasks = rt.coordDb.listWorks({ botId: 'main', kind: 'task', limit: 10 })
+    assert.equal(chiefTasks.length, 1)
+    assert.equal(chiefTasks[0].parentWorkId, fgWorker.workId, 'Member->Main delegation must parent to fg:worker')
+    assert.equal(chiefTasks[0].status, 'done')
+
+    // Foreground reply turn (`liveInfo.coordWorkId === 'fg:worker'`) must ALSO resolve to `fg:worker`
+    // even while a non-running task work shares `sess-worker`.
+    rt.live.set('sess-worker', { turn: 99, kind: 'reply', info: { role: 'reply', coordWorkId: fgWorker.workId } })
+    const resolvedFg = rt.resolveWorkForSession('sess-worker')
+    assert.equal(resolvedFg?.workId, fgWorker.workId, 'explicit fg: coordWorkId must not be stripped into an unrelated task work')
+    rt.live.delete('sess-worker')
+  })
+
+  it('#2903 shared session work selection prefers running task work over newer queued task work', () => {
+    const home = makeHome('running-over-queued')
+    const agentMain = makeFakeAgent('sess-main')
+    const agentWorker = makeFakeAgent('sess-worker')
+    const ctx = makeFakeCtx(new Map([['sess-main', agentMain], ['sess-worker', agentWorker]]))
+    const rt = {
+      ctx,
+      home,
+      live: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      selfOf: sid => (sid === 'sess-main' ? 'main' : sid === 'sess-worker' ? 'worker' : undefined),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    activeEnvs.push({ ctx, rt })
+
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    const w1 = rt.coordDb.createWork({ workId: 'w-running-1', botId: 'worker', kind: 'task', parentWorkId: fgMain.workId, sessionId: 'sess-worker' }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: w1.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'First' } })
+    const claimed = rt.coordDb.claimReady({ workId: w1.workId, owner: 'test' })
+    assert.ok(claimed?.claimToken, 'W1 should be claimed into running')
+
+    // Second task arrives later (higher updated_at) on the SAME session while W1 is running.
+    const w2 = rt.coordDb.createWork({ workId: 'w-queued-2', botId: 'worker', kind: 'task', parentWorkId: fgMain.workId, sessionId: 'sess-worker' }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: w2.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Second' } })
+
+    assert.equal(rt.coordDb.getWorkBySessionId('sess-worker').workId, w1.workId, 'running work must take precedence over newer queued work')
+    assert.equal(rt.resolveWorkForSession('sess-worker').workId, w1.workId)
+    assert.deepEqual(
+      rt.coordDb.listWorksBySessionId('sess-worker', { activeOnly: true }).map(w => w.workId),
+      [w1.workId, w2.workId],
+    )
+  })
+
+  it('#2903 runtime reconciler heals stranded consumed idle child without restart, while protecting busy and pendingSessionBind children', () => {
+    const home = makeHome('runtime-reconcile-stranded')
+    const agentMain = makeFakeAgent('sess-main')
+    const ctx = makeFakeCtx(new Map([['sess-main', agentMain]]))
+    const warnings = []
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+          busy: { id: 'busy', name: 'BusyBot', sessionId: 'sess-busy' },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: (...args) => warnings.push(args),
+      botOf: id => rt.state.bots[id],
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installCoordDb(rt)
+    activeEnvs.push({ ctx, rt })
+
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    const stranded = rt.coordDb.createWork({
+      workId: 'w-stranded-idle',
+      workRef: 'W11',
+      botId: 'worker',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-worker',
+    }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: stranded.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Stranded task' } })
+    const claim1 = rt.coordDb.claimReady({ workId: stranded.workId, owner: 'test' })
+    rt.coordDb.yieldWork({ workId: stranded.workId, claimToken: claim1.claimToken, nextStatus: 'idle', ackThroughSeq: claim1.claimedInboxSeq })
+    assert.equal(rt.coordDb.getWork(stranded.workId).status, 'idle')
+
+    const busyChild = rt.coordDb.createWork({
+      workId: 'w-busy-idle',
+      workRef: 'W12',
+      botId: 'busy',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-busy',
+    }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: busyChild.workId, callerBotId: 'main', calleeBotId: 'busy', initialMessage: { bodyPreview: 'Busy task' } })
+    const claim2 = rt.coordDb.claimReady({ workId: busyChild.workId, owner: 'test' })
+    rt.coordDb.yieldWork({ workId: busyChild.workId, claimToken: claim2.claimToken, nextStatus: 'idle', ackThroughSeq: claim2.claimedInboxSeq })
+
+    const pendingBindChild = rt.coordDb.createWork({
+      workId: 'w-pending-bind',
+      workRef: 'W13',
+      botId: 'worker',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-worker-new',
+      meta: { pendingSessionBind: true },
+    }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: pendingBindChild.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Binding' } })
+    const claim3 = rt.coordDb.claimReady({ workId: pendingBindChild.workId, owner: 'test' })
+    rt.coordDb.yieldWork({ workId: pendingBindChild.workId, claimToken: claim3.claimToken, nextStatus: 'idle', ackThroughSeq: claim3.claimedInboxSeq })
+
+    // Runtime reconcile (NOT startup): settles stranded idle child (`outcome: 'stopped'`),
+    // skips busy & pendingSessionBind children!
+    const healed = rt.coordDb.reconcileRuntimeInvariants({ busySessionIds: new Set(['sess-busy']) })
+    const settledStranded = healed.results.filter(r => r.action === 'settled_stranded_child').map(r => r.workId)
+    assert.deepEqual(settledStranded, [stranded.workId])
+    assert.equal(rt.coordDb.getWork(stranded.workId).status, 'stopped')
+    assert.equal(rt.coordDb.getWork(busyChild.workId).status, 'idle', 'busy session must not be prematurely settled')
+    assert.equal(rt.coordDb.getWork(pendingBindChild.workId).status, 'idle', 'pendingSessionBind child must not be prematurely settled')
+
+    const parentInbox = rt.coordDb.listInbox(fgMain.workId, { unreadOnly: true })
+    const reply = parentInbox.find(m => m.payload?.replyTo === stranded.workId)
+    assert.ok(reply, 'parent must receive result inbox message from healed child')
+    assert.match(reply.payload.renderedText, /\[Work #W11 stopped\]/, 'healed child must deliver canonical renderedText')
+    assert.equal(rt.coordDb.getWork(fgMain.workId).status, 'queued')
+
+    // Verify claim_mismatch warning diagnostic on settleWork.
+    const wWarn = rt.coordDb.createWork({ workId: 'w-claim-warn', botId: 'worker', kind: 'task', sessionId: 'sess-worker' }).work
+    rt.coordDb.receiveMessage({ workId: wWarn.workId, kind: 'request', bodyPreview: 'test', wake: true })
+    rt.coordDb.claimReady({ workId: wWarn.workId, owner: 'test' })
+    const mismatch = rt.coordDb.settleWork({ workId: wWarn.workId, outcome: 'done', claimToken: 'wrong-token' })
+    assert.equal(mismatch.settled, false)
+    assert.equal(mismatch.reason, 'claim_mismatch')
+    assert.ok(warnings.some(args => String(args[0]).includes('claim_mismatch')), 'claim_mismatch must emit diagnostic warning')
+  })
+
+  it('#2903 closeWork delivers canonical resultMeta & kicks scheduler; statusOf surfaces stranded waiting child', async () => {
+    const home = makeHome('closework-statusof')
+    const agentMain = makeFakeAgent('sess-main')
+    const agentWorker = makeFakeAgent('sess-worker')
+    const ctx = makeFakeCtx(new Map([['sess-main', agentMain], ['sess-worker', agentWorker]]))
+    const rt = {
+      ctx,
+      home,
+      live: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      selfOf: sid => (sid === 'sess-main' ? 'main' : sid === 'sess-worker' ? 'worker' : undefined),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    rt.resolveAgent = async id => ctx.get('agents').get(id)
+    activeEnvs.push({ ctx, rt })
+
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    const wClose = rt.coordDb.createWork({
+      workId: 'w-close-canonical',
+      workRef: 'W21',
+      botId: 'worker',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-worker',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: fgMain.workId,
+      childWorkId: wClose.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      initialMessage: { bodyPreview: 'Produce report' },
+    })
+
+    // Closing via `rt.closeWork(id, name, text)` (non-direct) must synthesize canonical
+    // `[Work #W21 completed ...]` and kick the scheduler so Chief receives the report immediately!
+    rt.closeWork(wClose.workId, 'Builder', 'Final report ready.')
+    await waitUntil(() => agentMain.followups.length === 1, 2_000)
+    assert.match(agentMain.followups[0].msg.content[0].text, /\[Work #W21 completed by Builder/)
+    assert.match(agentMain.followups[0].msg.content[0].text, /Final report ready\./)
+    // Complete Chief's foreground turn so Chief returns to idle/waiting before checking `statusOf('main')`.
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-main', turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-main', turn: 1, source: agentMain.followups[0].msg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-main', turn: 1, reasonKind: 'completed', text: 'Noted.' })
+
+    // Stranded `waiting` child with `lastConsumedSeq > 0`, `activeDeliveryKey: null`, and 0 open waits
+    // must be surfaced as `'waiting'` by `statusOf` instead of silently showing `'idle'`.
+    const wStrandedWait = rt.coordDb.createWork({
+      workId: 'w-stranded-wait',
+      workRef: 'W22',
+      botId: 'worker',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-worker',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: fgMain.workId,
+      childWorkId: wStrandedWait.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      initialMessage: { bodyPreview: 'Wait edge case' },
+    })
+    const c = rt.coordDb.claimReady({ workId: wStrandedWait.workId, owner: 'test' })
+    rt.coordDb.yieldWork({ workId: wStrandedWait.workId, claimToken: c.claimToken, nextStatus: 'waiting', ackThroughSeq: c.claimedInboxSeq })
+    assert.match(rt.statusOf('main'), /Builder #W22 \(waiting\)/, 'parent statusOf must surface stranded waiting child explicitly')
+  })
+
+  it('#2921 real-runtime contract: 429 transient retry pause on one child immediately unblocks parent holding a completed sibling report', async () => {
+    const home = makeHome('429-sibling-unblock')
+    const agentLead = makeFakeAgent('sess-lead')
+    const agentOk = makeFakeAgent('sess-ok')
+    const agent429 = makeFakeAgent('sess-429')
+    const ctx = makeFakeCtx(new Map([
+      ['sess-lead', agentLead],
+      ['sess-ok', agentOk],
+      ['sess-429', agent429],
+    ]))
+    const rt = {
+      ctx,
+      home,
+      // Long retry backoff (60s) proves parent wakes IMMEDIATELY on 429 pause, not after retry finishes!
+      coordinationTransientRetryBackoffMs: 60_000,
+      state: {
+        bots: {
+          lead: { id: 'lead', name: 'Lead', sessionId: 'sess-lead', main: true },
+          ok: { id: 'ok', name: 'OkBot', sessionId: 'sess-ok' },
+          rate: { id: 'rate', name: 'RateBot', sessionId: 'sess-429' },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    activeEnvs.push({ ctx, rt })
+
+    // Non-foreground parent work (`kind: 'task'`) delegates 2 required children (`w-ok` and `w-429`).
+    const parent = rt.coordDb.createWork({
+      workId: 'w-lead',
+      workRef: 'W1',
+      botId: 'lead',
+      kind: 'task',
+      status: 'waiting',
+      sessionId: 'sess-lead',
+    }).work
+    const wOk = rt.coordDb.createWork({
+      workId: 'w-ok',
+      workRef: 'W2',
+      botId: 'ok',
+      kind: 'task',
+      parentWorkId: parent.workId,
+      sessionId: 'sess-ok',
+    }).work
+    const w429 = rt.coordDb.createWork({
+      workId: 'w-429',
+      workRef: 'W3',
+      botId: 'rate',
+      kind: 'task',
+      parentWorkId: parent.workId,
+      sessionId: 'sess-429',
+    }).work
+    rt.coordDb.createCall({ parentWorkId: parent.workId, childWorkId: wOk.workId, callerBotId: 'lead', calleeBotId: 'ok', initialMessage: { bodyPreview: 'Fast task' } })
+    rt.coordDb.createCall({ parentWorkId: parent.workId, childWorkId: w429.workId, callerBotId: 'lead', calleeBotId: 'rate', initialMessage: { bodyPreview: 'Rate-limited task' } })
+
+    await rt.kickScheduler()
+    assert.equal(agentOk.followups.length, 1)
+    assert.equal(agent429.followups.length, 1)
+
+    // Step 1: `w-ok` completes while `w-429` is still running -> `w-lead` holds `w-ok`'s result in inbox and waits.
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-ok', turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-ok', turn: 1, source: agentOk.followups[0].msg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-ok', turn: 1, reasonKind: 'completed', text: 'OkBot finished part A' })
+    await new Promise(r => setImmediate(r))
+    assert.equal(rt.coordDb.getWork(wOk.workId).status, 'done')
+    assert.equal(rt.coordDb.getWork(parent.workId).status, 'waiting', 'parent waits while w-429 is actively running')
+    assert.equal(agentLead.followups.length, 0)
+
+    // Step 2: `w-429` hits HTTP 429 -> `dsh-adapter.js` calls `yieldWork({ nextStatus: 'paused' })`.
+    // Parent MUST unblock and receive `OkBot finished part A` IMMEDIATELY (not stalled for 60s or until user chat)!
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-429', turn: 1 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-429', turn: 1, source: agent429.followups[0].msg.source })
+    rt.notifyTurnLifecycle({
+      type: 'turn/failed',
+      sessionId: 'sess-429',
+      turn: 1,
+      reasonKind: 'error',
+      failure: { code: 'HTTP_429', status: 429, message: 'rate limited' },
+      text: '',
+      hadUserMessage: true,
+      toolCount: 0,
+    })
+
+    assert.equal(rt.coordDb.getWork(w429.workId).status, 'paused')
+    await waitUntil(() => agentLead.followups.length === 1, 1_500)
+    assert.match(agentLead.followups[0].msg.content[0].text, /OkBot finished part A/)
+  })
+
+  it('#2921 already-queued parent with missing ready row, missing waitRow, and resumeWork stale delivery key cleanup', async () => {
+    const home = makeHome('queued-and-resume-cleanup')
+    const agentMain = makeFakeAgent('sess-main')
+    const agentWorker = makeFakeAgent('sess-worker')
+    const ctx = makeFakeCtx(new Map([['sess-main', agentMain], ['sess-worker', agentWorker]]))
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+        },
+        rooms: {},
+        exchanges: [],
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      botOf: id => rt.state.bots[id],
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installCoordDb(rt)
+    activeEnvs.push({ ctx, rt })
+
+    // Open a direct SQLite handle to simulate corrupted/missing `ready` and `waits` rows.
+    const rawDb = new DatabaseSync(rt.coordDb.path)
+    try {
+      // 1) Foreground parent is already `queued` with a missing `ready` row.
+      // Settling a child MUST re-enqueue `ready` and include `fg:main` in `wokenParents` (deduplicated).
+      const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+      const w1 = rt.coordDb.createWork({ workId: 'w-q1', botId: 'worker', kind: 'task', parentWorkId: fgMain.workId, sessionId: 'sess-worker' }).work
+      rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: w1.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Q1' } })
+      rawDb.prepare("UPDATE works SET status = 'queued' WHERE work_id = ?").run(fgMain.workId)
+      rawDb.prepare('DELETE FROM ready WHERE work_id = ?').run(fgMain.workId)
+
+      const settled1 = rt.coordDb.settleWork({ workId: w1.workId, outcome: 'done', force: true, summary: 'Q1 done' })
+      assert.deepEqual(settled1.wokenParents, [fgMain.workId])
+      assert.ok(rawDb.prepare('SELECT 1 FROM ready WHERE work_id = ?').get(fgMain.workId), 'ready row restored for already-queued parent')
+
+      // 2) Non-foreground parent with missing `waitRow` on its open call still wakes when blocking waits == 0.
+      const nonFg = rt.coordDb.createWork({ workId: 'w-nonfg', botId: 'main', kind: 'task', status: 'waiting', sessionId: 'sess-main' }).work
+      const wChild = rt.coordDb.createWork({ workId: 'w-nonfg-child', botId: 'worker', kind: 'task', parentWorkId: nonFg.workId, sessionId: 'sess-worker' }).work
+      const { wait: callWait } = rt.coordDb.createCall({ parentWorkId: nonFg.workId, childWorkId: wChild.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Child' } })
+      rawDb.prepare('DELETE FROM waits WHERE wait_id = ?').run(callWait.waitId)
+
+      const settled2 = rt.coordDb.settleWork({ workId: wChild.workId, outcome: 'done', force: true, summary: 'Child done' })
+      assert.deepEqual(settled2.wokenParents, [nonFg.workId])
+      assert.equal(rt.coordDb.getWork(nonFg.workId).status, 'queued')
+
+      // 3) `pauseWork` -> `resumeWork` must clear stale `active_delivery_key` / `active_turn` / `claim_token`
+      // so a resumed `waiting` work with unread results is visible to `reconcileRuntimeInvariants`.
+      const wResume = rt.coordDb.createWork({ workId: 'w-resume-clean', botId: 'worker', kind: 'task', sessionId: 'sess-worker' }).work
+      rt.coordDb.receiveMessage({ workId: wResume.workId, kind: 'request', bodyPreview: 'Initial', wake: true })
+      const c = rt.coordDb.claimReady({ workId: wResume.workId, owner: 'test' })
+      rt.coordDb.beginDeliveryAttempt({ workId: wResume.workId, claimToken: c.claimToken, deliveryKey: 'work:w-resume-clean:1', throughSeq: c.claimedInboxSeq })
+      rt.coordDb.pauseWork(wResume.workId, { reason: 'manual_pause' })
+      rt.coordDb.receiveMessage({ workId: wResume.workId, kind: 'result', bodyPreview: 'Result arrived', wake: false })
+      rt.coordDb.resumeWork(wResume.workId)
+      const afterResume = rt.coordDb.getWork(wResume.workId)
+      assert.equal(afterResume.activeDeliveryKey, null, 'resumeWork must clear stale active_delivery_key')
+      assert.equal(afterResume.activeTurn, null, 'resumeWork must clear stale active_turn')
+      assert.equal(afterResume.claimToken, null, 'resumeWork must clear stale claim_token')
+    } finally {
+      rawDb.close()
+    }
+  })
+
+  it('#2921 delivery.js skips ledger delivered mark when shouldEnqueue cancels, and resume.js scans all active works on a shared session with canonical auto-settle resultMeta', async () => {
+    const home = makeHome('delivery-and-resume')
+    const agentMain = makeFakeAgent('sess-main', { status: 'idle' })
+    const agentWorker = makeFakeAgent('sess-worker', { status: 'idle' })
+    const ctx = makeFakeCtx(new Map([['sess-main', agentMain], ['sess-worker', agentWorker]]))
+    ctx.sessionController.deliveryStatus = async () => ({
+      status: 'completed',
+      consumed: true,
+      turn: 1,
+      assistantText: 'Crash-recovered deliverable',
+    })
+    const rt = {
+      ctx,
+      home,
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      bots: () => Object.values(rt.state.bots),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    installResume(rt)
+    rt.resolveAgent = async id => ctx.get('agents').get(id)
+    activeEnvs.push({ ctx, rt })
+
+    // 1) delivery.js: `shouldEnqueue: () => false` must NOT mark pair ledger delivered.
+    const exId = 'ex-cancelled-deliver'
+    rt.recordPairExchange({
+      id: exId,
+      from: 'main',
+      to: 'worker',
+      role: 'request',
+      text: 'Should stay undelivered',
+      sessionId: 'sess-worker',
+      delivered: false,
+    })
+    const returnedId = await rt.deliver({
+      fromId: 'main',
+      toId: 'worker',
+      sessionId: 'sess-worker',
+      text: 'Should stay undelivered',
+      exchangeId: exId,
+      role: 'request',
+      shouldEnqueue: () => false,
+    })
+    assert.equal(returnedId, exId)
+    assert.equal(agentWorker.followups.length, 0)
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exId), false, 'cancelled enqueue must not write a delivered ledger mark')
+
+    // 2) resume.js: `hasPendingRecovery` & `unreadOf` scan ALL active works on `sess-main` (not only the single newest row).
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    rt.coordDb.receiveMessage({ workId: fgMain.workId, kind: 'result', bodyPreview: 'Unread on fg:main', payload: { text: 'Unread on fg:main' }, wake: true })
+    // Create a newer idle task work on the SAME `sess-main` session so `getWorkBySessionId` would see the newer idle row first.
+    rt.coordDb.createWork({ workId: 'w-newer-idle-on-main', botId: 'main', kind: 'task', status: 'idle', sessionId: 'sess-main' })
+    assert.equal(rt.hasPendingRecovery('sess-main'), true, 'hasPendingRecovery must check all active works on sess-main')
+    assert.equal(rt.unreadOf('sess-main').some(m => m.bodyPreview === 'Unread on fg:main'), true, 'unreadOf must include unread messages from fg:main despite newer idle task work')
+
+    // 3) resume.js startup `adoptLiveWork`: auto-settle forwards canonical `[Work #W31 completed ...]` resultMeta to parent inbox!
+    const wCrash = rt.coordDb.createWork({
+      workId: 'w-crash-canonical',
+      workRef: 'W31',
+      botId: 'worker',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-worker',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: fgMain.workId,
+      childWorkId: wCrash.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      initialMessage: { bodyPreview: 'Crash test' },
+    })
+    const claim = rt.coordDb.claimReady({ workId: wCrash.workId, owner: 'old-proc' })
+    rt.coordDb.beginDeliveryAttempt({
+      workId: wCrash.workId,
+      claimToken: claim.claimToken,
+      deliveryKey: 'work:w-crash-canonical:1',
+      throughSeq: claim.claimedInboxSeq,
+    })
+
+    await rt.adoptLiveWork({ lazy: false })
+    assert.equal(rt.coordDb.getWork(wCrash.workId).status, 'done')
+    const inboxAfterAdopt = rt.coordDb.listInbox(fgMain.workId, { unreadOnly: false })
+    const recoveredReply = inboxAfterAdopt.find(m => m.payload?.replyTo === wCrash.workId)
+    assert.ok(recoveredReply, 'adoptLiveWork auto-settle must deliver result to parent inbox')
+    assert.match(recoveredReply.payload.renderedText, /\[Work #W31 completed by Builder/)
+    assert.match(recoveredReply.payload.renderedText, /Crash-recovered deliverable/)
+  })
+
+  it('#2921 real-runtime contract: child completes while parent is busy in a tool call, and post-tool 429 needs_verification unblocks sibling results', async () => {
+    const parentHold = Promise.withResolvers()
+    const { ctx, rt, llmCalls } = await bootRealRuntime('busy-parent-and-needs-verify', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+      },
+      llmHandler(options, entry) {
+        if (options.sessionId === 'sess-main') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-del-busy', 'delegate_work', {
+              to: 'Builder',
+              goal: 'Compute metrics quickly',
+            })
+          }
+          if (entry.callIndex === 2) {
+            return toolCallStream('tc-hold-parent', 'hold_parent_busy', {})
+          }
+          if (entry.callIndex === 3) {
+            return textStream('Done with my own slow work.')
+          }
+          return textStream('Chief immediately processed Builder metrics.')
+        }
+        if (options.sessionId === 'sess-worker') {
+          return textStream('Metrics computed: latency=12ms.')
+        }
+        return textStream('ok')
+      },
+    })
+    ctx.tools.register({
+      name: 'hold_parent_busy',
+      description: 'Holds parent turn busy until released',
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+        render: () => [{ type: 'text', text: 'released' }],
+      },
+      async execute() {
+        await parentHold.promise
+        return { ok: true }
+      },
+    })
+
+    const mainAgent = ctx.agents.get('sess-main')
+    mainAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: 'Delegate metrics and keep working' }],
+      source: { kind: 'user' },
+    }))
+
+    // Wait until Builder has ALREADY completed its work while Chief is STILL busy in `hold_parent_busy`!
+    await waitUntil(() => {
+      const works = rt.coordDb.listWorks({ botId: 'worker', kind: 'task', limit: 5 })
+      return works.length === 1 && works[0].status === 'done'
+    }, 5_000)
+    assert.equal(mainAgent.status, 'running', 'Chief is still busy when Builder finishes')
+
+    // Release Chief -> Chief finishes its turn and MUST wake IMMEDIATELY with Builder's report (no user message)!
+    parentHold.resolve()
+    await waitUntil(
+      () => llmCalls.some(
+        c => c.sessionId === 'sess-main'
+          && c.userTexts.some(t => t.includes('completed by Builder') && t.includes('Metrics computed: latency=12ms')),
+      ),
+      5_000,
+    )
+
+    // Also verify post-tool 429 (`yieldWork({ nextStatus: 'needs_verification' })`) immediately unblocks
+    // a non-foreground parent holding a finished sibling report.
+    const parent = rt.coordDb.createWork({ workId: 'w-nv-parent', botId: 'main', kind: 'task', status: 'waiting', sessionId: 'sess-main' }).work
+    const wDone = rt.coordDb.createWork({ workId: 'w-nv-done', botId: 'worker', kind: 'task', parentWorkId: parent.workId, sessionId: 'sess-worker' }).work
+    const wNv = rt.coordDb.createWork({ workId: 'w-nv-429', botId: 'worker', kind: 'task', parentWorkId: parent.workId, sessionId: 'sess-worker' }).work
+    rt.coordDb.createCall({ parentWorkId: parent.workId, childWorkId: wDone.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Done sibling' } })
+    rt.coordDb.createCall({ parentWorkId: parent.workId, childWorkId: wNv.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Post-tool 429 sibling' } })
+    rt.coordDb.settleWork({ workId: wDone.workId, outcome: 'done', force: true, summary: 'Done sibling report' })
+    assert.equal(rt.coordDb.getWork(parent.workId).status, 'waiting')
+
+    const cNv = rt.coordDb.claimReady({ workId: wNv.workId, owner: 'test' })
+    const yielded = rt.coordDb.yieldWork({
+      workId: wNv.workId,
+      claimToken: cNv.claimToken,
+      nextStatus: 'needs_verification',
+      pauseReason: 'transient_failure_after_tool_execution',
+    })
+    assert.equal(yielded.yielded, true)
+    assert.deepEqual(yielded.wokenParents, [parent.workId])
+    assert.equal(rt.coordDb.getWork(parent.workId).status, 'queued')
+  })
+})
