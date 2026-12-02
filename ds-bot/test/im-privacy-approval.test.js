@@ -294,7 +294,15 @@ const waitFor = async (check, { timeoutMs = 4000, stepMs = 15, label = 'conditio
 
 test('legacy persisted a:<privacyId> card in runtime state is still excluded from newestOpenCard and hard-rejected', async (t) => {
   const s = await start({ platform: 'telegram', botId: 'v' })
-  t.after(s.stop)
+  let s2
+  let s3
+  // Node 24 runs t.after hooks FIFO: close every runtime opened on `s.home` BEFORE removing
+  // the temp dir so SQLite / state files are not locked on Windows.
+  t.after(async () => {
+    await s3?.close()
+    await s2?.close()
+    await s.stop()
+  })
   await s.dm('u1', 'hi')
   s.imTurn('v')
   s.fake.sent.length = 0
@@ -348,11 +356,7 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   raw.cards[`a:${v042UnprivId}`] = [{ chatKey: 'dm-u1', binding: 'bot:a', numbered: true, messageId: '101', text: `Former private bot approval: ${V042_UNPRIV_CANARY}` }]
   writeFileSync(runtimePath, JSON.stringify(raw))
 
-  const s2 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
-  t.after(async () => {
-    await s2.close()
-    rmSync(s.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
-  })
+  s2 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
   let answerApprovalCalls = 0
   const realAnswerApproval = s2.rt.answerApproval
   s2.rt.answerApproval = (...args) => { answerApprovalCalls += 1; return realAnswerApproval(...args) }
@@ -396,8 +400,7 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   postUpgradeParsed.cards['a:post-upgrade-private-bot-normal-1'] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '203', text: 'Vault wants to run echo private-bot-normal-ok' }]
   writeFileSync(runtimePath, JSON.stringify(postUpgradeParsed))
 
-  const s3 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
-  t.after(async () => { await s3.close() })
+  s3 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
   await waitFor(() => s3.fake.handlers !== null, { label: 's3 IM adapter connected' })
   await s3.rt.save()
   await s3.flush()
