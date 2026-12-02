@@ -609,6 +609,26 @@ test('stopping delegated group work silently closes its private request', async 
   assert.deepEqual(bench.delivered, [])
 })
 
+for (const endpoint of ['stop-room-work', 'stop-member-work']) test(`${endpoint} closes a direct-invite card with no coordination wait`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  assert.equal(rt.coordDb.listWaits({ kind: 'secret', targetId: `secret:${request.id}` }).length, 0)
+  await bench.tool('request_secret', { name: 'OWN_CHAT_KEY', purpose: 'Own work' }, 'b2')
+  assert.equal((await bench.call(endpoint, { roomId: 'r1', botId: 'b2' })).ok, true)
+  const team = await bench.view()
+  const answer = await bench.call('secret-cancel', { requestId: request.id })
+  assert.deepEqual({
+    status: team.secretRequests.b2[0].status,
+    visible: team.inbox.items.some(item => item.ref === request.id),
+    canCancel: answer.ok,
+    deliveries: bench.delivered.length,
+  }, { status: 'canceled', visible: false, canCancel: false, deliveries: 0 })
+  assert.equal(team.secretRequests.b2[1].status, 'pending')
+})
+
 test('a private request survives a group member part switch and resumes the same work', async (t) => {
   const bench = start()
   t.after(bench.stop)

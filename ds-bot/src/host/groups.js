@@ -5684,7 +5684,13 @@ export function install(rt) {
       rt.waitsForApproval?.(sessionId) === true
       || childIds.some(childId => rt.waitsForApproval?.(childId) === true)
     )
-    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending)) return false
+    if (room === undefined || member === undefined) return false
+    const closePrivateRequests = () => rt.cancelStoppedGroupSecretRequests?.(room.id, botId, { includeDirect: true }) === true
+    if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
+      if (!closePrivateRequests()) return false
+      await rt.save()
+      return true
+    }
     clearPresented(room.id, botId)
     let cancelError
     if (sessionId !== undefined) {
@@ -5719,6 +5725,7 @@ export function install(rt) {
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
     if (wake) {
+      closePrivateRequests()
       const { usedFirstPost } = await exitMemberRoomCalls(room, botId, {
         member,
         outcome: 'stopped',
@@ -5735,7 +5742,7 @@ export function install(rt) {
           handle.stopWork(work.workId, { reason: 'Stopped in group' })
         }
       }
-      rt.cancelStoppedGroupSecretRequests?.(room.id, botId)
+      closePrivateRequests()
       say(room, { who: member.name, botId: member.id, kind: 'stopped', text: '' })
       await rt.save()
     }

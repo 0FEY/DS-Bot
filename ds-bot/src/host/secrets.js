@@ -974,18 +974,22 @@ export function install(rt) {
     return sessionId
   }
 
-  function cancelStoppedGroupSecretRequests(roomId, botId) {
+  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false } = {}) {
     const db = existingWritableCoordDb()
-    if (!db) return
+    let canceled = false
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
       if (request.roomId !== roomId || (request.status !== 'pending' && request.answerPending !== true)) continue
       const wait = groupAnswerWait(db, request)
-      if (wait === undefined || db.getWork(wait.workId)?.status !== 'stopped') continue
+      if (wait === undefined) {
+        if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
+      } else if (db.getWork(wait.workId)?.status !== 'stopped') continue
       settle(botId, request, 'canceled')
       request.answerDelivered = true
       delete request.answerPending
       cancelCoordSecretWait(request.id, 'group_work_stopped')
+      canceled = true
     }
+    return canceled
   }
 
   // After any change to `name`, every pending card for it either resolves (its Bot can
