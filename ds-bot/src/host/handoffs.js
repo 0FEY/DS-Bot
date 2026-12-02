@@ -2287,7 +2287,7 @@ export function install(rt) {
             },
           }
         }
-        rt.coordDb.receiveMessage({
+        const received = rt.coordDb.receiveMessage({
           workId: fgWorkId,
           kind: 'request',
           dedupKey,
@@ -2302,7 +2302,11 @@ export function install(rt) {
           priority: 'foreground',
           wake: true,
         })
-        return { admitted: true }
+        return {
+          admitted: true,
+          deduplicated: received.deduplicated === true,
+          seq: received.message?.seq,
+        }
       })
       if (outcome?.duplicate !== undefined) {
         if (outcome.duplicate.pairRecord !== undefined) {
