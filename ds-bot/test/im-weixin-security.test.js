@@ -39,12 +39,22 @@ async function fakeIlink() {
         return
       }
       if (req.url === '/ilink/bot/getupdates') {
+        if (server.redirectTo !== undefined) {
+          res.writeHead(302, { location: server.redirectTo })
+          res.end()
+          return
+        }
         const answer = typeof server.scripted === 'function' ? server.scripted(params) : { ret: 0, msgs: [], get_updates_buf: 'c1' }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify(answer))
         return
       }
       if (req.url === '/ilink/bot/getuploadurl') {
+        if (server.uploadRedirectTo !== undefined) {
+          res.writeHead(302, { location: server.uploadRedirectTo })
+          res.end()
+          return
+        }
         const answer = typeof server.scriptedUpload === 'function' ? server.scriptedUpload(params) : { ret: 0 }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify(answer))
@@ -386,4 +396,94 @@ test('sendImage refuses an upload target downgraded to plaintext http on the sca
     handle.stop()
     await fake.close()
   }
+})
+
+test('the shared iLink request() refuses HTTP 302 redirects to an SSRF canary', async () => {
+  // Regression test for the redirect-following hole in request(): every host
+  // request to the relay (the getupdates long poll, getuploadurl, sends) used
+  // fetch's default redirect:'follow', so a compromised relay could 302 the
+  // host onto internal or cloud-metadata addresses. Redirects are now refused
+  // outright on every iLink request — zero bytes reach the redirect target.
+  const canaryHits = []
+  const canary = createServer((req, res) => {
+    canaryHits.push(req.url)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ret":0,"msgs":[],"get_updates_buf":"x"}')
+  })
+  await new Promise(resolve => canary.listen(0, '127.0.0.1', resolve))
+  const canaryUrl = `http://127.0.0.1:${canary.address().port}/latest/meta-data`
+  try {
+    // 1) The bare connectivity probe (check -> request -> getupdates).
+    const fakeCheck = await fakeIlink()
+    fakeCheck.server.redirectTo = canaryUrl
+    try {
+      await assert.rejects(
+        () => weixin.check({ token: 'wx-tok', baseUrl: fakeCheck.base }, makeEnv(fakeCheck, {}, [])),
+        'a 302-answering relay must never read as a healthy poll',
+      )
+    } finally {
+      await fakeCheck.close()
+    }
+    assert.equal(canaryHits.length, 0, `the redirect target was never hit by check(): ${JSON.stringify(canaryHits)}`)
+
+    // 2) getuploadurl (the upload-address lookup behind sendImage), through
+    //    the same shared request() transport.
+    const fakeUpload = await fakeIlink()
+    fakeUpload.server.uploadRedirectTo = canaryUrl
+    const { handle, hits } = await driveUpload(fakeUpload, {})
+    try {
+      await assert.rejects(
+        () => handle.sendImage({ key: 'u1' }, { data: PNG }),
+        'sendImage must fail when getuploadurl answers a redirect',
+      )
+      assert.equal(canaryHits.length, 0, `the redirect target was never hit by getuploadurl: ${JSON.stringify(canaryHits)}`)
+    } finally {
+      handle.stop()
+      await fakeUpload.close()
+    }
+    assert.ok(true, `${hits.length} non-API media fetches fired`)
+  } finally {
+    canary.closeAllConnections?.()
+    canary.close()
+  }
+})
+
+test('sendImage refuses a blob: upload target even when it embeds a trusted https origin', async () => {
+  // Regression test for the scheme-before-origin hole in trustedMediaUrl:
+  // URL.origin of blob:https://relay.example.com/<uuid> IS the inner
+  // https://relay.example.com, so without the protocol gate the blob spelling
+  // inherits the exact-origin trust of a configured https relay. The scheme
+  // check now runs before any origin comparison.
+  const fake = await fakeIlink()
+  const { handle, hits } = await driveUpload(fake, {
+    uploadFullUrl: 'blob:https://relay.example.com/9f0d2e1c-0000-0000-0000-abcdefabcdef',
+    connectFields: { baseUrl: 'https://relay.example.com/' },
+  })
+  try {
+    await assert.rejects(
+      () => handle.sendImage({ key: 'u1' }, { data: PNG }),
+      error => /Untrusted upload address/.test(error?.message ?? '') && error.permanent === true,
+    )
+    const attempted = hits.filter(hit => hit.url.startsWith('blob:'))
+    assert.equal(attempted.length, 0, `zero bytes fetched for the blob upload target: ${JSON.stringify(attempted)}`)
+  } finally {
+    handle.stop()
+    await fake.close()
+  }
+})
+
+test('inbound media with a blob: URL never downloads even when it embeds a trusted https origin', async () => {
+  const fake = await fakeIlink()
+  const { spy, hits } = originSpy(fake)
+  const items = [
+    { type: 2, image_item: { media: { full_url: 'blob:https://relay.example.com/9f0d2e1c-0000-0000-0000-abcdefabcdef', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+    // The exact-origin https positive control keeps downloading.
+    { type: 2, image_item: { media: { full_url: 'https://relay.example.com/img', aes_key: Buffer.from(KEY_HEX, 'utf8').toString('base64') } } },
+  ]
+  const env = { fetch: spy, config: { cdn: 'https://relay.example.com/' } }
+  const { messages } = await runOneMessage(fake, items, env)
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].images.length, 1, 'only the genuine https media arrives')
+  const blobs = hits.filter(hit => hit.url.startsWith('blob:'))
+  assert.equal(blobs.length, 0, `zero bytes fetched for blob media: ${JSON.stringify(blobs)}`)
 })

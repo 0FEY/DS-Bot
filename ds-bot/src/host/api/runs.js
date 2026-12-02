@@ -13,6 +13,7 @@ import { viewReply } from '../parts.js'
 import { textOf } from '../text.js'
 import { turnFailure } from '../turns.js'
 import { usageChunk } from '../usage.js'
+import { sanitizeRunError } from './routes.js'
 
 const EVENT_BUFFER_MAX = 400
 const IDEMPOTENCY_MAX_LEN = 200
@@ -656,13 +657,27 @@ export function createRunCoordinator(rt, auth) {
       },
       pendingAction: record.pendingAction ? { ...record.pendingAction } : null,
       usage: { ...record.usage },
-      error: record.error ? { ...record.error } : null,
+      // The stored error is written by turn failures and restart reconciliation,
+      // whose messages can carry operator-facing detail (corrupt-session repair
+      // guidance names absolute session-log paths). External readers only ever
+      // see the scrubbed form; the raw object stays internal.
+      error: record.error ? sanitizeRunError({ ...record.error }) : null,
     }
   }
 
   function emitRunEvent(tracker, type, data) {
     tracker.eventSeq += 1
-    const entry = { id: `${tracker.run.runId}:${tracker.eventSeq}`, event: type, data: { runId: tracker.run.runId, ...data } }
+    const entry = {
+      id: `${tracker.run.runId}:${tracker.eventSeq}`,
+      event: type,
+      data: {
+        runId: tracker.run.runId,
+        ...data,
+        // SSE frames and their replay buffer are external-facing too: scrub any
+        // error payload exactly like toPublicView does.
+        ...(data?.error !== undefined && data.error !== null ? { error: sanitizeRunError(data.error) } : {}),
+      },
+    }
     tracker.events.push(entry)
     if (tracker.events.length > EVENT_BUFFER_MAX) tracker.events.shift()
     for (const listener of tracker.listeners) {

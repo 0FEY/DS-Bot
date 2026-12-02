@@ -265,7 +265,7 @@ test('REST avatar mutations return validation errors as 400 and retain internal 
     const internal = await request(mutation, { image })
     assert.equal(internal.status, 500)
     assert.equal(internal.data.error.code, 'api/internal-error')
-    assert.equal(internal.data.error.message, 'Internal fixture failure')
+    assert.equal(internal.data.error.message, 'Internal server error')
     mock.mock.restore()
   }
 })
@@ -1629,4 +1629,69 @@ test('a group run only tracks replies after its own message has arrived', { time
   await secondAdmitted.promise
   replies.get('Second request')('Second reply')
   assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
+})
+
+test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {
+  // Regression test for the run.error leak: a turn failure whose message
+  // carries the corrupt-session recovery guidance (absolute session-log paths
+  // inside repair shell commands) lands in the stored run.error and rides
+  // inside NORMAL run payloads — past every thrown-error sanitizer. The Run
+  // coordinator's public view and the MCP boundary must both scrub it.
+  const corruptMessage = 'Session log is corrupt and quarantined read-only; original data was not modified. '
+    + 'Quit DS Bot, keep a backup of /Users/<user>/dsh/sessions/abc.jsonl, and run: '
+    + 'ds-bot repair-session "/Users/<user>/dsh/sessions/abc.jsonl" "/Users/<user>/dsh/sessions/abc.jsonl.repaired"'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, emitSessionEvent, nextSeq }) {
+      emitSessionEvent(sessionId, {
+        type: 'turn/end',
+        seq: nextSeq(),
+        time: Date.now(),
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'session/log_unreadable', message: corruptMessage } } },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Error probe', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // REST: send with wait so the failure settles inside the response run itself.
+  const response = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'corrupt the log', wait: 5 }),
+  })
+  assert.equal(response.status, 200)
+  const run = await response.json()
+  assert.equal(run.status, 'failed', JSON.stringify(run))
+  assert.equal(run.error.code, 'session/log_unreadable', 'the domain error code survives on the wire')
+  assert.equal(run.error.message, 'Internal server error', 'the unreadable-log guidance is masked wholesale')
+  const restWire = JSON.stringify(run)
+  assert.ok(!restWire.includes('/Users/'), 'no host filesystem path leaks through REST')
+  assert.ok(!restWire.includes('repair-session'), 'no operator shell guidance leaks through REST')
+
+  // The persisted copy reads back scrubbed too.
+  const reread = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(r => r.json())
+  assert.equal(reread.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(reread).includes('/Users/'))
+
+  // MCP over the real gateway: both dsbot_get_run and dsbot_send_to_bot return
+  // the same scrubbed error inside their normal tool results.
+  const rpc = (id, name, args) => fetch(`${view.baseUrl}/mcp`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+  }).then(r => r.json())
+  const got = await rpc(1, 'dsbot_get_run', { runId: run.runId })
+  const gotRun = JSON.parse(got.result.content[0].text)
+  assert.equal(gotRun.error.code, 'session/log_unreadable')
+  assert.equal(gotRun.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(got).includes('/Users/'), 'no host path leaks through dsbot_get_run')
+  assert.ok(!JSON.stringify(got).includes('repair-session'), 'no operator shell guidance leaks through dsbot_get_run')
+
+  const sent = await rpc(2, 'dsbot_send_to_bot', { bot: 'Chief', text: 'again', waitSeconds: 5 })
+  const sentRun = JSON.parse(sent.result.content[0].text)
+  assert.equal(sentRun.status, 'failed')
+  assert.equal(sentRun.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(sent).includes('/Users/'), 'no host path leaks through dsbot_send_to_bot')
 })

@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { openTasksOf } from '../tasks.js'
 import { API_ACTOR } from '../roster.js'
 import { AvatarValidationError, mimeOf } from '../avatar.js'
+import { cleanText } from '../diagnostics.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 
@@ -72,6 +73,31 @@ const monthKey = (ms = Date.now()) => {
 
 export function httpError(status, code, message, details = {}) {
   return Object.assign(new Error(message), { status, code, details })
+}
+
+// External-facing error-message sanitization, shared by the REST gateway, the
+// MCP surface, and the Run coordinator. Domain error codes stay actable, but
+// their messages must never leak host internals: internal I/O failures whose
+// text is written for the local operator (the corrupt-session guidance names
+// absolute session-log paths and repair shell commands) are masked wholesale,
+// and every other message is scrubbed of absolute host filesystem paths, file
+// URIs, and credential-shaped strings by the diagnostics cleaner — the exact
+// same treatment the host's own error log applies before anything is shown.
+const INTERNAL_MESSAGE_CODES = new Set(['session/log_unreadable'])
+
+export function sanitizeErrorMessage(code, message) {
+  const text = typeof message === 'string' && message !== '' ? message : 'Internal server error'
+  if (INTERNAL_MESSAGE_CODES.has(code)) return 'Internal server error'
+  return cleanText(text)
+}
+
+// A stored Run error object with its message scrubbed for external readers.
+// Fields like `status` or `requestId` pass through untouched; an error that
+// never carried a string message does not gain one.
+export function sanitizeRunError(error) {
+  if (error === null || typeof error !== 'object') return error ?? null
+  if (typeof error.message !== 'string' || error.message === '') return { ...error }
+  return { ...error, message: sanitizeErrorMessage(error.code, error.message) }
 }
 
 // Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
@@ -274,9 +300,19 @@ export function sendError(res, error, extraHeaders = {}) {
     : error?.code === 'bot/forbidden' || error?.code === 'bot/refused' ? 403
     : error?.code === 'bot/stale' ? 409
     : 500
-  const code = typeof error?.code === 'string' ? error.code : 'api/internal-error'
-  const message = error?.message ?? 'Internal server error'
-  const details = error?.details && typeof error.details === 'object' ? error.details : {}
+  // Only intentional domain errors may name themselves on the wire. An
+  // unexpected internal failure (a Node runtime error like ERR_INVALID_CHAR,
+  // ENOENT, EACCES, ...) carries no explicit HTTP status and no 'domain/code'
+  // shape, so it must surface as a generic 'api/internal-error' rather than
+  // leaking host internals to API clients. Domain errors keep their code even
+  // when they derive or carry a non-500 status; every 500 uses the generic
+  // message because a domain-shaped code can still wrap a lower-layer OS failure.
+  const code = typeof error?.code === 'string' && (Number.isInteger(error?.status) || error.code.includes('/'))
+    ? error.code
+    : 'api/internal-error'
+  const internal = status === 500
+  const message = internal ? 'Internal server error' : (error?.message ?? 'Internal server error')
+  const details = !internal && error?.details && typeof error.details === 'object' ? error.details : {}
   const headers = { ...extraHeaders }
   if (status === 429 && Number.isFinite(details.retryAfterMs)) {
     headers['retry-after'] = String(Math.max(1, Math.ceil(details.retryAfterMs / 1_000)))

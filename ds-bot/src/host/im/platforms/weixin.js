@@ -51,6 +51,11 @@ const START_RETRY_DELAYS_MS = [250, 1_000, 3_000]
 // entirely — is refused, so a malicious or compromised relay cannot turn
 // inbound media fetches into SSRF against the user's network.
 const trustedMediaUrl = (url, customBases) => {
+  // The scheme gate comes before every origin comparison: URL.origin of a
+  // blob:https://host/... URL is the inner https origin, so without it a blob
+  // (or any other scheme nesting an https inner URL) would inherit the trust
+  // of a configured https relay origin it merely embeds.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
   const allowedCustomOrigin = (() => {
     for (const raw of customBases) {
       try {
@@ -110,6 +115,7 @@ export default {
       method: 'POST',
       headers: { ...clientHeaders(), 'content-type': 'application/json' },
       body: JSON.stringify({ local_token_list: [] }),
+      redirect: 'error',
     })
     const body = await response.json().catch(() => ({}))
     if (body.qrcode === undefined) throw fail(body.errmsg ?? 'WeChat did not return a code', { permanent: false })
@@ -126,6 +132,7 @@ export default {
     if (held.expiresAt < Date.now()) { logins.delete(String(loginId)); return { status: 'expired' } }
     const response = await env.fetch(`${qrBase(env)}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(held.qrcode)}`, {
       headers: clientHeaders(),
+      redirect: 'error',
       signal: AbortSignal.timeout?.(POLL_TIMEOUT_MS) ?? undefined,
     }).catch(() => undefined)
     const body = await response?.json().catch(() => ({})) ?? {}
@@ -675,6 +682,11 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
         ...(token ? { authorization: `Bearer ${token}`, AuthorizationType: 'ilink_bot_token' } : {}),
       },
       body: JSON.stringify({ ...body, base_info: baseInfo() }),
+      // A compromised or malicious relay must never bounce host requests — the
+      // long poll and getuploadurl alike — onto an internal or metadata address
+      // with a redirect. Redirects are refused outright, exactly like the media
+      // download and upload POST paths already do.
+      redirect: 'error',
       signal: aborted,
     })
   } catch (error) {
