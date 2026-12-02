@@ -767,8 +767,11 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         if (!pending) return
         const errorText = request.failure()?.errorText
         if (errorText === 'net::ERR_ABORTED' && request.isNavigationRequest()) {
-          downloadHandoff(request, frameOf(request)?.page()).then(
-            handoff => handoff ? pending.resolve() : pending.reject(new Error(errorText)),
+          const resetContent = request.response()
+            .then(response => response?.status() === 205)
+            .catch(() => false)
+          Promise.all([downloadHandoff(request, frameOf(request)?.page()), resetContent]).then(
+            ([handoff, reset]) => handoff || reset ? pending.resolve() : pending.reject(new Error(errorText)),
             () => pending.reject(new Error(errorText)),
           )
         } else pending.reject(new Error(errorText ?? 'the browser request failed'))

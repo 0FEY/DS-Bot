@@ -47,6 +47,9 @@ function pageHtml() {
       <form method="post" action="/receipt-submit">
         <button type="submit">Publish receipt</button>
       </form>
+      <form method="post" action="/reset-submit">
+        <button type="submit">Publish reset</button>
+      </form>
       <form method="post" action="/xtruncate" target="_blank">
         <button type="submit">Publish cross blank</button>
       </form>
@@ -58,7 +61,7 @@ function pageHtml() {
 }
 
 async function fixtureServer() {
-  const counters = { submit: 0, filter: 0, hang: 0, truncate: 0, redirect: 0, confirm: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
+  const counters = { submit: 0, filter: 0, hang: 0, truncate: 0, redirect: 0, confirm: 0, reset: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
   const uploads = []
   const sockets = new Set()
   const server = createServer((request, response) => {
@@ -172,6 +175,13 @@ async function fixtureServer() {
       request.resume()
       request.on('end', () => {
         response.writeHead(302, { location: 'http://' + request.headers.host.replace('127.0.0.1', 'localhost') + '/truncate' })
+        response.end()
+      })
+    } else if (path === '/reset-submit' && request.method === 'POST') {
+      counters.reset += 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(205)
         response.end()
       })
     } else if (path === '/confirm-slow') {
@@ -783,6 +793,16 @@ test('a POST redirected to a slow confirmation does not return the old form as n
   assert.match(result, /Do not repeat it/)
   assert.equal(fixture.counters.redirect, 1)
   assert.equal(fixture.counters.confirm, 1)
+})
+
+test('a POST answered with 205 stays a normal write result', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const gate = () => {}
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish reset')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Publish reset/)
+  assert.equal(fixture.counters.reset, 1)
 })
 
 test('a POST redirected to a same-origin receipt download is not an unknown write', { timeout: 15_000 }, async (t) => {
