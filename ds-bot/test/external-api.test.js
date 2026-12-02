@@ -1351,13 +1351,13 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.ok(run.output.text.includes('Here is the analysis'))
 })
 
-test('a group API run waiting on a private secret exposes only generic waiting text', async (t) => {
+for (const withRoomWork of [true, false]) test(`a group API run waiting on a private secret exposes only generic waiting text (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
   const name = 'GROUP_TEST_KEY'
   const purpose = 'private group test purpose'
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
       if (rt.roomOf(sessionId) === undefined) return
-      rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+      if (withRoomWork) rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
       const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
       await tool.execute({ name, purpose }, { agent: { id: 'g_b2' }, concludeTurn() {} })
       emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
@@ -1378,6 +1378,26 @@ test('a group API run waiting on a private secret exposes only generic waiting t
   assert.equal(run.pendingAction.canRespondViaApi, false)
   assert.equal(JSON.stringify(run).includes(name), false)
   assert.equal(JSON.stringify(run).includes(purpose), false)
+  if (!withRoomWork) {
+    assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+    const agent = (h.ensureSession('g_b2'), h.agents.get('g_b2'))
+    let reply
+    agent.followup = message => { reply = message }
+    await h.rt.secretEndpoint('secret-cancel', { requestId: run.pendingAction.actionId })
+    assert.equal(reply?.source.idempotencyKey, `secret:${run.pendingAction.actionId}`)
+    const readRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then(res => res.json())
+    assert.equal((await readRun()).status, 'waiting_human')
+    const emit = (type, data) => h.emitSessionEvent('g_b2', { type, seq: agent.session.seq, time: Date.now(), data })
+    emit('turn/start', { turn: 2 })
+    emit('user/message', { content: reply.content, source: reply.source })
+    h.rt.logRoom(h.rt.roomOf('r1'), { who: 'Analyst', botId: 'b2', text: 'Continued after human input.' })
+    emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    const done = await readRun()
+    assert.equal(done.status, 'completed')
+    assert.ok(done.output.text.includes('Continued after human input.'))
+  }
 })
 
 test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {

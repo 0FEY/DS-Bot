@@ -572,6 +572,9 @@ export function createRunCoordinator(rt, auth) {
   // A group can have unrelated work while this Run's prompt is queued. Only the
   // matching user/message starts attribution, even after submission to DSH.
   const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
+  const awaitsGroupSecretReply = ({ run }) => run.target.kind === 'group'
+    && run.pendingAction?.kind === 'secret'
+    && rt.groupOwners.get(run.pendingAction.sessionId)?.roomId === run.target.id
 
   // Reactive active-tracker helpers (no duplicate bySession/byRoom/byTaskId index maps).
   const activeGroupTrackers = (roomId) => {
@@ -820,7 +823,24 @@ export function createRunCoordinator(rt, auth) {
         }
       }
     }
-    if (botId !== undefined) {
+    if (roomId !== undefined) {
+      for (const [sid, owner] of rt.groupOwners) {
+        if (owner.roomId !== roomId) continue
+        const requests = rt.own(state.secretRequests, owner.botId)
+        const secret = Array.isArray(requests) && requests.find(item =>
+          item?.status === 'pending' && item.roomId === roomId && item.sessionId === sid)
+        if (secret) {
+          return {
+            kind: 'secret',
+            actionId: secret.id,
+            botId: owner.botId,
+            sessionId: sid,
+            summary: 'Waiting for the user to answer a private request.',
+            canRespondViaApi: false,
+          }
+        }
+      }
+    } else if (botId !== undefined) {
       const byBot = rt.own(state.secretRequests, botId)
       const pendingSecret = Array.isArray(byBot)
         ? byBot.find(item => item?.status === 'pending' && (item.sessionId === undefined || sessionIds.includes(item.sessionId)))
@@ -990,6 +1010,7 @@ export function createRunCoordinator(rt, auth) {
         setWaitingHuman(tracker, pending)
         return
       }
+      if (awaitsGroupSecretReply(tracker)) return
       if (!tracker.roomHeardActivity) return
       if (isRoomSettled(roomId)) {
         syncRoomLines(tracker)
@@ -1128,6 +1149,14 @@ export function createRunCoordinator(rt, auth) {
       }
       if (turn !== undefined && (source?.kind === REPLY_KIND || source?.role === 'secret'
         || (source?.handoff === true && source.resume === true))) {
+        if (source.role === 'secret') {
+          for (const tracker of activeGroupTrackers(rt.groupOwners.get(sid)?.roomId)) {
+            const action = tracker.run.pendingAction
+            if (action?.kind === 'secret' && action.sessionId === sid && source.idempotencyKey === `secret:${action.actionId}`) {
+              clearWaitingHuman(tracker)
+            }
+          }
+        }
         for (const tracker of active.values()) {
           const { run } = tracker
           if (run.target.kind !== 'bot' || run.mode !== 'chat' || isTerminal(run.status)) continue
@@ -1460,7 +1489,7 @@ export function createRunCoordinator(rt, auth) {
       if (isTerminal(tracker.run.status)) continue
       const action = tracker.run.pendingAction
       const waitsForCard = tracker.waitingReply?.callId !== undefined && (action?.kind === 'question' || action?.kind === 'view')
-      if (tracker.run.status === 'waiting_human' && !waitsForCard) {
+      if (tracker.run.status === 'waiting_human' && !waitsForCard && !awaitsGroupSecretReply(tracker)) {
         const current = detectPendingAction(tracker)
         if (current === null) clearWaitingHuman(tracker)
       }
