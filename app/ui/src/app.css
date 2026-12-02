@@ -769,8 +769,12 @@ html[data-windows-titlebar] .dsb-frame[data-surface=agent][data-collapsed] .dsb-
 .dsb-classic-session-bar [role=tab]{border-color:transparent;color:inherit;min-height:30px}
 .dsb-classic-session-bar [aria-selected=true]{color:var(--bt-accent);background:var(--bt-hover)}
 .dsb-classic-session-bar select{min-width:0;max-width:min(240px,30vw)}
-.dsb-classic-conversation:not([hidden]){display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
-.dsb-classic-trace{flex:1 1 auto;min-height:0;overflow:auto;padding:20px 16px}
+.dsb-classic-panels{display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);flex:1 1 auto;min-height:0}
+.dsb-classic-conversation,.dsb-classic-trace{grid-area:1/1;min-height:0}
+.dsb-classic-conversation{display:flex;flex-direction:column}
+/* Keep the inactive transcript's scroll range so the tail observer never sees a collapsed panel. */
+.dsb-classic-conversation[inert]{visibility:hidden}
+.dsb-classic-trace{overflow:auto;padding:20px 16px}
 .dsb-classic-trace-inner{max-width:748px;margin:auto}
 .dsb-classic-trace h2{margin:0;font-size:18px}
 .dsb-classic-trace p{margin:6px 0 14px;color:var(--bt-ink-2);font-size:13px}

@@ -1033,7 +1033,47 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '32%'))
     assert.doesNotMatch(JSON.stringify(stats), /cost|currency/i)
 
-    all(tree, n => n.props.role === 'tab' && n.props.children[0] === 'Prompt trace')[0].props.onClick()
+    const conversation = () => all(tree, n => n.props?.className === 'dsb-classic-conversation')[0]
+    const transcript = () => all(conversation(), n => n.props?.className === 'dsb-scroll')[0]
+    const selectTab = label => all(tree, n => n.props.role === 'tab' && n.props.children[0] === label)[0].props.onClick()
+    let savedTop = 1500
+    const scroller = {
+      get scrollTop() { return conversation().props.hidden ? 0 : savedTop },
+      set scrollTop(value) { if (!conversation().props.hidden) savedTop = value },
+      get scrollHeight() { return conversation().props.hidden ? 0 : 2000 },
+      get clientHeight() { return conversation().props.hidden ? 0 : 500 },
+      querySelector: () => ({}),
+    }
+    const resizeCallbacks = new Set()
+    const simulateResize = () => { for (const resize of resizeCallbacks) resize() }
+    sandbox.ResizeObserver = class {
+      constructor(resize) { this.resize = resize }
+      observe() { resizeCallbacks.add(this.resize) }
+      disconnect() { resizeCallbacks.delete(this.resize) }
+    }
+    const scrollerRef = transcript().props.ref
+    scrollerRef.current = scroller
+    // Install the observer with the DOM stand-in attached.
+    tree = view.render()
+    assert.equal(resizeCallbacks.size, 1)
+    scroller.scrollTop = 100
+    transcript().props.onScroll()
+    tree = view.render()
+    assert.equal(transcript().props['data-bt-following-tail'], 'false')
+    selectTab('Prompt trace')
+    tree = view.render()
+    assert.equal(conversation().props.inert, true)
+    simulateResize()
+    selectTab('Conversation')
+    tree = view.render()
+    simulateResize()
+    tree = view.render()
+    assert.equal(conversation().props.inert, false)
+    assert.equal(transcript().props.ref, scrollerRef)
+    assert.equal(scroller.scrollTop, 100)
+    assert.equal(transcript().props['data-bt-following-tail'], 'false')
+
+    selectTab('Prompt trace')
     view.render()
     await tick()
     tree = view.render()
@@ -1055,6 +1095,7 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.equal(all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats').length, 0)
   } finally {
     view.unmount()
+    delete sandbox.ResizeObserver
     sandbox.__testCall = defaultCall
   }
 })
