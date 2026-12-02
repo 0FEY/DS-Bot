@@ -996,9 +996,13 @@ export function install(rt) {
   }
 
   async function commit(name, previous, onPersisted) {
+    rebuildRedactor()
     try {
       await persist()
     } catch (error) {
+      const attempted = secrets.get(name)
+      if (attempted !== previous && attempted?.kind === 'external') retireSecretValue(attempted)
+      else if (attempted?.value !== previous?.value) trackEphemeralPlaintext(attempted?.value, name)
       if (previous === undefined) secrets.delete(name)
       else secrets.set(name, previous)
       changed()

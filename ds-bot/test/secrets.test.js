@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fsPromises from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -16,6 +18,22 @@ import { fakeContext } from './fake-ctx.js'
 
 // Test values are random on every run, so a leak can only come from this run.
 const fresh = () => `t-${randomBytes(12).toString('hex')}`
+
+function pauseVaultWrite(t, home) {
+  const writeFile = fsPromises.writeFile
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  t.mock.method(fsPromises, 'writeFile', async (path, ...args) => {
+    if (String(path).startsWith(join(home, 'secrets.json.'))) {
+      started.resolve()
+      await resume.promise
+    }
+    return writeFile(path, ...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  return { started: started.promise, resume: resume.resolve }
+}
 
 test('names are normalized, then checked', () => {
   assert.equal(normalizeName(' github-token '), 'GITHUB_TOKEN')
@@ -602,6 +620,29 @@ test('a deleted Bot leaves every scope list and takes its cards along', async (t
   assert.deepEqual(team.secrets[0].scope, ['b2'])
   assert.equal(team.secretRequests.c3, undefined)
   assert.deepEqual(JSON.parse(readFileSync(join(bench.home, 'secrets.json'), 'utf8')).secrets[0].scope, ['b2'])
+})
+
+test('replacement values exposed to the shell are redacted while the vault write is in flight', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'DEMO_TOKEN'
+  const initial = fresh()
+  const replacement = fresh()
+  assert.equal((await bench.call('secret-set', { name, value: initial })).ok, true)
+  const blocked = pauseVaultWrite(t, bench.home)
+  const save = bench.call('secret-set', { name, value: replacement })
+  await blocked.started
+  try {
+    const value = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
+    assert.ok(value === initial || value === replacement)
+    const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+    const result = await execute({}, async () => ({ isError: false, value: { stdout: value } }))
+    assert.equal(result.value.stdout === '[secret:DEMO_TOKEN]', true)
+  } finally {
+    blocked.resume()
+    await save
+  }
+  assert.equal((await save).ok, true)
 })
 
 test('tool results and model requests lose the values', async (t) => {
