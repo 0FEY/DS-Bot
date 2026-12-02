@@ -47,6 +47,9 @@ function pageHtml() {
       <form method="post" action="/receipt-submit">
         <button type="submit">Publish receipt</button>
       </form>
+      <form method="post" action="/xtruncate" target="_blank">
+        <button type="submit">Publish cross blank</button>
+      </form>
       <form method="post" action="/truncate" target="_blank">
         <button type="submit">Publish broken blank</button>
       </form>
@@ -66,6 +69,61 @@ async function fixtureServer() {
     }
     if (path === '/') {
       html('Write safety', pageHtml())
+    } else if (path === '/stop-form') {
+      html('Stop form', `<form method="post" action="/hang">
+        <button type="submit">Publish stopped</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => window.stop(), 300))</script>`)
+    } else if (path === '/supersede-form') {
+      html('Superseded form', `<form method="post" action="/hang">
+        <button type="submit">Publish superseded</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => { window.location.href = '/' }, 300))</script>`)
+    } else if (path === '/iframe-form') {
+      html('Iframe form', `<iframe name="hidden" style="display:none"></iframe>
+      <form method="post" action="/hang" target="hidden">
+        <button type="submit">Publish framed</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => document.querySelector('iframe').remove(), 300))</script>`)
+    } else if (path === '/closepop-form') {
+      html('Popup close form', `<form method="post" action="/redir-close-hang" target="closepop">
+        <button type="submit">Publish closed popup</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => {
+        const popup = window.open('', 'closepop')
+        if (popup) popup.close()
+      }, 300))</script>`)
+    } else if (path === '/redir-close-hang' && request.method === 'POST') {
+      counters.redirclose = (counters.redirclose ?? 0) + 1
+      request.resume()
+      // The redirect answer is delayed just long enough for the write's request
+      // listeners to attach to the popup, but still reaches it before the page
+      // closes the window: the follow-up navigation starts and is then aborted
+      // mid-flight by the close.
+      request.on('end', () => setTimeout(() => {
+        response.writeHead(302, { location: '/hang-get' })
+        response.end()
+      }, 150))
+    } else if (path === '/hang-get') {
+      // The navigation target the popup is closed in the middle of.
+      counters.hangget = (counters.hangget ?? 0) + 1
+      request.resume()
+    } else if (path === '/confirm-iframe' && request.method === 'POST') {
+      counters.confirmed = (counters.confirmed ?? 0) + 1
+      request.resume()
+      request.on('end', () => html('Confirmed', '<p>Saved</p><iframe src="/slow-stream"></iframe>'))
+    } else if (path === '/confirm-iframe-form') {
+      html('Iframe confirmation form', `<form method="post" action="/confirm-iframe">
+        <button type="submit">Publish confirmed iframe</button>
+      </form>`)
+    } else if (path === '/slow-stream') {
+      // A same-origin iframe that starts streaming inside the confirmation document
+      // and never finishes: it belongs to the result page, not to the write.
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      response.write('<!doctype html><html><body>stream')
+    } else if (path === '/bigform') {
+      const pad = Number.parseInt(new URL(request.url ?? '/', `http://${request.headers.host}`).searchParams.get('pad') ?? '10', 10)
+      html('Big form', `<div>${'A'.repeat(pad)}</div><a href="/link">Read more</a>`)
     } else if (path === '/upload-on-change') {
       html('Immediate upload', `<input type="file" aria-label="Send file" onchange="fetch('/upload', {method:'POST', body:this.files[0]})">`)
     } else if (path === '/review-form') {
@@ -98,6 +156,15 @@ async function fixtureServer() {
       request.resume()
       request.on('end', () => {
         response.writeHead(302, { location: '/download' })
+        response.end()
+      })
+    } else if (path === '/xtruncate' && request.method === 'POST') {
+      // A write whose outcome lives on another origin: the response redirects
+      // cross-origin and then dies mid-body.
+      counters.xtruncate = (counters.xtruncate ?? 0) + 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(302, { location: 'http://' + request.headers.host.replace('127.0.0.1', 'localhost') + '/truncate' })
         response.end()
       })
     } else if (path === '/confirm-slow') {
@@ -164,18 +231,20 @@ async function fixtureServer() {
       counters.hang += 1
       request.resume()
       request.on('end', () => {})
-    } else if (path === '/truncate' && request.method === 'POST') {
+    } else if (path === '/truncate') {
       // The response starts and dies in the middle of the body: the navigation
       // commits but no complete document ever arrives.
       counters.truncate += 1
       request.resume()
-      request.on('end', () => {
+      const truncateBody = () => {
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'content-length': '1000',
         })
         response.write('<!doctype html><html><body>Still waiting', () => request.socket.destroy())
-      })
+      }
+      if (request.method === 'POST') request.on('end', truncateBody)
+      else truncateBody()
     } else {
       response.writeHead(404)
       response.end()
@@ -717,6 +786,164 @@ test('a POST redirected to a same-origin receipt download is not an unknown writ
   assert.doesNotMatch(result, /result is unknown/)
   assert.match(result, /Downloaded "report.txt" to /)
   assert.equal(fixture.counters.receipt, 1)
+})
+
+test('a POST aborted by window.stop() still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('stop-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish stopped')
+  // window.stop() aborts the in-flight navigation with the same net::ERR_ABORTED a
+  // download handoff produces, but no download ever arrives. The server may already
+  // have executed the write while its outcome is never observed: the result must
+  // stay unknown and the retry lock must hold.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish stopped" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a POST superseded by another navigation still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('supersede-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish superseded')
+  // The in-flight write navigation is cancelled by a second navigation before its
+  // response arrives. Its net::ERR_ABORTED is no download handoff: the write's
+  // outcome is never observed.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  // The second navigation replaced the document, so the element no longer
+  // resolves — but the retry lock is what must answer, not a missing ref.
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish superseded" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a POST into an iframe removed before the response still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('iframe-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish framed')
+  // Removing the iframe the write navigates aborts it with net::ERR_ABORTED, just
+  // like a download handoff — except nothing ever observes the write's outcome.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish framed" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a POST in a popup closed before the response still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('closepop-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish closed popup')
+  // Closing the window the write navigates aborts its follow-up navigation with
+  // net::ERR_ABORTED — indistinguishable on the wire from a download handoff,
+  // except that no download ever arrives and the outcome is never observed.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.redirclose, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish closed popup" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.redirclose, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a confirmation page mounting a slow streaming iframe does not become an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const gate = () => {}
+  const snapshot = await session.open(new URL('confirm-iframe-form', fixture.url).href)
+  // The write's response document mounts a same-origin sub-iframe that streams
+  // forever. That navigation belongs to the result page, not to the write: it
+  // must not hold the write's requests open until they time out as unknown.
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish confirmed iframe')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Saved/)
+  assert.equal(fixture.counters.confirmed, 1)
+})
+
+test('a cross-origin truncated popup carries the write observation', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const ref = findRef(snapshot, 'Publish cross blank')
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.equal(fixture.counters.xtruncate, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish cross blank" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.xtruncate, 1)
+  assert.equal(actions.length, 1)
+
+  // The popup keeps its cross-origin URL: it is where the write's evidence lives.
+  // Observing it — not only the tab the write started from — must count towards
+  // lifting the lock.
+  const popupTab = (await session.tabs()).findIndex(tab => tab.url !== fixture.url)
+  assert.notEqual(popupTab, -1)
+  const observed = await session.selectTab(popupTab)
+  assert.match(observed, /localhost/)
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  await gateScope.run(gate, () => session.click(findRef(page, 'Publish cross blank')))
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.xtruncate === 2)
+})
+
+test('a truncated snapshot only resolves refs the model can see', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  // A link past the snapshot cut never reached the model, so its ref must not
+  // resolve through the bare-number fallback. The number itself is stable across
+  // navigations of the same document structure: the small page reveals it.
+  const small = await session.open(new URL('bigform?pad=10', fixture.url).href)
+  const qualifiedSmall = findRef(small, 'Read more')
+  const bare = qualifiedSmall.match(/e(\d+)$/)[1]
+  const truncated = await session.open(new URL('bigform?pad=50000', fixture.url).href)
+  assert.match(truncated, /snapshot cut at 40000 characters/)
+  assert.doesNotMatch(truncated, /Read more/)
+  await assert.rejects(session.click(bare), /No element e\d+\./)
+  // The page itself is unaffected: a ref visible inside the cut still resolves
+  // through the same bare-number fallback.
+  const visible = truncated.match(/\[ref=((?:f\d+)?e2)\]/)?.[1]
+  assert.ok(visible, `no visible ref e2 in:\n${truncated.slice(0, 400)}`)
+  await session.click('2')
 })
 
 test('a fast target=_blank POST form completes with a normal snapshot', { timeout: 15_000 }, async (t) => {

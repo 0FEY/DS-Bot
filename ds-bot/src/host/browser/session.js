@@ -262,12 +262,25 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   }
 
   function originOf(target) {
-    // The live origin wins while the page has one: a tab that moved on to another
-    // origin no longer carries the write's evidence, so it must not report the
-    // write's origin forever. The binding is the fallback for a page whose own
-    // origin is null, the way a chrome-error page's is.
     const live = new URL(target.url()).origin
-    return live === 'null' ? unknownPageOrigins.get(target) ?? live : live
+    const binding = unknownPageOrigins.get(target)
+    if (!binding) return live
+    // The binding is the fallback for a page whose own origin is null, the way a
+    // chrome-error page's is.
+    if (live === 'null') return binding.origin
+    // A page that already carried the write's outcome when it was bound — same or
+    // cross-origin — keeps counting as its evidence while it stays on that origin.
+    if (live === binding.at) return binding.origin
+    // A page bound before its outcome committed (about:blank, a chrome-error page)
+    // adopts the first origin it commits to as that outcome arriving late. Once
+    // adopted it stays evidence until the page moves on to yet another origin.
+    if (binding.at === 'null') {
+      binding.at = live
+      return binding.origin
+    }
+    // A tab that moved on to another origin no longer carries the write's evidence,
+    // so it must not report the write's origin forever.
+    return live
   }
 
   async function waitForPageReady(target) {
@@ -320,10 +333,14 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       }
     }
     if (hold) lines.push('', `Waiting for the user (${hold.reason}): ${hold.note || 'take over, then the Bot resumes.'}`)
-    snapshotRefs.set(target, new Set([...yaml.matchAll(/\[ref=((?:f\d+)?e\d+)\]/g)].map(match => match[1])))
     const truncated = yaml.length > SNAPSHOT_LIMIT
-    lines.push('', truncated ? yaml.slice(0, SNAPSHOT_LIMIT) : yaml)
+    const shown = truncated ? yaml.slice(0, SNAPSHOT_LIMIT) : yaml
+    lines.push('', shown)
     if (truncated) lines.push('(snapshot cut at 40000 characters)')
+    // Only refs the model can actually see in this snapshot may resolve later: in a
+    // truncated snapshot the refs past the cut never reached the model, and resolving
+    // them would act on elements the model could not have meant.
+    snapshotRefs.set(target, new Set([...shown.matchAll(/\[ref=((?:f\d+)?e\d+)\]/g)].map(match => match[1])))
     const notices = downloadNotices.get(target)
     if (notices?.length) {
       lines.push('', ...notices)
@@ -581,8 +598,18 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     // Evidence of the write lives in the action's page or in a popup it opened. The
     // binding is what lets a snapshot of one of them count as observing the write,
     // even after the page ended on a chrome-error page whose own origin is null.
-    unknownPageOrigins.set(target, action.origin)
-    for (const resultPage of resultPages) unknownPageOrigins.set(resultPage, action.origin)
+    // The origin the page carries right now is recorded with it: a popup that
+    // already shows the write's cross-origin outcome counts while it stays there,
+    // and one that has not committed yet adopts the first origin it reaches. Once
+    // the page moves on to another origin it no longer speaks for the write.
+    const safeOrigin = page => {
+      try { return new URL(page.url()).origin } catch { return 'null' }
+    }
+    unknownPageOrigins.set(target, { origin: action.origin, at: safeOrigin(target) })
+    for (const resultPage of resultPages) {
+      if (resultPage.isClosed()) continue
+      unknownPageOrigins.set(resultPage, { origin: action.origin, at: safeOrigin(resultPage) })
+    }
     const detail = String(error?.message ?? error ?? 'page did not respond').replace(/\s+/g, ' ').slice(0, 120)
     const text = `The "${action.label}" action on ${action.host} was sent, but its result is unknown (${detail || 'page did not respond'}). Do not repeat it. Call browser_snapshot and look for evidence that it went through (a confirmation, the new item, an order number) before doing anything else.`
     try {
@@ -639,6 +666,13 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         const frame = frameOf(request)
         const navigation = request.isNavigationRequest()
         if (!navigation && frame && insideLeaving(frame)) return
+        // A child frame that starts loading inside a frame which is itself leaving
+        // belongs to the arriving document — typically a confirmation page mounting
+        // a slow or streaming sub-iframe — not to this write. Tracking it would hold
+        // the write open until the iframe settles and misreport a finished write as
+        // unknown. The write's own target frame is exempt: its navigations are the
+        // write's redirect chain, which is exactly what must be tracked.
+        if (navigation && frame && frame.parentFrame?.() && insideLeaving(frame) && !leaving.has(frame)) return
         if (navigation && frame) leaving.add(frame)
         let requestOrigin
         try {
@@ -667,14 +701,68 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         pending.resolve()
         pendingRequests.delete(request)
       }
+      // An aborted navigation is only benign when the response actually became a
+      // download: then the download capture path observes and saves it. The same
+      // net::ERR_ABORTED on a navigation request also comes from window.stop(), a
+      // later navigation superseding this one, or the frame, iframe or window being
+      // closed before the response arrived — and in all of those the server may
+      // already have executed the write while its outcome is never observed, which
+      // must stay an unknown result. The two are told apart by the download itself:
+      // its url is the navigation's final url, on the same page, and it surfaces
+      // moments after the navigation request fails. Without one, the abort keeps
+      // its failure and the write ends unknown.
+      const downloadsByPage = new Map()
+      const downloadWaiters = []
+      const downloadListeners = new Map()
+      const watchDownload = page => {
+        if (downloadListeners.has(page)) return
+        const listener = download => {
+          const urls = downloadsByPage.get(page) ?? new Set()
+          urls.add(download.url())
+          downloadsByPage.set(page, urls)
+          for (let index = downloadWaiters.length - 1; index >= 0; index -= 1) {
+            const waiter = downloadWaiters[index]
+            if (waiter.page === page && waiter.url === download.url()) {
+              downloadWaiters.splice(index, 1)
+              waiter.finish()
+            }
+          }
+        }
+        downloadListeners.set(page, listener)
+        page.on('download', listener)
+      }
+      const downloadHandoff = (request, page) => {
+        if (!page) return Promise.resolve(false)
+        const url = request.url()
+        if (downloadsByPage.get(page)?.has(url)) return Promise.resolve(true)
+        return new Promise(resolve => {
+          const waiter = {
+            page,
+            url,
+            finish: (matched = true) => {
+              clearTimeout(waiter.timer)
+              resolve(matched)
+            },
+            timer: undefined,
+          }
+          waiter.timer = setTimeout(() => {
+            const index = downloadWaiters.indexOf(waiter)
+            if (index !== -1) downloadWaiters.splice(index, 1)
+            resolve(false)
+          }, 500)
+          downloadWaiters.push(waiter)
+        })
+      }
       const onRequestFailed = request => {
         const pending = pendingRequests.get(request)
         if (!pending) return
         const errorText = request.failure()?.errorText
-        // Chromium aborts the navigation request when the response becomes a
-        // download; the download itself is observed separately.
-        if (errorText === 'net::ERR_ABORTED' && request.isNavigationRequest()) pending.resolve()
-        else pending.reject(new Error(errorText ?? 'the browser request failed'))
+        if (errorText === 'net::ERR_ABORTED' && request.isNavigationRequest()) {
+          downloadHandoff(request, frameOf(request)?.page()).then(
+            handoff => handoff ? pending.resolve() : pending.reject(new Error(errorText)),
+            () => pending.reject(new Error(errorText)),
+          )
+        } else pending.reject(new Error(errorText ?? 'the browser request failed'))
         pendingRequests.delete(request)
       }
       const watchedPages = new Set()
@@ -684,6 +772,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         page.on('request', onRequest)
         page.on('requestfinished', onRequestFinished)
         page.on('requestfailed', onRequestFailed)
+        watchDownload(page)
       }
       const popups = []
       const watchPopup = page => {
@@ -698,7 +787,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       // never appears at all and no page event can report it: only the browser target
       // list shows it. Watching the targets opened from this page through CDP is what
       // keeps such a write from looking finished while its result cannot be reached.
-      const targetWatch = { openerId: undefined, pending: new Map(), available: false }
+      const targetWatch = { openerId: undefined, pending: new Map(), destroyedUncommitted: false, available: false }
       let browserCdp
       try {
         const opener = await context.newCDPSession(target)
@@ -736,7 +825,11 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
             if (targetWatch.pending.has(targetInfo.targetId)) targetWatch.pending.set(targetInfo.targetId, targetInfo.url ?? '')
           })
           browserCdp.on('Target.targetDestroyed', ({ targetId }) => {
-            targetWatch.pending.delete(targetId)
+            if (targetWatch.pending.has(targetId)) {
+              const lastUrl = targetWatch.pending.get(targetId)
+              if (!lastUrl || lastUrl === 'about:blank') targetWatch.destroyedUncommitted = true
+              targetWatch.pending.delete(targetId)
+            }
           })
           targetWatch.available = true
         }
@@ -758,6 +851,16 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
           }
           if ([...targetWatch.pending.values()].some(url => !url)) throw new Error('the page the action opened did not finish loading')
           if ([...targetWatch.pending.values()].some(url => url.startsWith('chrome-error://'))) throw new Error('the browser page navigated to an error page')
+          if (targetWatch.destroyedUncommitted) {
+            const hasDownload = () => (activeDownloads?.items.length ?? 0) > 0 || downloadsByPage.size > 0
+            if (!hasDownload()) {
+              const graceEnd = Date.now() + Math.min(300, actionTimeout)
+              while (!hasDownload() && Date.now() < graceEnd) {
+                await new Promise(resolve => setTimeout(resolve, 25))
+              }
+            }
+            if (!hasDownload()) throw new Error('the page the action opened closed before finishing')
+          }
           // Playwright surfaces a committed target as a page of its own only once
           // its attach finishes, which can trail the target's url update. The popup
           // checks below skip a popup Playwright has not attached yet, so within
@@ -813,6 +916,9 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
           page.off('requestfinished', onRequestFinished)
           page.off('requestfailed', onRequestFailed)
         }
+        for (const [page, listener] of downloadListeners) page.off('download', listener)
+        downloadListeners.clear()
+        for (const waiter of downloadWaiters.splice(0)) waiter.finish(false)
         if (browserCdp) await browserCdp.detach().catch(() => {})
       }
     }, { target, waitForDownload: true })
