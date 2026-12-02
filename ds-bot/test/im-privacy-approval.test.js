@@ -1,0 +1,461 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { test } from 'node:test'
+import { createRuntime } from '../index.js'
+import { adapters } from '../src/host/im/platforms/index.js'
+import { fakeContext } from './fake-ctx.js'
+
+const fakeAdapter = ({ buttons = true } = {}) => {
+  const sent = []
+  const edited = []
+  let nextMessage = 0
+  const adapter = {
+    id: 'fake',
+    buttons,
+    sent,
+    edited,
+    handlers: null,
+    async check() { return { account: { id: 'bot1', name: '@testbot' } } },
+    connect(_fields, _env, handlers) {
+      adapter.handlers = handlers
+      handlers.onStatus({ state: 'ready', account: { id: 'bot1', name: '@testbot' } })
+      return {
+        send: async (chat, body) => {
+          const messageId = String(++nextMessage)
+          sent.push({ chat, messageId, ...body })
+          return { messageId }
+        },
+        edit: async (chat, messageId, body) => {
+          edited.push({ chat, messageId, ...body })
+        },
+        typing: async () => {},
+        stop: () => {},
+      }
+    },
+  }
+  return adapter
+}
+
+async function start({ platform = 'telegram', buttons = platform !== 'dingtalk', botId = 'v', callDetail, home } = {}) {
+  const ownsHome = home === undefined
+  if (ownsHome) {
+    home = mkdtempSync(join(tmpdir(), 'dsb-im-privacy-'))
+    const vaultDir = join(home, 'vault-work')
+    mkdirSync(vaultDir, { recursive: true })
+    const seed = {
+      version: 1,
+      mainBotIds: ['a'],
+      bots: {
+        a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 },
+        v: { id: 'v', name: 'Vault', role: 'Private assistant', sessionId: 'v', private: true, workDir: vaultDir, createdAt: 2 },
+      },
+      rooms: {},
+      agents: {},
+      exchanges: [],
+      exchangeTurns: {},
+      questions: {},
+      prefs: {},
+      revision: 0,
+    }
+    writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+  }
+  const ctx = fakeContext()
+  const prompts = []
+  const agents = new Map()
+  const agentOf = (id) => {
+    if (!agents.has(id)) {
+      agents.set(id, {
+        id,
+        session: { id, header: {}, requestHeader: () => undefined },
+        followup() {},
+        steer() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      })
+    }
+    return agents.get(id)
+  }
+  const fireApprovals = (request, next) => [...(ctx.listeners.get('approval/request') ?? [])]
+    .reduce((rest, listener) => () => listener(request, rest), next)().then(outcome => [outcome])
+  const baseGet = ctx.get
+  ctx.get = (name) => name === 'approval'
+    ? { request: async request => (await fireApprovals(request, () => new Promise(() => {})))[0] }
+    : baseGet(name)
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => {} },
+  })
+  const fake = fakeAdapter({ buttons })
+  const real = adapters[platform]
+  adapters[platform] = fake
+  const rt = createRuntime(ctx, { home })
+  if (callDetail !== undefined) rt.callDetail = callDetail
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+  let conn
+  if (ownsHome) {
+    const fields = platform === 'dingtalk'
+      ? { clientId: 'cli-1', clientSecret: 'sec-1234' }
+      : { token: 'tok-1234' }
+    conn = await rt.imEndpoint('im-add', { platform, botId, fields })
+    const one = rt.state.im.connections[conn.id]
+    one.paired.push({ id: 'u1', name: 'U1', at: 1 }, { id: 'u2', name: 'U2', at: 1 })
+    await rt.save()
+  } else {
+    await rt.load()
+    conn = Object.values(rt.state.im.connections)[0]
+  }
+
+  const dm = (senderId, text, extra = {}) => fake.handlers.onMessage({
+    chat: { key: `dm-${senderId}`, kind: 'direct', title: senderId },
+    sender: { id: senderId, name: `User ${senderId}` },
+    text,
+    ...extra,
+  })
+  const imTurn = (sessionId = botId) => {
+    const requestId = prompts.at(-1)?.requestId
+    emitEvent(sessionId, 'turn/start', { turn: prompts.length })
+    emitEvent(sessionId, 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from im' }] })
+  }
+  const fireToolExecute = (exec, next = async () => ({ ok: true })) => [...(ctx.listeners.get('tools/execute') ?? [])]
+    .reduceRight((rest, listener) => () => listener(exec, rest), next)()
+  const flush = async () => { await delay(20) }
+  let closed = false
+  const close = async () => {
+    if (closed) return
+    closed = true
+    adapters[platform] = real
+    await ctx.dispose()
+  }
+  const stop = async () => {
+    await close()
+    if (ownsHome) rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+  return { ctx, rt, home, conn, fake, prompts, agentOf, fireApprovals, fireToolExecute, dm, imTurn, flush, close, stop }
+}
+
+const allImText = (fake) => [
+  ...fake.sent.map(entry => `${entry.text ?? ''} ${JSON.stringify(entry.buttons ?? [])}`),
+  ...fake.edited.map(entry => `${entry.text ?? ''} ${JSON.stringify(entry.buttons ?? [])}`),
+].join('\n')
+
+test('privacy approval leaks ZERO private reason/detail content to IM and sends only a buttonless notice', async (t) => {
+  const s = await start({
+    platform: 'telegram',
+    botId: 'v',
+    callDetail: () => ({ text: 'TOP_SECRET_DETAIL_TEXT_456', code: 'TOP_SECRET_CODE_789' }),
+  })
+  t.after(s.stop)
+  await s.dm('u1', 'tell Chief my secret')
+  s.imTurn('v')
+  s.fake.sent.length = 0
+  s.fake.edited.length = 0
+
+  const pending = s.fireToolExecute({
+    agent: s.agentOf('v'),
+    name: 'message_bot',
+    callId: 'call-priv-1',
+    arguments: { to: 'Chief', message: 'TOP_SECRET_PRIVATE_PAYLOAD_123' },
+  })
+  await s.flush()
+  // Also trigger diffCards() via save() to confirm the polling dispatch loop never leaks either.
+  await s.rt.save()
+  await s.flush()
+
+  assert.equal(s.rt.approvalsView().length, 1, 'privacy approval is pending')
+  const approvalId = s.rt.approvalsView()[0].id
+  assert.equal(s.rt.isPrivacyApproval(approvalId), true)
+  assert.equal('privacy' in s.rt.approvalsView()[0], false, 'public approvalsView shape stays unchanged')
+
+  assert.equal(s.fake.sent.length, 1, 'only a single content-free notice is sent to IM')
+  const notice = s.fake.sent[0]
+  assert.match(notice.text, /Vault needs your approval — please review it on your computer or phone\./)
+  assert.equal(notice.buttons, undefined, 'privacy notice must never carry allow/reject buttons')
+
+  const combined = allImText(s.fake)
+  assert.equal(combined.includes('TOP_SECRET_PRIVATE_PAYLOAD_123'), false, 'private payload must never reach IM')
+  assert.equal(combined.includes('TOP_SECRET_DETAIL_TEXT_456'), false, 'detail.text must never reach IM')
+  assert.equal(combined.includes('TOP_SECRET_CODE_789'), false, 'detail.code must never reach IM')
+  assert.equal(combined.includes('message_bot'), false, 'tool name must not leak in privacy notice')
+
+  // Completing locally settles the notice cleanly without leaking private content.
+  s.rt.answerApproval(approvalId, 'reject')
+  await assert.rejects(pending, /did not allow/)
+  await s.flush()
+  assert.equal(s.rt.approvalsView().length, 0)
+  assert.equal(s.fake.edited.length, 1, 'local completion settles the IM notice')
+  assert.equal(allImText(s.fake).includes('TOP_SECRET_PRIVATE_PAYLOAD_123'), false)
+})
+
+test('IM attempts to approve or reject a privacy approval (numeric reply, a: callback, p: callback, other chat) are hard-rejected', async (t) => {
+  for (const platform of ['telegram', 'dingtalk']) {
+    const s = await start({ platform, botId: 'v' })
+    t.after(s.stop)
+    await s.dm('u1', 'share private info')
+    s.imTurn('v')
+    s.fake.sent.length = 0
+    s.prompts.length = 0
+
+    let outcome
+    const pending = s.rt.requestActionApproval(
+      {
+        agent: s.agentOf('v'),
+        toolName: 'message_bot',
+        privacy: true,
+        reason: 'Let Vault send this to Chief?\n\nTOP_SECRET_PRIVATE_PAYLOAD_123',
+        signal: new AbortController().signal,
+      },
+      { kind: 'privacy', arguments: { to: 'Chief', message: 'TOP_SECRET_PRIVATE_PAYLOAD_123' } },
+    ).then((value) => { outcome = value })
+    await s.flush()
+
+    const approvalId = s.rt.approvalsView()[0].id
+    assert.equal(s.fake.sent.length, 1)
+    assert.equal(allImText(s.fake).includes('TOP_SECRET_PRIVATE_PAYLOAD_123'), false)
+
+    // 1. Numeric replies ("1" and "2") must be hard-rejected and never resolve the approval.
+    await s.dm('u1', '1')
+    await s.flush()
+    assert.equal(outcome, undefined, `${platform}: numeric "1" must not approve privacy gate`)
+    assert.equal(s.rt.approvalsView().length, 1)
+    assert.match(s.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+    assert.equal(s.prompts.length, 0, `${platform}: refused numeric "1" must not queue as a prompt`)
+
+    await s.dm('u1', '2')
+    await s.flush()
+    assert.equal(outcome, undefined, `${platform}: numeric "2" must not reject privacy gate`)
+    assert.equal(s.rt.approvalsView().length, 1)
+    assert.match(s.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+
+    // 2. Direct button callbacks (a:<id>:allow, a:<id>:reject, p:<id>:allow, p:<id>:reject) must be hard-rejected.
+    for (const payload of [
+      `a:${approvalId}:allow`,
+      `a:${approvalId}:reject`,
+      `p:${approvalId}:allow`,
+      `p:${approvalId}:reject`,
+    ]) {
+      await s.fake.handlers.onAction({
+        chat: { key: 'dm-u1', kind: 'direct', title: 'U1' },
+        sender: { id: 'u1', name: 'U1' },
+        data: payload,
+        messageId: 1,
+      })
+      await s.flush()
+      assert.equal(outcome, undefined, `${platform}: callback ${payload} must not settle privacy approval`)
+      assert.equal(s.rt.approvalsView().length, 1)
+      assert.match(s.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+    }
+
+    // 3. Another paired IM user sending the direct approval ID callback is also hard-rejected.
+    await s.fake.handlers.onAction({
+      chat: { key: 'dm-u2', kind: 'direct', title: 'U2' },
+      sender: { id: 'u2', name: 'U2' },
+      data: `a:${approvalId}:allow`,
+      messageId: 1,
+    })
+    await s.flush()
+    assert.equal(outcome, undefined, `${platform}: another IM user cannot approve privacy gate`)
+    assert.equal(s.rt.approvalsView().length, 1)
+    assert.match(s.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+
+    // 4. Local computer/phone completion still works cleanly.
+    s.rt.answerApproval(approvalId, 'allow')
+    await pending
+    assert.equal(outcome, 'allowed-once')
+    assert.equal(s.rt.approvalsView().length, 0)
+    assert.equal(allImText(s.fake).includes('TOP_SECRET_PRIVATE_PAYLOAD_123'), false)
+  }
+})
+
+const waitFor = async (check, { timeoutMs = 4000, stepMs = 15, label = 'condition was not reached' } = {}) => {
+  const deadline = Date.now() + timeoutMs
+  let value = await check()
+  while (!value && Date.now() < deadline) {
+    await delay(stepMs)
+    value = await check()
+  }
+  assert.ok(value, label)
+  return value
+}
+
+test('legacy persisted a:<privacyId> card in runtime state is still excluded from newestOpenCard and hard-rejected', async (t) => {
+  const s = await start({ platform: 'dingtalk', botId: 'v' })
+  t.after(s.stop)
+  await s.dm('u1', 'hi')
+  s.imTurn('v')
+  s.fake.sent.length = 0
+
+  let outcome
+  const pending = s.rt.requestActionApproval(
+    {
+      agent: s.agentOf('v'),
+      toolName: 'message_bot',
+      privacy: true,
+      reason: 'TOP_SECRET_PRIVATE_PAYLOAD_123',
+      signal: new AbortController().signal,
+    },
+    { kind: 'privacy' },
+  ).then((value) => { outcome = value })
+  await s.flush()
+  const approvalId = s.rt.approvalsView()[0].id
+
+  // Wait for debounced IM runtime persistence and confirm only `p:` (never `a:`) is written.
+  const runtimePath = join(s.home, 'im', `${s.conn.id}.json`)
+  const raw = await waitFor(() => {
+    try {
+      const parsed = JSON.parse(readFileSync(runtimePath, 'utf8'))
+      return parsed.cards?.[`p:${approvalId}`] !== undefined ? parsed : false
+    } catch {
+      return false
+    }
+  }, { label: 'privacy notice is persisted under p: prefix' })
+  assert.equal(raw.cards[`a:${approvalId}`], undefined, 'no a: card is created for privacy approvals')
+
+  // Simulate an upgraded host loading a legacy `a:<legacyId>` card entry from disk for a privacy approval.
+  const legacyId = 'legacy-privacy-appr-1'
+  s.rt.answerApproval(approvalId, 'reject')
+  await pending
+  assert.equal(outcome, 'rejected')
+  await s.close()
+
+  raw.cards[`a:${legacyId}`] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '99', text: 'legacy' }]
+  writeFileSync(runtimePath, JSON.stringify(raw))
+
+  const s2 = await start({ platform: 'dingtalk', botId: 'v', home: s.home })
+  t.after(async () => {
+    await s2.close()
+    rmSync(s.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const realIsPrivacy = s2.rt.isPrivacyApproval
+  let answerApprovalCalls = 0
+  const realAnswerApproval = s2.rt.answerApproval
+  s2.rt.isPrivacyApproval = id => id === legacyId || realIsPrivacy(id)
+  s2.rt.answerApproval = (...args) => { answerApprovalCalls += 1; return realAnswerApproval(...args) }
+  await waitFor(() => s2.fake.handlers !== null, { label: 'reloaded IM adapter connected' })
+  await s2.flush()
+  s2.fake.sent.length = 0
+  s2.prompts.length = 0
+
+  // Both numeric reply "1" and direct callback `a:<legacyId>:allow` against the reloaded legacy `a:` card are hard-rejected.
+  await s2.dm('u1', '1')
+  await s2.flush()
+  assert.equal(answerApprovalCalls, 0, 'numeric reply against legacy a:<privacyId> must never call rt.answerApproval')
+  assert.match(s2.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+
+  await s2.fake.handlers.onAction({
+    chat: { key: 'dm-u1', kind: 'direct', title: 'U1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: `a:${legacyId}:allow`,
+    messageId: 99,
+  })
+  await s2.flush()
+  assert.equal(answerApprovalCalls, 0, 'legacy a:<privacyId> callback must never call rt.answerApproval')
+  assert.match(s2.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+})
+
+test('newestOpenCard skips privacy approvals so numeric replies still answer an older open question instead', async (t) => {
+  const s = await start({ platform: 'dingtalk', botId: 'v' })
+  t.after(s.stop)
+  await s.dm('u1', 'hi')
+  s.imTurn('v')
+  s.rt.state.questions.v = { id: 'q1', question: 'Pick one', options: [{ label: 'Alpha' }, { label: 'Beta' }] }
+  await s.rt.save()
+  await s.flush()
+
+  let privacyOutcome
+  const privacyPending = s.rt.requestActionApproval(
+    {
+      agent: s.agentOf('v'),
+      toolName: 'message_bot',
+      privacy: true,
+      reason: 'TOP_SECRET_PRIVATE_PAYLOAD_123',
+      signal: new AbortController().signal,
+    },
+    { kind: 'privacy' },
+  ).then((value) => { privacyOutcome = value })
+  await s.flush()
+  const approvalId = s.rt.approvalsView()[0].id
+
+  // "1" answers the older open question, NOT the newer privacy approval.
+  await s.dm('u1', '1')
+  await s.flush()
+  assert.equal(s.rt.state.questions.v, undefined, 'older answerable question receives numeric reply')
+  assert.equal(privacyOutcome, undefined, 'privacy approval stays untouched')
+  assert.equal(s.rt.approvalsView().length, 1)
+
+  // Now that only the privacy approval remains open, "1" is hard-rejected.
+  await s.dm('u1', '1')
+  await s.flush()
+  assert.equal(privacyOutcome, undefined)
+  assert.equal(s.rt.approvalsView().length, 1)
+  assert.match(s.fake.sent.at(-1).text, /Privacy approvals must be completed on your computer or phone\./)
+
+  s.rt.answerApproval(approvalId, 'reject')
+  await privacyPending
+  assert.equal(privacyOutcome, 'rejected')
+})
+
+test('normal (non-privacy) approvals in IM continue to send tool/reason/buttons and answer via button and numeric reply', async (t) => {
+  // 1. Button platform (Telegram)
+  const tg = await start({
+    platform: 'telegram',
+    botId: 'a',
+    callDetail: () => ({ text: 'echo hello' }),
+  })
+  t.after(tg.stop)
+  await tg.dm('u1', 'run check')
+  tg.imTurn('a')
+  tg.fake.sent.length = 0
+
+  const tgPending = tg.fireApprovals(
+    { agent: tg.agentOf('a'), toolName: 'bash', reason: 'run status check', signal: new AbortController().signal },
+    () => new Promise(() => {}),
+  )
+  await tg.flush()
+
+  assert.equal(tg.fake.sent.length, 1)
+  const card = tg.fake.sent[0]
+  assert.match(card.text, /bash/)
+  assert.match(card.text, /run status check/)
+  assert.match(card.text, /echo hello/)
+  assert.ok(card.buttons?.some(button => button.data.endsWith(':allow')))
+  const tgApprovalId = card.buttons[0].data.split(':')[1]
+  await tg.fake.handlers.onAction({
+    chat: { key: 'dm-u1', kind: 'direct', title: 'U1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: `a:${tgApprovalId}:allow`,
+    messageId: 1,
+  })
+  assert.equal((await tgPending)[0], 'allowed-once')
+
+  // 2. Non-button platform (DingTalk numeric reply)
+  const dt = await start({ platform: 'dingtalk', botId: 'a' })
+  t.after(dt.stop)
+  await dt.dm('u1', 'run check')
+  dt.imTurn('a')
+  dt.fake.sent.length = 0
+
+  const dtPending = dt.fireApprovals(
+    { agent: dt.agentOf('a'), toolName: 'bash', reason: 'run numeric check', signal: new AbortController().signal },
+    () => new Promise(() => {}),
+  )
+  await dt.flush()
+
+  assert.equal(dt.fake.sent.length, 1)
+  assert.match(dt.fake.sent[0].text, /run numeric check/)
+  await dt.dm('u1', '2')
+  assert.equal((await dtPending)[0], 'rejected')
+})

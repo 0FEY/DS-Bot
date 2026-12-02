@@ -365,6 +365,7 @@ export function install(rt) {
     const linked = new AbortController()
     const reviewer = new AbortController()
     const displayReason = cleanDisplayReason(request.displayReason)
+    const privacy = request.privacy === true || explicit?.kind === 'privacy'
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
@@ -372,7 +373,7 @@ export function install(rt) {
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
       tool: String(request.toolName ?? ''), reason: String(request.reason ?? '').slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
-      ...(request.privacy === true ? { privacy: true } : {}),
+      ...(privacy ? { privacy: true } : {}),
       detail: rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at: Date.now(),
     }
     const automatic = enabled(owner)
@@ -473,7 +474,7 @@ export function install(rt) {
       // classic sessions, and subagent child sessions stay strictly one-time.
       if (owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
-        && request.privacy !== true
+        && !privacy
         && !explicit
         && !entry.alwaysAllow
         && FILE_ESCALATION_TOOLS.has(entry.tool)
@@ -726,6 +727,7 @@ export function install(rt) {
   const onApproval = listener => { approvalListeners.add(listener); return () => approvalListeners.delete(listener) }
   const isPrivacyApproval = (id) => {
     const key = String(id ?? '')
+    if (key === '') return false
     if (pending.get(key)?.privacy === true) return true
     const db = readableCoordDb()
     if (!db) return false
