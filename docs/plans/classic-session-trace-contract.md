@@ -58,8 +58,8 @@ There may be more than one model step per turn.
   invent missing historical fields, or trace individual retries.
 - A header or system field over 128 KiB is replaced with null; messages keep
   only the newest whole messages fitting 256 KiB. Check `omitted` before
-  presenting a preview as complete. Histories exceeding 25,000 events or
-  32 MiB of replay input return `bot/limit` rather than a partial fold.
+  presenting a preview as complete. Histories exceeding 32 MiB of replay
+  input return `bot/limit` rather than a partial fold.
 - The response is marked `no-store`. Treat trace content as conversation
   data, not telemetry or diagnostic logs.
 
