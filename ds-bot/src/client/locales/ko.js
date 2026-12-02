@@ -87,6 +87,7 @@ export const KO = {
   'Standard is unavailable; DeepSeek Harness will choose the preset.': '표준을 사용할 수 없어 DeepSeek Harness가 프리셋을 선택합니다.',
   'Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.': '표준을 사용할 수 없어({reason}) DeepSeek Harness가 프리셋을 선택합니다.',
   'The default agent preset cannot be used for a Bot. Pick another one.': '기본 Agent 프리셋은 Bot에 사용할 수 없습니다. 다른 프리셋을 선택하세요.',
+  'The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.': '기본 Agent 프리셋({name})은 Bot에 사용할 수 없습니다({reason}). 다른 프리셋을 선택하세요.',
   'Standard is not available in this DeepSeek Harness': '이 DeepSeek Harness에서는 표준을 사용할 수 없습니다',
   'Missing preset': '프리셋을 찾을 수 없음',
   'This preset cannot start.': '이 프리셋을 시작할 수 없습니다.',

@@ -784,6 +784,7 @@ var init_zh = __esm({
       "Standard is unavailable; DeepSeek Harness will choose the preset.": "标准预设不可用，将由 DeepSeek Harness 选择预设。",
       "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "标准预设不可用（{reason}），将由 DeepSeek Harness 选择预设。",
       "The default agent preset cannot be used for a Bot. Pick another one.": "默认 Agent 预设不能用于 Bot。请换一个。",
+      "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "默认 Agent 预设（{name}）不能用于 Bot（{reason}）。请换一个。",
       "Standard is not available in this DeepSeek Harness": "当前 DeepSeek Harness 中没有标准预设",
       "Missing preset": "找不到这个预设",
       "This preset cannot start.": "这个预设无法启动。",
@@ -3644,6 +3645,7 @@ var init_ja = __esm({
       "Standard is unavailable; DeepSeek Harness will choose the preset.": "標準が利用できないため、DeepSeek Harness がプリセットを選びます。",
       "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "標準が利用できないため（{reason}）、DeepSeek Harness がプリセットを選びます。",
       "The default agent preset cannot be used for a Bot. Pick another one.": "既定の Agent プリセットは Bot に使用できません。別のものを選んでください。",
+      "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "既定の Agent プリセット（{name}）は Bot に使用できません（{reason}）。別のものを選んでください。",
       "Standard is not available in this DeepSeek Harness": "この DeepSeek Harness では標準が利用できません",
       "Missing preset": "プリセットが見つかりません",
       "This preset cannot start.": "このプリセットは起動できません。",
@@ -7607,6 +7609,7 @@ var init_ko = __esm({
       "Standard is unavailable; DeepSeek Harness will choose the preset.": "표준을 사용할 수 없어 DeepSeek Harness가 프리셋을 선택합니다.",
       "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "표준을 사용할 수 없어({reason}) DeepSeek Harness가 프리셋을 선택합니다.",
       "The default agent preset cannot be used for a Bot. Pick another one.": "기본 Agent 프리셋은 Bot에 사용할 수 없습니다. 다른 프리셋을 선택하세요.",
+      "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "기본 Agent 프리셋({name})은 Bot에 사용할 수 없습니다({reason}). 다른 프리셋을 선택하세요.",
       "Standard is not available in this DeepSeek Harness": "이 DeepSeek Harness에서는 표준을 사용할 수 없습니다",
       "Missing preset": "프리셋을 찾을 수 없음",
       "This preset cannot start.": "이 프리셋을 시작할 수 없습니다.",
@@ -11615,6 +11618,7 @@ var init_es = __esm({
       "Standard is unavailable; DeepSeek Harness will choose the preset.": "Estándar no está disponible; DeepSeek Harness elegirá el preajuste.",
       "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "Estándar no está disponible ({reason}); DeepSeek Harness elegirá el preajuste.",
       "The default agent preset cannot be used for a Bot. Pick another one.": "El preajuste predeterminado de Agent no se puede usar en un Bot. Elige otro.",
+      "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "El preajuste predeterminado de Agent ({name}) no se puede usar en un Bot ({reason}). Elige otro.",
       "Standard is not available in this DeepSeek Harness": "Estándar no está disponible en este DeepSeek Harness",
       "Missing preset": "Preajuste no encontrado",
       "This preset cannot start.": "Este preajuste no puede iniciarse.",
@@ -15623,6 +15627,7 @@ var init_fr = __esm({
       "Standard is unavailable; DeepSeek Harness will choose the preset.": "Standard n’est pas disponible ; DeepSeek Harness choisira le préréglage.",
       "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "Standard n’est pas disponible ({reason}) ; DeepSeek Harness choisira le préréglage.",
       "The default agent preset cannot be used for a Bot. Pick another one.": "Le préréglage Agent par défaut ne peut pas servir pour un Bot. Choisissez-en un autre.",
+      "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "Le préréglage Agent par défaut ({name}) ne peut pas servir pour un Bot ({reason}). Choisissez-en un autre.",
       "Standard is not available in this DeepSeek Harness": "Standard n’est pas disponible dans ce DeepSeek Harness",
       "Missing preset": "Préréglage introuvable",
       "This preset cannot start.": "Ce préréglage ne peut pas démarrer.",
@@ -19586,6 +19591,7 @@ var init_de = __esm({
       "Standard is unavailable; DeepSeek Harness will choose the preset.": "Standard ist nicht verfügbar; DeepSeek Harness wählt die Voreinstellung.",
       "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "Standard ist nicht verfügbar ({reason}); DeepSeek Harness wählt die Voreinstellung.",
       "The default agent preset cannot be used for a Bot. Pick another one.": "Die Standard-Agent-Voreinstellung kann für einen Bot nicht verwendet werden. Wähle eine andere.",
+      "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "Die Standard-Agent-Voreinstellung ({name}) kann für einen Bot nicht verwendet werden ({reason}). Wähle eine andere.",
       "Standard is not available in this DeepSeek Harness": "Standard ist in diesem DeepSeek Harness nicht verfügbar",
       "Missing preset": "Voreinstellung nicht gefunden",
       "This preset cannot start.": "Diese Voreinstellung kann nicht starten.",
@@ -45521,6 +45527,21 @@ function effectiveDisplayName(effective, list) {
   if (effective.id === "standard" && effective.name === "Standard") return presetText("presetStandardName") ?? t("Standard");
   return effective.name;
 }
+var DEFAULT_PROBLEM_RE = /^The (?:default )?agent preset "(.+)" cannot (?:be used for a Bot|run): (.+?)\. (?:Choose a preset for the Bot in its settings|Pick another preset in the Bot's settings)\.$/;
+function cleanReason(text) {
+  return hostText(text).replace(/[.。]+$/, "");
+}
+function defaultProblem(effective, list) {
+  if (!effective.problem) return t("The default agent preset cannot be used for a Bot. Pick another one.");
+  const match = DEFAULT_PROBLEM_RE.exec(effective.problem);
+  if (match) {
+    return t("The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.", {
+      name: effectiveDisplayName(effective, list),
+      reason: cleanReason(match[2])
+    });
+  }
+  return hostText(effective.problem);
+}
 function defaultPreset(presets, dsBotDefault) {
   if (presets === null || presets === void 0) {
     return { name: t("Default"), description: void 0, fallback: false, error: false };
@@ -45534,7 +45555,7 @@ function defaultPreset(presets, dsBotDefault) {
       if (!effective.usable) {
         return {
           name,
-          description: effective.problem ? hostText(effective.problem) : t("The default agent preset cannot be used for a Bot. Pick another one."),
+          description: defaultProblem(effective, list),
           fallback: false,
           error: true
         };
@@ -45545,14 +45566,14 @@ function defaultPreset(presets, dsBotDefault) {
       const effectiveName = effectiveDisplayName(effective, list);
       return {
         name,
-        description: fallbackReason ? t("Using {name} because Standard is unavailable ({reason}).", { name: effectiveName, reason: hostText(fallbackReason) }) : t("Using {name} because Standard is unavailable.", { name: effectiveName }),
+        description: fallbackReason ? t("Using {name} because Standard is unavailable ({reason}).", { name: effectiveName, reason: cleanReason(fallbackReason) }) : t("Using {name} because Standard is unavailable.", { name: effectiveName }),
         fallback: true,
         error: false
       };
     }
     return {
       name,
-      description: fallbackReason ? t("Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.", { reason: hostText(fallbackReason) }) : t("Standard is unavailable; DeepSeek Harness will choose the preset."),
+      description: fallbackReason ? t("Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.", { reason: cleanReason(fallbackReason) }) : t("Standard is unavailable; DeepSeek Harness will choose the preset."),
       fallback: true,
       error: false
     };
@@ -45561,11 +45582,10 @@ function defaultPreset(presets, dsBotDefault) {
   if (standard !== void 0 && standard.broken === void 0) {
     return { name, description: t("The standard agent preset"), fallback: false, error: false };
   }
-  const reason = standard?.broken;
   return {
-    name,
-    description: reason ? t("Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.", { reason: hostText(reason) }) : t("Standard is unavailable; DeepSeek Harness will choose the preset."),
-    fallback: true,
+    name: t("Default (DSH default)"),
+    description: t("The default for new tasks in DeepSeek Harness."),
+    fallback: false,
     error: false
   };
 }

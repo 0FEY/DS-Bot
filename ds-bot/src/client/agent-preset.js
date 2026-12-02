@@ -55,6 +55,24 @@ function effectiveDisplayName(effective, list) {
   return effective.name
 }
 
+const DEFAULT_PROBLEM_RE = /^The (?:default )?agent preset "(.+)" cannot (?:be used for a Bot|run): (.+?)\. (?:Choose a preset for the Bot in its settings|Pick another preset in the Bot's settings)\.$/
+
+function cleanReason(text) {
+  return hostText(text).replace(/[.。]+$/, '')
+}
+
+function defaultProblem(effective, list) {
+  if (!effective.problem) return t('The default agent preset cannot be used for a Bot. Pick another one.')
+  const match = DEFAULT_PROBLEM_RE.exec(effective.problem)
+  if (match) {
+    return t('The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.', {
+      name: effectiveDisplayName(effective, list),
+      reason: cleanReason(match[2]),
+    })
+  }
+  return hostText(effective.problem)
+}
+
 // What the default is, by the host's dsBotDefault metadata (or the profile's
 // directory on older hosts): DS Bot's own Standard default, or the real fallback
 // when Standard cannot start. A directory that has not loaded yet promises neither.
@@ -71,9 +89,7 @@ export function defaultPreset(presets, dsBotDefault) {
       if (!effective.usable) {
         return {
           name,
-          description: effective.problem
-            ? hostText(effective.problem)
-            : t('The default agent preset cannot be used for a Bot. Pick another one.'),
+          description: defaultProblem(effective, list),
           fallback: false,
           error: true,
         }
@@ -85,7 +101,7 @@ export function defaultPreset(presets, dsBotDefault) {
       return {
         name,
         description: fallbackReason
-          ? t('Using {name} because Standard is unavailable ({reason}).', { name: effectiveName, reason: hostText(fallbackReason) })
+          ? t('Using {name} because Standard is unavailable ({reason}).', { name: effectiveName, reason: cleanReason(fallbackReason) })
           : t('Using {name} because Standard is unavailable.', { name: effectiveName }),
         fallback: true,
         error: false,
@@ -94,7 +110,7 @@ export function defaultPreset(presets, dsBotDefault) {
     return {
       name,
       description: fallbackReason
-        ? t('Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.', { reason: hostText(fallbackReason) })
+        ? t('Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.', { reason: cleanReason(fallbackReason) })
         : t('Standard is unavailable; DeepSeek Harness will choose the preset.'),
       fallback: true,
       error: false,
@@ -104,13 +120,12 @@ export function defaultPreset(presets, dsBotDefault) {
   if (standard !== undefined && standard.broken === undefined) {
     return { name, description: t('The standard agent preset'), fallback: false, error: false }
   }
-  const reason = standard?.broken
+  // Older hosts omit dsBotDefault, so the client cannot know whether DSH will
+  // pick a usable fallback or reject it; keep the generic copy from dev.
   return {
-    name,
-    description: reason
-      ? t('Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.', { reason: hostText(reason) })
-      : t('Standard is unavailable; DeepSeek Harness will choose the preset.'),
-    fallback: true,
+    name: t('Default (DSH default)'),
+    description: t('The default for new tasks in DeepSeek Harness.'),
+    fallback: false,
     error: false,
   }
 }

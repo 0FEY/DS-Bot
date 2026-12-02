@@ -87,6 +87,7 @@ export const JA = {
   "Standard is unavailable; DeepSeek Harness will choose the preset.": "標準が利用できないため、DeepSeek Harness がプリセットを選びます。",
   "Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.": "標準が利用できないため（{reason}）、DeepSeek Harness がプリセットを選びます。",
   "The default agent preset cannot be used for a Bot. Pick another one.": "既定の Agent プリセットは Bot に使用できません。別のものを選んでください。",
+  "The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.": "既定の Agent プリセット（{name}）は Bot に使用できません（{reason}）。別のものを選んでください。",
   "Standard is not available in this DeepSeek Harness": "この DeepSeek Harness では標準が利用できません",
   "Missing preset": "プリセットが見つかりません",
   "This preset cannot start.": "このプリセットは起動できません。",

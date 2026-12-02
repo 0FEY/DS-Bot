@@ -87,6 +87,7 @@ export const DE = {
   'Standard is unavailable; DeepSeek Harness will choose the preset.': 'Standard ist nicht verfügbar; DeepSeek Harness wählt die Voreinstellung.',
   'Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.': 'Standard ist nicht verfügbar ({reason}); DeepSeek Harness wählt die Voreinstellung.',
   'The default agent preset cannot be used for a Bot. Pick another one.': 'Die Standard-Agent-Voreinstellung kann für einen Bot nicht verwendet werden. Wähle eine andere.',
+  'The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.': 'Die Standard-Agent-Voreinstellung ({name}) kann für einen Bot nicht verwendet werden ({reason}). Wähle eine andere.',
   'Standard is not available in this DeepSeek Harness': 'Standard ist in diesem DeepSeek Harness nicht verfügbar',
   'Missing preset': 'Voreinstellung nicht gefunden',
   'This preset cannot start.': 'Diese Voreinstellung kann nicht starten.',

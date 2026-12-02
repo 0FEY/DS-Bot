@@ -742,6 +742,7 @@ export const ZH = {
   'Standard is unavailable; DeepSeek Harness will choose the preset.': '标准预设不可用，将由 DeepSeek Harness 选择预设。',
   'Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.': '标准预设不可用（{reason}），将由 DeepSeek Harness 选择预设。',
   'The default agent preset cannot be used for a Bot. Pick another one.': '默认 Agent 预设不能用于 Bot。请换一个。',
+  'The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.': '默认 Agent 预设（{name}）不能用于 Bot（{reason}）。请换一个。',
   'Standard is not available in this DeepSeek Harness': '当前 DeepSeek Harness 中没有标准预设',
   'Missing preset': '找不到这个预设',
   'This preset cannot start.': '这个预设无法启动。',
