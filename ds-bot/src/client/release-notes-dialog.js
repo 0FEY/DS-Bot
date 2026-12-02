@@ -8,7 +8,7 @@ import { language, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
 import { toTraditional } from './locales/zh-tw.js'
 import { BotMark } from './mark.js'
-import { useEscape } from './overlay-hooks.js'
+import { acquireInert, releaseInert, useEscape } from './overlay-hooks.js'
 import {
   cleanSemver,
   getReleaseEntry,
@@ -67,7 +67,7 @@ export function ReleaseNotesDialog({
     const layer = layerRef.current
     dialog?.focus?.({ preventScroll: true })
 
-    const savedInert = new Map()
+    const heldInert = new Set()
     if (layer && document.body) {
       let ownRoot = layer
       while (ownRoot.parentElement && ownRoot.parentElement !== document.body) {
@@ -76,8 +76,8 @@ export function ReleaseNotesDialog({
       if (ownRoot.parentElement === document.body) {
         for (const sibling of Array.from(document.body.children)) {
           if (sibling === ownRoot) continue
-          savedInert.set(sibling, sibling.inert)
-          sibling.inert = true
+          acquireInert(sibling)
+          heldInert.add(sibling)
         }
       }
     }
@@ -108,8 +108,8 @@ export function ReleaseNotesDialog({
 
     return () => {
       window.removeEventListener('keydown', onKeyDown)
-      for (const [el, prev] of savedInert) el.inert = prev
-      savedInert.clear()
+      for (const el of heldInert) releaseInert(el)
+      heldInert.clear()
       const active = document.activeElement
       const shouldRestore = active === null
         || active === document.body

@@ -1,6 +1,7 @@
 import { Component, createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { maskOf } from '../../../ds-bot/src/client/characters.js'
+import { ComputerIndicator } from '../../../ds-bot/src/client/computer.js'
 import { sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
 import { ErrorToast } from '../../../ds-bot/src/client/feedback.js'
 import { HeaderPill } from '../../../ds-bot/src/client/header.js'
@@ -18,7 +19,7 @@ import { BotReturn, TeamSidebar, YouAvatar } from '../../../ds-bot/src/client/si
 import { installStyles } from '../../../ds-bot/src/client/styles.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
 import { allThemes, effectsOf, flatWidthOf, layoutOf, themeCss, themesOf, widthOf } from '../../../ds-bot/src/client/themes.js'
-import { appearanceCss, onSafeAppearance, pictureUrl, safeAppearance, watchSafeAppearance } from '../../../ds-bot/src/client/appearance.js'
+import { appearanceCss, backgroundShown, onSafeAppearance, pictureUrl, safeAppearance, watchSafeAppearance } from '../../../ds-bot/src/client/appearance.js'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { readAppearance } from '../../../ds-bot/src/shared/appearance.js'
 import { paintMode } from './mode.js'
@@ -104,41 +105,68 @@ const CLASSIC_BROWSER_OWNER = 'classic'
 function useTheme(prefs, chat, actions, registryVersion) {
   const [loaded, setLoaded] = useState(0)
   const [safe, setSafe] = useState(safeAppearance)
+  const styleRef = useRef(null)
+  const lastCssRef = useRef('')
   useEffect(() => onSafeAppearance((on) => {
     setSafe(on)
     if (on) actions.notice?.(t('Safe appearance: the background and your stylesheet are off in this window. Turn them back on in Settings → Appearance.'))
   }), [])
   useEffect(() => watchSafeAppearance(), [])
   useEffect(() => {
-    const appearance = readAppearance(prefs?.appearance)
-    const theme = themesOf(prefs)[prefs?.theme] ?? allThemes().deepseek
     const style = document.createElement('style')
-    style.textContent = themeCss(theme, prefs?.accent) + '\n' + appearanceCss({
-      appearance: prefs?.appearance, theme, background: chat?.background, fonts: true, safe,
-      pictureUrl: id => pictureUrl(id, call, () => setLoaded(count => count + 1)),
-    })
     document.head.append(style)
-    const effectiveBackground = safe ? undefined : (chat?.background ?? appearance.background)
-    document.body.dataset.btMaterial = (appearance.material === false || Boolean(effectiveBackground)) ? 'off' : 'on'
-    if (prefs?.motion) document.body.dataset.btMotion = prefs.motion
-    else delete document.body.dataset.btMotion
-    document.body.dataset.btEffects = effectsOf(prefs)
-    document.body.dataset.btLayout = layoutOf(prefs)
+    styleRef.current = style
+    lastCssRef.current = ''
     if (typeof navigator !== 'undefined') {
       const osAgent = navigator.platform || navigator.userAgent || ''
       if (/\bwin/iu.test(osAgent)) document.body.dataset.btOs = 'windows'
       else if (/\bmac/iu.test(osAgent)) document.body.dataset.btOs = 'macos'
     }
-    document.body.style.setProperty('--bt-msg-w', String(widthOf(prefs) / 100))
-    document.body.style.setProperty('--bt-flat-w', String(flatWidthOf(prefs) / 100))
     return () => {
       delete document.body.dataset.btMaterial
+      delete document.body.dataset.btBg
+      delete document.body.dataset.btMotion
       delete document.body.dataset.btEffects
       delete document.body.dataset.btLayout
       document.body.style.removeProperty('--bt-msg-w')
       document.body.style.removeProperty('--bt-flat-w')
       style.remove()
+      if (styleRef.current === style) styleRef.current = null
+      lastCssRef.current = ''
     }
+  }, [])
+  useEffect(() => {
+    const style = styleRef.current
+    if (!style) return
+    const appearance = readAppearance(prefs?.appearance)
+    const theme = themesOf(prefs)[prefs?.theme] ?? allThemes().deepseek
+    const resolvePicture = id => pictureUrl(id, call, () => setLoaded(count => count + 1))
+    const css = themeCss(theme, prefs?.accent) + '\n' + appearanceCss({
+      appearance: prefs?.appearance, theme, background: chat?.background, fonts: true, safe,
+      pictureUrl: resolvePicture,
+    })
+    if (css !== lastCssRef.current) {
+      style.textContent = css
+      lastCssRef.current = css
+    }
+    const through = backgroundShown({ appearance: prefs?.appearance, background: chat?.background, pictureUrl: resolvePicture, safe })
+    if (through) {
+      if (!('btBg' in document.body.dataset)) document.body.dataset.btBg = ''
+    } else if ('btBg' in document.body.dataset) {
+      delete document.body.dataset.btBg
+    }
+    const material = (appearance.material === false || through) ? 'off' : 'on'
+    if (document.body.dataset.btMaterial !== material) document.body.dataset.btMaterial = material
+    const motion = prefs?.motion === 'quiet' || prefs?.motion === 'lively' ? prefs.motion : 'normal'
+    if (document.body.dataset.btMotion !== motion) document.body.dataset.btMotion = motion
+    const effects = effectsOf(prefs)
+    if (document.body.dataset.btEffects !== effects) document.body.dataset.btEffects = effects
+    const layout = layoutOf(prefs)
+    if (document.body.dataset.btLayout !== layout) document.body.dataset.btLayout = layout
+    const msgW = String(widthOf(prefs) / 100)
+    if (document.body.style.getPropertyValue?.('--bt-msg-w') !== msgW) document.body.style.setProperty('--bt-msg-w', msgW)
+    const flatW = String(flatWidthOf(prefs) / 100)
+    if (document.body.style.getPropertyValue?.('--bt-flat-w') !== flatW) document.body.style.setProperty('--bt-flat-w', flatW)
   }, [prefs, chat?.background, safe, loaded, registryVersion])
   const mode = readAppearance(prefs?.appearance).mode
   useEffect(() => paintMode(mode), [mode])
@@ -254,7 +282,7 @@ function ConnectionBanner({ useConnection, onReconnect }) {
   },
   h('span', { className: 'dsb-conn-dot', 'aria-hidden': true }),
   h('span', { className: 'dsb-conn-text' }, isError ? t('Live updates paused: message too large') : t('Reconnecting…')),
-  isError && typeof onReconnect === 'function'
+  typeof onReconnect === 'function'
     ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm dsb-conn-btn', onClick: onReconnect }, t('Reconnect'))
     : null)
 }
@@ -908,6 +936,7 @@ export function App() {
         : (rosterReady ? h('div', { className: 'bt-empty' }, t('Setting up your Main Bot…')) : null)))),
   h(Contain, { onError: closeOverlays },
     h(Overlays, { ...views, useFrame: useOwnFrame, useSidebarPref: useOwnSidebarPref, workspace, dsh: dshBridge }),
+    !globalThis.dsBotApp?.computer ? h(ComputerIndicator, views) : null,
     h(DeepSeekSignIn, views),
     h(ShortcutsDialog, {
       open: shortcutsOpen,

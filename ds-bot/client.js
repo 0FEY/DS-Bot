@@ -23852,7 +23852,7 @@ var clearClientErrors = () => {
 var clientErrors = () => entries.map((entry) => entry.count > 1 ? { ...entry, text: `${entry.text} (×${entry.count})` } : { ...entry });
 function clientFacts() {
   return {
-    surface: globalThis.dsBotApp ? "DS Bot Desktop" : window.dshDesktop ? "DSH Desktop" : "DSH Web",
+    surface: globalThis.dsBotApp ? "DS Bot Desktop" : globalThis.dsBotPlugins ? "DS Bot Web" : window.dshDesktop ? "DSH Desktop" : "DSH Web",
     language: language(),
     userAgent: navigator.userAgent
   };
@@ -25971,6 +25971,8 @@ function persistPrefs(prefs, storage = globalThis.localStorage) {
   if (!prefs || typeof prefs !== "object") return;
   const out = {};
   for (const key of CACHED_PREF_KEYS) out[key] = prefs[key];
+  const mode = prefs.appearance?.mode;
+  if (mode === "light" || mode === "dark") out.appearance = { mode };
   try {
     storage?.setItem?.(STORAGE.prefs, JSON.stringify(out));
   } catch {
@@ -34069,7 +34071,10 @@ function appearanceCss({ appearance, theme, background, pictureUrl: pictureUrl2 
   }
   if (fonts) {
     if (look.fontSize) vars.push(`--bt-fs:${look.fontSize / FONT_SIZE.initial}`, `--bt-content-fs:${look.fontSize}px`);
-    if (look.lineHeight) rules.push(`html body .bt-md,html body .md_markdown{line-height:${look.lineHeight}}`);
+    if (look.lineHeight) {
+      vars.push(`--bt-line-height:${look.lineHeight}`);
+      rules.push(`html body .bt-md,html body .md_markdown{line-height:${look.lineHeight}}`);
+    }
   }
   if (look.density !== void 0) rules.push(scoped(DENSITY[look.density], "html body"));
   const { shown, paint } = painted({ appearance, background, pictureUrl: pictureUrl2, safe: safe2 });
@@ -35082,7 +35087,7 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-le
 /* The width settings: the share of the column a bubble may take, and the flat text. */
 body{--bt-msg-w:.8;--bt-flat-w:1}
 .bt-astack{display:flex;flex-direction:column;align-items:flex-start;gap:4px;margin:0}
-.bt-bubble{max-width:min(calc(var(--bt-msg-w) * 100%),calc(100% - 82px));background:var(--bt-bubble);color:var(--bt-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
+.bt-bubble{max-width:min(calc(var(--bt-msg-w) * 100%),calc(100% - 82px));background:var(--bt-bubble);color:var(--bt-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:var(--bt-line-height,calc(var(--bt-content-fs,14px) + 10px));box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
 .bt-msg[data-join-top]>.bt-msg-line>.bt-bubble{border-start-start-radius:4px}
 .bt-msg[data-join-bottom]>.bt-msg-line>.bt-bubble{border-end-start-radius:4px}
 .bt-bubble .bt-md>*+*{margin-top:10px}
@@ -35666,7 +35671,7 @@ body[data-ds-dark-theme] .bt-set-palette{border-color:var(--bt-line-2)}
 .bt-look-row{display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:8px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
 .bt-look-row[data-on]{background:var(--bt-hover);color:var(--bt-ink);font-weight:500}
 .bt-look-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-look-chat{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;padding:16px 18px 12px;box-sizing:border-box;font-size:var(--bt-content-fs,14px);line-height:1.57}
+.bt-look-chat{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;padding:16px 18px 12px;box-sizing:border-box;font-size:var(--bt-content-fs,14px);line-height:var(--bt-line-height,1.57)}
 .bt-look-user{align-self:flex-end;padding:8px 14px;border-radius:12px;background:var(--bt-user);color:var(--bt-user-ink);box-sizing:border-box;transition:max-width .3s ease}
 .bt-look-think{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-3)}
 .bt-look-think svg{width:13px;height:13px}
@@ -36785,7 +36790,7 @@ body[data-bt-room] .bt-voice{display:none!important}
 .bt-earlier-top:empty{display:none}
 .bt-earlier-top .bt-soft{height:28px;font-size:12px;padding:0 12px}
 .bt-urow{display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin:6px 0}
-.bt-ububble{max-width:calc(var(--bt-msg-w) * 100%);background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
+.bt-ububble{max-width:calc(var(--bt-msg-w) * 100%);background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:var(--bt-line-height,calc(var(--bt-content-fs,14px) + 10px));box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
 .bt-ububble .bt-md,.bt-ububble a{color:inherit!important}
 .bt-ububble p{margin:0;line-height:inherit}
 .bt-uimages{display:block;font-size:12px;opacity:.7}
@@ -45436,12 +45441,33 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 `;
 
 // src/client/agent-preset.js
-var PRESET_COPY = /* @__PURE__ */ new Map([["standard", "Standard"], ["ptc", "Ptc"], ["minimal", "Minimal"], ["cordis", "Cordis"]]);
+var PRESET_COPY = /* @__PURE__ */ new Map([
+  ["standard", {
+    key: "Standard",
+    name: "Standard mode",
+    description: "Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed."
+  }],
+  ["ptc", {
+    key: "Ptc",
+    name: "PTC mode",
+    description: "Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results."
+  }],
+  ["minimal", {
+    key: "Minimal",
+    name: "Minimal mode",
+    description: "The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance."
+  }],
+  ["cordis", {
+    key: "Cordis",
+    name: "Creator mode",
+    description: "Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode."
+  }]
+]);
 function displayOf(row) {
-  const key = row.name === void 0 ? PRESET_COPY.get(row.id) : void 0;
+  const entry = row.name === void 0 ? PRESET_COPY.get(row.id) : void 0;
   return {
-    name: (key ? presetText(`preset${key}Name`) : void 0) ?? row.name ?? row.id,
-    description: (key ? presetText(`preset${key}Description`) : void 0) ?? row.description
+    name: (entry ? presetText(`preset${entry.key}Name`) ?? t(entry.name) : void 0) ?? row.name ?? row.id,
+    description: (entry ? presetText(`preset${entry.key}Description`) ?? t(entry.description) : void 0) ?? row.description
   };
 }
 var DEFAULT_PRESET = null;
@@ -72288,6 +72314,8 @@ var SEARCH_ENTRIES = [
   { id: "memory", label: "Memory", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "bring up related memory group bot team memory size recall limits 记忆 上限 召回 自动召回" },
   { id: "memory-review", label: "Automatic memory review", group: "General", page: "general", icon: "general", expandAdvanced: true, requiresMemoryReview: true, keywords: "model memory review provider 自动审查 记忆 模型" },
   { id: "background", label: "Background work", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "background commands after seconds timeout 后台 命令 超时 秒" },
+  { id: "notifications", label: "Notifications", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "notify alert desktop badge mute system notifications 通知 提醒 桌面通知 角标 静音" },
+  { id: "permission", label: "Permissions", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "permission default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
   { id: "mode", label: "Classic Agent mode", group: "General", page: "general", icon: "general", requiresSurface: true, keywords: "bot mode agent mode surface 经典模式 切换" },
   { id: "shortcuts", label: "Keyboard shortcuts", group: "General", page: "shortcuts", icon: "shortcuts", keywords: "shortcut hotkey keybind keyboard browser inbox switch bot mode 快捷键 热键 按键 绑定 浏览器 经典模式 收件箱 切换" },
   { id: "appearance", label: "Appearance", group: "Appearance", page: "appearance", icon: "appearance", keywords: "theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表" },
@@ -76181,7 +76209,7 @@ function ReleaseNotesDialog({
     const dialog = dialogRef.current;
     const layer = layerRef.current;
     dialog?.focus?.({ preventScroll: true });
-    const savedInert = /* @__PURE__ */ new Map();
+    const heldInert = /* @__PURE__ */ new Set();
     if (layer && document.body) {
       let ownRoot = layer;
       while (ownRoot.parentElement && ownRoot.parentElement !== document.body) {
@@ -76190,8 +76218,8 @@ function ReleaseNotesDialog({
       if (ownRoot.parentElement === document.body) {
         for (const sibling of Array.from(document.body.children)) {
           if (sibling === ownRoot) continue;
-          savedInert.set(sibling, sibling.inert);
-          sibling.inert = true;
+          acquireInert(sibling);
+          heldInert.add(sibling);
         }
       }
     }
@@ -76220,8 +76248,8 @@ function ReleaseNotesDialog({
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      for (const [el, prev] of savedInert) el.inert = prev;
-      savedInert.clear();
+      for (const el of heldInert) releaseInert(el);
+      heldInert.clear();
       const active = document.activeElement;
       const shouldRestore = active === null || active === document.body || active === document.documentElement || dialog && typeof dialog.contains === "function" && dialog.contains(active);
       if (shouldRestore && previous && typeof previous.focus === "function" && previous.isConnected !== false) {
@@ -76492,6 +76520,8 @@ function NotificationWatcher({ useSessions, useSessionStatus, useRoster, actions
   (0, import_react85.useEffect)(() => {
     const shell = bridge();
     const off = shell?.onOpenSession?.((sessionId) => {
+      actions.closeSettings?.();
+      actions.closeMemory?.();
       actions.openSession?.(sessionId);
     });
     return () => {
@@ -79712,7 +79742,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     setLeaving(true);
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS);
   };
-  useEscape(close);
+  useEscape(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const rooms = new Map(roster.rooms.map((room2) => [currentPart(room2), room2]));
   const ids = [...roster.bots.map(currentPart), ...rooms.keys()];
   const found = useSessions((list) => {

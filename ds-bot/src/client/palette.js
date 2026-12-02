@@ -5,7 +5,7 @@ import { currentPart, stripHeader } from './text.js'
 import { PlusIcon, SearchIcon, PeopleIcon, CloseIcon, GearIcon, FolderIcon, GlobeIcon, KeyboardIcon, SwitchIcon, UnreadIcon } from './icons.js'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { sessionEventMessageId } from './message-jump.js'
-import { useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { QUICK_EDGES, useFlip, useGlide } from './motion.js'
 import { t } from './i18n.js'
 import { effectiveBinding, formatBindingCaps, isMacPlatform, shortcutsStore } from './shortcuts-model.js'
@@ -25,7 +25,7 @@ export function CommandPalette({ start, token, roster, actions, useSessions }) {
     setLeaving(true)
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS)
   }
-  useEscape(close)
+  useEscape(close, true, { priority: ESCAPE_PRIORITY.PALETTE })
   const rooms = new Map(roster.rooms.map(room => [currentPart(room), room]))
   const ids = [...roster.bots.map(currentPart), ...rooms.keys()]
   const found = useSessions((list) => {

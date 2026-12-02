@@ -1,9 +1,23 @@
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
+import { scaleCss } from '../ds-bot/src/client/css-scale.js'
 
 const primitives = fileURLToPath(new URL('./ui/src/primitives.js', import.meta.url))
 const lazySettingsEntry = fileURLToPath(new URL('./ui/src/settings-entry-lazy.js', import.meta.url))
 const lazySettingsPages = fileURLToPath(new URL('./ui/src/settings-pages-lazy.js', import.meta.url))
+const APP_UI_SRC_CSS = /\/app\/ui\/src\/[^/]+\.css(?:\?.*)?$/
+
+// Scale static app/ui/src/*.css border-radius and px typography with --bt-r and --bt-fs
+// so Appearance → Corner radius and Font size affect desktop-owned chrome too.
+const scaleAppCss = {
+  name: 'ds-bot-scale-css',
+  enforce: 'pre',
+  transform(code, id) {
+    const norm = id.replaceAll('\\', '/')
+    if (!APP_UI_SRC_CSS.test(norm)) return null
+    return { code: scaleCss(code), map: null }
+  },
+}
 const appResolved = new Map([
   ['@deepseek-ai/dsh-llm/assistant-stream', fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))],
   ['@deepseek-ai/dsh-util-values', fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))],
@@ -37,7 +51,7 @@ const ownPrimitives = {
 export default defineConfig({
   root: fileURLToPath(new URL('./ui', import.meta.url)),
   base: './',
-  plugins: [ownPrimitives],
+  plugins: [ownPrimitives, scaleAppCss],
   // The Bot views come from the plugin's interface code in ../ds-bot, which has no React
   // of its own.
   resolve: { dedupe: ['react', 'react-dom'] },

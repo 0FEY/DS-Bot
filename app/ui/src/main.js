@@ -38,7 +38,9 @@ import { ANNOTATION_CSS } from '../../../ds-bot/src/client/text-annotation.js'
 import { TURN_ERROR_CSS } from '../../../ds-bot/src/client/turn-error.js'
 import { USER_MESSAGE_CSS } from '../../../ds-bot/src/client/user-message.js'
 import { WIDGET_CSS } from '../../../ds-bot/src/client/widget-cell.js'
-import { createLocale, setAppLocaleService } from './locale.js'
+import { readSavedPrefs } from '../../../ds-bot/src/client/team-core/store.js'
+import { readAppearance } from '../../../ds-bot/src/shared/appearance.js'
+import { createLocale, registerBuiltinPresetLocales, setAppLocaleService } from './locale.js'
 import { App } from './app.js'
 import { registerBuiltinToolViews } from './builtin-tool-views.js'
 import { registerClassicPlanView } from './classic-plan-view.js'
@@ -74,6 +76,7 @@ globalThis.dsBotApp?.onSystemLanguage?.((tag) => {
   appLocale.syncSystemTag(tag)
 })
 setAppLocaleService(appLocale)
+registerBuiltinPresetLocales(appLocale)
 installLocale(appLocale, {
   onError: (_lang, err) => { noteClientError('i18n-load', err) },
 })
@@ -102,7 +105,7 @@ for (const [tag, text] of [
 ]) installStyles(text, tag)
 
 // Light or dark before the team arrives; then the team's choice (mode.js).
-paintMode(undefined)
+paintMode(readAppearance(readSavedPrefs()?.appearance).mode)
 
 const root = createRoot(document.getElementById('root'))
 const INITIAL_SYSTEM_LANG_WAIT_MS = 150

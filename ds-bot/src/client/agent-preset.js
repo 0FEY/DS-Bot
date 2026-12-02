@@ -2,14 +2,35 @@
 // Bot keeps. Plain helpers, kept free of React so tests can load them.
 import { hostText, presetText, t } from './i18n.js'
 
-const PRESET_COPY = new Map([['standard', 'Standard'], ['ptc', 'Ptc'], ['minimal', 'Minimal'], ['cordis', 'Cordis']])
+const PRESET_COPY = new Map([
+  ['standard', {
+    key: 'Standard',
+    name: 'Standard mode',
+    description: 'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.',
+  }],
+  ['ptc', {
+    key: 'Ptc',
+    name: 'PTC mode',
+    description: 'Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.',
+  }],
+  ['minimal', {
+    key: 'Minimal',
+    name: 'Minimal mode',
+    description: 'The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.',
+  }],
+  ['cordis', {
+    key: 'Cordis',
+    name: 'Creator mode',
+    description: 'Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.',
+  }],
+])
 
 function displayOf(row) {
   // Named declarations own their copy, even if they replace a shipped preset id.
-  const key = row.name === undefined ? PRESET_COPY.get(row.id) : undefined
+  const entry = row.name === undefined ? PRESET_COPY.get(row.id) : undefined
   return {
-    name: (key ? presetText(`preset${key}Name`) : undefined) ?? row.name ?? row.id,
-    description: (key ? presetText(`preset${key}Description`) : undefined) ?? row.description,
+    name: (entry ? (presetText(`preset${entry.key}Name`) ?? t(entry.name)) : undefined) ?? row.name ?? row.id,
+    description: (entry ? (presetText(`preset${entry.key}Description`) ?? t(entry.description)) : undefined) ?? row.description,
   }
 }
 

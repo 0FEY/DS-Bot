@@ -29,6 +29,8 @@ export function persistPrefs(prefs, storage = globalThis.localStorage) {
   if (!prefs || typeof prefs !== 'object') return
   const out = {}
   for (const key of CACHED_PREF_KEYS) out[key] = prefs[key]
+  const mode = prefs.appearance?.mode
+  if (mode === 'light' || mode === 'dark') out.appearance = { mode }
   try {
     storage?.setItem?.(STORAGE.prefs, JSON.stringify(out))
   } catch { /* storage unavailable */ }

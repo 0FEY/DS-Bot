@@ -2,6 +2,7 @@
 // engine's `state` endpoint and live feed. The views also read a few Session facts that
 // DSH keeps for them in the plugin; here the window keeps those as well.
 import { useRef, useSyncExternalStore } from 'react'
+import { agentSessionToReuse, singleFlight } from '../../../ds-bot/src/client/agent-new.js'
 import { watchAgentTerminals } from '../../../ds-bot/src/client/agent-terminals.js'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { noticeApprovals } from '../../../ds-bot/src/client/approval-notices.js'
@@ -76,6 +77,7 @@ export function createTeam() {
     botCompletions,
     update,
     surface,
+    sidebarPref,
     layout,
     questionDrafts,
     partFor,
@@ -88,6 +90,7 @@ export function createTeam() {
   let lastAgentSession = null
   let terminalNonceSeq = 0
   const agentNewInFlight = new Map()
+  const pendingAgentSession = new Map()
   let classicSeq = 0
   const sessionHooks = new Map()
   const draftFilesCtrl = createDraftFiles()
@@ -263,7 +266,7 @@ export function createTeam() {
   })
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
 
-  const panelFolded = (view) => {
+  const currentFrameMetrics = () => {
     const state = ui.getSnapshot()
     const rawViewport = typeof window === 'undefined' ? 1280 : window.innerWidth
     const isNarrow = rawViewport <= 768
@@ -273,13 +276,50 @@ export function createTeam() {
       : Math.min(lay.width, Math.max(264, rawViewport - 420))
     const viewport = isNarrow ? Math.min(rawViewport, 680) : rawViewport
     const pref = isNarrow ? (state.leftDrawer ? 'open' : 'hidden') : lay.pref
+    return { viewport, sidebarWidth: effectiveSideW, pref }
+  }
+
+  const panelFolded = (view) => {
+    const state = ui.getSnapshot()
+    const metrics = currentFrameMetrics()
     return frameLayout({
-      viewport,
-      sidebarWidth: effectiveSideW,
-      pref,
+      viewport: metrics.viewport,
+      sidebarWidth: metrics.sidebarWidth,
+      pref: metrics.pref,
       drawer: state.leftDrawer === true,
       panel: { view: view ?? state.view, yielded: state.panelYield === true },
     }).panel === 'folded'
+  }
+
+  // The panel's yield flag and the drawer's flag follow the frame: opening a panel
+  // that does not fit yields the column to the rail; a panel that fits again, or is
+  // closed, and a drawer that no longer applies drop their flags.
+  const installFrameSync = () => {
+    let lastDetails = ui.getSnapshot().details
+    const sync = () => {
+      const s = ui.getSnapshot()
+      const metrics = currentFrameMetrics()
+      const opened = s.details !== null && lastDetails === null
+      lastDetails = s.details
+      const computed = frameLayout({
+        viewport: metrics.viewport,
+        sidebarWidth: metrics.sidebarWidth,
+        pref: metrics.pref,
+        drawer: s.leftDrawer === true,
+        panel: s.details === null ? null : { view: s.view, yielded: false },
+      })
+      if (s.details === null) {
+        if (s.panelYield) actions.setPanelYield(false)
+      } else if (!s.panelYield && opened && computed.panel === 'folded') actions.setPanelYield(true)
+      else if (s.panelYield && computed.panel === 'shown') actions.setPanelYield(false)
+      if (s.leftDrawer === true && computed.left !== 'drawer') actions.setLeftDrawer(false)
+    }
+    const offs = [ui.subscribe(sync), layout.subscribe(sync), sidebarPref.subscribe(sync)]
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', sync)
+      offs.push(() => window.removeEventListener('resize', sync))
+    }
+    return () => { for (const off of offs) off() }
   }
 
   const accountBridge = createDesktopAccountBridge({
@@ -458,7 +498,7 @@ export function createTeam() {
 
   const actions = {
     ...baseActions,
-    ...createStoreActions({ store }),
+    ...createStoreActions({ store, clearPanelYieldOnToggle: true }),
     ...nav.actions,
     ...updateCtrl.actions,
     ...browserCtrl.actions,
@@ -487,11 +527,11 @@ export function createTeam() {
         return
       }
       if (
-        id === 'overview' || id === 'general' || id === 'shortcuts' || id === 'appearance'
+        id === 'overview' || id === 'account' || id === 'general' || id === 'shortcuts' || id === 'appearance'
         || id === 'models' || id === 'local-agents' || id === 'bot-models' || id === 'deepseek-services'
         || id === 'bots' || id === 'groups' || id === 'schedules'
         || id === 'connectors' || id === 'im' || id === 'phone' || id === 'api'
-        || id === 'computer' || id === 'browser' || id === 'capabilities' || id === 'secrets'
+        || id === 'computer' || id === 'browser' || id === 'web-search' || id === 'capabilities' || id === 'secrets'
         || id === 'plugins' || id === 'usage' || id === 'about' || id === 'privacy' || id === 'feedback'
       ) {
         actions.openSettings(id)
@@ -653,26 +693,41 @@ export function createTeam() {
       if (agent === undefined) return undefined
       const agentPreset = typeof options?.agentPreset === 'string' && options.agentPreset.trim() !== '' ? options.agentPreset.trim() : undefined
       const flightKey = agentPreset ? `${agentId}:${agentPreset}` : agentId
-      const existing = agentNewInFlight.get(flightKey)
-      if (existing) return existing
-      const workPromise = (async () => {
+      return singleFlight(agentNewInFlight, flightKey, async () => {
+        const list = sessions.getSnapshot()
         const latest = latestAgentSession(agentId)
-        const latestRow = latest ? sessions.getSnapshot().byId[latest] : undefined
+        if (!agentPreset) {
+          const pending = pendingAgentSession.get(agentId)
+          const pendingRow = pending !== undefined ? list.byId[pending] : undefined
+          const agentHasPending = pending !== undefined && (agent.sessions ?? []).includes(pending)
+          if (pending !== undefined && ((pendingRow !== undefined && agentHasPending) || pendingRow?.blank === false)) {
+            pendingAgentSession.delete(agentId)
+          }
+          const candidateLatest = pending !== undefined && !agentHasPending && pendingRow?.blank === true ? pending : latest
+          const reuse = agentSessionToReuse(list, candidateLatest, pendingAgentSession.get(agentId))
+          if (reuse !== undefined) {
+            actions.openAgentSession(reuse)
+            return reuse
+          }
+        }
+        const latestRow = latest ? list.byId[latest] : undefined
         const { sessionId } = await after(call('agent-session', {
           agentId,
           ...(latestRow?.workspaceId ? { workspaceId: latestRow.workspaceId } : {}),
           ...(agentPreset ? { agentPreset } : {}),
         }))
+        if (!agentPreset && sessions.getSnapshot().byId[sessionId] === undefined) {
+          pendingAgentSession.set(agentId, sessionId)
+        }
         editRow(sessionId, row => ({ ...row, id: sessionId, updatedAt: Date.now(), blank: true }))
         actions.openAgentSession(sessionId)
         void refreshClassicSessions()
         return sessionId
-      })().finally(() => { agentNewInFlight.delete(flightKey) })
-      agentNewInFlight.set(flightKey, workPromise)
-      return workPromise
+      })
     },
     archiveAgentSession: async (agentId, sessionId) => {
       await after(call('agent-archive', { agentId, sessionId }))
+      if (pendingAgentSession.get(agentId) === sessionId) pendingAgentSession.delete(agentId)
       pruneRemovedChatDrafts([sessionId], questionDrafts)
       pruneFailedSends([sessionId])
       if (lastAgentSession === sessionId) lastAgentSession = null
@@ -695,6 +750,7 @@ export function createTeam() {
     removeAgent: async (agentId) => {
       const owned = roster.getSnapshot().agentsById?.[agentId]?.sessions ?? []
       const result = await after(call('remove-agent', { agentId }))
+      pendingAgentSession.delete(agentId)
       if (owned.length > 0) {
         pruneRemovedChatDrafts(owned, questionDrafts)
         pruneFailedSends(owned)
@@ -1001,11 +1057,20 @@ export function createTeam() {
   const start = () => {
     let stopped = false
     let timer
+    let bootMisses = 0
     const read = () => {
-      void pull().catch((error) => {
+      void pull().then(() => {
+        if (stopped) return
+        bootMisses = 0
+        ui.set(state => (state.bootFailed ? { ...state, bootFailed: false } : state))
+      }, (error) => {
         if (stopped) return
         console.warn('[ds-bot] state', error)
-        if (!roster.getSnapshot().ready) actions.reportError(error, 'state')
+        if (!roster.getSnapshot().ready) {
+          bootMisses += 1
+          if (bootMisses >= 10) ui.set(state => (state.bootFailed ? state : { ...state, bootFailed: true }))
+          actions.reportError(error, 'state')
+        }
       })
     }
     const feed = createFeedController({
@@ -1052,7 +1117,15 @@ export function createTeam() {
       work,
       roster,
       shownSession: () => shown.getSnapshot(),
-      openSession: actions.openSession,
+      chatCovered: () => {
+        const snap = ui.getSnapshot()
+        return Boolean(snap.settings || snap.memory || isCovered(snap))
+      },
+      openSession: (id) => {
+        actions.closeSettings()
+        actions.closeMemory()
+        actions.openSession(id)
+      },
     })
     const stopBrowsers = browserCtrl.start()
     const cleanups = [
@@ -1062,6 +1135,7 @@ export function createTeam() {
         onStop: (botId, all) => actions.computerStop(botId, all),
         onAllowForeground: botId => actions.computerAllowForeground(botId),
       }),
+      installFrameSync(),
       roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
       store.attachWindowListeners(globalThis.window),
     ]

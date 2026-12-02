@@ -78,7 +78,10 @@ export function appearanceCss({ appearance, theme, background, pictureUrl = () =
   }
   if (fonts) {
     if (look.fontSize) vars.push(`--bt-fs:${look.fontSize / FONT_SIZE.initial}`, `--bt-content-fs:${look.fontSize}px`)
-    if (look.lineHeight) rules.push(`html body .bt-md,html body .md_markdown{line-height:${look.lineHeight}}`)
+    if (look.lineHeight) {
+      vars.push(`--bt-line-height:${look.lineHeight}`)
+      rules.push(`html body .bt-md,html body .md_markdown{line-height:${look.lineHeight}}`)
+    }
   }
   if (look.density !== undefined) rules.push(scoped(DENSITY[look.density], 'html body'))
   const { shown, paint } = painted({ appearance, background, pictureUrl, safe })
