@@ -1400,6 +1400,45 @@ for (const withRoomWork of [true, false]) test(`a group API run waiting on a pri
   }
 })
 
+test('vault shell approval exposes only generic information to group API callers and approval cards', async (t) => {
+  const name = 'PRIVATE_VAULT_KEY'
+  const purpose = 'private operation purpose'
+  const command = 'echo $DSH_SECRET_' + name
+  let approval
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, agents, triggerApproval }) {
+      if (!rt.roomOf(sessionId)) return
+      h.ensureSession('g_b2')
+      rt.callDetail = () => ({ command, description: purpose })
+      approval = triggerApproval({
+        agent: agents.get('g_b2'), toolName: 'vault_shell', callId: 'vault-test',
+        reason: purpose + ': ' + name, displayReason: { en: purpose, zh: name },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  try {
+    assert.equal(run.pendingAction?.kind, 'approval')
+    assert.match(run.pendingAction.summary, /Run a vault command/)
+    for (const surface of [run, h.rt.approvalsView()]) {
+      const projection = JSON.stringify(surface)
+      assert.equal(projection.includes(name), false)
+      assert.equal(projection.includes(purpose), false)
+    }
+  } finally {
+    const [entry] = h.rt.approvalsView()
+    if (entry) h.rt.answerApproval(entry.id, 'reject')
+    await approval
+  }
+})
+
 test('stopping a direct invite with a private action stops the group API run', async (t) => {
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {

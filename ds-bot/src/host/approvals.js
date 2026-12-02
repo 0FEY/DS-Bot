@@ -326,9 +326,10 @@ export function install(rt) {
   // rewrite it. Cancellation, a human answering first, or a late model reply
   // therefore cannot overwrite the terminal state the audit shows.
   async function record(entry, decision) {
+    const vaultShell = entry.roomId !== undefined && entry.tool === VAULT_SHELL_TOOL
     const item = {
       id: entry.id, botId: entry.botId, ...(entry.roomId ? { roomId: entry.roomId } : {}),
-      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean(decision.reason ?? copyFor(decision.reasonCode)),
+      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean((vaultShell ? undefined : decision.reason) ?? copyFor(decision.reasonCode)),
       ...(decision.reasonCode ? { reasonCode: decision.reasonCode } : {}),
       ...(decision.riskLevel ? { riskLevel: decision.riskLevel } : {}),
       ...(decision.authorization ? { authorization: decision.authorization } : {}),
@@ -364,16 +365,17 @@ export function install(rt) {
     const original = request.signal
     const linked = new AbortController()
     const reviewer = new AbortController()
-    const displayReason = cleanDisplayReason(request.displayReason)
+    const vaultShell = owner.roomId !== undefined && request.toolName === VAULT_SHELL_TOOL
+    const displayReason = vaultShell ? undefined : cleanDisplayReason(request.displayReason)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
-      tool: String(request.toolName ?? ''), reason: String(request.reason ?? '').slice(0, 500),
+      tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : String(request.reason ?? '').slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
       ...(request.privacy === true ? { privacy: true } : {}),
-      detail: rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at: Date.now(),
+      detail: vaultShell ? {} : rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at: Date.now(),
     }
     const automatic = enabled(owner)
     if (automatic) entry.review = { status: 'reviewing' }
