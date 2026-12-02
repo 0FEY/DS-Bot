@@ -169,6 +169,27 @@ test('admission verification distinguishes new Host admissions from pre-existing
   assert.equal(isSentAdmitted(peekSentDraft({ chatId: 'bee', sessionId: 'bee-2' }), {}), true)
 })
 
+
+test('in-memory attachment drafts are bounded least-recently-used memory, keeping the active chat', () => {
+  for (let i = 0; i < 32; i += 1) {
+    keepDraft({ chatId: `chat-${i}`, part: `part-${i}`, text: '', files: [image(`${i}.png`)] }, storage)
+  }
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['0.png'])
+  keepDraft({ chatId: 'chat-32', part: 'part-32', text: '', files: [image('32.png')] }, storage)
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['0.png'], 'the active chat survives eviction')
+  assert.deepEqual(takeDraft({ chatId: 'chat-1', part: 'part-1', text: '', attached: 0 }, storage).files, [], 'the least recently used attachment draft is evicted')
+  assert.deepEqual(takeDraft({ chatId: 'chat-32', part: 'part-32', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['32.png'])
+})
+
+test('sent draft watches are bounded least-recently-used memory, keeping the active send', () => {
+  for (let i = 0; i < 256; i += 1) keepSentDraft({ chatId: `chat-${i}`, sessionId: 's', text: `send ${i}` })
+  assert.equal(peekSentDraft({ chatId: 'chat-0', sessionId: 's' })?.text, 'send 0')
+  keepSentDraft({ chatId: 'chat-256', sessionId: 's', text: 'send 256' })
+  assert.equal(peekSentDraft({ chatId: 'chat-0', sessionId: 's' })?.text, 'send 0', 'the active send survives eviction')
+  assert.equal(peekSentDraft({ chatId: 'chat-1', sessionId: 's' }), undefined, 'the least recently used send watch is evicted')
+  assert.equal(peekSentDraft({ chatId: 'chat-256', sessionId: 's' })?.text, 'send 256')
+})
+
 test('dropPartDraft drops only the named part and hasLivePartDraft detects another tab\'s draft on the same part', () => {
   keepDraft({ chatId: 'bee', part: 'bee', text: 'older', files: [image('a.png')] }, storage)
   assert.equal(hasLivePartDraft({ chatId: 'bee', part: 'bee-2' }, storage), false)

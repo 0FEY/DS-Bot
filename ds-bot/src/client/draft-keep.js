@@ -1,4 +1,5 @@
 import { STORAGE } from './storage.js'
+import { lruGet, lruSet } from './lru.js'
 import { currentPart } from './text.js'
 
 // -------------------------------------------------------------------------
@@ -16,6 +17,7 @@ const NO_FILES = []
 // Files live only in this page: browser storage cannot hold them, and a reload ends the
 // shell's own images too.
 const keptFiles = new Map()
+const MAX_KEPT_FILE_DRAFTS = 32
 const storageCache = new WeakMap()
 let listeningStorage = false
 
@@ -151,7 +153,7 @@ export function chatOfSession(roster, sessionId) {
  */
 export function keepDraftFiles({ chatId, part, files }) {
   if (files.length === 0) keptFiles.delete(chatId)
-  else keptFiles.set(chatId, { part, files: [...files] })
+  else lruSet(keptFiles, chatId, { part, files: [...files] }, MAX_KEPT_FILE_DRAFTS)
 }
 
 /**
@@ -518,6 +520,7 @@ export function isSentAdmitted(watch, { chat, pendingSubmissions, queue, nextSte
 // to the Session that sent it, so another Session of the same chat neither reads it nor
 // consumes it (#2003 review).
 const sentTexts = new Map()
+const MAX_SENT_DRAFTS = 256
 
 const sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ''}`
 
@@ -529,7 +532,7 @@ const sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ''}`
 export function keepSentDraft({ chatId, sessionId, text, baseline }) {
   const key = sentKey(chatId, sessionId)
   if (text === '') sentTexts.delete(key)
-  else sentTexts.set(key, { text, baseline, admitted: false })
+  else lruSet(sentTexts, key, { text, baseline, admitted: false }, MAX_SENT_DRAFTS)
 }
 
 /**
@@ -537,7 +540,7 @@ export function keepSentDraft({ chatId, sessionId, text, baseline }) {
  * @param {{ chatId: string, sessionId: string }} where
  */
 export function peekSentDraft({ chatId, sessionId }) {
-  return sentTexts.get(sentKey(chatId, sessionId))
+  return lruGet(sentTexts, sentKey(chatId, sessionId))
 }
 
 /**
@@ -545,7 +548,7 @@ export function peekSentDraft({ chatId, sessionId }) {
  * @param {{ chatId: string, sessionId: string }} where
  */
 export function markSentAdmitted({ chatId, sessionId }) {
-  const entry = sentTexts.get(sentKey(chatId, sessionId))
+  const entry = lruGet(sentTexts, sentKey(chatId, sessionId))
   if (entry !== undefined) entry.admitted = true
 }
 
@@ -578,7 +581,7 @@ export function dropSentDraft({ chatId, sessionId }) {
  * @returns {{ text: string, files: readonly { kind: string, file: File }[], from: string | undefined }}
  */
 export function takeDraft({ chatId, part, text, attached }, storage = globalThis.localStorage) {
-  const kept = keptFiles.get(chatId)
+  const kept = lruGet(keptFiles, chatId)
   const files = attached === 0 && kept !== undefined ? kept.files : NO_FILES
   const entry = entryFor(storage, { sync: true }).texts[chatId]
   const carried = textEntry(entry) && entry.part !== part && text.trim() === '' ? entry.text : ''

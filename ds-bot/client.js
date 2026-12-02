@@ -24847,6 +24847,7 @@ function runStatsOf(values) {
 // src/client/draft-keep.js
 var NO_FILES = [];
 var keptFiles = /* @__PURE__ */ new Map();
+var MAX_KEPT_FILE_DRAFTS = 32;
 var storageCache = /* @__PURE__ */ new WeakMap();
 var listeningStorage = false;
 var parseTexts = (raw) => {
@@ -24959,7 +24960,7 @@ function chatOfSession(roster, sessionId) {
 }
 function keepDraftFiles({ chatId, part, files }) {
   if (files.length === 0) keptFiles.delete(chatId);
-  else keptFiles.set(chatId, { part, files: [...files] });
+  else lruSet(keptFiles, chatId, { part, files: [...files] }, MAX_KEPT_FILE_DRAFTS);
 }
 function hasKeptDraftFiles() {
   for (const entry of keptFiles.values()) {
@@ -25233,17 +25234,18 @@ function isSentAdmitted(watch2, { chat, pendingSubmissions, queue: queue2, nextS
   return false;
 }
 var sentTexts = /* @__PURE__ */ new Map();
+var MAX_SENT_DRAFTS = 256;
 var sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ""}`;
 function keepSentDraft({ chatId, sessionId, text, baseline }) {
   const key = sentKey(chatId, sessionId);
   if (text === "") sentTexts.delete(key);
-  else sentTexts.set(key, { text, baseline, admitted: false });
+  else lruSet(sentTexts, key, { text, baseline, admitted: false }, MAX_SENT_DRAFTS);
 }
 function peekSentDraft({ chatId, sessionId }) {
-  return sentTexts.get(sentKey(chatId, sessionId));
+  return lruGet(sentTexts, sentKey(chatId, sessionId));
 }
 function markSentAdmitted({ chatId, sessionId }) {
-  const entry = sentTexts.get(sentKey(chatId, sessionId));
+  const entry = lruGet(sentTexts, sentKey(chatId, sessionId));
   if (entry !== void 0) entry.admitted = true;
 }
 function takeSentDraft({ chatId, sessionId }) {
@@ -25256,7 +25258,7 @@ function dropSentDraft({ chatId, sessionId }) {
   sentTexts.delete(sentKey(chatId, sessionId));
 }
 function takeDraft({ chatId, part, text, attached }, storage = globalThis.localStorage) {
-  const kept = keptFiles.get(chatId);
+  const kept = lruGet(keptFiles, chatId);
   const files = attached === 0 && kept !== void 0 ? kept.files : NO_FILES;
   const entry = entryFor(storage, { sync: true }).texts[chatId];
   const carried = textEntry(entry) && entry.part !== part && text.trim() === "" ? entry.text : "";
@@ -34126,19 +34128,64 @@ function dataUrlToBlob(url, fallbackMime = "") {
   }
 }
 var pictures = /* @__PURE__ */ new Map();
+var activePictures = /* @__PURE__ */ new Set();
+var MAX_PICTURES = 16;
+var MAX_ACTIVE_PICTURES = 4;
 var RETRY_MS = 6e4;
+var markActivePicture = (id) => {
+  activePictures.delete(id);
+  activePictures.add(id);
+  while (activePictures.size > MAX_ACTIVE_PICTURES) activePictures.delete(activePictures.values().next().value);
+};
+var revokePicture = (url) => {
+  if (typeof URL?.revokeObjectURL !== "function") return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+  }
+};
+var retirePicture = (id) => {
+  const entry = pictures.get(id);
+  if (entry === void 0) return;
+  pictures.delete(id);
+  if (entry.state === "ready") revokePicture(entry.url);
+};
+var evictPictures = () => {
+  while (pictures.size > MAX_PICTURES) {
+    let victim;
+    for (const id of pictures.keys()) {
+      if (!activePictures.has(id)) {
+        victim = id;
+        break;
+      }
+    }
+    if (victim === void 0) return;
+    retirePicture(victim);
+  }
+};
+function disposePictureCache() {
+  for (const id of [...pictures.keys()]) retirePicture(id);
+  activePictures.clear();
+}
 function pictureUrl(id, call2, loaded) {
-  const known = pictures.get(id);
-  if (typeof known === "string") return known;
-  if (known instanceof Set) {
-    if (typeof loaded === "function") known.add(loaded);
+  const known = lruGet(pictures, id);
+  markActivePicture(id);
+  if (known?.state === "ready") return known.url;
+  if (known?.state === "loading") {
+    if (typeof loaded === "function") known.waiters.add(loaded);
     return void 0;
   }
-  if (known === void 0 || typeof known === "number" && Date.now() - known > RETRY_MS) {
-    const waiters = /* @__PURE__ */ new Set();
-    if (typeof loaded === "function") waiters.add(loaded);
-    pictures.set(id, waiters);
-    const failed = () => pictures.set(id, Date.now());
+  if (known === void 0 || known.state === "failed" && Date.now() - known.at > RETRY_MS) {
+    const entry = { state: "loading", waiters: /* @__PURE__ */ new Set() };
+    if (typeof loaded === "function") entry.waiters.add(loaded);
+    pictures.delete(id);
+    pictures.set(id, entry);
+    evictPictures();
+    const failed = () => {
+      if (pictures.get(id) !== entry) return;
+      pictures.delete(id);
+      pictures.set(id, { state: "failed", at: Date.now() });
+    };
     void call2("background-picture", { id }).then((picture) => {
       const blob = dataUrlToBlob(picture?.image, picture?.mime);
       if (blob === null) {
@@ -34152,8 +34199,14 @@ function pictureUrl(id, call2, loaded) {
         failed();
         return;
       }
-      pictures.set(id, objectUrl);
-      for (const notify of waiters) {
+      if (pictures.get(id) !== entry) {
+        revokePicture(objectUrl);
+        return;
+      }
+      pictures.delete(id);
+      pictures.set(id, { state: "ready", url: objectUrl });
+      evictPictures();
+      for (const notify of entry.waiters) {
         try {
           notify();
         } catch {
@@ -34423,15 +34476,41 @@ function highlightMessage(row, onClear) {
   const timer2 = setTimeout(clear, HIGHLIGHT_MS);
   highlights.set(row, clear);
 }
+var jumps = /* @__PURE__ */ new WeakMap();
+function cancelJumpToMountedMessage(root) {
+  jumps.get(root)?.();
+}
 function jumpToMountedMessage(root, target, currentSession, isCurrent) {
+  if (root !== null && typeof root === "object") cancelJumpToMountedMessage(root);
   const started = Date.now();
-  const find = () => {
-    if (!isCurrent() || Date.now() - started >= 2e3) return;
-    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
-    if (row) highlightMessage(row);
-    else setTimeout(find, 50);
+  let timer2 = 0;
+  let cancelled = false;
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(timer2);
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
   };
-  setTimeout(find, 0);
+  const finish = () => {
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
+  };
+  const find = () => {
+    if (cancelled) return;
+    if (!isCurrent() || Date.now() - started >= 2e3) {
+      finish();
+      return;
+    }
+    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
+    if (row) {
+      highlightMessage(row);
+      finish();
+      return;
+    }
+    timer2 = setTimeout(find, 50);
+  };
+  if (root !== null && typeof root === "object") jumps.set(root, cancel);
+  timer2 = setTimeout(find, 0);
+  return cancel;
 }
 function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
   if (row) return "found";
@@ -55547,6 +55626,7 @@ function proposalCards({ proposals = [], settled = [], failures = {} }) {
 // src/client/learning-card.js
 var import_react47 = require("react");
 var failedAnswers = /* @__PURE__ */ new Map();
+var MAX_FAILED_ANSWERS = 128;
 function PendingLearning({ sessionId, useRoster, actions }) {
   const roster = useRoster((value) => value);
   const bot = roster.byId?.[sessionId];
@@ -55572,7 +55652,7 @@ function PendingLearning({ sessionId, useRoster, actions }) {
   }, [open]);
   if (proposals.length === 0) return null;
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) });
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS);
     else failedAnswers.delete(proposal.id);
   };
   const onResolved = (id) => {
@@ -55601,7 +55681,7 @@ function PendingLearningPanel({ proposals, actions, onFailure, onResolved, close
     proposals.map((proposal) => (0, import_react47.createElement)(ProposalCard, {
       key: proposal.id,
       proposal,
-      initialError: failedAnswers.get(proposal.id)?.error,
+      initialError: lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions
@@ -55762,7 +55842,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
   });
   if (cards.length === 0) return null;
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) });
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS);
     else failedAnswers.delete(proposal.id);
     setFailed((current2) => answerFailure(current2, proposal, failure));
   };
@@ -55775,7 +55855,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
     { className: "bt-q-inline", key: proposal.id },
     (0, import_react47.createElement)(ProposalCard, {
       proposal,
-      initialError: failed[proposal.id]?.error ?? failedAnswers.get(proposal.id)?.error,
+      initialError: failed[proposal.id]?.error ?? lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions
@@ -70986,6 +71066,7 @@ function AddChooser({ actions }) {
   );
 }
 var drafts = /* @__PURE__ */ new Map();
+var MAX_PROVIDER_DRAFTS = 64;
 function initialDraft(detail, kind) {
   return {
     id: "",
@@ -71053,7 +71134,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
   }, [notice]);
   const adopt2 = (next, keepDraft2) => {
     const start = initialDraft(next, kind);
-    const remembered = drafts.get(memoryKey);
+    const remembered = lruGet(drafts, memoryKey);
     setDetail(next);
     setBase(start);
     if (keepDraft2 && remembered && remembered.base === JSON.stringify(start)) setDraftState({ ...remembered.draft, key: "" });
@@ -71086,7 +71167,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models);
       if (detail) {
         const { key: _key, ...kept } = next;
-        drafts.set(memoryKey, { base: JSON.stringify(base), draft: kept });
+        lruSet(drafts, memoryKey, { base: JSON.stringify(base), draft: kept }, MAX_PROVIDER_DRAFTS);
       }
       return next;
     });
@@ -85794,23 +85875,40 @@ function apply(ctx) {
       openReview = void 0;
     }, "ds-bot: change review opener");
   });
+  let cancelMessageJump = null;
+  ctx.effect(() => () => {
+    cancelMessageJump?.();
+    cancelMessageJump = null;
+  }, "ds-bot: message jump");
+  let changesReviewTimer = 0;
+  const cancelChangesReview = () => {
+    if (changesReviewTimer !== 0) clearInterval(changesReviewTimer);
+    changesReviewTimer = 0;
+  };
+  ctx.effect(() => cancelChangesReview, "ds-bot: changes review");
   const openChangesReview = (changes, tries = 60) => {
+    cancelChangesReview();
     actions.openSession(changes.sessionId);
     let left = tries;
+    const finish = (timer3) => {
+      if (changesReviewTimer === timer3) changesReviewTimer = 0;
+      clearInterval(timer3);
+    };
     const timer2 = setInterval(() => {
       if (mainView() === changes.sessionId) {
         try {
           openReview(changes);
-          clearInterval(timer2);
+          finish(timer2);
           return;
         } catch {
         }
       }
       if ((left -= 1) <= 0) {
-        clearInterval(timer2);
+        finish(timer2);
         actions.notice(t("This window cannot open the change review"));
       }
     }, 100);
+    changesReviewTimer = timer2;
   };
   const after = (promise) => promise.then(async (value) => {
     await pull().catch(() => {
@@ -85939,7 +86037,8 @@ function apply(ctx) {
       show2(target);
       const jump = messageJumpTarget(id, message);
       const seq = nav.actions.navSeq();
-      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq());
+      cancelMessageJump?.();
+      cancelMessageJump = jump && target === id ? jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq()) : null;
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
@@ -86207,7 +86306,14 @@ function apply(ctx) {
   ctx.inject(["sidebarRight"], (scope) => {
     scope.effect(() => {
       let open = rightColumnOpen(document);
-      const switchWindow = createSwitchWindow((done) => setTimeout(done, 400));
+      let switchTimer = 0;
+      const switchWindow = createSwitchWindow((done) => {
+        clearTimeout(switchTimer);
+        switchTimer = setTimeout(() => {
+          switchTimer = 0;
+          done();
+        }, 400);
+      });
       const collapseColumn = () => {
         try {
           if (callServiceMethod(scope, "sidebarRight", "isExpanded")) callServiceMethod(scope, "sidebarRight", "toggleExpanded");
@@ -86253,6 +86359,7 @@ function apply(ctx) {
         drawer = next;
       });
       return () => {
+        clearTimeout(switchTimer);
         observer2.disconnect();
         releaseDirectMounted();
         mountedFiber.dispose();

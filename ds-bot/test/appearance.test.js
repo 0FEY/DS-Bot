@@ -431,6 +431,75 @@ test('pictureUrl decodes data URLs into blob URLs without calling fetch and noti
   assert.equal(badCalls, 1)
 })
 
+
+test('pictureUrl keeps a bounded LRU, revokes inactive object URLs, and protects the active background', async (t) => {
+  const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
+  disposePictureCache()
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  let made = 0
+  const revoked = []
+  URL.createObjectURL = () => `blob:bounded-${++made}`
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  t.after(() => {
+    disposePictureCache()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const call = async (endpoint, payload) => {
+    assert.equal(endpoint, 'background-picture')
+    return { id: payload.id, mime: 'image/png', image: PNG }
+  }
+  const load = async (id) => {
+    assert.equal(pictureUrl(id, call, () => {}), undefined)
+    await tick()
+    return pictureUrl(id, call)
+  }
+
+  const activeId = 'a'.repeat(64)
+  const activeUrl = await load(activeId)
+  for (let i = 1; i <= 18; i += 1) {
+    if (i % 2 === 0) assert.equal(pictureUrl(activeId, call), activeUrl)
+    await load(`${i}`.padStart(64, 'b'))
+  }
+
+  assert.equal(made, 19)
+  assert.equal(revoked.length, 3, 'the cache holds at most 16 ready or loading pictures')
+  assert.ok(revoked.includes('blob:bounded-2'), 'the least recently used inactive picture is evicted')
+  assert.ok(!revoked.includes(activeUrl), 'the background still being painted is never revoked by eviction')
+  assert.equal(pictureUrl(activeId, call), activeUrl)
+
+  disposePictureCache()
+  assert.ok(revoked.includes(activeUrl), 'the dispose path revokes an active URL when the window tears down')
+  assert.equal(revoked.length, made, 'every created object URL is eventually revoked')
+})
+
+test('disposePictureCache revokes a late object URL instead of caching it', async (t) => {
+  const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
+  disposePictureCache()
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  const revoked = []
+  URL.createObjectURL = () => 'blob:late-picture'
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  t.after(() => {
+    disposePictureCache()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+
+  let resolvePicture
+  let loaded = 0
+  const id = 'c'.repeat(64)
+  assert.equal(pictureUrl(id, () => new Promise((resolve) => { resolvePicture = resolve }), () => { loaded += 1 }), undefined)
+  disposePictureCache()
+  resolvePicture({ id, mime: 'image/png', image: PNG })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(revoked, ['blob:late-picture'])
+  assert.equal(loaded, 0, 'a disposed load has no live view to repaint')
+})
+
 test('font names are written quoted, one by one, and a comment opener is refused', async () => {
   const { fontStack } = await import('../src/shared/appearance.js')
   assert.equal(fontStack('"LXGW WenKai", Inter , sans-serif'), '"LXGW WenKai","Inter",sans-serif')

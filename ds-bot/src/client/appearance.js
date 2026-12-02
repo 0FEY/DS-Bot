@@ -8,6 +8,7 @@
 // one in the layer while it is open.
 import { FONT_SIZE, fontStack, readAppearance, SURFACE } from '../shared/appearance.js'
 import { surfaceVars, veilColors, washColor } from './themes.js'
+import { lruGet } from './lru.js'
 import { mountUserStylesheet } from './theme-css.js'
 
 const DENSITY = {
@@ -150,10 +151,52 @@ function dataUrlToBlob(url, fallbackMime = '') {
   }
 }
 
-// Pictures, loaded once per id and kept as object URLs: the id is the hash of the bytes. A
+// Pictures, loaded once per id and kept as object URLs: the id is the hash of the bytes.
+// The cache is a bounded LRU. A key asked for on the current paint is active while a few
+// newer paints replace it, so eviction cannot revoke the URL underneath the background that
+// is still being painted; once inactive, eviction revokes the object URL it pinned. A
 // picture that could not be read is asked for again only after a while, not on every redraw.
 const pictures = new Map()
+const activePictures = new Set()
+const MAX_PICTURES = 16
+const MAX_ACTIVE_PICTURES = 4
 const RETRY_MS = 60_000
+
+const markActivePicture = (id) => {
+  activePictures.delete(id)
+  activePictures.add(id)
+  while (activePictures.size > MAX_ACTIVE_PICTURES) activePictures.delete(activePictures.values().next().value)
+}
+
+const revokePicture = (url) => {
+  if (typeof URL?.revokeObjectURL !== 'function') return
+  try { URL.revokeObjectURL(url) } catch { /* already revoked */ }
+}
+
+const retirePicture = (id) => {
+  const entry = pictures.get(id)
+  if (entry === undefined) return
+  pictures.delete(id)
+  if (entry.state === 'ready') revokePicture(entry.url)
+}
+
+const evictPictures = () => {
+  while (pictures.size > MAX_PICTURES) {
+    let victim
+    for (const id of pictures.keys()) {
+      if (!activePictures.has(id)) { victim = id; break }
+    }
+    if (victim === undefined) return
+    retirePicture(victim)
+  }
+}
+
+/** Drop every cached picture URL, and revoke a late load instead of caching it. */
+export function disposePictureCache() {
+  for (const id of [...pictures.keys()]) retirePicture(id)
+  activePictures.clear()
+}
+
 /**
  * @param {string} id
  * @param {(endpoint: string, payload: object) => Promise<any>} call - the plugin's `api/bot` call
@@ -161,24 +204,34 @@ const RETRY_MS = 60_000
  * @returns {string | undefined} the picture's URL once loaded
  */
 export function pictureUrl(id, call, loaded) {
-  const known = pictures.get(id)
-  if (typeof known === 'string') return known
-  if (known instanceof Set) {
-    if (typeof loaded === 'function') known.add(loaded)
+  const known = lruGet(pictures, id)
+  markActivePicture(id)
+  if (known?.state === 'ready') return known.url
+  if (known?.state === 'loading') {
+    if (typeof loaded === 'function') known.waiters.add(loaded)
     return undefined
   }
-  if (known === undefined || (typeof known === 'number' && Date.now() - known > RETRY_MS)) {
-    const waiters = new Set()
-    if (typeof loaded === 'function') waiters.add(loaded)
-    pictures.set(id, waiters)
-    const failed = () => pictures.set(id, Date.now())
+  if (known === undefined || (known.state === 'failed' && Date.now() - known.at > RETRY_MS)) {
+    const entry = { state: 'loading', waiters: new Set() }
+    if (typeof loaded === 'function') entry.waiters.add(loaded)
+    pictures.delete(id)
+    pictures.set(id, entry)
+    evictPictures()
+    const failed = () => {
+      if (pictures.get(id) !== entry) return
+      pictures.delete(id)
+      pictures.set(id, { state: 'failed', at: Date.now() })
+    }
     void call('background-picture', { id }).then((picture) => {
       const blob = dataUrlToBlob(picture?.image, picture?.mime)
       if (blob === null) { failed(); return }
       let objectUrl
       try { objectUrl = URL.createObjectURL(blob) } catch { failed(); return }
-      pictures.set(id, objectUrl)
-      for (const notify of waiters) {
+      if (pictures.get(id) !== entry) { revokePicture(objectUrl); return }
+      pictures.delete(id)
+      pictures.set(id, { state: 'ready', url: objectUrl })
+      evictPictures()
+      for (const notify of entry.waiters) {
         try { notify() } catch { /* isolate one view's repaint error from other waiters */ }
       }
     }, failed)

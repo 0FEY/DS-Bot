@@ -479,25 +479,44 @@ export function apply(ctx) {
     openReview = changes => scope.sidebarRight.openResource(`dsh-resource://changes-review/session/${encodeURIComponent(changes.sessionId)}/${changes.seq}/${changes.turn}`)
     scope.effect(() => () => { openReview = undefined }, 'ds-bot: change review opener')
   })
+  // Navigation and review polling are singletons for this plugin instance: a newer click
+  // cancels the older timer, and plugin disposal leaves neither one running.
+  let cancelMessageJump = null
+  ctx.effect(() => () => {
+    cancelMessageJump?.()
+    cancelMessageJump = null
+  }, 'ds-bot: message jump')
+  let changesReviewTimer = 0
+  const cancelChangesReview = () => {
+    if (changesReviewTimer !== 0) clearInterval(changesReviewTimer)
+    changesReviewTimer = 0
+  }
+  ctx.effect(() => cancelChangesReview, 'ds-bot: changes review')
   // The one jump into the review: DSH's tab belongs to the Session the shell shows, so the
   // member's Session opens first, and the tab is asked for once its column is mounted.
   // Keeping it here means a future review that can stay in the group replaces one function.
   const openChangesReview = (changes, tries = 60) => {
+    cancelChangesReview()
     actions.openSession(changes.sessionId)
     let left = tries
+    const finish = (timer) => {
+      if (changesReviewTimer === timer) changesReviewTimer = 0
+      clearInterval(timer)
+    }
     const timer = setInterval(() => {
       if (mainView() === changes.sessionId) {
         try {
           openReview(changes)
-          clearInterval(timer)
+          finish(timer)
           return
         } catch { /* the Session's column is still mounting */ }
       }
       if ((left -= 1) <= 0) {
-        clearInterval(timer)
+        finish(timer)
         actions.notice(t('This window cannot open the change review'))
       }
     }, 100)
+    changesReviewTimer = timer
   }
 
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
@@ -629,7 +648,10 @@ export function apply(ctx) {
       show(target)
       const jump = messageJumpTarget(id, message)
       const seq = nav.actions.navSeq()
-      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq())
+      cancelMessageJump?.()
+      cancelMessageJump = jump && target === id
+        ? jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq())
+        : null
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
@@ -929,7 +951,14 @@ export function apply(ctx) {
     scope.effect(() => {
       let open = rightColumnOpen(document)
       // Long enough for a fullscreen panel's slide, which reports only once it ends.
-      const switchWindow = createSwitchWindow(done => setTimeout(done, 400))
+      let switchTimer = 0
+      const switchWindow = createSwitchWindow((done) => {
+        clearTimeout(switchTimer)
+        switchTimer = setTimeout(() => {
+          switchTimer = 0
+          done()
+        }, 400)
+      })
       const collapseColumn = () => {
         try {
           if (callServiceMethod(scope, 'sidebarRight', 'isExpanded')) callServiceMethod(scope, 'sidebarRight', 'toggleExpanded')
@@ -970,7 +999,7 @@ export function apply(ctx) {
         if (next && !drawer && drawerOpened(rightColumnOpen(document)) === 'collapse-column') collapseColumn()
         drawer = next
       })
-      return () => { observer.disconnect(); releaseDirectMounted(); mountedFiber.dispose(); offUi() }
+      return () => { clearTimeout(switchTimer); observer.disconnect(); releaseDirectMounted(); mountedFiber.dispose(); offUi() }
     }, 'ds-bot: one right panel')
   })
 
