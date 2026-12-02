@@ -932,6 +932,16 @@ export function install(rt) {
     return bot
   }
 
+  // Serialize all sidebar layout mutations (flags, sections, section-order, pin-order)
+  // so concurrent requests never interleave read/compute/save and revert a sibling write
+  // or resurrect a deleted section.
+  let sidebarLock = Promise.resolve()
+  const withSidebarLock = (fn) => {
+    const run = sidebarLock.then(fn, fn)
+    sidebarLock = run.catch(() => {})
+    return run
+  }
+
   const allSidebarEntries = () => [
     ...Object.values(state.bots),
     ...Object.values(state.rooms),
@@ -953,7 +963,8 @@ export function install(rt) {
     }
   }
 
-  async function setFlags(id, { pinned, hidden, sectionId }) {
+  const setFlags = (id, flags) => withSidebarLock(async () => {
+    const { pinned, hidden, sectionId } = flags
     const entry = rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id)
     if (entry === undefined) throw new Error('Unknown conversation')
     let nextSec
@@ -978,9 +989,10 @@ export function install(rt) {
     }
     await rt.save()
     return entry
-  }
+  })
 
-  async function saveSection({ id, name, collapsed, color, items, add, remove } = {}) {
+  const saveSection = (options = {}) => withSidebarLock(async () => {
+    const { id, name, collapsed, color, items, add, remove } = options
     if (color !== undefined && color !== null && color !== '' && !SECTION_COLORS.includes(color)) {
       throw new Error('Unknown section color')
     }
@@ -1036,9 +1048,9 @@ export function install(rt) {
     }
     await rt.save()
     return sec
-  }
+  })
 
-  async function reorderSections(ids) {
+  const reorderSections = ids => withSidebarLock(async () => {
     if (!Array.isArray(ids)) throw new Error('Section order must be an array of section ids')
     const list = (state.sections ??= [])
     const byId = new Map(list.map(sec => [sec.id, sec]))
@@ -1059,9 +1071,9 @@ export function install(rt) {
       commit: apply,
     })
     return state.sections
-  }
+  })
 
-  async function reorderPinned(input) {
+  const reorderPinned = input => withSidebarLock(async () => {
     const req = Array.isArray(input) ? { ids: input } : (input && typeof input === 'object' ? input : null)
     if (!req) throw new Error('Pinned order request must specify moveId/targetId/position or ids')
     let expectedSec
@@ -1073,9 +1085,21 @@ export function install(rt) {
     const entryOf = id => (typeof id === 'string' && id !== '' && id !== state.mainBotIds[0]
       ? (rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id))
       : undefined)
+    const baseIndex = Array.isArray(req.baseOrder)
+      ? new Map(req.baseOrder.filter(id => typeof id === 'string').map((id, index) => [id, index]))
+      : null
+    const compareBaseOrder = (aId, bId) => {
+      if (!baseIndex) return 0
+      const aHas = baseIndex.has(aId)
+      const bHas = baseIndex.has(bId)
+      if (aHas && bHas) return baseIndex.get(aId) - baseIndex.get(bId)
+      if (aHas) return -1
+      if (bHas) return 1
+      return 0
+    }
     const pinnedIn = secId => allSidebarEntries()
       .filter(entry => entry.id !== state.mainBotIds[0] && entry.pinned === true && (entry.sectionId ?? null) === secId)
-      .sort((a, b) => comparePinOrder(a.pinOrder, b.pinOrder) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
+      .sort((a, b) => comparePinOrder(a.pinOrder, b.pinOrder) || compareBaseOrder(a.id, b.id) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
 
     let targetSec
     let ordered
@@ -1126,22 +1150,27 @@ export function install(rt) {
 
     const plan = ordered.map((entry, index) => ({
       entry,
+      moveSection: entry === movingEntry,
       prevSectionId: entry.sectionId,
       prevPinOrder: entry.pinOrder,
-      nextSectionId: entry === movingEntry ? (targetSec === null ? undefined : targetSec) : entry.sectionId,
+      nextSectionId: targetSec === null ? undefined : targetSec,
       nextPinOrder: index,
     }))
     const apply = () => {
       for (const step of plan) {
-        if (step.nextSectionId === undefined) delete step.entry.sectionId
-        else step.entry.sectionId = step.nextSectionId
+        if (step.moveSection) {
+          if (step.nextSectionId === undefined) delete step.entry.sectionId
+          else step.entry.sectionId = step.nextSectionId
+        }
         step.entry.pinOrder = step.nextPinOrder
       }
     }
     const revert = () => {
       for (const step of plan) {
-        if (step.prevSectionId === undefined) delete step.entry.sectionId
-        else step.entry.sectionId = step.prevSectionId
+        if (step.moveSection) {
+          if (step.prevSectionId === undefined) delete step.entry.sectionId
+          else step.entry.sectionId = step.prevSectionId
+        }
         if (step.prevPinOrder === undefined) delete step.entry.pinOrder
         else step.entry.pinOrder = step.prevPinOrder
       }
@@ -1152,9 +1181,9 @@ export function install(rt) {
       commit: apply,
     })
     return ordered
-  }
+  })
 
-  async function deleteSection(id) {
+  const deleteSection = id => withSidebarLock(async () => {
     const list = (state.sections ??= [])
     if (!list.some(sec => sec.id === id)) throw new Error('Unknown section')
     state.sections = list.filter(sec => sec.id !== id)
@@ -1176,7 +1205,7 @@ export function install(rt) {
       merged.forEach((entry, index) => { entry.pinOrder = index })
     }
     await rt.save()
-  }
+  })
 
   // ---------------------------------------------------------------------------
   // Group chat settings. The user and every Main Bot may change any group; a group's

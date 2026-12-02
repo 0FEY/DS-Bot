@@ -760,7 +760,7 @@ export function TeamSidebar(props) {
     const next = reorderIdList(ids, active.id, targetId, pos)
     clearDrag()
     if (!next) return
-    void Promise.resolve(ctx.actions.reorderPinned({ moveId: active.id, targetId, position: pos, sectionId: targetSec }))
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: active.id, targetId, position: pos, sectionId: targetSec, baseOrder: ids }))
       .catch(error => ctx.actions.reportError(error, 'pin-order'))
   }, [clearDrag])
   const onKeyDownRow = useCallback((event, id) => {
@@ -779,7 +779,7 @@ export function TeamSidebar(props) {
     event.stopPropagation()
     const targetId = ids[targetIndex]
     const position = event.key === 'ArrowUp' ? 'before' : 'after'
-    void Promise.resolve(ctx.actions.reorderPinned({ moveId: id, targetId, position, sectionId: secId }))
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: id, targetId, position, sectionId: secId, baseOrder: ids }))
       .catch(error => ctx.actions.reportError(error, 'pin-order'))
   }, [])
   const onDragStartSec = useCallback((event, secId) => {

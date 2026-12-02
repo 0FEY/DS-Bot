@@ -56639,7 +56639,7 @@ function TeamSidebar(props) {
     const next = reorderIdList(ids, active.id, targetId, pos);
     clearDrag();
     if (!next) return;
-    void Promise.resolve(ctx.actions.reorderPinned({ moveId: active.id, targetId, position: pos, sectionId: targetSec })).catch((error) => ctx.actions.reportError(error, "pin-order"));
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: active.id, targetId, position: pos, sectionId: targetSec, baseOrder: ids })).catch((error) => ctx.actions.reportError(error, "pin-order"));
   }, [clearDrag]);
   const onKeyDownRow = (0, import_react50.useCallback)((event, id) => {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -56657,7 +56657,7 @@ function TeamSidebar(props) {
     event.stopPropagation();
     const targetId = ids[targetIndex];
     const position = event.key === "ArrowUp" ? "before" : "after";
-    void Promise.resolve(ctx.actions.reorderPinned({ moveId: id, targetId, position, sectionId: secId })).catch((error) => ctx.actions.reportError(error, "pin-order"));
+    void Promise.resolve(ctx.actions.reorderPinned({ moveId: id, targetId, position, sectionId: secId, baseOrder: ids })).catch((error) => ctx.actions.reportError(error, "pin-order"));
   }, []);
   const onDragStartSec = (0, import_react50.useCallback)((event, secId) => {
     const ctx = dragCtx.current;

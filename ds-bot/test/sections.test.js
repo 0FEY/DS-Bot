@@ -600,23 +600,23 @@ test('TeamSidebar drags section headers to reorder sections and pinned rows to r
   assert.deepEqual(JSON.parse(JSON.stringify(calls.sections)), [['sec-3', 'sec-1', 'sec-2']])
   assert.equal(calls.flags.length, 0)
 
-  // 2) Drag pinned b1 onto bottom half of pinned b2 in ungrouped -> intent payload
+  // 2) Drag pinned b1 onto bottom half of pinned b2 in ungrouped -> intent payload with baseOrder
   const rowOf = id => nodes.find(n => n.props?.['data-bot-id'] === id || n.props?.['data-room-id'] === id)
   rowOf('b1').props.onDragStart(dragEvent(10))
   rowOf('b2').props.onDragOver(dragEvent(35, 0, 40))
   rowOf('b2').props.onDrop(dragEvent(35, 0, 40))
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[0])), { moveId: 'b1', targetId: 'b2', position: 'after', sectionId: null })
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[0])), { moveId: 'b1', targetId: 'b2', position: 'after', sectionId: null, baseOrder: ['b1', 'b2'] })
 
-  // 3) Cross-section drag pinned b1 onto top half of pinned r2 inside sec-1 -> intent payload
+  // 3) Cross-section drag pinned b1 onto top half of pinned r2 inside sec-1 -> intent payload with target baseOrder
   rowOf('b1').props.onDragStart(dragEvent(10))
   rowOf('r2').props.onDragOver(dragEvent(5, 0, 40))
   rowOf('r2').props.onDrop(dragEvent(5, 0, 40))
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[1])), { moveId: 'b1', targetId: 'r2', position: 'before', sectionId: 'sec-1' })
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[1])), { moveId: 'b1', targetId: 'r2', position: 'before', sectionId: 'sec-1', baseOrder: ['r1', 'r2'] })
 
   // 3b) Keyboard Alt+ArrowDown on pinned row b1 and Alt+ArrowUp on section sec-2
   const keyEvent = key => ({ key, altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, preventDefault() {}, stopPropagation() {} })
   rowOf('b1').props.onKeyDown(keyEvent('ArrowDown'))
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[2])), { moveId: 'b1', targetId: 'b2', position: 'after', sectionId: null })
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[2])), { moveId: 'b1', targetId: 'b2', position: 'after', sectionId: null, baseOrder: ['b1', 'b2'] })
   secHeads['sec-2'].props.onKeyDown(keyEvent('ArrowUp'))
   assert.deepEqual(JSON.parse(JSON.stringify(calls.sections[1])), ['sec-2', 'sec-1', 'sec-3'])
 
@@ -637,4 +637,51 @@ test('TeamSidebar drags section headers to reorder sections and pinned rows to r
   assert.equal(noSecRow('b1').props.draggable, true)
   assert.equal(noSecRow('b2').props.draggable, true)
   assert.equal(noSecRow('b3').props.draggable, undefined)
+})
+
+test('concurrent pin-order/set-flags and section-order/section-delete never revert sibling moves or resurrect deleted sections, and first-time pin-order honors client activity baseOrder', async (t) => {
+  const { call, stop, home } = start(baseTeam())
+  t.after(stop)
+
+  const sec1 = (await call('section-save', { name: 'Left' })).value
+  const sec2 = (await call('section-save', { name: 'Right' })).value
+
+  // 1) First-time drag of unranked pinned items where displayed activity order (writer, editor)
+  // differs from createdAt desc (editor: 3, writer: 2).
+  await call('set-flags', { id: 'writer', pinned: true })
+  await call('set-flags', { id: 'editor', pinned: true })
+  const firstMove = await call('pin-order', {
+    moveId: 'writer', targetId: 'editor', position: 'after', sectionId: null, baseOrder: ['writer', 'editor'],
+  })
+  assert.equal(firstMove.ok, true)
+  let state = (await call('state', {})).value
+  assert.equal(state.bots.find(b => b.id === 'editor').pinOrder, 0)
+  assert.equal(state.bots.find(b => b.id === 'writer').pinOrder, 1)
+
+  // 2) Concurrent pin-order in sec1 + set-flags moving peer editor from sec1 to sec2
+  await call('set-flags', { id: 'r1', pinned: true, sectionId: sec1.id })
+  await call('set-flags', { id: 'editor', pinned: true, sectionId: sec1.id })
+  await call('set-flags', { id: 'writer', pinned: true, sectionId: sec1.id })
+  const [pinRes, flagRes] = await Promise.all([
+    call('pin-order', { moveId: 'writer', targetId: 'r1', position: 'before', sectionId: sec1.id }),
+    call('set-flags', { id: 'editor', sectionId: sec2.id }),
+  ])
+  assert.equal(pinRes.ok, true)
+  assert.equal(flagRes.ok, true)
+  state = (await call('state', {})).value
+  assert.equal(state.bots.find(b => b.id === 'editor').sectionId, sec2.id)
+  let disk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(disk.bots.editor.sectionId, sec2.id)
+
+  // 3) Concurrent section-order + section-delete never resurrects deleted sec2
+  const [orderRes, delRes] = await Promise.all([
+    call('section-order', { ids: [sec2.id, sec1.id] }),
+    call('section-delete', { id: sec2.id }),
+  ])
+  assert.equal(orderRes.ok, true)
+  assert.equal(delRes.ok, true)
+  state = (await call('state', {})).value
+  assert.deepEqual(state.sections.map(s => s.id), [sec1.id])
+  disk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.deepEqual(disk.sections.map(s => s.id), [sec1.id])
 })
