@@ -130,6 +130,53 @@ test('Classic trace pages a fixed journal, reconstructs old and new request surf
   assert.equal(asked.page.length, pageCount)
 })
 
+test('Classic trace reads one observation per request for a journal over 25,000 events', async (t) => {
+  const session = Session.create('classic-a')
+  const position = { turn: 1, step: 1 }
+  const first = session.append('step/start', position)
+  const system = createSystemMessage('first system')
+  session.append('system/message', { ...position, message: system }, { surfaceOp: 'append' })
+  const firstAttempt = session.append('assistant/attempt', { ...position, stream: [] })
+  for (let i = 0; i < 25_000; i++) session.append('step/end', position)
+  const later = { turn: 2, step: 1 }
+  const second = session.append('step/start', later)
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'latest prompt' }] })
+  session.append('user/message', user, { surfaceOp: 'append' })
+  const secondAttempt = session.append('assistant/attempt', { ...later, stream: [] })
+  let observed = 0
+  let disposed = 0
+  const { call, asked, stop } = start({
+    team: CLASSIC_TEAM,
+    page: () => ({
+      cursor: session.seq - 1,
+      hasMore: false,
+      records: session.snapshotEvents().map(event => ({ type: 'event', event })),
+    }),
+    services: { sessionQuery: { async observeSession(id, { projectionMode, signal }) {
+      assert.equal(id, 'classic-a')
+      assert.equal(projectionMode, 'none')
+      assert.ok(signal instanceof AbortSignal)
+      observed++
+      return { cursor: session.seq - 1, header: { cwd: '/workspace' }, events: session.snapshotEvents(), [Symbol.dispose]() { disposed++ } }
+    } } },
+  })
+  t.after(stop)
+  const trace = args => call('session-trace', { sessionId: 'classic-a', ...args })
+  const latest = await trace({})
+  assert.equal(latest.ok, true, JSON.stringify(latest.error))
+  assert.deepEqual(latest.value.selected, { ...later, startSeq: second.seq, requestThroughSeq: secondAttempt.seq - 1 })
+  assert.deepEqual(latest.value.prompt.messages, [system, user])
+  const older = await trace({ beforeSeq: second.seq })
+  assert.equal(older.ok, true, JSON.stringify(older.error))
+  assert.deepEqual(older.value.selected, { ...position, startSeq: first.seq, requestThroughSeq: firstAttempt.seq - 1 })
+  assert.deepEqual(older.value.prompt.messages, [system])
+  const added = session.append('step/start', { turn: 3, step: 1 })
+  assert.deepEqual((await trace({})).value.selected, { ...added.data, startSeq: added.seq, requestThroughSeq: null })
+  assert.equal(observed, 3)
+  assert.equal(disposed, 3)
+  assert.equal(asked.page.length, 0)
+})
+
 test('Classic subagent discovery preserves direct parents and excludes external and unreadable transcripts', async (t) => {
   const roots = []
   const { call, stop } = start({

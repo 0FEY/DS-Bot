@@ -1,11 +1,14 @@
 import { serviceOf } from './services.js'
 
 const PAGE_MESSAGES = 100
-const MAX_EVENTS = 25_000
+const REPLAY_BATCH_EVENTS = 1024
 const MAX_HISTORY_BYTES = 32 * 1024 * 1024
 const MAX_STEPS = 200
 const MAX_FIELD_BYTES = 128 * 1024
 const MAX_MESSAGE_BYTES = 256 * 1024
+
+// DSH reuses immutable event snapshots at the same cut. Keep only byte totals, without pinning any snapshot.
+const replaySizes = new WeakMap()
 
 const error = (code, message) => Object.assign(new Error(message), { code })
 const bytes = value => Buffer.byteLength(JSON.stringify(value))
@@ -21,11 +24,16 @@ export function requireClassicSession(rt, sessionId) {
 
 const traceUnavailable = () => error('bot/unavailable', 'The recorded prompt could not be reconstructed')
 
-async function readJournal(controller, sessionId, beforeSeq, signal) {
+function checkReplaySize(size) {
+  if (size > MAX_HISTORY_BYTES) {
+    throw error('bot/limit', 'This session history is too large to reconstruct the prompt trace')
+  }
+}
+
+async function pageJournal(controller, sessionId, beforeSeq, signal) {
   const requestedBefore = beforeSeq
   const pages = []
   let cursor
-  let count = 0
   let size = 0
   for (;;) {
     signal.throwIfAborted()
@@ -38,11 +46,8 @@ async function readJournal(controller, sessionId, beforeSeq, signal) {
     cursor ??= page.cursor
     const events = page.records.map(record => record.event)
     if (!Number.isSafeInteger(cursor) || (page.hasMore && events.length === 0)) throw traceUnavailable()
-    count += events.length
     size += bytes(events)
-    if (count > MAX_EVENTS || size > MAX_HISTORY_BYTES) {
-      throw error('bot/limit', 'This session history is too large to reconstruct the prompt trace')
-    }
+    checkReplaySize(size)
     pages.push(events)
     if (!page.hasMore) break
     const oldest = events[0].seq
@@ -53,6 +58,49 @@ async function readJournal(controller, sessionId, beforeSeq, signal) {
   const expectedEnd = Math.min(requestedBefore ?? Infinity, cursor + 1)
   if (events.length !== expectedEnd || events.some((event, seq) => event.seq !== seq)) throw traceUnavailable()
   return events
+}
+
+async function observeJournal(query, sessionId, signal) {
+  signal.throwIfAborted()
+  try {
+    return await query.observeSession(sessionId, { projectionMode: 'none', signal })
+  } catch (cause) {
+    if (cause?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') throw error('bot/not-found', 'This Classic session is no longer available')
+    throw cause
+  }
+}
+
+function replayBatchBytes(events, start, end, signal) {
+  signal.throwIfAborted()
+  const batch = events.slice(start, end)
+  if (batch.some((event, offset) => event.seq !== start + offset)) throw traceUnavailable()
+  return bytes(batch)
+}
+
+function observationEvents(observation, beforeSeq, signal) {
+  const { header, cursor } = observation
+  if (header?.cwd === undefined) throw error('bot/not-found', 'This Classic session is no longer available')
+  if (header.origin === 'subagent') throw error('bot/refused', 'This read is available only for DS Bot Classic sessions')
+  const events = observation.events
+  if (!Number.isSafeInteger(cursor) || events.length !== cursor + 1) throw traceUnavailable()
+  const end = Math.min(beforeSeq ?? events.length, events.length)
+  let sizes = replaySizes.get(events)
+  if (sizes === undefined) {
+    sizes = [0]
+    if (Object.isFrozen(events)) replaySizes.set(events, sizes)
+  }
+  const completeBatches = end === events.length
+    ? Math.ceil(end / REPLAY_BATCH_EVENTS)
+    : Math.floor(end / REPLAY_BATCH_EVENTS)
+  for (let i = sizes.length - 1; i < completeBatches; i++) {
+    const start = i * REPLAY_BATCH_EVENTS
+    const size = sizes[i] + replayBatchBytes(events, start, Math.min(start + REPLAY_BATCH_EVENTS, end), signal)
+    checkReplaySize(size)
+    sizes.push(size)
+  }
+  const start = completeBatches * REPLAY_BATCH_EVENTS
+  if (start < end) checkReplaySize(sizes[completeBatches] + replayBatchBytes(events, start, end, signal))
+  return end === events.length ? events : events.slice(0, end)
 }
 
 function collectSteps(events) {
@@ -92,7 +140,21 @@ export async function readClassicTrace(rt, { sessionId, turn, step, beforeSeq },
     || (step !== undefined && turn === undefined)) {
     throw error('bot/invalid', 'Use positive integer turn, step and beforeSeq values; step requires turn')
   }
-  const events = await readJournal(rt.ctx.sessionController, sessionId, beforeSeq, signal)
+  const query = serviceOf(rt.ctx, 'sessionQuery')
+  if (typeof query?.observeSession !== 'function') {
+    const events = await pageJournal(rt.ctx.sessionController, sessionId, beforeSeq, signal)
+    return traceFromEvents(rt, { sessionId, turn, step }, events)
+  }
+  const observation = await observeJournal(query, sessionId, signal)
+  try {
+    signal.throwIfAborted()
+    return await traceFromEvents(rt, { sessionId, turn, step }, observationEvents(observation, beforeSeq, signal))
+  } finally {
+    observation[Symbol.dispose]()
+  }
+}
+
+async function traceFromEvents(rt, { sessionId, turn, step }, events) {
   requireClassicSession(rt, sessionId)
   const steps = collectSteps(events)
   const selected = steps.findLast(entry => (turn === undefined || entry.turn === turn) && (step === undefined || entry.step === step))
