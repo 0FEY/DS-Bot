@@ -37832,6 +37832,13 @@ var InfoIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 
 var ShieldIcon = lineIcon(["M10 2.75l6 2.5v4.5c0 3.7-2.55 6.45-6 7.5-3.45-1.05-6-3.8-6-7.5v-4.5z", "M7.5 10.25l1.75 1.75 3.25-3.5"]);
 var StarLineIcon = lineIcon(["M10 3l2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z"]);
 var CopyIcon = lineIcon(["M8.5 7h6A1.5 1.5 0 0 1 16 8.5v6a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 7 14.5v-6A1.5 1.5 0 0 1 8.5 7z", "M4 12.5V5.5A1.5 1.5 0 0 1 5.5 4H13"]);
+function QuoteIcon({ size = 14 } = {}) {
+  return (0, import_react4.createElement)(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
+    (0, import_react4.createElement)("path", { d: "M8.4 6.2c-2.2 1-3.5 2.7-3.6 5h1.8A1.9 1.9 0 0 1 8.5 13v1.1A1.9 1.9 0 0 1 6.6 16H5.4a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2zm7.2 0c-2.2 1-3.5 2.7-3.6 5h1.8a1.9 1.9 0 0 1 1.9 1.9v1.1a1.9 1.9 0 0 1-1.9 1.9h-1.2a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2z" })
+  );
+}
 var EyeIcon = lineIcon(["M2.5 10s2.8-4.75 7.5-4.75S17.5 10 17.5 10s-2.8 4.75-7.5 4.75S2.5 10 2.5 10z", "M10 8a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"]);
 var HideIcon = lineIcon(["M3 3l14 14", "M8.6 5.2A7.6 7.6 0 0 1 10 5c4.5 0 7 5 7 5a12.6 12.6 0 0 1-2 2.6M12.2 14.5A6.8 6.8 0 0 1 10 15c-4.5 0-7-5-7-5a12.4 12.4 0 0 1 3-3.4", "M8.5 8.5a2 2 0 0 0 3 3"]);
 var ThumbUpIcon = lineIcon(["M6.5 9.25v7.25H4a1 1 0 0 1-1-1v-5.25a1 1 0 0 1 1-1z", "M6.5 9.25l2.8-5.5a1.5 1.5 0 0 1 2.7 1.1l-.65 3.15h4.1a1.5 1.5 0 0 1 1.46 1.84l-1.12 4.75a1.5 1.5 0 0 1-1.46 1.16H6.5"]);
@@ -84298,6 +84305,23 @@ var import_react107 = require("react");
 var quoteMarkdown = (text) => text.replace(/\r\n?/gu, "\n").split("\n").map((line) => `> ${line}`).join("\n");
 var annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join("\n\n");
 var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
+function composeQuotedMessage(quotes, text = "") {
+  const parts = [];
+  for (const item of Array.isArray(quotes) ? quotes : []) {
+    const excerpt = typeof item?.quote === "string" ? item.quote.trim() : "";
+    if (excerpt === "") continue;
+    const note = typeof item?.note === "string" ? item.note : "";
+    parts.push(annotatedMessage(excerpt, note));
+  }
+  const body = typeof text === "string" ? text.trim() : "";
+  if (body !== "") parts.push(body);
+  return parts.join("\n\n");
+}
+function quotePreviewText(text, maxChars = 72) {
+  const compact2 = String(text ?? "").replace(/\s+/gu, " ").trim();
+  if (compact2.length <= maxChars) return compact2;
+  return `${compact2.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
 function insertAnnotation(inputActions, text, annotation) {
   const note = annotation.trim();
   if (typeof inputActions.insertAnnotation === "function") return inputActions.insertAnnotation(text, note);
@@ -84308,27 +84332,50 @@ ${note}
 
 `, inputActions.captureInsertion());
 }
-function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inputActions, useSession, useRoster, actions, t: hostT }) {
-  const enabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
+async function copyFallback(text) {
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return false;
+}
+function TextSelectionAction({
+  sessionId,
+  dismiss,
+  readText,
+  clearSelection,
+  inputActions,
+  useSession,
+  useRoster,
+  actions,
+  t: hostT,
+  onCopy,
+  initialEditing = false,
+  canQuote = true
+}) {
+  const sessionEnabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
   const team = useRoster((state) => state.byId[sessionId] !== void 0 || state.roomsById[sessionId] !== void 0);
-  const [editing, setEditing] = (0, import_react107.useState)(false);
-  const [excerpt, setExcerpt] = (0, import_react107.useState)(null);
+  const allowQuote = Boolean(canQuote && sessionEnabled);
+  const allowAnnotate = Boolean(allowQuote && team);
+  const [editing, setEditing] = (0, import_react107.useState)(() => Boolean(initialEditing && allowAnnotate));
+  const [excerpt, setExcerpt] = (0, import_react107.useState)(() => initialEditing && allowAnnotate ? readText() : null);
   const [annotation, setAnnotation] = (0, import_react107.useState)("");
   const [sending, setSending] = (0, import_react107.useState)(false);
   const [closing, setClosing] = (0, import_react107.useState)(false);
+  const [copied, setCopied] = (0, import_react107.useState)(false);
   const field = (0, import_react107.useRef)(null);
   const pending = (0, import_react107.useRef)(false);
   const closeTimer = (0, import_react107.useRef)(null);
   (0, import_react107.useEffect)(() => {
-    if (!enabled) dismiss();
-  }, [enabled, dismiss]);
+    if (!sessionEnabled && !onCopy) dismiss();
+  }, [sessionEnabled, onCopy, dismiss]);
   (0, import_react107.useEffect)(() => {
-    if (!team || !enabled || !editing) return;
+    if (!allowAnnotate || !editing) return;
     field.current?.focus();
     if (typeof window !== "undefined") window.dispatchEvent(new Event("resize"));
-  }, [team, enabled, editing]);
+  }, [allowAnnotate, editing]);
   (0, import_react107.useEffect)(() => () => clearTimeout(closeTimer.current), []);
-  if (!enabled) return null;
+  if (!sessionEnabled && !onCopy) return null;
   const finish = () => {
     setClosing(true);
     clearTimeout(closeTimer.current);
@@ -84343,6 +84390,24 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     dismiss();
   };
   const quoteText = () => excerpt ?? readText();
+  const copyOnly = async () => {
+    const text = readText();
+    if (text === null) {
+      dismiss();
+      return;
+    }
+    try {
+      const ok = typeof onCopy === "function" ? await onCopy(text) : await copyFallback(text);
+      if (ok === false) return;
+      setCopied(true);
+      clearTimeout(closeTimer.current);
+      closeTimer.current = setTimeout(() => {
+        clearSelection();
+        dismiss();
+      }, reducedMotion() ? 0 : 420);
+    } catch {
+    }
+  };
   const quoteOnly = () => {
     const text = readText();
     if (text === null) {
@@ -84402,33 +84467,34 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     if (action === "add") add();
     else void send();
   };
-  if (!team) {
-    return (0, import_react107.createElement)("button", {
-      type: "button",
-      className: "bt-quote-plain",
-      "aria-label": hostT("quote.add"),
-      onPointerDown: (event) => event.preventDefault(),
-      onClick: quoteOnly
-    }, hostT("quote.add"));
-  }
   if (!editing) {
     return (0, import_react107.createElement)(
       "div",
-      { className: "bt-selection-actions" },
+      { className: "bt-selection-actions", role: "toolbar", "aria-label": t("Quote") },
       (0, import_react107.createElement)("button", {
         type: "button",
-        className: "bt-selection-action",
+        className: "bt-selection-action bt-selection-copy",
+        "aria-label": copied ? t("Copied") : t("Copy"),
+        "data-copied": copied || void 0,
+        onPointerDown: (event) => event.preventDefault(),
+        onClick: () => {
+          void copyOnly();
+        }
+      }, copied ? (0, import_react107.createElement)(CheckIcon) : (0, import_react107.createElement)(CopyIcon), (0, import_react107.createElement)("span", null, copied ? t("Copied") : t("Copy"))),
+      allowQuote ? (0, import_react107.createElement)("button", {
+        type: "button",
+        className: "bt-selection-action bt-selection-quote",
         "aria-label": hostT("quote.add"),
         onPointerDown: (event) => event.preventDefault(),
         onClick: quoteOnly
-      }, hostT("quote.add")),
-      (0, import_react107.createElement)("button", {
+      }, (0, import_react107.createElement)(QuoteIcon), (0, import_react107.createElement)("span", null, hostT("quote.add"))) : null,
+      allowAnnotate ? (0, import_react107.createElement)("button", {
         type: "button",
         className: "bt-selection-action bt-quote-annotate",
         "aria-label": t("Annotate"),
         onPointerDown: (event) => event.preventDefault(),
         onClick: startAnnotate
-      }, t("Annotate"))
+      }, (0, import_react107.createElement)(PencilIcon), (0, import_react107.createElement)("span", null, t("Annotate"))) : null
     );
   }
   return (0, import_react107.createElement)(
@@ -84446,13 +84512,17 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
         }
       }
     },
-    (0, import_react107.createElement)("label", { className: "bt-annotation-label", htmlFor: "bt-annotation-field" }, t("Annotation")),
-    (0, import_react107.createElement)("blockquote", { className: "bt-annotation-quote" }, quoteText()),
+    (0, import_react107.createElement)(
+      "blockquote",
+      { className: "bt-annotation-quote" },
+      (0, import_react107.createElement)("span", { className: "bt-annotation-mark", "aria-hidden": true }, "“"),
+      (0, import_react107.createElement)("span", { className: "bt-annotation-quote-text" }, quoteText())
+    ),
     (0, import_react107.createElement)("textarea", {
       id: "bt-annotation-field",
       ref: field,
       value: annotation,
-      rows: 3,
+      rows: 2,
       placeholder: t("Add an annotation…"),
       "aria-label": t("Annotation"),
       disabled: sending || closing,
@@ -84471,23 +84541,29 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
   );
 }
 var ANNOTATION_CSS = `
-.bt-selection-actions{display:inline-flex;align-items:stretch;overflow:hidden;border-radius:10px;background:var(--dsw-alias-button-floating-fill,var(--bt-card));border:1px solid var(--bt-line-2);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .12s ease-out}
-.bt-selection-action{display:inline-flex;align-items:center;gap:5px;height:30px;border:0;border-radius:0;margin:0;padding:0 12px;background:transparent;color:var(--dsw-alias-label-primary,var(--bt-ink));font:500 13px/18px var(--bt-font);cursor:pointer;white-space:nowrap;touch-action:manipulation;transition:background-color .12s ease}
+.bt-selection-actions{display:inline-flex;align-items:stretch;overflow:hidden;border-radius:10px;background:var(--dsw-alias-button-floating-fill,var(--bt-card));border:.5px solid var(--bt-line-2);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .12s ease-out}
+.bt-selection-action{display:inline-flex;align-items:center;gap:5px;height:32px;border:0;border-radius:0;margin:0;padding:0 11px;background:transparent;color:var(--dsw-alias-label-primary,var(--bt-ink));font:500 12.5px/18px var(--bt-font);cursor:pointer;white-space:nowrap;touch-action:manipulation;transition:background-color .12s ease,color .12s ease}
+.bt-selection-action svg{width:13.5px;height:13.5px;flex:none;color:var(--bt-ink-2);transition:color .12s ease}
+.bt-selection-action:hover svg,.bt-selection-action:focus-visible svg{color:var(--bt-ink)}
+.bt-selection-action.bt-selection-quote svg{color:var(--bt-accent)}
+.bt-selection-action[data-copied]{color:var(--bt-green)}
+.bt-selection-action[data-copied] svg{color:var(--bt-green)}
 .bt-selection-action:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
-.bt-selection-action+.bt-selection-action{border-left:1px solid var(--bt-line)}
+.bt-selection-action+.bt-selection-action{border-left:.5px solid var(--bt-line)}
 .bt-selection-action:focus-visible,.bt-selection-action:hover{background:var(--dsw-alias-button-floating-hover,var(--bt-hover))}
-.bt-quote-plain{corner-shape:round;background:var(--dsw-alias-button-floating-fill,var(--bt-card));--dsw-elevation-stroke-color:var(--dsw-alias-border-l3);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));color:var(--dsw-alias-label-primary,var(--bt-ink));font:var(--dsw-font-xs-13,13px var(--bt-font));cursor:pointer;border:none;border-radius:999px;padding:5px 10px}
-.bt-quote-plain:focus-visible,.bt-quote-plain:hover{background:var(--dsw-alias-button-floating-hover,var(--bt-hover))}
-.bt-annotation{display:flex;flex-direction:column;gap:8px;width:min(360px,calc(100vw - 32px));box-sizing:border-box;padding:12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);border-radius:12px;box-shadow:var(--bt-glass-shadow);color:var(--bt-ink);font:13px/18px var(--bt-font);animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .14s ease-out}
+.bt-annotation{display:flex;flex-direction:column;gap:8px;width:min(368px,calc(100vw - 32px));box-sizing:border-box;padding:10px 12px 12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);border-radius:12px;box-shadow:var(--bt-dialog-shadow,var(--bt-glass-shadow));color:var(--bt-ink);font:13px/18px var(--bt-font);animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .14s ease-out}
 .bt-annotation[data-leaving]{animation:bt-annotation-out .16s cubic-bezier(.22,1,.36,1) forwards;pointer-events:none}
-.bt-annotation-label{font:500 12px/16px var(--bt-font);color:var(--bt-ink-2)}
-.bt-annotation-quote{margin:0;padding:6px 10px;border-left:2px solid var(--bt-accent);border-radius:6px;background:var(--bt-tag-bg);color:var(--bt-ink-2);font:12px/16px var(--bt-font);white-space:pre-wrap;overflow-wrap:anywhere;max-height:96px;overflow:auto}
-.bt-annotation textarea{display:block;resize:vertical;width:100%;min-height:84px;max-height:180px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;outline:none;background:var(--bt-main);color:var(--bt-ink);font:14px/22px var(--bt-font)}
+.bt-annotation-quote{margin:0;padding:7px 10px;display:flex;align-items:flex-start;gap:6px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 9%,transparent);border:.5px solid color-mix(in srgb,var(--bt-accent) 18%,transparent);color:color-mix(in srgb,var(--bt-accent) 62%,var(--bt-ink));font:12.5px/18px var(--bt-font);max-height:88px;overflow:auto}
+body[data-ds-dark-theme] .bt-annotation-quote{background:color-mix(in srgb,var(--bt-accent) 16%,transparent);border-color:color-mix(in srgb,var(--bt-accent) 26%,transparent);color:color-mix(in srgb,var(--bt-accent) 34%,var(--bt-ink))}
+.bt-annotation-mark{flex:none;font:700 17px/16px Georgia,"Times New Roman",serif;color:var(--bt-accent);margin-top:2px;user-select:none}
+.bt-annotation-quote-text{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.bt-annotation textarea{display:block;resize:vertical;width:100%;min-height:68px;max-height:160px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--bt-line);border-radius:10px;outline:none;background:var(--bt-main);color:var(--bt-ink);font:13.5px/20px var(--bt-font);transition:border-color .12s ease,box-shadow .12s ease}
 .bt-annotation textarea:focus{border-color:var(--bt-accent);box-shadow:0 0 0 2px var(--bt-accent-soft)}
 .bt-annotation textarea::placeholder{color:var(--bt-ink-3)}
-.bt-annotation-actions{display:flex;justify-content:flex-end;gap:8px}
-.bt-annotation-actions button{height:28px;border:1px solid var(--bt-line-2);border-radius:999px;padding:0 12px;background:var(--bt-main);color:var(--bt-ink);font:12px/16px var(--bt-font);cursor:pointer;touch-action:manipulation}
+.bt-annotation-actions{display:flex;justify-content:flex-end;gap:6px}
+.bt-annotation-actions button{height:28px;border:.5px solid var(--bt-line-2);border-radius:999px;padding:0 12px;background:var(--bt-main);color:var(--bt-ink);font:500 12px/16px var(--bt-font);cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,filter .12s ease}
 .bt-annotation-actions button:hover{background:var(--bt-hover)}
+.bt-annotation-actions button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-annotation-actions .bt-annotation-send{background:var(--bt-accent);border-color:var(--bt-accent);color:var(--bt-accent-ink)}
 .bt-annotation-actions .bt-annotation-send:hover{filter:brightness(1.06)}
 .bt-annotation-actions button:disabled{opacity:.55;cursor:default}

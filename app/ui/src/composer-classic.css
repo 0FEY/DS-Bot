@@ -3,6 +3,7 @@
 
 /* Classic two-row composer layout: spacious input on top, calm control strip below. */
 .dsb-classic-chat [data-bt-composer]{display:flex!important;flex-direction:column!important;align-items:stretch!important;gap:4px!important;padding:10px 12px 8px!important;min-height:84px!important}
+.dsb-classic-chat [data-bt-composer] .dsb-quote-rail{order:0;padding:0 2px 4px}
 .dsb-classic-chat [data-bt-composer] .dsb-attach-rail{order:0;padding:0 2px 4px}
 .dsb-classic-chat [data-bt-composer] .dsb-composer-input{order:1;flex:0 0 auto;width:100%;padding:0 4px;box-sizing:border-box}
 .dsb-classic-chat [data-bt-composer] .dsb-composer-input textarea{min-height:30px;padding:2px 0}

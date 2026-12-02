@@ -21,7 +21,7 @@ import { mergeRescuedDraft, readRescuedForChat } from '../../../ds-bot/src/clien
 import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
-import { annotatedMessage } from '../../../ds-bot/src/client/text-annotation.js'
+import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
 import { WidgetDock } from '../../../ds-bot/src/client/widget-cell.js'
 import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
 import { ApprovalDock } from './approval-dock.js'
@@ -275,6 +275,103 @@ function useInput(field, textRef, setText, setCaret, onEdit) {
   }), [field, textRef, setText, setCaret, onEdit])
 }
 
+const draftQuotesByChat = new Map()
+
+function ComposerQuotes({ items, onUpdateNote, onRemove }) {
+  const [expandedId, setExpandedId] = useState(null)
+  const [editingId, setEditingId] = useState(null)
+  const [draftNote, setDraftNote] = useState('')
+  const editInputRef = useRef(null)
+
+  useEffect(() => {
+    if (!editingId) return
+    editInputRef.current?.focus?.()
+    editInputRef.current?.select?.()
+  }, [editingId])
+
+  if (!items || items.length === 0) return null
+
+  const commitEdit = (id) => {
+    onUpdateNote?.(id, draftNote.trim())
+    setEditingId(null)
+  }
+
+  return h('div', { className: 'dsb-quote-rail', role: 'list', 'aria-label': t('Quote') }, items.map((item) => {
+    const preview = quotePreviewText(item.quote, 72)
+    const isExpandable = item.quote.includes('\n') || preview !== item.quote.trim()
+    const expanded = expandedId === item.id
+    const editing = editingId === item.id
+    const hasNote = Boolean(item.note && item.note.trim() !== '')
+    const isRow = hasNote || editing || expanded
+
+    const pill = h('button', {
+      type: 'button',
+      className: 'dsb-quote-pill',
+      title: item.quote,
+      'aria-expanded': isExpandable ? expanded : undefined,
+      onClick: () => {
+        if (isExpandable) setExpandedId(cur => (cur === item.id ? null : item.id))
+      },
+    },
+    h('span', { className: 'dsb-quote-mark', 'aria-hidden': true }, '“'),
+    h('span', { className: 'dsb-quote-excerpt' }, preview))
+
+    const removeBtn = h('button', {
+      type: 'button',
+      className: 'dsb-quote-x',
+      'aria-label': t('Remove'),
+      title: t('Remove'),
+      onClick: () => {
+        if (editingId === item.id) setEditingId(null)
+        if (expandedId === item.id) setExpandedId(null)
+        onRemove(item.id)
+      },
+    }, h(CloseIcon))
+
+    if (!isRow) {
+      return h('div', { key: item.id, className: 'dsb-quote-chip', role: 'listitem' }, pill, removeBtn)
+    }
+
+    return h('div', { key: item.id, className: 'dsb-quote-row', role: 'listitem' },
+      h('div', { className: 'dsb-quote-row-main' },
+        pill,
+        editing
+          ? h('input', {
+            ref: editInputRef,
+            type: 'text',
+            className: 'dsb-quote-note-input',
+            value: draftNote,
+            placeholder: t('Add an annotation…'),
+            'aria-label': t('Annotation'),
+            onChange: event => setDraftNote(event.target.value),
+            onBlur: () => commitEdit(item.id),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
+                event.preventDefault()
+                commitEdit(item.id)
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                setEditingId(null)
+              }
+            },
+          })
+          : hasNote
+            ? h('button', {
+              type: 'button',
+              className: 'dsb-quote-note',
+              title: t('Edit'),
+              onClick: () => {
+                setDraftNote(item.note)
+                setEditingId(item.id)
+              },
+            }, item.note)
+            : null,
+        removeBtn),
+      expanded ? h('blockquote', { className: 'dsb-quote-full' }, item.quote) : null)
+  }))
+}
+
 function ComposerAttachments({ items, onRemove, onRetry, onZoom, onPutBackPaste }) {
   if (!items || items.length === 0) return null
   return h('div', { className: 'dsb-attach-rail' }, items.map((item) => {
@@ -448,6 +545,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const chatKey = chatId ?? sessionId
   const [text, setText] = useState(() => readSavedDraftText(chatId))
   const [caret, setCaret] = useState(0)
+  const [quotes, setQuotes] = useState(() => draftQuotesByChat.get(chatKey) ?? [])
   const [attachments, setAttachments] = useState([])
   const [zoomedAttachment, setZoomedAttachment] = useState(null)
   const [failedSends, setFailedSends] = useState(() => pendingFailedByChat.get(chatKey) ?? [])
@@ -522,26 +620,66 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   rosterRef.current = roster
   const attachmentsRef = useRef(undefined)
   attachmentsRef.current = attachments
+  const quotesRef = useRef(undefined)
+  quotesRef.current = quotes
   const textRef = useRef(text)
   textRef.current = text
   const noteDraftEdit = useCallback(() => { draftEditSeqRef.current += 1 }, [])
   const inputActions = useInput(field, textRef, setText, setCaret, noteDraftEdit)
+  const syncSavedQuotes = useCallback((targetKey, list) => {
+    if (!targetKey) return
+    if (list.length > 0) draftQuotesByChat.set(targetKey, list)
+    else draftQuotesByChat.delete(targetKey)
+  }, [])
+  const removeQuote = useCallback((id) => {
+    draftEditSeqRef.current += 1
+    const next = (quotesRef.current ?? []).filter(item => item.id !== id)
+    quotesRef.current = next
+    syncSavedQuotes(chatKeyRef.current, next)
+    setQuotes(next)
+  }, [syncSavedQuotes])
+  const updateQuoteNote = useCallback((id, note) => {
+    draftEditSeqRef.current += 1
+    const next = (quotesRef.current ?? []).map(item => (item.id === id ? { ...item, note } : item))
+    quotesRef.current = next
+    syncSavedQuotes(chatKeyRef.current, next)
+    setQuotes(next)
+  }, [syncSavedQuotes])
   useEffect(() => {
     if (!insertQuoteRef) return undefined
     insertQuoteRef.current = (raw, annotation = '') => {
-      const quoted = annotatedMessage(String(raw ?? ''), annotation)
-      const existing = textRef.current ?? ''
-      const prefix = existing === '' ? '' : existing.endsWith('\n\n') ? '' : existing.endsWith('\n') ? '\n' : '\n\n'
-      return inputActions.insertText(`${prefix}${quoted}\n\n`, { start: existing.length, end: existing.length })
+      const excerpt = String(raw ?? '').trim()
+      if (excerpt === '') return false
+      const note = String(annotation ?? '').trim()
+      draftEditSeqRef.current += 1
+      seqRef.current += 1
+      const entry = { id: `q-${seqRef.current}`, quote: excerpt, note }
+      const next = [...(quotesRef.current ?? []), entry]
+      quotesRef.current = next
+      syncSavedQuotes(chatKeyRef.current, next)
+      setQuotes(next)
+      const focusComposer = () => {
+        const node = field.current
+        if (!node) return
+        node.focus?.()
+        const pos = (textRef.current ?? '').length
+        node.setSelectionRange?.(pos, pos)
+      }
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusComposer)
+      else focusComposer()
+      return true
     }
     return () => { insertQuoteRef.current = undefined }
-  }, [insertQuoteRef, inputActions])
+  }, [insertQuoteRef, syncSavedQuotes])
   const enterToSend = sendsOnEnter(roster.prefs)
   const runningEnter = runningEnterMode(roster.prefs)
   const rescued = useRescuedDrafts?.(state => readRescuedForChat(state, chatId, sessionId)) ?? ''
 
   useEffect(() => {
     setFailedSends(pendingFailedByChat.get(chatKey) ?? [])
+    const savedQuotes = draftQuotesByChat.get(chatKey) ?? []
+    quotesRef.current = savedQuotes
+    setQuotes(savedQuotes)
     setRetryingFailedId(null)
     setCommandNotice(null)
     setZoomedAttachment(null)
@@ -1244,9 +1382,11 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const isComposing = (event) => isImeComposing(event)
     || composingRef.current
     || (compositionEndAtRef.current > 0 && Date.now() - compositionEndAtRef.current < 50)
-  const canSend = !disabled && (text.trim() !== '' || attachments.length > 0)
+  const canSend = !disabled && (text.trim() !== '' || quotes.length > 0 || attachments.length > 0)
   const submit = async (options = {}) => {
-    const value = text.trim()
+    const rawValue = text.trim()
+    const stagedQuotes = (quotesRef.current ?? []).slice()
+    const value = composeQuotedMessage(stagedQuotes, rawValue)
     const items = attachments.slice()
     if ((value === '' && items.length === 0) || disabled) return
     setError(null)
@@ -1258,8 +1398,8 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     // In Bot & group chats, submitting a bare local slash command (e.g. `/goal`, `/side`,
     // `/scheduled-task`, `/details`, `/shortcuts`) executes its action directly instead of
     // sending the literal slash text to the Bot.
-    if (!isAgentChat && items.length === 0 && /^\/[a-z][a-z0-9_-]*$/i.test(value)) {
-      const bare = value.toLowerCase()
+    if (!isAgentChat && stagedQuotes.length === 0 && items.length === 0 && /^\/[a-z][a-z0-9_-]*$/i.test(rawValue)) {
+      const bare = rawValue.toLowerCase()
       const matched = buildSlashCommands({ roster: rosterRef.current, sessionId: originSessionId, actions })
         .find(cmd => cmd.kind !== 'insert' && cmd.name.toLowerCase() === bare && typeof cmd.run === 'function')
       if (matched) {
@@ -1274,9 +1414,9 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     // In Classic mode, a leading `/cmd` matching a registered DSH host command executes
     // through `session-command-run` (forwarding any staged attachments) rather than sending
     // as an ordinary user message. Ensure commands are loaded even if the user submitted immediately.
-    if (isAgentChat && value.startsWith('/') && typeof actions?.runSessionCommand === 'function') {
+    if (isAgentChat && stagedQuotes.length === 0 && rawValue.startsWith('/') && typeof actions?.runSessionCommand === 'function') {
       if (runningCommandForRef.current === originChatKey) return
-      const match = /^\/([a-z][a-z0-9_-]*)(?=$|\s)/i.exec(value)
+      const match = /^\/([a-z][a-z0-9_-]*)(?=$|\s)/i.exec(rawValue)
       const cmdName = match?.[1]?.toLowerCase()
       if (cmdName) {
         runningCommandForRef.current = originChatKey
@@ -1288,7 +1428,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
             ? classicCommandsRef.current
             : await ensureClassicCommands()
           if (commands.some(cmd => cmd?.name === cmdName)) {
-            const ok = await runClassicCommand(value, items)
+            const ok = await runClassicCommand(rawValue, items)
             if (ok) {
               const untouchedLive = mountedRef.current
                 && chatKeyRef.current === originChatKey
@@ -1323,10 +1463,13 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       }
     }
     textRef.current = ''
+    quotesRef.current = []
     attachmentsRef.current = []
     setText('')
     setCaret(0)
+    setQuotes([])
     setAttachments([])
+    syncSavedQuotes(originChatKey, [])
     const clearedRev = originChatId ? writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] }) : null
     trackInFlightUrls(items, true)
     try {
@@ -1365,11 +1508,12 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
           : item
       ))
       if (!mountedRef.current || !isSameChat) {
-        if (originChatId && draftRevisions.get(originChatId) === clearedRev) {
+        if (originChatId && draftRevisions.get(originChatId) === clearedRev && !(draftQuotesByChat.get(originChatKey)?.length > 0)) {
+          if (stagedQuotes.length > 0) syncSavedQuotes(originChatKey, stagedQuotes)
           writeDraft({
             chatId: originChatId,
             part: originSessionId,
-            text: value,
+            text: rawValue,
             files: items.map(item => ({
               kind: item.isImage ? 'image' : 'file',
               file: item.file,
@@ -1396,7 +1540,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         }
         return
       }
-      const userAlreadyTyping = textRef.current !== '' || (attachmentsRef.current?.length ?? 0) > 0
+      const userAlreadyTyping = textRef.current !== '' || (quotesRef.current?.length ?? 0) > 0 || (attachmentsRef.current?.length ?? 0) > 0
       if (userAlreadyTyping) {
         // User already started typing the next message: keep their active draft untouched
         // and surface the failed message in the recovery shelf with Retry & Restore actions.
@@ -1410,9 +1554,16 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
         return
       }
       setText(() => {
-        textRef.current = value
-        return value
+        textRef.current = rawValue
+        return rawValue
       })
+      if (stagedQuotes.length > 0) {
+        syncSavedQuotes(originChatKey, stagedQuotes)
+        setQuotes(() => {
+          quotesRef.current = stagedQuotes
+          return stagedQuotes
+        })
+      }
       if (restored.length > 0) {
         setAttachments(() => {
           attachmentsRef.current = restored
@@ -1452,6 +1603,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const canEnterSteer = enterToSend
     && !disabled
     && text === ''
+    && quotes.length === 0
     && attachments.length === 0
     && running
     && userQueuedIds.length > 0
@@ -1540,12 +1692,17 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
           return
         }
         if (event.key !== 'Escape') lastEscAt.current = 0
+        if (event.key === 'Backspace' && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey && !isComposing(event) && text === '' && (quotesRef.current?.length ?? 0) > 0) {
+          event.preventDefault()
+          removeQuote(quotesRef.current.at(-1).id)
+          return
+        }
         const plainEnter = event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
         const modEnter = event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
         const submitMode = submitModeForKey({ running, enterToSend, runningEnter, plainEnter, modEnter })
         if (submitMode !== null && !isComposing(event)) {
           // On an empty composer while running with queued user messages, Enter steers them now.
-          if (text.trim() === '' && attachments.length === 0 && running && userQueuedIds.length > 0 && typeof actions?.steerSessionQueue === 'function') {
+          if (text.trim() === '' && (quotesRef.current?.length ?? 0) === 0 && attachments.length === 0 && running && userQueuedIds.length > 0 && typeof actions?.steerSessionQueue === 'function') {
             event.preventDefault()
             if (steeringRef.current) return
             steeringRef.current = true
@@ -1603,7 +1760,7 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
     h('div', {
       className: 'dsb-composer',
       'data-bt-composer': '',
-      'data-multiline': (text.includes('\n') || attachments.length > 0) || undefined,
+      'data-multiline': (text.includes('\n') || quotes.length > 0 || attachments.length > 0) || undefined,
       'data-running': (running && typeof onStop === 'function') || undefined,
       onMouseDown: (event) => {
         if (disabled || event.button !== 0) return
@@ -1617,6 +1774,11 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
       },
     },
     h('input', { ref: fileInput, type: 'file', multiple: true, hidden: true, disabled, tabIndex: -1, onChange: onFilePick }),
+    h(ComposerQuotes, {
+      items: quotes,
+      onUpdateNote: updateQuoteNote,
+      onRemove: removeQuote,
+    }),
     h(ComposerAttachments, {
       items: attachments,
       onRemove: removeAttachment,
