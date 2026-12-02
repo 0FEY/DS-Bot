@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
@@ -433,7 +433,7 @@ export function install(rt) {
         try { childAgent.cancel?.({ kind: 'user' }) } catch {}
       }
     }
-    const parent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const parent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
       const senderId = message?.source?.senderSessionId
       const shouldRemove = scoped
@@ -566,7 +566,7 @@ export function install(rt) {
     if (groupOwner !== undefined) {
       await rt.stopMemberRoomTasks?.(groupOwner.roomId, groupOwner.botId, 'group round stopped')
     }
-    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
     if (agent === undefined) return
     const entry = live.get(sessionId)
     if (entry?.turn !== undefined && entry.info?.exchangeId === exchangeId) {
@@ -598,7 +598,7 @@ export function install(rt) {
       : owned
     const running = scope.filter(id => live.get(id)?.turn !== undefined)
     for (const sid of running) {
-      const agent = await rt.resolveAgent(sid).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return running.length > 0
@@ -614,7 +614,7 @@ export function install(rt) {
     if (!turnRunning && !subRunning) return false
     await stopSubagents(sessionId)
     if (turnRunning) {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return true
@@ -999,6 +999,12 @@ export function install(rt) {
     const keys = Object.keys(failures)
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]
+    }
+    if (failure.code === INPUT_CONTENT_BLOCKED) {
+      const owner = rt.groupOwners.get(id) ?? rt.taskOwners?.get(id) ?? rt.pastOwners?.get(id)
+      const room = rt.roomOf(owner?.roomId)
+      // The group ledger outlives any member's part. The provider did not identify which line it rejected.
+      if (Number.isSafeInteger(room?.seq)) room.memoryReviewBlockedThrough = Math.max(room.memoryReviewBlockedThrough ?? 0, room.seq)
     }
     void rt.save().catch(() => {})
   }
@@ -1495,7 +1501,7 @@ export function install(rt) {
           }
           if (stoppedSubagentParents.has(id) || (childId !== undefined && stoppedSubagents.has(childId))) {
             entry.suppressedSubagent = true
-            void rt.resolveAgent(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
+            void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
             break
           }
           if (source.kind === 'subagent-settled' && childId !== undefined) {
@@ -1700,7 +1706,7 @@ export function install(rt) {
         if (stoppedSubagentParents.has(id)) {
           for (const inserted of event.data?.inserted ?? []) {
             if (inserted?.source?.kind === 'subagent-settled' || stoppedSubagents.has(inserted?.source?.senderSessionId)) {
-              void rt.resolveAgent(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+              void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
             }
           }
         }

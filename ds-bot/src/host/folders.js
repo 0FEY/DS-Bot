@@ -208,9 +208,16 @@ export function install(rt) {
           return 'workspace-write'
         }
       }
-      const agents = await Promise.all(sessions.map(id => rt.resolveAgent(id)))
+      const sessionModes = await Promise.all(sessions.map(async (id) => {
+        if (rt.inspectSession !== undefined) {
+          const inspected = await rt.inspectSession(id, session => policy.resolve({ session }).mode)
+          if (inspected?.ok) return inspected.value
+        }
+        const entry = await rt.resolveAgent(id)
+        return policy.resolve({ session: entry.session }).mode
+      }))
       const modes = places.length === 0 ? [fallback] : [
-        ...agents.map(entry => policy.resolve({ session: entry.session }).mode),
+        ...sessionModes,
         ...places.filter(place => Object.hasOwn(place, 'preset')).map(place => presetMode(place.preset)),
       ]
       if (!modes.includes('workspace-write')) return
