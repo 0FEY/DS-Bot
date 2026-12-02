@@ -325,6 +325,9 @@ export function install(rt) {
     }
     return true
   }
+  const isPrivateBotCardEntry = (cardKey, entry) => cardKey.startsWith('a:')
+    && (rt.isPrivacyApproval?.(cardKey.slice(2)) === true
+      || (typeof entry?.binding === 'string' && entry.binding.startsWith('bot:') && rt.isPrivate?.(entry.binding.slice(4)) === true))
   const runtimeOf = async (id) => {
     let held = runtimes.get(id)
     if (held !== undefined) return held
@@ -341,9 +344,8 @@ export function install(rt) {
     }
     let scrubbedLegacyPrivacy = false
     for (const [cardKey, entries] of Object.entries(cards)) {
-      const legacyPrivacy = cardKey.startsWith('a:') && rt.isPrivacyApproval?.(cardKey.slice(2)) === true
       for (const entry of entries) {
-        if (legacyPrivacy && entry.text !== undefined) {
+        if (isPrivateBotCardEntry(cardKey, entry) && entry.text !== undefined) {
           entry.text = undefined
           scrubbedLegacyPrivacy = true
         }
@@ -430,29 +432,34 @@ export function install(rt) {
   // Sent cards: cardKey → [{ chatKey, messageId, answer? }]. Persisted so a restart
   // does not send a card twice; an `answer` marks it settled from this side.
   const markCard = async (id, cardKey, chatKey, messageId, body) => {
-    inFlightCards.delete(inFlightCardKey(id, cardKey, chatKey))
-    const data = await dataOf(id)
-    const entries = data.cards[cardKey] ?? []
-    const held = entries.find(entry => entry.chatKey === chatKey)
-    const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
-    const safeBody = legacyPrivacy ? undefined : body
-    if (held !== undefined) {
-      held.messageId = messageId ?? held.messageId
-      held.text = legacyPrivacy ? undefined : (safeBody ?? held.text)
-      held.delivered = true
-    } else {
-      entries.push({ chatKey, messageId, text: safeBody, delivered: true })
-    }
-    data.cards[cardKey] = entries
-    scheduleWrite(id)
-    if (held?.code !== undefined) await writeRuntime(id)
-    // If the card was already settled while its platform send was in-flight,
-    // immediately run settledEdits now that `messageId` is recorded so IM does
-    // not keep showing a stale "needs approval" card.
-    const updated = held ?? entries.at(-1)
-    if (updated?.answer !== undefined && updated.edited !== true && updated.messageId !== undefined) {
-      const conn = connections()[id]
-      if (conn !== undefined) await settledEdits(conn)
+    const flightKey = inFlightCardKey(id, cardKey, chatKey)
+    try {
+      const data = await dataOf(id)
+      const entries = data.cards[cardKey] ?? []
+      const held = entries.find(entry => entry.chatKey === chatKey)
+      const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
+      const safeBody = legacyPrivacy ? undefined : body
+      if (held !== undefined) {
+        held.messageId = messageId ?? held.messageId
+        held.text = legacyPrivacy ? undefined : (safeBody ?? held.text)
+        held.delivered = true
+      } else {
+        entries.push({ chatKey, messageId, text: safeBody, delivered: true })
+      }
+      data.cards[cardKey] = entries
+      scheduleWrite(id)
+      if (held?.code !== undefined) await writeRuntime(id)
+      // If the card was already settled while its platform send was in-flight,
+      // immediately run settledEdits now that `messageId` is recorded so IM does
+      // not keep showing a stale "needs approval" card. Keep `inFlightCards` set
+      // until after settledEdits so concurrent `settleGone()` cannot prune first.
+      const updated = held ?? entries.at(-1)
+      if (updated?.answer !== undefined && updated.edited !== true && updated.messageId !== undefined) {
+        const conn = connections()[id]
+        if (conn !== undefined) await settledEdits(conn)
+      }
+    } finally {
+      inFlightCards.delete(flightKey)
     }
   }
   const unmarkCard = async (id, cardKey, chatKey) => {
@@ -2127,11 +2134,12 @@ export function install(rt) {
     const data = runtimes.get(conn.id)?.data
     if (runner?.handle.edit === undefined || data === undefined) return
     for (const [cardKey, entries] of Object.entries(data.cards)) {
-      const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
       for (const entry of entries) {
+        const legacyPrivacy = isPrivateBotCardEntry(cardKey, entry)
         if (legacyPrivacy && entry.text !== undefined) {
-          // Scrub pre-upgrade legacy `a:<privacyId>` text before any edit or save so
-          // private outbound content is never re-transmitted to third-party IM APIs.
+          // Scrub pre-upgrade legacy `a:` text on privacy approvals / Private Bots before any
+          // edit or save so private outbound content (including v0.4.2 cards with no SQLite
+          // wait row) is never re-transmitted to third-party IM APIs.
           entry.text = undefined
           scheduleWrite(conn.id)
         }
@@ -2164,13 +2172,10 @@ export function install(rt) {
             : cardKey.startsWith('s:') ? openSecret.has(cardKey)
               : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
       for (const [cardKey, entries] of Object.entries(data.cards)) {
-        const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
-        if (legacyPrivacy) {
-          for (const entry of entries) {
-            if (entry.text !== undefined) {
-              entry.text = undefined
-              touched = true
-            }
+        for (const entry of entries) {
+          if (isPrivateBotCardEntry(cardKey, entry) && entry.text !== undefined) {
+            entry.text = undefined
+            touched = true
           }
         }
         if (openCard(cardKey)) continue
