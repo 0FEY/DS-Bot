@@ -656,7 +656,7 @@ export function install(rt) {
         wake: false,
       })
       note = recv?.message
-      queuedInDb = true
+      queuedInDb = recv?.archived !== true
     }
 
     if (sessionId) {
@@ -1200,8 +1200,8 @@ export function install(rt) {
   const collectExternalWaitSessions = (coordDb) => {
     const busy = collectBusySessions()
     try {
-      const waitingWorks = coordDb.listWorks({ status: 'waiting', limit: null })
-      for (const work of waitingWorks) {
+      const candidateWorks = coordDb.listWorks({ statuses: ['waiting', 'idle'], limit: null })
+      for (const work of candidateWorks) {
         const sid = work.sessionId
         if (!sid || busy.has(sid)) continue
         if ((rt.runningJobs?.(sid)?.length ?? 0) > 0

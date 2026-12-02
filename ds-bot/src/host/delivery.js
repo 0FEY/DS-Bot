@@ -447,9 +447,6 @@ export function install(rt) {
         })
       }
     } catch (error) {
-      if (enqueued && ledgerMeta !== undefined) {
-        await markLedgerDelivered(ledgerMeta, targetSessionId).catch(() => {})
-      }
       if (error !== null && typeof error === 'object' && error.delivered === undefined) {
         error.delivered = enqueued
       }

@@ -3111,12 +3111,18 @@ export function openCoordinationDb({
           AND w.active_delivery_key IS NULL
           AND (w.meta_json IS NULL OR json_extract(w.meta_json, '$.child') IS NULL)
           AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
+          AND NOT EXISTS (SELECT 1 FROM calls oc WHERE oc.parent_work_id = w.work_id AND oc.status = 'open')
+          AND NOT EXISTS (SELECT 1 FROM works ch WHERE ch.parent_work_id = w.work_id AND ch.status NOT IN ('done', 'failed', 'stopped'))
           AND NOT EXISTS (SELECT 1 FROM waits wt WHERE wt.work_id = w.work_id AND wt.status = 'open')
           AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.work_id = w.work_id AND i.read_at IS NULL AND i.kind <> 'note')
           AND NOT EXISTS (SELECT 1 FROM ready r WHERE r.work_id = w.work_id)
       `).all()
       for (const child of strandedChildren) {
         if (busySessions !== undefined && child.session_id && busySessions.has(child.session_id)) continue
+        const current = stmt.getWork.get(child.work_id)
+        if (!current || current.status !== 'idle') continue
+        const openChildCall = db.prepare("SELECT 1 FROM calls WHERE parent_work_id = ? AND status = 'open' LIMIT 1").get(child.work_id)
+        if (openChildCall !== undefined) continue
         const tag = child.work_ref ? ` #${child.work_ref}` : ''
         const summary = 'Work was stranded idle with no pending input.'
         const settled = settleWork({

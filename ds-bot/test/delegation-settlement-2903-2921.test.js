@@ -1036,7 +1036,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     assert.equal(rt.coordDb.getWork(parent.workId).status, 'queued')
   })
 
-  it('R1 hardening: post-enqueue flush failure records ledger delivered, rejected dispatchNote does not, empty callerMeta.renderedText is ignored, and limit:null returns >200 active works', async () => {
+  it('R1/R2 hardening: flush failure keeps ledger undelivered for crash recovery, archived dispatchNote stays undelivered, empty callerMeta.renderedText is ignored, limit:null uncaps works, and orphan sweep protects active jobs & open child calls', async () => {
     const home = makeHome('r1-hardening')
     const agentMain = makeFakeAgent('sess-main', { status: 'idle' })
     const agentWorker = makeFakeAgent('sess-worker', { status: 'idle' })
@@ -1074,7 +1074,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     rt.resolveAgent = async id => ctx.get('agents').get(id)
     activeEnvs.push({ ctx, rt })
 
-    // 1) Post-enqueue flush throws -> error.delivered === true AND ledger still records delivered (no restart replay duplicate).
+    // 1) Post-enqueue flush throws -> error.delivered === true, yet ledger stays UNDELIVERED until durable flush succeeds (crash recovery replays with same idempotency key).
     const origFlush = ctx.sessions.flush
     ctx.sessions.flush = async () => { throw new Error('disk flush boom') }
     const exFlush = 'ex-flush-fail'
@@ -1083,15 +1083,14 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
       err => err.message === 'disk flush boom' && err.delivered === true,
     )
     ctx.sessions.flush = origFlush
-    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exFlush), true, 'post-enqueue flush failure must still record ledger delivered')
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exFlush), false, 'flush failure before durability must leave ledger undelivered for crash recovery')
 
-    // 2) wake: false with dispatchNote returning { delivered: false, queuedInDb: false } must NOT mark ledger delivered.
-    const origDispatchNote = rt.dispatchNote
-    rt.dispatchNote = async () => ({ delivered: false, queuedInDb: false })
-    const exNoteDrop = 'ex-note-not-queued'
-    await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-worker', text: 'Dropped note', exchangeId: exNoteDrop, role: 'note', wake: false })
-    rt.dispatchNote = origDispatchNote
-    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'unaccepted dispatchNote must not mark ledger delivered')
+    // 2) wake: false on a terminal work with no live agent archives the note (`queuedInDb: false`) -> must NOT mark ledger delivered.
+    const wTerm = rt.coordDb.createWork({ workId: 'w-term-note', botId: 'worker', kind: 'task', sessionId: 'sess-gone' }).work
+    rt.coordDb.settleWork({ workId: wTerm.workId, outcome: 'done', force: true, summary: 'Already done' })
+    const exNoteDrop = 'ex-note-archived-terminal'
+    await rt.deliver({ fromId: 'main', toId: 'worker', sessionId: 'sess-gone', logicalAddress: wTerm.logicalAddress, text: 'Late note', exchangeId: exNoteDrop, role: 'note', wake: false })
+    assert.equal(rt.exchangesOf('main', 'worker').some(e => e.id === exNoteDrop), false, 'archived note on terminal work must not mark ledger delivered')
 
     // 3) closeWork with empty callerMeta.renderedText preserves canonical `[Work #W99 completed ...]` text.
     const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
@@ -1108,5 +1107,28 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
       rt.coordDb.createWork({ workId: `w-many-${i}`, botId: 'worker', kind: 'task', status: 'idle', sessionId: 'sess-many' })
     }
     assert.equal(rt.coordDb.listWorksBySessionId('sess-many', { activeOnly: true, limit: null }).length, 205)
+
+    // 5) Runtime orphan sweep must NOT close an idle work that still has an open child call (even if wait row is missing)
+    //    or an idle work whose session has an active background job.
+    const wMid = rt.coordDb.createWork({ workId: 'w-mid-parent', botId: 'worker', kind: 'task', parentWorkId: fgMain.workId, sessionId: 'sess-mid' }).work
+    rt.coordDb.createCall({ parentWorkId: fgMain.workId, childWorkId: wMid.workId, callerBotId: 'main', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Mid' } })
+    const cMid = rt.coordDb.claimReady({ workId: wMid.workId, owner: 'test' })
+    rt.coordDb.yieldWork({ workId: wMid.workId, claimToken: cMid.claimToken, nextStatus: 'idle', ackThroughSeq: cMid.claimedInboxSeq })
+    const wLeaf = rt.coordDb.createWork({ workId: 'w-leaf-child', botId: 'worker', kind: 'task', parentWorkId: wMid.workId, sessionId: 'sess-leaf' }).work
+    const { wait: leafWait } = rt.coordDb.createCall({ parentWorkId: wMid.workId, childWorkId: wLeaf.workId, callerBotId: 'worker', calleeBotId: 'worker', initialMessage: { bodyPreview: 'Leaf' } })
+    const cLeaf = rt.coordDb.claimReady({ workId: wLeaf.workId, owner: 'test' })
+    rt.coordDb.yieldWork({ workId: wLeaf.workId, claimToken: cLeaf.claimToken, nextStatus: 'idle', ackThroughSeq: cLeaf.claimedInboxSeq })
+    const raw = new DatabaseSync(rt.coordDb.path)
+    try { raw.prepare('DELETE FROM waits WHERE wait_id = ?').run(leafWait.waitId) } finally { raw.close() }
+    // Protect leaf via runningJobs on `sess-leaf` (adapter collects idle works' background jobs too!).
+    rt.runningJobs = sid => (sid === 'sess-leaf' ? [{ id: 'bg-1' }] : [])
+    rt.reconcileScheduler({ reason: 'test_r2_protect', kick: false })
+    assert.equal(rt.coordDb.getWork(wLeaf.workId).status, 'idle', 'idle child with active background job must not be force-stopped')
+    assert.equal(rt.coordDb.getWork(wMid.workId).status, 'idle', 'idle parent with open child call must not be swept before its child')
+    // Once leaf job stops and leaf is swept, wMid receives leaf's result (waking wMid) instead of archiving it!
+    rt.runningJobs = () => []
+    rt.reconcileScheduler({ reason: 'test_r2_sweep_leaf', kick: false })
+    assert.equal(rt.coordDb.getWork(wLeaf.workId).status, 'stopped')
+    assert.equal(rt.coordDb.getWork(wMid.workId).status, 'queued', 'parent stays alive to receive leaf result rather than archiving it')
   })
 })
