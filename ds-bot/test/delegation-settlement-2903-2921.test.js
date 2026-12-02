@@ -1529,8 +1529,8 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
 
 
 describe('PR #2951 concurrency review regressions', () => {
-  function bootFakeChannelHost(tag, sessionId = 'sess-worker') {
-    const home = makeHome(tag)
+  function bootFakeChannelHost(tag, sessionId = 'sess-worker', homeOverride) {
+    const home = homeOverride ?? makeHome(tag)
     const agent = makeFakeAgent(sessionId)
     const ctx = makeFakeCtx(new Map([[sessionId, agent]]))
     ctx.connection ??= { fetch: { register: () => () => {} } }
@@ -1846,6 +1846,37 @@ describe('PR #2951 concurrency review regressions', () => {
     )
     assert.deepEqual(currentDecision, { kind: 'enter', messages: [second] }, 'only the current generation may enter the model')
     assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 0, 'pre-step commit retires the durable continuation')
+
+    const duplicateDecision = await preStep(
+      { agent, step: 1, messages: [second], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [second] }),
+    )
+    assert.deepEqual(duplicateDecision, { kind: 'enter', messages: [] }, 'a duplicate copy of the committed generation never enters the model again')
+  })
+
+  it('restart recovery repumps a continuation that was dequeued but never committed to a model step', async () => {
+    const first = bootFakeChannelHost('continuation-restart-recovery')
+    const { rt, agent, sessionId } = first
+    const work = addCardWork(rt, { workId: 'w-card-restart-recovery', sessionId, cardId: 'card-restart-recovery', callId: 'call-restart-recovery' })
+    rt.state.questions[sessionId] = {
+      id: 'card-restart-recovery',
+      callId: 'call-restart-recovery',
+      question: 'Continue after restart?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-restart-recovery', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, 1)
+    const token = agent.followups[0].msg.source.coordContinuationToken
+    const durableBeforeRestart = rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []
+    assert.equal(durableBeforeRestart.length, 1, 'dequeued but uncommitted continuation remains durable')
+    assert.equal(durableBeforeRestart[0].state, 'enqueued')
+    rt.coordDb.close()
+
+    const restarted = bootFakeChannelHost('continuation-restart-recovery-second', sessionId, first.home)
+    await restarted.rt.scanPendingDirectContinuations()
+    assert.equal(restarted.agent.followups.length, 1, 'fresh process repumps the durable continuation')
+    assert.equal(restarted.agent.followups[0].msg.source.coordContinuationToken, token)
+    assert.equal((restarted.rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1)
   })
 
   it('terminal settlement clears pending direct continuations', async () => {

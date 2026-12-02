@@ -1237,12 +1237,12 @@ test('direct card continuation reconciliation never uses an old delivered waterm
   assert.equal(db.getWork(work.workId).lastDeliveredSeq, second.message.seq)
 
   const key = 'coord-direct:w-card-reconcile:question:card-1:test'
-  const token = 'continuation-token-1'
+  const generation = 'continuation-test-1'
   db.updateWorkMeta(work.workId, meta => ({
     ...(meta ?? {}),
     pendingDirectContinuations: [{
       idempotencyKey: key,
-      continuationToken: token,
+      continuationToken: generation,
       sessionId: 'sess-card-reconcile',
       workId: work.workId,
       content: [{ type: 'text', text: 'card answer' }],
@@ -1255,7 +1255,7 @@ test('direct card continuation reconciliation never uses an old delivered waterm
     owner: 'test',
     sessionId: 'sess-card-reconcile',
     idempotencyKey: key,
-    continuationToken: token,
+    continuationToken: generation,
   })
   assert.equal(claim.claimed, true)
   assert.equal(claim.throughSeq, 0, 'card continuation carries no inbox batch watermark')

@@ -249,6 +249,8 @@ export function install(rt) {
       ...(info?.coordWorkId ? { coordWorkId: info.coordWorkId } : {}),
       ...(Number.isInteger(info?.coordThroughSeq) ? { coordThroughSeq: info.coordThroughSeq } : {}),
       ...(Number.isInteger(info?.coordExactSeq) ? { coordExactSeq: info.coordExactSeq } : {}),
+      ...(typeof info?.coordClaimToken === 'string' && info.coordClaimToken !== '' ? { coordClaimToken: info.coordClaimToken } : {}),
+      ...(typeof info?.coordDeliveryKey === 'string' && info.coordDeliveryKey !== '' ? { coordDeliveryKey: info.coordDeliveryKey } : {}),
       ...(keeps && info.senderRoomId ? { fromRoomId: info.senderRoomId } : {}),
       ...(keeps && info.senderPart ? { fromPart: info.senderPart } : {}),
       note,
@@ -2122,7 +2124,11 @@ export function install(rt) {
             if (typeof info?.coordWorkId === 'string' && info.coordWorkId !== '') {
               try {
                 const work = rt.coordDb?.getWork?.(info.coordWorkId)
-                if (work?.status === 'running') {
+                const claimEvidenceMatches = typeof info.coordClaimToken !== 'string' || info.coordClaimToken === ''
+                  || work?.claimToken === info.coordClaimToken
+                const deliveryEvidenceMatches = typeof info.coordDeliveryKey !== 'string' || info.coordDeliveryKey === ''
+                  || work?.activeDeliveryKey === info.coordDeliveryKey
+                if (work?.status === 'running' && claimEvidenceMatches && deliveryEvidenceMatches) {
                   rt.coordDb?.settleWork?.({
                     workId: info.coordWorkId,
                     outcome: 'failed',

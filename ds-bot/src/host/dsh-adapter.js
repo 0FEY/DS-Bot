@@ -1309,7 +1309,10 @@ export function install(rt) {
           if (activeWorkClaims.get(workId) === item.sessionId) activeWorkClaims.delete(workId)
           return { sent: false, held: true, status: latest?.status }
         }
-        agent.followup(createUserMessage({ content: item.content, source }), { idempotencyKey: item.idempotencyKey })
+        agent.followup(createUserMessage({
+          content: item.content,
+          source: { ...source, coordClaimToken: claim.claimToken, coordDeliveryKey: claim.deliveryKey },
+        }), { idempotencyKey: item.idempotencyKey })
         enqueued = true
         await ctx.sessions?.flush?.(agent.session)
       } catch (error) {
@@ -1400,12 +1403,18 @@ export function install(rt) {
     const active = activeClaims.get(sessionId)
     const work = coordDb.getWork(firstWorkId)
     const firstSource = coordMessages[0].source
+    const pendingMatches = (workRow, src) => (workRow?.meta?.pendingDirectContinuations ?? []).some(item =>
+      item?.idempotencyKey === src.idempotencyKey
+      && (typeof src.coordContinuationToken !== 'string' || src.coordContinuationToken === '' || item?.continuationToken === src.coordContinuationToken)
+    )
+    const firstTokenBound = typeof firstSource.coordContinuationToken === 'string' && firstSource.coordContinuationToken !== ''
     const owns = active !== undefined
       && active.workId === firstWorkId
       && active.deliveryKey === firstSource.idempotencyKey
       && active.continuationToken === firstSource.coordContinuationToken
       && work?.status === 'running'
       && work.claimToken === active.claimToken
+      && (!firstTokenBound || pendingMatches(work, firstSource))
     if (owns) {
       for (const message of coordMessages) {
         dropPendingContinuation(coordDb, message.source.coordWorkId, message.source.idempotencyKey, message.source.coordContinuationToken)
@@ -1415,12 +1424,19 @@ export function install(rt) {
     for (const message of coordMessages) {
       const src = message.source
       const durableBinding = coordDb.getWork(src.coordWorkId)?.meta?.activeDirectContinuation
+      const srcWork = coordDb.getWork(src.coordWorkId)
+      const sameGeneration = (active?.workId === src.coordWorkId
+          && active.deliveryKey === src.idempotencyKey
+          && active.continuationToken === src.coordContinuationToken)
+        || (durableBinding?.idempotencyKey === src.idempotencyKey
+          && durableBinding.continuationToken === src.coordContinuationToken)
+      const duplicateAfterCommit = sameGeneration && srcWork?.status === 'running' && !pendingMatches(srcWork, src)
       const superseded = (active?.workId === src.coordWorkId
           && (active.deliveryKey !== src.idempotencyKey || active.continuationToken !== src.coordContinuationToken))
         || (durableBinding?.idempotencyKey === src.idempotencyKey
           && typeof durableBinding.continuationToken === 'string'
           && durableBinding.continuationToken !== src.coordContinuationToken)
-      if (superseded) {
+      if (superseded || duplicateAfterCommit) {
         dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
       } else {
         preserveDirectContinuationMessage(coordDb, sessionId, message)
@@ -1770,6 +1786,8 @@ export function install(rt) {
           coordWorkId: work.workId,
           coordThroughSeq: throughSeq,
           coordRevision: claimedRevision,
+          coordClaimToken: claimToken,
+          coordDeliveryKey: deliveryKey,
           ...(resolvedWorkField ? { work: resolvedWorkField } : {}),
           ...(resolvedRoomId ? { roomId: resolvedRoomId } : {}),
           ...(resolvedWorkRef ? { workRef: resolvedWorkRef } : {}),

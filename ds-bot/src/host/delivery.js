@@ -322,6 +322,8 @@ export function install(rt) {
     coordWorkId,
     coordThroughSeq,
     coordExactSeq,
+    coordClaimToken,
+    coordDeliveryKey,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -365,6 +367,8 @@ export function install(rt) {
       ...(coordWorkId ? { coordWorkId } : {}),
       ...(Number.isInteger(coordThroughSeq) ? { coordThroughSeq } : {}),
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
+      ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
+      ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
     }
     const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined

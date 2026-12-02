@@ -1956,6 +1956,12 @@ export function openCoordinationDb({
         return { claimed: false, reason: 'continuation_token_mismatch', status: work.status, work: mapWork(work) }
       }
       if (idempotencyKey !== undefined && work.active_delivery_key === idempotencyKey && work.status === 'running' && work.claim_token) {
+        const activeClaimMatches = activeContinuation?.idempotencyKey === idempotencyKey
+          && activeContinuation?.claimToken === work.claim_token
+          && activeContinuation?.continuationToken === continuationToken
+        if (hasTokenBinding && !activeClaimMatches) {
+          return { claimed: false, reason: 'continuation_claim_conflict', status: work.status, work: mapWork(work) }
+        }
         return {
           claimed: true,
           alreadyClaimed: true,
@@ -1995,6 +2001,12 @@ export function openCoordinationDb({
           claimToken,
           sessionId: sessionId ?? work.session_id ?? null,
           claimedAt: ts,
+        },
+        activeDelivery: {
+          idempotencyKey: deliveryKey,
+          throughSeq,
+          exactSeq: null,
+          consumesInbox: false,
         },
       }
       db.prepare(`
@@ -2044,18 +2056,29 @@ export function openCoordinationDb({
         throw new CoordinationError('coordination/claim_mismatch', `Claim token mismatch on work ${workId}`)
       }
       const attempt = (work.delivery_attempt ?? 0) + 1
-      const bound = Math.max(work.last_delivered_seq ?? 0, Math.trunc(throughSeq ?? work.claimed_inbox_seq ?? 0))
+      const deliveryThroughSeq = Math.max(0, Math.trunc(throughSeq ?? work.claimed_inbox_seq ?? 0))
+      const bound = Math.max(work.last_delivered_seq ?? 0, deliveryThroughSeq)
       const deliveryKey = idempotencyKey ?? `coord:${workId}:rev${work.revision}:seq${bound}:a${attempt}`
       const ts = now()
+      const meta = fromJson(work.meta_json) ?? {}
+      const nextMeta = {
+        ...meta,
+        activeDelivery: {
+          idempotencyKey: deliveryKey,
+          throughSeq: deliveryThroughSeq,
+          consumesInbox: deliveryThroughSeq > 0,
+        },
+      }
       db.prepare(`
         UPDATE works
         SET delivery_attempt = ?,
             active_delivery_key = ?,
             last_delivered_seq = MAX(last_delivered_seq, ?),
             session_id = COALESCE(?, session_id),
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
-      `).run(attempt, deliveryKey, bound, toSql(sessionId), ts, workId)
+      `).run(attempt, deliveryKey, bound, toSql(sessionId), toJson(nextMeta), ts, workId)
       return {
         deliveryKey,
         attempt,
@@ -2180,6 +2203,15 @@ export function openCoordinationDb({
           WHERE work_id = ? AND seq <= ? AND read_at IS NULL
         `).run(idempotencyKey, workId, batchThroughSeq)
       }
+      const meta = fromJson(work.meta_json) ?? {}
+      const nextMeta = {
+        ...meta,
+        activeDelivery: {
+          idempotencyKey,
+          throughSeq: batchThroughSeq,
+          consumesInbox: batchThroughSeq > 0,
+        },
+      }
       db.prepare(`
         UPDATE works
         SET status = ?,
@@ -2187,9 +2219,10 @@ export function openCoordinationDb({
             active_delivery_key = ?,
             active_turn = NULL,
             last_delivered_seq = MAX(last_delivered_seq, ?),
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
-      `).run(nextStatus, nextSession, idempotencyKey, batchThroughSeq, ts, workId)
+      `).run(nextStatus, nextSession, idempotencyKey, batchThroughSeq, toJson(nextMeta), ts, workId)
       return mapWork(stmt.getWork.get(workId))
     })
   }
@@ -2271,12 +2304,25 @@ export function openCoordinationDb({
         }
         // A card continuation consumes no inbox rows at all. Never let its completed
         // delivery reuse an older batch watermark: that would ack unread input the card
-        // turn never saw. The legacy watermark fallback is only for scheduler batch
-        // deliveries (`coord:*`) that predate exact inbox-key stamping.
+        // turn never saw. Prefer the durable shape recorded when the delivery started;
+        // explicit reconciliation fields override it, and the key-prefix test is only a
+        // compatibility fallback for scheduler batches that predate exact inbox-key stamping.
+        const meta = fromJson(work.meta_json) ?? {}
+        const activeDelivery = meta.activeDelivery && typeof meta.activeDelivery === 'object' ? meta.activeDelivery : undefined
+        const exactSeq = Number.isInteger(deliveryStatus.exactSeq)
+          ? deliveryStatus.exactSeq
+          : (Number.isInteger(deliveryStatus.coordExactSeq) ? deliveryStatus.coordExactSeq : null)
+        const explicitThroughSeq = Number.isInteger(deliveryStatus.throughSeq)
+          ? Math.max(0, Math.trunc(deliveryStatus.throughSeq))
+          : (Number.isInteger(deliveryStatus.coordThroughSeq) ? Math.max(0, Math.trunc(deliveryStatus.coordThroughSeq)) : null)
         const legacyBatchDelivery = typeof deliveryKey === 'string'
           && deliveryKey.startsWith('coord:')
           && !deliveryKey.startsWith('coord-direct:')
-        if (!legacyBatchDelivery) return work.last_consumed_seq
+        const carriesInboxInput = exactSeq !== null
+          || (explicitThroughSeq !== null
+            ? explicitThroughSeq > 0
+            : (activeDelivery?.idempotencyKey === deliveryKey ? activeDelivery.consumesInbox === true : legacyBatchDelivery))
+        if (!carriesInboxInput) return work.last_consumed_seq
         const bound = Math.max(work.last_consumed_seq, work.last_delivered_seq)
         if (bound > work.last_consumed_seq) {
           stmt.ackInbox.run(ts, workId, bound)
@@ -2736,6 +2782,7 @@ export function openCoordinationDb({
         const cleanedMeta = { ...terminalMeta }
         delete cleanedMeta.pendingDirectContinuations
         delete cleanedMeta.activeDirectContinuation
+        delete cleanedMeta.activeDelivery
         db.prepare('UPDATE works SET meta_json = ? WHERE work_id = ?').run(toJson(cleanedMeta), workId)
       }
       stmt.deleteReady.run(workId)
