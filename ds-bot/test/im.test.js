@@ -5399,6 +5399,41 @@ test('IM dispatch return or task-report coalesced into a non-IM Web/Bot turn nev
   assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [['dm-u1', '纯净的 IM 回报汇总']])
 })
 
+test('memory recall or time context before an IM dispatch return keeps the saved IM origin (#2928)', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats['dm-u1'] = { kind: 'direct', title: 'U1', at: 1 }
+  await s.rt.save()
+  const origin = { connId: one.id, chatKey: 'dm-u1', senderId: 'u1', binding: 'bot:a' }
+  const recall = { kind: 'ds-bot-memory-recall', form: 'snapshot', epoch: 1, ids: ['m1'], sections: [] }
+  const clock = { kind: 'ds-bot-time-context', form: 'snapshot', sections: [] }
+  const reply = replyTo => ({ kind: 'bot', form: 'relay', role: 'reply', replyTo })
+  const turn = async (n, sources, text) => {
+    s.emitEvent('a', 'turn/start', { turn: n })
+    for (const source of sources) s.emitEvent('a', 'user/message', { source, content: [{ type: 'text', text: 'context' }] })
+    s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text } ] } })
+    s.emitEvent('a', 'turn/end', { turn: n, reason: { kind: 'completed' } })
+    await s.flush()
+  }
+  for (const id of ['rep-recall', 'rep-clock', 'rep-after', 'rep-web']) s.rt.rememberImReplyOrigin(id, origin)
+  s.fake.sent.length = 0
+
+  await turn(1, [recall, reply('rep-recall')], 'after recall')
+  await turn(2, [clock, reply('rep-clock')], 'after clock')
+  await turn(3, [reply('rep-after'), recall], 'recall after')
+  assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [
+    ['dm-u1', 'after recall'],
+    ['dm-u1', 'after clock'],
+    ['dm-u1', 'recall after'],
+  ])
+
+  // Context prefixes must not hide a Web turn's non-IM start from a later IM return.
+  s.fake.sent.length = 0
+  await turn(4, [recall, { kind: 'user' }, reply('rep-web')], 'web turn')
+  assert.deepEqual(s.fake.sent, [])
+})
+
 test('group IM dispatch return blocks live late Web work, keeps multi-user IM group alive, and respects member non-IM turns (#1836, #1894)', async (t) => {
   const s = await start()
   t.after(s.stop)
