@@ -122,26 +122,31 @@ export function ClassicPromptTrace({ sessionId, data, active, panelProps }) {
   }, [active, sessionId, choice, beforeSeq, liveCursor, refresh])
 
   const pageTo = seq => { setChoice(null); setBeforeSeq(seq) }
-  const { steps = [], nextBeforeSeq, selected, prompt } = trace?.value ?? {}
-  const matchesSelection = trace?.beforeSeq === beforeSeq && (choice
+  const page = trace?.beforeSeq === beforeSeq ? trace?.value : null
+  const { steps = [], nextBeforeSeq, selected, prompt } = page ?? {}
+  const matchesSelection = page && (choice
     ? selected && stepKey(selected) === stepKey(choice)
     : trace?.choice === null)
   const loading = pending || !matchesSelection
+  const pickedStep = choice ?? (beforeSeq === undefined ? null : selected)
+  const stepOptions = [...steps].reverse()
+  if (pickedStep && !steps.some(step => stepKey(step) === stepKey(pickedStep))) stepOptions.push(pickedStep)
   const labelOf = step => t('Turn {turn} · Step {step}', { turn: step.turn, step: step.step })
   return h('section', { ...panelProps, hidden: !active, tabIndex: 0, className: 'dsb-classic-trace' },
     h('div', { className: 'dsb-classic-trace-inner' },
       h('header', null, h('h2', null, t('Prompt trace')),
         h('p', null, t('Recorded prompt before provider formatting.'))),
       trace ? h('div', { className: 'dsb-classic-trace-controls' },
-        steps.length ? h('label', null, t('Model step'), h('select', {
-          value: choice ? stepKey(choice) : '',
+        stepOptions.length ? h('label', null, t('Model step'), h('select', {
+          value: pickedStep ? stepKey(pickedStep) : '',
           disabled: pending,
           onChange: event => {
-            const step = steps.find(row => stepKey(row) === event.target.value)
-            setChoice(step ? { turn: step.turn, step: step.step } : null)
+            if (event.target.value === '') { pageTo(undefined); return }
+            const step = stepOptions.find(row => stepKey(row) === event.target.value)
+            if (step) setChoice({ turn: step.turn, step: step.step })
           },
-        }, h('option', { value: '' }, selected && !choice && matchesSelection ? labelOf(selected) : t('Latest step')),
-        [...steps].reverse().map(step => h('option', { key: stepKey(step), value: stepKey(step) }, labelOf(step))))) : null,
+        }, h('option', { value: '' }, selected && !pickedStep && matchesSelection ? labelOf(selected) : t('Latest step')),
+        stepOptions.map(step => h('option', { key: stepKey(step), value: stepKey(step) }, labelOf(step))))) : null,
         beforeSeq !== undefined ? h('button', { type: 'button', disabled: pending, onClick: () => pageTo(undefined) }, t('Newest steps')) : null,
         nextBeforeSeq != null ? h('button', { type: 'button', disabled: pending, onClick: () => pageTo(nextBeforeSeq) }, t('Older steps')) : null) : null,
       error ? h('p', { role: 'alert' }, t('Couldn’t load the prompt trace.'), ' ',

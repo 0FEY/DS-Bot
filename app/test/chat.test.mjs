@@ -970,6 +970,7 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
   const clearTimeout = sandbox.clearTimeout
   const cursorTimers = new Set()
   sandbox.setTimeout = (callback, delay) => {
+    if (delay === 500) { queueMicrotask(callback); return 0 }
     if (delay !== 300) return setTimeout(callback, delay)
     cursorTimers.add(callback)
     return callback
@@ -978,6 +979,7 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
   let holdTrace = () => false
   let finishTraceReload
   let traceSignal
+  let newestTurn = 2
   sandbox.__testCall = async (endpoint, payload, signal) => {
     calls.push([endpoint, plain(payload)])
     if (endpoint === 'session-subagents') return { sessionId: 'agent-s1', descendants: [
@@ -986,8 +988,10 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
       { id: 'external', parentId: 'agent-s1', depth: 1, external: true, transcriptAvailable: false },
     ] }
     if (endpoint === 'session-trace') {
-      const steps = [{ turn: 1, step: 1 }, { turn: 2, step: 1 }]
-      const selected = steps.find(step => step.turn === (payload.turn ?? (payload.beforeSeq ? 1 : 2)))
+      const last = payload.beforeSeq ? 1 : newestTurn
+      const first = Math.max(1, last - 199)
+      const steps = Array.from({ length: last - first + 1 }, (_, i) => ({ turn: first + i, step: 1 }))
+      const selected = { turn: payload.turn ?? last, step: 1 }
       const result = { sessionId: 'agent-s1', steps, nextBeforeSeq: payload.beforeSeq ? null : 16, selected,
         prompt: { header: { model: `turn-${selected.turn}` }, omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
       if (holdTrace(payload)) return new Promise(resolve => {
@@ -1102,23 +1106,27 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     const stepSelector = () => all(tracePanel(), n => n.type === 'select')[0]
     const loadingTrace = () => all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length
     const hasModel = model => all(tracePanel(), n => n.type === 'pre' && n.props.children[0] === JSON.stringify({ model }, null, 2)).length
+    const chooseStep = value => stepSelector().props.onChange({ target: { value } })
+    const updateTranscript = async cursor => {
+      sse.get('agent-s1').push('frame', {
+        type: 'snapshot', header: { id: 'agent-s1', cwd: '/tmp/project-alpha' },
+        records: [], cursor, hasMore: false, activeAttempt: null,
+      })
+      await tick()
+      await tick()
+      view.render()
+      view.render()
+      for (const callback of cursorTimers) callback()
+      cursorTimers.clear()
+      view.render()
+      tree = view.render()
+    }
     stepSelector().props.onChange({ target: { value: '2:1' } })
     view.render()
     await tick()
     tree = view.render()
     holdTrace = payload => payload.turn === 2
-    sse.get('agent-s1').push('frame', {
-      type: 'snapshot', header: { id: 'agent-s1', cwd: '/tmp/project-alpha' },
-      records: [], cursor: 2, hasMore: false, activeAttempt: null,
-    })
-    await tick()
-    await tick()
-    view.render()
-    view.render()
-    for (const callback of cursorTimers) callback()
-    cursorTimers.clear()
-    view.render()
-    tree = view.render()
+    await updateTranscript(2)
     assert.equal(typeof finishTraceReload, 'function', 'a transcript update reloads the selected step')
     assert.ok(all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length)
     assert.ok(all(tracePanel(), n => n.type === 'summary' && n.props.children[0] === 'Request configuration').length,
@@ -1150,23 +1158,84 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.equal(hasModel('turn-2'), 0, 'an aborted response cannot overwrite the selected step')
     assert.equal(hasModel('turn-1'), 1)
 
+    newestTurn = 200
+    holdTrace = () => false
+    await updateTranscript(200)
+    await tick()
+    tree = view.render()
+    assert.equal(all(stepSelector(), n => n.type === 'option').length, 201)
+    newestTurn = 201
+    holdTrace = () => true
+    const disconnected = sse.get('agent-s1')
+    disconnected.close()
+    await tick()
+    assert.notEqual(sse.get('agent-s1'), disconnected)
+    await updateTranscript(201)
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 1, 'the same explicit selection remains visible during a reload')
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    const option = value => all(stepSelector(), n => n.type === 'option' && n.props.value === value)
+    assert.equal(stepSelector().props.value, '1:1')
+    assert.equal(option('1:1').length, 1)
+    assert.equal(option('1:1')[0].props.children[0], 'Turn 1 · Step 1')
+    assert.equal(option('201:1').length, 1)
+    assert.equal(option('')[0].props.children[0], 'Latest step')
+    assert.equal(hasModel('turn-1'), 1)
+    chooseStep('')
+    tree = view.render()
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 0)
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-201'), 1)
+
     all(tree, n => n.type === 'button' && n.props.children[0] === 'Older steps')[0].props.onClick()
     tree = view.render()
     assert.equal(loadingTrace(), 1)
-    assert.equal(hasModel('turn-1'), 0, 'changing pages also hides the previous prompt')
+    assert.equal(hasModel('turn-201'), 0, 'changing pages also hides the previous prompt')
     finishTraceReload()
     await tick()
     assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1', beforeSeq: 16 }])
     tree = view.render()
+    assert.equal(stepSelector().props.value, '1:1', 'the historical page identifies its step, not global latest')
+    assert.equal(hasModel('turn-1'), 1)
+    const traceRequestCount = () => calls.filter(([endpoint]) => endpoint === 'session-trace').length
+    const olderCount = traceRequestCount()
+    newestTurn = 202
+    await updateTranscript(202)
+    assert.equal(traceRequestCount(), olderCount, 'a newer snapshot does not refresh a fixed historical page')
+    assert.equal(hasModel('turn-1'), 1)
+    chooseStep('')
+    tree = view.render()
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 0)
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
+    const rootSignal = traceSignal
+    const finishRoot = finishTraceReload
     assert.equal(all(tree, n => n.type === 'option' && n.props.value === 'external')[0].props.disabled, true)
     const bar = all(tree, n => n.props.className === 'dsb-classic-session-bar')[0]
     all(bar, n => n.type === 'select')[0].props.onChange({ target: { value: 'nested' } })
     tree = view.render()
+    assert.equal(tracePanel().props.hidden, true)
+    assert.equal(rootSignal.aborted, true, 'opening a child cancels the visible root trace read')
     const follow = new URL(sse.get('nested').url, 'http://localhost').searchParams
     assert.equal(follow.get('parent'), 'child')
     assert.equal(follow.get('mode'), 'one-shot')
     assert.equal(follow.has('stats'), false)
     assert.equal(all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats').length, 0)
+    finishRoot()
+    await tick()
+    selectTab('Prompt trace')
+    tree = view.render()
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-202'), 1)
   } finally {
     view.unmount()
     delete sandbox.ResizeObserver
