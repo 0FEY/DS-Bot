@@ -316,6 +316,7 @@ export function install(rt) {
     }
     return removed
   }
+  let writingPreviousPlaintext
   const rebuildRedactor = () => {
     pruneExpiredEphemeral()
     const entries = []
@@ -327,6 +328,7 @@ export function install(rt) {
         entries.push({ name: secret.name, value })
       }
     }
+    if (writingPreviousPlaintext !== undefined) entries.push(writingPreviousPlaintext)
     for (const [value, name] of retiredExternalRedactions.entries()) {
       if (typeof value === 'string' && value.length >= MIN_VALUE) {
         entries.push({ name, value })
@@ -996,8 +998,11 @@ export function install(rt) {
   }
 
   async function commit(name, previous, request, onPersisted) {
-    rebuildRedactor()
+    if (typeof previous?.value === 'string' && previous.value.length >= MIN_VALUE) {
+      writingPreviousPlaintext = { name, value: previous.value }
+    }
     try {
+      rebuildRedactor()
       await persist()
     } catch (error) {
       const attempted = secrets.get(name)
@@ -1005,10 +1010,11 @@ export function install(rt) {
       else if (attempted?.value !== previous?.value) trackEphemeralPlaintext(attempted?.value, name)
       if (previous === undefined) secrets.delete(name)
       else secrets.set(name, previous)
-      changed()
       throw error
+    } finally {
+      writingPreviousPlaintext = undefined
+      changed()
     }
-    changed()
     const notes = []
     if (request?.status === 'pending') onPersisted(notes)
     reconcile(name, notes, request)

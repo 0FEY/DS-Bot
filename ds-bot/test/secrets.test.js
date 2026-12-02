@@ -19,7 +19,7 @@ import { fakeContext } from './fake-ctx.js'
 // Test values are random on every run, so a leak can only come from this run.
 const fresh = () => `t-${randomBytes(12).toString('hex')}`
 
-function pauseVaultWrite(t, home) {
+function pauseVaultWrite(t, home, { fail = false } = {}) {
   const writeFile = fsPromises.writeFile
   const started = Promise.withResolvers()
   const resume = Promise.withResolvers()
@@ -27,6 +27,7 @@ function pauseVaultWrite(t, home) {
     if (String(path).startsWith(join(home, 'secrets.json.'))) {
       started.resolve()
       await resume.promise
+      if (fail) throw new Error('Mock vault write failure')
     }
     return writeFile(path, ...args)
   })
@@ -669,6 +670,41 @@ test('replacement values exposed to the shell are redacted while the vault write
     await save
   }
   assert.equal((await save).ok, true)
+})
+
+for (const { endpoint, duplicate, fail } of [
+  { endpoint: 'secret-set' },
+  { endpoint: 'secret-delete' },
+  { endpoint: 'secret-delete', duplicate: true },
+  { endpoint: 'secret-set', fail: true },
+]) test(`${endpoint} masks the previous value until persistence${duplicate ? ' and while another key saves it' : fail ? ' and after a failed write' : ''}`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'DEMO_TOKEN'
+  const initial = fresh()
+  const replacement = fresh()
+  assert.equal((await bench.call('secret-set', { name, value: initial })).ok, true)
+  if (duplicate) assert.equal((await bench.call('secret-set', { name: 'OTHER_TOKEN', value: initial })).ok, true)
+  const previous = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
+  assert.ok(previous === initial)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const redactOutput = async value => (await execute({}, async () => ({ isError: false, value: { stdout: value } }))).value.stdout
+  const blocked = pauseVaultWrite(t, bench.home, { fail })
+  const save = bench.call(endpoint, { name, value: replacement })
+  await blocked.started
+  try {
+    assert.ok((await redactOutput(previous)) !== previous)
+    if (fail) {
+      const exposed = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
+      assert.ok((await redactOutput(exposed)) !== exposed)
+    }
+  } finally {
+    blocked.resume()
+    await save
+  }
+  assert.equal((await save).ok, !fail)
+  assert.equal((await redactOutput(previous)) !== previous, Boolean(duplicate || fail))
+  if (fail) assert.ok((await redactOutput(replacement)) !== replacement)
 })
 
 test('tool results and model requests lose the values', async (t) => {
