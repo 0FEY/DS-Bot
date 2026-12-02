@@ -850,14 +850,13 @@ test('startup resend logged on successor before handOnHeld does not duplicate th
 })
 
 test('retrying a failed forward flush deduplicates admitted transferId while keeping separate follow-up delegations intact', async (t) => {
-  let failForwardFlush = false
+  // s1's flush stays down until the test restores it: the startup pass and the retry timer
+  // may call heldBack() alongside the test on a slow runner, and must not get past it.
+  let s1FlushDown = false
   const host = makeSwitchFixture({
     fail: {
       onFlush: (session) => {
-        if (failForwardFlush && session.id === 's1') {
-          failForwardFlush = false
-          throw new Error('transient forward flush failure')
-        }
+        if (s1FlushDown && session.id === 's1') throw new Error('transient forward flush failure')
       },
     },
   })
@@ -884,7 +883,7 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   host.rt.state.switching = { b: { botId: 'b' } }
   await host.rt.save()
 
-  failForwardFlush = true
+  s1FlushDown = true
   await host.rt.heldBack()
   const s1Agent = host.agentOf('s1')
   assert.equal(s1Agent.inbox.nextTurn.length, 1, 's1 received forwarded copy before flush failed')
@@ -902,6 +901,7 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   ]
   const followupsBefore = s1Agent.calls.filter(([kind]) => kind === 'followup').length
 
+  s1FlushDown = false
   await host.rt.heldBack()
 
   assert.equal(s1Agent.calls.filter(([kind]) => kind === 'followup').length, followupsBefore, 'heldBack retry must not re-queue already-admitted invoice A')
