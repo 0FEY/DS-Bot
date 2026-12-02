@@ -104,7 +104,7 @@ export function install(rt) {
           if ((request?.status !== 'pending' && request?.answerPending !== true) || request.id === undefined || request.id === '') continue
           const sessionId = sessionOf(botId, request)
           if (sessionId !== undefined && archived(sessionId)) continue
-          each(botId, request)
+          each(botId, request, sessionId)
         }
       }
     }
@@ -112,11 +112,11 @@ export function install(rt) {
       const owner = ownerOf(request.sessionId)
       return [{ ...owner, botId, sessionId: request.sessionId }, task(owner)]
     }
-    pending(state.secretRequests, (botId, request) => {
-      if (request.roomId !== undefined && rt.groupSecretSession(botId, request) === undefined) return
+    pending(state.secretRequests, (botId, request, sessionId) => {
+      if (request.roomId !== undefined && sessionId === undefined) return
       const [place, extra] = request.roomId === undefined ? requestPlace(botId, request) : [{ botId }, {}]
       add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'fill' ? 'fill' : 'allow', ...extra })
-    }, (botId, request) => request.roomId === undefined ? request.sessionId : rt.groupSecretSession(botId, request))
+    }, (botId, request) => request.roomId === undefined ? request.sessionId : rt.actionableGroupSecretSession(botId, request))
     pending(state.connectorRequests, (botId, request) => {
       const [place, extra] = requestPlace(botId, request)
       add('connector', request.id, request.askedAt, place, { text: clip(request.name || request.connectorId), connectorId: String(request.connectorId ?? ''), ...extra })

@@ -524,6 +524,25 @@ test('the Inbox hides a legacy private group request whose Session no longer exi
   assert.equal((await bench.call('secret-cancel', { requestId: 'stale-request' })).ok, false)
 })
 
+test('stopping delegated group work silently closes its private request', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({
+    botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2', meta: { kind: 'room_call' },
+  }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  assert.equal((await bench.call('stop-room-work', { roomId: 'r1' })).ok, true)
+  const team = await bench.view()
+  assert.equal(db.getWork(work.workId).status, 'stopped')
+  assert.equal(team.inbox.items.some(item => item.ref === request.id), false)
+  assert.equal(team.secretRequests.b2[0].status, 'canceled')
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 0)
+  assert.deepEqual(bench.delivered, [])
+})
+
 test('a private request survives a group member part switch and resumes the same work', async (t) => {
   const bench = start()
   t.after(bench.stop)

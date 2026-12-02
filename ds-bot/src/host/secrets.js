@@ -226,9 +226,13 @@ export function install(rt) {
   const { ctx, home, state } = rt
   const path = join(home, 'secrets.json')
   const writableCoordDb = () => (rt.coordDb && !rt.coordDb.readonly && !rt.coordDb.isClosed?.() ? rt.coordDb : null)
-  const existingWritableCoordDb = () => {
+  const existingReadableCoordDb = () => {
     const db = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    return db && !db.readonly && !db.isClosed?.() ? db : null
+    return db && !db.isClosed?.() ? db : null
+  }
+  const existingWritableCoordDb = () => {
+    const db = existingReadableCoordDb()
+    return db?.readonly ? null : db
   }
 
   // How the file holds the values. `plaintext` is the default and the format older
@@ -945,6 +949,33 @@ export function install(rt) {
     }
   }
 
+  function actionableGroupSecretSession(botId, request) {
+    const sessionId = groupSecretSession(botId, request)
+    if (sessionId === undefined) return undefined
+    const db = existingReadableCoordDb()
+    const wait = groupAnswerWait(db, request)
+    if (wait !== undefined) {
+      const work = db.getWork(wait.workId)
+      if (!work || TERMINAL_WORK_STATUSES.has(work.status)
+        || (wait.status !== 'open' && request.answerPending !== true)) return undefined
+    }
+    return sessionId
+  }
+
+  function cancelStoppedGroupSecretRequests(roomId, botId) {
+    const db = existingWritableCoordDb()
+    if (!db) return
+    for (const request of rt.own(state.secretRequests, botId) ?? []) {
+      if (request.roomId !== roomId || (request.status !== 'pending' && request.answerPending !== true)) continue
+      const wait = groupAnswerWait(db, request)
+      if (wait === undefined || db.getWork(wait.workId)?.status !== 'stopped') continue
+      settle(botId, request, 'canceled')
+      request.answerDelivered = true
+      delete request.answerPending
+      cancelCoordSecretWait(request.id, 'group_work_stopped')
+    }
+  }
+
   // After any change to `name`, every pending card for it either resolves (its Bot can
   // use the key now) or shows the form that still applies.
   function reconcile(name, notes, except) {
@@ -1009,15 +1040,8 @@ export function install(rt) {
     const found = findRequest(String(id ?? ''))
     if (found === undefined) throw new Error('This request is gone')
     if (found.request.status !== 'pending') throw new Error('This request was already answered')
-    if (found.request.roomId !== undefined) {
-      const { botId, request } = found
-      const db = existingWritableCoordDb()
-      const wait = db?.listWaits({ kind: 'secret', targetId: `secret:${request.id}`, limit: 1 })[0]
-      const work = wait === undefined ? undefined : db.getWork(wait.workId)
-      if (groupSecretSession(botId, request) === undefined
-        || (wait !== undefined && (wait.status !== 'open' || !work || TERMINAL_WORK_STATUSES.has(work.status)))) {
-        throw new Error('The group work for this request is gone')
-      }
+    if (found.request.roomId !== undefined && actionableGroupSecretSession(found.botId, found.request) === undefined) {
+      throw new Error('The group work for this request is gone')
     }
     return found
   }
@@ -1836,6 +1860,8 @@ export function install(rt) {
     secretEnvForSession: sessionId => resolveEnv(() => botForSecretSession(sessionId)),
     secretEndpoint,
     groupSecretSession,
+    actionableGroupSecretSession,
+    cancelStoppedGroupSecretRequests,
     recoverGroupSecretAnswers,
     cancelGroupSecretRequests,
     forgetBotSecrets,

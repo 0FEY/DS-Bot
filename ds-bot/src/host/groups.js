@@ -2269,6 +2269,7 @@ export function install(rt) {
       ...(error !== undefined ? { error } : {}),
     })
     if (res.alreadyTerminal) return { wokenCount: 0, usedFirstPost: false }
+    if (outcome === 'stopped') rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId)
     if (!disposed && rt.roomOf(room.id) === room && !signal?.aborted && !round?.abort?.signal.aborted) {
       for (const asker of res.wokenAskers ?? []) await wakeRoomClarification(asker, 'answer')
     }
@@ -5734,6 +5735,7 @@ export function install(rt) {
           handle.stopWork(work.workId, { reason: 'Stopped in group' })
         }
       }
+      rt.cancelStoppedGroupSecretRequests?.(room.id, botId)
       say(room, { who: member.name, botId: member.id, kind: 'stopped', text: '' })
       await rt.save()
     }
@@ -5836,6 +5838,7 @@ export function install(rt) {
     if (handle !== null) {
       for (const work of listActiveRoomWorks(room.id)) {
         handle.stopWork(work.workId, { reason: 'Stopped by the user' })
+        rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId)
       }
       resetRoomChainProgress(room)
     }
