@@ -413,6 +413,23 @@ function stripHtmlBlock(source, tag) {
   }
   return out
 }
+
+function stripHtmlTags(source) {
+  const parts = []
+  let pos = 0
+  while (pos < source.length) {
+    const start = source.indexOf('<', pos)
+    if (start === -1) break
+    const end = source.indexOf('>', start + 1)
+    if (end === -1) break
+    parts.push(source.slice(pos, start))
+    if (end === start + 1) parts.push('<>')
+    pos = end + 1
+  }
+  parts.push(source.slice(pos))
+  return parts.join('')
+}
+
 const decodeHtmlEntities = (text) => text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (full, hex, dec, name) => {
   if (hex !== undefined) {
     const n = parseInt(hex, 16)
@@ -424,16 +441,17 @@ const decodeHtmlEntities = (text) => text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-
   }
   return HTML_ENTITIES[name.toLowerCase()] ?? full
 })
-const htmlToText = (html) => decodeHtmlEntities(
-  stripHtmlBlock(stripHtmlBlock(String(html ?? ''), 'style'), 'script')
+function htmlToText(html) {
+  const body = stripHtmlBlock(stripHtmlBlock(String(html ?? ''), 'style'), 'script')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:td|th)\s*>/gi, '\t')
     .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
-    .replace(/<[^>]+>/g, ''),
-)
-  .replace(/[ \t]+\n/g, '\n')
-  .replace(/\n{3,}/g, '\n\n')
-  .trim()
+  return decodeHtmlEntities(stripHtmlTags(body))
+    // Consume each whitespace run even when no newline follows it.
+    .replace(/[ \t]+(\n)?/g, (run, newline) => newline ?? run)
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
 
 const messageText = (text, html) => text.trim() === '' && html ? htmlToText(html) : text
 
