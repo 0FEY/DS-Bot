@@ -1050,9 +1050,7 @@ export function install(rt) {
     return sec
   })
 
-  const reorderSections = ids => withSidebarLock(async () => {
-    if (!Array.isArray(ids)) throw new Error('Section order must be an array of section ids')
-    const list = (state.sections ??= [])
+  const orderSectionList = (list, ids) => {
     const byId = new Map(list.map(sec => [sec.id, sec]))
     const next = []
     for (const id of ids) {
@@ -1063,12 +1061,21 @@ export function install(rt) {
       }
     }
     for (const sec of byId.values()) next.push(sec)
-    const prev = state.sections
-    const apply = () => { state.sections = next }
+    return next
+  }
+
+  const reorderSections = ids => withSidebarLock(async () => {
+    if (!Array.isArray(ids)) throw new Error('Section order must be an array of section ids')
     await rt.save({
       required: true,
-      stage: () => { apply(); return () => { state.sections = prev } },
-      commit: apply,
+      stage: () => {
+        const prev = (state.sections ??= [])
+        state.sections = orderSectionList(prev, ids)
+        return () => { state.sections = prev }
+      },
+      commit: () => {
+        state.sections = orderSectionList(state.sections ?? [], ids)
+      },
     })
     return state.sections
   })
@@ -1076,6 +1083,17 @@ export function install(rt) {
   const reorderPinned = input => withSidebarLock(async () => {
     const req = Array.isArray(input) ? { ids: input } : (input && typeof input === 'object' ? input : null)
     if (!req) throw new Error('Pinned order request must specify moveId/targetId/position or ids')
+    const isMove = req.moveId !== undefined || req.targetId !== undefined || req.position !== undefined
+    if (isMove) {
+      if (typeof req.moveId !== 'string' || req.moveId === '' || typeof req.targetId !== 'string' || req.targetId === '') {
+        throw new Error('Pinned move requires moveId and targetId')
+      }
+      if (req.position !== 'before' && req.position !== 'after') {
+        throw new Error('Pinned move position must be "before" or "after"')
+      }
+    } else if (!Array.isArray(req.ids)) {
+      throw new Error('Pinned order must specify moveId/targetId/position or an ids array')
+    }
     let expectedSec
     if (req.sectionId !== undefined) {
       if (req.sectionId === null || req.sectionId === '') expectedSec = null
@@ -1101,86 +1119,95 @@ export function install(rt) {
       .filter(entry => entry.id !== state.mainBotIds[0] && entry.pinned === true && (entry.sectionId ?? null) === secId)
       .sort((a, b) => comparePinOrder(a.pinOrder, b.pinOrder) || compareBaseOrder(a.id, b.id) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
 
-    let targetSec
-    let ordered
-    let movingEntry = null
-
-    if (req.moveId !== undefined || req.targetId !== undefined || req.position !== undefined) {
-      if (typeof req.moveId !== 'string' || req.moveId === '' || typeof req.targetId !== 'string' || req.targetId === '') {
-        throw new Error('Pinned move requires moveId and targetId')
+    // Recompute against live state inside stage and commit so concurrent updateBot/updateRoom
+    // section moves never have their new sectionId or pinOrder overwritten with stale values.
+    const computePlan = (expectedMoverSec) => {
+      let targetSec
+      let ordered
+      let movingEntry = null
+      if (isMove) {
+        const mover = entryOf(req.moveId)
+        const anchor = entryOf(req.targetId)
+        if (mover === undefined || mover.pinned !== true || anchor === undefined || anchor.pinned !== true) return null
+        if (expectedMoverSec !== undefined && (mover.sectionId ?? null) !== expectedMoverSec) return null
+        targetSec = anchor.sectionId ?? null
+        if (expectedSec !== undefined && targetSec !== expectedSec) return null
+        const live = pinnedIn(targetSec)
+        const nextIds = reorderIdList(live.map(entry => entry.id), mover.id, anchor.id, req.position)
+        if (!nextIds) return { ordered: live, targetSec, movingEntry: null, noop: true }
+        const byId = new Map(live.map(entry => [entry.id, entry]))
+        byId.set(mover.id, mover)
+        ordered = nextIds.map(id => byId.get(id)).filter(Boolean)
+        movingEntry = mover
+      } else {
+        targetSec = expectedSec ?? null
+        const live = pinnedIn(targetSec)
+        const byId = new Map(live.map(entry => [entry.id, entry]))
+        const seen = new Set()
+        ordered = []
+        for (const id of req.ids) {
+          if (typeof id !== 'string' || seen.has(id)) continue
+          const entry = byId.get(id)
+          if (entry === undefined) continue
+          seen.add(id)
+          ordered.push(entry)
+        }
+        for (const entry of live) {
+          if (!seen.has(entry.id)) ordered.push(entry)
+        }
       }
-      if (req.position !== 'before' && req.position !== 'after') {
-        throw new Error('Pinned move position must be "before" or "after"')
-      }
-      const mover = entryOf(req.moveId)
-      const anchor = entryOf(req.targetId)
-      // A concurrent unpin, deletion, or section move of the anchor makes this drag stale;
-      // leave live state intact rather than pulling another conversation across sections.
-      if (mover === undefined || mover.pinned !== true || anchor === undefined || anchor.pinned !== true) return []
-      targetSec = anchor.sectionId ?? null
-      if (expectedSec !== undefined && targetSec !== expectedSec) return []
-      const live = pinnedIn(targetSec)
-      const nextIds = reorderIdList(live.map(entry => entry.id), mover.id, anchor.id, req.position)
-      if (!nextIds) return live
-      const byId = new Map(live.map(entry => [entry.id, entry]))
-      byId.set(mover.id, mover)
-      ordered = nextIds.map(id => byId.get(id)).filter(Boolean)
-      movingEntry = mover
-    } else if (Array.isArray(req.ids)) {
-      // Explicit ids mode only reorders entries already belonging to targetSec;
-      // it never reassigns another entry's sectionId so stale lists cannot undo concurrent moves.
-      targetSec = expectedSec ?? null
-      const live = pinnedIn(targetSec)
-      const byId = new Map(live.map(entry => [entry.id, entry]))
-      const seen = new Set()
-      ordered = []
-      for (const id of req.ids) {
-        if (typeof id !== 'string' || seen.has(id)) continue
-        const entry = byId.get(id)
-        if (entry === undefined) continue
-        seen.add(id)
-        ordered.push(entry)
-      }
-      for (const entry of live) {
-        if (!seen.has(entry.id)) ordered.push(entry)
-      }
-    } else {
-      throw new Error('Pinned order must specify moveId/targetId/position or an ids array')
+      return { ordered, targetSec, movingEntry, noop: false }
     }
 
-    const plan = ordered.map((entry, index) => ({
-      entry,
-      moveSection: entry === movingEntry,
-      prevSectionId: entry.sectionId,
-      prevPinOrder: entry.pinOrder,
-      nextSectionId: targetSec === null ? undefined : targetSec,
-      nextPinOrder: index,
-    }))
-    const apply = () => {
-      for (const step of plan) {
+    const initial = computePlan()
+    if (!initial) return []
+    if (initial.noop) return initial.ordered
+    const stagedMoverSec = initial.movingEntry ? (initial.movingEntry.sectionId ?? null) : undefined
+
+    const applyPlan = (plan) => {
+      if (!plan || plan.noop) return () => {}
+      const snapshots = plan.ordered.map((entry, index) => ({
+        entry,
+        moveSection: entry === plan.movingEntry,
+        prevSectionId: entry.sectionId,
+        prevPinOrder: entry.pinOrder,
+        nextSectionId: plan.targetSec === null ? undefined : plan.targetSec,
+        nextPinOrder: index,
+      }))
+      for (const step of snapshots) {
         if (step.moveSection) {
           if (step.nextSectionId === undefined) delete step.entry.sectionId
           else step.entry.sectionId = step.nextSectionId
         }
         step.entry.pinOrder = step.nextPinOrder
       }
-    }
-    const revert = () => {
-      for (const step of plan) {
-        if (step.moveSection) {
-          if (step.prevSectionId === undefined) delete step.entry.sectionId
-          else step.entry.sectionId = step.prevSectionId
+      return () => {
+        for (const step of snapshots) {
+          if (step.moveSection) {
+            if (step.prevSectionId === undefined) delete step.entry.sectionId
+            else step.entry.sectionId = step.prevSectionId
+          }
+          if (step.prevPinOrder === undefined) delete step.entry.pinOrder
+          else step.entry.pinOrder = step.prevPinOrder
         }
-        if (step.prevPinOrder === undefined) delete step.entry.pinOrder
-        else step.entry.pinOrder = step.prevPinOrder
       }
     }
+
+    let finalOrdered = initial.ordered
     await rt.save({
       required: true,
-      stage: () => { apply(); return revert },
-      commit: apply,
+      stage: () => applyPlan(computePlan(stagedMoverSec)),
+      commit: () => {
+        const livePlan = computePlan(stagedMoverSec)
+        if (livePlan) {
+          applyPlan(livePlan)
+          finalOrdered = livePlan.ordered
+        } else {
+          finalOrdered = []
+        }
+      },
     })
-    return ordered
+    return finalOrdered
   })
 
   const deleteSection = id => withSidebarLock(async () => {

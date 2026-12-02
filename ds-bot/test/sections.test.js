@@ -684,4 +684,37 @@ test('concurrent pin-order/set-flags and section-order/section-delete never reve
   assert.deepEqual(state.sections.map(s => s.id), [sec1.id])
   disk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
   assert.deepEqual(disk.sections.map(s => s.id), [sec1.id])
+
+  // 4) Concurrent section-order + update-bot auto-creating a new section keeps the new section
+  const sec3 = (await call('section-save', { name: 'Extra' })).value
+  const [orderWithBot, botNewSec] = await Promise.all([
+    call('section-order', { ids: [sec3.id, sec1.id] }),
+    call('update-bot', { id: 'writer', section: 'FreshSection' }),
+  ])
+  assert.equal(orderWithBot.ok, true)
+  assert.equal(botNewSec.ok, true)
+  state = (await call('state', {})).value
+  const freshSec = state.sections.find(s => s.name === 'FreshSection')
+  assert.ok(freshSec, 'auto-created section must survive concurrent section-order')
+  assert.equal(state.bots.find(b => b.id === 'writer').sectionId, freshSec.id)
+  disk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.ok(disk.sections.some(s => s.id === freshSec.id))
+
+  // 5) Concurrent pin-order in sec1 + update-bot moving pinned editor to sec3 never leaks sec1's pinOrder into sec3
+  await call('set-flags', { id: 'writer', pinned: true, sectionId: sec1.id })
+  await call('set-flags', { id: 'editor', pinned: true, sectionId: sec1.id })
+  await call('set-flags', { id: 'r1', pinned: true, sectionId: sec1.id })
+  const [pinWithUpdate, moveWithUpdate] = await Promise.all([
+    call('pin-order', { moveId: 'writer', targetId: 'r1', position: 'before', sectionId: sec1.id }),
+    call('update-bot', { id: 'editor', sectionId: sec3.id }),
+  ])
+  assert.equal(pinWithUpdate.ok, true)
+  assert.equal(moveWithUpdate.ok, true)
+  state = (await call('state', {})).value
+  const movedEditor = state.bots.find(b => b.id === 'editor')
+  assert.equal(movedEditor.sectionId, sec3.id)
+  assert.equal(movedEditor.pinOrder, undefined, 'moved pinned bot in unranked sec3 must not receive sec1 pinOrder')
+  disk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(disk.bots.editor.sectionId, sec3.id)
+  assert.equal(disk.bots.editor.pinOrder, undefined)
 })
