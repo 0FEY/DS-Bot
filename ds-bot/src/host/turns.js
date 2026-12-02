@@ -2121,13 +2121,23 @@ export function install(rt) {
             rt.warn(label, id, error)
             if (typeof info?.coordWorkId === 'string' && info.coordWorkId !== '') {
               try {
-                rt.coordDb?.settleWork?.({
-                  workId: info.coordWorkId,
-                  outcome: 'failed',
-                  force: true,
-                  error: { code: error?.code ?? 'coordination/retry_dispatch_failed', message: error?.message ?? String(error) },
-                })
-                void rt.kickScheduler?.().catch(() => {})
+                const work = rt.coordDb?.getWork?.(info.coordWorkId)
+                if (work?.status === 'running') {
+                  rt.coordDb?.settleWork?.({
+                    workId: info.coordWorkId,
+                    outcome: 'failed',
+                    force: true,
+                    error: { code: error?.code ?? 'coordination/retry_dispatch_failed', message: error?.message ?? String(error) },
+                  })
+                  void rt.kickScheduler?.().catch(() => {})
+                } else if (work && work.status !== 'done' && work.status !== 'failed' && work.status !== 'stopped' && work.claimToken) {
+                  rt.coordDb?.yieldWork?.({
+                    workId: info.coordWorkId,
+                    claimToken: work.claimToken,
+                    expectedRevision: work.claimedRevision,
+                    expectedInboxSeq: work.claimedInboxSeq,
+                  })
+                }
               } catch {}
             }
             if (rt.groupOwners.has(id)) {

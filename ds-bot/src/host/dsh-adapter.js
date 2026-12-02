@@ -1156,14 +1156,22 @@ export function install(rt) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return undefined
     const workId = source.coordWorkId
-    const existingForWork = activeWorkClaims.get(workId)
-    if (existingForWork !== undefined) {
-      return existingForWork === sessionId ? activeClaims.get(sessionId) : undefined
-    }
-    if (pruneStaleActiveClaim(sessionId) !== undefined) return undefined
     const deliveryKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
       ? source.idempotencyKey
       : `coord-direct:${workId}:${typeof source.callId === 'string' && source.callId !== '' ? source.callId : randomUUID()}`
+    const continuationToken = typeof source.coordContinuationToken === 'string' && source.coordContinuationToken !== ''
+      ? source.coordContinuationToken
+      : undefined
+    const existingForWork = activeWorkClaims.get(workId)
+    if (existingForWork !== undefined) {
+      const existing = existingForWork === sessionId ? activeClaims.get(sessionId) : undefined
+      return existing !== undefined
+        && existing.deliveryKey === deliveryKey
+        && existing.continuationToken === continuationToken
+        ? existing
+        : undefined
+    }
+    if (pruneStaleActiveClaim(sessionId) !== undefined) return undefined
     let claim
     try {
       claim = coordDb.claimDirectContinuation?.({
@@ -1171,6 +1179,7 @@ export function install(rt) {
         owner: 'user-card-reply',
         sessionId,
         idempotencyKey: deliveryKey,
+        continuationToken,
         ignoreWaitTargetIds: [typeof source.coordWaitTarget === 'string' ? source.coordWaitTarget : undefined].filter(Boolean),
       })
     } catch (error) {
@@ -1186,6 +1195,7 @@ export function install(rt) {
       claimedRevision: claim.claimedRevision,
       claimedInboxSeq: claim.claimedInboxSeq,
       deliveryKey: claim.deliveryKey,
+      continuationToken,
       throughSeq: claim.throughSeq,
       logicalAddress: claim.work?.logicalAddress,
     }
@@ -1212,13 +1222,27 @@ export function install(rt) {
     })
   }
   const putPendingContinuation = (coordDb, item) => {
+    const durable = {
+      ...item,
+      continuationToken: typeof item.continuationToken === 'string' && item.continuationToken !== '' ? item.continuationToken : randomUUID(),
+      state: item.state === 'enqueued' ? 'enqueued' : 'pending',
+    }
     updatePendingContinuations(coordDb, item.workId, (items) => {
       const rest = items.filter(existing => existing.idempotencyKey !== item.idempotencyKey)
-      return [...rest, item]
+      return [...rest, durable]
     })
+    return durable
   }
-  const dropPendingContinuation = (coordDb, workId, idempotencyKey) => {
-    updatePendingContinuations(coordDb, workId, items => items.filter(item => item.idempotencyKey !== idempotencyKey))
+  const dropPendingContinuation = (coordDb, workId, idempotencyKey, continuationToken) => {
+    updatePendingContinuations(coordDb, workId, items => items.filter(item => item.idempotencyKey !== idempotencyKey
+      || (continuationToken !== undefined && item.continuationToken !== continuationToken)))
+  }
+  const markPendingContinuationEnqueued = (coordDb, workId, idempotencyKey, continuationToken, claim) => {
+    updatePendingContinuations(coordDb, workId, items => items.map(item => (
+      item.idempotencyKey === idempotencyKey && item.continuationToken === continuationToken
+        ? { ...item, state: 'enqueued', claimToken: claim?.claimToken, enqueuedAt: Date.now() }
+        : item
+    )))
   }
   const continuationTerminal = work => work === undefined || work.status === 'done' || work.status === 'failed' || work.status === 'stopped'
   const releaseUncommittedClaim = (coordDb, active) => {
@@ -1251,12 +1275,19 @@ export function install(rt) {
       const work = coordDb.getWork(workId)
       const item = pendingContinuationsOf(work).find(candidate => wantedKey === undefined || candidate.idempotencyKey === wantedKey)
       if (item === undefined) return { sent: false, held: false, missing: true }
-      if (continuationTerminal(work)) {
+      if (continuationTerminal(work) || item.source?.coordDiscardContinuation === true) {
         dropPendingContinuation(coordDb, workId, item.idempotencyKey)
-        return { sent: false, held: false, terminal: true }
+        return { sent: false, held: false, terminal: true, discarded: item.source?.coordDiscardContinuation === true }
       }
       if (work.status === 'paused' || work.status === 'needs_verification' || work.status === 'stopping') {
         return { sent: false, held: true, status: work.status }
+      }
+      const activeForItem = activeClaims.get(item.sessionId)
+      if (item.state === 'enqueued'
+        && activeForItem?.workId === workId
+        && activeForItem.deliveryKey === item.idempotencyKey
+        && activeForItem.continuationToken === item.continuationToken) {
+        return { sent: true, held: false, alreadyEnqueued: true }
       }
       const source = {
         ...(item.source ?? {}),
@@ -1264,6 +1295,7 @@ export function install(rt) {
         coordDirectContinuation: true,
         ...(item.coordWaitTarget ? { coordWaitTarget: item.coordWaitTarget } : {}),
         idempotencyKey: item.idempotencyKey,
+        coordContinuationToken: item.continuationToken,
       }
       const claim = adoptDirectContinuation(item.sessionId, source)
       if (claim === undefined) return { sent: false, held: true, status: coordDb.getWork(workId)?.status }
@@ -1282,9 +1314,10 @@ export function install(rt) {
         await ctx.sessions?.flush?.(agent.session)
       } catch (error) {
         if (!enqueued) releaseUncommittedClaim(coordDb, claim)
+        else markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
         return { sent: false, held: true, error }
       }
-      dropPendingContinuation(coordDb, workId, item.idempotencyKey)
+      markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
       return { sent: true, held: false }
     })().finally(() => {
       if (continuationPumps.get(pumpKey) === run) continuationPumps.delete(pumpKey)
@@ -1313,17 +1346,19 @@ export function install(rt) {
   async function sendDirectContinuation({ sessionId, workId, coordWaitTarget, content, source, idempotencyKey }) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb) || typeof workId !== 'string' || workId === '') return { sent: false, held: false, unavailable: true }
+    const continuationToken = randomUUID()
     const item = {
       idempotencyKey: typeof idempotencyKey === 'string' && idempotencyKey !== '' ? idempotencyKey : `coord-direct:${workId}:${randomUUID()}`,
+      continuationToken,
       sessionId,
       workId,
       ...(typeof coordWaitTarget === 'string' && coordWaitTarget !== '' ? { coordWaitTarget } : {}),
       content,
-      source: source ?? {},
+      source: { ...(source ?? {}), coordContinuationToken: continuationToken },
       createdAt: Date.now(),
     }
-    putPendingContinuation(coordDb, item)
-    return pumpDirectContinuation(workId, item.idempotencyKey)
+    const durable = putPendingContinuation(coordDb, item)
+    return pumpDirectContinuation(workId, durable?.idempotencyKey ?? item.idempotencyKey)
   }
 
   const preserveDirectContinuationMessage = (coordDb, sessionId, message) => {
@@ -1332,13 +1367,15 @@ export function install(rt) {
     const work = coordDb.getWork(src.coordWorkId)
     if (continuationTerminal(work)) return false
     const key = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : `coord-direct:${src.coordWorkId}:${randomUUID()}`
+    const continuationToken = randomUUID()
     putPendingContinuation(coordDb, {
       idempotencyKey: key,
+      continuationToken,
       sessionId,
       workId: src.coordWorkId,
       ...(typeof src.coordWaitTarget === 'string' && src.coordWaitTarget !== '' ? { coordWaitTarget: src.coordWaitTarget } : {}),
       content: message.content,
-      source: { ...src, idempotencyKey: key },
+      source: { ...src, idempotencyKey: key, coordContinuationToken: continuationToken },
       createdAt: Date.now(),
     })
     return true
@@ -1362,12 +1399,33 @@ export function install(rt) {
     const firstWorkId = coordMessages[0].source.coordWorkId
     const active = activeClaims.get(sessionId)
     const work = coordDb.getWork(firstWorkId)
+    const firstSource = coordMessages[0].source
     const owns = active !== undefined
       && active.workId === firstWorkId
+      && active.deliveryKey === firstSource.idempotencyKey
+      && active.continuationToken === firstSource.coordContinuationToken
       && work?.status === 'running'
       && work.claimToken === active.claimToken
-    if (owns) return undefined
-    for (const message of coordMessages) preserveDirectContinuationMessage(coordDb, sessionId, message)
+    if (owns) {
+      for (const message of coordMessages) {
+        dropPendingContinuation(coordDb, message.source.coordWorkId, message.source.idempotencyKey, message.source.coordContinuationToken)
+      }
+      return undefined
+    }
+    for (const message of coordMessages) {
+      const src = message.source
+      const durableBinding = coordDb.getWork(src.coordWorkId)?.meta?.activeDirectContinuation
+      const superseded = (active?.workId === src.coordWorkId
+          && (active.deliveryKey !== src.idempotencyKey || active.continuationToken !== src.coordContinuationToken))
+        || (durableBinding?.idempotencyKey === src.idempotencyKey
+          && typeof durableBinding.continuationToken === 'string'
+          && durableBinding.continuationToken !== src.coordContinuationToken)
+      if (superseded) {
+        dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
+      } else {
+        preserveDirectContinuationMessage(coordDb, sessionId, message)
+      }
+    }
     if (active !== undefined && active.workId === firstWorkId) releaseUncommittedClaim(coordDb, active)
     const invalid = new Set(coordMessages)
     const messages = decision.messages.filter(message => !invalid.has(message))
@@ -1936,6 +1994,9 @@ export function install(rt) {
       const directClaim = adoptDirectContinuation(sessionId, src)
       if (directClaim !== undefined && Number.isInteger(event.turn)) {
         try { coordDb.recordActiveTurn(directClaim.workId, event.turn, { claimToken: directClaim.claimToken }) } catch {}
+      }
+      if (src?.coordDirectContinuation === true && typeof src.coordWorkId === 'string' && typeof src.idempotencyKey === 'string') {
+        dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
       }
       if (src?.coordWorkId && Number.isInteger(src.coordNoteSeq)) {
         // Single-row note ack: NEVER marks earlier unread waking messages read.

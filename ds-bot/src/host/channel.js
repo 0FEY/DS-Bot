@@ -250,22 +250,22 @@ export function install(rt) {
     }
   }
 
-  const findUserQuestionWaits = ({ kind, cardId, callId }) => {
+  const findUserQuestionWaits = ({ kind, cardId, callId, includeClosed = false, exactCardOnly = false }) => {
     const db = existingCoord()
     if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
     const cardIdsOf = w => [w.meta?.cardId, w.meta?.questionId, w.meta?.viewId, w.meta?.question?.id, w.meta?.view?.id]
       .filter(value => typeof value === 'string' && value !== '')
       .map(String)
-    const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
+    const waits = db.listWaits({ kind: 'user_question', ...(includeClosed ? { limit: 500 } : { status: 'open', limit: 200 }) })
     const targetIs = (w, id) => w.targetId === id || w.targetId === `${kind}:${id}`
     if (typeof cardId === 'string' && cardId !== '') {
-      const exact = open.filter(w => cardIdsOf(w).includes(cardId) || targetIs(w, cardId))
+      const exact = waits.filter(w => cardIdsOf(w).includes(cardId) || targetIs(w, cardId))
       if (exact.length > 0) return { db, matches: exact }
     }
-    if (typeof callId !== 'string' || callId === '') return { db, matches: [] }
+    if (exactCardOnly || typeof callId !== 'string' || callId === '') return { db, matches: [] }
     // `callId` is only a legacy fallback: a wait that names a different card must never
     // be captured merely because two cards reused one tool-call id.
-    const matches = open.filter((w) => {
+    const matches = waits.filter((w) => {
       if (cardIdsOf(w).length > 0) return false
       return w.meta?.callId === callId || targetIs(w, callId)
     })
@@ -276,19 +276,40 @@ export function install(rt) {
   // Carry the owning work on that reply so the continuation turn can rejoin the delegation
   // tree; only non-foreground works need lifecycle adoption.
   const userQuestionReplySource = ({ sessionId, kind, cardId, callId }) => {
-    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    const found = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    const { db } = found
     if (!db) return {}
+    let { matches } = found
     const foregroundSource = () => {
       const botId = rt.chatOwners?.get?.(sessionId) ?? rt.selfOf?.(sessionId)
       const work = botId === undefined ? undefined : (db.getForegroundWork?.(botId) ?? rt.ensureForegroundWorkForBot?.(botId))
       return work === undefined ? {} : { coordWorkId: work.workId }
     }
+    if (matches.length === 0 && typeof cardId === 'string' && cardId !== '') {
+      // Cancellation closes the wait before the user necessarily closes the card. The wait row
+      // is still the durable card→work binding: use it to route the late answer into the
+      // terminal discard path instead of falling back to the foreground work.
+      matches = findUserQuestionWaits({ kind, cardId, includeClosed: true, exactCardOnly: true }).matches
+        .filter(wait => wait.status !== 'open')
+    }
     if (matches.length === 0) return foregroundSource()
     let fallback
+    let terminal
     for (const wait of matches) {
       const work = db.getWork(wait.workId)
-      if (!work || work.status === 'done' || work.status === 'failed' || work.status === 'stopped') continue
+      if (!work) continue
       const base = { coordWorkId: work.workId, coordWaitTarget: wait.targetId }
+      if (work.status === 'done' || work.status === 'failed' || work.status === 'stopped' || wait.status === 'cancelled') {
+        if (work.kind !== 'foreground') {
+          terminal ??= {
+            ...base,
+            coordDirectContinuation: true,
+            coordDiscardContinuation: true,
+            idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+          }
+        }
+        continue
+      }
       if (work.kind === 'foreground') {
         fallback ??= base
         continue
@@ -299,7 +320,7 @@ export function install(rt) {
         idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
       }
     }
-    return fallback ?? foregroundSource()
+    return terminal ?? fallback ?? foregroundSource()
   }
 
   // Closes any open `waits(kind='user_question')` matching a question or view card when the

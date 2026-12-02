@@ -1779,6 +1779,93 @@ describe('PR #2951 concurrency review regressions', () => {
   })
 
 
+  it('cancelled card answers keep their terminal work binding and never fall back to the foreground model', async () => {
+    const { rt, agent, sessionId } = bootFakeChannelHost('cancelled-card-terminal-binding')
+    const foreground = rt.coordDb.ensureForegroundWork({ botId: 'worker', sessionId }).work
+    const cancelled = addCardWork(rt, { workId: 'w-card-cancelled-submit', sessionId, cardId: 'card-cancelled-submit', callId: 'call-cancelled-submit' })
+    rt.state.questions[sessionId] = {
+      id: 'card-cancelled-submit',
+      callId: 'call-cancelled-submit',
+      question: 'Cancelled before answering?',
+      options: [{ label: 'Yes' }],
+    }
+    rt.coordDb.stopWork(cancelled.workId, { reason: 'delegation cancelled' })
+
+    const before = agent.followups.length
+    await rt.answerQuestion(sessionId, 'card-cancelled-submit', { selected: ['Yes'] })
+
+    assert.equal(agent.followups.length, before, 'cancelled card answer must not start a model turn')
+    assert.equal(pendingCount(rt.coordDb.getWork(cancelled.workId)), 0, 'terminal discard leaves no pending continuation')
+    assert.ok(!agent.followups.some(item => item.msg.source?.coordWorkId === foreground.workId), 'late card answer must never bind fg:<botId>')
+  })
+
+  it('continuation generations survive the pause race and a superseded delivery cannot execute twice', async () => {
+    const { rt, ctx, agent, sessionId } = bootFakeChannelHost('continuation-generation-race')
+    const work = addCardWork(rt, { workId: 'w-card-generation', sessionId, cardId: 'card-generation', callId: 'call-generation' })
+    rt.state.questions[sessionId] = {
+      id: 'card-generation',
+      callId: 'call-generation',
+      question: 'Continue?',
+      options: [{ label: 'Yes' }],
+    }
+
+    await rt.answerQuestion(sessionId, 'card-generation', { selected: ['Yes'] })
+    assert.equal(agent.followups.length, 1)
+    const first = agent.followups[0].msg
+    const firstToken = first.source.coordContinuationToken
+    assert.ok(firstToken, 'first enqueue carries its continuation token')
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1, 'enqueue alone must not delete the durable continuation')
+
+    rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    const preStep = ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    const pausedDecision = await preStep(
+      { agent, step: 1, messages: [first], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [first] }),
+    )
+    assert.deepEqual(pausedDecision, { kind: 'enter', messages: [] })
+    const preserved = rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []
+    assert.equal(preserved.length, 1, 'pre-step pause re-persists the answer')
+    assert.notEqual(preserved[0].continuationToken, firstToken, 'pause preservation is a new generation')
+
+    rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+    await rt.kickScheduler({ workId: work.workId })
+    await waitUntil(() => agent.followups.length === 2, 1_000)
+    const second = agent.followups[1].msg
+    assert.equal(second.source.coordContinuationToken, preserved[0].continuationToken)
+
+    const staleDecision = await preStep(
+      { agent, step: 1, messages: [first], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [first] }),
+    )
+    assert.deepEqual(staleDecision, { kind: 'enter', messages: [] }, 'superseded first delivery is dropped, not requeued')
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1)
+
+    const currentDecision = await preStep(
+      { agent, step: 1, messages: [second], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [second] }),
+    )
+    assert.deepEqual(currentDecision, { kind: 'enter', messages: [second] }, 'only the current generation may enter the model')
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 0, 'pre-step commit retires the durable continuation')
+  })
+
+  it('terminal settlement clears pending direct continuations', async () => {
+    const { rt, agent, sessionId } = bootFakeChannelHost('terminal-clears-pending-continuation')
+    const work = addCardWork(rt, { workId: 'w-card-terminal-pending', sessionId, cardId: 'card-terminal-pending', callId: 'call-terminal-pending' })
+    rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    rt.state.questions[sessionId] = {
+      id: 'card-terminal-pending',
+      callId: 'call-terminal-pending',
+      question: 'Held?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, 'card-terminal-pending', { selected: ['Yes'] })
+    assert.equal(pendingCount(rt.coordDb.getWork(work.workId)), 1)
+    rt.coordDb.settleWork({ workId: work.workId, outcome: 'failed', force: true, error: { code: 'test/failed', message: 'terminal cleanup' } })
+    assert.equal(pendingCount(rt.coordDb.getWork(work.workId)), 0)
+    assert.equal(agent.followups.length, 0)
+  })
+
+
   async function bootTurnsRetryHost(tag) {
     const home = makeHome(tag)
     writeFileSync(join(home, 'state.json'), JSON.stringify({
@@ -1898,6 +1985,42 @@ describe('PR #2951 concurrency review regressions', () => {
     host.emit('sess-worker', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
     await waitUntil(() => host.rt.coordDb.getWork(work.workId).status === 'failed', 2_000)
     assert.notEqual(host.rt.coordDb.getWork(work.workId).status, 'running')
+  })
+
+  it('auto-retry dispatch failure never overwrites a user-paused work', async () => {
+    const host = await bootTurnsRetryHost('auto-retry-user-pause-race')
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-retry-paused-race',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId: 'sess-worker',
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'retryable work', wake: true })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const first = host.agentOf('sess-worker').calls[0]
+    host.run('sess-worker', 1, first)
+
+    const originalDeliver = host.rt.deliver
+    let rejectRetry
+    host.rt.deliver = (args) => {
+      if (args?.retried === true) return new Promise((_, reject) => { rejectRetry = reject })
+      return originalDeliver(args)
+    }
+    host.emit('sess-worker', 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit('sess-worker', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await waitUntil(() => rejectRetry !== undefined, 2_000)
+
+    host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    rejectRetry(Object.assign(new Error('agent offline'), { code: 'EIO' }))
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+
+    const latest = host.rt.coordDb.getWork(work.workId)
+    assert.equal(latest.status, 'paused', 'late retry failure must not overwrite the user pause')
+    assert.equal(latest.pauseReason, 'manual_pause')
   })
 
   it('batch provider failure builds each sibling result header and replyTo from that sibling work', async () => {

@@ -1925,6 +1925,7 @@ export function openCoordinationDb({
     owner,
     sessionId,
     idempotencyKey,
+    continuationToken,
     ignoreWaitTargetIds,
   } = {}) {
     nonEmptyString(workId, 'workId')
@@ -1939,6 +1940,20 @@ export function openCoordinationDb({
       }
       if (work.kind === 'foreground') {
         return { claimed: false, reason: 'foreground_work', status: work.status, work: mapWork(work) }
+      }
+      const meta = fromJson(work.meta_json) ?? {}
+      const pendingContinuations = Array.isArray(meta.pendingDirectContinuations) ? meta.pendingDirectContinuations : []
+      const pendingContinuation = pendingContinuations.find(item => item?.idempotencyKey === idempotencyKey)
+      const activeContinuation = meta.activeDirectContinuation && typeof meta.activeDirectContinuation === 'object'
+        ? meta.activeDirectContinuation
+        : undefined
+      const continuationTokenMatches = typeof continuationToken === 'string' && continuationToken !== ''
+        && (pendingContinuation?.continuationToken === continuationToken
+          || (activeContinuation?.idempotencyKey === idempotencyKey && activeContinuation?.continuationToken === continuationToken))
+      const hasTokenBinding = typeof pendingContinuation?.continuationToken === 'string' && pendingContinuation.continuationToken !== ''
+        || (activeContinuation?.idempotencyKey === idempotencyKey && typeof activeContinuation?.continuationToken === 'string' && activeContinuation.continuationToken !== '')
+      if (typeof idempotencyKey === 'string' && idempotencyKey.startsWith('coord-direct:') && hasTokenBinding && !continuationTokenMatches) {
+        return { claimed: false, reason: 'continuation_token_mismatch', status: work.status, work: mapWork(work) }
       }
       if (idempotencyKey !== undefined && work.active_delivery_key === idempotencyKey && work.status === 'running' && work.claim_token) {
         return {
@@ -1972,6 +1987,16 @@ export function openCoordinationDb({
       const attempt = (work.delivery_attempt ?? 0) + 1
       const deliveryKey = idempotencyKey ?? `coord-direct:${workId}:rev${work.revision}:seq${throughSeq}:a${attempt}`
       stmt.deleteReady.run(workId)
+      const nextMeta = {
+        ...meta,
+        activeDirectContinuation: {
+          idempotencyKey: deliveryKey,
+          continuationToken,
+          claimToken,
+          sessionId: sessionId ?? work.session_id ?? null,
+          claimedAt: ts,
+        },
+      }
       db.prepare(`
         UPDATE works
         SET status = 'running',
@@ -1987,9 +2012,10 @@ export function openCoordinationDb({
             last_delivered_seq = MAX(last_delivered_seq, ?),
             session_id = COALESCE(?, session_id),
             started_at = COALESCE(started_at, ?),
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
-      `).run(claimToken, toSql(owner), ts, throughSeq, throughSeq, attempt, deliveryKey, throughSeq, toSql(sessionId), ts, ts, workId)
+      `).run(claimToken, toSql(owner), ts, throughSeq, throughSeq, attempt, deliveryKey, throughSeq, toSql(sessionId), ts, toJson(nextMeta), ts, workId)
       return {
         claimed: true,
         work: mapWork(stmt.getWork.get(workId)),
@@ -2243,6 +2269,14 @@ export function openCoordinationDb({
           const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
           return Math.max(work.last_consumed_seq, contiguous)
         }
+        // A card continuation consumes no inbox rows at all. Never let its completed
+        // delivery reuse an older batch watermark: that would ack unread input the card
+        // turn never saw. The legacy watermark fallback is only for scheduler batch
+        // deliveries (`coord:*`) that predate exact inbox-key stamping.
+        const legacyBatchDelivery = typeof deliveryKey === 'string'
+          && deliveryKey.startsWith('coord:')
+          && !deliveryKey.startsWith('coord-direct:')
+        if (!legacyBatchDelivery) return work.last_consumed_seq
         const bound = Math.max(work.last_consumed_seq, work.last_delivered_seq)
         if (bound > work.last_consumed_seq) {
           stmt.ackInbox.run(ts, workId, bound)
@@ -2697,6 +2731,13 @@ export function openCoordinationDb({
             updated_at = ?
         WHERE work_id = ?
       `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
+      const terminalMeta = fromJson(work.meta_json)
+      if (terminalMeta && (terminalMeta.pendingDirectContinuations !== undefined || terminalMeta.activeDirectContinuation !== undefined)) {
+        const cleanedMeta = { ...terminalMeta }
+        delete cleanedMeta.pendingDirectContinuations
+        delete cleanedMeta.activeDirectContinuation
+        db.prepare('UPDATE works SET meta_json = ? WHERE work_id = ?').run(toJson(cleanedMeta), workId)
+      }
       stmt.deleteReady.run(workId)
       stmt.cancelWorkOpenWaits.run(ts, ts, workId)
 
