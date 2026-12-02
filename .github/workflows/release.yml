@@ -101,20 +101,33 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           prev_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude='*-*' HEAD^ 2>/dev/null || true)"
           # Only inspect release commits introduced by this release (HEAD^..HEAD for squash/FF, or
-          # HEAD^1..HEAD for merge commits), anchoring trailer checks strictly to `release: v<version>`
-          # commits touching release metadata (pathspec :(top) works from working-directory: ds-bot)
-          # so ordinary dev commits or older historical releases cannot smuggle trailers.
-          version_re="${version//./\\.}"
+          # HEAD^1..HEAD for merge commits), matching strictly on the commit subject (`release: v<version>`)
+          # for commits touching release metadata (pathspec :(top) works from working-directory: ds-bot)
+          # so ordinary dev commits or commit bodies cannot smuggle trailers.
+          merge_commit_msg=""
           if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
             merge_commit_msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
-            release_commits_msg="$(git log --no-merges -E --grep="^release: v${version_re}([[:space:]]|$)" --format=%B HEAD^1..HEAD -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null || true)"
+            release_range="HEAD^1..HEAD"
           elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-            merge_commit_msg=""
-            release_commits_msg="$(git log --no-merges -E --grep="^release: v${version_re}([[:space:]]|$)" --format=%B HEAD^..HEAD -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null || true)"
+            release_range="HEAD^..HEAD"
           else
-            merge_commit_msg=""
-            release_commits_msg="$(git log -1 --no-merges -E --grep="^release: v${version_re}([[:space:]]|$)" --format=%B HEAD -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null || true)"
+            release_range=""
           fi
+          release_commits_msg="$(TARGET_TAG="v$version" GIT_RANGE="$release_range" node -e '
+            const { execFileSync } = require("node:child_process");
+            const esc = process.env.TARGET_TAG.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^release: ${esc}(?:\\s|$)`);
+            const rangeArgs = process.env.GIT_RANGE ? [process.env.GIT_RANGE] : ["-1", "HEAD"];
+            const out = execFileSync("git", [
+              "log", "--no-merges", "-z", "--format=%s%x1f%B",
+              ...rangeArgs, "--",
+              ":(top)ds-bot/package.json", ":(top)CHANGELOG.md", ":(top)ds-bot/src/shared/release-notes-generated.js",
+            ], { encoding: "utf8" });
+            for (const rec of out.split("\0")) {
+              const i = rec.indexOf("\x1f");
+              if (i !== -1 && re.test(rec.slice(0, i))) process.stdout.write(rec.slice(i + 1) + "\n");
+            }
+          ' 2>/dev/null || true)"
           args=(--version "v$version" --repo "$GITHUB_REPOSITORY" --head-ref HEAD)
           if [ -n "$prev_tag" ]; then
             args+=(--base-ref "$prev_tag")

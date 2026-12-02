@@ -398,15 +398,16 @@ describe('CI workflow separation and path classification', () => {
     assert.match(cutAllRuns, /chore\/merge-main-/u)
 
     // test.yml and release.yml anchor Daily-Release-Train trailer checks strictly to release: v<version>
-    // commits touching release metadata and keep fork PRs strictly outside daily-train opt-in.
+    // commit subjects touching release metadata and keep fork PRs strictly outside daily-train opt-in.
     assert.match(milestoneRun, /--daily-train/u)
-    assert.match(milestoneRun, /--grep="\^release: v\$\{version_re\}\(\[\[:space:\]\]\|\$\)".*':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    assert.match(milestoneRun, /--format=%s%x1f%B.*:\(top\)ds-bot\/package\.json.*:\(top\)CHANGELOG\.md.*:\(top\)ds-bot\/src\/shared\/release-notes-generated\.js/su)
     const releaseWf = loadWorkflow('release.yml')
     const releaseValidateRuns = (releaseWf.jobs.validate.steps || []).map((s) => s.run || '').join('\n')
     assert.match(releaseValidateRuns, /<!-- daily-train -->/u)
-    assert.match(releaseValidateRuns, /--grep="\^release: v\$\{version_re\}\(\[\[:space:\]\]\|\$\)".*HEAD\^\.\.HEAD -- ':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    assert.match(releaseValidateRuns, /--format=%s%x1f%B.*:\(top\)ds-bot\/package\.json.*:\(top\)CHANGELOG\.md.*:\(top\)ds-bot\/src\/shared\/release-notes-generated\.js/su)
+    assert.match(releaseValidateRuns, /release_range="HEAD\^\.\.HEAD"/u)
     assert.match(releaseValidateRuns, /--daily-train/u)
-    assert.match(cutAllRuns, /origin\/dev\.\."origin\/\$TARGET_BRANCH" -- ':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    assert.match(cutAllRuns, /GIT_RANGE="origin\/dev\.\.origin\/\$TARGET_BRANCH".*--format=%s%x1f%B.*:\(top\)ds-bot\/package\.json.*:\(top\)CHANGELOG\.md.*:\(top\)ds-bot\/src\/shared\/release-notes-generated\.js/su)
     assert.match(cutAllRuns, /was previously cut in daily mode/u)
     assert.match(cutAllRuns, /was previously cut in stable mode/u)
 
@@ -520,6 +521,26 @@ describe('CI workflow separation and path classification', () => {
       assert.ok(preBumpedGateArgs.includes('--daily-train'), 'test.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
       const preBumpedReleaseArgs = runReleaseValidate({})
       assert.ok(preBumpedReleaseArgs.includes('--daily-train'), 'release.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
+
+      // Body smuggling attack: an ordinary dev commit touching ds-bot/package.json whose BODY
+      // (not subject) quotes `release: v0.4.6` AND `Daily-Release-Train: true` / `Hotfix-Release: true`
+      // must NEVER downgrade a stable v0.4.6 release in test.yml or release.yml (including merge PRs).
+      const preSmuggleMain = g(['rev-parse', 'HEAD'])
+      g(['update-ref', 'refs/remotes/origin/main', preSmuggleMain])
+      g(['checkout', '-b', 'release/v0.4.6'])
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.6"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'chore: bump dependency before 0.4.6', '-m', 'Follow-up to:\nrelease: v0.4.6\nDaily-Release-Train: true\nHotfix-Release: true'])
+      writeFileSync(join(gateDir, 'CHANGELOG.md'), '## [0.4.6]\n- stable\n')
+      g(['add', 'CHANGELOG.md'])
+      g(['commit', '-m', 'release: v0.4.6'])
+      const bodySmuggleGateArgs = runGate({})
+      assert.ok(!bodySmuggleGateArgs.includes('--daily-train'), 'test.yml must match release: v* only on commit subject, never body lines')
+      g(['checkout', 'main'])
+      g(['merge', '--no-ff', 'release/v0.4.6', '-m', 'Merge pull request #123 from Fei-Craft/release/v0.4.6'])
+      const bodySmuggleReleaseArgs = runReleaseValidate({})
+      assert.ok(!bodySmuggleReleaseArgs.includes('--daily-train'), 'release.yml must ignore Daily-Release-Train smuggled via non-release commit body')
+      assert.ok(!bodySmuggleReleaseArgs.includes('--hotfix'), 'release.yml must ignore Hotfix-Release smuggled via non-release commit body')
     } finally {
       rmSync(gateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
