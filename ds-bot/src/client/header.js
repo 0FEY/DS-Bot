@@ -5,9 +5,12 @@ import { ArrowUpIcon, CloseIcon, ArrowDownIcon, GoalIcon, MemoryIcon, SearchIcon
 import { botPendingOf, dmMarkState, lastTurnFailed, latestTurnOf, useBotApprovals, useBotHandoff, BotAvatar, RoomAvatar } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
 import { ActivityIndicator } from './activity-row.js'
-import { clockLabel, newDividerIn, openingTurn, unseenSince } from './cells.js'
+import { clockLabel, EarlierParts, newDividerIn, openingTurn, unseenSince } from './cells.js'
 import { GoalIsland, goalView } from './goal.js'
 import { ApprovalIslandPod, roomApprovals } from './member-status.js'
+import { Modal } from './dsh-primitives.js'
+import { OverlayBoundary } from './overlay-boundary.js'
+import { EarlierUserAttachments } from './user-message.js'
 import { viewBottom } from './motion.js'
 import { t } from './i18n.js'
 
@@ -46,7 +49,33 @@ function MemoryNotice({ shown }) {
     h('span', { className: 'bt-pill-mem-in', ref: inner }, h('span', { className: 'bt-pill-mem-ico' }, h(MemoryIcon)), label))
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning, dockOwnsForegroundApprovals = false }) {
+function CleanPartHistory({ sessionId, roster, actions, useUi }) {
+  const [open, setOpen] = useState(false)
+  const close = () => setOpen(false)
+  const label = t('Earlier messages')
+  return h(Fragment, null,
+    h('button', {
+      type: 'button', className: 'bt-soft bt-soft-sm bt-head-search',
+      'aria-haspopup': 'dialog', onClick: () => setOpen(true),
+    }, label),
+    h(OverlayBoundary, { name: 'earlier messages', reset: open, onDismiss: close, actions },
+      h(Modal, { open, title: label, closeLabel: t('Close'), onClose: close, className: 'bt-clean-history' },
+        h('div', { 'data-bt-history': '' },
+          h('div', { className: 'bt-dialog-log' },
+            h(EarlierParts, {
+              sessionId, roster, actions, useUi,
+              renderUserAttachments: row => h(EarlierUserAttachments, { row, sessionId }),
+            })),
+          h('div', { 'data-bt-history-popups': '' })))))
+}
+
+function followsCleanPart(owner, parts, sessionId) {
+  if (!Array.isArray(owner?.cleanParts) || !Array.isArray(parts)) return false
+  const index = sessionId === owner.sessionId ? parts.length : parts.indexOf(sessionId)
+  return index > 0 && owner.cleanParts.includes(parts[index - 1])
+}
+
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
@@ -88,6 +117,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     pending: botPendingOf(roster, bot),
   }) : 'idle'
   const room = roster.roomsById[sessionId]
+  const cleanHistory = showCleanHistory && !away && typeof actions.earlier === 'function'
+    && (followsCleanPart(bot, bot?.parts, sessionId) || followsCleanPart(room, room?.ownParts, sessionId))
   const goal = room?.goal
   // Goal panels are keyed by the group, never by its current Session: `composeGoal` and
   // `toggleGoal` store `room.id`, and a group's Session moves to a fresh part when its
@@ -180,6 +211,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const headRef = useRef(null)
   return h('div', { ref: headRef, className: 'bt-head' },
     showIsland ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, roomWork, roster, actions, pill }) : pill,
+    cleanHistory ? h(CleanPartHistory, { key: sessionId, sessionId, roster, actions, useUi }) : null,
     !away && PendingLearning ? h(PendingLearning, { key: sessionId, sessionId, useRoster, actions }) : null,
     h('span', { className: 'bt-sr', role: 'status' }, memoryNotice ? t('Memory updated') : ''),
     room !== undefined && !away

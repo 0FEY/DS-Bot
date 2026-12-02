@@ -37,7 +37,7 @@ function makeHome(tag) {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop(), { recursive: true, force: true })
+    rmSync(tempDirs.pop(), { recursive: true, force: true, maxRetries: 5 })
   }
 })
 
@@ -540,6 +540,8 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
       slowLatch.resolve()
       await Promise.allSettled(['sess-chief', 'sess-fast', 'sess-slow'].map(id => ctx.agents?.get?.(id)?.whenIdle?.()))
       await rt.ledger?.flush?.()
+      rt.coordDb?.close?.()
+      await ctx.fiber?.dispose?.()
       await ctx.scope?.dispose?.()
     }
   })

@@ -46,15 +46,22 @@ import { createRoomReports } from '../src/host/room-reports.js'
 import { textOf } from '../src/host/text.js'
 
 const tempDirs = []
+const activeEnvs = []
 function makeHome(tag) {
   const dir = mkdtempSync(join(tmpdir(), `dsb-v2-${tag}-`))
   tempDirs.push(dir)
   return dir
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeEnvs.length > 0) {
+    const { ctx, rt } = activeEnvs.pop()
+    try { rt?.existingCoordDb?.()?.close?.() } catch {}
+    try { rt?.coordDb?.close?.() } catch {}
+    try { await ctx?.fiber?.dispose?.() } catch {}
+  }
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop(), { recursive: true, force: true })
+    rmSync(tempDirs.pop(), { recursive: true, force: true, maxRetries: 5 })
   }
 })
 
@@ -224,6 +231,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
     return handle
   }
 
+  activeEnvs.push({ ctx, rt })
   return { ctx, rt, llmCalls, ensureSession }
 }
 
