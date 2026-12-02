@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { terminalWorkResultText } from './work-result.js'
 
 export const SCHEMA_VERSION = 4
 
@@ -1903,6 +1904,92 @@ export function openCoordinationDb({
     })
   }
 
+  // Claims a non-foreground work for a user-card reply that was delivered straight into
+  // the DSH session instead of through the coordination inbox. Unlike `claimReady`, this
+  // consumes no inbox rows: the claimed watermark stays at `last_consumed_seq` so older
+  // unread input still blocks settlement and is redelivered afterwards.
+  function claimDirectContinuation({
+    workId,
+    owner,
+    sessionId,
+    idempotencyKey,
+    ignoreWaitTargetIds,
+  } = {}) {
+    nonEmptyString(workId, 'workId')
+    const ignoredWaits = ignoreWaitTargetIds instanceof Set
+      ? ignoreWaitTargetIds
+      : new Set(Array.isArray(ignoreWaitTargetIds) ? ignoreWaitTargetIds.filter(id => typeof id === 'string' && id !== '') : [])
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
+      if (TERMINAL_WORK_STATUSES.has(work.status)) {
+        return { claimed: false, reason: 'work_terminal', status: work.status, work: mapWork(work) }
+      }
+      if (work.kind === 'foreground') {
+        return { claimed: false, reason: 'foreground_work', status: work.status, work: mapWork(work) }
+      }
+      if (idempotencyKey !== undefined && work.active_delivery_key === idempotencyKey && work.status === 'running' && work.claim_token) {
+        return {
+          claimed: true,
+          alreadyClaimed: true,
+          work: mapWork(work),
+          claimToken: work.claim_token,
+          claimedRevision: work.claimed_revision ?? work.revision,
+          claimedInboxSeq: work.claimed_inbox_seq ?? work.last_consumed_seq ?? 0,
+          deliveryKey: work.active_delivery_key,
+          throughSeq: work.claimed_inbox_seq ?? work.last_consumed_seq ?? 0,
+        }
+      }
+      if (work.status === 'running' || work.status === 'stopping' || work.status === 'paused' || work.status === 'needs_verification') {
+        return { claimed: false, reason: 'work_unavailable', status: work.status, work: mapWork(work) }
+      }
+      if (work.status !== 'idle' && work.status !== 'waiting' && work.status !== 'queued') {
+        return { claimed: false, reason: 'work_unavailable', status: work.status, work: mapWork(work) }
+      }
+      const blockingWaits = db.prepare(`
+        SELECT target_id FROM waits
+        WHERE work_id = ? AND status = 'open' AND required = 1
+      `).all(workId).filter(row => !ignoredWaits.has(row.target_id))
+      if (blockingWaits.length > 0) {
+        return { claimed: false, reason: 'required_waits_open', status: work.status, work: mapWork(work), waitTargetIds: blockingWaits.map(row => row.target_id) }
+      }
+
+      const ts = now()
+      const claimToken = `clm_${idGenerator()}`
+      const throughSeq = Math.max(0, work.last_consumed_seq ?? 0)
+      const attempt = (work.delivery_attempt ?? 0) + 1
+      const deliveryKey = idempotencyKey ?? `coord-direct:${workId}:rev${work.revision}:seq${throughSeq}:a${attempt}`
+      stmt.deleteReady.run(workId)
+      db.prepare(`
+        UPDATE works
+        SET status = 'running',
+            claim_token = ?,
+            claim_owner = ?,
+            claimed_at = ?,
+            claimed_revision = revision,
+            claimed_inbox_seq = ?,
+            claimed_from_seq = ?,
+            delivery_attempt = ?,
+            active_delivery_key = ?,
+            active_turn = NULL,
+            last_delivered_seq = MAX(last_delivered_seq, ?),
+            session_id = COALESCE(?, session_id),
+            started_at = COALESCE(started_at, ?),
+            updated_at = ?
+        WHERE work_id = ?
+      `).run(claimToken, toSql(owner), ts, throughSeq, throughSeq, attempt, deliveryKey, throughSeq, toSql(sessionId), ts, ts, workId)
+      return {
+        claimed: true,
+        work: mapWork(stmt.getWork.get(workId)),
+        claimToken,
+        claimedRevision: work.revision,
+        claimedInboxSeq: throughSeq,
+        deliveryKey,
+        throughSeq,
+      }
+    })
+  }
+
   // Issues a deterministic DSH D2 idempotencyKey for the active delivery attempt before calling DSH send().
   function beginDeliveryAttempt({
     workId,
@@ -3172,7 +3259,6 @@ export function openCoordinationDb({
         if (!current || current.status !== 'idle') continue
         const openChildCall = db.prepare("SELECT 1 FROM calls WHERE parent_work_id = ? AND status = 'open' LIMIT 1").get(child.work_id)
         if (openChildCall !== undefined) continue
-        const tag = child.work_ref ? ` #${child.work_ref}` : ''
         const summary = 'Work was stranded idle with no pending input.'
         const settled = settleWork({
           workId: child.work_id,
@@ -3183,7 +3269,12 @@ export function openCoordinationDb({
             role: 'reply',
             replyTo: child.work_id,
             ...(child.work_ref ? { workRef: child.work_ref } : {}),
-            renderedText: `[Work${tag} stopped]\n${summary}`,
+            renderedText: terminalWorkResultText({
+              outcome: 'stopped',
+              workRef: child.work_ref,
+              body: summary,
+              includeBody: true,
+            }),
             source: {
               replyTo: child.work_id,
               ...(child.work_ref ? { workRef: child.work_ref } : {}),
@@ -3995,6 +4086,7 @@ export function openCoordinationDb({
     detectWaitCycle,
     peekReady,
     claimReady,
+    claimDirectContinuation,
     beginDeliveryAttempt,
     markDelivered,
     ackInbox,

@@ -11,6 +11,7 @@ import { serviceOf } from './services.js'
 import { isMissingSessionError } from './threads.js'
 import { providerRetryAfterMsOf } from './overload.js'
 import { answerSender, BLOCKING_CODES } from './turns.js'
+import { terminalWorkResultText } from './work-result.js'
 
 const isWakingPreStepMessage = (msg) => {
   const src = msg?.source
@@ -1140,6 +1141,57 @@ export function install(rt) {
     return busy
   }
 
+  const liveInboxHasPendingMessages = (sessionId) => {
+    const inbox = ctx.get?.('agents')?.get?.(sessionId)?.inbox
+    return (inbox?.nextStep?.length ?? 0) > 0 || (inbox?.nextTurn?.length ?? 0) > 0
+  }
+
+  // A card reply bypasses the coordination inbox by design (it must remain a user/card
+  // reply in chat). Once that reply commits to a real turn, bind the turn to the work it
+  // resumes so terminal lifecycle settlement uses the same claim contract as inbox dispatch.
+  const adoptDirectContinuation = (sessionId, source) => {
+    if (source?.coordDirectContinuation !== true || typeof source.coordWorkId !== 'string' || source.coordWorkId === '') return undefined
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return undefined
+    const workId = source.coordWorkId
+    const existingForWork = activeWorkClaims.get(workId)
+    if (existingForWork !== undefined) {
+      return existingForWork === sessionId ? activeClaims.get(sessionId) : undefined
+    }
+    if (pruneStaleActiveClaim(sessionId) !== undefined) return undefined
+    const deliveryKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
+      ? source.idempotencyKey
+      : `coord-direct:${workId}:${typeof source.callId === 'string' && source.callId !== '' ? source.callId : randomUUID()}`
+    let claim
+    try {
+      claim = coordDb.claimDirectContinuation?.({
+        workId,
+        owner: 'user-card-reply',
+        sessionId,
+        idempotencyKey: deliveryKey,
+        ignoreWaitTargetIds: [typeof source.coordWaitTarget === 'string' ? source.coordWaitTarget : undefined].filter(Boolean),
+      })
+    } catch (error) {
+      if (!disposed && error?.code !== 'coordination/closed') {
+        rt.warn?.('ds-bot: claiming direct continuation for work %s failed: %s', workId, error?.message ?? error)
+      }
+      return undefined
+    }
+    if (claim?.claimed !== true) return undefined
+    const claimRecord = {
+      workId,
+      claimToken: claim.claimToken,
+      claimedRevision: claim.claimedRevision,
+      claimedInboxSeq: claim.claimedInboxSeq,
+      deliveryKey: claim.deliveryKey,
+      throughSeq: claim.throughSeq,
+      logicalAddress: claim.work?.logicalAddress,
+    }
+    activeClaims.set(sessionId, claimRecord)
+    activeWorkClaims.set(workId, sessionId)
+    return claimRecord
+  }
+
   const watchBusySessionsForIdle = () => {
     const agentsSvc = ctx.get?.('agents')
     if (typeof agentsSvc?.get !== 'function') return
@@ -1206,7 +1258,9 @@ export function install(rt) {
         if (!sid || busy.has(sid)) continue
         if ((rt.runningJobs?.(sid)?.length ?? 0) > 0
           || rt.hasSubagents?.(sid) === true
-          || rt.waitsForApproval?.(sid) === true) {
+          || rt.waitsForApproval?.(sid) === true
+          || isSessionTurnLive(sid)
+          || liveInboxHasPendingMessages(sid)) {
           busy.add(sid)
         }
       }
@@ -1692,6 +1746,10 @@ export function install(rt) {
     if (event.type === 'turn/user-message') {
       const src = event.source
       recordTurnDeliveryEvidence(sessionId, event.turn, src)
+      const directClaim = adoptDirectContinuation(sessionId, src)
+      if (directClaim !== undefined && Number.isInteger(event.turn)) {
+        try { coordDb.recordActiveTurn(directClaim.workId, event.turn, { claimToken: directClaim.claimToken }) } catch {}
+      }
       if (src?.coordWorkId && Number.isInteger(src.coordNoteSeq)) {
         // Single-row note ack: NEVER marks earlier unread waking messages read.
         try { coordDb.ackInboxSeq(src.coordWorkId, src.coordNoteSeq, { turn: event.turn }) } catch {}
@@ -1965,25 +2023,20 @@ export function install(rt) {
 
       const buildResultMeta = (outcome, bodyText, failure, long) => {
         const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
-        const tag = work.workRef ? ` #${work.workRef}` : ''
         const displayBody = long?.text ?? bodyText
         const parentWork = work.parentWorkId ? coordDb.getWork(work.parentWorkId) : undefined
         const grandAsker = parentWork && parentWork.kind !== 'foreground'
           ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
           : undefined
-        const goesOn = grandAsker === undefined ? '' : ` · for the work ${grandAsker} asked you for; your answer goes to ${grandAsker} once everything you handed on is back`
-        let renderedText
-        if (outcome === 'done') {
-          const header = `[Work${tag} completed by ${senderName} · closed${goesOn}; reply [PASS] if nothing needs to be told to the user]`
-          renderedText = typeof displayBody === 'string' && displayBody !== '' ? `${header}\n${displayBody}` : header
-        } else if (outcome === 'failed') {
-          const errDetail = failure?.code
-            ? ` (${failure.code}${failure.message ? `: ${failure.message}` : ''})`
-            : ''
-          renderedText = `[Work${tag} failed · ${senderName}]\n${senderName} could not complete this work${errDetail}.`
-        } else {
-          renderedText = `[Work${tag} stopped · ${senderName}]\n${senderName} was stopped before this work finished.`
-        }
+        const renderedText = terminalWorkResultText({
+          outcome,
+          workRef: work.workRef,
+          senderName,
+          grandAsker,
+          body: displayBody,
+          failure,
+          includeBody: outcome === 'done',
+        })
         return {
           role: 'reply',
           replyTo: work.workId,
@@ -2704,6 +2757,7 @@ export function install(rt) {
       return pruneStaleActiveClaim(sessionId) !== undefined
     },
     adoptActiveDelivery,
+    adoptDirectContinuation,
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,
     emitWorkSettled,

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
 import { isActiveTask } from './threads.js'
+import { terminalWorkResultText } from './work-result.js'
 
 export const RESUME_DELAY_MS = 3000
 
@@ -841,24 +842,19 @@ export function install(rt) {
           let reconcileResultMeta
           if (work.kind !== 'foreground' && (deliveryStatus?.status === 'completed' || deliveryStatus?.status === 'failed')) {
             const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
-            const tag = work.workRef ? ` #${work.workRef}` : ''
             const parentWork = work.parentWorkId ? coordDb.getWork(work.parentWorkId) : undefined
             const grandAsker = parentWork && parentWork.kind !== 'foreground'
               ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
               : undefined
-            const goesOn = grandAsker === undefined ? '' : ` · for the work ${grandAsker} asked you for; your answer goes to ${grandAsker} once everything you handed on is back`
-            let renderedText
-            if (deliveryStatus.status === 'completed') {
-              const header = `[Work${tag} completed by ${senderName} · closed${goesOn}; reply [PASS] if nothing needs to be told to the user]`
-              const body = typeof deliveryStatus.assistantText === 'string' ? deliveryStatus.assistantText : ''
-              renderedText = body !== '' ? `${header}\n${body}` : header
-            } else {
-              const failure = deliveryStatus.error
-              const errDetail = failure?.code
-                ? ` (${failure.code}${failure.message ? `: ${failure.message}` : ''})`
-                : ''
-              renderedText = `[Work${tag} failed · ${senderName}]\n${senderName} could not complete this work${errDetail}.`
-            }
+            const renderedText = terminalWorkResultText({
+              outcome: deliveryStatus.status === 'completed' ? 'done' : 'failed',
+              workRef: work.workRef,
+              senderName,
+              grandAsker,
+              body: typeof deliveryStatus.assistantText === 'string' ? deliveryStatus.assistantText : '',
+              failure: deliveryStatus.error,
+              includeBody: deliveryStatus.status === 'completed',
+            })
             reconcileResultMeta = {
               role: 'reply',
               replyTo: work.workId,

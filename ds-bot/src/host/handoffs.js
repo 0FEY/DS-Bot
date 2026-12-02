@@ -12,6 +12,7 @@ import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
 import { CoordinationError } from './coordination-db.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf, textOf } from './text.js'
+import { terminalWorkContinuation, terminalWorkResultText } from './work-result.js'
 import { mentionSpans } from '../shared/mentions.js'
 import {
   foregroundAddress,
@@ -1451,24 +1452,19 @@ export function install(rt) {
     let resultMeta = callerMeta
     if (extra?.deliverDirect !== true && (callerMeta === undefined || typeof callerMeta.renderedText !== 'string' || callerMeta.renderedText === '')) {
       const senderName = callerMeta?.senderName ?? name ?? nameOf(work.botId) ?? 'The other Bot'
-      const tag = work.workRef ? ` #${work.workRef}` : ''
       const parentWork = work.parentWorkId ? rt.coordDb.getWork(work.parentWorkId) : undefined
       const grandAsker = parentWork && parentWork.kind !== 'foreground'
         ? nameOf(rt.coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)
         : undefined
-      const goesOn = grandAsker === undefined ? '' : ` · for the work ${grandAsker} asked you for; your answer goes to ${grandAsker} once everything you handed on is back`
-      let renderedText
-      if (outcome === 'done') {
-        const header = `[Work${tag} completed by ${senderName} · closed${goesOn}; reply [PASS] if nothing needs to be told to the user]`
-        renderedText = body !== '' ? `${header}\n${body}` : header
-      } else if (outcome === 'failed') {
-        const errDetail = extra?.error?.code
-          ? ` (${extra.error.code}${extra.error.message ? `: ${extra.error.message}` : ''})`
-          : ''
-        renderedText = `[Work${tag} failed · ${senderName}]\n${body || `${senderName} could not complete this work${errDetail}.`}`
-      } else {
-        renderedText = `[Work${tag} stopped · ${senderName}]\n${body || `${senderName} was stopped before this work finished.`}`
-      }
+      const renderedText = terminalWorkResultText({
+        outcome,
+        workRef: work.workRef,
+        senderName,
+        grandAsker,
+        body,
+        failure: extra?.error,
+        includeBody: true,
+      })
       resultMeta = {
         role: 'reply',
         replyTo: work.workId,
@@ -1553,7 +1549,7 @@ export function install(rt) {
     const grandAsker = parentWork && parentWork.kind !== 'foreground'
       ? nameOf(rt.coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)
       : undefined
-    const goesOn = grandAsker === undefined ? '' : ` · for the work ${grandAsker} asked you for; your answer goes to ${grandAsker} once everything you handed on is back`
+    const goesOn = terminalWorkContinuation(grandAsker)
     const header = reason === 'restart'
       ? `[Work${tag} · ${targetName} did not complete before restart${goesOn}]`
       : `[Waiting given up · ${targetName} did not hand back this work; go on with the work it was for${goesOn}]`

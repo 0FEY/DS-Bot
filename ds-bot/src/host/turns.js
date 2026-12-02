@@ -1848,6 +1848,10 @@ export function install(rt) {
             }
           }
         } else if (source?.kind === 'user' || source?.kind === REPLY_KIND) {
+          if (source.kind === REPLY_KIND && source.coordDirectContinuation === true
+            && typeof source.coordWorkId === 'string' && source.coordWorkId !== '' && entry.info === undefined) {
+            entry.info = source
+          }
           if (rt.roomOf(id) && source.kind === 'user') {
             const content = Array.isArray(event.data.content) ? event.data.content : []
             const images = content.filter(block => block?.type === 'image' && !block.offloaded).map(block => block.attachment)

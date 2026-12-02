@@ -25,7 +25,8 @@ import { install as installHandoffs } from '../src/host/handoffs.js'
 import { install as installLedger } from '../src/host/ledger.js'
 import { install as installResume } from '../src/host/resume.js'
 import { install as installTools } from '../src/host/tools.js'
-import { SOURCE_KIND } from '../src/host/constants.js'
+import { install as installChannel } from '../src/host/channel.js'
+import { REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 import { textOf } from '../src/host/text.js'
 
 const tempDirs = []
@@ -63,6 +64,14 @@ async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 15) {
 
 async function* textStream(text) {
   yield { type: 'block-start', index: 0, blockType: 'text' }
+  yield { type: 'text-delta', index: 0, text }
+  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
+async function* heldTextStream(hold, text) {
+  yield { type: 'block-start', index: 0, blockType: 'text' }
+  await hold
   yield { type: 'text-delta', index: 0, text }
   yield { type: 'block-end', index: 0, block: { type: 'text', text } }
   yield { type: 'finish', reason: { kind: 'stop' } }
@@ -198,6 +207,7 @@ async function bootRealRuntime(tag, { bots, llmHandler, warn } = {}) {
     teamTools: [],
     groupOwners: new Map(),
     taskOwners: new Map(),
+    chatOwners: new Map(Object.values(bots).map(bot => [bot.sessionId, bot.id])),
     readOnly: () => undefined,
     warn: warn ?? (() => {}),
     load: async () => {},
@@ -255,6 +265,9 @@ async function bootRealRuntime(tag, { bots, llmHandler, warn } = {}) {
         if (src?.kind === SOURCE_KIND) {
           entry.info = src
           entry.kind = src.role === 'reply' ? 'reply' : 'request'
+        } else if (src?.kind === REPLY_KIND && src.coordDirectContinuation === true) {
+          entry.info = src
+          entry.userInput = true
         } else if (src?.kind === 'user') {
           entry.kind = 'direct'
           entry.userInput = true
@@ -1166,4 +1179,338 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     assert.equal(rt.coordDb.getWork(wLeaf.workId).status, 'stopped')
     assert.equal(rt.coordDb.getWork(wMid.workId).status, 'queued', 'parent stays alive to receive leaf result rather than archiving it')
   })
+
+  it('card reply continuations rejoin delegated work, survive reconcile, and keep nested delegation on the task chain', async () => {
+    const home = makeHome('card-reply-continuation')
+    const agentMain = makeFakeAgent('sess-main')
+    const agentWorker = makeFakeAgent('sess-worker')
+    const agentHelper = makeFakeAgent('sess-helper')
+    const ctx = makeFakeCtx(new Map([
+      ['sess-main', agentMain],
+      ['sess-worker', agentWorker],
+      ['sess-helper', agentHelper],
+    ]))
+    const rt = {
+      ctx,
+      home,
+      live: new Map(),
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+          worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+          helper: { id: 'helper', name: 'Helper', parts: ['sess-helper'], sessionId: 'sess-helper' },
+        },
+        rooms: {},
+        exchanges: [],
+        works: {},
+      },
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => rt.state.bots[id],
+      bots: () => Object.values(rt.state.bots),
+      selfOf: sid => (sid === 'sess-main' ? 'main' : sid === 'sess-worker' ? 'worker' : sid === 'sess-helper' ? 'helper' : undefined),
+      chatOf: id => rt.state.bots[id]?.sessionId,
+      roomOf: () => undefined,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    activeEnvs.push({ ctx, rt })
+
+    const fgMain = rt.coordDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    const fgWorker = rt.coordDb.ensureForegroundWork({ botId: 'worker', sessionId: 'sess-worker' }).work
+    const delegated = rt.coordDb.createWork({
+      workId: 'w-card-delegated',
+      workRef: 'W41',
+      botId: 'worker',
+      kind: 'task',
+      parentWorkId: fgMain.workId,
+      sessionId: 'sess-worker',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: fgMain.workId,
+      childWorkId: delegated.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      initialMessage: { bodyPreview: 'Build the report' },
+    })
+    const firstClaim = rt.coordDb.claimReady({ workId: delegated.workId, owner: 'test' })
+    rt.coordDb.yieldWork({
+      workId: delegated.workId,
+      claimToken: firstClaim.claimToken,
+      nextStatus: 'waiting',
+      ackThroughSeq: firstClaim.claimedInboxSeq,
+    })
+    rt.coordDb.addWait({
+      workId: delegated.workId,
+      kind: 'user_question',
+      targetId: 'question:q-card-1',
+      required: true,
+      meta: { cardKind: 'question', sessionId: 'sess-worker', questionId: 'q-card-1', callId: 'ask-call-1' },
+    })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'waiting')
+
+    // `answerQuestion` closes the card wait with `wake:false`; the direct reply itself
+    // carries the owning work metadata into the continuation turn.
+    rt.coordDb.resolveWait({
+      workId: delegated.workId,
+      kind: 'user_question',
+      targetId: 'question:q-card-1',
+      status: 'resolved',
+      resolution: { answer: { selected: ['Yes'] } },
+      wake: false,
+    })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'idle')
+
+    // While the continuation is live but before/while its user message commits, runtime
+    // reconciliation must treat the session as busy and never classify the work as stranded.
+    agentWorker.setRunning()
+    rt.reconcileScheduler({ reason: 'test_card_reply_mid_turn', kick: false })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'idle')
+
+    const replySource = {
+      kind: REPLY_KIND,
+      callId: 'ask-call-1',
+      outcome: 'answered',
+      coordWorkId: delegated.workId,
+      coordWaitTarget: 'question:q-card-1',
+      coordDirectContinuation: true,
+      idempotencyKey: 'coord-direct:test:q-card-1',
+    }
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-worker', turn: 2 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-worker', turn: 2, source: replySource })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'running', 'committed card reply must re-claim the delegated work')
+    rt.reconcileScheduler({ reason: 'test_card_reply_claimed', kick: false })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'running')
+
+    // A continuation reply is user input visually, but its explicit coordination metadata
+    // still resolves back to the delegated task rather than to foreground work.
+    rt.live.set('sess-worker', { turn: 2, userInput: true, info: replySource })
+    assert.equal(rt.resolveWorkForSession('sess-worker').workId, delegated.workId)
+    rt.live.set('sess-worker', { turn: 2, userInput: true })
+    assert.equal(rt.resolveWorkForSession('sess-worker').workId, fgWorker.workId, 'fresh direct user input stays on foreground work')
+    rt.live.set('sess-worker', { turn: 2, userInput: true, info: { kind: REPLY_KIND, coordWorkId: fgWorker.workId } })
+    assert.equal(rt.resolveWorkForSession('sess-worker').workId, fgWorker.workId, 'foreground card replies stay on foreground work')
+    rt.live.set('sess-worker', { turn: 2, userInput: true, info: replySource })
+
+    // Nested delegation during the continuation binds to the delegated task work, and the
+    // open child call makes the continuation wait instead of closing early.
+    const nested = rt.coordDb.createWork({
+      workId: 'w-card-nested',
+      workRef: 'W42',
+      botId: 'helper',
+      kind: 'task',
+      parentWorkId: rt.resolveWorkForSession('sess-worker').workId,
+      sessionId: 'sess-helper',
+    }).work
+    rt.coordDb.createCall({
+      parentWorkId: delegated.workId,
+      childWorkId: nested.workId,
+      callerBotId: 'worker',
+      calleeBotId: 'helper',
+      initialMessage: { bodyPreview: 'Nested helper step' },
+    })
+    assert.equal(nested.parentWorkId, delegated.workId)
+
+    rt.notifyTurnLifecycle({
+      type: 'turn/ended',
+      sessionId: 'sess-worker',
+      turn: 2,
+      reasonKind: 'completed',
+      text: 'I asked Helper for the nested step.',
+      info: replySource,
+      hadUserMessage: true,
+    })
+    agentWorker.setIdle()
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'waiting', 'open nested child keeps the delegated work alive')
+    rt.reconcileScheduler({ reason: 'test_card_reply_waiting_on_nested', kick: false })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'waiting')
+
+    rt.coordDb.settleWork({ workId: nested.workId, outcome: 'done', force: true, summary: 'Helper nested result' })
+    await rt.kickScheduler({ workId: delegated.workId })
+    assert.equal(agentWorker.followups.length, 1, 'nested result must wake the delegated worker')
+    const wakeSource = agentWorker.followups[0].msg.source
+    rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-worker', turn: 3 })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-worker', turn: 3, source: wakeSource })
+    rt.notifyTurnLifecycle({
+      type: 'turn/ended',
+      sessionId: 'sess-worker',
+      turn: 3,
+      reasonKind: 'completed',
+      text: 'Final worker answer with Helper result',
+      info: wakeSource,
+      hadUserMessage: true,
+    })
+    await new Promise(r => setImmediate(r))
+
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'done', 'post-card continuation must settle cleanly as done')
+    rt.reconcileScheduler({ reason: 'test_card_reply_after_done', kick: false })
+    assert.equal(rt.coordDb.getWork(delegated.workId).status, 'done')
+    const parentInbox = rt.coordDb.listInbox(fgMain.workId, { unreadOnly: false })
+    const finalResult = parentInbox.find(m => m.payload?.replyTo === delegated.workId)
+    assert.ok(finalResult, 'final delegated result must be delivered to the parent work')
+    assert.match(finalResult.payload.renderedText, /\[Work #W41 completed by Builder/)
+    assert.match(finalResult.payload.renderedText, /Final worker answer with Helper result/)
+  })
+
+
+  it('review regression real runtime: answering a delegated ask_user card re-claims the work and reconcile never strands it', async () => {
+    const continuationHold = Promise.withResolvers()
+    const { ctx, rt, llmCalls } = await bootRealRuntime('ask-user-card-continuation', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+      },
+      llmHandler(options, entry) {
+        if (options.sessionId === 'sess-main') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-card-delegate', 'delegate_work', {
+              to: 'Builder',
+              goal: 'Ask the user before finishing the report',
+            })
+          }
+          if (entry.callIndex === 2) return textStream('Delegated to Builder.')
+          return textStream('Chief received the report.')
+        }
+        if (options.sessionId === 'sess-worker') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-card-ask', 'ask_user', {
+              question: 'Should the report be short?',
+              options: [{ label: 'Yes' }, { label: 'No' }],
+            })
+          }
+          if (entry.callIndex === 2) return heldTextStream(continuationHold.promise, 'Final report after the user answer.')
+        }
+        return textStream('ok')
+      },
+    })
+
+    ctx.connection ??= { fetch: { register: () => () => {} } }
+    rt.pastOwners ??= new Map()
+    rt.own ??= (owner, key) => owner?.[key]
+    rt.ensureCapabilities ??= async () => {}
+    rt.resolveAgent ??= async id => ctx.agents.get(id)
+    rt.phoneServe ??= () => {}
+    installChannel(rt)
+
+    const mainAgent = ctx.agents.get('sess-main')
+    mainAgent.followup(createUserMessage({
+      content: [{ type: 'text', text: 'Delegate the report' }],
+      source: { kind: 'user' },
+    }))
+
+    await waitUntil(() => rt.state.questions?.['sess-worker'] !== undefined, 5_000)
+    const question = rt.state.questions['sess-worker']
+    const delegatedWork = await waitUntil(() => {
+      const work = rt.coordDb.listWorks({ botId: 'worker', kind: 'task', limit: 5 })[0]
+      return work?.status === 'waiting' ? work : undefined
+    }, 5_000)
+
+    await rt.answerQuestion('sess-worker', question.id, { selected: ['Yes'] })
+    await waitUntil(() => llmCalls.filter(call => call.sessionId === 'sess-worker').length >= 2, 5_000)
+
+    const workerEvents = ctx.agents.get('sess-worker').session.snapshotEvents()
+    const answerEvent = workerEvents.find(ev => ev.type === 'user/message' && ev.data?.source?.kind === REPLY_KIND)
+    assert.ok(answerEvent, 'card answer must enter the real DSH session as a reply message')
+    assert.equal(answerEvent.data.source.coordWorkId, delegatedWork.workId)
+    assert.equal(answerEvent.data.source.coordDirectContinuation, true)
+    assert.equal(rt.coordDb.getWork(delegatedWork.workId).status, 'running', 'committed card answer must re-claim the delegated work')
+
+    rt.reconcileScheduler({ reason: 'test_running_card_continuation', kick: false })
+    assert.equal(rt.coordDb.getWork(delegatedWork.workId).status, 'running', 'mid-turn reconcile must not strand the card continuation')
+
+    continuationHold.resolve()
+    await waitUntil(() => rt.coordDb.getWork(delegatedWork.workId).status === 'done', 5_000)
+    rt.reconcileScheduler({ reason: 'test_finished_card_continuation', kick: false })
+    assert.equal(rt.coordDb.getWork(delegatedWork.workId).status, 'done', 'post-turn reconcile must not kill a cleanly settled card continuation')
+    await waitUntil(
+      () => llmCalls.some(call => call.sessionId === 'sess-main'
+        && call.userTexts.some(text => text.includes('completed by Builder') && text.includes('Final report after the user answer.'))),
+      5_000,
+    )
+  })
+
+
+  it('review regression real runtime: nested delegate_work in a card continuation stays inside the delegated work chain', async () => {
+    const { ctx, rt, llmCalls } = await bootRealRuntime('ask-user-nested-delegation', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+        helper: { id: 'helper', name: 'Helper', parts: ['sess-helper'], sessionId: 'sess-helper' },
+      },
+      llmHandler(options, entry) {
+        if (options.sessionId === 'sess-main') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-nested-root', 'delegate_work', {
+              to: 'Builder',
+              goal: 'Ask the user, then delegate one nested step',
+            })
+          }
+          if (entry.callIndex === 2) return textStream('Delegated to Builder.')
+          return textStream('Chief received the nested chain result.')
+        }
+        if (options.sessionId === 'sess-worker') {
+          if (entry.callIndex === 1) {
+            return toolCallStream('tc-nested-ask', 'ask_user', {
+              question: 'May I ask Helper for one step?',
+              options: [{ label: 'Yes' }, { label: 'No' }],
+            })
+          }
+          if (entry.callIndex === 2) {
+            return toolCallStream('tc-nested-child', 'delegate_work', {
+              to: 'Helper',
+              goal: 'Compute the nested helper step',
+            })
+          }
+          if (entry.callIndex === 3) return textStream('I delegated the nested step to Helper.')
+          return textStream('Final worker answer using the nested helper result.')
+        }
+        if (options.sessionId === 'sess-helper') return textStream('Nested helper result.')
+        return textStream('ok')
+      },
+    })
+
+    ctx.connection ??= { fetch: { register: () => () => {} } }
+    rt.pastOwners ??= new Map()
+    rt.own ??= (owner, key) => owner?.[key]
+    rt.ensureCapabilities ??= async () => {}
+    rt.resolveAgent ??= async id => ctx.agents.get(id)
+    rt.phoneServe ??= () => {}
+    installChannel(rt)
+
+    ctx.agents.get('sess-main').followup(createUserMessage({
+      content: [{ type: 'text', text: 'Start the nested delegation chain' }],
+      source: { kind: 'user' },
+    }))
+
+    await waitUntil(() => rt.state.questions?.['sess-worker'] !== undefined, 5_000)
+    const question = rt.state.questions['sess-worker']
+    const delegatedWork = await waitUntil(() => {
+      const work = rt.coordDb.listWorks({ botId: 'worker', kind: 'task', limit: 5 })[0]
+      return work?.status === 'waiting' ? work : undefined
+    }, 5_000)
+
+    await rt.answerQuestion('sess-worker', question.id, { selected: ['Yes'] })
+    const nestedWork = await waitUntil(() => rt.coordDb.listWorks({ botId: 'helper', kind: 'task', limit: 5 })[0], 5_000)
+    assert.equal(nestedWork.parentWorkId, delegatedWork.workId, 'nested delegate_work must parent to the delegated task, not foreground work')
+    assert.notEqual(nestedWork.parentWorkId, 'fg:worker')
+
+    await waitUntil(() => rt.coordDb.getWork(nestedWork.workId).status === 'done', 5_000)
+    await waitUntil(() => rt.coordDb.getWork(delegatedWork.workId).status === 'done', 5_000)
+    rt.reconcileScheduler({ reason: 'test_nested_card_chain_done', kick: false })
+    assert.equal(rt.coordDb.getWork(delegatedWork.workId).status, 'done')
+    await waitUntil(
+      () => llmCalls.some(call => call.sessionId === 'sess-main'
+        && call.userTexts.some(text => text.includes('completed by Builder') && text.includes('Final worker answer using the nested helper result.'))),
+      5_000,
+    )
+  })
+
 })

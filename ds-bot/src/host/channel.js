@@ -250,26 +250,58 @@ export function install(rt) {
     }
   }
 
+  const findUserQuestionWaits = ({ sessionId, kind, cardId }) => {
+    const db = existingCoord()
+    if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
+    const candidateTargets = new Set([
+      ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
+      ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
+    ])
+    const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
+    const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
+    const matches = open.filter((w) => {
+      if (candidateTargets.has(w.targetId)) return true
+      if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
+      if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
+      if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
+      return false
+    })
+    return { db, matches, workBySession }
+  }
+
+  // The card answer is sent as a real user/card reply, not as a coordination relay batch.
+  // Carry the owning work on that reply so the continuation turn can rejoin the delegation
+  // tree; only non-foreground works need lifecycle adoption.
+  const userQuestionReplySource = ({ sessionId, kind, cardId }) => {
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId })
+    if (!db || matches.length === 0) return {}
+    const exactTarget = `${kind}:${cardId}`
+    const ordered = [...matches].sort((a, b) => Number(b.targetId === exactTarget) - Number(a.targetId === exactTarget))
+    let fallback
+    for (const wait of ordered) {
+      const work = db.getWork(wait.workId)
+      if (!work || work.status === 'done' || work.status === 'failed' || work.status === 'stopped') continue
+      const base = { coordWorkId: work.workId, coordWaitTarget: wait.targetId }
+      if (work.kind === 'foreground') {
+        fallback ??= base
+        continue
+      }
+      return {
+        ...base,
+        coordDirectContinuation: true,
+        idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+      }
+    }
+    return fallback ?? {}
+  }
+
   // Closes any open `waits(kind='user_question')` matching a question or view card when the
   // user submits or dismisses it. Runs only on the writable lock-holding host.
   const resolveUserQuestionWait = ({ sessionId, kind, cardId, status = 'resolved', resolution }) => {
-    const db = existingCoord()
-    if (!db || db.readonly || db.isClosed?.()) return
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId })
+    if (!db || db.readonly || db.isClosed?.()) return undefined
     try {
-      const candidateTargets = new Set([
-        ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
-        ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
-      ])
-      const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
-      const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
-      const matches = open.filter((w) => {
-        if (candidateTargets.has(w.targetId)) return true
-        if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
-        if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
-        if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
-        return false
-      })
-      if (matches.length === 0) return
+      if (matches.length === 0) return { matches: [], resolvedWorkIds: [] }
       const realWokenWorkIds = []
       db.transaction(() => {
         for (const w of matches) {
@@ -300,8 +332,10 @@ export function install(rt) {
       for (const workId of realWokenWorkIds) {
         void Promise.resolve(rt.kickScheduler?.({ workId })).catch(() => {})
       }
+      return { matches, resolvedWorkIds: matches.map(w => w.workId) }
     } catch (error) {
       rt.warn?.('ds-bot: resolving user_question wait (%s) failed: %s', cardId ?? sessionId, error?.message ?? error)
+      return undefined
     }
   }
 
@@ -1895,12 +1929,13 @@ export function install(rt) {
     if (question === undefined || question.id !== questionId) throw Object.assign(new Error('This question is no longer open'), { code: 'bot/stale' })
     const reply = questionReply(question, answer)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'question', cardId: questionId })
     // Claim the question before queueing so a second answer is refused.
     delete state.questions[sessionId]
     try {
       await rt.ensureCapabilities(sessionId)
       const agent = await rt.resolveAgent(sessionId)
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
       await ctx.sessions.flush(agent.session)
     } catch (error) {
       state.questions[sessionId] ??= question
@@ -1925,6 +1960,7 @@ export function install(rt) {
     if (checked.error !== undefined) throw Object.assign(new Error(checked.error), { code: 'bot/invalid' })
     const reply = viewReply(pending, action, values)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'view', cardId: viewId })
     // Claim the view before queueing so a second answer is refused.
     delete state.views[sessionId]
     let consumed = false
@@ -1939,7 +1975,7 @@ export function install(rt) {
         issueReportResult = await rt.settleIssueReport(sessionId, pending.issueDraft)
         reply.text = JSON.stringify({ ...JSON.parse(reply.text), issueReportResult })
       }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
       await ctx.sessions.flush(agent.session)
     } catch (error) {
       if (!consumed) state.views[sessionId] ??= pending
