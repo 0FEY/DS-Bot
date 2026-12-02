@@ -782,6 +782,18 @@ export function install(rt) {
 
   const groupAnswerWait = (db, request) => db?.listWaits({ kind: 'secret', targetId: `secret:${request.id}`, limit: 1 })[0]
 
+  function closeOrphanedGroupRequest(botId, request, db) {
+    if (request.roomId === undefined || (request.status !== 'pending' && request.answerPending !== true)) return false
+    const wait = groupAnswerWait(db, request)
+    const work = wait === undefined ? undefined : db.getWork(wait.workId)
+    if (groupSecretSession(botId, request) !== undefined
+      && (wait === undefined || (work && !TERMINAL_WORK_STATUSES.has(work.status)))) return false
+    settle(botId, request, 'canceled')
+    delete request.answerPending
+    cancelCoordSecretWait(request.id, 'group_work_gone')
+    return true
+  }
+
   async function deliverGroupAnswer(botId, request, { recover = false } = {}) {
     const db = existingWritableCoordDb()
     const wait = groupAnswerWait(db, request)
@@ -851,8 +863,13 @@ export function install(rt) {
     const db = existingWritableCoordDb()
     const recovering = new Set()
     await mutate(async () => {
+      let closed = false
       for (const [botId, requests] of Object.entries(state.secretRequests ?? {})) {
         for (const request of requests) {
+          if (closeOrphanedGroupRequest(botId, request, db)) {
+            closed = true
+            continue
+          }
           if (request.roomId === undefined || request.status === 'pending' || request.answerPending !== true || request.answerDelivered
             || groupVaultSession(botId, request) === undefined) continue
           const wait = groupAnswerWait(db, request)
@@ -871,6 +888,7 @@ export function install(rt) {
           }
         }
       }
+      if (closed) await rt.save({ required: true })
     })
     return recovering
   }
@@ -1011,9 +1029,11 @@ export function install(rt) {
   // use the key now) or shows the form that still applies.
   function reconcile(name, notes, except) {
     const secret = secrets.get(name)
+    const db = existingReadableCoordDb()
     for (const [botId, list] of Object.entries(state.secretRequests ?? {})) {
       for (const request of list) {
-        if (request.status !== 'pending' || request.name !== name || request === except) continue
+        if (request.name !== name || request === except) continue
+        if (closeOrphanedGroupRequest(botId, request, db) || request.status !== 'pending') continue
         if ((request.delivery ?? 'vault') !== 'vault') continue
         if (request.roomId !== undefined && groupVaultSession(botId, request) === undefined) continue
         if (except?.roomId === undefined && canUse(secret, botId)) {
@@ -1049,7 +1069,15 @@ export function install(rt) {
     if (request?.status === 'pending') onPersisted(notes)
     reconcile(name, notes, request)
     await rt.save({ required: notes.some(([, , request]) => request?.roomId !== undefined) })
-    for (const [botId, text, request, status] of notes) await tell(botId, text, request, status)
+    for (const [botId, text, noteRequest, status] of notes) {
+      try {
+        await tell(botId, text, noteRequest, status)
+      } catch (error) {
+        if (noteRequest?.roomId === undefined
+          || (!closeOrphanedGroupRequest(botId, noteRequest, existingReadableCoordDb()) && noteRequest.status !== 'canceled')) throw error
+        await rt.save({ required: true })
+      }
+    }
   }
 
   const cleanValue = (raw) => {

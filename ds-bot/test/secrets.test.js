@@ -913,6 +913,26 @@ test('group vault shell masks short values inside stdout and stderr', async (t) 
   assert.deepEqual(result.value, { stdout: 'prefix[secret]suffix', stderr: 'errorPIN[secret]invalid' })
 })
 
+test('settings can save a key after its linked group work fails', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const name = 'FAILED_GROUP_KEY'
+  const db = rt.coordDb
+  const { work } = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' })
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = rt.state.secretRequests.b2
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 1)
+  db.settleWork({ workId: work.workId, outcome: 'failed', force: true })
+  const value = fresh()
+  assert.equal((await bench.call('secret-set', { name, value })).ok, true)
+  assert.equal(rt.secretValue(name), value)
+  assert.equal(request.status, 'canceled')
+  assert.notEqual(request.answerPending, true)
+  assert.equal((await bench.view()).inbox.items.some(item => item.ref === request.id), false)
+  assert.deepEqual(bench.delivered, [])
+})
+
 test('tool results and model requests lose the values', async (t) => {
   const bench = start()
   t.after(bench.stop)
