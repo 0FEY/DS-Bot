@@ -74,7 +74,8 @@ function replayBatchBytes(events, start, end, signal) {
   signal.throwIfAborted()
   const batch = events.slice(start, end)
   if (batch.some((event, offset) => event.seq !== start + offset)) throw traceUnavailable()
-  return bytes(batch)
+  // Between batches, one comma replaces the two adjacent array brackets.
+  return bytes(batch) - (start === 0 ? 0 : 1)
 }
 
 function observationEvents(observation, beforeSeq, signal) {

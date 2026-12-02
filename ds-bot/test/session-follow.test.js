@@ -177,6 +177,51 @@ test('Classic trace reads one observation per request for a journal over 25,000 
   assert.equal(asked.page.length, 0)
 })
 
+test('Classic trace accepts exactly 32 MiB of journal JSON across batches and refuses one byte more', async (t) => {
+  const session = Session.create('classic-a')
+  const position = { turn: 1, step: 1 }
+  session.append('step/start', position)
+  const system = createSystemMessage('system at the replay limit')
+  session.append('system/message', { ...position, message: system }, { surfaceOp: 'append' })
+  const attempt = session.append('assistant/attempt', { ...position, stream: [] })
+  while (session.seq < 1024) session.append('step/end', position)
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'é' }] })
+  const last = session.append('user/message', user, { surfaceOp: 'append' })
+  const base = session.snapshotEvents()
+  const budget = 32 * 1024 * 1024
+  const bytes = events => Buffer.byteLength(JSON.stringify(events))
+  const pad = 'x'.repeat(budget - bytes(base))
+  const sized = extra => Object.freeze([
+    ...base.slice(0, -1),
+    { ...last, data: { ...user, content: [{ type: 'text', text: `é${pad}${extra}` }] } },
+  ])
+  let journal = sized('')
+  assert.equal(bytes(journal), budget)
+  const { call, stop } = start({
+    team: CLASSIC_TEAM,
+    page: ({ beforeSeq }) => ({
+      cursor: journal.length - 1,
+      hasMore: false,
+      records: journal.slice(0, beforeSeq).map(event => ({ type: 'event', event })),
+    }),
+    services: { sessionQuery: { async observeSession() {
+      return { cursor: journal.length - 1, header: { cwd: '/workspace' }, events: journal, [Symbol.dispose]() {} }
+    } } },
+  })
+  t.after(stop)
+  const trace = args => call('session-trace', { sessionId: 'classic-a', ...args })
+  const exact = await trace({})
+  assert.equal(exact.ok, true, JSON.stringify(exact.error))
+  assert.deepEqual(exact.value.selected, { ...position, startSeq: 0, requestThroughSeq: attempt.seq - 1 })
+  assert.deepEqual(exact.value.prompt.messages, [system])
+  const tail = session.append('step/end', position)
+  journal = Object.freeze([...journal, tail])
+  assert.deepEqual(await trace({ beforeSeq: tail.seq }), exact)
+  journal = sized('x')
+  assert.equal(bytes(journal), budget + 1)
+  assert.equal((await trace({})).error.code, 'bot/limit')
+})
+
 test('Classic subagent discovery preserves direct parents and excludes external and unreadable transcripts', async (t) => {
   const roots = []
   const { call, stop } = start({
