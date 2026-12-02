@@ -325,9 +325,7 @@ export function install(rt) {
     }
     return true
   }
-  const isPrivateBotCardEntry = (cardKey, entry) => cardKey.startsWith('a:')
-    && (rt.isPrivacyApproval?.(cardKey.slice(2)) === true
-      || (typeof entry?.binding === 'string' && entry.binding.startsWith('bot:') && rt.isPrivate?.(entry.binding.slice(4)) === true))
+  const isLegacyPrivacyCard = cardKey => cardKey.startsWith('a:') && rt.isPrivacyApproval?.(cardKey.slice(2)) === true
   const runtimeOf = async (id) => {
     let held = runtimes.get(id)
     if (held !== undefined) return held
@@ -349,7 +347,9 @@ export function install(rt) {
         // One-time migration on upgrade: scrub `entry.text` from ALL pre-existing `a:` cards
         // (including v0.4.2 SQLite-less cards where the Bot may later have disabled private mode)
         // so legacy private approval text can never be re-transmitted on settle/edit.
-        const shouldScrub = (!hasPrivacyScrub && cardKey.startsWith('a:')) || isPrivateBotCardEntry(cardKey, entry)
+        // Post-upgrade normal approvals on Private Bots stay intact; only verified privacy
+        // approval IDs under legacy `a:` keys are scrubbed after migration completes.
+        const shouldScrub = (!hasPrivacyScrub && cardKey.startsWith('a:')) || isLegacyPrivacyCard(cardKey)
         if (shouldScrub && entry.text !== undefined) {
           entry.text = undefined
           scrubbedLegacyPrivacy = true
@@ -2142,11 +2142,10 @@ export function install(rt) {
     if (runner?.handle.edit === undefined || data === undefined) return
     for (const [cardKey, entries] of Object.entries(data.cards)) {
       for (const entry of entries) {
-        const legacyPrivacy = isPrivateBotCardEntry(cardKey, entry)
+        const legacyPrivacy = isLegacyPrivacyCard(cardKey)
         if (legacyPrivacy && entry.text !== undefined) {
-          // Scrub pre-upgrade legacy `a:` text on privacy approvals / Private Bots before any
-          // edit or save so private outbound content (including v0.4.2 cards with no SQLite
-          // wait row) is never re-transmitted to third-party IM APIs.
+          // Scrub any legacy `a:` text on verified privacy approvals before any edit or save
+          // so private outbound content is never re-transmitted to third-party IM APIs.
           entry.text = undefined
           scheduleWrite(conn.id)
         }
@@ -2180,7 +2179,7 @@ export function install(rt) {
               : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
       for (const [cardKey, entries] of Object.entries(data.cards)) {
         for (const entry of entries) {
-          if (isPrivateBotCardEntry(cardKey, entry) && entry.text !== undefined) {
+          if (isLegacyPrivacyCard(cardKey) && entry.text !== undefined) {
             entry.text = undefined
             touched = true
           }

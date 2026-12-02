@@ -387,11 +387,13 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   assert.ok(!scrubbedRaw.includes(V042_UNPRIV_CANARY))
   assert.equal(JSON.parse(scrubbedRaw).privacyCardsScrubbed, true, 'persistRuntime must write privacyCardsScrubbed flag')
 
-  // Verify post-upgrade normal (non-privacy) approval cards survive a restart with their text intact.
+  // Verify post-upgrade normal (non-privacy) approval cards survive a restart with their text
+  // intact — including normal approvals bound to a Private Bot (`bot:v`).
   await s2.close()
   const postUpgradeParsed = JSON.parse(readFileSync(runtimePath, 'utf8'))
   assert.equal(postUpgradeParsed.privacyCardsScrubbed, true, 'closed runtime file keeps privacyCardsScrubbed flag')
   postUpgradeParsed.cards['a:post-upgrade-normal-1'] = [{ chatKey: 'dm-u1', binding: 'bot:a', numbered: true, messageId: '202', text: 'Chief wants to run echo post-upgrade-ok' }]
+  postUpgradeParsed.cards['a:post-upgrade-private-bot-normal-1'] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '203', text: 'Vault wants to run echo private-bot-normal-ok' }]
   writeFileSync(runtimePath, JSON.stringify(postUpgradeParsed))
 
   const s3 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
@@ -402,6 +404,9 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   const normalEdit = s3.fake.edited.find(e => e.messageId === '202')
   assert.ok(normalEdit, 'post-upgrade normal approval card receives settled edit')
   assert.match(normalEdit.text, /echo post-upgrade-ok/, 'post-upgrade normal approval card text must survive restart')
+  const privateBotNormalEdit = s3.fake.edited.find(e => e.messageId === '203')
+  assert.ok(privateBotNormalEdit, 'post-upgrade Private Bot normal approval card receives settled edit')
+  assert.match(privateBotNormalEdit.text, /echo private-bot-normal-ok/, 'post-upgrade Private Bot normal approval card text must survive restart')
 
   s3.fake.sent.length = 0
   s3.prompts.length = 0
