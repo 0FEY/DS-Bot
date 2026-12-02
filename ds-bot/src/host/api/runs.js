@@ -667,16 +667,17 @@ export function createRunCoordinator(rt, auth) {
 
   function emitRunEvent(tracker, type, data) {
     tracker.eventSeq += 1
+    // Single-run and global SSE frames (both live and replayed) are external-
+    // facing: scrub any error payload once here and reuse it for every stream.
+    const payload = {
+      runId: tracker.run.runId,
+      ...data,
+      ...(data?.error !== undefined && data.error !== null ? { error: sanitizeRunError(data.error) } : {}),
+    }
     const entry = {
       id: `${tracker.run.runId}:${tracker.eventSeq}`,
       event: type,
-      data: {
-        runId: tracker.run.runId,
-        ...data,
-        // SSE frames and their replay buffer are external-facing too: scrub any
-        // error payload exactly like toPublicView does.
-        ...(data?.error !== undefined && data.error !== null ? { error: sanitizeRunError(data.error) } : {}),
-      },
+      data: payload,
     }
     tracker.events.push(entry)
     if (tracker.events.length > EVENT_BUFFER_MAX) tracker.events.shift()
@@ -684,9 +685,8 @@ export function createRunCoordinator(rt, auth) {
       try { listener(entry) } catch { /* isolate subscriber errors */ }
     }
     rt.apiEmitGlobal?.(type, {
-      runId: tracker.run.runId,
       target: tracker.run.target,
-      ...data,
+      ...payload,
     })
   }
 
@@ -1496,7 +1496,7 @@ export function createRunCoordinator(rt, auth) {
         throw Object.assign(new Error('Run ended before dispatch'), { status: 409, code: 'api/cancelled' })
       }
       assertRunAuthorized(record, principal)
-      if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+      if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     }
     const content = text === '' ? [] : [{ type: 'text', text }]
     const files = []
@@ -1523,7 +1523,7 @@ export function createRunCoordinator(rt, auth) {
   }
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
-    if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     if (mode === 'task') {
       throw Object.assign(
         new Error('External API mode="task" was retired because per-Bot background task sessions were removed (#2808). Use mode="chat" instead.'),
@@ -1642,7 +1642,7 @@ export function createRunCoordinator(rt, auth) {
   }
 
   async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal }) {
-    if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     let cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })

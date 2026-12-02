@@ -487,3 +487,146 @@ test('inbound media with a blob: URL never downloads even when it embeds a trust
   const blobs = hits.filter(hit => hit.url.startsWith('blob:'))
   assert.equal(blobs.length, 0, `zero bytes fetched for blob media: ${JSON.stringify(blobs)}`)
 })
+
+test('QR login rejects untrusted internal, metadata, downgraded, and off-origin baseurl values', async () => {
+  const maliciousBases = [
+    'http://127.0.0.1:8080',
+    'http://169.254.169.254',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://attacker.example/',
+    'http://ilinkai.weixin.qq.com/',
+    'https://ilinkai.weixin.qq.com:8443/',
+    'https://user:pass@ilinkai.weixin.qq.com/',
+    'blob:https://ilinkai.weixin.qq.com/9f0d2e1c-0000-0000-0000-abcdefabcdef',
+    'https://ilinkai.weixin.qq.com/?evil=1',
+    'https://ilinkai.weixin.qq.com.evil.com/',
+  ]
+
+  // 1) Default production config (no env.config override): every malicious or
+  // downgraded baseurl returned by QR status must be refused before persisting.
+  for (const malicious of maliciousBases) {
+    const warns = []
+    const fetchMock = async (url) => {
+      const href = String(url)
+      if (href.includes('/ilink/bot/get_bot_qrcode')) {
+        return new Response(JSON.stringify({ qrcode: 'qr-sec-1', qrcode_img_content: 'weixin://qr/sec' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (href.includes('/ilink/bot/get_qrcode_status')) {
+        return new Response(JSON.stringify({
+          status: 'confirmed',
+          bot_token: 'wx-tok',
+          baseurl: malicious,
+          ilink_bot_id: 'bot-1',
+          ilink_user_id: 'owner-1',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`unexpected fetch: ${href}`)
+    }
+    const env = {
+      fetch: fetchMock,
+      config: {},
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn: (...args) => warns.push(args.join(' ')) },
+    }
+    const { loginId } = await weixin.loginStart(env)
+    await assert.rejects(
+      () => weixin.loginWait(loginId, env),
+      error => /untrusted server address/i.test(error?.message ?? '') && error.permanent === true,
+      `QR login must reject baseurl=${malicious}`,
+    )
+    assert.ok(warns.some(line => /untrusted baseurl/.test(line)), `expected warning for ${malicious}: ${JSON.stringify(warns)}`)
+    // Rejected loginId must be invalidated so it cannot be replayed.
+    assert.deepEqual(await weixin.loginWait(loginId, env), { status: 'expired' })
+  }
+
+  // 2) Explicitly configured local relay: a different loopback port or metadata
+  // origin must still be rejected — only the exact configured origin passes.
+  const fake = await fakeIlink()
+  try {
+    for (const malicious of ['http://127.0.0.1:8080', 'http://169.254.169.254']) {
+      const warns = []
+      const fetchMock = async (url) => {
+        const href = String(url)
+        if (href.includes('/ilink/bot/get_bot_qrcode')) {
+          return new Response(JSON.stringify({ qrcode: 'qr-sec-2', qrcode_img_content: 'weixin://qr/sec2' }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({
+          status: 'confirmed',
+          bot_token: 'wx-tok',
+          baseurl: malicious,
+          ilink_bot_id: 'bot-1',
+          ilink_user_id: 'owner-1',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      const env = makeEnv(fake, {}, warns, fetchMock)
+      const { loginId } = await weixin.loginStart(env)
+      await assert.rejects(
+        () => weixin.loginWait(loginId, env),
+        error => /untrusted server address/i.test(error?.message ?? '') && error.permanent === true,
+        `configured relay must still reject baseurl=${malicious}`,
+      )
+      assert.ok(warns.some(line => /untrusted baseurl/.test(line)))
+    }
+  } finally {
+    await fake.close()
+  }
+})
+
+test('QR login accepts official iLink HTTPS origins and exact configured baseUrl origins', async () => {
+  const runLogin = async (baseurl, config = {}) => {
+    const fetchMock = async (url) => {
+      const href = String(url)
+      if (href.includes('/ilink/bot/get_bot_qrcode')) {
+        return new Response(JSON.stringify({ qrcode: 'qr-ok', qrcode_img_content: 'weixin://qr/ok' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      const payload = {
+        status: 'confirmed',
+        bot_token: 'wx-tok',
+        ilink_bot_id: 'bot-1',
+        ilink_user_id: 'owner-1',
+        ...(baseurl !== undefined ? { baseurl } : {}),
+      }
+      return new Response(JSON.stringify(payload), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })
+    }
+    const env = {
+      fetch: fetchMock,
+      config,
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn: () => {} },
+    }
+    const { loginId } = await weixin.loginStart(env)
+    return weixin.loginWait(loginId, env)
+  }
+
+  // Official iLink origins pass with no custom config.
+  const prodDefault = await runLogin('https://ilinkai.weixin.qq.com')
+  assert.equal(prodDefault.status, 'done')
+  assert.equal(prodDefault.connection.settings.baseUrl, 'https://ilinkai.weixin.qq.com')
+
+  const prodShard = await runLogin('https://sz.ilinkai.weixin.qq.com/')
+  assert.equal(prodShard.status, 'done')
+  assert.equal(prodShard.connection.settings.baseUrl, 'https://sz.ilinkai.weixin.qq.com/')
+
+  // Omitted baseurl falls back to the default official QR_BASE.
+  const omitted = await runLogin(undefined)
+  assert.equal(omitted.status, 'done')
+  assert.equal(omitted.connection.settings.baseUrl, 'https://ilinkai.weixin.qq.com/')
+
+  // Exact origin configured in baseUrl passes, while a downgraded scheme fails.
+  const custom = await runLogin('https://relay.example.com/', { baseUrl: 'https://relay.example.com/' })
+  assert.equal(custom.status, 'done')
+  assert.equal(custom.connection.settings.baseUrl, 'https://relay.example.com/')
+
+  await assert.rejects(
+    () => runLogin('http://relay.example.com/', { baseUrl: 'https://relay.example.com/' }),
+    error => /untrusted server address/i.test(error?.message ?? '') && error.permanent === true,
+  )
+})

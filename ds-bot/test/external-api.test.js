@@ -1695,3 +1695,252 @@ test('a stored run.error carrying host paths is sanitized on the REST and MCP wi
   assert.equal(sentRun.error.message, 'Internal server error')
   assert.ok(!JSON.stringify(sent).includes('/Users/'), 'no host path leaks through dsbot_send_to_bot')
 })
+
+// Parse SSE frames from a ReadableStream until `done(frames)` returns true.
+async function readSseFrames(response, done, timeoutMs = 4_000) {
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const frames = []
+  let buffer = ''
+  const deadline = Date.now() + timeoutMs
+  const parseFrame = (raw) => {
+    let id = null
+    let event = null
+    const dataLines = []
+    for (const line of raw.split('\n')) {
+      if (line.startsWith('id:')) id = line.slice(3).trim()
+      else if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    }
+    if (!event && dataLines.length === 0) return null
+    const rawData = dataLines.join('\n')
+    let data = rawData
+    try { data = JSON.parse(rawData) } catch {}
+    return { id, event, data, raw }
+  }
+  while (Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now())
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise(resolve => setTimeout(() => resolve({ timeout: true }), remaining)),
+    ])
+    if (chunk.timeout || chunk.done) break
+    buffer += decoder.decode(chunk.value, { stream: true })
+    let cut
+    while ((cut = buffer.indexOf('\n\n')) !== -1) {
+      const parsed = parseFrame(buffer.slice(0, cut))
+      buffer = buffer.slice(cut + 2)
+      if (parsed) frames.push(parsed)
+    }
+    if (done(frames)) break
+  }
+  await reader.cancel().catch(() => {})
+  return frames
+}
+
+test('global SSE live and replay streams sanitize run.error identically to single-run SSE', async (t) => {
+  const corruptMessage = 'Session log is corrupt and quarantined read-only; original data was not modified. '
+    + 'Quit DS Bot, keep a backup of /Users/<user>/dsh/sessions/abc.jsonl, and run: '
+    + 'ds-bot repair-session "/Users/<user>/dsh/sessions/abc.jsonl"'
+  const pathTurnMessage = 'Failed while reading /Users/<user>/dsh/sessions/turn.jsonl with Bearer sk-secret123456789'
+  let call = 0
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, emitSessionEvent, nextSeq }) {
+      call += 1
+      const error = call === 1
+        ? { code: 'session/log_unreadable', message: corruptMessage }
+        : { code: 'bot/turn-failed', message: pathTurnMessage }
+      emitSessionEvent(sessionId, {
+        type: 'turn/end',
+        seq: nextSeq(),
+        time: Date.now(),
+        data: { turn: 1, reason: { kind: 'error', error } },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Global SSE probe', scopes: ['read', 'message', 'event:ingest'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // Emit one benign anchor event first so we have a Last-Event-ID before the failures.
+  const anchorRes = await fetch(`${view.baseUrl}/v1/events`, {
+    method: 'POST', headers, body: JSON.stringify({ target: { kind: 'bot', id: 'b1' }, title: 'anchor', summary: 'start', dryRun: true }),
+  })
+  assert.ok(anchorRes.ok, `expected 2xx from /v1/events, got ${anchorRes.status}`)
+
+  // Connect live global SSE stream before triggering the two failing runs.
+  const liveCtrl = new AbortController()
+  const liveRes = await fetch(`${view.baseUrl}/v1/events/stream?botId=b1`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: liveCtrl.signal,
+  })
+  assert.equal(liveRes.status, 200)
+  const livePromise = readSseFrames(liveRes, frames => frames.filter(f => f.event === 'run.failed').length >= 2)
+
+  // Trigger a harmless anchor event on the live stream to obtain an exact event id before the failures.
+  await fetch(`${view.baseUrl}/v1/events`, {
+    method: 'POST', headers, body: JSON.stringify({ target: { kind: 'bot', id: 'b1' }, title: 'before-fail', summary: 'marker', dryRun: true }),
+  })
+  const run1 = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'fail 1', wait: 5 }),
+  }).then(r => r.json())
+  const run2 = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'fail 2', wait: 5 }),
+  }).then(r => r.json())
+
+  const liveFrames = await livePromise
+  liveCtrl.abort()
+
+  const assertSanitizedPair = (frames, label) => {
+    const failed = frames.filter(f => f.event === 'run.failed')
+    assert.equal(failed.length, 2, `${label}: expected 2 run.failed frames, got ${JSON.stringify(frames)}`)
+    const first = failed.find(f => f.data?.runId === run1.runId)
+    const second = failed.find(f => f.data?.runId === run2.runId)
+    assert.ok(first && second, `${label}: both runs present`)
+    assert.equal(first.data.error.code, 'session/log_unreadable', `${label}: code preserved`)
+    assert.equal(first.data.error.message, 'Internal server error', `${label}: corrupt-log guidance masked`)
+    assert.ok(!first.raw.includes('/Users/'), `${label}: no host path in run 1`)
+    assert.ok(!first.raw.includes('repair-session'), `${label}: no repair command in run 1`)
+
+    assert.equal(second.data.error.code, 'bot/turn-failed', `${label}: turn-failed code preserved`)
+    assert.match(second.data.error.message, /^Failed while reading /, `${label}: safe prose kept`)
+    assert.ok(!second.raw.includes('/Users/'), `${label}: no host path in run 2`)
+    assert.ok(!second.raw.includes('sk-secret123456789'), `${label}: no credential in run 2`)
+  }
+
+  assertSanitizedPair(liveFrames, 'global SSE live')
+
+  // Replay via Last-Event-ID from the marker event right before the two failures.
+  const marker = liveFrames.find(f => f.event === 'external.event')
+  assert.ok(marker?.id, `marker event id present: ${JSON.stringify(liveFrames)}`)
+  const replayCtrl = new AbortController()
+  const replayRes = await fetch(`${view.baseUrl}/v1/events/stream?botId=b1`, {
+    headers: { Authorization: `Bearer ${token}`, 'Last-Event-ID': marker.id },
+    signal: replayCtrl.signal,
+  })
+  assert.equal(replayRes.status, 200)
+  const replayFrames = await readSseFrames(replayRes, frames => frames.filter(f => f.event === 'run.failed').length >= 2)
+  replayCtrl.abort()
+  assertSanitizedPair(replayFrames, 'global SSE replay')
+
+  // Single-run SSE replay matches the exact same sanitized payload.
+  const singleCtrl = new AbortController()
+  const singleRes = await fetch(`${view.baseUrl}/v1/runs/${run1.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: singleCtrl.signal,
+  })
+  assert.equal(singleRes.status, 200)
+  const singleFrames = await readSseFrames(singleRes, frames => frames.some(f => f.event === 'run.failed'))
+  singleCtrl.abort()
+  const singleFailed = singleFrames.find(f => f.event === 'run.failed')
+  assert.deepEqual(singleFailed?.data?.error, { code: 'session/log_unreadable', message: 'Internal server error' })
+})
+
+test('REST 503 bot/read-only and non-500 errors strip host paths, hostnames, and PIDs while keeping local store diagnostics', async (t) => {
+  const { sendError } = await import('../src/host/api/routes.js')
+  const h = createHarness()
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'ReadOnly probe', scopes: ['read', 'message', 'team:manage'], targetScope: 'all_public', confirmHighRisk: true,
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // 1) Simulate real store.js read-only diagnostic messages (both lock-holder
+  // and stuck-state shapes) on the live gateway: REST (503) and MCP must return
+  // the fixed public message without leaking host data path, hostname, or PID.
+  const lockMsg = 'The Bot team in /Users/<user>/Agent/dsbot is open in another dsh (Web or Desktop, pid 42424 on Secret-MacBook.local). This window shows the team but cannot change it; close the other one and reload.'
+  const stuckMsg = 'The Bot team file /Users/<user>/Agent/dsbot/state.json could not be read (EACCES). DS Bot does not change it; fix or move the file and reload.'
+  const realReadOnly = h.rt.readOnly
+  try {
+    for (const diagnostic of [lockMsg, stuckMsg]) {
+      h.rt.readOnly = () => diagnostic
+      // Local desktop UI / store.js diagnostic stays intact on rt.readOnly().
+      assert.equal(h.rt.readOnly(), diagnostic)
+
+      const restRes = await fetch(`${view.baseUrl}/v1/bots`, {
+        method: 'POST', headers, body: JSON.stringify({ name: 'NewBot' }),
+      })
+      assert.equal(restRes.status, 503)
+      const restBody = await restRes.json()
+      assert.equal(restBody.error.code, 'bot/read-only')
+      assert.equal(restBody.error.message, 'Host is read-only')
+      const restWire = JSON.stringify(restBody)
+      assert.ok(!restWire.includes('/Users/'), 'REST 503 leaks no host path')
+      assert.ok(!restWire.includes('Secret-MacBook.local'), 'REST 503 leaks no hostname')
+      assert.ok(!restWire.includes('42424'), 'REST 503 leaks no PID')
+      assert.ok(!restWire.includes('EACCES'), 'REST 503 leaks no OS error')
+
+      const runRes = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+        method: 'POST', headers, body: JSON.stringify({ text: 'hi' }),
+      })
+      assert.equal(runRes.status, 503)
+      const runBody = await runRes.json()
+      assert.equal(runBody.error.code, 'bot/read-only')
+      assert.equal(runBody.error.message, 'Host is read-only')
+      assert.ok(!JSON.stringify(runBody).includes('/Users/'))
+
+      const mcpRes = await fetch(`${view.baseUrl}/mcp`, {
+        method: 'POST', headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dsbot_send_to_bot', arguments: { bot: 'Chief', text: 'hi' } } }),
+      }).then(r => r.json())
+      const mcpErr = JSON.parse(mcpRes.result.content[0].text).error
+      assert.equal(mcpErr.code, 'bot/read-only')
+      assert.equal(mcpErr.message, 'Host is read-only')
+      assert.ok(!JSON.stringify(mcpRes).includes('/Users/'))
+      assert.ok(!JSON.stringify(mcpRes).includes('Secret-MacBook.local'))
+      assert.ok(!JSON.stringify(mcpRes).includes('42424'))
+    }
+  } finally {
+    h.rt.readOnly = realReadOnly
+  }
+
+  // 2) Direct sendError check for non-500 errors thrown from deeper host layers
+  // (e.g. store/session/turn layers): paths, credentials, lock PID/hostname,
+  // and corrupt-session operator guidance must all be sanitized on the wire.
+  const capture = (error) => {
+    let status
+    let body
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead(code) { status = code },
+      end(payload) { body = JSON.parse(payload); this.writableEnded = true },
+    }
+    sendError(res, error)
+    return { status, body }
+  }
+
+  const roDirect = capture(Object.assign(new Error(lockMsg), { code: 'bot/read-only' }))
+  assert.equal(roDirect.status, 503)
+  assert.equal(roDirect.body.error.code, 'bot/read-only')
+  assert.equal(roDirect.body.error.message, 'Host is read-only')
+  assert.ok(!JSON.stringify(roDirect.body).includes('/Users/'))
+  assert.ok(!JSON.stringify(roDirect.body).includes('Secret-MacBook.local'))
+  assert.ok(!JSON.stringify(roDirect.body).includes('42424'))
+
+  const non500Path = capture(Object.assign(
+    new Error('Cannot load /Users/<user>/private/state.json with Bearer sk-secret123456789'),
+    { status: 400, code: 'bot/invalid' },
+  ))
+  assert.equal(non500Path.status, 400)
+  assert.equal(non500Path.body.error.code, 'bot/invalid')
+  assert.match(non500Path.body.error.message, /^Cannot load /)
+  assert.ok(!JSON.stringify(non500Path.body).includes('/Users/'), '400 error strips host path')
+  assert.ok(!JSON.stringify(non500Path.body).includes('sk-secret123456789'), '400 error strips credentials')
+
+  const non500Corrupt = capture(Object.assign(
+    new Error('Quit DS Bot, keep a backup of /Users/<user>/dsh/sessions/abc.jsonl, and run: ds-bot repair-session "/Users/<user>/dsh/sessions/abc.jsonl"'),
+    { status: 503, code: 'session/log_unreadable' },
+  ))
+  assert.equal(non500Corrupt.status, 503)
+  assert.equal(non500Corrupt.body.error.code, 'session/log_unreadable')
+  assert.equal(non500Corrupt.body.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(non500Corrupt.body).includes('/Users/'))
+  assert.ok(!JSON.stringify(non500Corrupt.body).includes('repair-session'))
+})

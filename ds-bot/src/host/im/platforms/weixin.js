@@ -39,6 +39,48 @@ const SESSION_EXPIRED = -14
 // last one repeats while the network stays down, like the poll's own retry.
 const START_RETRY_DELAYS_MS = [250, 1_000, 3_000]
 
+const isOfficialWeixinHost = hostname => /(^|\.)(wechat|weixin)\.qq\.com$/i.test(hostname)
+  || /(^|\.)wechat\.com$/i.test(hostname)
+
+const hasMatchingOrigin = (url, bases) => {
+  for (const raw of bases) {
+    try {
+      if (!raw) continue
+      const candidate = new URL(String(raw))
+      if ((candidate.protocol === 'http:' || candidate.protocol === 'https:')
+        && candidate.username === '' && candidate.password === ''
+        && candidate.origin === url.origin) {
+        return true
+      }
+    } catch {}
+  }
+  return false
+}
+
+// QR login receives a server-supplied `baseurl` that becomes both the API
+// target and a trusted media/upload origin. Never let a compromised or MITM
+// QR endpoint widen that trust boundary onto arbitrary, internal, or
+// downgraded origins: accept only official iLink HTTPS hosts on the default
+// port or an exact origin the user explicitly configured.
+const trustedIlinkBase = (raw, configuredBases = []) => {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  let url
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (url.username !== '' || url.password !== '') return undefined
+  if (url.search !== '' || url.hash !== '') return undefined
+  const official = isOfficialWeixinHost(url.hostname)
+    && url.protocol === 'https:'
+    && (url.port === '' || url.port === '443')
+  return official || hasMatchingOrigin(url, configuredBases) ? trimmed : undefined
+}
+
 // One trust rule covers every URL the server tells this client to talk to —
 // the upload target in sendImage and the inbound media downloads alike. A
 // configured self-hosted relay or CDN origin is trusted by exact ORIGIN match
@@ -56,19 +98,8 @@ const trustedMediaUrl = (url, customBases) => {
   // (or any other scheme nesting an https inner URL) would inherit the trust
   // of a configured https relay origin it merely embeds.
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
-  const allowedCustomOrigin = (() => {
-    for (const raw of customBases) {
-      try {
-        if (!raw) continue
-        const base = new URL(String(raw))
-        if ((base.protocol === 'http:' || base.protocol === 'https:') && base.origin === url.origin) return true
-      } catch {}
-    }
-    return false
-  })()
-  const trustedProdHost = (CDN_HOSTS.has(url.hostname)
-    || /(^|\.)(wechat|weixin)\.qq\.com$/i.test(url.hostname)
-    || /(^|\.)wechat\.com$/i.test(url.hostname))
+  const allowedCustomOrigin = hasMatchingOrigin(url, customBases)
+  const trustedProdHost = (CDN_HOSTS.has(url.hostname) || isOfficialWeixinHost(url.hostname))
     && url.protocol === 'https:'
     && (url.port === '' || url.port === '443')
   return url.username === '' && url.password === ''
@@ -78,8 +109,8 @@ const trustedMediaUrl = (url, customBases) => {
 // iLink answers with the bare host (no trailing slash), and the request URL is
 // built by appending a path: normalize to exactly one slash either way.
 const withSlash = value => `${String(value).replace(/\/+$/, '')}/`
-const qrBase = env => withSlash(env.config?.qr ?? env.config?.api ?? QR_BASE)
-const base = (env, fields) => withSlash(fields.baseUrl || env.config?.api || QR_BASE)
+const qrBase = env => withSlash(env.config?.qr ?? env.config?.api ?? env.config?.baseUrl ?? QR_BASE)
+const base = (env, fields) => withSlash(fields.baseUrl || env.config?.api || env.config?.baseUrl || QR_BASE)
 const baseInfo = () => ({ channel_version: 'ds-bot' })
 // iLink identifies the calling client by these two headers on every request.
 const clientHeaders = () => ({
@@ -141,10 +172,20 @@ export default {
     if (status === 'scaned' || status === 'scaned_but_redirect' || status === 'binded_redirect') return { status: 'scanned' }
     if (status !== 'confirmed') return { status: 'waiting' }
     logins.delete(String(loginId))
+    const configuredBases = [env.config?.qr, env.config?.api, env.config?.baseUrl]
+    let baseUrl = String(env.config?.api ?? env.config?.qr ?? env.config?.baseUrl ?? QR_BASE)
+    if (body.baseurl !== undefined && body.baseurl !== null && String(body.baseurl).trim() !== '') {
+      const accepted = trustedIlinkBase(typeof body.baseurl === 'string' ? body.baseurl : '', configuredBases)
+      if (accepted === undefined) {
+        env.log?.warn?.('ds-bot im: weixin QR login returned untrusted baseurl %s, rejected', String(body.baseurl))
+        throw fail('WeChat returned an untrusted server address', { permanent: true })
+      }
+      baseUrl = accepted
+    }
     return {
       status: 'done',
       connection: {
-        settings: { baseUrl: String(body.baseurl ?? QR_BASE) },
+        settings: { baseUrl },
         secrets: { token: String(body.bot_token ?? '') },
         account: { id: String(body.ilink_bot_id ?? ''), name: 'WeChat' },
       },
@@ -179,7 +220,7 @@ export default {
     // Media URLs may legitimately point at this connection's own relay (the
     // scanned or manually configured base), even when no global config.api/cdn
     // override exists: trust it by exact host next to those overrides.
-    const mediaTrustBases = [env.config?.cdn, env.config?.api, fields.baseUrl]
+    const mediaTrustBases = [env.config?.cdn, env.config?.api, env.config?.baseUrl, fields.baseUrl]
     const runtime = () => env.runtime.get()
     const setRuntime = patch => env.runtime.set(patch)
     const contextTokens = () => runtime().contextTokens ?? {}

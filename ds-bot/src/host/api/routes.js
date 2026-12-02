@@ -78,16 +78,22 @@ export function httpError(status, code, message, details = {}) {
 // External-facing error-message sanitization, shared by the REST gateway, the
 // MCP surface, and the Run coordinator. Domain error codes stay actable, but
 // their messages must never leak host internals: internal I/O failures whose
-// text is written for the local operator (the corrupt-session guidance names
-// absolute session-log paths and repair shell commands) are masked wholesale,
-// and every other message is scrubbed of absolute host filesystem paths, file
-// URIs, and credential-shaped strings by the diagnostics cleaner — the exact
-// same treatment the host's own error log applies before anything is shown.
-const INTERNAL_MESSAGE_CODES = new Set(['session/log_unreadable'])
+// text is written for the local operator (corrupt-session guidance names
+// absolute session-log paths and repair shell commands; read-only diagnostics
+// name the host data path, hostname, and lock-holder PID) map to fixed public
+// messages, and every other message is scrubbed of absolute host filesystem
+// paths, file URIs, and credential-shaped strings by the diagnostics cleaner —
+// the exact same treatment the host's own error log applies before anything is
+// shown.
+const FIXED_PUBLIC_MESSAGES = new Map([
+  ['session/log_unreadable', 'Internal server error'],
+  ['bot/read-only', 'Host is read-only'],
+])
 
 export function sanitizeErrorMessage(code, message) {
+  const fixed = FIXED_PUBLIC_MESSAGES.get(code)
+  if (fixed !== undefined) return fixed
   const text = typeof message === 'string' && message !== '' ? message : 'Internal server error'
-  if (INTERNAL_MESSAGE_CODES.has(code)) return 'Internal server error'
   return cleanText(text)
 }
 
@@ -311,7 +317,7 @@ export function sendError(res, error, extraHeaders = {}) {
     ? error.code
     : 'api/internal-error'
   const internal = status === 500
-  const message = internal ? 'Internal server error' : (error?.message ?? 'Internal server error')
+  const message = internal ? 'Internal server error' : sanitizeErrorMessage(code, error?.message)
   const details = !internal && error?.details && typeof error.details === 'object' ? error.details : {}
   const headers = { ...extraHeaders }
   if (status === 429 && Number.isFinite(details.retryAfterMs)) {
@@ -414,9 +420,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   function emitGlobal(event, data) {
     globalSeq += 1
     const id = `ev_${globalSeq}`
-    const targetKind = data?.target?.kind ?? (data?.botId ? 'bot' : data?.roomId ? 'group' : null)
-    const targetId = data?.target?.id ?? data?.botId ?? data?.roomId ?? null
-    const record = { id, event, data, targetKind, targetId }
+    const safeData = data && typeof data === 'object' && data.error !== undefined && data.error !== null
+      ? { ...data, error: sanitizeRunError(data.error) }
+      : data
+    const targetKind = safeData?.target?.kind ?? (safeData?.botId ? 'bot' : safeData?.roomId ? 'group' : null)
+    const targetId = safeData?.target?.id ?? safeData?.botId ?? safeData?.roomId ?? null
+    const record = { id, event, data: safeData, targetKind, targetId }
     globalBuffer.push(record)
     if (globalBuffer.length > GLOBAL_STREAM_BUFFER) globalBuffer.shift()
     for (const sub of globalSubscribers) {
@@ -831,7 +840,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async addMemory(principal, { kind, targetId, text, topic, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       let target
       let resolvedScope
       if (kind === 'bot') {
@@ -856,7 +865,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async editMemory(principal, { kind, targetId, entryId, text, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const { entries } = await service.readMemory(principal, { kind, targetId, scope: scope || 'all' })
       const match = entries.find(entry => entry.id === entryId)
       if (match === undefined) throw httpError(404, 'memory/not-found', 'Memory entry not found')
@@ -874,7 +883,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async deleteMemory(principal, { kind, targetId, entryId, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const { entries } = await service.readMemory(principal, { kind, targetId, scope: scope || 'all' })
       const match = entries.find(entry => entry.id === entryId)
       if (match === undefined) throw httpError(404, 'memory/not-found', 'Memory entry not found')
@@ -889,7 +898,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async ingestEvent(principal, body, { idempotencyKey } = {}) {
       requireScope(principal, 'event:ingest')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       if (!body || typeof body !== 'object') throw httpError(400, 'api/invalid', 'Event body must be a JSON object')
 
       const source = String(body.source ?? body.sourceId ?? `api:${principal.keyId}`).trim().slice(0, 80)
@@ -1013,7 +1022,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async createBot(principal, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, 'model')
       await rt.bootstrap()
@@ -1023,7 +1032,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async updateBot(principal, botId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const bot = findAuthorizedBot(principal, botId)
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, rt.engineOfBot(bot) ?? 'model')
@@ -1034,7 +1043,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async createGroup(principal, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const members = Array.isArray(body.members) ? body.members.map(String) : []
       for (const memberId of members) {
         const bot = findAuthorizedBot(principal, memberId)
@@ -1053,7 +1062,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async updateGroup(principal, groupId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const room = findAuthorizedGroup(principal, groupId)
       const patch = safeFields(body, GROUP_FIELDS)
       for (const field of ['members', 'add', 'remove']) {
@@ -1076,7 +1085,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async controlGroupGoal(principal, groupId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const room = findAuthorizedGroup(principal, groupId)
       const fields = body.action === 'draft' ? ['action', 'text'] : ['action', 'goalId', ...(body.action === 'pause' ? ['stopWork'] : [])]
       const patch = safeFields(body, new Set(fields))
@@ -1237,7 +1246,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   async function handleUpload(req, res, principal) {
     requireScope(principal, 'message')
-    if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+    if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     const checkCapacity = (size = 0) => {
       let count = 0
       let total = 0
@@ -1287,7 +1296,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     await auth?.reloadTokensAsync?.()
     assertPrincipalCurrent(principal)
-    if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+    if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     checkCapacity(bytes.length)
     mime = mimeOf(bytes) ?? 'application/octet-stream'
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
@@ -1298,7 +1307,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     // being written or deleted.
     const assertCanStage = () => {
       if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     }
     const op = (async () => {
       let writeAttempted = false
