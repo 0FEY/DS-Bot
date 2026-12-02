@@ -42,6 +42,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
   const complete = new Set()
   // `presets: null` is a profile that mounts no Agent preset roster at all.
   if (presets !== null) services.agentPresets = {
+    __rows: () => presets,
     list: async () => presets,
     // The preset a Session records, as the registry reads it from a live Session.
     presetForSession: session => headers.get(session?.id) ?? null,
@@ -74,7 +75,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
       const agent = {
         id: sessionId,
         session: { id: sessionId, header: { cwd: teamPath }, requestHeader: () => undefined, deriveMessages: () => [] },
-        ctx: { tools: { register: () => () => {}, restrict: () => {} } },
+        ctx: { tools: { register: () => () => {}, restrict: () => {} }, on: () => () => {}, effect: () => {} },
         status: 'idle',
         calls,
         followup(message) { calls.push(['followup', message]); sent.push({ sessionId, message }) },
@@ -113,11 +114,12 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
   Object.assign(ctx, {
     llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
-      get: id => (id === 'w1' ? { id, path: teamPath } : undefined),
+      get: id => (id === 'w1' ? { id, path: teamPath, attachSession: async () => {} } : undefined),
       resolveByPath: async () => undefined,
       create: async path => ({ id: 'w-new', path }),
       archiveSession: async (sessionId, options) => { archived.push([sessionId, options]) },
       unarchiveSession: async () => {},
+      attachSession: async () => {},
     },
     sessionController: {
       create: async (options) => {
@@ -182,6 +184,103 @@ const until = async (check, ms = 3000) => {
   }
 }
 const text = message => (message.content ?? []).map(block => block.text ?? '').join('\n')
+
+const completedTurnEvents = () => [
+  { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+  { type: 'turn/end', seq: 1, time: 1, data: { turn: 1, reason: { kind: 'stop' } } },
+]
+
+// Enough owned-Agent infrastructure for session-pool's real cold-resume and fork
+// branches: the registry decides what is live, while the session query reads the
+// durable preset projection and event log those branches consume.
+function installOwnedPresetHarness(host, entries) {
+  const records = new Map(entries)
+  const live = new Map()
+  const mounts = []
+  const presets = host.presetService
+  const rows = () => presets.__rows()
+  presets.resolve = async (id) => {
+    const wanted = id ?? presets.defaultId
+    const row = rows().find(entry => entry.id === wanted)
+    if (row === undefined) {
+      throw Object.assign(new Error(`Unknown agent preset: ${wanted}`), { code: 'agent-preset/not-found' })
+    }
+    return { id: wanted, ...(row.broken === undefined ? {} : { broken: row.broken }) }
+  }
+  presets.mount = async (_agentCtx, id) => {
+    const resolved = await presets.resolve(id)
+    if (resolved.broken !== undefined) {
+      throw Object.assign(new Error(resolved.broken), { code: 'agent-preset/invalid' })
+    }
+    mounts.push(id)
+    return { id }
+  }
+  presets.presetForSession = session => records.get(session?.id)?.agentPreset ?? null
+
+  const publish = async (sessionId, options, record) => {
+    const agent = host.agentOf(sessionId)
+    agent.session.header = { id: sessionId, cwd: host.teamPath }
+    agent.session.seq = Math.max(0, (record.events ?? []).length)
+    await options.setup?.(agent.ctx)
+    live.set(sessionId, agent)
+    records.set(sessionId, record)
+    return {
+      agent,
+      dispose: async () => {
+        if (live.get(sessionId) === agent) live.delete(sessionId)
+      },
+    }
+  }
+  Object.assign(host.ctx, {
+    agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'model' }) },
+    sessionQuery: {
+      observeSession: async (sessionId) => {
+        const record = records.get(sessionId)
+        if (record === undefined) throw Object.assign(new Error('not found'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+        return {
+          header: record.header,
+          events: record.events ?? [],
+          cursor: Math.max(-1, (record.events ?? []).length - 1),
+          projections: { values: { agentPreset: record.agentPreset } },
+          [Symbol.dispose]() {},
+        }
+      },
+    },
+    agents: {
+      get: sessionId => live.get(sessionId),
+      list: () => [...live.values()],
+      create: async (options) => publish(options.sessionId, options, {
+        header: { id: options.sessionId, cwd: options.meta?.cwd ?? host.teamPath },
+        agentPreset: options.meta?.agentPreset ?? null,
+        events: options.seed ?? [],
+      }),
+      resume: async ({ resumeSessionId, setup }) => {
+        const record = records.get(resumeSessionId)
+        if (record === undefined) throw Object.assign(new Error(`session "${resumeSessionId}" not found`), { code: 'session/not-found' })
+        return publish(resumeSessionId, { setup }, record)
+      },
+    },
+  })
+  return { records, live, mounts }
+}
+
+function ownedPresetTeam() {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.bots.writer = { id: 'writer', sessionId: 'writer', name: 'Writer', role: 'Write', instructions: '', createdAt: 2 }
+  team.rooms.room = {
+    id: 'room', name: 'Desk', members: ['chief', 'writer'], admin: 'chief', mode: 'everyone',
+    sessionId: 'room', sessions: { writer: 'group-writer' }, seq: 0, log: [],
+  }
+  return team
+}
+
+function dormantPresetRecords(host, agentPreset) {
+  return ['writer', 'group-writer', 'room'].map(sessionId => [sessionId, {
+    header: { id: sessionId, cwd: host.teamPath },
+    agentPreset,
+    events: completedTurnEvents(),
+  }])
+}
 
 test('the presets endpoint lists what the profile serves, broken ones included', async (t) => {
   const host = start({ presets: [
@@ -291,6 +390,30 @@ test('a usable standard still wins over a PTC preset chosen as the registry defa
 
 test('after a missing default the first usable non-PTC preset wins', async (t) => {
   const host = start({ presets: [{ id: 'ops-ptc', name: 'OPS PTC' }, { id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('the composition inventory marks PTC even when its id does not say so', async (t) => {
+  const host = start({ presets: [{ id: 'composer', name: 'Composer' }, { id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  host.presetService.compositionInventory = async () => [
+    { id: 'composer', rows: [{ moduleName: '@deepseek-ai/dsh-tool-executor-ptc', enabled: true }] },
+    { id: 'programming', rows: [] },
+  ]
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('the PTC id fallback is case-insensitive', async (t) => {
+  const host = start({ presets: [{ id: 'OPS-PTC', name: 'OPS PTC' }, { id: 'programming', name: 'Programming' }] })
   t.after(host.stop)
   host.presetService.defaultId = 'standard'
   await host.call('state')
@@ -1101,6 +1224,51 @@ test('a forked task Session inherits opaque default-clear tracking', async (t) =
   assert.deepEqual(host.state().bots[writer.id].agentPresetDefaultPending, [writer.id])
 })
 
+for (const mode of ['missing', 'broken']) test(`a dormant Bot or group Session whose recorded preset is ${mode} cold-resumes on the fallback`, async (t) => {
+  const presets = mode === 'missing'
+    ? [{ id: 'programming', name: 'Programming' }]
+    : [{ id: 'standard', name: 'Standard', broken: 'missing mcp' }, { id: 'programming', name: 'Programming' }]
+  const host = start({ presets, team: ownedPresetTeam() })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  const entries = dormantPresetRecords(host, 'standard')
+  entries[1][1].agentPreset = null
+  const owned = installOwnedPresetHarness(host, entries)
+  await host.call('state')
+
+  const mountedBefore = owned.mounts.length
+  const own = await host.rt.resolveAgent('writer')
+  assert.equal(own.id, 'writer')
+  const group = await host.rt.resolveAgent('group-writer')
+  assert.equal(group.id, 'group-writer')
+  assert.deepEqual(owned.mounts.slice(mountedBefore), ['programming', 'programming'])
+  const warnings = host.warnings.filter(line => line.includes('configured agent preset "standard"') && line.includes('use "programming" instead'))
+  assert.equal(warnings.length, 1, 'both cold resumes share the deduplicated fallback warning')
+
+  const updated = await host.call('update-bot', { id: 'writer', agentPreset: 'programming' })
+  assert.equal(updated.ok, true, JSON.stringify(updated))
+  if (mode === 'missing') {
+    await until(() => host.chatOf('writer') !== 'writer')
+    assert.equal(owned.records.get(host.chatOf('writer'))?.agentPreset, 'programming')
+  }
+})
+
+for (const mode of ['missing', 'broken']) test(`a fork whose source recorded a ${mode} preset is composed on the fallback`, async (t) => {
+  const presets = mode === 'missing'
+    ? [{ id: 'programming', name: 'Programming' }]
+    : [{ id: 'standard', name: 'Standard', broken: 'missing mcp' }, { id: 'programming', name: 'Programming' }]
+  const host = start({ presets, team: ownedPresetTeam() })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  const owned = installOwnedPresetHarness(host, dormantPresetRecords(host, 'standard'))
+  await host.call('state')
+
+  const forked = await host.rt.forkManagedSession({ sessionId: 'writer' })
+  assert.ok(forked.sessionId)
+  assert.equal(owned.mounts.at(-1), 'programming')
+  assert.equal(owned.records.get(forked.sessionId)?.agentPreset, 'programming')
+})
+
 test('a broken saved preset falls back, warns once, and warns again after it recovers', async (t) => {
   const presets = [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }]
   const host = start({ presets })
@@ -1114,7 +1282,7 @@ test('a broken saved preset falls back, warns once, and warns again after it rec
   await host.startTurn(writer.id)
   await until(() => fallbackWarnings().length === 1)
   assert.match(fallbackWarnings()[0], /use "standard" instead/)
-  await host.startTurn(writer.id)
+  await host.rt.botPresetOf(host.rt.botOf(writer.id))
   await settle()
   assert.equal(fallbackWarnings().length, 1)
 

@@ -277,15 +277,20 @@ export function install(rt) {
         // The id-shape fallback below still keeps the deterministic order.
       }
     }
-    return new Set(rows.map(row => row.id).filter(id => /(?:^|[-_])ptc(?:[-_]|$)/.test(id)))
+    return new Set(rows.map(row => row.id).filter(id => /(?:^|[-_])ptc(?:[-_]|$)/i.test(id)))
   }
 
-  const warnedPresetFallbacks = new Set()
+  const PRESET_FALLBACK_WARNING_LIMIT = 200
+  const warnedPresetFallbacks = new Map()
   function notePresetFallback(configured, fallback) {
     if (configured === undefined) return
-    const key = `${configured.id}\0${fallback ?? 'dsh-default'}`
-    if (warnedPresetFallbacks.has(key)) return
-    warnedPresetFallbacks.add(key)
+    const targetId = fallback ?? 'dsh-default'
+    if (warnedPresetFallbacks.get(configured.id) === targetId) return
+    warnedPresetFallbacks.delete(configured.id)
+    warnedPresetFallbacks.set(configured.id, targetId)
+    if (warnedPresetFallbacks.size > PRESET_FALLBACK_WARNING_LIMIT) {
+      warnedPresetFallbacks.delete(warnedPresetFallbacks.keys().next().value)
+    }
     const target = fallback === undefined ? 'leave the choice to DeepSeek Harness' : `use "${fallback}" instead`
     rt.warn('ds-bot: the configured agent preset "%s" cannot run a Bot here (%s); new Sessions %s. Pick another preset in the Bot\'s settings.', configured.id, configured.reason, target)
   }
@@ -305,10 +310,7 @@ export function install(rt) {
     }
     const configured = typeof wanted === 'string' && wanted !== '' ? await check(wanted) : undefined
     if (configured?.usable === true) {
-      const prefix = `${configured.id}\0`
-      for (const key of warnedPresetFallbacks) {
-        if (key.startsWith(prefix)) warnedPresetFallbacks.delete(key)
-      }
+      warnedPresetFallbacks.delete(configured.id)
       return { id: configured.id, usable: true }
     }
 
@@ -383,6 +385,27 @@ export function install(rt) {
     const effective = await effectivePreset(typeof bot?.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined)
     if (effective?.usable === true && bot?.id !== undefined) clearPresetWarnings(bot.id)
     return effective === undefined ? undefined : { id: effective.id, usable: effective.usable }
+  }
+
+  // The fail-safe preset a dormant team Session may resume or fork with when the
+  // preset recorded in its log no longer composes. The owning Bot's current rule
+  // decides the target; the room relay and ownerless earlier parts use the default
+  // rule. Non-team Sessions keep DSH's strict resolution.
+  async function resolveOwnedPreset(sessionId, presetId, { reason } = {}) {
+    if (!rt.isTeamSession?.(sessionId)) return undefined
+    const botId = rt.selfOf?.(sessionId)
+    const bot = botId === undefined ? undefined : rt.botOf(botId)
+    const wanted = bot !== undefined && typeof bot.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined
+    const effective = await effectivePreset(wanted)
+    if (effective?.usable !== true || effective.id === presetId) return undefined
+    const defaultId = ctx.get?.('agentPresets')?.defaultId
+    const configuredId = typeof presetId === 'string' && presetId !== ''
+      ? presetId
+      : (typeof defaultId === 'string' && defaultId !== '' ? defaultId : undefined)
+    if (configuredId !== undefined && configuredId !== wanted) {
+      notePresetFallback({ id: configuredId, reason: reason ?? 'it is not available in this DeepSeek Harness' }, effective.id)
+    }
+    return effective.id
   }
   // A pick that cannot make a part is reported once, in the log and through DSH's
   // Session error channel, so the user learns why the Bot keeps its old preset.
@@ -1677,7 +1700,7 @@ export function install(rt) {
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
-    agentPresetRows, agentPresetFits: presetFits, botPresetOf, presetProblem,
+    agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
     saveSection, reorderSections, deleteSection,
     roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
