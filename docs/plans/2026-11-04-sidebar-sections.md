@@ -13,8 +13,8 @@
   - 第一主 Bot（`mainBotIds[0]`）固定作为侧边栏顶部大卡片（`.bt-tile`），不进入任何分组；某个 Bot 被设为第一主 Bot 时自动清除其 `sectionId`。
   - 其余普通 Bot、副主 Bot、群聊和 DSH Agent 都可以放进同一个分组（`entry.sectionId`）。
   - 没有设置 `sectionId`（或指向不存在的分组）的条目平铺在主 Bot 卡片下方、所有分组上方。
-  - 未分组区域和每个分组内部，都按「置顶（`pinned`）优先 → 最近活动时间（`at`）降序」排列。
-  - 分组之间按 `state.sections` 的顺序排列，用户可以上移或下移分组。
+  - 未分组区域和每个分组内部，都按「置顶（`pinned`）优先 → 最近活动时间（`at`）降序」排列；宽栏下已置顶的条目支持同区拖动排序（也可直接拖到另一分组的指定置顶位，写入 `pinOrder` 持久化），未置顶条目仍按最近活动自动上浮。
+  - 分组之间按 `state.sections` 的顺序排列，宽栏下支持直接拖动分组头排序，也可通过右键 / `···` 菜单上移或下移分组。
 - **展开与收起（方案 A）**：
   - 宽栏模式下，分组头高 `30px`，左侧显示随开合弹簧旋转的箭头、可选 `6px` 标记色点、分组名与可见条目数；展开时组内行保持完整宽度，鼠标悬停分组时左侧浮现导轨细线。
   - 分组收起时，组体按 `SPRING_SHAPE` 收拢，组头右侧滑入组内最多 3 个唯一 Bot 的 `18px` 微缩 3D 角色簇（超出显示 `+N`），并在右侧透出组内聚合状态（等你处理 `?` > 工作中绿点 > 未读圆点；「等你处理」读宿主的[收件箱](2026-11-25-inbox.md)清单）。
@@ -32,7 +32,7 @@
   - 复制 Bot（`duplicate-bot`）时，新副本继承原 Bot 的 `sectionId`。
   - Main Bot 的 `create_bot`、`update_bot`、`create_group`、`update_group` 工具支持可选 `section` 参数（按名称匹配已有分组或自动新建分组，传空字符串移出分组），`list_bots` 输出包含所属分组名。
 - **持久化**：
-  - 分组保存在 `state.json` 的 `sections: [{ id, name, collapsed?, color? }]`，条目保存在各自的 `sectionId` 字段；加载 `state.json` 时自动清理指向不存在分组的孤儿 `sectionId`。
+  - 分组保存在 `state.json` 的 `sections: [{ id, name, collapsed?, color? }]`，条目保存在各自的 `sectionId` 与置顶顺序 `pinOrder` 字段；加载 `state.json` 时自动清理指向不存在分组的孤儿 `sectionId` 以及失效的 `pinOrder`（未置顶、非有限数值或属于第一主 Bot）。
 
 ## 不做什么
 
@@ -42,3 +42,4 @@
 ## 变更
 
 - 2026-11-25：分组的「等你处理」改读宿主收件箱清单。
+- 2026-12-01：宽栏支持分组头拖动排序，以及已置顶条目的同区/跨组拖动排序（`pin-order` / `pinOrder`）。

@@ -766,6 +766,9 @@ export function install(rt) {
       if (entry.sectionId !== undefined && (typeof entry.sectionId !== 'string' || !sectionIds.has(entry.sectionId) || entry.id === state.mainBotIds[0])) {
         delete entry.sectionId
       }
+      if (entry.pinOrder !== undefined && (entry.pinned !== true || typeof entry.pinOrder !== 'number' || !Number.isFinite(entry.pinOrder) || entry.id === state.mainBotIds[0])) {
+        delete entry.pinOrder
+      }
     }
     // Teams from before the whale was stored at setup: their first Bot, while still a
     // Main Bot, gets it once wherever it has no look of its own. After that the whale is

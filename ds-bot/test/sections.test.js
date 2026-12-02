@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { createRuntime } from '../index.js'
+import { orderConversations, reorderIdList } from '../src/shared/conversation-order.js'
 import { fakeContext } from './fake-ctx.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -356,4 +357,237 @@ test('expanded section hover guide rail sits strictly inside the left gutter out
     railLeft + railWidth + 2 <= paddingLeft,
     `hover guide rail (${railLeft}px + ${railWidth}px) must stay clear of row backgrounds starting at ${paddingLeft}px`,
   )
+})
+
+test('orderConversations respects pinOrder among pinned items and reorderIdList handles same-list and cross-list moves', () => {
+  const ordered = orderConversations([
+    { kind: 'bot', item: { id: 'u1', lastAt: 500, pinOrder: 0 } },
+    { kind: 'bot', item: { id: 'p-unranked-old', lastAt: 100, pinned: true } },
+    { kind: 'bot', item: { id: 'p-unranked-new', lastAt: 400, pinned: true } },
+    { kind: 'room', item: { id: 'p-1', lastAt: 900, pinned: true, pinOrder: 1 } },
+    { kind: 'bot', item: { id: 'p-0', lastAt: 50, pinned: true, pinOrder: 0 } },
+    { kind: 'room', item: { id: 'u2', lastAt: 700 } },
+  ], entry => entry.item.lastAt)
+  assert.deepEqual(ordered.map(e => e.item.id), ['p-0', 'p-1', 'p-unranked-new', 'p-unranked-old', 'u2', 'u1'])
+
+  assert.deepEqual(reorderIdList(['a', 'b', 'c'], 'c', 'a', 'before'), ['c', 'a', 'b'])
+  assert.deepEqual(reorderIdList(['a', 'b', 'c'], 'a', 'b', 'after'), ['b', 'a', 'c'])
+  assert.equal(reorderIdList(['a', 'b', 'c'], 'a', 'b', 'before'), null)
+  assert.equal(reorderIdList(['a', 'b', 'c'], 'b', 'a', 'after'), null)
+  assert.equal(reorderIdList(['a', 'b', 'c'], 'a', 'a', 'before'), null)
+  assert.deepEqual(reorderIdList(['x', 'y'], 'a', 'y', 'before'), ['x', 'a', 'y'])
+  assert.deepEqual(reorderIdList(['x', 'y'], 'a', 'y', 'after'), ['x', 'y', 'a'])
+})
+
+test('pin-order persists pinned order per section, supports cross-section insert, and cleans up on unpin/main/section-delete/load', async (t) => {
+  const { call, stop } = start(baseTeam())
+  t.after(stop)
+
+  const sec1 = (await call('section-save', { name: 'Alpha' })).value
+  const sec2 = (await call('section-save', { name: 'Beta' })).value
+
+  // Pin writer, editor, and room r1 in ungrouped
+  await call('set-flags', { id: 'writer', pinned: true })
+  await call('set-flags', { id: 'editor', pinned: true })
+  await call('set-flags', { id: 'r1', pinned: true })
+
+  // Reorder pinned entries in ungrouped (skips unknown, unpinned, and main bot chief)
+  const reordered = await call('pin-order', { ids: ['r1', 'chief', 'missing', 'writer'], sectionId: null })
+  assert.equal(reordered.ok, true)
+  const byId = Object.fromEntries([...reordered.value.bots, ...reordered.value.rooms].map(e => [e.id, e]))
+  assert.equal(byId.r1.pinOrder, 0)
+  assert.equal(byId.writer.pinOrder, 1)
+  // Unlisted pinned entry editor is preserved after listed ones
+  assert.equal(byId.editor.pinOrder, 2)
+  assert.equal(byId.chief.pinOrder, undefined)
+
+  // Reject invalid payloads cleanly
+  assert.equal((await call('pin-order', { ids: 'bad' })).ok, false)
+  assert.equal((await call('pin-order', { ids: ['r1'], sectionId: 'sec-missing' })).ok, false)
+
+  // Move writer + editor into sec1 via atomic cross-section pin-order
+  const moved = await call('pin-order', { ids: ['editor', 'writer'], sectionId: sec1.id })
+  assert.equal(moved.ok, true)
+  const movedById = Object.fromEntries([...moved.value.bots, ...moved.value.rooms].map(e => [e.id, e]))
+  assert.equal(movedById.editor.sectionId, sec1.id)
+  assert.equal(movedById.editor.pinOrder, 0)
+  assert.equal(movedById.writer.sectionId, sec1.id)
+  assert.equal(movedById.writer.pinOrder, 1)
+
+  // Newly pinning into a ranked section lands at the top (min - 1)
+  await call('set-flags', { id: 'r1', sectionId: sec1.id })
+  let state = (await call('state', {})).value
+  assert.equal(state.rooms.find(r => r.id === 'r1').pinOrder, -1)
+
+  // Unpinning clears pinOrder
+  await call('set-flags', { id: 'r1', pinned: false })
+  state = (await call('state', {})).value
+  assert.equal(state.rooms.find(r => r.id === 'r1').pinOrder, undefined)
+
+  // Ungrouping sec1 while ungrouped has ranked pinned r1 appends sec1's pinned items after it
+  await call('set-flags', { id: 'r1', pinned: true, sectionId: null })
+  await call('pin-order', { ids: ['r1'], sectionId: null })
+  await call('section-delete', { id: sec1.id })
+  state = (await call('state', {})).value
+  const afterDel = Object.fromEntries([...state.bots, ...state.rooms].map(e => [e.id, e]))
+  assert.equal(afterDel.r1.pinOrder, 0)
+  assert.equal(afterDel.editor.sectionId, undefined)
+  assert.equal(afterDel.writer.sectionId, undefined)
+  assert.equal(afterDel.editor.pinOrder, 1)
+  assert.equal(afterDel.writer.pinOrder, 2)
+
+  // Promoting a pinned Bot to first Main Bot clears both sectionId and pinOrder
+  await call('set-flags', { id: 'writer', sectionId: sec2.id })
+  await call('set-main', { id: 'writer', main: true, primary: true })
+  state = (await call('state', {})).value
+  const promoted = state.bots.find(b => b.id === 'writer')
+  assert.equal(promoted.sectionId, undefined)
+  assert.equal(promoted.pinOrder, undefined)
+
+  // Loading state.json drops invalid/stale pinOrder values
+  const dirty = baseTeam()
+  dirty.bots.chief.pinned = true
+  dirty.bots.chief.pinOrder = 0
+  dirty.bots.writer.pinned = false
+  dirty.bots.writer.pinOrder = 1
+  dirty.bots.editor.pinned = true
+  dirty.bots.editor.pinOrder = 'bad'
+  dirty.rooms.r1.pinned = true
+  dirty.rooms.r1.pinOrder = 2
+  const loaded = start(dirty)
+  t.after(loaded.stop)
+  const cleanState = (await loaded.call('state', {})).value
+  assert.equal(cleanState.bots.find(b => b.id === 'chief').pinOrder, undefined)
+  assert.equal(cleanState.bots.find(b => b.id === 'writer').pinOrder, undefined)
+  assert.equal(cleanState.bots.find(b => b.id === 'editor').pinOrder, undefined)
+  assert.equal(cleanState.rooms.find(r => r.id === 'r1').pinOrder, 2)
+})
+
+test('TeamSidebar drags section headers to reorder sections and pinned rows to reorder within or across sections', () => {
+  const chief = { id: 'chief', name: 'Chief', createdAt: 1 }
+  const b1 = { id: 'b1', name: 'Pinned A', pinned: true, pinOrder: 0, createdAt: 2 }
+  const b2 = { id: 'b2', name: 'Pinned B', pinned: true, pinOrder: 1, createdAt: 3 }
+  const b3 = { id: 'b3', name: 'Unpinned C', createdAt: 4 }
+  const r1 = { id: 'r1', name: 'Sec1 Pinned', pinned: true, pinOrder: 0, sectionId: 'sec-1', members: ['chief', 'b1'], createdAt: 5 }
+  const r2 = { id: 'r2', name: 'Sec1 Pinned 2', pinned: true, pinOrder: 1, sectionId: 'sec-1', members: ['chief', 'b2'], createdAt: 6 }
+  const sections = [
+    { id: 'sec-1', name: 'One' },
+    { id: 'sec-2', name: 'Two' },
+    { id: 'sec-3', name: 'Three' },
+  ]
+  const makeRoster = (overrides = {}) => ({
+    mainBotId: 'chief',
+    mainBotIds: ['chief'],
+    bots: [chief, b1, b2, b3],
+    rooms: [r1, r2],
+    agents: [],
+    sections,
+    byId: { chief, b1, b2, b3 },
+    roomsById: { r1, r2 },
+    agentsById: {},
+    exchangeTurns: {},
+    ready: true,
+    ...overrides,
+  })
+  const calls = { sections: [], pins: [], flags: [] }
+  const render = (roster) => {
+    const actions = {
+      openSession() {},
+      openAgent() {},
+      openAgentSession() {},
+      newAgentSession() {},
+      openMenu() {},
+      closeMenu() {},
+      reportError() {},
+      saveSection() {},
+      setFlags: (id, patch) => calls.flags.push([id, patch]),
+      reorderSections: ids => calls.sections.push(ids),
+      reorderPinned: (ids, secId) => calls.pins.push([ids, secId]),
+    }
+    const tree = TeamSidebar({
+      wide: true,
+      actions,
+      useRoster: pick => pick(roster),
+      useUi: pick => pick({ unread: {} }),
+      useRegistry: pick => pick({}),
+      useSessions: pick => pick({ ids: [], byId: {} }),
+      useSessionStatus: pick => pick(new Map()),
+      useSessionRetainInfo: (_id, pick) => pick({}),
+      useActivity: pick => pick({}),
+      useWork: pick => pick({}),
+      useUpdate: () => ({}),
+    })
+    const nodes = []
+    const walk = (node) => {
+      if (Array.isArray(node)) { node.forEach(walk); return }
+      if (!node || typeof node !== 'object') return
+      if (typeof node.type === 'function' && node.type !== react.Fragment) { walk(node.type(node.props ?? {})); return }
+      nodes.push(node)
+      walk(node.props?.children)
+    }
+    walk(tree)
+    return nodes
+  }
+  const dragEvent = (clientY, top = 0, height = 40) => ({
+    clientY,
+    dataTransfer: { setData() {}, effectAllowed: '', dropEffect: '' },
+    currentTarget: { getBoundingClientRect: () => ({ top, height }) },
+    preventDefault() {},
+    stopPropagation() {},
+  })
+
+  const nodes = render(makeRoster())
+  const secNodes = Object.fromEntries(nodes.filter(n => n.props?.['data-sec-id']).map(n => [n.props['data-sec-id'], n]))
+  const secHeads = Object.fromEntries(
+    Object.entries(secNodes).map(([id, secNode]) => {
+      const found = []
+      const walk = (n) => {
+        if (Array.isArray(n)) { n.forEach(walk); return }
+        if (!n || typeof n !== 'object') return
+        if (n.props?.className === 'bt-sec-head') found.push(n)
+        walk(n.props?.children)
+      }
+      walk(secNode)
+      return [id, found[0]]
+    }),
+  )
+  assert.equal(secHeads['sec-1'].props.draggable, true)
+
+  // 1) Drag sec-3 onto top half of sec-1 -> ['sec-3', 'sec-1', 'sec-2']
+  secHeads['sec-3'].props.onDragStart(dragEvent(10))
+  secNodes['sec-1'].props.onDragOver(dragEvent(5, 0, 40))
+  secNodes['sec-1'].props.onDrop(dragEvent(5, 0, 40))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.sections)), [['sec-3', 'sec-1', 'sec-2']])
+  assert.equal(calls.flags.length, 0)
+
+  // 2) Drag pinned b1 onto bottom half of pinned b2 in ungrouped -> ['b2', 'b1']
+  const rowOf = id => nodes.find(n => n.props?.['data-bot-id'] === id || n.props?.['data-room-id'] === id)
+  rowOf('b1').props.onDragStart(dragEvent(10))
+  rowOf('b2').props.onDragOver(dragEvent(35, 0, 40))
+  rowOf('b2').props.onDrop(dragEvent(35, 0, 40))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[0])), [['b2', 'b1'], null])
+
+  // 3) Cross-section drag pinned b1 onto top half of pinned r2 inside sec-1 -> ['r1', 'b1', 'r2'], 'sec-1'
+  rowOf('b1').props.onDragStart(dragEvent(10))
+  rowOf('r2').props.onDragOver(dragEvent(5, 0, 40))
+  rowOf('r2').props.onDrop(dragEvent(5, 0, 40))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pins[1])), [['r1', 'b1', 'r2'], 'sec-1'])
+
+  // 4) Dropping an entry onto its own section is a no-op; dropping onto another section updates sectionId
+  rowOf('r1').props.onDragStart(dragEvent(10))
+  secNodes['sec-1'].props.onDrop(dragEvent(20))
+  assert.equal(calls.flags.length, 0)
+  rowOf('b3').props.onDragStart(dragEvent(10))
+  secNodes['sec-2'].props.onDrop(dragEvent(20))
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.flags)), [['b3', { sectionId: 'sec-2' }]])
+
+  // 5) Read-only disables all dragging; with 0 sections only pinned rows (>=2) are draggable
+  const roNodes = render(makeRoster({ readOnly: 'held' }))
+  assert.equal(roNodes.some(n => n.props?.draggable === true), false)
+
+  const noSecNodes = render(makeRoster({ sections: [], rooms: [] }))
+  const noSecRow = id => noSecNodes.find(n => n.props?.['data-bot-id'] === id)
+  assert.equal(noSecRow('b1').props.draggable, true)
+  assert.equal(noSecRow('b2').props.draggable, true)
+  assert.equal(noSecRow('b3').props.draggable, undefined)
 })

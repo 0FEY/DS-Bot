@@ -48,6 +48,7 @@ export interface Bot {
   tasks?: BotTask[]
   waiting?: boolean
   pinned?: boolean
+  pinOrder?: number
   hidden?: boolean
   createdAt?: number
   lastAt?: number
@@ -70,6 +71,7 @@ export interface Room {
   named?: boolean
   sessionId?: string
   pinned?: boolean
+  pinOrder?: number
   hidden?: boolean
   createdAt?: number
 }
