@@ -173,7 +173,7 @@ const DELEGATION_REFUSAL = 'Bots do not start subagents, teammates or workflows.
 const MODE_PARAM = {
   type: 'string',
   enum: ROOM_MODES,
-  description: '"everyone": every member answers a plain message in turn, admin first. "admin" (the default): a plain message goes to the admin, who calls others with @Name. @mentions always choose who answers.',
+  description: '"everyone" invites every member to answer a plain user message in turn, with the admin first. "admin" (the default) sends a plain user message to the admin, who can assign work with delegate_work. The user can address members with @Name in either mode.',
 }
 // Roster storage cuts a longer role label, so the tools refuse one rather than save it cut.
 function roleProblem(role) {
@@ -749,7 +749,7 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'delegate_work',
-    description: 'Delegate a concrete task or specific question to another Bot on the team, opening a tracked work (#W…) whose final reply returns automatically and closes the work. NEVER use this for thanks, acknowledgements, wrap-ups, or "收工/待命" — use note_bot for silent FYI updates, or cancel_work to stop open work. With deliver_to "user", the Bot answers the user directly in its own chat and nothing returns to you. Do not delegate back to a Bot already waiting on your work. In a group chat it calls a member of that group like "@Name".',
+    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命".',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
       goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation' },
@@ -757,12 +757,12 @@ export function install(rt) {
       deliver_to: {
         type: 'string',
         enum: ['me', 'user'],
-        description: '"me" (default): the result returns to you and closes the work (hidden from the user). "user": the Bot answers the user directly in its own chat and nothing returns to you.',
+        description: 'Applies to delegations from a Bot chat. "me" (default) returns the result privately to you and closes the work. "user" sends the response to the user in the receiving Bot\'s chat.',
       },
       when: {
         type: 'string',
         enum: ['now', 'queue'],
-        description: '"now" (default): starts promptly as an independent work. "queue": schedules at background priority. With deliver_to "user" the request goes to the target\'s foreground chat.',
+        description: 'Applies to work delegated from a Bot chat that returns to you. "now" (default) delivers promptly when the receiving Bot is available. "queue" schedules the work at background priority.',
       },
       request_id: {
         type: 'string',
@@ -784,7 +784,7 @@ export function install(rt) {
       const text = absoluteLinks(rawGoal, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const taskRoomId = rt.taskOwners?.get(exec.agent?.id)?.roomId
       if (taskRoomId !== undefined) {
-        refuse('Background tasks in a group chat cannot call delegate_work directly. Finish your work and mention @Name in your final reply so it goes to the group.')
+        refuse('Group background task sessions have been retired. Use delegate_work from the active group chat to assign work to a member.')
       }
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
       const deliverTo = args.deliver_to === 'user' || args.reply_to === 'user' ? 'user' : 'me'
@@ -1116,7 +1116,7 @@ export function install(rt) {
       const sender = callerBot(exec)
       if (sender === undefined) return 'Only Bots on the team can use note_bot.'
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
-      if (room !== undefined) refuse('In a group chat, write a normal message without @Name so members see it without waking anyone.')
+      if (room !== undefined) refuse('In a group chat, write a normal reply to share an update with members. Mentions in that reply are for display only.')
       const target = rt.findBot(args.to)
       if (target === undefined) return `No Bot named ${args.to}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`
       if (target.id === sender.id) return 'You cannot leave a note for yourself.'
@@ -1661,7 +1661,7 @@ export function install(rt) {
       if (error) return error
       const member = !rt.isMain(self) && !rt.isAdminOf(room, self)
       const info = rt.live.get(exec.agent?.id)?.info
-      if (info?.role === 'room' && info.roomId === room.id) return `You are speaking in "${room.name}" right now. Write your message as your reply instead.`
+      if (info?.role === 'room' && info.roomId === room.id) return `You are speaking in "${room.name}" right now. Write your message as your reply. Mentions in your reply are for display only. Use delegate_work to assign work to group members.`
       const folder = rt.sessionFolder?.(exec.agent?.session ?? exec.agent)
       const text = absoluteLinks(String(args.message ?? '').trim(), folder)
       if (text === '') return 'Write a message to post.'

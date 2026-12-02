@@ -297,14 +297,21 @@ test('work past the grace lets the round go on, and the member that asked answer
   assert.deepEqual(host.agentOf('gc').calls, [])
 })
 
-// 公开#165: asked in a group to hand out work, Chief sent it with message_bot. Members
-// did it in their own chats, apart from the group (Bots outside the group too), and
-// again when called in the group.
-test('delegate_work from a group to one of its members calls it there, as "@Name" would', async (t) => {
+// #165: delegate_work keeps the assignment in the group and wakes only the named member.
+test('same-room post_to_group points the Bot to delegate_work, which calls the member in the group', async (t) => {
   const host = await start(t)
+  const delegation = rt.teamTools.find(tool => tool.name === 'delegate_work')
+  assert.match(delegation.description, /set the "to" parameter to the exact name of one group member/)
+  assert.match(delegation.description, /Mentions in your group replies are for display only/)
   const first = host.round('c1', host.say('@Chief 安排一下文档'))
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
+  const refused = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 把文档整理好', intent: 'request' }, 'ga')
+  assert.match(refused, /Write your message as your reply/)
+  assert.match(refused, /Mentions in your reply are for display only/)
+  assert.match(refused, /Use delegate_work to assign work to group members/)
+  assert.equal(host.agentOf('r1').calls.length, 0)
+  assert.equal(host.agentOf('gb').calls.length, 0)
   const sent = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
   assert.match(sent, /^Called Writer in "Ops"/)
   host.finish('ga', '@Writer 接手了，安排好了。')
@@ -1012,7 +1019,7 @@ test('read_group_chat reads textless events among messages and keeps seq reads c
   const events = [
     [{ kind: 'notice', reason: 'missed', names: ['Writer'], minutes: 5 }, '[Writer did not answer within 5 minutes, so this round moved on without it. If it is still working, it posts its result later as a late reply; if it is urgent, the user can write here or the admin can follow up.]'],
     [{ kind: 'notice', reason: 'paused', names: ['Writer'], limit: 6 }, '[Paused: Bots waited on the same unresolved step without measurable progress. Waiting for the user to continue or stop.]'],
-    [{ kind: 'notice', reason: 'admin-passed', names: ['Chief'] }, '[Chief did not answer or call anyone; call a member with @Name.]'],
+    [{ kind: 'notice', reason: 'admin-passed', names: ['Chief'] }, '[Chief did not answer or delegate to anyone. The user can address a member with @Name.]'],
     [{ kind: 'lookup' }, '[Writer looked up its own chat]'],
     [{ kind: 'resumed' }, "[Writer's work here was cut off when DeepSeek Harness restarted; it is picking it back up and posts when done]"],
     [{ kind: 'cut' }, "[Writer's work here was cut off by a restart again, so it stopped; ask it to go on if it still matters]"],

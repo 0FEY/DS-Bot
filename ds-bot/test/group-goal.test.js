@@ -7,6 +7,7 @@ import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
+import { goalProvider } from '../src/host/goal-skills.js'
 
 // Chief, the admin of group 'r1', speaks there from 'ga'; Writer from 'gb'; Tester from 'gc'.
 const seed = (room = {}, extraRooms = {}) => ({
@@ -161,7 +162,9 @@ test('group_goal start validates the goal with the contract refusals', async (t)
 
 test('a goal starts, passes its stages, and completes', async (t) => {
   const host = await start(t)
-  assert.match(await startGoal(host), /Started\. Hand out the tasks of stage 1 now/)
+  const startedReply = await startGoal(host)
+  assert.match(startedReply, /Started\. Hand out the tasks of stage 1 now\. Use delegate_work/)
+  assert.doesNotMatch(startedReply, /@Name/)
   const started = goal(host)
   assert.deepEqual([started.status, started.current, started.stages.map(stage => stage.status)], ['active', 0, ['active', 'pending']])
   assert.deepEqual(started.stages[0].tasks.map(task => task.status), ['pending'])
@@ -170,7 +173,9 @@ test('a goal starts, passes its stages, and completes', async (t) => {
   assert.equal(await host.tool('group_goal', { action: 'pass' }, 'ga'), 'evidence is required for pass.')
   assert.equal(await host.tool('group_goal', { action: 'complete', evidence: 'e', summary: 's' }, 'ga'), 'Stage 1 "Draft" has not passed yet. Pass every stage before complete.')
 
-  assert.match(await host.tool('group_goal', { action: 'pass', evidence: 'reviewed' }, 'ga'), /Stage 1 passed\. Stage 2 "Check" is current/)
+  const passedReply = await host.tool('group_goal', { action: 'pass', evidence: 'reviewed' }, 'ga')
+  assert.match(passedReply, /Stage 1 passed\. Stage 2 "Check" is current\. Use delegate_work/)
+  assert.match(passedReply, /completed delegation.*reference as follow_up_to/)
   const second = goal(host)
   assert.deepEqual([second.current, second.stages.map(stage => stage.status)], [1, ['passed', 'active']])
   assert.equal(second.stages[0].tasks[0].status, 'done')
@@ -190,7 +195,9 @@ test('rework sends the current stage back; revise keeps passed stages and a matc
   await host.tool('group_goal', { action: 'task', bot: 'Writer', status: 'working' }, 'ga')
   assert.equal(goal(host).stages[0].tasks[0].status, 'working')
   assert.equal(await host.tool('group_goal', { action: 'rework' }, 'ga'), 'reason is required for rework.')
-  await host.tool('group_goal', { action: 'rework', reason: 'missing tests' }, 'ga')
+  const reworked = await host.tool('group_goal', { action: 'rework', reason: 'missing tests' }, 'ga')
+  assert.match(reworked, /Sent back\. Include what is missing when you reassign the tasks\. Use delegate_work/)
+  assert.match(reworked, /completed delegation.*reference as follow_up_to/)
   const back = goal(host)
   assert.equal(back.stages[0].tasks[0].status, 'pending')
   assert.deepEqual([back.stages[0].reworks, back.stages[0].feedback], [1, 'missing tests'])
@@ -246,6 +253,58 @@ test('only the admin or a Main Bot changes a goal; any member can show it', asyn
     'Only a Main Bot changes the goal of "Lab".')
 })
 
+test('group_goal guides a caller in a private chat to post named requests into the goal group', async (t) => {
+  const host = await start(t)
+  const run = args => host.tool('group_goal', { group: 'Ops', ...args }, 'a')
+  const startReply = await run({ action: 'start', objective: 'Ship it', acceptance: 'shipped', stages: STAGES })
+  const reworkReply = await run({ action: 'rework', reason: 'missing tests' })
+  const passReply = await run({ action: 'pass', evidence: 'reviewed' })
+  for (const reply of [startReply, reworkReply, passReply]) {
+    assert.match(reply, /Use post_to_group with intent "request" to send the tasks to "Ops"/)
+    assert.match(reply, /Include @Name in that tool's message/)
+    assert.doesNotMatch(reply, /delegate_work|follow_up_to/)
+  }
+})
+
+test('the next goal stage can use the result reference to delegate a new task', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const round = host.round('c1', host.say('@Chief start'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'write the draft' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', 'Draft ready.')
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  const result = host.begin('ga')
+  const reference = result.source.resultRef
+  assert.match(reference, /^G\d+$/)
+  assert.match(await host.tool('group_goal', { action: 'pass', evidence: 'draft reviewed' }, 'ga'), /completed delegation.*reference as follow_up_to/)
+  const task = { to: 'Tester', goal: 'run the checks' }
+  await assert.rejects(host.tool('delegate_work', task, 'ga'), /cite .* in follow_up_to/)
+  assert.match(await host.tool('delegate_work', { ...task, follow_up_to: reference }, 'ga'), /^Called Tester in "Ops"/)
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  assert.match(text(host.begin('gc')), /Your task in it: run the checks \(working\)/)
+  host.finish('gc', 'Checks passed.')
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => round() !== undefined)
+})
+
+test('the bundled goal-grill skill describes both dispatch paths and result follow-up', async () => {
+  const provider = goalProvider()
+  const entry = (await provider.list()).find(skill => skill.name === 'goal-grill')
+  const { content } = await provider.get(entry)
+  assert.match(content, /In the goal group, (?:use|call) `delegate_work`/)
+  assert.match(content, /From another chat, use `post_to_group` with `intent: "request"`/)
+  assert.match(content, /Mentions in your group reply are for display only/)
+  assert.match(content, /completed delegation.*work reference as `follow_up_to`/)
+})
+
 test('events keep the newest 50 and pastGoals keep 5', async (t) => {
   const host = await start(t)
   await startGoal(host)
@@ -275,6 +334,8 @@ test('the admin and member prompts carry the goal block', async (t) => {
   assert.match(admin, /- Writer: write the draft \[not started\]/)
   assert.match(admin, /\[next\] 2\. Check: Tester/)
   assert.match(admin, /You run this goal\./)
+  assert.match(admin, /Assign pending tasks in the current stage to their members with delegate_work/)
+  assert.match(admin, /completed delegation.*reference as follow_up_to/)
   await host.tool('delegate_work', { to: 'Writer', goal: 'write the draft' }, 'ga')
   host.finish('ga', '[PASS]')
   await settle(() => host.agentOf('gb').calls.length === 1)
@@ -309,6 +370,7 @@ test('a goal draft opens as the user\'s line and calls only the admin', async (t
   assert.match(prompt, /the user wants to set a goal for this group/)
   assert.match(prompt, /<group_goal status="drafting">/)
   assert.match(prompt, /goal-grill/)
+  assert.match(prompt, /use delegate_work for a specific question/)
   host.finish('ga', 'Aligned, starting it.')
   await settle(() => result() !== undefined)
   assert.deepEqual(host.agentOf('gb').calls.filter(call => call.source?.role !== 'post'), [])
