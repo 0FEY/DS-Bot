@@ -373,7 +373,7 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
     const target = activePage()
     let resolved = normalized
     let locator = target.locator(`aria-ref=${resolved}`)
-    if (await bounded(locator.count()) === 0 && /^e\d+$/.test(normalized)) {
+    if (await bounded(locator.count()) === 0 && /^\d+$/.test(String(ref ?? '').trim()) && /^e\d+$/.test(normalized)) {
       const candidates = [...snapshotRefs.get(target) ?? []]
         .filter(candidate => candidate.endsWith(normalized))
       if (candidates.length === 1) {

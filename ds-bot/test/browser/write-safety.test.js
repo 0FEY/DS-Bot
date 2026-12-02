@@ -573,6 +573,7 @@ test('a bare numeric ref resolves its frame-qualified form after navigation', as
   const qualified = findRef(snapshot, 'Publish')
   assert.match(qualified, /^f\d+e\d+$/)
   const bare = qualified.match(/e(\d+)$/)[1]
+  await assert.rejects(session.click(`e${bare}`), /No element e\d+\./)
   await gateScope.run(gate, () => session.click(bare))
   await waitFor(() => fixture.counters.submit === 1)
 })
