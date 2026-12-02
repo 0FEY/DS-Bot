@@ -462,6 +462,32 @@ for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} retries
   assert.deepEqual(bench.delivered.map(note => note.sessionId), ['g-b2'])
 })
 
+for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} does not reopen a request canceled during the vault write`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'GROUP_TEST_KEY'
+  const value = fresh()
+  if (endpoint === 'secret-allow') {
+    assert.equal((await bench.call('secret-set', { name, value, scope: ['m1'] })).ok, true)
+  }
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const blocked = pauseVaultWrite(t, bench.home)
+  const answer = bench.call(endpoint, { requestId: request.id, value, scope: 'bot' })
+  await blocked.started
+  try {
+    assert.equal((await bench.call('update-room', { id: 'r1', members: ['m1', 'c3'] })).ok, true)
+    assert.equal((await bench.view()).secretRequests.b2[0].status, 'canceled')
+  } finally {
+    blocked.resume()
+    await answer
+  }
+  const team = await bench.view()
+  assert.equal(team.secretRequests.b2[0].status, 'canceled')
+  assert.equal(team.inbox.items.some(item => item.ref === request.id), false)
+  assert.deepEqual(bench.delivered, [])
+})
+
 test('a persistently rejected private answer stays available for retry', async (t) => {
   const bench = start()
   t.after(bench.stop)

@@ -995,7 +995,7 @@ export function install(rt) {
     }
   }
 
-  async function commit(name, previous, onPersisted) {
+  async function commit(name, previous, request, onPersisted) {
     rebuildRedactor()
     try {
       await persist()
@@ -1010,8 +1010,8 @@ export function install(rt) {
     }
     changed()
     const notes = []
-    const except = onPersisted?.(notes)
-    reconcile(name, notes, except)
+    if (request?.status === 'pending') onPersisted(notes)
+    reconcile(name, notes, request)
     await rt.save({ required: notes.some(([, , request]) => request?.roomId !== undefined) })
     for (const [botId, text, request, status] of notes) await tell(botId, text, request, status)
   }
@@ -1364,11 +1364,10 @@ export function install(rt) {
             invalidateRefIfUnused(existing.providerId, existing.reference)
           }
         }
-        await commit(request.name, existing, (notes) => {
+        await commit(request.name, existing, request, (notes) => {
           settle(botId, request, 'saved')
           if (request.roomId !== undefined) request.answerPending = true
           notes.push([botId, savedNote(request.name, `The user saved ${request.name} for ${scopeText(scope)}.`), request, 'saved'])
-          return request
         })
         return secretView(secrets.get(request.name))
       }
@@ -1432,11 +1431,10 @@ export function install(rt) {
       const scope = canUse(existing, botId) ? existing.scope : [...new Set([...existing.scope, botId])]
       const secret = { ...existing, scope, updatedAt: Date.now() }
       secrets.set(request.name, secret)
-      await commit(request.name, existing, (notes) => {
+      await commit(request.name, existing, request, (notes) => {
         settle(botId, request, 'allowed')
         if (request.roomId !== undefined) request.answerPending = true
         notes.push([botId, savedNote(request.name, `The user let you use ${request.name}.`), request, 'allowed'])
-        return request
       })
       return secretView(secret)
     },
