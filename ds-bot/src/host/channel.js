@@ -772,7 +772,7 @@ export function install(rt) {
         // one stays listed with its reason, and so does one whose composition would
         // replace the Bot's own prompt, so the picker shows it as unusable.
         case 'presets':
-          return ok({ presets: await rt.agentPresetRows({ fit: true }) })
+          return ok(await rt.agentPresetCatalog())
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
         // A Turn's exact thinking time, from the timed stream in its events; `ms`
@@ -850,6 +850,9 @@ export function install(rt) {
               : listClassicSubagents(rt, body.sessionId, readSignal)))
           } catch (error) {
             if (readSignal.aborted) return fail('The Classic session read was cancelled or timed out', 'bot/unavailable')
+            if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+              return fail('The Classic session journal could not be read', 'bot/unavailable')
+            }
             throw windowError(error)
           }
         }

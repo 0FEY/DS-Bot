@@ -131,8 +131,9 @@ POST reads use the existing response envelope, including failures at HTTP 200:
   unmanaged, or child session IDs).
 - `bot/not-found`: a Classic session no longer exists or the requested step
   was not found within the requested cut.
-- `bot/unavailable`: a required capability is missing, replay could not be
-  reconstructed, or a read was cancelled/timed out.
+- `bot/unavailable`: a required capability is missing, the root journal is
+  corrupt or has conflicting sources, replay could not be reconstructed, or a
+  read was cancelled/timed out.
 - `bot/limit`: trace replay exceeds its input bound.
 
 For opt-in SSE, a malformed address returns HTTP 400, and a non-Classic or

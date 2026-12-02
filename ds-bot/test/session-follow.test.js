@@ -280,6 +280,19 @@ test('a window that leaves stops the follow in DSH', async (t) => {
 // DSH's RemoteError codes for an address it cannot serve (dsh-api-session-controller 0.2.2-rc.1).
 const remote = (code, message) => Object.assign(new Error(message), { code })
 
+test('Classic reads report corrupt journals and conflicting journal sources as unavailable', async (t) => {
+  let failure
+  const read = async () => { throw failure }
+  const { call, stop } = start({ team: CLASSIC_TEAM, page: read, services: { subagents: { listDescendants: read } } })
+  t.after(stop)
+  for (const code of ['SESSION_QUERY_CORRUPT_SESSION', 'SESSION_QUERY_SOURCE_CONFLICT']) {
+    failure = remote(code, 'The engine could not replay the session journal')
+    for (const endpoint of ['session-trace', 'session-subagents']) {
+      assert.equal((await call(endpoint, { sessionId: 'classic-a' })).error.code, 'bot/unavailable', `${endpoint}: ${code}`)
+    }
+  }
+})
+
 test('what DSH refuses reaches the window as gone, turned away, or a failure', async (t) => {
   let failure
   const { open, call, stop } = start({ follow: () => (async function* () { throw failure })(), page: async () => { throw failure } })
