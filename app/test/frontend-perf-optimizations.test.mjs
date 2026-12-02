@@ -154,9 +154,11 @@ test('cached Intl date formatters in text.js return consistent formatted strings
   assert.equal(messageClock(sameDay, now), clockTime(sameDay))
   assert.ok(clockLabel(olderDay, now).includes('2025'))
   assert.ok(relativeShort(olderDay).length > 0)
-  // Invalid timestamps must never throw RangeError
+  // Invalid or out-of-range timestamps must never throw RangeError
   assert.equal(clockTime(Number.NaN), 'Invalid Date')
   assert.equal(clockTime(undefined), 'Invalid Date')
+  assert.equal(clockTime(1e100), 'Invalid Date')
+  assert.equal(clockTime(-8.64e15 - 1), 'Invalid Date')
 })
 
 test('boot-prefetch consumer handles empty/unmatched state safely', () => {

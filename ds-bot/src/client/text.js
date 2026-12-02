@@ -247,10 +247,11 @@ export function mentionTarget(event) {
   return anchor ? anchor.getAttribute('href').slice(MENTION_ORIGIN.length) : null
 }
 
+const MAX_DATE_MS = 8_640_000_000_000_000
 const dateFormatters = new Map()
 function formatDateCached(ms, key, options) {
   const value = ms instanceof Date ? ms.getTime() : ms
-  if (typeof value !== 'number' || !Number.isFinite(value)) return 'Invalid Date'
+  if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return 'Invalid Date'
   const locale = dateLocale()
   const cacheKey = `${locale}\0${key}`
   let fmt = dateFormatters.get(cacheKey)

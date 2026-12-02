@@ -24742,10 +24742,11 @@ function mentionTarget(event) {
   const anchor = event.target instanceof Element ? event.target.closest(`a[href^="${MENTION_ORIGIN}"]`) : null;
   return anchor ? anchor.getAttribute("href").slice(MENTION_ORIGIN.length) : null;
 }
+var MAX_DATE_MS = 864e13;
 var dateFormatters = /* @__PURE__ */ new Map();
 function formatDateCached(ms, key, options) {
   const value = ms instanceof Date ? ms.getTime() : ms;
-  if (typeof value !== "number" || !Number.isFinite(value)) return "Invalid Date";
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return "Invalid Date";
   const locale = dateLocale();
   const cacheKey = `${locale}\0${key}`;
   let fmt2 = dateFormatters.get(cacheKey);

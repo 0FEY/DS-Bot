@@ -954,7 +954,7 @@ export const Transcript = memo(function Transcript({
     if (isRoom) syncScrollAfterHydration()
   }, [isRoom, roomMounted, deferRoomHead, syncScrollAfterHydration])
   useEffect(() => {
-    if (isRoom && forceRoomFull && rawRoomMounted !== Infinity) {
+    if (isRoom && roomHydrated && rawRoomMounted !== Infinity) {
       setRoomTailWindow({ roomId: room?.id ?? null, count: Infinity })
       return undefined
     }
@@ -982,7 +982,7 @@ export const Transcript = memo(function Transcript({
       if (timerId !== null) clearTimeout(timerId)
       if (idleId !== null && typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId)
     }
-  }, [isRoom, deferRoomHead, forceRoomFull, rawRoomMounted, room?.id, roomMounted, roomTotal])
+  }, [isRoom, deferRoomHead, roomHydrated, rawRoomMounted, room?.id, roomMounted, roomTotal])
   const visibleRoomItems = useMemo(
     () => (deferRoomHead ? roomChat.view.items.slice(-roomMounted) : roomChat.view.items),
     [deferRoomHead, roomChat.view.items, roomMounted],

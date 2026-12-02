@@ -1583,7 +1583,7 @@ export function SessionTranscript({
     if (typeof onTailHydrated === 'function') onTailHydrated()
   }, [mountedCount, deferHead, onTailHydrated])
   useEffect(() => {
-    if (forceFullMount && rawMountedCount !== Infinity) {
+    if (hydrated && rawMountedCount !== Infinity) {
       setTailWindow({ sessionId, count: Infinity })
       return undefined
     }
@@ -1617,7 +1617,7 @@ export function SessionTranscript({
       if (timerId !== null) clearTimeout(timerId)
       if (idleId !== null && typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId)
     }
-  }, [deferHead, forceFullMount, rawMountedCount, sessionId, mountedCount, totalCommitted])
+  }, [deferHead, hydrated, rawMountedCount, sessionId, mountedCount, totalCommitted])
   const { visibleCommitted, sliceSpeakers, slicePrevTime } = useMemo(() => {
     if (!deferHead) return { visibleCommitted: rowParts.committed, sliceSpeakers: EMPTY_SPEAKERS, slicePrevTime: undefined }
     const start = Math.max(0, rowParts.committed.length - mountedCount)
