@@ -182,7 +182,8 @@ export function mergeDuplicateRevision(db, {
   // awaiting its background session binding (`tools.js` `willSpawnPeerTask`): appending
   // the revision with `wake: false` keeps it durable without waking the fallback
   // foreground session before binding finishes and enqueues everything together.
-  const preserveNoWake = existing.kind === 'task' && existing.status === 'idle'
+  const preserveNoWake = existing.meta?.pendingSessionBind === true
+    || (existing.kind === 'task' && existing.status === 'idle')
   let received
   try {
     received = db.receiveMessage({
@@ -913,6 +914,7 @@ export function install(rt) {
     initialMessage,
     meta,
     sessionId,
+    deferSessionBind = false,
     assignRef = true,
   }) {
     if (!writableCoordDb()) {
@@ -1015,7 +1017,9 @@ export function install(rt) {
       const effectiveReturn = returnAddr ?? parent.logicalAddress ?? foregroundAddress(callerBotId)
       const childAddress = roomId ? roomMemberAddress(roomId, calleeBotId) : taskAddress(id)
       const childPrivacy = privacyScoped || parent.privacyScoped === true
-      const effectiveSessionId = sessionId ?? (roomId ? rt.roomOf(roomId)?.sessions?.[calleeBotId] : rt.chatOf?.(calleeBotId))
+      const effectiveSessionId = deferSessionBind
+        ? sessionId
+        : (sessionId ?? (roomId ? rt.roomOf(roomId)?.sessions?.[calleeBotId] : rt.chatOf?.(calleeBotId)))
       const callerDisplayName = callerBot?.name ?? 'teammate'
 
       const { work: childWork } = rt.coordDb.createWork({
@@ -1039,6 +1043,7 @@ export function install(rt) {
         workspaceMode: workspaceMode ?? ((workspaceDir ?? calleeBot?.workDir ?? rt.teamFolder?.()) ? 'write' : 'isolated'),
         meta: {
           ...(meta ?? {}),
+          ...(deferSessionBind ? { pendingSessionBind: true } : {}),
           callerBotId,
           returnAddress: effectiveReturn,
           ...(goalKey !== undefined ? { goalKey } : {}),
@@ -1093,10 +1098,10 @@ export function install(rt) {
     })
     if (outcome?.duplicate !== undefined) {
       if (outcome.duplicate.pairRecord !== undefined) {
-        ;(rt.recordPairExchange ?? recordPairExchange)({
+        recordPairExchangeBestEffort({
           ...outcome.duplicate.pairRecord,
           delivered: typeof rt.markPairExchangeDelivered !== 'function',
-        })
+        }, 'duplicate call')
       }
       // The transaction has committed, so a merged revision is durable: wake the callee's
       // scheduler so an idle/queued/waiting work actually picks the revision up promptly
@@ -1698,13 +1703,14 @@ export function install(rt) {
       const owner = ownerWork.botId
       const targetWork = wait.targetWorkId ? db.getWork(wait.targetWorkId) : undefined
       if (targetWork === undefined || TERMINAL_STATUSES.has(targetWork.status)) continue
+      const since = wait.createdAt ?? targetWork.createdAt
       const entry = view[owner] ??= { bots: [], rooms: [], for: [], waits: [] }
       if (targetWork.roomId) {
         add(entry.rooms, targetWork.roomId)
-        entry.waits.push({ id: targetWork.workId, room: targetWork.roomId, name: rt.roomOf(targetWork.roomId)?.name })
+        entry.waits.push({ id: targetWork.workId, room: targetWork.roomId, name: rt.roomOf(targetWork.roomId)?.name, at: since })
       } else {
         add(entry.bots, targetWork.botId)
-        entry.waits.push({ id: targetWork.workId, to: targetWork.botId, name: nameOf(targetWork.botId) ?? targetWork.title })
+        entry.waits.push({ id: targetWork.workId, to: targetWork.botId, name: nameOf(targetWork.botId) ?? targetWork.title, at: since })
       }
       const incoming = db.listCalls({ childWorkId: ownerWork.workId, status: 'open', limit: 1 })[0]
       if (incoming?.callerBotId && incoming.callerBotId !== owner) add(entry.for, incoming.callerBotId)
@@ -1965,6 +1971,19 @@ export function install(rt) {
     return entryId
   }
 
+  function recordPairExchangeBestEffort(entry, context) {
+    try {
+      const out = (rt.recordPairExchange ?? recordPairExchange)(entry)
+      if (out && typeof out.catch === 'function') {
+        void out.catch((err) => {
+          rt.warn?.('ds-bot: recording pair exchange%s failed: %s', context ? ` (${context})` : '', err?.message ?? err)
+        })
+      }
+    } catch (err) {
+      rt.warn?.('ds-bot: recording pair exchange%s failed: %s', context ? ` (${context})` : '', err?.message ?? err)
+    }
+  }
+
   function markPairExchangeDelivered({
     id,
     from,
@@ -2056,20 +2075,22 @@ export function install(rt) {
     try { rt.coordDb.updateApiMeta?.(work.workId, { name: label.trim() }) } catch {}
   }
 
-  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error } = {}) => {
+  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error, notifyParents, suppressParentBotId } = {}) => {
     if (work) {
       const name = keptName(work.resultRef)
       if (name !== undefined) uncommittedStartupResults.delete(name)
       void pruneOrphanResultFiles().catch(() => {})
     }
+    if (notifyParents === false || error?.abandoned === true || work?.error?.abandoned === true) return
     if (!work || !Array.isArray(settledCalls) || settledCalls.length === 0) return
     const replyText = summary
       || work.resultSummary
       || (outcome === 'failed' ? (error?.message ?? work.error?.message ?? 'Work failed.') : outcome === 'stopped' ? (error?.message ?? 'Work stopped.') : '(no reply text)')
     for (const call of settledCalls) {
       if (!call?.callerBotId || !call?.calleeBotId || call.callerBotId === call.calleeBotId) continue
+      if (suppressParentBotId !== undefined && call.callerBotId === suppressParentBotId) continue
       const deliveredImmediately = typeof rt.markPairExchangeDelivered !== 'function'
-      ;(rt.recordPairExchange ?? recordPairExchange)({
+      recordPairExchangeBestEffort({
         id: `reply:${call.callId ?? work.workId}`,
         from: call.calleeBotId,
         to: call.callerBotId,
@@ -2081,7 +2102,7 @@ export function install(rt) {
         ...(call.roomId ? { roomId: call.roomId } : {}),
         ...(call.parentWorkId ? { work: call.parentWorkId } : {}),
         delivered: deliveredImmediately,
-      })
+      }, `settled work ${work.workId}`)
     }
   })
 
@@ -2286,10 +2307,10 @@ export function install(rt) {
       })
       if (outcome?.duplicate !== undefined) {
         if (outcome.duplicate.pairRecord !== undefined) {
-          ;(rt.recordPairExchange ?? recordPairExchange)({
+          recordPairExchangeBestEffort({
             ...outcome.duplicate.pairRecord,
             delivered: typeof rt.markPairExchangeDelivered !== 'function',
-          })
+          }, 'duplicate user delegation')
         }
         if (outcome.duplicate.shouldKick === true && outcome.duplicate.mergedWorkId !== undefined) {
           void rt.kickScheduler?.({ botId: calleeBotId, workId: outcome.duplicate.mergedWorkId })?.catch?.(() => {})
