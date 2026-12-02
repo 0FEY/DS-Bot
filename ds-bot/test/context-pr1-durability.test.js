@@ -850,8 +850,9 @@ test('startup resend logged on successor before handOnHeld does not duplicate th
 })
 
 test('retrying a failed forward flush deduplicates admitted transferId while keeping separate follow-up delegations intact', async (t) => {
-  // s1's flush stays down until the test restores it: the startup pass and the retry timer
-  // may call heldBack() alongside the test on a slow runner, and must not get past it.
+  // s1's flush is down from before the switching marker exists until the retry: on a slow
+  // runner the startup pass (RESUME_DELAY_MS) and the retry timer call heldBack() alongside
+  // the test, and none of them may get a forward through early.
   let s1FlushDown = false
   const host = makeSwitchFixture({
     fail: {
@@ -876,6 +877,7 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
 
   // Simulate pointer flip b -> s1 and a forward that queues on s1 before its flush fails,
   // leaving the original in b.inbox and state.switching.b pending for retry.
+  s1FlushDown = true
   const bot = host.rt.state.bots.b
   bot.sessionId = 's1'
   bot.segments = [{ sessionId: 'b', endedAt: Date.now() - 1_000 }]
@@ -883,7 +885,6 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   host.rt.state.switching = { b: { botId: 'b' } }
   await host.rt.save()
 
-  s1FlushDown = true
   await host.rt.heldBack()
   const s1Agent = host.agentOf('s1')
   assert.equal(s1Agent.inbox.nextTurn.length, 1, 's1 received forwarded copy before flush failed')
