@@ -24,7 +24,7 @@ export const TEAM_ENDPOINTS = new Set([
   'diagnostics', 'diagnostics-clear', 'diagnostics-log', 'dismiss-question',
   'dismiss-view', 'dsh-update-install', 'duplicate-bot', 'earlier',
   'efforts', 'exchange', 'exchange-text', 'file-download',
-  'file-text', 'folder-list', 'folders', 'goal-control',
+  'file-text', 'folder-list', 'folder-mkdir', 'folders', 'goal-control',
   'goal-draft', 'group-relay-replies', 'group-rows', 'group-search',
   'hello', 'im-add', 'im-chat', 'im-login-start',
   'im-login-wait', 'im-pair', 'im-remove', 'im-retry',

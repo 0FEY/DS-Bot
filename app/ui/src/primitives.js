@@ -353,7 +353,7 @@ function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMenti
     const mention = matchFileMention(text, fileMentions)
     if (mention) {
       return h(FileRefChip, {
-        target: { path: mention.path, line: mention.line ?? null, isDir: mention.isDir === true, display: mention.display ?? mention.path },
+        target: { path: mention.path, line: mention.line ?? null, endLine: mention.endLine ?? null, isDir: mention.isDir === true, display: mention.display ?? mention.path },
         label: text,
         title: mention.path,
         onOpenFile: mention.open ? () => mention.open() : onOpenFile,

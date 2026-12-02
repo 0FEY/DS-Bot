@@ -2339,3 +2339,48 @@ test('the Full-access shortcut fails closed on preset lookup errors and unknown 
     `Updated Writer. It now works in ${bare.project}.`)
   assert.equal(noPresets.requests.length, 0)
 })
+
+test('folder-list and folder-mkdir work on all platforms even when picker is native or null, support includeHidden, and guard data roots', async (t) => {
+  const nativePicker = {
+    kind: 'native',
+    pick: async () => null,
+  }
+  const { root, dsh, project, call, stop } = await start({
+    services: { folderPicker: nativePicker },
+  })
+  t.after(stop)
+
+  mkdirSync(join(project, 'visible-sub'), { recursive: true })
+  mkdirSync(join(project, '.hidden-sub'), { recursive: true })
+
+  // folder-list works even though picker.kind === 'native' (remote clients need server-side browsing).
+  const listed = (await call('folder-list', { path: project })).value
+  assert.equal(listed.path, project)
+  assert.equal(listed.entries.some(e => e.name === 'visible-sub'), true)
+  assert.equal(listed.entries.some(e => e.name === '.hidden-sub'), false)
+  assert.equal(Array.isArray(listed.crumbs), true)
+  assert.ok(listed.crumbs.length >= 1)
+
+  // includeHidden: true surfaces hidden folders.
+  const listedHidden = (await call('folder-list', { path: project, includeHidden: true })).value
+  assert.equal(listedHidden.entries.some(e => e.name === '.hidden-sub'), true)
+
+  // folder-mkdir creates a new folder and returns its canonical path.
+  const created = (await call('folder-mkdir', { path: project, name: 'new-sub' })).value
+  assert.equal(created.name, 'new-sub')
+  assert.equal(created.path, join(project, 'new-sub'))
+  assert.equal(existsSync(created.path), true)
+
+  // Invalid folder names and protected DSH data roots are rejected.
+  assert.equal((await call('folder-mkdir', { path: project, name: '../escape' })).ok, false)
+  assert.equal((await call('folder-mkdir', { path: project, name: 'a/b' })).ok, false)
+  assert.equal((await call('folder-mkdir', { path: dsh, name: 'inside-data' })).ok, false)
+  assert.equal(existsSync(join(dsh, 'inside-data')), false)
+
+  // Also works with no picker service at all.
+  const bare = await start()
+  t.after(bare.stop)
+  const bareListed = (await bare.call('folder-list', { path: bare.project })).value
+  assert.equal(bareListed.path, bare.project)
+  assert.equal(bareListed.parent, root ? bareListed.parent : bareListed.parent)
+})

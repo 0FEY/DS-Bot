@@ -4,12 +4,15 @@
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { FishLogo } from '../../../ds-bot/src/client/dsh-primitives.js'
-import { t } from '../../../ds-bot/src/client/i18n.js'
-import { ArchiveIcon, ChevronRightIcon, DotsIcon, FolderIcon, PencilIcon, PeopleIcon, PlusIcon, SidebarIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
+import { FolderMenu } from '../../../ds-bot/src/client/folder-menu.js'
+import { hostText, t } from '../../../ds-bot/src/client/i18n.js'
+import { ArchiveIcon, ChevronRightIcon, DotsIcon, FolderIcon, GlobeIcon, PencilIcon, PeopleIcon, PlusIcon, SidebarIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
 import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
 import { activityTime } from '../../../ds-bot/src/shared/conversation-order.js'
 import { BackgroundJobPanel, JOB_STATUS_LABELS, JobStopButton, jobStatusTone } from './background-job-panel.js'
+
+const CLASSIC_BROWSER_OWNER = 'classic'
 
 const sessionLabel = session => (!session.blank && session.title && session.title.trim() !== '' ? session.title : t('New session'))
 
@@ -192,6 +195,7 @@ export function ClassicSidebar({ useRoster, useSessions, useSessionStatus, useUi
         title: t('Collapse sidebar'),
         onClick: () => actions.toggleSidebar?.(),
       }, h(SidebarIcon))),
+    readOnly ? h('div', { className: 'bt-hint bt-read-only dsb-classic-read-only', role: 'status' }, hostText(roster.readOnly)) : null,
     h('button', {
       type: 'button',
       className: 'dsb-classic-new',
@@ -219,8 +223,10 @@ export function ClassicSidebar({ useRoster, useSessions, useSessionStatus, useUi
 const NO_STATUS_MAP = new Map()
 const NO_UI_STATE = {}
 const EMPTY_LIST = []
+const NO_ROSTER_STATE = { browser: true }
 const useNoStatus = selector => selector(NO_STATUS_MAP)
 const useNoUi = selector => selector(NO_UI_STATE)
+const useNoRoster = selector => selector(NO_ROSTER_STATE)
 
 function subagentModeText(mode) {
   if (mode === 'continuable') return t('Continuable')
@@ -399,6 +405,7 @@ export function ClassicHeader({
   useSessions,
   useSessionStatus,
   useUi,
+  useRoster,
   actions,
   readOnly = false,
   sidebarWide = true,
@@ -421,6 +428,8 @@ export function ClassicHeader({
   })
   const running = (useSessionStatus ?? useNoStatus)(map => map.get(sessionId)?.running === true)
   const renaming = (useUi ?? useNoUi)(value => value.renameAgent === sessionId)
+  const panelView = (useUi ?? useNoUi)(value => (value.details ? value.view : null))
+  const browserEnabled = (useRoster ?? useNoRoster)(value => value.browser !== false)
   const moreRef = useRef(null)
   const inputRef = useRef(null)
   const settledRef = useRef(false)
@@ -436,6 +445,34 @@ export function ClassicHeader({
   const named = !blank && title.trim() !== ''
   const label = named ? title : t('New session')
   const showActions = !readOnly && Boolean(agent) && hasRow && !blank
+  const canToggleRightPanel = typeof actions?.toggleRightPanel === 'function' || typeof actions?.openFiles === 'function'
+  const canToggleBrowser = browserEnabled && (typeof actions?.toggleBrowser === 'function' || typeof actions?.openBrowser === 'function')
+
+  const rightControls = (canToggleRightPanel || canToggleBrowser)
+    ? h('div', { className: 'dsb-classic-bar-right' },
+      canToggleBrowser ? h('button', {
+        type: 'button',
+        className: 'bt-icon-btn dsb-classic-bar-tool',
+        'aria-label': t('Toggle Bot browser'),
+        'aria-pressed': panelView === 'browser',
+        title: t('Toggle Bot browser'),
+        onClick: () => {
+          if (typeof actions.toggleBrowser === 'function') actions.toggleBrowser(CLASSIC_BROWSER_OWNER)
+          else actions.openBrowser?.(CLASSIC_BROWSER_OWNER)
+        },
+      }, h(GlobeIcon)) : null,
+      canToggleRightPanel ? h('button', {
+        type: 'button',
+        className: 'bt-icon-btn dsb-classic-bar-tool',
+        'aria-label': t('Toggle right panel'),
+        'aria-pressed': panelView === 'workspace',
+        title: t('Toggle right panel'),
+        onClick: () => {
+          if (typeof actions.toggleRightPanel === 'function') actions.toggleRightPanel()
+          else actions.openFiles?.()
+        },
+      }, h(FolderIcon)) : null)
+    : null
 
   if (inlineRename && agent) {
     const commit = (keep) => {
@@ -473,7 +510,8 @@ export function ClassicHeader({
             }
           },
           onBlur: () => commit(true),
-        })))
+        })),
+      rightControls)
   }
 
   const openActionsMenu = (event) => {
@@ -485,7 +523,7 @@ export function ClassicHeader({
   }
 
   if (blank) {
-    return h('header', { className: 'dsb-classic-bar', 'data-blank': '' })
+    return h('header', { className: 'dsb-classic-bar', 'data-blank': '' }, rightControls)
   }
 
   return h('header', {
@@ -506,13 +544,18 @@ export function ClassicHeader({
     }, h(DotsIcon)) : null),
   h('div', { className: 'dsb-classic-bar-tools' },
     h(ClassicSubagentMenu, { sessionId, catalog: subagentCatalog, useSessionStatus, onOpenSubagent }),
-    h(ClassicJobsMenu, { sessionId, feed, readOnly })))
+    h(ClassicJobsMenu, { sessionId, feed, readOnly }),
+    rightControls))
 }
 
-export function AgentEmptyHero({ cwd, actions, readOnly = false, noSession = false }) {
+export function AgentEmptyHero({ cwd, sessionId = null, actions, readOnly = false, noSession = false }) {
   const [hovering, setHovering] = useState(false)
   const folderName = folderBaseName(cwd)
   const canOpenFiles = typeof actions?.openFiles === 'function'
+  const canSwitchFolder = !readOnly && !noSession
+    && typeof actions?.setClassicWorkDir === 'function'
+    && typeof actions?.folders === 'function'
+  const runFolder = promise => Promise.resolve(promise).catch(error => actions?.reportError?.(error, 'folder'))
 
   return h('div', { className: 'dsb-agent-hero', 'data-agent-hero': '' },
     h('div', { className: 'dsb-agent-hero-head' },
@@ -534,19 +577,36 @@ export function AgentEmptyHero({ cwd, actions, readOnly = false, noSession = fal
           void Promise.resolve(actions?.createClassicSession?.()).catch(error => actions?.reportError?.(error, 'agent-session'))
         },
       }, h(PlusIcon), h('span', null, t('New session')))
-      : folderName
-        ? (canOpenFiles
-            ? h('button', {
-              type: 'button',
-              className: 'dsb-agent-hero-folder',
-              title: cwd,
-              'aria-label': `${t('Working folder')}: ${folderName}`,
-              onClick: () => actions.openFiles(),
-            },
-            h('span', { className: 'dsb-agent-hero-folder-ico', 'aria-hidden': true }, h(FolderIcon)),
-            h('span', { className: 'dsb-agent-hero-folder-name' }, folderName))
-            : h('span', { className: 'dsb-agent-hero-folder is-static', title: cwd },
+      : canSwitchFolder
+        ? h('div', { className: 'dsb-agent-hero-folder-bar' },
+          h(FolderMenu, {
+            value: cwd || undefined,
+            multiple: false,
+            actions,
+            run: runFolder,
+            disabled: readOnly,
+            onPick: path => runFolder(actions.setClassicWorkDir(sessionId, path)),
+          }),
+          canOpenFiles ? h('button', {
+            type: 'button',
+            className: 'bt-icon-btn dsb-agent-hero-files-btn',
+            'aria-label': t('Files'),
+            title: t('Files'),
+            onClick: () => actions.openFiles(),
+          }, h(FolderIcon)) : null)
+        : folderName
+          ? (canOpenFiles
+              ? h('button', {
+                type: 'button',
+                className: 'dsb-agent-hero-folder',
+                title: cwd,
+                'aria-label': `${t('Working folder')}: ${folderName}`,
+                onClick: () => actions.openFiles(),
+              },
               h('span', { className: 'dsb-agent-hero-folder-ico', 'aria-hidden': true }, h(FolderIcon)),
-              h('span', { className: 'dsb-agent-hero-folder-name' }, folderName)))
-        : null)
+              h('span', { className: 'dsb-agent-hero-folder-name' }, folderName))
+              : h('span', { className: 'dsb-agent-hero-folder is-static', title: cwd },
+                h('span', { className: 'dsb-agent-hero-folder-ico', 'aria-hidden': true }, h(FolderIcon)),
+                h('span', { className: 'dsb-agent-hero-folder-name' }, folderName)))
+          : null)
 }

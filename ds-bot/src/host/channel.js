@@ -1084,6 +1084,7 @@ export function install(rt) {
         case 'folders':
         case 'folder-pick':
         case 'folder-list':
+        case 'folder-mkdir':
           await rt.load()
           return ok(await rt.folderEndpoint(endpoint, body, signal))
         case 'team-workspace':
@@ -1097,7 +1098,7 @@ export function install(rt) {
           return ok(await rt.agentPage(String(body.agentId ?? ''), body.cursor ?? undefined, body.steps === true))
         case 'agent-session':
           await rt.load()
-          return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId, body.agentPreset) })
+          return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId, body.agentPreset, body.workDir) })
         case 'agent-adopt':
           await rt.load()
           return ok({ sessionId: await rt.adoptAgentSession(body.agentId, body.sessionId) })
@@ -1109,6 +1110,11 @@ export function install(rt) {
           await rt.load()
           await rt.renameAgentSession(body.agentId, body.sessionId, body.title)
           return ok(true)
+        case 'session-fork':
+          await rt.load()
+          return ok(await rt.forkAgentSession(String(body.sessionId ?? ''), {
+            ...(Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {}),
+          }))
         case 'remove-agent':
           await rt.load()
           await rt.removeAgent(body.agentId)

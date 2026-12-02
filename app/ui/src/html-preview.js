@@ -20,6 +20,26 @@ export const HTML_PREVIEW_CSP = [
   "base-uri 'none'",
 ].join('; ')
 
+// Opt-in interactive preview CSP: permits inline scripts inside an opaque-origin
+// `sandbox="allow-scripts"` iframe while keeping network/navigation/framing blocked.
+export const HTML_INTERACTIVE_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "connect-src 'none'",
+  "img-src data: blob:",
+  "media-src data: blob:",
+  "font-src data:",
+  "style-src 'unsafe-inline'",
+  "object-src 'none'",
+  "frame-src 'none'",
+  "child-src 'none'",
+  "worker-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join('; ')
+
+const INTERACTIVE_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_INTERACTIVE_CSP.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">`
+
 const META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">`
 const DATA_IMAGE = /^data:image\/(?:png|gif|jpe?g|webp|avif)\s*[;,]/i
 const previewCssUrl = content => content.startsWith('#') || DATA_IMAGE.test(content)
@@ -151,10 +171,44 @@ function sanitizeDocument(document) {
 }
 
 /**
+ * Opt-in interactive HTML preview for local documents. Preserves inline scripts and
+ * event handlers while injecting `HTML_INTERACTIVE_CSP` and stripping `<base>`/CSP meta
+ * overrides so the document runs isolated inside a `sandbox="allow-scripts"` iframe.
+ *
+ * @param {string} text
+ * @returns {{ html: string, blocked: boolean }}
+ */
+export function prepareInteractiveHtmlPreview(text) {
+  const input = String(text ?? '')
+  const stripped = input
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?\s*(?:content-security-policy|refresh)\s*["']?[^>]*>/gi, '')
+  if (/<head\b[^>]*>/i.test(stripped)) {
+    return {
+      html: stripped.replace(/<head\b[^>]*>/i, match => `${match}${INTERACTIVE_META}`),
+      blocked: false,
+    }
+  }
+  if (/<html\b[^>]*>/i.test(stripped)) {
+    return {
+      html: stripped.replace(/<html\b[^>]*>/i, match => `${match}<head>${INTERACTIVE_META}</head>`),
+      blocked: false,
+    }
+  }
+  return {
+    html: `<!doctype html><html><head>${INTERACTIVE_META}</head><body>${stripped}</body></html>`,
+    blocked: false,
+  }
+}
+
+/**
  * Static HTML for the preview iframe, or null when this environment cannot parse HTML.
  * Scripts do not run (the iframe has no allow-scripts); remote and relative resources are
  * stripped here and refused again by HTML_PREVIEW_CSP. Raster data images, inline styles
  * without external resources, and same-document fragments stay.
+ *
+ * When `options.interactive === true`, delegates to `prepareInteractiveHtmlPreview` for
+ * explicit opt-in interactive local HTML previews.
  *
  * The serialized result is parsed and sanitized repeatedly until it stops changing. That
  * closes double-parse mutation gaps: markup that only becomes dangerous when the iframe
@@ -162,9 +216,11 @@ function sanitizeDocument(document) {
  * falls back to plain text.
  *
  * @param {string} text
+ * @param {{ interactive?: boolean }} [options]
  * @returns {{ html: string, blocked: boolean } | null}
  */
-export function prepareHtmlPreview(text) {
+export function prepareHtmlPreview(text, options = {}) {
+  if (options?.interactive === true) return prepareInteractiveHtmlPreview(text)
   if (typeof DOMParser !== 'function') return null
   const input = String(text ?? '')
   let current = input

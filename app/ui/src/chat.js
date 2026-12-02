@@ -579,8 +579,12 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       const parsed = parseWorkspaceFilePayload(wsRaw)
       if (parsed) {
         const mention = formatClassicFileMention(parsed, false, { closeDirectory: true })
-        if (mention) {
-          insertTextRef.current?.(mention.endsWith(' ') ? mention : `${mention} `)
+        if (mention && typeof insertTextRef.current === 'function') {
+          insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+        } else if (typeof actions.mentionWorkspaceFile === 'function') {
+          actions.mentionWorkspaceFile(activeSessionId, parsed.path)
+        } else if (mention) {
+          feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: parsed.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
         }
       }
       return
