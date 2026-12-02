@@ -78,12 +78,10 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     return selection?.text ?? null
   }, [selection])
 
-  const inputActions = useMemo(() => ({
-    insertQuote: (raw) => {
-      if (typeof insertQuoteRef?.current !== 'function') return false
-      return insertQuoteRef.current(raw) === true
-    },
-  }), [insertQuoteRef])
+  const inputActions = useMemo(() => {
+    const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
+    return { insertQuote, insertAnnotation: insertQuote }
+  }, [insertQuoteRef])
 
   const place = useCallback((rect) => {
     if (!rect || typeof window === 'undefined') return null

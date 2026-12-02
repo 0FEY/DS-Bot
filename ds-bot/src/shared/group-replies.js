@@ -112,6 +112,7 @@ export function stackReplies(replies) {
       if (texts.length > 0) last.mentionRefsByText?.push(refs?.[0] ?? null)
       if (texts.length > 0) last.mentionTimesByText.push(reply.time)
       last.texts.push(...texts)
+      if (Number.isInteger(reply.roomSeq) && !last.roomSeqs.includes(reply.roomSeq)) last.roomSeqs.push(reply.roomSeq)
       // A path presented again keeps one card, with its last description and locator.
       if (files.length > 0) {
         last.files = [...last.files.filter(file => !files.some(again => again.path === file.path)), ...files]
@@ -126,6 +127,7 @@ export function stackReplies(replies) {
       items.push({
         reply, index,
         texts,
+        roomSeqs: Number.isInteger(reply.roomSeq) ? [reply.roomSeq] : [],
         mentionTimesByText: texts.map(() => reply.time),
         ...(refs === undefined ? {} : { mentionRefsByText: refs }),
         files,
