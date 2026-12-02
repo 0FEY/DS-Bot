@@ -143,12 +143,19 @@ test('turnFailure classifies common 400/413/404 provider errors into specific co
     message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens (125000 in the messages, 5000 in the completion).",
   })
   assert.equal(realOpenAiOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
-  const combinedOverflow = turnFailure({
-    code: 'INVALID_REQUEST',
-    status: 400,
-    message: 'input length and max_tokens exceed context limit: 200000',
-  })
-  assert.equal(combinedOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  for (const wording of [
+    'input length and max_tokens exceed context limit: 200000',
+    'max_tokens and input length exceed context limit: 200000',
+    'input length plus max_tokens exceed context limit: 200000',
+    'input length, combined with max_tokens, exceeds the context limit: 200000',
+  ]) {
+    const combinedOverflow = turnFailure({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      message: wording,
+    })
+    assert.equal(combinedOverflow.code, 'CONTEXT_WINDOW_EXCEEDED', wording)
+  }
 
   // Auth-shaped HTTP_401 / HTTP_403 / UNKNOWN+401 (including embedded status text) normalize to AUTH and blank provider text (except 403 content policy).
   const http401 = turnFailure({ code: 'HTTP_401', message: '401 invalid key sk-secret-abc' })
@@ -183,7 +190,10 @@ test('turnFailure classifies common 400/413/404 provider errors into specific co
   assert.equal(http402.code, 'QUOTA')
   assert.equal(http402.status, 402)
 
-  // Raw HTTP_400 normalizes structured content blocks to INPUT_CONTENT_BLOCKED and generic 400 to INVALID_REQUEST.
+  // Raw HTTP_400 and BAD_REQUEST (prefixed or bare JSON) normalize structured content blocks to INPUT_CONTENT_BLOCKED and generic 400 to INVALID_REQUEST.
   assert.equal(turnFailure({ code: 'HTTP_400', message: '400 ordinary invalid request' }).code, 'INVALID_REQUEST')
   assert.equal(turnFailure({ code: 'HTTP_400', message: '400 {"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(turnFailure({ code: 'BAD_REQUEST', message: '400 {"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(turnFailure({ code: 'BAD_REQUEST', message: '{"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(turnFailure({ code: 'BAD_REQUEST', message: '500 {"error":{"code":"content_policy_violation"}}' }).code, 'INVALID_REQUEST')
 })

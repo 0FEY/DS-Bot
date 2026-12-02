@@ -49,7 +49,7 @@ export function httpStatusOfError(error, message = typeof error?.message === 'st
 // The pinned OpenAI-compatible adapter preserves the provider JSON in the failure message.
 function inputContentBlocked(error, message) {
   const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
-  const status = error?.status ?? (error?.code === 'HTTP_400' ? 400 : Number(prefix?.[1]))
+  const status = error?.status ?? (error?.code === 'HTTP_400' || error?.code === 'BAD_REQUEST' ? 400 : Number(prefix?.[1]))
   if (status !== 400 || (prefix !== null && prefix[1] !== '400')) return false
   let body
   try {
@@ -79,13 +79,16 @@ export const isToolHistoryInvalidMessage = (message) => {
 }
 
 const NON_CONTEXT_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
-// Combined input+output overflow (e.g. "input length and max_tokens exceed context limit")
-// IS genuine context overflow; only standalone output-parameter errors are excluded.
-const COMBINED_INPUT_PLUS_OUTPUT = /\b(?:input(?:\s+length|\s+tokens?)?|prompt(?:\s+length|\s+tokens?)?|messages?)\s*(?:\+|and)\s*(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b/i
+// Combined input+output overflow (e.g. "input length and max_tokens exceed context limit",
+// "max_tokens and input length exceed context limit") IS genuine context overflow; only
+// standalone output-parameter configuration errors are excluded.
+const INPUT_LENGTH_TERM = /\b(?:input(?:\s+(?:length|tokens?))?|prompt(?:\s+(?:length|tokens?))?|messages?)\b/i
+const OUTPUT_LIMIT_TERM = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b/i
+const CONTEXT_LIMIT_TERM = /\b(?:context\s+(?:length|window|limit)|exceed(?:s|ed)?\s+(?:the\s+)?(?:model(?:'s)?\s+)?(?:maximum\s+)?context|too\s+many\s+(?:input|prompt|context)\s+tokens?)\b/i
 const OUTPUT_CONFIG_LIMIT = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b[^.\n;]{0,60}\b(?:too\s+(?:large|high|big)|exceed(?:s|ed)?|must\s+be\s+(?:at\s+most|less|<=)|invalid|out\s+of\s+range|greater\s+than|limit|>\s*\d)|\b(?:invalid|unsupported)\s+(?:value\s+for\s+)?[`'"]?(?:max_tokens|max_output_tokens|max_completion_tokens)[`'"]?|\b(?:output|completion)\s+tokens?\s+(?:limit|exceed(?:s|ed)?|too\s+large)\b/i
 const BYTE_PAYLOAD_LIMIT = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\blength\s+limit\s+exceeded\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b/i
 const CONTEXT_OVERFLOW_PATTERNS = [
-  /(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])/i,
+  /(?:^|[^a-z0-9])context[\s_-](?:length|window|limit)[\s_-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])/i,
   /\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b/i,
   /\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?too\s+(?:large|long)\s+for\s+(?:(?:this|the)\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b/i,
   /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b/i,
@@ -97,7 +100,8 @@ const CONTEXT_OVERFLOW_PATTERNS = [
 
 export function isOutputConfigLimitMessage(message) {
   const text = String(message ?? '')
-  if (text === '' || COMBINED_INPUT_PLUS_OUTPUT.test(text)) return false
+  if (text === '') return false
+  if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
   return OUTPUT_CONFIG_LIMIT.test(text)
 }
 
