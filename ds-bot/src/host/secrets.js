@@ -1343,7 +1343,7 @@ export function install(rt) {
             purpose,
             ...(groupPrivate ? { groupPrivate } : {}),
             scope,
-            requestedBy: existing?.requestedBy ?? botId,
+            requestedBy: request.roomId !== undefined ? botId : existing?.requestedBy ?? botId,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
             ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1361,7 +1361,7 @@ export function install(rt) {
             purpose,
             ...(groupPrivate ? { groupPrivate } : {}),
             scope,
-            requestedBy: existing?.requestedBy ?? botId,
+            requestedBy: request.roomId !== undefined ? botId : existing?.requestedBy ?? botId,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
             ...(existing?.lastUsedAt !== undefined ? { lastUsedAt: existing.lastUsedAt } : {}),
@@ -1639,10 +1639,11 @@ export function install(rt) {
       if (store.locked) return LOCKED
       const self = callerOf(exec)
       if (rt.botOf(self) === undefined) return 'Only Bots on the team can use list_secrets.'
-      const group = rt.groupOwners.has(exec.agent?.id)
+      const sessionId = exec.agent?.id
+      const group = rt.groupOwners.has(sessionId) || rt.taskOwners?.get(sessionId)?.roomId !== undefined
       const visible = secretsView().filter(secret => {
         const saved = secrets.get(secret.name)
-        return !saved.groupPrivate || (!group && canUse(saved, self))
+        return !saved.groupPrivate || (!group && saved.requestedBy === self && canUse(saved, self))
       })
       if (visible.length === 0) return 'No keys are saved yet. Ask for one with request_secret.'
       const varFor = name => (shellMode() === 'file' ? `$${envFileName(name)}` : `$${envName(name)}`)

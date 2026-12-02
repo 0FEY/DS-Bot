@@ -417,6 +417,27 @@ test('saving a private group request does not disclose it through list_secrets',
   assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
 })
 
+test('a group task cannot list another Bot’s group-private key saved for All Bots', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const name = 'GROUP_CATALOG_KEY'
+  const purpose = 'Private catalog purpose'
+  const value = fresh()
+  await bench.tool('request_secret', { name, purpose }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const saved = await bench.call('secret-set', { requestId: request.id, value })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.scope, 'all')
+  rt.chatOwners.set('t-c3', 'c3')
+  rt.taskOwners.set('t-c3', { botId: 'c3', roomId: 'r1', taskId: 'task-c3' })
+  for (const sessionId of ['t-c3', 'c3']) {
+    const listed = await bench.tool('list_secrets', {}, sessionId)
+    for (const detail of [name, purpose, value]) assert.equal(listed.text.includes(detail), false)
+  }
+  assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
+})
+
 test('a rejected secret delivery is retried only on the original group work', async (t) => {
   const bench = start()
   t.after(bench.stop)
