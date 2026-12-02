@@ -49,7 +49,7 @@ import {
   waitsOnMember,
 } from './room-message.js'
 import { createRoomReports } from './room-reports.js'
-import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, textOf } from './text.js'
+import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { GROUP_REF, output } from './tools.js'
 import { failureLine } from './turns.js'
 import { REPLY_ELISION, parseReplies, presentedFiles, relayRange } from '../shared/group-replies.js'
@@ -625,7 +625,12 @@ export function install(rt) {
   const drawLine = (room, record) => {
     rt.roomLineAdded?.(room, record)
     if (!memberLine(record)) return record
-    room.log = [...room.log, cutLine(record)].slice(-ROOM_LOG_MAX)
+    // Insert in seq order, not plain append: a ledger-gated line draws after its write
+    // resolves while an ungated line with a higher seq may already be in the window — the
+    // transcript the members read must still follow the book.
+    const line = cutLine(record)
+    const at = Number.isInteger(line.seq) ? room.log.findIndex(other => Number.isInteger(other.seq) && other.seq > line.seq) : -1
+    room.log = (at === -1 ? [...room.log, line] : [...room.log.slice(0, at), line, ...room.log.slice(at)]).slice(-ROOM_LOG_MAX)
     for (const listener of roomLineListeners) {
       try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
@@ -2526,10 +2531,12 @@ export function install(rt) {
     await ctx.sessions?.flush?.(agent.session)
   }
 
+  // Reasoning markup some OpenAI-compatible gateways inline into the text stream never
+  // reaches the room: recovery paths publish this text verbatim, so strip it at extraction.
   const assistantTextOf = (content) => {
-    if (typeof content === 'string') return content
+    if (typeof content === 'string') return stripReasoning(content)
     if (!Array.isArray(content)) return ''
-    return content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('')
+    return stripReasoning(content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join(''))
   }
 
   function pendingRoomClarification(handle, workId) {
@@ -2561,7 +2568,7 @@ export function install(rt) {
         && work.activeDeliveryKey === roomClarificationKey(work.workId, answer.seq)
       if (consumedAnswer) handle.ackInboxSeq(work.workId, answer.seq)
       if (asking || (answer !== undefined && !consumedAnswer)) {
-        const progress = stripOwnName(member.name, String(deliveryStatus?.assistantText ?? '').trim())
+        const progress = stripOwnName(member.name, stripReasoning(String(deliveryStatus?.assistantText ?? '').trim()))
         if (progress && !isPass(progress)) say(room, { who: member.name, botId: member.id, text: progress, route: roomVisible() })
         if (asking) handle.parkWaiting(work.workId)
         else {
@@ -2589,7 +2596,7 @@ export function install(rt) {
     }
     const unreadResults = hasOpenWaits ? [] : unreadChildResultsOf(work.workId)
     if (deliveryStatus?.status === 'completed' && unreadResults.length > 0) {
-      const recoveredText = stripOwnName(member.name, String(deliveryStatus.assistantText ?? '').trim())
+      const recoveredText = stripOwnName(member.name, stripReasoning(String(deliveryStatus.assistantText ?? '').trim()))
       if (recoveredText && !isPass(recoveredText)) {
         say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() })
       }
@@ -2598,7 +2605,7 @@ export function install(rt) {
       return true
     }
     if (deliveryStatus?.status === 'completed') {
-      const recoveredText = stripOwnName(member.name, String(deliveryStatus.assistantText ?? '').trim())
+      const recoveredText = stripOwnName(member.name, stripReasoning(String(deliveryStatus.assistantText ?? '').trim()))
       const record = recoveredText && !isPass(recoveredText)
         ? say(room, { who: member.name, botId: member.id, text: recoveredText })
         : undefined
@@ -5597,7 +5604,7 @@ export function install(rt) {
   rt.roomStepText = async (sessionId, info, raw, first, { local = false } = {}) => {
     const { room, member } = memberIn(sessionId, info) ?? {}
     if (room === undefined) return
-    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, part)).filter(text => !isPass(text))
+    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripReasoning(stripOwnName(member.name, part))).filter(text => !isPass(text))
     if (parts.length === 0) return
     const entry = held.get(sessionId) ?? { last: 0, lines: [] }
     held.set(sessionId, entry)
@@ -5636,16 +5643,22 @@ export function install(rt) {
       const member = memberIn(sessionId, info)?.member
       if (member !== undefined && !isPass(stripOwnName(member.name, lastTextBlock))) reply = replay.last
     }
-    const text = typeof reply === 'string' ? reply : ''
+    const text = stripReasoning(typeof reply === 'string' ? reply : '')
+    // Only the most recent line counts as a repeat: a reply echoing an older step while newer
+    // narration intervened is a deliberate conclusion and stays visible.
     const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
       if (entry.timer === undefined && entry.lines.length === 0) held.delete(sessionId)
     }
-    if (lines === '') return repeated ? '' : reply
-    if (isPass(reply) || repeated) return lines
-    return `${lines}\n\n${reply}`
+    // Step narration is never folded into the final reply (#2731): lines still waiting in the
+    // debounce buffer go out as their own step post, ahead of the reply, exactly like the ones
+    // the gap timer already flushed. The reply itself carries only the final answer.
+    if (lines !== '') {
+      void postStep(sessionId, info ?? entry?.info, lines)?.catch?.(error => rt.warn('ds-bot: step lines not posted before the reply: %s', error?.message ?? error))
+    }
+    return repeated ? '' : text
   }
   rt.dropRoomStepEcho = (sessionId) => {
     const entry = held.get(sessionId)

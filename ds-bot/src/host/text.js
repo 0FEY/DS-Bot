@@ -19,6 +19,36 @@ export const textOf = content => (Array.isArray(content) ? content : [])
 
 export const normalize = value => String(value ?? '').trim().toLowerCase()
 
+// Some OpenAI-compatible gateways inline the model's reasoning into the visible text
+// stream as `<think>…</think>` / `<thinking>…</thinking>` markup instead of a separate
+// reasoning part. That markup is never user-facing: a reply published from it keeps
+// only the answer. A `<think>` tag inside a fenced code block is literal content (the
+// answer may well discuss the tag), so fences shield it; inline code is not shielded
+// because the tag form gateways emit is never inline-code in practice. An unclosed
+// trailing tag means the stream was cut mid-reasoning: the reasoning runs to the end
+// and is dropped with the tag.
+const FENCE_OR_TAG = /(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\2[^\S\n]*(?=\n|$)|$(?![\s\S]))|<(think|thinking)>[\s\S]*?<\/\3>[ \t]?|<(think|thinking)>[\s\S]*$|<\/(think|thinking)>[ \t]?/gi
+
+export const stripReasoning = (text) => {
+  let value = String(text ?? '')
+  if (!/<\/?think/i.test(value)) return value
+  // Nested or repeated malformed spans need more than one pass: a non-greedy span ends at the
+  // first closing tag, which can leave a dangling closer that a second pass then takes out.
+  for (let pass = 0; pass < 4 && /<think|\/think/i.test(value); pass += 1) {
+    const stripped = value.replace(FENCE_OR_TAG, (match, fenceLead, _fence, _tagPair, _tagOpen, _loneTag, offset, whole) => {
+      if (fenceLead !== undefined) return match
+      // A span wedged between two non-space characters leaves one space so the words stay apart;
+      // everywhere else the markup leaves nothing behind.
+      const before = offset > 0 ? whole[offset - 1] : ''
+      const after = whole[offset + match.length] ?? ''
+      return before !== '' && after !== '' && !/\s/.test(before) && !/\s/.test(after) ? ' ' : ''
+    })
+    if (stripped === value) break
+    value = stripped
+  }
+  return value.replace(/[ \t]*\n[ \t]*(?=\n)/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
 export const unquote = text => String(text ?? '').trim().replace(/^["'“”「『《]+|["'“”」』》]+$/g, '').trim()
 
 export const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
