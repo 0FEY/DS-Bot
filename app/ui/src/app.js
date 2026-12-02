@@ -900,7 +900,7 @@ export function App() {
               readOnly,
               sidebarWide: isNarrow ? drawerOpen : !classicHidden,
             })
-            : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent }))),
+            : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent, showCleanHistory: true }))),
       h(ChatErrorBoundary, { name: 'chat', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'pane', actions },
         h(Chat, { key: chatKey, sessionId: shown, team, classic: Boolean(shownAgent), onViewingSubagentChange: setViewingSubagent })))
       : (inClassicMode

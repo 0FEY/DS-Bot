@@ -212,7 +212,7 @@ export function useSessionFeedback(sessionId, enabled) {
 /**
  * Thumbs-up / thumbs-down action buttons shown on completed Classic Agent replies.
  */
-export function ClassicFeedbackActions({ messageId, item, pending = false, readOnly = false, onSelect, onRetract }) {
+export function ClassicFeedbackActions({ messageId, item, pending = false, confirmed = false, readOnly = false, onSelect, onRetract }) {
   if (!messageId || readOnly) return null
   const isPositive = item?.rating === 'positive'
   const isNegative = item?.rating === 'negative'
@@ -245,7 +245,8 @@ export function ClassicFeedbackActions({ messageId, item, pending = false, readO
         if (isNegative) onRetract?.(messageId)
         else onSelect?.(messageId, 'negative')
       },
-    }, h(ThumbDownIcon)))
+    }, h(ThumbDownIcon)),
+    confirmed ? h('span', { className: 'dsb-fb-confirmed', role: 'status' }, t('Feedback submitted')) : null)
 }
 
 /**
@@ -348,6 +349,7 @@ export function ClassicFeedbackDialog({ draft, current, pending = false, error =
   }),
   tooLong ? h('div', { className: 'dsb-fb-err', role: 'alert' }, t('Note is too long')) : null,
   error ? h('div', { className: 'dsb-fb-err', role: 'alert' }, error) : null,
+  h('p', { className: 'dsb-fb-hint' }, t('Submitting feedback includes this conversation log to help improve responses.')),
   h('div', { className: 'dsb-fb-foot' },
     h('button', {
       type: 'button',

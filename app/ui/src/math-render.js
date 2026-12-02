@@ -627,7 +627,7 @@ function isCopyIgnoredElement(el) {
     if (el.getAttribute('aria-hidden') === 'true') return true
     if (el.hasAttribute?.('data-copy-ignore')) return true
     const cls = el.getAttribute('class') ?? ''
-    if (/(?:^|\s)(?:md-code-bar|md-copy|md-code-lang|bt-tools|bt-tool)(?:\s|$)/.test(cls)) return true
+    if (/(?:^|\s)(?:md-code-bar|md-code-actions|md-copy|md-wrap|md-code-lang|bt-tools|bt-tool)(?:\s|$)/.test(cls)) return true
   }
   if (el.style?.userSelect === 'none') return true
   return false

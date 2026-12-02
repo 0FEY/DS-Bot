@@ -2149,7 +2149,12 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     }),
     hasChanges
       ? h('div', { className: 'dsb-ws-pane', hidden: !visible || activeTab !== 'changes' },
-        h(ChangesReview, { changes, onOpenFile: openWorkspaceFile }))
+        h(ChangesReview, {
+          changes,
+          initialFileIndex: changes?.initialFileIndex,
+          initialPath: changes?.initialPath,
+          onOpenFile: openWorkspaceFile,
+        }))
       : null,
     hasTerminal
       ? h('div', { className: 'dsb-ws-pane', hidden: !visible || activeTab !== 'terminal' },

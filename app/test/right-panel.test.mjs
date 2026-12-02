@@ -946,7 +946,7 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
       registry: reg,
       visible: true,
     })
-    assert.match(textOf(tree), /console\.log\(1\)/)
+    assert.match(textOf(tree).replace(/\s+/g, ''), /console\.log\(1\)/)
   } finally {
     panelInst.unmount()
   }

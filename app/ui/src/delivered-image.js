@@ -3,7 +3,7 @@ import { call } from '../../../ds-bot/src/client/api.js'
 import { presentedFileTarget } from '../../../ds-bot/src/client/file-target.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { fileChunks } from '../../../ds-bot/src/shared/file-chunks.js'
-import { ImageLightbox } from './image-lightbox.js'
+import { ImageContextMenu, ImageLightbox } from './image-lightbox.js'
 
 const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/
 const MAX_PREVIEW_BYTES = 16 * 1024 * 1024
@@ -12,6 +12,7 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
   const [src, setSrc] = useState(null)
   const [loadedSrc, setLoadedSrc] = useState(null)
   const [zoomed, setZoomed] = useState(false)
+  const [ctxMenu, setCtxMenu] = useState(null)
   const ref = useRef(null)
 
   useEffect(() => {
@@ -63,11 +64,17 @@ export function DeliveredImage({ card, actionUrl, name, description }) {
         title: t('Click to enlarge'),
         'aria-label': `${name} · ${t('Click to enlarge')}`,
         onClick: () => setZoomed(true),
+        onContextMenu: (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          setCtxMenu({ x: event.clientX, y: event.clientY })
+        },
       }, h('img', {
         className: 'dsb-timg', src, alt: name, decoding: 'async',
         onLoad: () => setLoadedSrc(src),
         onError: () => { setSrc(null); setZoomed(false) },
       })),
+      h(ImageContextMenu, { menu: ctxMenu, src, filename: name, onClose: () => setCtxMenu(null) }),
       h(ImageLightbox, { open: ready && zoomed, src, alt: name, caption: description, downloadName: name, onClose: () => setZoomed(false) })) : null,
     ready ? null : card)
 }

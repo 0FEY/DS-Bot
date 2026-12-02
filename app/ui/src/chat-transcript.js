@@ -14,6 +14,27 @@ import { UserMessageText } from './user-text.js'
 
 // The chat follows its end while the user is this close to it.
 const FOLLOW_PX = 80
+const MAX_SCROLL_CACHE = 100
+const scrollPositionCache = new Map()
+
+function rememberScrollPosition(key, entry) {
+  if (!key) return
+  if (scrollPositionCache.has(key)) scrollPositionCache.delete(key)
+  scrollPositionCache.set(key, entry)
+  if (scrollPositionCache.size > MAX_SCROLL_CACHE) {
+    const oldest = scrollPositionCache.keys().next().value
+    if (oldest !== undefined) scrollPositionCache.delete(oldest)
+  }
+}
+
+export function getCachedScrollPosition(key) {
+  return key ? (scrollPositionCache.get(key) ?? null) : null
+}
+
+export function clearScrollPositionCache() {
+  scrollPositionCache.clear()
+}
+
 const scrollEnd = node => Math.max(0, node.scrollHeight - node.clientHeight)
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
@@ -438,8 +459,11 @@ export const Transcript = memo(function Transcript({
   const smoothScrollRef = useRef(null)
   const [following, setFollowing] = useState(true)
   const keep = useRef(null)
+  const pendingRestoreRef = useRef(null)
   const jumpProgress = useRef(null)
   const stopJumpCentering = useRef()
+  const messageJumpRef = useRef(messageJump)
+  messageJumpRef.current = messageJump
 
   const pinTail = useCallback((node, end = scrollEnd(node)) => {
     lastScrollEndRef.current = end
@@ -485,27 +509,51 @@ export const Transcript = memo(function Transcript({
 
   useLayoutEffect(() => {
     keep.current = null
-    follow.current = true
-    userBrokeFollowRef.current = false
-    lastScrollTopRef.current = 0
     smoothScrollRef.current = null
-    setFollowing(true)
-  }, [activeSessionId])
+    const cached = !messageJumpRef.current && activeSessionId ? scrollPositionCache.get(activeSessionId) : null
+    if (cached && cached.atBottom === false && Number.isFinite(cached.scrollTop)) {
+      follow.current = false
+      userBrokeFollowRef.current = true
+      lastScrollTopRef.current = cached.scrollTop
+      pendingRestoreRef.current = { sessionId: activeSessionId, scrollTop: cached.scrollTop }
+      setFollowing(false)
+    } else {
+      follow.current = true
+      userBrokeFollowRef.current = false
+      lastScrollTopRef.current = 0
+      pendingRestoreRef.current = null
+      setFollowing(true)
+    }
+    return () => {
+      const node = scrollerRef.current
+      if (!activeSessionId || !node) return
+      // Don't overwrite a pending restore that never got a chance to apply (e.g. switched away while still loading).
+      if (pendingRestoreRef.current?.sessionId === activeSessionId) return
+      rememberScrollPosition(activeSessionId, {
+        atBottom: follow.current,
+        scrollTop: node.scrollTop ?? lastScrollTopRef.current ?? 0,
+      })
+    }
+  }, [activeSessionId, scrollerRef])
 
   if (transcriptRef) {
     transcriptRef.current = {
       followBottom() {
         stopJumpCentering.current?.()
+        pendingRestoreRef.current = null
         follow.current = true
         userBrokeFollowRef.current = false
         setFollowing(true)
+        if (activeSessionId) rememberScrollPosition(activeSessionId, { atBottom: true, scrollTop: 0 })
       },
       resetFollow() {
         stopJumpCentering.current?.()
+        pendingRestoreRef.current = null
         follow.current = true
         userBrokeFollowRef.current = false
         setFollowing(true)
         keep.current = null
+        if (activeSessionId) rememberScrollPosition(activeSessionId, { atBottom: true, scrollTop: 0 })
       },
     }
   }
@@ -561,9 +609,21 @@ export const Transcript = memo(function Transcript({
   const running = sessionRunning || dmWriting
 
   const contentRevision = isRoom ? roomChat.view.items : dmChat.log.revision
+  const contentLoading = isRoom ? roomChat.view.loading : dmChat.loading
   useLayoutEffect(() => {
     const node = scrollerRef.current
     if (!node || messageJump || stopJumpCentering.current) return
+    if (pendingRestoreRef.current && pendingRestoreRef.current.sessionId === activeSessionId) {
+      const end = scrollEnd(node)
+      if (!contentLoading || end >= pendingRestoreRef.current.scrollTop) {
+        const targetTop = Math.max(0, Math.min(pendingRestoreRef.current.scrollTop, end))
+        node.scrollTop = targetTop
+        lastScrollEndRef.current = end
+        lastScrollTopRef.current = node.scrollTop
+        pendingRestoreRef.current = null
+      }
+      return
+    }
     if (keep.current !== null) {
       node.scrollTop = node.scrollHeight - keep.current
       lastScrollEndRef.current = scrollEnd(node)
@@ -574,7 +634,7 @@ export const Transcript = memo(function Transcript({
       follow.current = true
       setFollowing(true)
     }
-  }, [viewedSessionId, contentRevision, pending, running, question, scrollerRef, messageJump, pinTail])
+  }, [activeSessionId, viewedSessionId, contentRevision, contentLoading, pending, running, question, scrollerRef, messageJump, pinTail])
 
   useLayoutEffect(() => {
     const node = scrollerRef.current
@@ -631,6 +691,9 @@ export const Transcript = memo(function Transcript({
     }
     follow.current = atBottom
     setFollowing(prev => (prev === atBottom ? prev : atBottom))
+    if (activeSessionId && pendingRestoreRef.current?.sessionId !== activeSessionId) {
+      rememberScrollPosition(activeSessionId, { atBottom, scrollTop: top })
+    }
   }
 
   const onWheel = (event) => {
@@ -663,9 +726,11 @@ export const Transcript = memo(function Transcript({
 
   const scrollToBottom = () => {
     stopJumpCentering.current?.()
+    pendingRestoreRef.current = null
     follow.current = true
     userBrokeFollowRef.current = false
     setFollowing(true)
+    if (activeSessionId) rememberScrollPosition(activeSessionId, { atBottom: true, scrollTop: 0 })
     const node = scrollerRef.current
     if (!node) return
     const end = scrollEnd(node)
@@ -711,6 +776,7 @@ export const Transcript = memo(function Transcript({
       stopJumpCentering.current?.()
       jumpProgress.current = { target: messageJump, tried: new Set(), followedTail: follow.current }
     }
+    pendingRestoreRef.current = null
     follow.current = false
     smoothScrollRef.current = null
     keep.current = null
