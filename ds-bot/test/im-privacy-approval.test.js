@@ -336,9 +336,16 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
 
   const LEGACY_CANARY = 'LEGACY_PRIVATE_SECRET_999_MUST_NOT_RESEND'
   const V042_CANARY = 'V042_NO_SQLITE_PRIVATE_SECRET_888'
+  const V042_UNPRIV_CANARY = 'V042_FORMERLY_PRIVATE_BOT_SECRET_777'
   const v042Id = 'v042-no-sqlite-appr-1'
+  const v042UnprivId = 'v042-formerly-private-appr-2'
+  // Simulate pre-upgrade runtime JSON (before `privacyCardsScrubbed` existed): includes both a
+  // SQLite-backed privacy card, a v0.4.2 SQLite-less Private Bot card, AND a v0.4.2 card whose
+  // Bot has since turned off private mode (`binding: 'bot:a'`).
+  delete raw.privacyCardsScrubbed
   raw.cards[`a:${legacyId}`] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '99', text: `Vault needs approval: ${LEGACY_CANARY}` }]
   raw.cards[`a:${v042Id}`] = [{ chatKey: 'dm-u1', binding: 'bot:v', numbered: true, messageId: '100', text: `Vault needs approval: ${V042_CANARY}` }]
+  raw.cards[`a:${v042UnprivId}`] = [{ chatKey: 'dm-u1', binding: 'bot:a', numbered: true, messageId: '101', text: `Former private bot approval: ${V042_UNPRIV_CANARY}` }]
   writeFileSync(runtimePath, JSON.stringify(raw))
 
   const s2 = await start({ platform: 'telegram', buttons: true, botId: 'v', home: s.home })
@@ -350,29 +357,34 @@ test('legacy persisted a:<privacyId> card in runtime state is still excluded fro
   const realAnswerApproval = s2.rt.answerApproval
   s2.rt.answerApproval = (...args) => { answerApprovalCalls += 1; return realAnswerApproval(...args) }
   await waitFor(() => s2.fake.handlers !== null, { label: 'reloaded IM adapter connected' })
-  // Trigger a save so `settleGone()` -> `settledEdits()` runs against both legacy cards (SQLite-backed and v0.4.2 SQLite-less).
+  // Trigger a save so `settleGone()` -> `settledEdits()` runs against all three legacy cards.
   await s2.rt.save()
   await s2.flush()
 
-  // Real SQLite lookup recognizes the already-settled privacy approval ID, and Private Bot fallback
-  // scrubs v0.4.2 SQLite-less `a:` cards too — ZERO canary leaks in sent, edited, or persisted runtime JSON.
+  // Real SQLite lookup recognizes the already-settled privacy approval ID, and one-time upgrade
+  // migration scrubs ALL pre-upgrade `a:` cards (even v0.4.2 SQLite-less cards whose Bot disabled
+  // private mode) — ZERO canary leaks in sent, edited, or persisted runtime JSON.
   assert.equal(s2.rt.isPrivacyApproval(legacyId), true, 'real SQLite lookup must recognize settled privacy approval ID')
   assert.equal(s2.rt.isPrivacyApproval(v042Id), false, 'v0.4.2 card has no SQLite wait row')
-  assert.ok(s2.fake.edited.some(e => e.messageId === '100'), 'v0.4.2 legacy card still receives a sanitized settled edit')
+  assert.equal(s2.rt.isPrivacyApproval(v042UnprivId), false, 'v0.4.2 formerly-private card has no SQLite wait row')
+  assert.ok(s2.fake.edited.some(e => e.messageId === '100'), 'v0.4.2 Private Bot legacy card still receives a sanitized settled edit')
+  assert.ok(s2.fake.edited.some(e => e.messageId === '101'), 'v0.4.2 formerly-private legacy card still receives a sanitized settled edit')
   for (const call of [...s2.fake.sent, ...s2.fake.edited]) {
     assert.ok(!String(call.text ?? '').includes(LEGACY_CANARY), `legacy private canary leaked via IM API: ${JSON.stringify(call)}`)
     assert.ok(!String(call.text ?? '').includes(V042_CANARY), `v0.4.2 private canary leaked via IM API: ${JSON.stringify(call)}`)
+    assert.ok(!String(call.text ?? '').includes(V042_UNPRIV_CANARY), `v0.4.2 formerly-private canary leaked via IM API: ${JSON.stringify(call)}`)
   }
   const scrubbedRaw = await waitFor(() => {
     try {
       const textOnDisk = readFileSync(runtimePath, 'utf8')
-      return !textOnDisk.includes(LEGACY_CANARY) && !textOnDisk.includes(V042_CANARY) ? textOnDisk : false
+      return !textOnDisk.includes(LEGACY_CANARY) && !textOnDisk.includes(V042_CANARY) && !textOnDisk.includes(V042_UNPRIV_CANARY) ? textOnDisk : false
     } catch {
       return false
     }
-  }, { label: 'legacy privacy canaries scrubbed from persisted IM runtime file' })
+  }, { label: 'all legacy privacy canaries scrubbed from persisted IM runtime file' })
   assert.ok(!scrubbedRaw.includes(LEGACY_CANARY))
   assert.ok(!scrubbedRaw.includes(V042_CANARY))
+  assert.ok(!scrubbedRaw.includes(V042_UNPRIV_CANARY))
 
   s2.fake.sent.length = 0
   s2.prompts.length = 0

@@ -342,10 +342,15 @@ export function install(rt) {
       if (!Number.isSafeInteger(number) || number < 1) continue
       viewCodeSeq = Math.max(viewCodeSeq, number)
     }
+    const hasPrivacyScrub = data?.privacyCardsScrubbed === true
     let scrubbedLegacyPrivacy = false
     for (const [cardKey, entries] of Object.entries(cards)) {
       for (const entry of entries) {
-        if (isPrivateBotCardEntry(cardKey, entry) && entry.text !== undefined) {
+        // One-time migration on upgrade: scrub `entry.text` from ALL pre-existing `a:` cards
+        // (including v0.4.2 SQLite-less cards where the Bot may later have disabled private mode)
+        // so legacy private approval text can never be re-transmitted on settle/edit.
+        const shouldScrub = (!hasPrivacyScrub && cardKey.startsWith('a:')) || isPrivateBotCardEntry(cardKey, entry)
+        if (shouldScrub && entry.text !== undefined) {
           entry.text = undefined
           scrubbedLegacyPrivacy = true
         }
@@ -366,11 +371,12 @@ export function install(rt) {
         sent: data?.sent !== null && typeof data?.sent === 'object' ? data.sent : {},
         viewCodeSeq,
         legacyViewCodeCutoff: hasLegacyCutoff ? data.legacyViewCodeCutoff : viewCodeSeq,
+        privacyCardsScrubbed: true,
       },
       timer: undefined,
     }
     runtimes.set(id, held)
-    if (!hasLegacyCutoff || scrubbedLegacyPrivacy) await writeRuntime(id)
+    if (!hasLegacyCutoff || !hasPrivacyScrub || scrubbedLegacyPrivacy) await writeRuntime(id)
     return held
   }
   const DISPOSE_DRAIN_MS = 2_000
