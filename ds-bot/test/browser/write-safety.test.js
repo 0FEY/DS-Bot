@@ -38,12 +38,18 @@ function pageHtml() {
       <form method="post" action="/hang" target="_blank">
         <button type="submit">Publish delayed blank</button>
       </form>
+      <form method="post" action="/submit" target="_blank">
+        <button type="submit">Publish blank</button>
+      </form>
+      <form method="post" action="/truncate" target="_blank">
+        <button type="submit">Publish broken blank</button>
+      </form>
       <p id="status"></p>
     `
 }
 
 async function fixtureServer() {
-  const counters = { submit: 0, filter: 0, hang: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
+  const counters = { submit: 0, filter: 0, hang: 0, truncate: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
   const uploads = []
   const sockets = new Set()
   const server = createServer((request, response) => {
@@ -130,7 +136,15 @@ async function fixtureServer() {
       response.write('partial')
       setTimeout(() => request.socket.destroy(), 25)
     } else if (path === '/hang' && request.method === 'POST') {
+      // A write whose outcome stays unknown: the server receives it in full and
+      // never answers. The teardown closes the socket.
       counters.hang += 1
+      request.resume()
+      request.on('end', () => {})
+    } else if (path === '/truncate' && request.method === 'POST') {
+      // The response starts and dies in the middle of the body: the navigation
+      // commits but no complete document ever arrives.
+      counters.truncate += 1
       request.resume()
       request.on('end', () => {
         response.writeHead(200, {
@@ -195,10 +209,12 @@ async function setup(t, timeoutOrOptions = {}, rootsOrOptions) {
   let profileRoot
   let session
   t.after(async () => {
-    await session?.close().catch(() => {})
     try {
+      // The server goes first: its open sockets are what hanging navigations wait on,
+      // and the browser context closes slowly while they are held.
       await fixture.close()
     } finally {
+      await session?.close().catch(() => {})
       if (profileRoot) await rm(profileRoot, { recursive: true, force: true })
     }
   })
@@ -519,7 +535,7 @@ test('download execution stays in the reviewed directory when configuration chan
 })
 
 test('unknown POST results block repeats until the page is observed', { timeout: 15_000 }, async (t) => {
-  const { fixture, session } = await setup(t)
+  const { fixture, session } = await setup(t, 1500)
   const actions = []
   const gate = action => { actions.push(action) }
   const snapshot = await session.open(fixture.url)
@@ -538,10 +554,12 @@ test('unknown POST results block repeats until the page is observed', { timeout:
   assert.equal(fixture.counters.hang, 1)
   assert.equal(actions.length, 1)
 
-  await session.snapshotText()
-  await session.open(fixture.url)
-  const nextSnapshot = await session.snapshotText()
-  await gateScope.run(gate, () => session.click(findRef(nextSnapshot, 'Publish delayed')))
+  // A tab whose navigation never finishes stops answering renderer protocol calls,
+  // so it cannot be snapshotted while it hangs. Re-navigating cancels the pending
+  // navigation, brings the renderer back, and the returned snapshot counts as the
+  // observation that lifts the lock.
+  const recovered = await session.open(fixture.url)
+  await gateScope.run(gate, () => session.click(findRef(recovered, 'Publish delayed')))
   assert.equal(actions.length, 2)
   assert.equal(fixture.counters.hang, 2)
 })
@@ -559,18 +577,84 @@ test('a bare numeric ref resolves its frame-qualified form after navigation', as
   await waitFor(() => fixture.counters.submit === 1)
 })
 
-test('a target=_blank POST form is observed in its new tab', { timeout: 15_000 }, async (t) => {
-  const { fixture, session } = await setup(t)
+test('a hanging target=_blank POST blocks its repeat until the page is observed', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
   const actions = []
   const gate = action => { actions.push(action) }
   const snapshot = await session.open(fixture.url)
-  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish delayed blank')))
+  const ref = findRef(snapshot, 'Publish delayed blank')
+  const result = await gateScope.run(gate, () => session.click(ref))
   assert.match(result, /was sent, but its result is unknown/)
   assert.match(result, /Do not repeat it/)
   assert.equal(fixture.counters.hang, 1)
   assert.equal(actions.length, 1)
   assert.match(result, /Title: /)
-  assert.equal((await session.tabs()).length, 2)
+
+  // Step one: repeating the write is blocked before it reaches the gate or the
+  // server. No snapshot or tab switch may happen first: both would count as
+  // observing the page, which is exactly what the lock waits for. The new tab
+  // may not even exist as a page while its navigation never commits; the lock
+  // must hold either way.
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish delayed blank" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  // Step two: observing the page lifts the lock, so the same click is gated again
+  // and the server sees the repeated write.
+  await session.snapshotText()
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  await gateScope.run(gate, () => session.click(findRef(page, 'Publish delayed blank')))
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.hang === 2)
+})
+
+test('a target=_blank POST whose response dies mid-body is reported as unknown', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish broken blank')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.truncate, 1)
+  assert.equal(actions.length, 1)
+
+  await session.snapshotText()
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  await gateScope.run(gate, () => session.click(findRef(page, 'Publish broken blank')))
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.truncate === 2)
+})
+
+test('a fast target=_blank POST form completes with a normal snapshot', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish blank')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Saved/)
+  assert.equal(actions.length, 1)
+  await waitFor(() => fixture.counters.submit === 1)
+  const tabs = await session.tabs()
+  assert.equal(tabs.length, 2)
+  assert.equal(tabs.find(tab => tab.current)?.url, new URL('submit', fixture.url).href)
+
+  // The write was fully observed, so nothing locks a later one on this origin.
+  const originalTab = tabs.findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  const again = await gateScope.run(gate, () => session.click(findRef(page, 'Publish blank')))
+  assert.doesNotMatch(again, /result is unknown/)
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.submit === 2)
 })
 
 test('browser_task driver tools inherit the outer authorization gate', async (t) => {
