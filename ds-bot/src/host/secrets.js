@@ -779,7 +779,8 @@ export function install(rt) {
     const wait = groupAnswerWait(db, request)
     const work = wait === undefined ? undefined : db.getWork(wait.workId)
     const sessionId = groupSecretSession(botId, request)
-    if (sessionId === undefined || (wait !== undefined && (!work || TERMINAL_WORK_STATUSES.has(work.status)))) {
+    if (request.answerPending !== true || sessionId === undefined
+      || (wait !== undefined && (!work || TERMINAL_WORK_STATUSES.has(work.status)))) {
       throw new Error('The group work for this request is gone')
     }
     const text = groupAnswerText(request.status)
@@ -792,6 +793,7 @@ export function install(rt) {
       }
       request.answerSessionId = sessionId
       await rt.save({ required: true })
+      if (request.answerPending !== true) throw new Error('The group work for this request is gone')
       if (groupSecretSession(botId, request) !== sessionId) throw new Error('The group part changed; retry answering the request')
       if (work) {
         const attempt = db.recordDirectDeliveryAttempt({ workId: work.workId, idempotencyKey: key, sessionId })
@@ -800,7 +802,7 @@ export function install(rt) {
       let enqueued = false
       await rt.deliver({
         toId: botId, role: 'secret', text, sessionId, roomId: request.roomId, work: work?.workId, idempotencyKey: key,
-        shouldEnqueue: () => (enqueued = groupSecretSession(botId, request) === sessionId
+        shouldEnqueue: () => (enqueued = request.answerPending === true && groupSecretSession(botId, request) === sessionId
           && (!work || db.getWork(work.workId)?.activeDeliveryKey === key)),
       })
       if (!enqueued) throw new Error('The group work for this request changed; retry answering the request')
@@ -843,7 +845,7 @@ export function install(rt) {
     await mutate(async () => {
       for (const [botId, requests] of Object.entries(state.secretRequests ?? {})) {
         for (const request of requests) {
-          if (request.roomId === undefined || request.status === 'pending' || request.answerDelivered
+          if (request.roomId === undefined || request.status === 'pending' || request.answerPending !== true || request.answerDelivered
             || groupSecretSession(botId, request) === undefined) continue
           const wait = groupAnswerWait(db, request)
           if (wait?.resolution?.reason) continue

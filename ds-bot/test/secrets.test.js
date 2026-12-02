@@ -543,6 +543,7 @@ for (const withWork of [true, false]) test(`restart delivers a settled private a
   const stored = rt.state.secretRequests.b2[0]
   stored.status = 'canceled'
   stored.settledAt = Date.now()
+  stored.answerPending = true
   await rt.save({ required: true })
   const home = bench.home
   await bench.ctx.dispose()
@@ -553,6 +554,28 @@ for (const withWork of [true, false]) test(`restart delivers a settled private a
   await rt.settleRoomBatches()
   assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work ? work.workId : undefined]])
   if (work) assert.equal(rt.coordDb.getWork(work.workId).activeDeliveryKey, `secret:${request.id}`)
+})
+
+test('restart never delivers a superseded direct-invite private request', async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  const args = { name: 'GROUP_TEST_KEY', purpose: 'Group work' }
+  await bench.tool('request_secret', args, 'g-b2')
+  await bench.tool('request_secret', args, 'g-b2')
+  const [superseded, replacement] = (await bench.view()).secretRequests.b2
+  assert.equal(superseded.status, 'canceled')
+  assert.equal(replacement.status, 'pending')
+  assert.equal(rt.coordDb.listWaits({ kind: 'secret' }).length, 0)
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  await bench.view()
+  await rt.settleRoomBatches()
+  assert.equal(bench.delivered.length, 0)
+  const team = await bench.view()
+  assert.equal(team.inbox.items.some(item => item.ref === replacement.id), true)
+  assert.equal(team.inbox.items.some(item => item.ref === superseded.id), false)
 })
 
 for (const endpoint of ['update-room', 'delete-room']) test(`${endpoint} silently closes private requests for the dropped group Session`, async (t) => {
