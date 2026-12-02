@@ -3,13 +3,15 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { AcpEngine, stdioBridgePath } from '../src/host/local-agents/acp.js'
+import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { stdioBridgePath } from '../src/host/local-agents/mcp-bridge.js'
 import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.js'
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
@@ -1166,6 +1168,34 @@ test('codex app-server: failed thread start closes the bridge so the same sessio
   assert.equal(out.finish.kind, 'stop')
 })
 
+test('codex app-server: team tools load with a proxy that rejects loopback MCP (#2891)', async (t) => {
+  const proxyRequests = []
+  const proxy = createServer((request, response) => {
+    proxyRequests.push(request.url)
+    response.writeHead(502).end()
+  })
+  proxy.on('connect', (request, socket) => {
+    proxyRequests.push(request.url)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => { proxy.close(); proxy.closeAllConnections() })
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const mcp = new LoopbackMcp(() => [{ name: 'delegate_work', description: 'Delegate work' }])
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex CLI', command: process.execPath, args: [FIXTURES.codex, '--cache-mcp-tools'],
+    env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: 'existing.example' },
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const thread = await engine.open('proxy-test', { cwd: process.cwd(), mcp })
+  const { tools } = await engine.peer.request('mcpServerStatus/list', { threadId: thread.threadId })
+  assert.deepEqual(tools, ['delegate_work'])
+  assert.deepEqual(proxyRequests, [])
+})
+
 test('codex app-server: idle resume reconnects team tools without disturbing another conversation', async (t) => {
   const records = {}
   const adapter = makeAdapter({ records })
@@ -1607,8 +1637,9 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
       assert.equal(params.cwd, records.s1.cwd, `${preset} ${phase}: cwd`)
       assert.equal(params.model, 'gpt-5.1-codex', `${preset} ${phase}: model`)
       const server = params.config?.mcp_servers?.dsbot
-      assert.match(server?.url ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
-      assert.match(server?.http_headers?.Authorization ?? '', /^Bearer \S+$/, `${preset} ${phase}: MCP auth`)
+      assert.equal(server?.command, process.execPath, `${preset} ${phase}: MCP command`)
+      assert.match(server?.env?.DSBOT_MCP_URL ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
+      assert.match(server?.env?.DSBOT_MCP_TOKEN ?? '', /^\S+$/, `${preset} ${phase}: MCP auth`)
       for (const wrong of ['sandbox_mode', 'approval_policy', 'developer_instructions', 'mcp_servers']) {
         assert.equal(wrong in params, false, `${preset} ${phase}: ${wrong} must not be sent`)
       }
@@ -1628,8 +1659,9 @@ test('codex: a thread opens with the permission preset, instructions and tool se
   assert.equal(params.approvalPolicy, 'on-request')
   assert.match(params.developerInstructions, /be brief/)
   const server = params.config.mcp_servers.dsbot
-  assert.match(server.url, /^http:\/\/127\.0\.0\.1:/)
-  assert.match(server.http_headers.Authorization, /^Bearer /)
+  assert.equal(server.command, process.execPath)
+  assert.match(server.env.DSBOT_MCP_URL, /^http:\/\/127\.0\.0\.1:/)
+  assert.match(server.env.DSBOT_MCP_TOKEN, /^\S+$/)
 })
 
 // The level goes on the request that starts the turn, so a Bot's choice travels
