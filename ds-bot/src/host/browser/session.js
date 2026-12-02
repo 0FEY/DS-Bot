@@ -670,7 +670,11 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
       const onRequestFailed = request => {
         const pending = pendingRequests.get(request)
         if (!pending) return
-        pending.reject(new Error(request.failure()?.errorText ?? 'the browser request failed'))
+        const errorText = request.failure()?.errorText
+        // Chromium aborts the navigation request when the response becomes a
+        // download; the download itself is observed separately.
+        if (errorText === 'net::ERR_ABORTED' && request.isNavigationRequest()) pending.resolve()
+        else pending.reject(new Error(errorText ?? 'the browser request failed'))
         pendingRequests.delete(request)
       }
       const watchedPages = new Set()

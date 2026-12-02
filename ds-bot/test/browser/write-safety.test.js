@@ -44,6 +44,9 @@ function pageHtml() {
       <form method="post" action="/redirect-submit">
         <button type="submit">Publish redirected</button>
       </form>
+      <form method="post" action="/receipt-submit">
+        <button type="submit">Publish receipt</button>
+      </form>
       <form method="post" action="/truncate" target="_blank">
         <button type="submit">Publish broken blank</button>
       </form>
@@ -88,6 +91,13 @@ async function fixtureServer() {
       request.resume()
       request.on('end', () => {
         response.writeHead(302, { location: '/confirm-slow' })
+        response.end()
+      })
+    } else if (path === '/receipt-submit' && request.method === 'POST') {
+      counters.receipt = (counters.receipt ?? 0) + 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(302, { location: '/download' })
         response.end()
       })
     } else if (path === '/confirm-slow') {
@@ -697,6 +707,16 @@ test('a POST redirected to a slow confirmation does not return the old form as n
   assert.match(result, /Do not repeat it/)
   assert.equal(fixture.counters.redirect, 1)
   assert.equal(fixture.counters.confirm, 1)
+})
+
+test('a POST redirected to a same-origin receipt download is not an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const gate = () => {}
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish receipt')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Downloaded "report.txt" to /)
+  assert.equal(fixture.counters.receipt, 1)
 })
 
 test('a fast target=_blank POST form completes with a normal snapshot', { timeout: 15_000 }, async (t) => {
