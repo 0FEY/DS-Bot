@@ -5,7 +5,7 @@
 // picker backend (never DSH Web's `dsh-client-ui-directory-picker-*` rows).
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync } from 'node:fs'
-import { lstat, readFile, realpath } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { delimiter, dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import BrowseDirectoryPicker from '@deepseek-ai/dsh-host-directory-picker-browse'
@@ -174,7 +174,7 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
     staticCache.set(key, entry)
     staticCacheBytes += entry.body.byteLength
   }
-  const statStamp = st => `${st.ino}:${st.size}:${st.mtimeMs}:${st.isSymbolicLink() ? 1 : 0}`
+  const statStamp = st => `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
 
   return async (request, peer) => {
     if (uiPluginsResource !== null) {
@@ -211,13 +211,22 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
     let headers
     try {
       if (isIndex) {
-        const st = checkRealpath ? await lstat(distIndex) : null
-        const stamp = st ? statStamp(st) : 'asar'
-        if (cachedIndex !== null && cachedIndex.stamp === stamp) {
+        let indexFile = distIndex
+        let stamp = 'asar'
+        if (checkRealpath) {
+          const realRoot = await getRealDistRoot()
+          if (realRoot === null) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
+          indexFile = await realpath(distIndex)
+          if (!indexFile.startsWith(withSep(realRoot))) {
+            return new Response(null, { status: 403, headers: SECURITY_HEADERS })
+          }
+          stamp = statStamp(await stat(indexFile))
+        }
+        if (cachedIndex !== null && cachedIndex.file === indexFile && cachedIndex.stamp === stamp) {
           body = cachedIndex.body
         } else {
-          body = await readFile(distIndex, 'utf8')
-          cachedIndex = { stamp, body }
+          body = await readFile(indexFile, 'utf8')
+          cachedIndex = { file: indexFile, stamp, body }
         }
         headers = { ...SECURITY_HEADERS, 'content-type': HTML_MIME, 'cache-control': 'no-store' }
       } else {
@@ -225,12 +234,23 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
         if (!target.startsWith(distRootPrefix) || target.toLowerCase() === distIndex.toLowerCase()) {
           return new Response(null, { status: 403, headers: SECURITY_HEADERS })
         }
-        const st = checkRealpath ? await lstat(target) : null
-        if (st && st.isDirectory()) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
-        const stamp = st ? statStamp(st) : 'asar'
-        const cached = !isHtml && (!st || !st.isSymbolicLink()) ? staticCache.get(target) : undefined
+        let cacheKey = target
+        let stamp = 'asar'
+        if (checkRealpath) {
+          const realRoot = await getRealDistRoot()
+          if (realRoot === null) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
+          const realTarget = await realpath(target)
+          if (!realTarget.startsWith(withSep(realRoot))) {
+            return new Response(null, { status: 403, headers: SECURITY_HEADERS })
+          }
+          const st = await stat(realTarget)
+          if (st.isDirectory()) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
+          cacheKey = realTarget
+          stamp = statStamp(st)
+        }
+        const cached = !isHtml ? staticCache.get(cacheKey) : undefined
         if (cached && cached.stamp === stamp) {
-          touchCache(target, cached)
+          touchCache(cacheKey, cached)
           const cache = { 'cache-control': cached.cacheControl, etag: cached.etag }
           if (etagMatches(request.headers.get('if-none-match'), cached.etag)) {
             return new Response(null, { status: 304, headers: { ...SECURITY_HEADERS, ...cache } })
@@ -238,24 +258,14 @@ export function createUiResource({ distDir, authorizeIndex, uiPluginsResource = 
           body = cached.body
           headers = { ...SECURITY_HEADERS, 'content-type': cached.contentType, ...cache }
         } else {
-          if (checkRealpath) {
-            const realRoot = await getRealDistRoot()
-            if (realRoot === null) return new Response(null, { status: 404, headers: SECURITY_HEADERS })
-            const realTarget = await realpath(target)
-            if (!realTarget.startsWith(withSep(realRoot))) {
-              return new Response(null, { status: 403, headers: SECURITY_HEADERS })
-            }
-          }
-          body = await readFile(target)
+          body = await readFile(cacheKey)
           if (isHtml) {
             headers = { ...SECURITY_HEADERS, 'content-type': HTML_MIME, 'cache-control': 'no-store' }
           } else {
             const etag = `W/"${createHash('sha1').update(body).digest('base64url')}"`
             const cacheControl = IMMUTABLE_ASSET_RE.test(decodedPath) ? 'public, max-age=31536000, immutable' : 'no-cache'
             const contentType = MIME[extname(target).toLowerCase()] ?? 'application/octet-stream'
-            if (!st || !st.isSymbolicLink()) {
-              putCache(target, { stamp, body, etag, cacheControl, contentType })
-            }
+            putCache(cacheKey, { stamp, body, etag, cacheControl, contentType })
             const cache = { 'cache-control': cacheControl, etag }
             if (etagMatches(request.headers.get('if-none-match'), etag)) {
               return new Response(null, { status: 304, headers: { ...SECURITY_HEADERS, ...cache } })

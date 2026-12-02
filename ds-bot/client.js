@@ -24744,6 +24744,8 @@ function mentionTarget(event) {
 }
 var dateFormatters = /* @__PURE__ */ new Map();
 function formatDateCached(ms, key, options) {
+  const value = ms instanceof Date ? ms.getTime() : ms;
+  if (typeof value !== "number" || !Number.isFinite(value)) return "Invalid Date";
   const locale = dateLocale();
   const cacheKey = `${locale}\0${key}`;
   let fmt2 = dateFormatters.get(cacheKey);
@@ -24752,7 +24754,7 @@ function formatDateCached(ms, key, options) {
     if (dateFormatters.size > 32) dateFormatters.clear();
     dateFormatters.set(cacheKey, fmt2);
   }
-  return fmt2.format(ms);
+  return fmt2.format(value);
 }
 function clockTime(ms) {
   return formatDateCached(ms, "hm", { hour: "numeric", minute: "2-digit" });
@@ -26092,18 +26094,14 @@ function readSavedPrefs(storage = globalThis.localStorage) {
     return {};
   }
 }
-var lastPersistedPrefsKey = null;
-var lastPersistedStorage = null;
 function persistPrefs(prefs, storage = globalThis.localStorage) {
   if (!prefs || typeof prefs !== "object") return;
   const out = {};
   for (const key of CACHED_PREF_KEYS) out[key] = prefs[key];
   const serialized = JSON.stringify(out);
-  if (storage === lastPersistedStorage && serialized === lastPersistedPrefsKey) return;
   try {
+    if (storage?.getItem?.(STORAGE.prefs) === serialized) return;
     storage?.setItem?.(STORAGE.prefs, serialized);
-    lastPersistedStorage = storage;
-    lastPersistedPrefsKey = serialized;
   } catch {
   }
 }
@@ -84011,6 +84009,28 @@ var BROWSER_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-ptabs,.bt-panel-view,.bt-bcard,.bt-ptab-name,.bt-browser-progress::after{animation:none}}
 `;
 
+// src/client/opening-model.js
+function openingModel({ pending, current: current2, roster }) {
+  if (!pending || pending.target === void 0) return null;
+  if (current2 === pending.target) return null;
+  const bot = roster?.byId?.[pending.id];
+  const room2 = roster?.roomsById?.[pending.id];
+  if (pending.failed !== true && current2 !== null && current2 !== void 0) {
+    if (bot !== void 0 && roster?.byId?.[current2]?.id === bot.id) return null;
+    if (room2 !== void 0 && roster?.roomsById?.[current2]?.id === room2.id) return null;
+  }
+  return {
+    id: pending.id,
+    target: pending.target,
+    name: bot?.name ?? room2?.name ?? pending.name ?? "",
+    bot,
+    group: room2 !== void 0,
+    slow: pending.slow === true,
+    failed: pending.failed === true,
+    reason: pending.failed === true ? pending.reason ?? "missing" : void 0
+  };
+}
+
 // src/client/opening.js
 var import_react105 = require("react");
 var OPENING_WAIT_MS = 5e3;
@@ -84056,26 +84076,6 @@ function bindOpeningWait(ui, { waitMs = OPENING_WAIT_MS, schedule = setTimeout, 
         return { ...state, pendingOpen: { ...pending, failed: true, reason } };
       });
     }
-  };
-}
-function openingModel({ pending, current: current2, roster }) {
-  if (!pending || pending.target === void 0) return null;
-  if (current2 === pending.target) return null;
-  const bot = roster?.byId?.[pending.id];
-  const room2 = roster?.roomsById?.[pending.id];
-  if (pending.failed !== true && current2 !== null && current2 !== void 0) {
-    if (bot !== void 0 && roster?.byId?.[current2]?.id === bot.id) return null;
-    if (room2 !== void 0 && roster?.roomsById?.[current2]?.id === room2.id) return null;
-  }
-  return {
-    id: pending.id,
-    target: pending.target,
-    name: bot?.name ?? room2?.name ?? pending.name ?? "",
-    bot,
-    group: room2 !== void 0,
-    slow: pending.slow === true,
-    failed: pending.failed === true,
-    reason: pending.failed === true ? pending.reason ?? "missing" : void 0
   };
 }
 function OpeningCover({ model, column, onNewSession, onRetry, actions }) {

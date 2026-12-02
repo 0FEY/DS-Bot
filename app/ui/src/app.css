@@ -12,7 +12,6 @@ body[data-ds-dark-theme]{color-scheme:dark}
 .dsb-frame{display:grid;grid-template-columns:var(--dsb-side-w,280px) minmax(0,1fr);height:100%}
 .dsb-frame[data-surface=bot],.dsb-frame[data-surface=agent][data-collapsed]{grid-template-columns:minmax(0,1fr)}
 .bt-leftcol,.dsb-chat{contain:style}
-.bt-umsg,.bt-group-msg{content-visibility:auto;contain-intrinsic-block-size:auto 96px}
 
 /* The window has no title bar. A band along the top of the sidebar and of the conversation
    moves the window (BAND in src/main.mjs); its first row of controls sits centered in it.

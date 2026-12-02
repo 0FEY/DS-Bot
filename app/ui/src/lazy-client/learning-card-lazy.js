@@ -1,5 +1,5 @@
 // Desktop-only lazy wrapper for learning-card.js (~20 KB).
-import { createElement as h, Suspense } from 'react'
+import { createElement as h, Suspense, useRef } from 'react'
 import { currentPart } from '../../../../ds-bot/src/client/text.js'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
@@ -21,17 +21,23 @@ function hasLearningItems(roster, sessionId, includeSettled = false) {
 }
 
 export function PendingLearning(props) {
+  const everActiveRef = useRef(false)
   const active = props.useRoster(value => hasLearningItems(value, props.sessionId, false))
-  if (!active) return null
+  if (active) everActiveRef.current = true
+  if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyPendingLearning, props))
 }
 export function LearningDock(props) {
+  const everActiveRef = useRef(false)
   const active = props.useRoster(value => hasLearningItems(value, props.sessionId, true))
-  if (!active) return null
+  if (active) everActiveRef.current = true
+  if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyLearningDock, props))
 }
 export function LearningTurnTail(props) {
+  const everActiveRef = useRef(false)
   const active = props.useRoster(value => hasLearningItems(value, props.sessionId, true))
-  if (!active) return null
+  if (active) everActiveRef.current = true
+  if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyLearningTurnTail, props))
 }

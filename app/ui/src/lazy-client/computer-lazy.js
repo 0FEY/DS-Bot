@@ -1,5 +1,5 @@
 // Desktop-only lazy wrapper for computer.js (~27 KB).
-import { createElement as h, Suspense } from 'react'
+import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
@@ -25,16 +25,20 @@ export function ComputerHandoffCall(props) {
   return h(Suspense, { fallback: null }, h(LazyComputerHandoffCall, props))
 }
 export function AppAccessDock(props) {
+  const everActiveRef = useRef(false)
   const botId = props.useRoster(value => value.byId?.[props.sessionId]?.id ?? null)
   const useComp = props.useComputer ?? NO_COMP
   const hasAsk = useComp(map => Boolean(botId && Object.values(map?.asks ?? {}).some(item => item.botId === botId && item.roomId === undefined)))
-  if (!hasAsk) return null
+  if (hasAsk) everActiveRef.current = true
+  if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyAppAccessDock, props))
 }
 export function ComputerHandoffDock(props) {
+  const everActiveRef = useRef(false)
   const botId = props.useRoster(value => value.byId?.[props.sessionId]?.id ?? null)
   const useComp = props.useComputer ?? NO_COMP
   const hasHold = useComp(map => Boolean(botId && map?.holds?.[botId]))
-  if (!hasHold) return null
+  if (hasHold) everActiveRef.current = true
+  if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyComputerHandoffDock, props))
 }

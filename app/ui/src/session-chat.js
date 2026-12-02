@@ -4,7 +4,7 @@
 // user messages, settled card replies, Markdown replies, thinking, tool calls
 // (via `tool.call.toolview` -> `WidgetCell` for `show_view` / `GenericToolCard`),
 // compaction markers, Bot/schedule events, and failed turns (`FailureCell`).
-import { createElement as h, Fragment, memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { createElement as h, Fragment, memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { BtwTurnTail } from '../../../ds-bot/src/client/btw.js'
 import { Bubbles, EarlierParts, NewDivider, PartLine, ThinkingRow, ToolCell, isBotTool, unseenSince } from '../../../ds-bot/src/client/cells.js'
@@ -21,6 +21,7 @@ import { botReactionIdentity } from '../../../ds-bot/src/client/reaction-key.js'
 import { ReplyGuide } from '../../../ds-bot/src/client/reading.js'
 import { addPage, applyFrame, emptyLog, pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client/message-jump.js'
+import { deepEqual } from '../../../ds-bot/src/client/sources.js'
 import { clockLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
 import { FailureCell, failureText } from '../../../ds-bot/src/client/turn-error.js'
@@ -115,11 +116,11 @@ function writeCachedSessionLog(cache, key, entry) {
 }
 
 function snapshotMatchesCachedLog(cached, frame) {
-  if (!cached?.header?.id || cached.header.id !== frame?.header?.id) return false
+  if (!cached?.header?.id || !deepEqual(cached.header, frame?.header)) return false
   if (cached.cursor !== frame.cursor) return false
   if (cached.writing !== null || frame.assistantStream?.activeAttempt !== undefined) return false
   if ((cached.streamRevision ?? null) !== (frame.assistantStream?.revision ?? null)) return false
-  if (cached.projections !== (frame.projections ?? null)) return false
+  if (!deepEqual(cached.projections ?? null, frame.projections ?? null)) return false
   const records = Array.isArray(frame.records) ? frame.records : []
   if (records.length === 0) return cached.events.length === 0
   if (cached.events.length < records.length) return false
@@ -624,7 +625,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       for (const [ev, data] of prefetched.queued) onFollowEvent(ev, data)
     }
     return () => {
-      if (key && logRef.current?.header) {
+      if (key && logRef.current?.header && logRef.current.writing === null) {
         writeCachedSessionLog(cache, key, {
           log: logRef.current,
           thinkingAt: thinkingAtRef.current,
@@ -1394,7 +1395,7 @@ function wrapEarlierBotReply(reply, sessionId, key) {
 }
 
 function renderTranscriptRows({
-  rows, initialSpeakers = EMPTY_SPEAKERS, canLoadEarlierParts, firstUnreadKey = null,
+  rows, initialSpeakers = EMPTY_SPEAKERS, initialPrevTime = undefined, canLoadEarlierParts, firstUnreadKey = null,
   sessionId, bot, roster, mentionBots, actions, toolActions, classic, useUi, useRoster, useTurnClock, useWork, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, thinkingAt, registry, lang,
   resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
@@ -1405,7 +1406,7 @@ function renderTranscriptRows({
   parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
 }) {
   const seenTurnSpeaker = new Set(initialSpeakers)
-  let prevTime
+  let prevTime = initialPrevTime
 
   return rows.flatMap((row) => {
     if (row.kind === 'part-start') {
@@ -1558,7 +1559,7 @@ export function SessionTranscript({
   log, sessionId, parent, mode, ancestors, bot, roster, actions, classic = false, feed, readOnly = false, onOpenSubagent,
   useUi, useRoster, useWork, useTurnClock, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
-  thinkingAt, hasMore = false, quietSeq = -1, reloadEpoch = 0, forceFullMount = false, registry = defaultSlots,
+  thinkingAt, hasMore = false, quietSeq = -1, reloadEpoch = 0, forceFullMount = false, onDeferState, onTailHydrated, registry = defaultSlots,
 }) {
   // The memoized rows read `t()` at render time, so the language travels as a prop:
   // a switch re-renders them in the new language, and a stream chunk never changes it.
@@ -1569,13 +1570,23 @@ export function SessionTranscript({
   // scroll-up / message-jump) so boot and rapid chat switching never block on offscreen Markdown.
   const [tailWindow, setTailWindow] = useState({ sessionId: null, count: TAIL_MOUNT_SIZE })
   const totalCommitted = rowParts.committed.length
-  const mountedCount = tailWindow.sessionId === sessionId ? tailWindow.count : TAIL_MOUNT_SIZE
-  const deferHead = !forceFullMount
+  const rawMountedCount = tailWindow.sessionId === sessionId ? tailWindow.count : TAIL_MOUNT_SIZE
+  const hydrated = forceFullMount || rawMountedCount === Infinity || (totalCommitted > 0 && totalCommitted <= TAIL_MOUNT_THRESHOLD)
+  const mountedCount = hydrated ? Infinity : rawMountedCount
+  const deferHead = !hydrated
     && totalCommitted > TAIL_MOUNT_THRESHOLD
     && mountedCount < totalCommitted
     && typeof requestAnimationFrame === 'function'
     && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
+  if (typeof onDeferState === 'function') onDeferState(deferHead, mountedCount)
+  useLayoutEffect(() => {
+    if (typeof onTailHydrated === 'function') onTailHydrated()
+  }, [mountedCount, deferHead, onTailHydrated])
   useEffect(() => {
+    if (forceFullMount && rawMountedCount !== Infinity) {
+      setTailWindow({ sessionId, count: Infinity })
+      return undefined
+    }
     if (!deferHead) return undefined
     let cancelled = false
     let idleId = null
@@ -1583,10 +1594,11 @@ export function SessionTranscript({
     const step = () => {
       if (cancelled) return
       startTransition(() => {
-        setTailWindow(prev => ({
-          sessionId,
-          count: Math.min(totalCommitted, (prev.sessionId === sessionId ? prev.count : TAIL_MOUNT_SIZE) + TAIL_HYDRATE_BATCH),
-        }))
+        setTailWindow((prev) => {
+          const base = prev.sessionId === sessionId ? prev.count : TAIL_MOUNT_SIZE
+          const next = base + TAIL_HYDRATE_BATCH
+          return { sessionId, count: next >= totalCommitted ? Infinity : next }
+        })
       })
     }
     // Wait one short beat past the first two paint frames so initial open & rapid switching
@@ -1605,11 +1617,40 @@ export function SessionTranscript({
       if (timerId !== null) clearTimeout(timerId)
       if (idleId !== null && typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId)
     }
-  }, [deferHead, sessionId, mountedCount, totalCommitted])
-  const visibleCommitted = useMemo(
-    () => (deferHead ? rowParts.committed.slice(-mountedCount) : rowParts.committed),
-    [deferHead, rowParts.committed, mountedCount],
-  )
+  }, [deferHead, forceFullMount, rawMountedCount, sessionId, mountedCount, totalCommitted])
+  const { visibleCommitted, sliceSpeakers, slicePrevTime } = useMemo(() => {
+    if (!deferHead) return { visibleCommitted: rowParts.committed, sliceSpeakers: EMPTY_SPEAKERS, slicePrevTime: undefined }
+    const start = Math.max(0, rowParts.committed.length - mountedCount)
+    const speakers = new Set()
+    let prevTime
+    const showThink = thinkingShown(roster?.prefs)
+    for (let i = 0; i < start; i += 1) {
+      const row = rowParts.committed[i]
+      if (row.kind === 'part-start') {
+        prevTime = undefined
+        continue
+      }
+      if (row.kind === 'compaction' && !classic) continue
+      let silentTool = false
+      if (row.kind === 'tool' && !classic) {
+        if (!hasBotToolInTree(row.block)) {
+          if (row.block?.kind === 'tool-result') continue
+          silentTool = true
+        }
+      }
+      if (row.kind === 'assistant') {
+        const visible = row.texts.length > 0 || (row.images?.length ?? 0) > 0 || row.activity.length > 0 || (showThink && row.reasoning !== '')
+        if (!visible) continue
+        speakers.add(row.turn ?? row.key)
+      }
+      if (!silentTool && Number.isFinite(row.time)) prevTime = row.time
+    }
+    return {
+      visibleCommitted: rowParts.committed.slice(start),
+      sliceSpeakers: speakers,
+      slicePrevTime: prevTime,
+    }
+  }, [deferHead, rowParts.committed, mountedCount, roster?.prefs, classic])
   const subagentProjection = log?.projections?.values?.subagentCatalog
   const subagentCatalog = useMemo(
     () => resolveSubagentCatalog({
@@ -1862,8 +1903,10 @@ export function SessionTranscript({
     ...rowProps,
     thinkingAt: undefined,
     rows: visibleCommitted,
+    initialSpeakers: sliceSpeakers,
+    initialPrevTime: slicePrevTime,
   }), [
-    visibleCommitted, canLoadEarlierParts, firstUnreadKey, sessionId, bot, roster, earlierMentionBots, actions, toolActions, classic,
+    visibleCommitted, sliceSpeakers, slicePrevTime, canLoadEarlierParts, firstUnreadKey, sessionId, bot, roster, earlierMentionBots, actions, toolActions, classic,
     useUi, useRoster, useTurnClock, useWork, useHeldCards,
     useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, registry, lang,
     resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,

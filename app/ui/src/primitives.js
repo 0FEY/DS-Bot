@@ -81,6 +81,8 @@ const LINKED_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkG
 const MAYBE_MATH_RE = /[$]|\\[\(\[]/
 const MAYBE_FILE_REF_RE = /[./\\:]/
 const PLAIN_SINGLE_PARAGRAPH_RE = /^[^*_`~#[\]()<>|$\\!\n\r&+-]+$/
+const PLAIN_URL_RE = /(?:https?:|www\.)/i
+const PLAIN_INDENT_OR_LIST_RE = /^(?: {4}|\t|\s*\d+[.)](?:\s|$))/
 
 // Pre-frozen singleton unified() processors + bounded HAST LRU cache.
 // `react-markdown` rebuilds unified().use(remarkParse)...use(remarkRehype) on every single
@@ -580,12 +582,11 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
   const isPlainParagraph = !streaming
     && raw.length > 0
     && raw.length <= 2000
+    && raw.trim().length > 0
     && PLAIN_SINGLE_PARAGRAPH_RE.test(raw)
-    && !raw.includes('http:')
-    && !raw.includes('https:')
-    && !raw.includes('www.')
+    && !PLAIN_URL_RE.test(raw)
     && !raw.includes('@')
-    && !/^\s*\d+[.)]\s/.test(raw)
+    && !PLAIN_INDENT_OR_LIST_RE.test(raw)
     && !(linkFiles && MAYBE_FILE_REF_RE.test(raw))
   // Incremental prefix cache: while a reply grows monotonically, closed blocks stay intact
   // and only the unclosed suffix is scanned, keeping per-chunk split cost O(|tail|). Also

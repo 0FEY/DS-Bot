@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom'
 import { NotificationWatcher } from '../../../ds-bot/src/client/notification-watcher.js'
 import { frameLayout, FALLBACK_SIDEBAR_WIDTH } from '../../../ds-bot/src/client/frame-layout.js'
 import { reducedMotion, useLinger } from '../../../ds-bot/src/client/motion.js'
+import { openingModel } from '../../../ds-bot/src/client/opening-model.js'
 import { OverlayBoundary } from '../../../ds-bot/src/client/overlay-boundary.js'
 import { settingsOwnsKeyboard } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { SettingsDialog } from './settings-entry-lazy.js'
@@ -22,16 +23,6 @@ const useDefaultFalse = () => false
 const useDefaultNull = () => null
 
 export const coversConversation = ui => Boolean(ui.newChat) || ui.inbox === true
-
-// Pure copy of openingModel from opening.js so cold start never imports opening.js until needed.
-function computeOpeningModel({ pending, current, roster }) {
-  if (!pending) return null
-  if (pending.sessionId && current === pending.sessionId) return null
-  const bot = roster.byId?.[pending.id] ?? (pending.sessionId ? roster.byId?.[pending.sessionId] : undefined)
-  const room = roster.roomsById?.[pending.id] ?? (pending.sessionId ? roster.roomsById?.[pending.sessionId] : undefined)
-  if (!bot && !room) return null
-  return { ...pending, bot, room }
-}
 
 function lazyOverlay(load, exportName, chunkPattern) {
   return createRetryableLazy(createChunkLoader(load, chunkPattern), mod => mod[exportName])
@@ -153,7 +144,7 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
     document.addEventListener('visibilitychange', sync)
     return () => document.removeEventListener('visibilitychange', sync)
   }, [])
-  const opening = computeOpeningModel({ pending: ui.pendingOpen ?? null, current, roster })
+  const opening = openingModel({ pending: ui.pendingOpen ?? null, current, roster })
   const [autoReleaseNotes, setAutoReleaseNotes] = useState(null)
   const [settledClaimVersion, setSettledClaimVersion] = useState(null)
   const claimedVersionRef = useRef(null)

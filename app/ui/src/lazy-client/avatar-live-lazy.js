@@ -39,6 +39,7 @@ export class LiveMark {
     this._started = false
     this._idleId = null
     this._timerId = null
+    this._rafId = null
     // Defer loading the 3D engine until idle so cold start paints flat SVG avatars cleanly
     // without downloading/evaluating ~60 KB of 3D geometry on the critical path; wakes at
     // once if the user hovers/pokes a Bot or a Bot becomes active.
@@ -53,8 +54,17 @@ export class LiveMark {
         clearTimeout(this._timerId)
         this._timerId = null
       }
+      if (this._rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this._rafId)
+        this._rafId = null
+      }
       void loadLiveModule().then((mod) => {
-        if (this._destroyed || !mod || !this._node?.isConnected) return
+        if (this._destroyed) return
+        if (!mod) {
+          this._started = false
+          return
+        }
+        if (!this._node?.isConnected) return
         const real = new mod.LiveMark(this._node, this._opts)
         this._real = real
         for (const fn of this._pendingActs) real.act(fn)
@@ -62,8 +72,8 @@ export class LiveMark {
       })
     }
     if (opts?.state && opts.state !== 'idle') {
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(this._start)
-      else setTimeout(this._start, 0)
+      if (typeof requestAnimationFrame === 'function') this._rafId = requestAnimationFrame(this._start)
+      else this._timerId = setTimeout(this._start, 0)
     } else if (typeof requestIdleCallback === 'function') {
       this._idleId = requestIdleCallback(this._start, { timeout: 900 })
     } else {
@@ -75,7 +85,13 @@ export class LiveMark {
     if (this._real) {
       this._real.update(next)
     } else if (!this._destroyed) {
-      this._opts = { ...this._opts, ...next }
+      if (next && typeof next === 'object') {
+        const merged = { ...this._opts }
+        for (const [k, v] of Object.entries(next)) {
+          if (v !== undefined) merged[k] = v
+        }
+        this._opts = merged
+      }
       if (next?.state && next.state !== 'idle') this._start?.()
     }
   }
@@ -98,6 +114,10 @@ export class LiveMark {
     if (this._timerId !== null) {
       clearTimeout(this._timerId)
       this._timerId = null
+    }
+    if (this._rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._rafId)
+      this._rafId = null
     }
     this._pendingActs.length = 0
     if (this._real) {

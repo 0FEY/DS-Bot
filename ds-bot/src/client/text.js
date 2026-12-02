@@ -249,6 +249,8 @@ export function mentionTarget(event) {
 
 const dateFormatters = new Map()
 function formatDateCached(ms, key, options) {
+  const value = ms instanceof Date ? ms.getTime() : ms
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'Invalid Date'
   const locale = dateLocale()
   const cacheKey = `${locale}\0${key}`
   let fmt = dateFormatters.get(cacheKey)
@@ -257,7 +259,7 @@ function formatDateCached(ms, key, options) {
     if (dateFormatters.size > 32) dateFormatters.clear()
     dateFormatters.set(cacheKey, fmt)
   }
-  return fmt.format(ms)
+  return fmt.format(value)
 }
 
 export function clockTime(ms) {

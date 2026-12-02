@@ -130,6 +130,7 @@ async function extractEagerCss() {
   const result = await esbuild({
     stdin: { contents: entry, resolveDir: clientDir, loader: 'js' },
     bundle: true,
+    metafile: true,
     format: 'cjs',
     platform: 'browser',
     write: false,
@@ -137,6 +138,7 @@ async function extractEagerCss() {
     logLevel: 'silent',
     external: ['react', 'react-dom', 'deep-view/*', '@deepseek-ai/*', 'qrcode-generator'],
   })
+  const inputs = Object.keys(result.metafile?.inputs ?? {}).filter(p => !p.startsWith('<'))
   const stub = new Proxy(() => null, {
     get: (_target, key) => (key === '__esModule' ? true : key === 'DEEP_VIEW_CSS' ? DEEP_VIEW_CSS : stub),
   })
@@ -173,7 +175,7 @@ async function extractEagerCss() {
       if (typeof css === 'string' && css.trim() !== '') parts.push(scaleCss(css))
     }
   }
-  return parts.join('\n')
+  return { css: parts.join('\n'), inputs }
 }
 
 const dsBotEagerCss = {
@@ -184,8 +186,9 @@ const dsBotEagerCss = {
   },
   async load(id) {
     if (id !== RESOLVED_EAGER_CSS_ID) return null
-    for (const [file] of EAGER_CSS_SPECS) this.addWatchFile(resolve(clientDir, file))
-    return await extractEagerCss()
+    const { css, inputs } = await extractEagerCss()
+    for (const input of inputs) this.addWatchFile(resolve(process.cwd(), input))
+    return css
   },
 }
 

@@ -1,7 +1,7 @@
 // Desktop-only lazy wrapper for member-status.js (~23 KB + approval-helpers/zh-tw).
 // Keeps pure `roomApprovals` synchronous while loading MemberDock / ApprovalIslandPod
 // only when a group has active member work or pending approvals.
-import { createElement as h, Suspense } from 'react'
+import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const NO_WORK = { bots: {}, rooms: {}, approvals: [] }
@@ -35,6 +35,7 @@ export function ApprovalIslandPod(props) {
 }
 
 export function MemberDock(props) {
+  const everActiveRef = useRef(false)
   const { sessionId, useRoster, useWork, useComputer } = props
   const subjectKind = useRoster((value) => {
     if (value.roomsById?.[sessionId]) return `room:${value.roomsById[sessionId].id}`
@@ -61,6 +62,7 @@ export function MemberDock(props) {
     const roomId = subjectKind.slice(5)
     return Object.values(comp.asks ?? {}).some(ask => ask.roomId === roomId)
   })
-  if (!hasWork && !hasCompAsk) return null
+  if (hasWork || hasCompAsk) everActiveRef.current = true
+  if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyMemberDock, props))
 }

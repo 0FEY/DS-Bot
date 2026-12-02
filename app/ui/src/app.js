@@ -226,19 +226,19 @@ function useMentions(bots, registryVersion) {
       if (look.image) {
         mark = `${anchor}::before{background:center/cover url("${look.image}");-webkit-mask:none;mask:none;border-radius:50%}`
       } else {
-        const shapeKey = String(look.shape ?? 'default')
-        let varName = shapeVars.get(shapeKey)
+        const mask = maskOf(look.shape)
+        let varName = shapeVars.get(mask)
         if (!varName) {
           varName = `--bt-mm-${shapeVars.size}`
-          shapeVars.set(shapeKey, varName)
+          shapeVars.set(mask, varName)
         }
         mark = `${anchor}::before{background:${paintCss(look.color)};-webkit-mask-image:var(${varName});mask-image:var(${varName})}`
       }
       rules.push(`${anchor}{color:${inkText(look.color)}}${mark}`)
     }
     const defs = []
-    for (const [shapeKey, varName] of shapeVars) {
-      defs.push(`${varName}:${maskOf(shapeKey)}`)
+    for (const [mask, varName] of shapeVars) {
+      defs.push(`${varName}:${mask}`)
     }
     const css = (defs.length > 0 ? `:root{${defs.join(';')}}\n` : '') + rules.join('\n')
     if (css !== lastCssRef.current) {
@@ -320,15 +320,11 @@ function ConnectionBanner({ useConnection, onReconnect }) {
 
 export function App({ initialTeam } = {}) {
   const team = useMemo(() => initialTeam?.team ?? createTeam(), [initialTeam])
-  const prestartedStopRef = useRef(initialTeam?.stop ?? null)
   useEffect(() => {
-    if (prestartedStopRef.current) {
-      const stop = prestartedStopRef.current
-      prestartedStopRef.current = null
-      return stop
-    }
+    const prestartedStop = initialTeam?.takeStop?.() ?? null
+    if (prestartedStop) return prestartedStop
     return team.start()
-  }, [team])
+  }, [team, initialTeam])
   const { hooks, actions } = team
   const views = useMemo(() => ({ ...hooks, actions }), [hooks, actions])
   const sidebarPref = hooks.useLayout(state => state.pref)

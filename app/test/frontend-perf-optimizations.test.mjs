@@ -5,13 +5,16 @@
 // 4. Cached Intl.DateTimeFormat helpers in ds-bot/src/client/text.js
 // 5. Boot state + opening DM session prefetch handoff in app/ui/src/boot-prefetch.js
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createUiResource } from '../engine/index.js'
+import { openingModel } from '../../ds-bot/src/client/opening-model.js'
 import { deepEqual, indexRoster } from '../../ds-bot/src/client/sources.js'
+import { STORAGE } from '../../ds-bot/src/client/storage.js'
+import { persistPrefs } from '../../ds-bot/src/client/team-core/store.js'
 import { clockLabel, clockTime, messageClock, relativeShort } from '../../ds-bot/src/client/text.js'
 import { claimPrefetchedSessionFollow, consumeInitialStatePrefetch } from '../ui/src/boot-prefetch.js'
 
@@ -48,12 +51,25 @@ test('createUiResource serves hashed Vite assets with immutable caching and inva
     assert.equal(rPlain.status, 200)
     assert.equal(rPlain.headers.get('cache-control'), 'no-cache')
 
-    // Modifying file on disk invalidates the cached buffer immediately via lstat stamp
+    // Modifying file on disk invalidates the cached buffer immediately via stat stamp
     writeFileSync(hashedFile, 'console.log("v2-updated-content")')
     const r2 = await serve(new Request('http://127.0.0.1/assets/index-AbCd1234.js'), { principal: { kind: 'owner' } })
     assert.equal(r2.status, 200)
     assert.equal(await r2.text(), 'console.log("v2-updated-content")')
     assert.notEqual(r2.headers.get('etag'), etag1)
+
+    // Moving a cached asset's parent directory outside distDir and replacing it with a symlink
+    // must still be blocked with 403 rather than served from memory cache.
+    const outsideDir = mkdtempSync(join(tmpdir(), 'dsb-engine-escape-'))
+    try {
+      const movedAssets = join(outsideDir, 'moved-assets')
+      renameSync(join(dir, 'assets'), movedAssets)
+      symlinkSync(movedAssets, join(dir, 'assets'))
+      const rEscape = await serve(new Request('http://127.0.0.1/assets/index-AbCd1234.js'), { principal: { kind: 'owner' } })
+      assert.equal(rEscape.status, 403)
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -138,9 +154,47 @@ test('cached Intl date formatters in text.js return consistent formatted strings
   assert.equal(messageClock(sameDay, now), clockTime(sameDay))
   assert.ok(clockLabel(olderDay, now).includes('2025'))
   assert.ok(relativeShort(olderDay).length > 0)
+  // Invalid timestamps must never throw RangeError
+  assert.equal(clockTime(Number.NaN), 'Invalid Date')
+  assert.equal(clockTime(undefined), 'Invalid Date')
 })
 
 test('boot-prefetch consumer handles empty/unmatched state safely', () => {
   assert.equal(consumeInitialStatePrefetch('en'), null)
   assert.equal(claimPrefetchedSessionFollow('s-none', { onEvent: () => {} }), null)
+})
+
+test('openingModel matches opening.js target dismissal, rollover suppression, and failure reason', () => {
+  const roster = {
+    byId: {
+      b1: { id: 'b1', name: 'Chief', sessionId: 's2', parts: ['s1'] },
+      s1: { id: 'b1', name: 'Chief', sessionId: 's2', parts: ['s1'] },
+      s2: { id: 'b1', name: 'Chief', sessionId: 's2', parts: ['s1'] },
+    },
+    roomsById: {},
+  }
+  assert.equal(openingModel({ pending: { id: 'b1', target: 's2' }, current: 's2', roster }), null)
+  // Same-bot part rollover suppresses full-screen cover when not failed
+  assert.equal(openingModel({ pending: { id: 'b1', target: 's2' }, current: 's1', roster }), null)
+  // Failed rollover surfaces cover with failure reason
+  const failed = openingModel({ pending: { id: 'b1', target: 's2', failed: true, reason: 'timeout' }, current: 's1', roster })
+  assert.equal(failed?.name, 'Chief')
+  assert.equal(failed?.failed, true)
+  assert.equal(failed?.reason, 'timeout')
+})
+
+test('persistPrefs re-writes after external storage clear', () => {
+  const backing = new Map()
+  const storage = {
+    getItem: k => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, v) },
+    clear: () => { backing.clear() },
+  }
+  const prefs = { theme: 'deepseek', layout: 'bubble' }
+  persistPrefs(prefs, storage)
+  assert.ok(backing.has(STORAGE.prefs))
+  storage.clear()
+  assert.equal(backing.has(STORAGE.prefs), false)
+  persistPrefs(prefs, storage)
+  assert.ok(backing.has(STORAGE.prefs), 'persistPrefs must write again after storage.clear()')
 })

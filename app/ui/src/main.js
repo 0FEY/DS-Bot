@@ -118,8 +118,27 @@ void initialSystemLanguage.then(async () => {
   // Start the team store immediately before first render (without blocking FCP) so
   // already-prefetched state and session streams connect without waiting for post-paint useEffect.
   const team = createTeam()
-  const stop = team.start()
-  return { team, stop }
+  let prestartedStop = team.start()
+  const safetyTimer = setTimeout(() => {
+    if (prestartedStop) {
+      const stop = prestartedStop
+      prestartedStop = null
+      stop()
+    }
+  }, 5_000)
+  return {
+    team,
+    takeStop() {
+      clearTimeout(safetyTimer)
+      const stop = prestartedStop
+      prestartedStop = null
+      return stop
+    },
+  }
+}).catch((err) => {
+  console.error('ds-bot: boot setup failed', err)
+  noteClientError('boot-setup', err)
+  return null
 }).then((initialTeam) => {
   document.documentElement.lang = appLocale.getLocale().active
   root.render(h(ChatErrorBoundary, { name: 'app', variant: 'pane' }, h(App, { initialTeam })))
