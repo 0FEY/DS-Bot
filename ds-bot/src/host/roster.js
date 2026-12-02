@@ -338,9 +338,11 @@ export function install(rt) {
     if (dir !== undefined && !usable) rt.warn('ds-bot: the working folder %s is gone; %s starts in the team workspace', dir, title)
     const known = usable ? await ctx.workspaceRegistry.resolveByPath(dir) : undefined
     const place = known !== undefined ? { workspaceId: known.id } : usable ? { cwd: dir } : { workspaceId: await ensureWorkspace() }
-    const { sessionId } = await ctx.sessionController.create({ ...place, ...preset })
-    const agent = await rt.resolveAgent(sessionId)
-    await ctx.sessionTitle.rename(agent.session, title)
+    const { sessionId } = await (rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController))({ ...place, ...preset })
+    await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
+      const agent = await rt.resolveAgent(sessionId)
+      await ctx.sessionTitle.rename(agent.session, title)
+    })
     return sessionId
   }
 
@@ -520,7 +522,9 @@ export function install(rt) {
       const bot = state.bots[id]
       const greeting = { text, from: createdBy ?? null, ...(main ? { main: true } : {}) }
       // The Bot is saved by now; a failure here must not archive it in the catch below.
-      const scopeTools = () => rt.resolveAgent(id)
+      const scopeTools = () => (rt.resolveLiveAgent !== undefined
+        ? rt.resolveLiveAgent(id).then(agent => { if (agent !== undefined) rt.hideBotUnusedTools?.(agent) })
+        : rt.resolveAgent(id))
         .catch(error => rt.warn('ds-bot: scoped tools for %s not applied: %s', cleanName, error))
       if (modelRef === undefined) {
         bot.kickoff = greeting
@@ -750,8 +754,6 @@ export function install(rt) {
     const engineBefore = rt.engineOf === undefined ? undefined : rt.engineOfBot(bot) ?? 'model'
     if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
     const engineChanged = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
-    const toLocalAgent = engineChanged ? rt.engineOf(modelRef) !== 'model' : rt.onLocalAgent(bot)
-    if (toLocalAgent && extraDirs?.length > 0) throw new Error(`${bot.name} runs on a local agent, which keeps its own file permissions, so it has no extra folders`)
     if (engineChanged && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
     if (engineChanged && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
     const avatar = cleanAvatar(patch.avatar, {
@@ -840,8 +842,6 @@ export function install(rt) {
       else bot.model = modelRef
       modelChanged = true
     }
-    // Extra folders cannot apply on a local agent, so a move there drops them.
-    if (engineChanged && toLocalAgent) delete bot.extraDirs
     if (patch.effort !== undefined) {
       if (effortId === null) delete bot.effort
       else bot.effort = effortId
@@ -1113,7 +1113,8 @@ export function install(rt) {
       // A new Session starts on DSH's default, which may be a model no longer served.
       await rt.selectRoomSession(id)
       // The Session was resolved before the group owned it, so its relay tool lands now.
-      await rt.resolveAgent(id)
+      const roomAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(id)
+      if (roomAgent !== undefined) rt.hideBotUnusedTools?.(roomAgent)
       if (name !== title) await retitleRoom(room)
       return room
     } catch (error) {

@@ -33,6 +33,7 @@ import { EarlierUserAttachments, PresentedFiles, ViaTag } from './user-message.j
 import { botReactionIdentity, firstPendingLegacyKey, postReactionIdentity, readReactionsFor } from './reaction-key.js'
 import { layoutOf, thinkingShown } from './themes.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { messagePopupRoot } from './popup-ownership.js'
 import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
 import { safeRenderCard, wrapCellBoundary } from './error-boundary.js'
 
@@ -271,7 +272,7 @@ function useDismiss(open, close, refs) {
     window.addEventListener('touchstart', onDown)
     return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('touchstart', onDown) }
   }, [open])
-  useEscape(close, open, { priority: ESCAPE_PRIORITY.MENU })
+  useEscape(() => close(true), open, { priority: ESCAPE_PRIORITY.MENU })
 }
 
 // The hover toolbar beside a reply bubble: Add reaction, Reply, More. `open` is
@@ -283,10 +284,30 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [copied, setCopied] = useState(false)
   const tools = useRef(null)
   const pop = useRef(null)
+  const popupRoot = panel === null ? null : messagePopupRoot(panel.node)
+  const scoped = panel !== null && popupRoot !== panel.node.ownerDocument.body
   const tick = useViewport(panel !== null)
-  const close = () => setPanel(null)
+  const close = (restoreFocus = false) => {
+    if (restoreFocus && scoped) panel.node.focus({ preventScroll: true })
+    setPanel(null)
+  }
   useDismiss(panel !== null, close, [tools, pop])
-  const open = (kind, event) => { if (panel?.kind === kind) { close(); return } setPanel({ kind, node: event.currentTarget }) }
+  const open = (kind, event) => { if (panel?.kind === kind) { close(true); return } setPanel({ kind, node: event.currentTarget }) }
+  useLayoutEffect(() => {
+    if (scoped) pop.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
+  }, [scoped, panel])
+  const onMenuKeyDown = scoped ? (event) => {
+    // DSH's parent modal leaves Tab handling to the active menu.
+    if (!['Tab', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Tab') { close(true); return }
+    const items = [...event.currentTarget.querySelectorAll('[role="menuitem"]')]
+    const index = items.indexOf(event.target)
+    const delta = event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? -1 : 1
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + delta + items.length) % items.length
+    items[next]?.focus()
+  } : undefined
   const place = useMemo(() => {
     if (!panel) return null
     const rect = panel.node.getBoundingClientRect()
@@ -312,15 +333,15 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
-  const item = (label, Icon, run) => h('button', { key: label, type: 'button', role: 'menuitem', onClick: () => { close(); run() } }, h(Icon), label)
+  const item = (label, Icon, run) => h('button', { key: label, type: 'button', role: 'menuitem', onClick: () => { close(true); run() } }, h(Icon), label)
   return h('div', { ref: tools, className: 'bt-tools', 'data-open': panel !== null || tapped || undefined },
     react ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Add reaction'), title: t('Add reaction'), 'aria-expanded': panel?.kind === 'react', onClick: event => open('react', event) }, h(SmileIcon)) : null,
     sessionId ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Reply'), title: t('Reply'), onClick: () => actions.quote(sessionId, text) }, h(ReplyIcon)) : null,
     h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('More message actions'), title: t('More'), 'aria-haspopup': 'menu', 'aria-expanded': panel?.kind === 'more', onClick: event => open('more', event) }, copied ? h(CheckIcon) : h(DotsIcon)),
-    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place },
-      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(); react(emoji) } }, emoji))), document.body) : null,
-    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place },
-      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), document.body) : null)
+    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place, onKeyDown: onMenuKeyDown },
+      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(true); react(emoji) } }, emoji))), popupRoot) : null,
+    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place, onKeyDown: onMenuKeyDown },
+      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), popupRoot) : null)
 }
 
 // A Turn's settled thinking time, keyed per turn and refreshed as settled steps grow.
@@ -649,7 +670,7 @@ export function claimLines(claims) {
   return lines
 }
 
-export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, anchorSessionId, turn, messageId, mentionRefs, mentionRefsByText, mentionTimesByText }) {
+export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
   const safeBot = bot && typeof bot === 'object' ? bot : { id: '', name: t('a Bot'), color: 'gray' }
   const ref = useRef(null)
   useLayoutEffect(() => {
@@ -673,7 +694,7 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
   const fileList = presentedFiles(safeFiles).filter(file => file !== null && typeof file === 'object')
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0
   const fileCards = fileList.length > 0 ? h(PresentedFiles, { files: fileList, openFile, actions }) : null
-  return h('div', { ref, className: 'bt-group-msg', 'data-bot-id': safeBot.id, ...messageAnchor(anchorSessionId, turn, 'response', messageId) },
+  return h('div', { ref, className: 'bt-group-msg', 'data-bot-id': safeBot.id, ...messageAnchor(anchorSessionId, turn, 'response', messageId, messageIds) },
     h('span', { className: 'bt-group-name', style: flat ? undefined : { color: inkText(colorOf(safeBot)) } }, flat ? lead : null, safeBot.name,
       room?.admin === safeBot.id ? h('span', { className: 'bt-group-role' }, t('Admin')) : null,
       Number.isFinite(time) ? h('span', { className: 'bt-group-time', title: clockLabel(time) }, messageClock(time)) : null,
@@ -1061,9 +1082,10 @@ const MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, ac
     useUi: hasUi ? useUi : undefined,
     whole: stableWhole(row, actions),
     locale,
-    anchorSessionId: row.sessionId,
+    anchorSessionId: row.sessionId ?? sessionId,
     turn: row.turn,
     messageId: row.messageId,
+    messageIds: row.messageIds,
     mentionRefs: row.mentionRefs,
     mentionRefsByText: row.mentionRefsByText,
     mentionTimesByText: row.mentionTimesByText,
@@ -1820,7 +1842,7 @@ function RelayEvent({ reply, bot, room, sessionId, actions, latestPaused = false
   }
   if (reply.kind === 'admin-passed') {
     return h('div', { className: 'bt-event' },
-      t('{name} did not answer or call anyone; call a member with @Name', { name: bot.name }))
+      t('{name} did not answer or delegate to anyone. The user can address a member with @Name.', { name: bot.name }))
   }
   // Bots that went back and forth without progress. LEGACY: rounds from when groups
   // paused at a relay limit.
@@ -1975,7 +1997,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     }
   }
   return h('div', { className: 'bt-group-replies' },
-    stacked.map(({ reply, index, texts, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText }, at) => {
+    stacked.map(({ reply, index, texts, roomSeqs, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText }, at) => {
       const bot = roster.byId[reply.botId] ?? { id: reply.botId, name: reply.name, color: reply.color ?? 'gray' }
       if (reply.kind === 'user') {
         return h(EarlierUser, {
@@ -1995,6 +2017,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         return h(RelayEvent, { key: `${reply.botId ?? reply.kind}-${index}`, reply, bot, room, sessionId, actions, latestPaused: at === lastPausedIndex })
       }
       const postMessageId = Number.isInteger(reply.roomSeq) ? `line:${reply.roomSeq}` : undefined
+      const postMessageIds = roomSeqs.length > 1 ? roomSeqs.map(seq => `line:${seq}`) : undefined
       const reactionId = postReactionIdentity({
         partSessionId: sessionId,
         sessionId,
@@ -2004,7 +2027,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         messageId: postMessageId,
         time,
       })
-      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, files, openFile, room, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, messageId: postMessageId, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText })
+      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, files, openFile, room, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText })
     }),
     pending.map((id, at) => {
       const bot = roster.byId[id]

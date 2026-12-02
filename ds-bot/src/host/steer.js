@@ -669,8 +669,10 @@ export function install(rt) {
     if (rt.installed === false) return []
     if (agent === undefined || !rt.isBotSession(agent.session?.id)) return []
     if (typeof agent.ctx?.on !== 'function') return []
+    if (agent.ctx.fiber?.uid === null || agent.ctx.fiber?.disposed === true) return []
     if (ownedDisposers.has(agent)) return []
     const id = agent.session?.id ?? agent.id
+    if (id !== undefined && rt.isSessionDisposing?.(id) === true) return []
     const offExecute = agent.ctx.on('tools/execute', steerShellExecute)
     ownedDisposers.add(agent)
     return [() => {
@@ -707,9 +709,22 @@ export function install(rt) {
       const botId = rt.chatOwners.get(id)
       return botId !== undefined && (typeof rt.chatOf !== 'function' || rt.chatOf(botId) === id)
     }
+    const isHiddenPeerTurn = (id) => {
+      const botId = rt.chatOwners.get(id)
+      if (botId === undefined) return false
+      const entry = rt.live.get(id)
+      const activeInfo = entry?.info ?? entry?.claimed?.find(item => item?.silent !== true)
+      return rt.isHiddenBotWorkTurn?.(botId, activeInfo) === true
+    }
     const wrappedPrompt = origPrompt === undefined ? undefined : async function (request, ...rest) {
       const id = request?.sessionId
-      const rpcId = request?.mode === 'steer' && typeof request?.requestId === 'string' && request.requestId !== '' && trackable(id) ? request.requestId : undefined
+      const isTrackableSteer = request?.mode === 'steer' && trackable(id)
+      // Never inject native composer steers into a running hidden peer delegation:
+      // demote to 'queue' at the shared prompt boundary so user input stays in its own turn.
+      if (isTrackableSteer && isHiddenPeerTurn(id)) {
+        return await origPrompt.call(this, { ...request, mode: 'queue' }, ...rest)
+      }
+      const rpcId = isTrackableSteer && typeof request?.requestId === 'string' && request.requestId !== '' ? request.requestId : undefined
       const track = rpcId === undefined ? undefined : stateOf(id)
       if (rpcId !== undefined) incMap(track.pendingSteerRpcs, rpcId)
       try {
@@ -720,7 +735,11 @@ export function install(rt) {
     }
     const wrappedUpdateQueue = origUpdateQueue === undefined ? undefined : async function (request, ...rest) {
       const id = request?.sessionId
-      const itemId = request?.action?.kind === 'steer' && typeof request?.itemId === 'string' && request.itemId !== '' && trackable(id) ? request.itemId : undefined
+      const isTrackableSteer = request?.action?.kind === 'steer' && trackable(id)
+      if (isTrackableSteer && isHiddenPeerTurn(id)) {
+        throw Object.assign(new Error('Cannot steer during a hidden delegation turn'), { code: 'session/steer-unavailable' })
+      }
+      const itemId = isTrackableSteer && typeof request?.itemId === 'string' && request.itemId !== '' ? request.itemId : undefined
       const track = itemId === undefined ? undefined : stateOf(id)
       if (itemId !== undefined) incMap(track.pendingSteerIds, itemId)
       try {

@@ -295,12 +295,14 @@ test('a platform that refuses markdown gets the same reply as plain text', async
   fake.replies['/v2/users/u1/messages'] = (params) => (params.msg_type === 2
     ? { result: { err_code: 40034090, message: 'markdown not allowed' } }
     : { result: { id: '930' } })
-  await handle.send({ key: 'u1', kind: 'direct' }, { text: '**加粗**与 `代码`' })
+  const text = '**加粗**与 `a**b**c`'
+  await handle.send({ key: 'u1', kind: 'direct' }, { text })
   const posts = fake.calls.filter(call => call.path === '/v2/users/u1/messages')
   assert.equal(posts.length, 2)
   assert.equal(posts[0].params.msg_type, 2)
+  assert.equal(posts[0].params.markdown.content, text)
   assert.equal(posts[1].params.msg_type, 0)
-  assert.equal(posts[1].params.content, '加粗与 代码')
+  assert.equal(posts[1].params.content, '加粗与 a**b**c')
 })
 
 test('a retried reply resends only the chunks QQ did not take', async (t) => {

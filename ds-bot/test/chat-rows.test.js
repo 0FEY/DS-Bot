@@ -315,7 +315,11 @@ test('MessageTools copy uses writeClipboard fallback and reports clipboard failu
           useState: (initial) => {
             if (toolsMode) {
               const idx = sIdx++
-              if (idx === 0) return [{ kind: 'more', node: { getBoundingClientRect: () => ({ left: 10, top: 100, bottom: 120, width: 28 }) } }, () => {}]
+              if (idx === 0) return [{ kind: 'more', node: {
+                ownerDocument: { body: {} },
+                closest: () => null,
+                getBoundingClientRect: () => ({ left: 10, top: 100, bottom: 120, width: 28 }),
+              } }, () => {}]
             }
             return [typeof initial === 'function' ? initial() : initial, () => {}]
           },
