@@ -1090,16 +1090,18 @@ describe('release milestone gate', () => {
       '-m', '## Follow-up fix\n> Do not change the wire format.\n#206 tracks the remaining work.',
     ])
 
-    // Commit 5: external revert (no local SHA) with Fixes #207 BEFORE a quoted word in trailing explanation.
-    writeFileSync(join(dir, 'file.txt'), 'ext-explain\n')
+    // Commit 5: unknown-SHA revert whose original subject contains inner quotes around a
+    // closing directive AND a trailing explanation must fail closed and NEVER leak #207.
+    writeFileSync(join(dir, 'file.txt'), 'ext-adversarial\n')
     g(['add', '.'])
     g([
       'commit',
-      '-m', 'Revert "Enable fast startup" (Fixes #207, crash on "Ready")',
+      '-m', 'Revert "docs: document the trailer "- Fixes #207:" syntax" (roll back confusing copy)',
       '-m', 'This reverts commit cafebabe1234567890cafebabe1234567890cafe.',
     ])
 
-    // Commit 6: revert of an older commit already on main (resolved via git show -s --format=%s).
+    // Commit 6: revert of an older commit already on main (verified via git show -s --format=%s)
+    // preserves author-written Fixes #208 even before a quoted word in the trailing explanation.
     writeFileSync(join(dir, 'file.txt'), 'revert-main\n')
     g(['add', '.'])
     g([
@@ -1113,8 +1115,8 @@ describe('release milestone gate', () => {
     const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: dir })
     assert.deepEqual(
       [...state.closingIssues].sort((a, b) => a - b),
-      [204, 207, 208],
-      'reverted inner-quoted Fixes (#201, #203, #205) and blockquote-bridged #206 must be excluded while valid #204, #207, #208 are preserved',
+      [204, 208],
+      'reverted inner-quoted Fixes (#201, #203, #205, #207) and blockquote-bridged #206 must be excluded while verified #204 and #208 are preserved',
     )
     assert.ok(state.revertedShas.has(fix201Sha.toLowerCase()))
     assert.ok(state.revertedShas.has(fix203Sha.toLowerCase()))

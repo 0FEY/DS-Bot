@@ -124,6 +124,19 @@ const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/iu
 const BLOCKQUOTE_LINE_RE = /^\s*>/u
 const STRIPPED_LINE_BOUNDARY = '\x1f'
 
+function readGitCommitSubject(refSha, cwd = process.cwd(), cache = null) {
+  if (!refSha || !/^[0-9a-f]{7,40}$/iu.test(refSha)) return ''
+  const key = refSha.toLowerCase()
+  if (cache?.has(key)) return cache.get(key)
+  const subjectRes = spawnSync('git', ['show', '-s', '--format=%s', key], {
+    cwd,
+    encoding: 'utf8',
+  })
+  const subject = subjectRes.status === 0 ? (subjectRes.stdout || '').trim() : ''
+  cache?.set(key, subject)
+  return subject
+}
+
 /**
  * Strip the leading quoted original-subject span from a Git-generated `Revert "..."` /
  * `Reapply "..."` subject line (including nested reverts, subjects containing unescaped
@@ -131,7 +144,7 @@ const STRIPPED_LINE_BOUNDARY = '\x1f'
  * explanations), while preserving any author-written text outside the quoted span
  * (e.g. a trailing `Fixes #N` explanation or commit body).
  */
-function stripRevertSubjectSpan(line, targetSubjects = [], repo = DEFAULT_REPO) {
+function stripRevertSubjectSpan(line, targetSubjects = []) {
   let cursor = line.replace(/^\s*(?:[-*]\s+)?/u, '')
   let openQuotes = 0
   while (true) {
@@ -142,7 +155,7 @@ function stripRevertSubjectSpan(line, targetSubjects = [], repo = DEFAULT_REPO) 
   }
   if (openQuotes === 0) return line
 
-  // 1. When we know the reverted commit's exact original subject from git history,
+  // 1. When we know the reverted commit's verified original subject from git history,
   // match and consume it literally so unescaped inner double quotes (e.g. `fix: handle
   // "Ready" label (Fixes #201)`) never truncate the quoted span early, even if the
   // author also wrote quotes in a trailing explanation.
@@ -166,37 +179,14 @@ function stripRevertSubjectSpan(line, targetSubjects = [], repo = DEFAULT_REPO) 
     }
   }
 
-  // 2. Fallback when the target commit subject is unavailable (e.g. PR titles/bodies
-  // inspected via the timeline API):
-  // - If the rightmost `"` ends a standard `Revert "..."` / `Revert "..." (#N)` line,
-  //   strip the whole line so inner quotes in the original subject never leak keywords.
-  // - Otherwise there is trailing author text after the closing quote; peel balanced
-  //   quoted phrases in that trailing explanation (e.g. `(Fixes #204, crash on "Ready")`)
-  //   from the right as long as the peeled span contains no closing directive, so valid
-  //   author-written `Fixes` before a trailing quote are preserved without leaking
-  //   reverted keywords from the original subject.
-  let closeQ = cursor.lastIndexOf('"')
-  if (closeQ === -1) return ''
-  if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(cursor.slice(closeQ + 1))) return ''
-  while (closeQ > 0) {
-    const openQ = cursor.lastIndexOf('"', closeQ - 1)
-    if (openQ <= 0) break
-    const earlierQ = cursor.lastIndexOf('"', openQ - 1)
-    if (earlierQ === -1) break
-    const beforeOpen = cursor[openQ - 1]
-    const afterEarlier = cursor[earlierQ + 1]
-    const insidePair = cursor.slice(openQ + 1, closeQ)
-    if (
-      /[\s([{:,-]/u.test(beforeOpen)
-      && /[\s)\]}:;,.-]/u.test(afterEarlier)
-      && extractClosingIssueNumbers(insidePair, repo).size === 0
-    ) {
-      closeQ = earlierQ
-      continue
-    }
-    break
-  }
-  const remainder = cursor.slice(closeQ + 1)
+  // 2. Fail-closed fallback when no verified target subject is available (e.g. PR titles
+  // without a known target SHA): consume through the rightmost `"` on the line so inner
+  // quotes inside the reverted subject can never be mistaken for the closing quote and
+  // leak a reverted `Fixes #N`. Author-written closing keywords in the body or after the
+  // last quote are still preserved.
+  const lastQuote = cursor.lastIndexOf('"')
+  if (lastQuote === -1) return ''
+  const remainder = cursor.slice(lastQuote + 1)
   if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return ''
   return remainder
 }
@@ -213,14 +203,14 @@ function stripRevertSubjectSpan(line, targetSubjects = [], repo = DEFAULT_REPO) 
  * deleted so surrounding lines (e.g. `## Follow-up fix` above a blockquote and `#123` below)
  * can never be joined across a removed line into a spurious closing directive.
  */
-function stripRevertBoilerplate(body, targetSubjects = [], repo = DEFAULT_REPO) {
+function stripRevertBoilerplate(body, targetSubjects = []) {
   return body
     .split(/\r?\n/u)
     .map((line) => {
       if (THIS_REVERTS_LINE_RE.test(line) || BLOCKQUOTE_LINE_RE.test(line)) {
         return STRIPPED_LINE_BOUNDARY
       }
-      const cleaned = stripRevertSubjectSpan(line, targetSubjects, repo)
+      const cleaned = stripRevertSubjectSpan(line, targetSubjects)
       return cleaned.trim() === '' ? STRIPPED_LINE_BOUNDARY : cleaned
     })
     .join('\n')
@@ -317,16 +307,6 @@ export function collectGitRangeState({
   }
 
   const externalSubjectCache = new Map()
-  const readGitSubject = (refSha) => {
-    if (externalSubjectCache.has(refSha)) return externalSubjectCache.get(refSha)
-    const subjectRes = spawnSync('git', ['show', '-s', '--format=%s', refSha], {
-      cwd,
-      encoding: 'utf8',
-    })
-    const subject = subjectRes.status === 0 ? (subjectRes.stdout || '').trim() : ''
-    externalSubjectCache.set(refSha, subject)
-    return subject
-  }
 
   const closingIssues = new Set()
   const revertedShas = new Set()
@@ -340,10 +320,10 @@ export function collectGitRangeState({
       const targetSubjects = []
       for (const refSha of c.revertedTargets) {
         const target = findCommit(refSha)
-        const subject = target?.subject || readGitSubject(refSha)
+        const subject = target?.subject || readGitCommitSubject(refSha, cwd, externalSubjectCache)
         if (subject) targetSubjects.push(subject)
       }
-      const text = stripRevertBoilerplate(c.body, targetSubjects, repo)
+      const text = stripRevertBoilerplate(c.body, targetSubjects)
       for (const num of extractClosingIssueNumbers(text, repo)) {
         closingIssues.add(num)
       }
@@ -843,7 +823,15 @@ async function isIssueFixedInDevViaTimeline({
       { token, allowedOrigin, fetchImpl },
     )
     if (!pr?.merged || !pr.merged_at) continue
-    const closedByBody = extractClosingIssueNumbers(stripRevertBoilerplate(`${pr.title || ''}\n${pr.body || ''}`, [], repo), repo)
+    const prText = `${pr.title || ''}\n${pr.body || ''}`
+    const targetSubjects = []
+    if (checkAncestry) {
+      for (const match of prText.matchAll(REVERT_COMMIT_RE)) {
+        const subject = readGitCommitSubject(match[1], cwd)
+        if (subject) targetSubjects.push(subject)
+      }
+    }
+    const closedByBody = extractClosingIssueNumbers(stripRevertBoilerplate(prText, targetSubjects), repo)
     if (!closedByBody.has(issueNumber)) continue
     if (checkAncestry) {
       // Must be merged into headRef (e.g. dev), NOT already present on baseRef (main), and NOT
