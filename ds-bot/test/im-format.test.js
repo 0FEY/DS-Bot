@@ -376,6 +376,15 @@ test('Telegram preserves the destination of a link labelled by bracketed code', 
   assert.equal(toPlain(input), text)
 })
 
+test('literal separator text stays intact next to a Markdown link', () => {
+  const destination = 'https://example.invalid/monthly'
+  const label = 'Section\x01Overview'
+  const input = `**${label}** [Report](${destination})`
+  const text = `${label} Report (${destination})`
+  assert.equal(toPlain(input), text)
+  assert.equal(chunkTelegram(input)[0].text, text)
+})
+
 test('Markdown becomes plain text', () => {
   assert.equal(toPlain('**bold** `code` [site](https://a.b)'), 'bold code site (https://a.b)')
   assert.equal(toPlain('```\nlet x = 1\n```'), 'let x = 1')

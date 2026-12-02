@@ -4,6 +4,9 @@
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+const LINK_MARKER = '\x01'
+const LINK_ESCAPE = LINK_MARKER.repeat(2)
+const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
 
 // Inline Markdown inside one line or block: `code`, **bold**, _italic_, ~~strike~~,
 // [label](url). Code spans are pulled out first so markers inside them stay literal.
@@ -18,21 +21,19 @@ function withCodeSpans(line, renderCode, renderInline) {
 
 // Keep link destinations out of the emphasis matches without changing their labels.
 function withLinkDestinations(line, render) {
-  let marker = '\x01link'
-  while (line.includes(marker)) marker += 'x'
   const destinations = []
   const keep = value => {
-    destinations.push(value)
-    return `${marker}${destinations.length - 1}\x01`
+    destinations.push(value.replaceAll(LINK_ESCAPE, LINK_MARKER))
+    return `${LINK_MARKER}${destinations.length - 1}${LINK_MARKER}`
   }
-  const rendered = render(keep)
-  return destinations.length === 0 ? rendered
-    : rendered.replace(new RegExp(`${marker}(\\d+)\\x01`, 'g'), (token, index) => destinations[Number(index)] ?? token)
+  // Double literal markers first so the restore pass can tell them from URL indices.
+  return render(line.replaceAll(LINK_MARKER, LINK_ESCAPE), keep)
+    .replace(LINK_RESTORE, (_token, index) => index === undefined ? LINK_MARKER : destinations[Number(index)])
 }
 
 function inlineHtml(line) {
   return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept =>
-    withLinkDestinations(kept, keep => escapeHtml(kept)
+    withLinkDestinations(kept, (marked, keep) => escapeHtml(marked)
       .replace(INLINE_LINK, (_all, label, escapedUrl) => `<a href="${keep(escapedUrl.replace(/"/g, '&quot;'))}">${label}</a>`)
       .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
       .replace(/__([^_]+)__/g, '<b>$1</b>')
@@ -73,7 +74,7 @@ function boldInlineHtml(line) {
 }
 
 function stripInlineFormatting(line) {
-  return withLinkDestinations(line, keep => line
+  return withLinkDestinations(line, (marked, keep) => marked
     .replace(INLINE_LINK, (_all, label, url) => (label === url ? keep(url) : `${label} (${keep(url)})`))
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
