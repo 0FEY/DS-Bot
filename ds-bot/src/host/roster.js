@@ -1617,10 +1617,11 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
+    agentPresetCatalog,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
-    agentPresetRows, agentPresetCatalog, agentPresetFits: presetFits, botPresetOf, presetProblem,
+    agentPresetRows, agentPresetFits: presetFits, botPresetOf, presetProblem,
     saveSection, reorderSections, deleteSection,
     roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
