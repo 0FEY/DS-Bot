@@ -58,6 +58,34 @@ const toolSignature = tools => (tools ?? []).map(tool => tool.name).sort().join(
 // A local CLI may have already performed actions before its request fails.
 const LOCAL_RETRY_POLICY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'local-agent')
 const APPROVE_TOOL = 'approve_agent_action'
+// Interactive user-card tools wait on human input; if a CLI's loopback MCP
+// transport reconnects and retries the exact same call before the card is
+// answered (even while the old SSE is still half-open), coalesce onto the
+// already-pending card instead of emitting a duplicate card (#2279).
+const DEDUP_OPEN_TOOLS = new Set(['ask_user'])
+
+function stableCallArgs(value) {
+  const canonical = (node, seen) => {
+    if (node === null || typeof node !== 'object') return node
+    if (seen.has(node)) throw new Error('circular')
+    seen.add(node)
+    try {
+      if (Array.isArray(node)) return node.map(item => canonical(item, seen))
+      const out = {}
+      for (const key of Object.keys(node).sort()) {
+        if (node[key] !== undefined) out[key] = canonical(node[key], seen)
+      }
+      return out
+    } finally {
+      seen.delete(node)
+    }
+  }
+  try {
+    return JSON.stringify(canonical(value ?? {}, new Set()))
+  } catch {
+    return undefined
+  }
+}
 // A CLI that answers its compaction command first and condenses after (Devin) says
 // that it started within this long, or it is taken to have condensed without a word.
 const COMPACT_START_MS = 15_000
@@ -1096,9 +1124,36 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.servedToolSig = sig
     live.notifiedToolSig = undefined
     const mcp = new LoopbackMcp(() => live.tools(), ({ name, arguments: args, callId }) => {
+      const argsKey = stableCallArgs(args)
+      if (argsKey !== undefined) {
+        for (const entry of live.pending.values()) {
+          if (entry.name !== name || entry.argsKey !== argsKey) continue
+          if (entry.detached !== true && !DEDUP_OPEN_TOOLS.has(name)) continue
+          return new Promise((resolve) => {
+            entry.waiters.set(callId, resolve)
+            entry.detached = false
+            entry.mcpCallId = callId
+          })
+        }
+      }
       const dshCallId = `dsbot-${callId}`
       return new Promise((resolve) => {
-        live.pending.set(dshCallId, { name, mcpCallId: callId, resolve })
+        const waiters = new Map([[callId, resolve]])
+        let resolved = false
+        live.pending.set(dshCallId, {
+          name,
+          argsKey,
+          mcpCallId: callId,
+          waiters,
+          detached: false,
+          resolve: (result) => {
+            if (resolved) return
+            resolved = true
+            const pendingWaiters = [...waiters.values()]
+            waiters.clear()
+            for (const waiter of pendingWaiters) waiter(result)
+          },
+        })
         live.push({ type: 'call', name, args, dshCallId })
       })
     }, {
@@ -1110,6 +1165,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       },
       onStreamsEmpty: () => {
         live.notifiedToolSig = undefined
+      },
+      onCallClosed: (closedCallId) => {
+        for (const entry of live.pending.values()) {
+          if (!entry.waiters?.delete(closedCallId)) continue
+          if (entry.waiters.size === 0) entry.detached = true
+          break
+        }
       },
     })
     await mcp.listen()
