@@ -1695,6 +1695,31 @@ test('waitingLines preserves strict FIFO across nextStep, nextTurn, images, and 
   assert.equal(inboxOf(room.id).nextTurn.length, 2)
 })
 
+test('a queued API message waits for its own group turn', async (t) => {
+  const { call, ctx, emit, userMessage, relay, inboxOf, answer, stop, sent } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+
+  await emit(room.id, userMessage('Start'))
+  const running = relay(room.id, 'current-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+
+  await ctx.sessionController.prompt({
+    requestId: 'api:fixture:run_later',
+    sessionId: room.id,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'Separate API request' }],
+  })
+  await answer(first.sessionId, first.message.source.exchangeId, 'chief done', 1)
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  assert.doesNotMatch(second.message.content[0].text, /Separate API request/)
+  await answer(second.sessionId, second.message.source.exchangeId, 'writer done', 2)
+  await running
+  assert.deepEqual(inboxOf(room.id).nextTurn.map(message => message.source.rpcId), ['api:fixture:run_later'])
+})
+
 test('removing or deleting a speaking member immediately resolves its round waiter, cleans cards, and lets the round continue', async (t) => {
   for (const action of ['remove', 'delete']) {
     const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()

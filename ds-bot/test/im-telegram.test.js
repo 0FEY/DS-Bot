@@ -303,6 +303,22 @@ test('a chunk Telegram cannot parse goes again as plain text', async () => {
   } finally { await api.close() }
 })
 
+test('Telegram keeps file link destinations in HTML and in the plain-text retry', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  api.replies.sendMessage = ({ parse_mode }) => parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: { message_id: 7 } }
+  const url = 'https://example.invalid/project/__init__.py'
+  await handle.send({ key: '5' }, { text: '*Open* [**module**](' + url + ')' })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(({ params }) => [params.parse_mode, params.text]), [
+    ['HTML', '<i>Open</i> <a href="' + url + '"><b>module</b></a>'],
+    [undefined, 'Open module (' + url + ')'],
+  ])
+})
+
 test('429 is honored with retry_after and 409 becomes a status error', async () => {
   const api = await fakeApi()
   try {
