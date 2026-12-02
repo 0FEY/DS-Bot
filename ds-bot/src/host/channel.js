@@ -12,6 +12,8 @@ import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
+import { listClassicSubagents, readClassicTrace } from './classic-session.js'
+import { windowError } from './session-follow.js'
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const STAGED_MS = 30 * 60_000
@@ -732,7 +734,7 @@ export function install(rt) {
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         rt.refreshCoordDb?.()
-        if (!READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
+        if (!READS.has(endpoint) && endpoint !== 'session-trace' && endpoint !== 'session-subagents') return fail(readOnly, 'bot/read-only')
       }
       switch (endpoint) {
         case 'state': {
@@ -838,6 +840,22 @@ export function install(rt) {
         case 'earlier':
           await rt.load()
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-trace':
+        case 'session-subagents': {
+          const deadline = AbortSignal.timeout(30_000)
+          const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+          try {
+            return ok(await (endpoint === 'session-trace'
+              ? readClassicTrace(rt, body, readSignal)
+              : listClassicSubagents(rt, body.sessionId, readSignal)))
+          } catch (error) {
+            if (readSignal.aborted) return fail('The Classic session read was cancelled or timed out', 'bot/unavailable')
+            if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+              return fail('The Classic session journal could not be read', 'bot/unavailable')
+            }
+            throw windowError(error)
+          }
+        }
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
@@ -1953,8 +1971,11 @@ export function install(rt) {
         try { body = await request.json() } catch { body = {} }
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
-        const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, { requestOrigin })
-        return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
+        const endpoint = String(body?.endpoint ?? '')
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const headers = { 'content-type': 'application/json' }
+        if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
+        return new Response(JSON.stringify(result), { status: 200, headers })
       },
     })
     return () => {

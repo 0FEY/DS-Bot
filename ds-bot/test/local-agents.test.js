@@ -4482,7 +4482,11 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
 
 test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls back when --add-dir is unsupported', async (t) => {
   const base = mkdtempSync(join(tmpdir(), 'dsb-claude-adddir-'))
-  t.after(() => { rmSync(base, { recursive: true, force: true }) })
+  const engines = []
+  t.after(async () => {
+    await Promise.allSettled(engines.map(e => e.close()))
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
   const mainDir = join(base, 'main')
   const projA = join(base, 'proj-a')
   const projB = join(base, 'proj-b')
@@ -4511,7 +4515,7 @@ process.stdin.on('data', () => {
     command: process.execPath,
     args: [echoArgsScript],
   }, { findExecutable: path => path })
-  t.after(() => engine.close())
+  engines.push(engine)
 
   const session = await engine.open('s-add', {
     cwd: mainDir,
@@ -4541,7 +4545,7 @@ process.stdin.on('data', () => {
     args: [echoArgsScript],
     env: { REJECT_ADD_DIR: '1' },
   }, { findExecutable: path => path })
-  t.after(() => oldEngine.close())
+  engines.push(oldEngine)
 
   const rejectedSession = await oldEngine.open('s-old', { cwd: mainDir, extraDirs: [projA] })
   let exitEvent

@@ -265,7 +265,7 @@ test('REST avatar mutations return validation errors as 400 and retain internal 
     const internal = await request(mutation, { image })
     assert.equal(internal.status, 500)
     assert.equal(internal.data.error.code, 'api/internal-error')
-    assert.equal(internal.data.error.message, 'Internal fixture failure')
+    assert.equal(internal.data.error.message, 'Internal server error')
     mock.mock.restore()
   }
 })
