@@ -43,6 +43,9 @@ function OptionKeyGuard() {
 /** The host's list, or none while it has not answered yet. */
 export const inboxItems = roster => (Array.isArray(roster?.inbox?.items) ? roster.inbox.items : NONE)
 
+const secretRequestOf = (roster, item) => (roster.secretRequests?.[item.botId] ?? NONE).find(request => request.id === item.ref)
+const isInboxOnlySecret = (roster, item) => item.kind === 'secret' && secretRequestOf(roster, item)?.roomId !== undefined
+
 // An item stops the chat it was asked in until the user answers; one from a background
 // task, a proposal or something to fix does not stop the chat itself.
 const blocks = item => item.group === 'decide' && item.taskId === undefined
@@ -53,7 +56,11 @@ const blocks = item => item.group === 'decide' && item.taskId === undefined
  * first that does not; the host's order puts the longest wait first.
  */
 export function waitsOf(roster, { botId, roomId }) {
-  const items = inboxItems(roster).filter(item => (roomId !== undefined ? item.roomId === roomId : item.roomId === undefined && item.botId === botId))
+  const items = inboxItems(roster).filter(item => {
+    if (roomId !== undefined) return item.roomId === roomId
+    if (item.roomId !== undefined || item.botId !== botId) return false
+    return !isInboxOnlySecret(roster, item)
+  })
   return { blocking: items.find(blocks), deferred: items.find(item => !blocks(item)), any: items.length > 0 }
 }
 
@@ -97,7 +104,7 @@ function hasOwnAction(item, bot, roster, hooks) {
     case 'computer': return Boolean(bot && hooks.asks[item.ref])
     case 'question': return Boolean(roster.questions?.[item.sessionId])
     case 'view': return Boolean(roster.views?.[item.sessionId])
-    case 'secret': return Boolean(bot && (roster.secretRequests?.[item.botId] ?? []).some(entry => entry.id === item.ref))
+    case 'secret': return Boolean(bot && secretRequestOf(roster, item))
     case 'connector': return Boolean(bot && (roster.connectorRequests?.[item.botId] ?? []).some(entry => entry.id === item.ref))
     case 'mail': return Boolean(bot && (roster.mailRequests?.[item.botId] ?? []).some(entry => entry.id === item.ref))
     case 'handoff': return Boolean(bot && (item.surface === 'computer' ? hooks.computerHolds[item.botId] : hooks.browserHolds[item.botId]))
@@ -191,7 +198,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return view ? h(PendingView, { sessionId: item.sessionId, view, actions, inline: true }) : compact('Open in chat', open)
     }
     case 'secret': {
-      const request = (roster.secretRequests?.[item.botId] ?? []).find(entry => entry.id === item.ref)
+      const request = secretRequestOf(roster, item)
       return request && bot ? h(SecretCard, { sessionId: request.sessionId ?? currentPart(bot), bot, request, roster, actions, inline: true }) : compact('Open in chat', open)
     }
     case 'connector': {
@@ -234,7 +241,7 @@ function TriageCard({ item, gone, roster, actions, hooks, itemRef }) {
   const room = item.roomId === undefined ? undefined : roster.roomsById?.[item.roomId]
   const who = [bot?.name, room?.name].filter(Boolean).join(' · ')
   const summary = inboxSummary(item, t, id => roster.byId?.[id]?.name)
-  const showOpenLink = !gone && hasOwnAction(item, bot, roster, hooks)
+  const showOpenLink = !gone && !isInboxOnlySecret(roster, item) && hasOwnAction(item, bot, roster, hooks)
   return h('article', {
     ref: itemRef,
     tabIndex: gone ? undefined : -1,
