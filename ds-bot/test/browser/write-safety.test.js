@@ -41,6 +41,9 @@ function pageHtml() {
       <form method="post" action="/submit" target="_blank">
         <button type="submit">Publish blank</button>
       </form>
+      <form method="post" action="/redirect-submit">
+        <button type="submit">Publish redirected</button>
+      </form>
       <form method="post" action="/truncate" target="_blank">
         <button type="submit">Publish broken blank</button>
       </form>
@@ -49,7 +52,7 @@ function pageHtml() {
 }
 
 async function fixtureServer() {
-  const counters = { submit: 0, filter: 0, hang: 0, truncate: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
+  const counters = { submit: 0, filter: 0, hang: 0, truncate: 0, redirect: 0, confirm: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
   const uploads = []
   const sockets = new Set()
   const server = createServer((request, response) => {
@@ -80,6 +83,16 @@ async function fixtureServer() {
       counters.submit += 1
       request.resume()
       request.on('end', () => html('Submitted', '<p>Saved</p>'))
+    } else if (path === '/redirect-submit' && request.method === 'POST') {
+      counters.redirect += 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(302, { location: '/confirm-slow' })
+        response.end()
+      })
+    } else if (path === '/confirm-slow') {
+      counters.confirm += 1
+      request.resume()
     } else if (path === '/unlabeled' && request.method === 'POST') {
       counters.unlabeled += 1
       request.resume()
@@ -673,6 +686,17 @@ test('a hanging popup left behind does not poison later writes from the same tab
   assert.match(publish, /Saved/)
   assert.equal(actions.length, 2)
   await waitFor(() => fixture.counters.submit === 1)
+})
+
+test('a POST redirected to a slow confirmation does not return the old form as normal', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const gate = () => {}
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish redirected')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.redirect, 1)
+  assert.equal(fixture.counters.confirm, 1)
 })
 
 test('a fast target=_blank POST form completes with a normal snapshot', { timeout: 15_000 }, async (t) => {

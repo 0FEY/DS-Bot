@@ -646,7 +646,8 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         } catch {
           return
         }
-        if (requestOrigin !== action.origin || ['GET', 'HEAD'].includes(request.method().toUpperCase())) return
+        if (requestOrigin !== action.origin) return
+        if (!navigation && ['GET', 'HEAD'].includes(request.method().toUpperCase())) return
         let resolve
         let reject
         const settled = new Promise((res, rej) => {
