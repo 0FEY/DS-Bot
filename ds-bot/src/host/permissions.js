@@ -295,10 +295,10 @@ export function install(rt) {
     if (!approval || !rt.state) return
     const sessionId = agent.session?.id ?? agent.id
     let owner
-    let current = agent
+    let id = sessionId
+    let header = agent.session?.header
     const seen = new Set()
-    while (current && seen.size < 16) {
-      const id = current.session?.id ?? current.id
+    while (id !== undefined && seen.size < 16) {
       if (seen.has(id)) break
       seen.add(id)
       const group = rt.groupOwners.get(id)
@@ -308,8 +308,12 @@ export function install(rt) {
         owner = { id, bot, room: rt.roomOf(group?.roomId ?? task?.roomId) }
         break
       }
-      const parent = current.session?.header?.parentSession
-      current = parent && current.session.header.origin === 'subagent' ? await rt.resolveAgent(parent).catch(() => undefined) : undefined
+      const parent = header?.parentSession
+      if (!parent || header?.origin !== 'subagent') break
+      id = parent
+      header = rt.readSessionHeader !== undefined
+        ? await rt.readSessionHeader(parent).catch(() => undefined)
+        : (await rt.resolveAgent(parent).catch(() => undefined))?.session?.header
     }
     if (!owner) return
     const wanted = owner.room?.permission ?? owner.bot.permission
