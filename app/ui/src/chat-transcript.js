@@ -397,6 +397,7 @@ export const Transcript = memo(function Transcript({
   isRoom,
   isAgent,
   isClassic,
+  classicData,
   name,
   readOnly,
   pending,
@@ -520,8 +521,12 @@ export const Transcript = memo(function Transcript({
     readOnly,
     readOnlyUpdatedAt: readOnly ? viewedUpdatedAt : undefined,
     onUserMessage: viewingSubagent ? undefined : onSessionUser,
+    onClassicStats: viewingSubagent ? undefined : classicData?.onStats,
     keep,
   })
+  useEffect(() => {
+    if (!viewingSubagent) classicData?.setCursor(dmChat.log.cursor)
+  }, [classicData, viewingSubagent, dmChat.log.cursor])
 
   const dmWriting = !isRoom && dmChat.log.writing !== null
   useEffect(() => {

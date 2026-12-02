@@ -290,16 +290,50 @@ test('the presets endpoint lists what the profile serves, broken ones included',
   t.after(host.stop)
   const answer = await host.call('presets')
   assert.equal(answer.ok, true, JSON.stringify(answer))
-  assert.deepEqual(answer.value, { presets: [
+  assert.deepEqual(answer.value.presets, [
     { id: 'standard', name: 'Standard', description: 'Everyday work' },
     { id: 'ptc', name: 'PTC', broken: 'failed to start: missing service' },
-  ] })
+  ])
+})
+
+test('the picker gets the DS Bot default and its real fallback without changing saved picks', async (t) => {
+  const presets = [...ROSTER.map(row => ({ ...row })), { id: 'ops-ptc', name: 'OPS (PTC)' }]
+  const host = start({ presets })
+  t.after(host.stop)
+  host.presetService.defaultId = 'ops-ptc'
+  await host.call('state')
+
+  const defaultChoice = async () => (await host.call('presets')).value.dsBotDefault
+  assert.deepEqual(await defaultChoice(), {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'standard', name: 'Standard', usable: true },
+  })
+  const regular = (await host.call('create-bot', { name: 'Regular Writer' })).value
+  assert.equal(host.headers.get(regular.id), 'standard')
+  const explicit = (await host.call('create-bot', { name: 'Explicit Writer', agentPreset: 'research' })).value
+  assert.equal(host.headers.get(explicit.id), 'research')
+
+  presets[0].broken = 'failed to start: missing service'
+  assert.deepEqual(await defaultChoice(), {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'ops-ptc', name: 'OPS (PTC)', usable: true },
+    fallbackReason: 'failed to start: missing service',
+  })
+  const fallback = (await host.call('create-bot', { name: 'Fallback Writer' })).value
+  assert.equal(host.headers.get(fallback.id), 'ops-ptc')
+  const bots = (await host.call('state')).value.bots
+  assert.equal(bots.find(bot => bot.id === regular.id).agentPreset, undefined)
+  assert.equal(bots.find(bot => bot.id === fallback.id).agentPreset, undefined)
+  assert.equal(bots.find(bot => bot.id === explicit.id).agentPreset, 'research')
+  assert.equal(host.headers.get(explicit.id), 'research')
 })
 
 test('a profile without an agent-preset roster lists none and still makes Bots', async (t) => {
   const host = start({ presets: null })
   t.after(host.stop)
-  assert.deepEqual((await host.call('presets')).value, { presets: [] })
+  const { presets, dsBotDefault } = (await host.call('presets')).value
+  assert.deepEqual(presets, [])
+  assert.equal(dsBotDefault.effective, null)
   // The baseline DSH has nothing to check or name, so a Bot is made as before.
   const writer = (await host.call('create-bot', { name: 'Writer' })).value
   assert.equal(writer.agentPreset, undefined)
@@ -328,6 +362,10 @@ test('with no usable standard, a default that replaces the Bot prompt is refused
   host.complete.add('research')
   host.presetService.defaultId = 'research'
   await host.call('state')
+  const { dsBotDefault } = (await host.call('presets')).value
+  assert.equal(dsBotDefault.effective.id, 'research')
+  assert.equal(dsBotDefault.effective.usable, false)
+  assert.match(dsBotDefault.effective.problem, /default agent preset "research" cannot be used for a Bot/)
   const created = host.created.length
   const refused = await host.call('create-bot', { name: 'Writer' })
   assert.equal(refused.ok, false, JSON.stringify(refused))
@@ -441,6 +479,9 @@ test('an incompatible standard falls back for creation and clearing a saved pick
   host.complete.add('standard')
   host.presetService.defaultId = 'research'
   await host.call('state')
+  const { dsBotDefault } = (await host.call('presets')).value
+  assert.equal(dsBotDefault.effective.id, 'research')
+  assert.match(dsBotDefault.fallbackReason, /replaces/)
   const answer = await host.call('create-bot', { name: 'Default Writer' })
   assert.equal(answer.ok, true, JSON.stringify(answer))
   assert.equal(host.headers.get(answer.value.id), 'research')

@@ -191,6 +191,7 @@ export function install(rt) {
     const id = value.trim()
     return id === '' ? null : id
   }
+  const standardPreset = { id: 'standard', name: 'Standard' }
   async function agentPresetRows({ fit = false } = {}) {
     const presets = ctx.get?.('agentPresets')
     if (presets === undefined) return []
@@ -202,10 +203,12 @@ export function install(rt) {
         ...(typeof row.description === 'string' && row.description !== '' ? { description: row.description } : {}),
         ...(row.broken === undefined ? {} : { broken: String(row.broken) }),
       }))
-    if (!fit) return rows
+    return fit ? fitPresetRows(rows, presetFits) : rows
+  }
+  function fitPresetRows(rows, check) {
     return Promise.all(rows.map(async (row) => {
       if (row.broken !== undefined) return row
-      const checked = await presetFits(row.id)
+      const checked = await check(row.id)
       return checked.fits ? row : { ...row, broken: checked.reason }
     }))
   }
@@ -239,7 +242,7 @@ export function install(rt) {
       }
     }
   }
-  async function presetUsability(id, rows) {
+  async function presetUsability(id, rows, check = presetFits) {
     const row = rows.find(entry => entry.id === id)
     if (row === undefined) return {
       id, usable: false, missing: true,
@@ -251,7 +254,7 @@ export function install(rt) {
       reason: row.broken,
       problem: `The agent preset "${id}" cannot run: ${row.broken}. Pick another preset in the Bot's settings.`,
     }
-    const fit = await presetFits(id)
+    const fit = await check(id)
     return fit.fits
       ? { id, usable: true, unverified: fit.unverified === true }
       : {
@@ -280,6 +283,77 @@ export function install(rt) {
     return new Set(rows.map(row => row.id).filter(id => /(?:^|[-_])ptc(?:[-_]|$)/i.test(id)))
   }
 
+  async function resolveDefaultPreset(rows, check) {
+    const usabilityChecks = new Map()
+    const checkUsable = (id) => {
+      if (!usabilityChecks.has(id)) usabilityChecks.set(id, presetUsability(id, rows, check))
+      return usabilityChecks.get(id)
+    }
+
+    const standard = await checkUsable(standardPreset.id)
+    if (standard.usable === true) return { effective: { id: standard.id, usable: true } }
+    const fallbackReason = standard.missing === true
+      ? 'Standard is not available in this DeepSeek Harness'
+      : standard.reason
+
+    const defaultId = ctx.get?.('agentPresets')?.defaultId
+    const registryDefault = typeof defaultId === 'string' && defaultId !== '' ? await checkUsable(defaultId) : undefined
+    if (registryDefault?.usable === true && registryDefault.unverified !== true) {
+      return { effective: { id: registryDefault.id, usable: true }, fallbackReason }
+    }
+
+    if (typeof defaultId !== 'string' || defaultId === '') return { fallbackReason }
+
+    // A missing or broken default cannot be left to DSH: it would resolve the same
+    // bad id again. In that failure mode a registered row is better than nothing even
+    // when an old DSH cannot run the compatibility probe.
+    const unverifiedCanFallback = registryDefault?.missing === true || registryDefault?.broken === true
+    const usable = []
+    for (const row of rows) {
+      const candidate = await checkUsable(row.id)
+      if (candidate.usable === true && (candidate.unverified !== true || unverifiedCanFallback)) usable.push(candidate)
+    }
+    if (usable.length > 0) {
+      const ptc = await ptcPresetIds(rows)
+      const fallback = usable.find(candidate => !ptc.has(candidate.id)) ?? usable[0]
+      return { effective: { id: fallback.id, usable: true }, fallbackReason }
+    }
+    if (registryDefault !== undefined && registryDefault.missing !== true && registryDefault.broken !== true && registryDefault.unverified !== true) {
+      return {
+        effective: {
+          ...registryDefault,
+          problem: `The default agent preset "${registryDefault.id}" cannot be used for a Bot: ${registryDefault.reason}. Choose a preset for the Bot in its settings.`,
+        },
+        fallbackReason,
+      }
+    }
+    return { fallbackReason }
+  }
+
+  async function agentPresetCatalog() {
+    const rows = await agentPresetRows()
+    const probes = new Map()
+    const check = (id) => {
+      if (!probes.has(id)) probes.set(id, presetFits(id))
+      return probes.get(id)
+    }
+    const [presets, { effective, fallbackReason }] = await Promise.all([
+      fitPresetRows(rows, check),
+      resolveDefaultPreset(rows, check),
+    ])
+    return {
+      presets,
+      dsBotDefault: {
+        ...standardPreset,
+        effective: effective === undefined ? null : {
+          ...effective,
+          name: rows.find(row => row.id === effective.id)?.name ?? (effective.id === standardPreset.id ? standardPreset.name : effective.id),
+        },
+        ...(fallbackReason === undefined ? {} : { fallbackReason }),
+      },
+    }
+  }
+
   const PRESET_FALLBACK_WARNING_LIMIT = 200
   const warnedPresetFallbacks = new Map()
   function notePresetFallback(configured, fallback) {
@@ -303,56 +377,23 @@ export function install(rt) {
   // fail-safe resolution.
   async function effectivePreset(wanted) {
     const rows = await agentPresetRows()
-    const checks = new Map()
+    const probes = new Map()
     const check = (id) => {
-      if (!checks.has(id)) checks.set(id, presetUsability(id, rows))
-      return checks.get(id)
+      if (!probes.has(id)) probes.set(id, presetFits(id))
+      return probes.get(id)
     }
-    const configured = typeof wanted === 'string' && wanted !== '' ? await check(wanted) : undefined
+    const configured = typeof wanted === 'string' && wanted !== '' ? await presetUsability(wanted, rows, check) : undefined
     if (configured?.usable === true) {
       warnedPresetFallbacks.delete(configured.id)
       return { id: configured.id, usable: true }
     }
 
-    const standard = await check('standard')
-    if (standard.usable === true) {
-      notePresetFallback(configured, standard.id)
-      return { id: standard.id, usable: true }
+    const { effective } = await resolveDefaultPreset(rows, check)
+    if (effective?.usable === true) {
+      notePresetFallback(configured, effective.id)
+      return effective
     }
-
-    const defaultId = ctx.get?.('agentPresets')?.defaultId
-    const registryDefault = typeof defaultId === 'string' && defaultId !== '' ? await check(defaultId) : undefined
-    if (registryDefault?.usable === true && registryDefault.unverified !== true) {
-      notePresetFallback(configured, registryDefault.id)
-      return { id: registryDefault.id, usable: true }
-    }
-
-    if (typeof defaultId !== 'string' || defaultId === '') {
-      notePresetFallback(configured, undefined)
-      return undefined
-    }
-
-    // A missing or broken default cannot be left to DSH: it would resolve the same
-    // bad id again. In that failure mode a registered row is better than nothing even
-    // when an old DSH cannot run the compatibility probe.
-    const unverifiedCanFallback = registryDefault?.missing === true || registryDefault?.broken === true
-    const usable = []
-    for (const row of rows) {
-      const candidate = await check(row.id)
-      if (candidate.usable === true && (candidate.unverified !== true || unverifiedCanFallback)) usable.push(candidate)
-    }
-    if (usable.length > 0) {
-      const ptc = await ptcPresetIds(rows)
-      const fallback = usable.find(candidate => !ptc.has(candidate.id)) ?? usable[0]
-      notePresetFallback(configured, fallback.id)
-      return { id: fallback.id, usable: true }
-    }
-    if (registryDefault !== undefined && registryDefault.missing !== true && registryDefault.broken !== true && registryDefault.unverified !== true) {
-      return {
-        ...registryDefault,
-        problem: `The default agent preset "${registryDefault.id}" cannot be used for a Bot: ${registryDefault.reason}. Choose a preset for the Bot in its settings.`,
-      }
-    }
+    if (effective !== undefined) return effective
     notePresetFallback(configured, undefined)
     return undefined
   }
@@ -1697,6 +1738,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
+    agentPresetCatalog,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
