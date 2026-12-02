@@ -119,7 +119,7 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
 }
 
 const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
-const REVERT_SUBJECT_LINE_RE = /^(?:Revert|Reapply) "[^\r\n]*"(?:\s*\(#\d+\))?[^\S\r\n]*$/u
+const REVERT_SUBJECT_LINE_RE = /^\s*(?:[-*]\s+)?(?:Revert|Reapply) "[^\r\n]*"(?:\s*\(#\d+\))?[^\S\r\n]*$/u
 const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/iu
 
 /**
@@ -215,7 +215,6 @@ export function collectGitRangeState({
       sha,
       body,
       revertedTargets,
-      isRevert: revertedTargets.length > 0,
       active: true,
     }
     commits.push(entry)
@@ -734,7 +733,7 @@ async function isIssueFixedInDevViaTimeline({
       { token, allowedOrigin, fetchImpl },
     )
     if (!pr?.merged || !pr.merged_at) continue
-    const closedByBody = extractClosingIssueNumbers(`${pr.title || ''}\n${pr.body || ''}`, repo)
+    const closedByBody = extractClosingIssueNumbers(stripRevertBoilerplate(`${pr.title || ''}\n${pr.body || ''}`), repo)
     if (!closedByBody.has(issueNumber)) continue
     if (checkAncestry) {
       // Must be merged into headRef (e.g. dev), NOT already present on baseRef (main), and NOT

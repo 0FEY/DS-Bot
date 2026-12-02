@@ -713,7 +713,8 @@ describe('release milestone gate', () => {
     writeFileSync(join(dir, 'feature.txt'), '')
     g(['add', '.'])
     g(['commit', '-m', 'Revert "Merge pull request #2555 from acme/feat-2432"', '-m', `This reverts commit ${pr2555Sha}.`])
-    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+    const revert2555Sha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', revert2555Sha])
 
     assert.deepEqual([...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })], [])
 
@@ -738,10 +739,16 @@ describe('release milestone gate', () => {
         return
       }
       if (url.pathname === '/repos/acme/rev/issues/2432/timeline') {
-        const refs = [{
-          event: 'cross-referenced',
-          source: { issue: { number: 2555, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
-        }]
+        const refs = [
+          {
+            event: 'cross-referenced',
+            source: { issue: { number: 2555, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+          },
+          {
+            event: 'cross-referenced',
+            source: { issue: { number: 2557, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+          },
+        ]
         if (replacementPr) {
           refs.push({
             event: 'cross-referenced',
@@ -757,9 +764,21 @@ describe('release milestone gate', () => {
           merged: true,
           merged_at: '2026-11-29T00:00:00Z',
           base: { ref: 'dev' },
-          title: 'feat: tracking item',
+          title: 'feat: tracking item (Fixes #2432)',
           body: 'Fixes #2432',
           merge_commit_sha: pr2555Sha,
+        }))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/pulls/2557') {
+        res.end(JSON.stringify({
+          number: 2557,
+          merged: true,
+          merged_at: '2026-11-29T01:00:00Z',
+          base: { ref: 'dev' },
+          title: 'Revert "feat: tracking item (Fixes #2432)"',
+          body: `Reverts acme/rev#2555\n\n* Revert "feat: tracking item (Fixes #2432)"\n\nThis reverts commit ${pr2555Sha}.`,
+          merge_commit_sha: revert2555Sha,
         }))
         return
       }
@@ -892,12 +911,15 @@ describe('release milestone gate', () => {
     writeFileSync(join(dir, 'reapply.txt'), 'c\n')
     g(['add', '.'])
     g(['commit', '-m', 'Reapply "fix: shipped earlier (Fixes #248)"', '-m', 'This reverts commit deadbeef1234.'])
+    writeFileSync(join(dir, 'bullet.txt'), 'd\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: rollback multi-commit revert (#503)', '-m', '* Revert "fix: bullet target (Fixes #249)"\n- fix lint'])
     g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
 
     assert.deepEqual(
       [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
       [244],
-      'squash revert PRs, merge-commit revert PRs, and external Reapply commits must not leak quoted Fixes',
+      'squash revert PRs, merge-commit revert PRs, bulleted revert summaries, and external Reapply commits must not leak quoted Fixes',
     )
   })
 
