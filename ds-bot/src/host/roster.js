@@ -850,8 +850,21 @@ export function install(rt) {
   }
 
   function pendingChatModel(sessionId) {
+    const group = rt.groupOwners?.get(sessionId)
+    if (group !== undefined) return liveBot(group.botId)?.groupModelPending?.[sessionId]
     const pending = liveBot(rt.chatOwners?.get(sessionId))?.chatModelPending
     return pending?.sessionId === sessionId ? pending : undefined
+  }
+
+  function modelBeforePick(bot, sessionId) {
+    const recorded = state.sessionModelSelections?.[sessionId]
+    const route = recorded?.resolved ?? recorded
+    return {
+      sessionId,
+      previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
+      previousEffort: route?.reasoningEffort ?? bot.appliedEffort,
+      turn: rt.live?.get(sessionId)?.turn,
+    }
   }
 
   function deferredTaskModel(sessionId, bot = liveBot(rt.taskOwners?.get(sessionId)?.botId)) {
@@ -1005,7 +1018,7 @@ export function install(rt) {
     if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
     if (patch.instructions !== undefined) bot.instructions = String(patch.instructions).trim()
     let modelChanged = false
-    let canceledChatModel = false
+    const skipSessions = new Set()
     if (patch.color !== undefined) {
       if (patch.color === null) delete bot.color
       else if (isColor(currentColor(patch.color))) bot.color = currentColor(patch.color)
@@ -1023,19 +1036,23 @@ export function install(rt) {
           throw Object.assign(new Error('Recover the missing part before choosing a model.'), { code: 'bot/stale' })
         }
         const pending = pendingChatModel(chatSessionId)
-        canceledChatModel = pending !== undefined && modelRef === pending.previousRef
-        if (canceledChatModel) delete bot.chatModelPending
-        else {
+        if (pending !== undefined && modelRef === pending.previousRef) {
+          delete bot.chatModelPending
+          skipSessions.add(chatSessionId)
+        } else {
           if (modelRef === bot.model) return bot
-          const recorded = state.sessionModelSelections?.[chatSessionId]
-          const route = recorded?.resolved ?? recorded
-          bot.chatModelPending = pending ?? {
-            sessionId: chatSessionId,
-            previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
-            previousEffort: route?.reasoningEffort ?? bot.appliedEffort,
-            turn: rt.live?.get(chatSessionId)?.turn,
-          }
+          bot.chatModelPending = pending ?? modelBeforePick(bot, chatSessionId)
         }
+        const groups = new Map()
+        for (const sessionId of rt.groupSessionsOf(id)) {
+          const held = pendingChatModel(sessionId) ?? modelBeforePick(bot, sessionId)
+          if (modelRef === held.previousRef) skipSessions.add(sessionId)
+          else groups.set(sessionId, held)
+        }
+        if (groups.size === 0) delete bot.groupModelPending
+        else bot.groupModelPending = Object.fromEntries(groups)
+      } else {
+        delete bot.groupModelPending
       }
       for (const task of activeTasksOf(bot)) {
         if (task.sessionId === undefined) continue
@@ -1121,8 +1138,8 @@ export function install(rt) {
     }
     // A workspace-only model belongs on the new part, not on a Session that
     // cannot run it in its old workspace.
-    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved, skipSession: canceledChatModel ? chatSessionId : undefined })
-    if (engineChanged) void rt.followEngine(bot.id)
+    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved, skipSessions })
+    if (engineChanged && chatSessionId === undefined) void rt.followEngine(bot.id)
     if (moved) void rt.followFolder({ botId: bot.id })
     // A new model lifted what blocked the Bot; a new thinking level alone fixes nothing.
     // releaseKickoff itself leaves when the Bot still lacks a model or holds no greeting.

@@ -1026,7 +1026,7 @@ export function install(rt) {
   // model picker can move the Session without telling this plugin. `forceSessions` does
   // the same for the named Sessions only, which is how a retry touches nothing else
   // (#2002 review).
-  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false, skipSession } = {}) {
+  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false, skipSessions } = {}) {
     if (llm() === undefined || readOnly()) return undefined
     const ref = await desiredModel(bot)
     if (ref === undefined) {
@@ -1082,7 +1082,7 @@ export function install(rt) {
       }
     }
     for (const sessionId of own) {
-      if (sessionId === skipSession || rt.pendingChatModel?.(sessionId) !== undefined) continue
+      if (skipSessions?.has(sessionId) || rt.pendingChatModel?.(sessionId) !== undefined) continue
       if (rt.deferredTaskModel?.(sessionId, bot) !== undefined) {
         sessionRetry.delete(sessionId)
         continue
@@ -1131,6 +1131,10 @@ export function install(rt) {
     // cannot take it keeps its own record, so the Bot's retry looks done only when every
     // Session it wrote did succeed (#1937, #2002 review).
     for (const sessionId of groups) {
+      if (skipSessions?.has(sessionId) || rt.pendingChatModel?.(sessionId) !== undefined) {
+        sessionRetry.delete(sessionId)
+        continue
+      }
       if (goneParts.has(sessionId)) {
         sessionRetry.delete(sessionId)
         continue
@@ -1140,7 +1144,7 @@ export function install(rt) {
         const owner = rt.groupOwners?.get(sessionId)
         const fallback = owner === undefined ? modelScope : { cwd: rt.workDirOf?.(owner) }
         const picked = await botSessionRoute(bot, ref, sessionId, fallback, destination)
-        if (picked === undefined) continue
+        if (picked === undefined || rt.pendingChatModel?.(sessionId) !== undefined) continue
         const applied = sessionSelections.get(sessionId)
         if (!sessionForced && applied !== undefined && sameSelection(applied, picked.route)) { settleSessionRetry(sessionId, false); continue }
         await selectSessionModel(sessionId, picked.route, { force: sessionForced, modelScope: picked.modelScope })

@@ -422,7 +422,7 @@ test('a running turn moves on at its next step and keeps its input', async (t) =
 })
 
 test('a composer engine choice saves now but hands off only after the running turn', async (t) => {
-  const env = await start(t)
+  const env = await start(t, { saved: { ...team(), rooms: {} } })
   const agent = env.agentOf('b')
   const oldRoute = { provider: 'ds', model: 'flash' }
   env.lastRoute.set('b', oldRoute)
@@ -454,8 +454,41 @@ test('a composer engine choice saves now but hands off only after the running tu
   assert.equal((await env.call('chat-model-choices', { sessionId: fresh })).value.pendingRef, null)
 })
 
+for (const ref of ['ds/pro', CLI]) {
+  test(`a composer pick of ${ref} waits for the running group turn to finish`, async (t) => {
+    const env = await start(t)
+    const agent = env.agentOf('gb')
+    const oldRoute = { provider: 'ds', model: 'flash' }
+    env.lastRoute.set('gb', oldRoute)
+    env.lastRoute.set('gb2', oldRoute)
+    agent.status = 'running'
+    env.rt.liveOf('gb').turn = 4
+
+    const picked = await env.call('chat-model-select', { sessionId: 'b', ref, confirm: ref === CLI })
+    assert.equal(picked.ok, true, JSON.stringify(picked))
+    assert.equal(await env.preStep('gb', [], 2, oldRoute, 4), 'next')
+    assert.ok(!env.selected.some(([id, next]) => id === 'gb' && next === ref))
+    assert.equal(env.state().rooms.r1.sessions.b, 'gb')
+    await until(() => env.archived.some(([id]) => id === 'gb2'), 'the idle group rollover')
+    assert.ok(env.selected.some(([id, next]) => id === env.state().rooms.r2.sessions.b && next === ref))
+
+    const queued = createUserMessage({ content: [{ type: 'text', text: 'next group turn' }], source: { kind: 'user' } })
+    agent.inbox.nextTurn.push(queued)
+    agent.status = 'idle'
+    delete env.rt.liveOf('gb').turn
+    env.ctx.emit('agent/status', { agent, status: 'idle' })
+    await until(() => env.archived.some(([id]) => id === 'gb'), 'the finished group part')
+    const room = env.state().rooms.r1
+    const fresh = room.sessions.b
+    assert.notEqual(fresh, 'gb')
+    assert.deepEqual(room.segments.b.map(part => part.sessionId), ['gb'])
+    assert.ok(env.selected.some(([id, next]) => id === fresh && next === ref))
+    assert.equal(env.agentOf(fresh).calls.filter(([, message]) => textOf(message) === 'next group turn').length, 1)
+  })
+}
+
 test('an idle composer rollover waits for work owned by the current part', async (t) => {
-  const env = await start(t)
+  const env = await start(t, { saved: { ...team(), rooms: {} } })
   const agent = env.agentOf('b')
   const oldRoute = { provider: 'ds', model: 'flash' }
   env.lastRoute.set('b', oldRoute)
@@ -549,7 +582,7 @@ test('the scheduler keeps a deferred local task out of a busy workspace', async 
 })
 
 test('reselecting the active composer model cancels a pending rollover', async (t) => {
-  const env = await start(t)
+  const env = await start(t, { saved: { ...team(), rooms: {} } })
   const agent = env.agentOf('b')
   const oldRoute = { provider: 'ds', model: 'flash' }
   env.lastRoute.set('b', oldRoute)
@@ -574,6 +607,7 @@ test('reselecting the active composer model cancels a pending rollover', async (
 
 test('a running local turn keeps its approval tool after a composer switch', async (t) => {
   const saved = team()
+  saved.rooms = {}
   Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })
   const env = await start(t, { saved })
   const agent = env.agentOf('b')
@@ -655,7 +689,7 @@ test('the composer lists and validates local models in the fresh part folder', a
 })
 
 test('a composer model choice rolls an idle chat, even within the same engine', async (t) => {
-  const env = await start(t)
+  const env = await start(t, { saved: { ...team(), rooms: {} } })
   const choices = (await env.call('chat-model-choices', { sessionId: 'b' })).value
   assert.equal(choices.currentRef, DS)
   assert.equal(choices.pendingRef, null)

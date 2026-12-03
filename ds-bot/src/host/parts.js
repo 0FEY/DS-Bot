@@ -4231,6 +4231,7 @@ export function install(rt) {
         room.segments ??= {}
         ;(room.segments[bot.id] ??= []).push(segment)
         room.sessions[bot.id] = freshId
+        publishChatModel()
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
         publishChatModel()
@@ -4254,7 +4255,15 @@ export function install(rt) {
       writeSwitchingMove()
     }
     const publishChatModel = () => {
-      if (pendingModel === undefined || bot.chatModelPending !== pendingModel) return
+      if (pendingModel === undefined || rt.pendingChatModel?.(agent.id) !== pendingModel) return
+      if (room !== undefined) {
+        const groups = { ...bot.groupModelPending }
+        delete groups[agent.id]
+        if (!job.chatModel) groups[freshId] = { ...pendingModel, sessionId: freshId, turn: undefined }
+        if (Object.keys(groups).length === 0) delete bot.groupModelPending
+        else bot.groupModelPending = groups
+        return
+      }
       if (job.chatModel) delete bot.chatModelPending
       else bot.chatModelPending = { ...pendingModel, sessionId: freshId, turn: undefined }
     }
@@ -4302,7 +4311,7 @@ export function install(rt) {
         }
       }
       if (!foregroundRecovery && bot !== undefined) snap(bot, 'agentPresetDefaultPending', { array: true })
-      if (pendingModel !== undefined) snap(bot, 'chatModelPending')
+      if (pendingModel !== undefined) snap(bot, room === undefined ? 'chatModelPending' : 'groupModelPending')
       if (bot !== undefined && !job.contentBlocked) {
         snap(state.questions, agent.id)
         snap(state.questions, freshId)
@@ -4375,7 +4384,7 @@ export function install(rt) {
           required: true,
           stage() {
             if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
-            const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending']
+            const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending', 'chatModelPending']
             const previous = keys.map(key => bot[key])
             publish()
             return () => {
@@ -5020,14 +5029,15 @@ export function install(rt) {
   }
 
   async function followChatModel(bot) {
-    const id = rt.chatOf(bot.id)
-    if (rt.pendingChatModel?.(id) === undefined || readOnly()) return
-    try {
-      const agent = await rt.resolveAgent(id)
-      if (rt.pendingChatModel?.(id) !== undefined) startSwitch(agent, { idle: true, engine: true, chatModel: true })
-    } catch (error) {
-      rt.warn('ds-bot: %s could not move on to the picked model: %s', bot.name, error)
-    }
+    await Promise.all([rt.chatOf(bot.id), ...rt.groupSessionsOf(bot.id)].map(async id => {
+      if (rt.pendingChatModel?.(id) === undefined || readOnly()) return
+      try {
+        const agent = await rt.resolveAgent(id)
+        startSwitch(agent, { idle: true, engine: true, chatModel: true })
+      } catch (error) {
+        rt.warn('ds-bot: %s could not move on to the picked model: %s', bot.name, error)
+      }
+    }))
   }
   function retryChatModel(agent) {
     if (chatModelWakes.has(agent.id)) return

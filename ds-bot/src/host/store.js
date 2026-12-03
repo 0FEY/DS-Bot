@@ -1466,6 +1466,12 @@ export function install(rt) {
     || Object.values(state.rooms).some(room => room.segments?.[botId]?.length > 0)
     || (botOf(botId)?.tasks ?? []).some(task => typeof task?.roomId === 'string' && task.roomId !== ''
       && (sessionIdOf(task.sessionId) !== undefined || task.segments?.some(segment => sessionIdOf(segment?.sessionId) !== undefined)))
+  const forgetGroupModelPick = (botId, sessionId) => {
+    const bot = botOf(botId)
+    if (bot?.groupModelPending === undefined) return
+    delete bot.groupModelPending[sessionId]
+    if (Object.keys(bot.groupModelPending).length === 0) delete bot.groupModelPending
+  }
   const dropGroupSession = (room, botId) => {
     rt.clearGroupPresented?.(room.id, botId)
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]
@@ -1493,6 +1499,7 @@ export function install(rt) {
       return notesDeleted
     }
     if (sessionId === undefined) return cleanup()
+    forgetGroupModelPick(botId, sessionId)
     delete state.switching[sessionId]
     if (state.questions !== undefined) delete state.questions[sessionId]
     if (state.views !== undefined) delete state.views[sessionId]
@@ -1515,6 +1522,7 @@ export function install(rt) {
   const retireGroupSession = (room, botId) => {
     const sessionId = room.sessions?.[botId]
     if (sessionId === undefined) return
+    forgetGroupModelPick(botId, sessionId)
     rt.cancelGroupSecretRequests?.(room.id, botId, [sessionId, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
     delete room.sessions[botId]
     groupOwners.delete(sessionId)
