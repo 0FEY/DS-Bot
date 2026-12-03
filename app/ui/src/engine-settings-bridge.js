@@ -4,7 +4,6 @@
 import { Suspense, createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { NotificationsRow } from '../../../ds-bot/src/client/notifications.js'
 import { SelectMenu } from '../../../ds-bot/src/client/select-menu.js'
 import { bustImportUrl } from './import-url.js'
 import { LANGUAGE_OPTIONS, getAppLocale } from './locale.js'
@@ -195,6 +194,7 @@ export function registerEngineSettingsPlugin(runtime, { pages, loadEngineSetting
     const LazyAgentPresetsSection = createRetryableLazy(loadWithRetry, mod => mod.AgentPresetsSettingsPage)
     const LazyArchivedSessionsSection = createRetryableLazy(loadWithRetry, mod => mod.ArchivedSessionsPage)
     const LazyDefaultPermissionItem = createRetryableLazy(loadWithRetry, mod => mod.DefaultPermissionPresetItem)
+    const LazyNotificationsItem = createRetryableLazy(loadWithRetry, mod => mod.NotificationsRow)
 
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'account', priority: 10, meta: { labelKey: 'Account' } }, LazyAccountSection)
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'web-search', priority: 15, meta: { labelKey: 'Web search' } }, LazyWebSearchSection)
@@ -203,7 +203,7 @@ export function registerEngineSettingsPlugin(runtime, { pages, loadEngineSetting
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'agent-presets', priority: 30, meta: { labelKey: 'Agent presets' } }, LazyAgentPresetsSection)
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'archived-sessions', priority: 40, meta: { labelKey: 'Archived sessions', surface: 'agent' } }, LazyArchivedSessionsSection)
     ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'language', priority: 1, meta: { sync: true } }, LanguageGeneralItem)
-    ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'notifications', priority: 5, meta: { sync: true } }, NotificationsRow)
+    ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'notifications', priority: 5 }, LazyNotificationsItem)
     ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'permission', priority: 10 }, LazyDefaultPermissionItem)
     ctx.slot({ name: SETTINGS_ACTION_SLOT, id: 'open-document', priority: 0, meta: { sync: true } }, OpenDocumentAction)
   })

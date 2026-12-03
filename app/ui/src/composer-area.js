@@ -747,6 +747,10 @@ export const Composer = memo(function Composer({
   useLayoutEffect(() => {
     const node = field.current
     if (!node) return
+    if (!text) {
+      if (node.style.height !== '') node.style.height = ''
+      return
+    }
     node.style.height = 'auto'
     node.style.height = `${node.scrollHeight}px`
   }, [text])

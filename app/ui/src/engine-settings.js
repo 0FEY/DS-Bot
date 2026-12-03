@@ -5,6 +5,7 @@ import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, 
 import { createPortal } from 'react-dom'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { Switch } from '../../../ds-bot/src/client/bot-settings.js'
+export { NotificationsRow } from '../../../ds-bot/src/client/notifications.js'
 import { MAIN_LOOK } from '../../../ds-bot/src/client/characters.js'
 import { hostText, language, t } from '../../../ds-bot/src/client/i18n.js'
 import {

@@ -22,7 +22,7 @@ import { quietly } from './diagnostics.js'
 import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle } from './frame-layout.js'
 import { chatRoom, dshCollapsed } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
-import { InboxEntry, waitLineOf, waitsOf } from './inbox.js'
+import { InboxEntry, waitLineOf, waitsOf } from './inbox-summary.js'
 
 // Maximum retries to collapse DSH's own sidebar before stopping, so a shell that
 // stays uncollapsed never spins data-bt-collapsing and re-renders forever (#2050).
@@ -514,21 +514,41 @@ function useListGlide(listRef, layout, key) {
   const tops = useRef({ layout, map: new Map() })
   useLayoutEffect(() => {
     const list = listRef.current
-    if (!list) return
-    const next = new Map()
-    const still = reducedMotion() || tops.current.layout !== layout
-    for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
-      if (row.closest?.('[aria-hidden="true"]')) continue
-      const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
-      // offsetTop ignores transforms, so a glide in flight does not skew the next one.
-      const top = row.offsetTop
-      next.set(id, top)
-      const before = tops.current.map.get(id)
-      if (!still && before !== undefined && Math.abs(before - top) > 0.5) {
-        row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+    if (!list) return undefined
+    const measure = (animate) => {
+      const next = new Map()
+      for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
+        if (row.closest?.('[aria-hidden="true"]')) continue
+        const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
+        // offsetTop ignores transforms, so a glide in flight does not skew the next one.
+        const top = row.offsetTop
+        next.set(id, top)
+        if (animate) {
+          const before = tops.current.map.get(id)
+          if (before !== undefined && Math.abs(before - top) > 0.5) {
+            row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+          }
+        }
       }
+      tops.current = { layout, map: next }
     }
-    tops.current = { layout, map: next }
+    const still = reducedMotion() || tops.current.layout !== layout || tops.current.map.size === 0
+    if (!still) {
+      measure(true)
+      return undefined
+    }
+    if (reducedMotion()) {
+      tops.current = { layout, map: new Map() }
+      return undefined
+    }
+    // Defer initial/layout-switch baseline capture past first paint so boot never
+    // triggers a forced synchronous layout for rows that have no prior position to glide from.
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => measure(false))
+      return () => cancelAnimationFrame(id)
+    }
+    measure(false)
+    return undefined
   }, [layout, key])
 }
 

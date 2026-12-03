@@ -28,7 +28,10 @@ export async function completeBench({ messages, tools, timeoutMs = 90_000 }) {
     return body
   }
   const payload = { model, messages, max_tokens: 4096 }
-  if (tools?.length) payload.tools = tools
+  if (tools?.length) {
+    payload.tools = tools
+    if (!messages.some(message => message.role === 'tool')) payload.tool_choice = 'required'
+  }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {

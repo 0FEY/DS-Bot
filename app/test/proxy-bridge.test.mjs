@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { generateKeyPairSync, sign } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
 import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
+import { promisify } from 'node:util'
 import { createProxyBridge } from '../src/proxy-bridge.mjs'
+
+const execFileAsync = promisify(execFile)
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -20,6 +29,7 @@ function closeServer(server) {
 /** Real HTTP forward + CONNECT proxy server for contract tests. */
 async function createMockHttpProxy({ expectedAuth = null } = {}) {
   const seen = { http: [], connect: [] }
+  const stats = { connections: 0 }
   const sockets = new Set()
   const server = http.createServer((req, res) => {
     if (expectedAuth && req.headers['proxy-authorization'] !== expectedAuth) {
@@ -63,20 +73,24 @@ async function createMockHttpProxy({ expectedAuth = null } = {}) {
     up.on('error', () => client.destroy())
     client.on('error', () => up.destroy())
   })
+  server.on('connection', () => { stats.connections += 1 })
   const port = await listen(server)
   return {
     port,
     seen,
+    stats,
     close: async () => { for (const s of sockets) s.destroy(); await closeServer(server) },
   }
 }
 
 /** Real RFC 1928 / RFC 1929 SOCKS5 proxy server for contract tests. */
-async function createMockSocks5Proxy({ username = '', password = '' } = {}) {
+async function createMockSocks5Proxy({ username = '', password = '', coalesceReply = false } = {}) {
   const seen = []
+  const stats = { connections: 0 }
   const sockets = new Set()
   const requireAuth = Boolean(username || password)
   const server = net.createServer((client) => {
+    stats.connections += 1
     sockets.add(client)
     client.once('close', () => sockets.delete(client))
     let buf = Buffer.alloc(0)
@@ -139,10 +153,22 @@ async function createMockSocks5Proxy({ username = '', password = '' } = {}) {
         client.off('data', onData)
         seen.push({ host, port, atyp })
         const up = net.connect(port, host === 'remote.test' ? '127.0.0.1' : host, () => {
-          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
+          const reply = Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
           if (leftover.length) up.write(leftover)
-          client.pipe(up)
-          up.pipe(client)
+          if (!coalesceReply) {
+            client.write(reply)
+            client.pipe(up)
+            up.pipe(client)
+            return
+          }
+          // Worst-case framing: the final handshake reply is concatenated with the upstream
+          // target's first bytes into a single write, so the bridge cannot tell where the
+          // handshake ends without exact-length reads.
+          up.once('data', (firstBytes) => {
+            client.write(Buffer.concat([reply, firstBytes]))
+            client.pipe(up)
+            up.pipe(client)
+          })
         })
         sockets.add(up)
         up.once('close', () => sockets.delete(up))
@@ -160,8 +186,34 @@ async function createMockSocks5Proxy({ username = '', password = '' } = {}) {
   return {
     port,
     seen,
+    stats,
     close: async () => { for (const s of sockets) s.destroy(); await closeServer(server) },
   }
+}
+
+/** Send one absolute-form request through the bridge with raw node http (no CONNECT). */
+function rawForwardThroughBridge(bridgePort, authHeader, absoluteUrl, extraHeaders = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(absoluteUrl)
+    const req = http.request({
+      host: '127.0.0.1',
+      port: bridgePort,
+      method: 'GET',
+      path: absoluteUrl,
+      headers: {
+        host: target.host,
+        'proxy-authorization': authHeader,
+        connection: 'close',
+        ...extraHeaders,
+      },
+    }, (resp) => {
+      const parts = []
+      resp.on('data', d => parts.push(d))
+      resp.once('end', () => resolve({ status: resp.statusCode, body: Buffer.concat(parts).toString('utf8') }))
+    })
+    req.once('error', reject)
+    req.end()
+  })
 }
 
 /** Perform an HTTP CONNECT through the bridge and send/read a raw TCP payload. */
@@ -484,5 +536,344 @@ test('plain HTTP strips Connection + hop-by-hop headers without leaking sockets,
     await bridge.close()
     for (const s of socks4Sockets) s.destroy()
     await Promise.all([closeServer(socks4Server), closeServer(targetServer), closeServer(echoServer)])
+  }
+})
+
+test('plain HTTP forwarding uses exactly one upstream connection per request (no bypass, no duplicate dial)', async () => {
+  let targetConnections = 0
+  const targetServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, path: req.url }))
+  })
+  targetServer.on('connection', () => { targetConnections += 1 })
+  const targetPort = await listen(targetServer)
+
+  const plainHttpProxy = await createMockHttpProxy()
+  const socksProxy = await createMockSocks5Proxy()
+
+  let prefs = { mode: 'direct', url: '', bypass: '' }
+  const bridge = await createProxyBridge({
+    getPrefs: () => prefs,
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+  })
+
+  try {
+    const appFetch = bridge.createFetch()
+
+    // 1. Direct mode: pre-dialed socket must BE the request socket — not one idle pre-dial
+    //    plus a second Agent-dialed connection.
+    let before = targetConnections
+    const rDirect = await appFetch(`http://127.0.0.1:${String(targetPort)}/single-direct`)
+    assert.equal(rDirect.status, 200)
+    assert.deepEqual(await rDirect.json(), { ok: true, path: '/single-direct' })
+    assert.equal(targetConnections - before, 1, 'direct forwarding must open exactly 1 TCP connection to the target')
+
+    // 2. Upstream HTTP proxy: exactly one connection to the proxy, which itself dials the target once.
+    prefs = { mode: 'custom', url: `http://127.0.0.1:${String(plainHttpProxy.port)}`, bypass: '' }
+    before = plainHttpProxy.stats.connections
+    const beforeTarget = targetConnections
+    const rProxy = await appFetch(`http://127.0.0.1:${String(targetPort)}/single-via-http-proxy`)
+    assert.equal(rProxy.status, 200)
+    assert.equal(rProxy.headers.get('x-via-http-proxy'), '1')
+    assert.equal(plainHttpProxy.stats.connections - before, 1, 'forwarding must open exactly 1 TCP connection to the upstream proxy')
+    assert.equal(targetConnections - beforeTarget, 1, 'upstream proxy must dial the target exactly once')
+
+    // 3. SOCKS5 with a proxy-only hostname: remote.test is not locally resolvable, so a 200
+    //    already proves the request traveled through the tunnel instead of bypassing it —
+    //    and the target must see exactly the one connection the SOCKS5 server made.
+    prefs = { mode: 'custom', url: `socks5://127.0.0.1:${String(socksProxy.port)}`, bypass: '' }
+    before = targetConnections
+    const beforeSocksSeen = socksProxy.seen.length
+    const rSocks = await appFetch(`http://remote.test:${String(targetPort)}/via-socks5-remote`)
+    assert.equal(rSocks.status, 200)
+    assert.deepEqual(await rSocks.json(), { ok: true, path: '/via-socks5-remote' })
+    assert.deepEqual(socksProxy.seen.at(-1), { host: 'remote.test', port: targetPort, atyp: 0x03 })
+    assert.equal(socksProxy.seen.length - beforeSocksSeen, 1)
+    assert.equal(targetConnections - before, 1, 'proxy-only host must arrive through exactly the one tunneled connection')
+  } finally {
+    await bridge.close()
+    await Promise.all([plainHttpProxy.close(), socksProxy.close(), closeServer(targetServer)])
+  }
+})
+
+test('SOCKS5 reply coalesced with early target bytes keeps response framing intact, and CONNECT tunnel via upstream HTTP proxy works', async () => {
+  // Speak-first target: writes its full HTTP response before reading anything, then ends once
+  // it has seen the client's request bytes. Paired with coalesceReply the SOCKS5 final reply and
+  // the response head are delivered inside a single chunk — the regression window in which
+  // flowing-mode reads plus socket.unshift() used to drop or reorder buffered bytes.
+  const body = 'early-framed'
+  const targetServer = net.createServer((sock) => {
+    sock.write(`HTTP/1.1 200 OK\r\ncontent-length: ${String(body.length)}\r\nconnection: close\r\n\r\n${body}`)
+    sock.once('data', () => sock.end())
+  })
+  const targetPort = await listen(targetServer)
+
+  const echoServer = net.createServer((sock) => {
+    sock.once('data', chunk => sock.end(Buffer.concat([Buffer.from('CONNECT-ECHO:'), chunk])))
+  })
+  const echoPort = await listen(echoServer)
+
+  const socksProxy = await createMockSocks5Proxy({ coalesceReply: true })
+  const httpProxy = await createMockHttpProxy()
+
+  let prefs = { mode: 'custom', url: `socks5://127.0.0.1:${String(socksProxy.port)}`, bypass: '' }
+  const bridge = await createProxyBridge({
+    getPrefs: () => prefs,
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+    timeoutMs: 5000,
+  })
+
+  try {
+    const appFetch = bridge.createFetch()
+    const bridgeAuth = `Basic ${Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')}`
+
+    // 1. Early target bytes coalesced into the SOCKS5 reply must reach the HTTP parser intact.
+    const rEarly = await appFetch(`http://remote.test:${String(targetPort)}/early`)
+    assert.equal(rEarly.status, 200)
+    assert.equal(await rEarly.text(), body)
+    assert.deepEqual(socksProxy.seen.at(-1), { host: 'remote.test', port: targetPort, atyp: 0x03 })
+
+    // 2. CONNECT tunnel through an upstream HTTP proxy: exercises the byte-exact header-block
+    //    reader end to end (dialHttpConnect is the only user of readHeaderBlock).
+    prefs = { mode: 'custom', url: `http://127.0.0.1:${String(httpProxy.port)}`, bypass: '' }
+    const tun = await connectThroughBridge(bridge.port, bridgeAuth, `127.0.0.1:${String(echoPort)}`)
+    assert.match(tun.statusLine, /200 Connection Established/)
+    assert.deepEqual(httpProxy.seen.connect, [`127.0.0.1:${String(echoPort)}`])
+    tun.socket.write('via-http-connect')
+    const echoed = await new Promise((resolve, reject) => {
+      const parts = tun.rest.length ? [tun.rest] : []
+      tun.socket.on('data', d => parts.push(d))
+      tun.socket.once('end', () => resolve(Buffer.concat(parts).toString('utf8')))
+      tun.socket.once('error', reject)
+    })
+    assert.equal(echoed, 'CONNECT-ECHO:via-http-connect')
+  } finally {
+    await bridge.close()
+    await Promise.all([socksProxy.close(), httpProxy.close(), closeServer(targetServer), closeServer(echoServer)])
+  }
+})
+
+// Generate a throwaway self-signed X.509 v3 certificate for 127.0.0.1 (SAN iPAddress 127.0.0.1)
+// with node:crypto alone, so tests need neither an openssl binary nor a committed private key.
+function createSelfSignedLoopbackCert() {
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts)
+    const size = body.length < 128 ? Buffer.from([body.length])
+      : body.length < 256 ? Buffer.from([0x81, body.length])
+        : Buffer.from([0x82, body.length >> 8, body.length & 0xff])
+    return Buffer.concat([Buffer.from([tag]), size, body])
+  }
+  const oid = bytes => der(0x06, Buffer.from(bytes))
+  const ecdsaSha256 = oid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
+  const commonName = oid([0x55, 0x04, 0x03])
+  const subjectAltName = oid([0x55, 0x1d, 0x11])
+  const basicConstraints = oid([0x55, 0x1d, 0x13])
+  const utcTime = date => der(0x17, Buffer.from(`${date.toISOString().slice(2, 19).replace(/[-:T]/g, '')}Z`))
+  const pem = (label, bytes) => `-----BEGIN ${label}-----\n${bytes.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END ${label}-----\n`
+
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const name = der(0x30, der(0x31, der(0x30, commonName, der(0x0c, Buffer.from('127.0.0.1')))))
+  const now = Date.now()
+  const extensions = der(0xa3, der(0x30,
+    // GeneralName [7] iPAddress = 127.0.0.1 (0x87)
+    der(0x30, subjectAltName, der(0x04, der(0x30, der(0x87, Buffer.from([127, 0, 0, 1]))))),
+    der(0x30, basicConstraints, der(0x01, Buffer.from([0xff])), der(0x04, der(0x30, der(0x01, Buffer.from([0xff]))))),
+  ))
+  const tbs = der(0x30,
+    der(0xa0, der(0x02, Buffer.from([2]))),
+    der(0x02, Buffer.from([1])),
+    der(0x30, ecdsaSha256),
+    name,
+    der(0x30, utcTime(new Date(now - 86_400_000)), utcTime(new Date(now + 2 * 86_400_000))),
+    name,
+    publicKey.export({ type: 'spki', format: 'der' }),
+    extensions,
+  )
+  const signature = sign('sha256', tbs, privateKey)
+  const certificate = der(0x30, tbs, der(0x30, ecdsaSha256), der(0x03, Buffer.concat([Buffer.from([0]), signature])))
+  return { cert: pem('CERTIFICATE', certificate), key: privateKey.export({ type: 'pkcs8', format: 'pem' }) }
+}
+
+test('forwarded https:// request with untrusted or broken TLS fails as a contained 502, never uncaught', async () => {
+  const { key, cert } = createSelfSignedLoopbackCert()
+  const tlsTarget = https.createServer({ key, cert }, (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('should-never-be-trusted')
+  })
+  const tlsPort = await listen(tlsTarget)
+
+  let plainHits = 0
+  const plainServer = http.createServer((req, res) => {
+    plainHits += 1
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('plain-ok')
+  })
+  const plainPort = await listen(plainServer)
+
+  const bridge = await createProxyBridge({
+    getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+    timeoutMs: 4000,
+  })
+
+  try {
+    const bridgeAuth = `Basic ${Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')}`
+
+    // 1. Absolute-form https:// URL forwarded to a target presenting a self-signed certificate:
+    //    the TLS handshake runs inside the bridge now, verification must reject it, and the
+    //    error must surface as a clean 502 — not as an uncaught 'error' on the TLS or TCP socket.
+    const untrusted = await rawForwardThroughBridge(bridge.port, bridgeAuth, `https://127.0.0.1:${String(tlsPort)}/tls`)
+    assert.equal(untrusted.status, 502)
+    assert.equal(untrusted.body, 'Bad Gateway')
+
+    // 2. TLS spoken to a plain-HTTP server: the handshake failure must be contained the same way.
+    const mismatch = await rawForwardThroughBridge(bridge.port, bridgeAuth, `https://127.0.0.1:${String(plainPort)}/not-tls`)
+    assert.equal(mismatch.status, 502)
+    assert.equal(mismatch.body, 'Bad Gateway')
+
+    // 3. Positive control: the same bridge instance still forwards plain HTTP fine afterwards,
+    //    proving the failures above neither wedged the bridge nor crashed sockets out from under it.
+    const control = await rawForwardThroughBridge(bridge.port, bridgeAuth, `http://127.0.0.1:${String(plainPort)}/control`)
+    assert.equal(control.status, 200)
+    assert.equal(control.body, 'plain-ok')
+    assert.equal(plainHits, 1)
+  } finally {
+    await bridge.close()
+    await Promise.all([closeServer(tlsTarget), closeServer(plainServer)])
+  }
+})
+
+test('forwarded requests time out stalled HTTP and TLS upstreams, close upstream sockets, and disarm timeout once headers arrive', async () => {
+  const openSilentSockets = new Set()
+  const silentServer = net.createServer((sock) => {
+    openSilentSockets.add(sock)
+    sock.once('close', () => openSilentSockets.delete(sock))
+    // Drain incoming bytes (HTTP request or TLS ClientHello) but never reply.
+    sock.resume()
+  })
+  const silentPort = await listen(silentServer)
+
+  const slowBodyServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.write('part1-')
+    const timer = setTimeout(() => {
+      if (!res.destroyed) res.end('part2')
+    }, 350)
+    timer.unref?.()
+  })
+  const slowBodyPort = await listen(slowBodyServer)
+
+  const bridge = await createProxyBridge({
+    getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),
+    resolveSystemProxy: async () => 'DIRECT',
+    getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),
+    allowLoopbackTargets: true,
+    timeoutMs: 200,
+  })
+
+  try {
+    const bridgeAuth = `Basic ${Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')}`
+
+    // 1. Stalled plain-HTTP upstream must return 502 promptly and tear down the upstream TCP socket.
+    const t0 = Date.now()
+    const stalledHttp = await rawForwardThroughBridge(bridge.port, bridgeAuth, `http://127.0.0.1:${String(silentPort)}/hang-http`)
+    assert.equal(stalledHttp.status, 502)
+    assert.equal(stalledHttp.body, 'Bad Gateway')
+    assert.ok(Date.now() - t0 < 2500, 'stalled HTTP request must fail near timeoutMs rather than hanging')
+
+    // 2. Stalled TLS handshake upstream must likewise time out cleanly into 502.
+    const t1 = Date.now()
+    const stalledTls = await rawForwardThroughBridge(bridge.port, bridgeAuth, `https://127.0.0.1:${String(silentPort)}/hang-tls`)
+    assert.equal(stalledTls.status, 502)
+    assert.equal(stalledTls.body, 'Bad Gateway')
+    assert.ok(Date.now() - t1 < 2500, 'stalled TLS handshake must fail near timeoutMs rather than hanging')
+
+    // Give FIN/RST a brief turn to reach the server side and confirm zero leaked sockets.
+    const deadline = Date.now() + 1500
+    while (openSilentSockets.size > 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(openSilentSockets.size, 0, 'timed-out upstream sockets must be destroyed cleanly')
+
+    // 3. Once response headers arrive, upstreamReq.setTimeout(0) disarms the timer so a slower
+    //    streaming body (350ms > 200ms timeoutMs) completes intact.
+    const streamed = await rawForwardThroughBridge(bridge.port, bridgeAuth, `http://127.0.0.1:${String(slowBodyPort)}/stream`)
+    assert.equal(streamed.status, 200)
+    assert.equal(streamed.body, 'part1-part2')
+  } finally {
+    for (const sock of openSilentSockets) sock.destroy()
+    await bridge.close()
+    await Promise.all([closeServer(silentServer), closeServer(slowBodyServer)])
+  }
+})
+
+test('forwarded https:// to a trusted IP-literal target verifies IP SAN without SNI over a single upstream connection', async () => {
+  // Node snapshots NODE_EXTRA_CA_CERTS at process start, so spin up a minimal child process
+  // trusting the self-signed 127.0.0.1 fixture cert to verify the positive TLS forwarding path
+  // end to end (single connection, IP SAN check via tlsTargetOptions, no IP SNI per RFC 6066).
+  let serverConnections = 0
+  let seenServername
+  const { key, cert } = createSelfSignedLoopbackCert()
+  const tlsTarget = https.createServer({ key, cert }, (req, res) => {
+    seenServername = req.socket.servername
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end(`tls-ok:${req.url}`)
+  })
+  tlsTarget.on('connection', () => { serverConnections += 1 })
+  const tlsPort = await listen(tlsTarget)
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-proxy-tls-'))
+  try {
+    const caPath = join(dir, 'ca.pem')
+    writeFileSync(caPath, cert)
+    const bridgeModuleUrl = new URL('../src/proxy-bridge.mjs', import.meta.url).href
+    const scriptPath = join(dir, 'probe.mjs')
+    writeFileSync(scriptPath, [
+      "import http from 'node:http'",
+      `import { createProxyBridge } from ${JSON.stringify(bridgeModuleUrl)}`,
+      'const bridge = await createProxyBridge({',
+      "  getPrefs: () => ({ mode: 'direct', url: '', bypass: '' }),",
+      "  resolveSystemProxy: async () => 'DIRECT',",
+      "  getEnvProxy: () => ({ http: null, https: null, noProxy: '' }),",
+      '  allowLoopbackTargets: true,',
+      '  timeoutMs: 4000,',
+      '})',
+      'try {',
+      "  const auth = 'Basic ' + Buffer.from(new URL(bridge.proxyUrl).username + ':' + new URL(bridge.proxyUrl).password).toString('base64')",
+      '  const out = await new Promise((resolve, reject) => {',
+      '    const req = http.request({',
+      "      host: '127.0.0.1', port: bridge.port, method: 'GET',",
+      `      path: 'https://127.0.0.1:${String(tlsPort)}/verified-ip',`,
+      `      headers: { host: '127.0.0.1:${String(tlsPort)}', 'proxy-authorization': auth },`,
+      '    }, (res) => {',
+      '      const chunks = []',
+      '      res.on("data", chunk => chunks.push(chunk))',
+      '      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }))',
+      '    })',
+      '    req.on("error", reject)',
+      '    req.end()',
+      '  })',
+      '  process.stdout.write(JSON.stringify(out))',
+      '} finally {',
+      '  await bridge.close()',
+      '}',
+    ].join('\n'))
+    const { stdout } = await execFileAsync(process.execPath, [scriptPath], {
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: caPath },
+      timeout: 10_000,
+    })
+    const result = JSON.parse(stdout)
+    assert.deepEqual(result, { status: 200, body: 'tls-ok:/verified-ip' })
+    assert.equal(serverConnections, 1, 'positive HTTPS forwarding must open exactly 1 TCP connection')
+    assert.equal(Boolean(seenServername), false, 'IP literal target must not emit TLS SNI (RFC 6066)')
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    await closeServer(tlsTarget)
   }
 })

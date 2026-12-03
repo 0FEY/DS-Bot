@@ -30,9 +30,11 @@ import {
   teamActions,
 } from '../../../ds-bot/src/client/team-core/index.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
+import { deepEqual } from '../../../ds-bot/src/client/sources.js'
 import { registry } from '../../../ds-bot/src/client/themes.js'
 import { activityTime, mergeActivityTime } from '../../../ds-bot/src/shared/conversation-order.js'
 import { openFeed } from './api.js'
+import { consumeInitialStatePrefetch } from './boot-prefetch.js'
 import { uploadAttachment as uploadAttachmentHttp } from './upload.js'
 import { createDesktopAccountBridge, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
 
@@ -60,7 +62,7 @@ function useSelect(source, selector) {
   return useSyncExternalStore(source.subscribe, read)
 }
 
-const setChanged = (source, value) => { if (JSON.stringify(source.getSnapshot()) !== JSON.stringify(value)) source.set(value) }
+const setChanged = (source, value) => { if (!deepEqual(source.getSnapshot(), value)) source.set(value) }
 
 export function createTeam() {
   const store = createTeamStore({ extraUi: { rightPanel: null }, initialViewport: 1280 })
@@ -230,8 +232,15 @@ export function createTeam() {
   }
 
   const foldWrites = sectionFoldWrites()
+  const pullCall = (endpoint, payload, signal) => {
+    if (endpoint === 'state' && payload?.since === -1 && signal === undefined) {
+      const prefetched = consumeInitialStatePrefetch(payload?.locale)
+      if (prefetched !== null) return prefetched
+    }
+    return call(endpoint, payload, signal)
+  }
   const { pull, reset: resetPull } = createTeamPull({
-    call,
+    call: pullCall,
     store,
     foldWrites,
     onLiveValue: (value) => {

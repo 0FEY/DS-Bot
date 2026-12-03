@@ -18,6 +18,8 @@ import { formatClassicFileMention } from './composer-menus.js'
 import { revokeUrl } from './failed-send-bar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
+import { createClassicSessionData } from './classic-session-data.js'
+import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
 
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
@@ -254,15 +256,19 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
 // streaming frames so streaming tokens never re-render the input or docks).
 export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange, onSubagentCatalogChange, openSubagentRef }) {
   const { actions, hooks, chat: feed } = team
-  const roster = hooks.useRoster(value => value)
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
+  const bot = hooks.useRoster(value => value.byId[sessionId])
+  const room = hooks.useRoster(value => value.roomsById[sessionId])
   const isRoom = room !== undefined
   // Always follow the Bot's current segment (parts may roll over mid-conversation).
   const activeSessionId = isRoom ? sessionId : (bot ? currentPart(bot) : sessionId)
-  const agentId = !isRoom && !bot ? (roster.agentOf?.[activeSessionId] ?? roster.agentOf?.[sessionId]) : undefined
+  const agentId = hooks.useRoster(value => (!isRoom && !bot ? (value.agentOf?.[activeSessionId] ?? value.agentOf?.[sessionId]) : undefined))
+  const readOnly = hooks.useRoster(value => Boolean(value.readOnly))
   const isAgent = agentId !== undefined
   const isClassic = Boolean(classic || isAgent)
+  const classicSessionId = isAgent ? activeSessionId : null
+  const classicData = useMemo(() => classicSessionId ? createClassicSessionData(classicSessionId) : null, [classicSessionId])
+  const classicTabs = useClassicTab()
+  const traceActive = Boolean(classicData && classicTabs.tab === 'trace')
   const name = bot?.name ?? room?.name ?? (isAgent ? 'DSH Agent' : '')
 
   const [pending, setPending] = useState([])
@@ -395,25 +401,37 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     transcriptRef.current?.resetFollow?.()
     setSubagentStack(prev => prev.slice(0, Math.max(0, depth)))
   }, [])
-
-  useEffect(() => {
-    document.body?.toggleAttribute?.('data-bt-room', isRoom)
-    return () => { document.body?.removeAttribute?.('data-bt-room') }
-  }, [isRoom])
+  const selectClassicSubagent = useCallback((path) => {
+    transcriptRef.current?.resetFollow?.()
+    setSubagentStack(path)
+  }, [])
 
   useEffect(() => {
     const root = composerRootEl
     const chatEl = chatRef.current
     if (!root || !chatEl) return undefined
-    const writeHeight = () => {
-      const hPx = Math.round(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
-      if (hPx > 0) chatEl.style.setProperty('--bt-composer-h', `${hPx}px`)
+    let lastPx = 0
+    const applyPx = (raw) => {
+      const hPx = Math.round(raw)
+      if (hPx > 0 && hPx !== lastPx) {
+        lastPx = hPx
+        const next = `${hPx}px`
+        if (chatEl.style.getPropertyValue('--bt-composer-h') !== next) {
+          chatEl.style.setProperty('--bt-composer-h', next)
+        }
+      }
     }
-    writeHeight()
-    if (typeof ResizeObserver !== 'function') return undefined
-    const observer = new ResizeObserver(writeHeight)
-    observer.observe(root)
-    return () => observer.disconnect()
+    applyPx(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries?.[0]
+        const boxH = entry?.borderBoxSize?.[0]?.blockSize ?? entry?.contentRect?.height
+        applyPx(boxH ?? root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+      })
+      observer.observe(root)
+      return () => observer.disconnect()
+    }
+    return undefined
   }, [composerRootEl])
 
   // Shown at once: the message can arrive on the follow/feed before the request returns.
@@ -487,7 +505,6 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     }
   }, [composerSessionId, actions])
 
-  const readOnly = Boolean(roster.readOnly)
   const roomId = room?.id
   const botId = bot?.id
   const onStop = useMemo(() => {
@@ -602,7 +619,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     return null
   }, [readOnly, isRoom, botId, isAgent, actions, send])
 
-  const activeChatId = chatOfSession(roster, composerSessionId)?.id ?? null
+  const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? composerSessionId
   const onWithdraw = useCallback(
     text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: composerSessionId, text }),
@@ -620,19 +637,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     [pending],
   )
 
-  return h('div', {
-    ref: chatRef,
-    className: isClassic ? 'dsb-chat dsb-classic-chat' : 'dsb-chat',
-    'data-classic': isClassic ? '' : undefined,
-    'data-dragging': dragging || undefined,
-    onDragEnter,
-    onDragOver,
-    onDragLeave,
-    onDrop,
-  },
-  dragging ? h('div', { className: 'dsb-dropzone', 'aria-hidden': true },
-    h('div', { className: 'dsb-dropzone-card' }, draggingWorkspaceFile ? t('Drop to reference file') : t('Drop files to attach'))) : null,
-  h(ChatErrorBoundary, { name: 'transcript', resetKey: viewedSessionId ?? activeSessionId, variant: 'pane', actions },
+  const transcript = h(ChatErrorBoundary, { name: 'transcript', resetKey: viewedSessionId ?? activeSessionId, variant: 'pane', actions },
     h(Transcript, {
       sessionId,
       activeSessionId,
@@ -645,6 +650,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       isRoom,
       isAgent,
       isClassic,
+      classicData,
       name,
       readOnly,
       pending,
@@ -663,8 +669,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       hooks,
       feed,
       registry,
-    })),
-  h(ChatErrorBoundary, { name: 'composer', resetKey: composerSessionId, variant: 'compact', actions },
+    }))
+  const composer = h(ChatErrorBoundary, { name: 'composer', resetKey: composerSessionId, variant: 'compact', actions },
     h(ComposerArea, {
       activeSessionId,
       viewedSessionId,
@@ -693,8 +699,41 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       actions,
       hooks,
       feed,
-    })),
-  !subagentReadOnly && !readOnly ? h(TextSelectionOverlay, {
+    }))
+  return h('div', {
+    ref: chatRef,
+    className: isClassic ? 'dsb-chat dsb-classic-chat' : 'dsb-chat',
+    'data-classic': isClassic ? '' : undefined,
+    'data-bt-room': isRoom ? '' : undefined,
+    'data-dragging': dragging || undefined,
+    onDragEnter: traceActive ? undefined : onDragEnter,
+    onDragOver: traceActive ? undefined : onDragOver,
+    onDragLeave: traceActive ? undefined : onDragLeave,
+    onDrop: traceActive ? undefined : onDrop,
+  },
+  dragging ? h('div', { className: 'dsb-dropzone', 'aria-hidden': true },
+    h('div', { className: 'dsb-dropzone-card' }, draggingWorkspaceFile ? t('Drop to reference file') : t('Drop files to attach'))) : null,
+  classicData ? h(ClassicSessionBar, {
+    key: `bar:${classicSessionId}`,
+    sessionId: classicSessionId,
+    data: classicData,
+    tabs: classicTabs,
+    viewedId: viewingSubagent?.sessionId,
+    onSelect: selectClassicSubagent,
+  }) : null,
+  classicData ? h('div', { className: 'dsb-classic-panels' },
+    h('section', { ...classicTabs.panelProps('conversation'), className: 'dsb-classic-conversation', inert: traceActive },
+      transcript, composer),
+    h(ClassicPromptTrace, {
+      key: classicSessionId,
+      sessionId: classicSessionId,
+      data: classicData,
+      active: traceActive,
+      panelProps: classicTabs.panelProps('trace'),
+    })) : transcript,
+  classicData ? null : composer,
+  classicData && !viewingSubagent ? h(ClassicStatsFooter, { data: classicData }) : null,
+  !subagentReadOnly && !readOnly && !traceActive ? h(TextSelectionOverlay, {
     sessionId: composerSessionId,
     containerRef: scroller,
     insertQuoteRef,

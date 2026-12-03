@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { currentPart, latestMemoryChange } from './text.js'
 import { ArrowUpIcon, CloseIcon, ArrowDownIcon, GoalIcon, MemoryIcon, SearchIcon } from './icons.js'
@@ -94,9 +94,20 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     return first && !unseenSince(visit, first.start) ? clockLabel(first.start) : ''
   })
   useEffect(() => {
-    if (opening) document.body.style.setProperty('--bt-first-sep', JSON.stringify(opening))
-    else document.body.style.removeProperty('--bt-first-sep')
-    return () => document.body.style.removeProperty('--bt-first-sep')
+    if (typeof document === 'undefined' || document.documentElement?.hasAttribute?.('data-dsb-desktop')) return undefined
+    const next = opening ? JSON.stringify(opening) : ''
+    const style = document.body?.style
+    if (!style) return undefined
+    const cur = style.getPropertyValue?.('--bt-first-sep')
+    if (next) {
+      if (cur !== next) style.setProperty('--bt-first-sep', next)
+    } else if (cur === undefined || cur !== '') {
+      style.removeProperty('--bt-first-sep')
+    }
+    return () => {
+      const nowVal = style.getPropertyValue?.('--bt-first-sep')
+      if (next && (nowVal === undefined || nowVal === next)) style.removeProperty('--bt-first-sep')
+    }
   }, [opening])
   const running = useSessionStatus(map => map.get(sessionId)?.running === true)
   const owner = roster.byId[sessionId]?.id ?? sessionId
@@ -129,22 +140,49 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const approvalOpen = useUi(state => approvalTargetId !== undefined && state.approvalOpen === approvalTargetId)
   // The island's live faces and pending approvals: non-group chats subscribe only
   // to their own Bot's background-task approvals so unrelated group work does not redraw them.
-  const roomWorkKey = useWork?.(work => (room ? JSON.stringify(work.rooms?.[room.id] ?? []) : '')) ?? '[]'
-  const roomWork = room ? JSON.parse(roomWorkKey || '[]') : []
-  const workApprovalsKey = useWork?.(work => (room
-    ? JSON.stringify((work.approvals ?? []).filter(entry => entry.roomId === room.id))
-    : bot
-      ? JSON.stringify((work.approvals ?? []).filter(entry => entry.botId === bot.id
+  const roomWorkKey = useWork?.(work => {
+    if (!room) return ''
+    const list = work.rooms?.[room.id]
+    return list && list.length > 0 ? JSON.stringify(list) : ''
+  }) ?? ''
+  const roomWork = useMemo(() => (room && roomWorkKey ? JSON.parse(roomWorkKey) : []), [room, roomWorkKey])
+  const workApprovalsKey = useWork?.(work => {
+    const list = work.approvals
+    if (!list || list.length === 0) return ''
+    if (room) {
+      const matched = list.filter(entry => entry.roomId === room.id)
+      return matched.length > 0 ? JSON.stringify(matched) : ''
+    }
+    if (bot) {
+      const matched = list.filter(entry => entry.botId === bot.id
         && !entry.roomId
         && entry.answerable !== false
-        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId))))
-      : '')) ?? '[]'
-  const computerAsksKey = useComputer?.(comp => (room ? JSON.stringify(Object.values(comp?.asks ?? {}).filter(ask => ask.roomId === room.id)) : '')) ?? '[]'
-  const approvals = room
-    ? roomApprovals(room, { approvals: JSON.parse(workApprovalsKey || '[]') }, { asks: JSON.parse(computerAsksKey || '[]') }, roster)
-    : bot
-      ? JSON.parse(workApprovalsKey || '[]').map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
-      : []
+        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId)))
+      return matched.length > 0 ? JSON.stringify(matched) : ''
+    }
+    return ''
+  }) ?? ''
+  const computerAsksKey = useComputer?.(comp => {
+    if (!room || !comp?.asks) return ''
+    const matched = Object.values(comp.asks).filter(ask => ask.roomId === room.id)
+    return matched.length > 0 ? JSON.stringify(matched) : ''
+  }) ?? ''
+  const approvals = useMemo(() => {
+    if (room) {
+      if (!workApprovalsKey && !computerAsksKey) return []
+      return roomApprovals(
+        room,
+        { approvals: workApprovalsKey ? JSON.parse(workApprovalsKey) : [] },
+        { asks: computerAsksKey ? JSON.parse(computerAsksKey) : [] },
+        roster,
+      )
+    }
+    if (bot) {
+      if (!workApprovalsKey) return []
+      return JSON.parse(workApprovalsKey).map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
+    }
+    return []
+  }, [room, bot, workApprovalsKey, computerAsksKey, roster])
   const view = goal ? goalView(goal, { roster, roomWork }) : null
   const goalShown = room !== undefined && !away && goal !== undefined
   const subjectId = bot?.id ?? room?.id ?? sessionId
@@ -155,26 +193,42 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const notice = useMemoryNotice(memoryIds, useNews)
   // While the notice shows, the pill opens the memory that changed: a Bot's, or the group's.
   const changed = useNews(map => latestMemoryChange(map, memoryIds))
-  // The composer placeholder is not localizable per Session, so CSS reads it from here.
+  // The composer placeholder is not localizable per Session, so DSH plugin CSS reads it from here.
+  // Desktop mode sets the native textarea placeholder attribute directly and skips mutating `document.body.style`.
+  const placeholderText = name ? t('Message {name}', { name }) : t('Message')
   useEffect(() => {
-    document.body.style.setProperty('--bt-placeholder', JSON.stringify(name ? t('Message {name}', { name }) : t('Message')))
-  }, [name, t('Message')])
+    if (typeof document === 'undefined' || document.documentElement?.hasAttribute?.('data-dsb-desktop')) return
+    const style = document.body?.style
+    if (!style) return
+    const next = JSON.stringify(placeholderText)
+    if (style.getPropertyValue?.('--bt-placeholder') !== next) {
+      style.setProperty('--bt-placeholder', next)
+    }
+  }, [placeholderText])
   // The unread label under a pending steering bubble reads its text from here.
+  const steerUnreadText = t('Not read yet')
   useEffect(() => {
-    document.body.style.setProperty('--bt-steer-unread', JSON.stringify(t('Not read yet')))
-  }, [t('Not read yet')])
+    const style = document.body?.style
+    if (!style) return
+    const next = JSON.stringify(steerUnreadText)
+    if (style.getPropertyValue?.('--bt-steer-unread') !== next) {
+      style.setProperty('--bt-steer-unread', next)
+    }
+  }, [steerUnreadText])
   useEffect(() => {
     actions.beginVisit(sessionId)
     return () => actions.endVisit(sessionId)
   }, [sessionId])
   // Stands in for DSH's header: a terminal this Session's Agent starts gets its tab.
   useEffect(() => actions.watchAgentTerminals?.(sessionId), [sessionId])
-  // Group chats have no voice mode, so the composer CSS needs to know the Session kind.
+  // Group chats have no voice mode, so DSH plugin CSS reads `body[data-bt-room]`.
+  // Desktop mode sets `data-bt-room` directly on `.dsb-chat` to avoid invalidating the sidebar.
+  const isRoomHeader = Boolean(room)
   useEffect(() => {
-    if (room) document.body.dataset.btRoom = ''
-    else delete document.body.dataset.btRoom
+    if (!isRoomHeader || typeof document === 'undefined' || document.documentElement?.hasAttribute?.('data-dsb-desktop')) return undefined
+    document.body.dataset.btRoom = ''
     return () => { delete document.body.dataset.btRoom }
-  }, [Boolean(room)])
+  }, [isRoomHeader])
   const memoryNotice = !away && notice && changed !== null && roster.memory !== false
   const showGoal = room !== undefined && !away && (goal !== undefined || goalCompose)
   const showApprovals = approvalTargetId !== undefined && !away && approvals.length > 0
@@ -187,8 +241,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const podRows = (showGoal ? 1 : 0) + (showApprovals ? 1 : 0)
   // The island pads the transcript so its pod does not cover the first message.
   useEffect(() => {
-    if (podRows > 0) document.body.dataset.btGoal = podRows > 1 ? '2' : ''
-    else delete document.body.dataset.btGoal
+    if (podRows <= 0) return undefined
+    document.body.dataset.btGoal = podRows > 1 ? '2' : ''
     return () => { delete document.body.dataset.btGoal }
   }, [podRows])
   const pill = h('button', {
