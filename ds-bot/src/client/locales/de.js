@@ -1,6 +1,10 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
+  'Recent Bots': 'Letzte Bots',
+  'Open DS Bot': 'DS Bot öffnen',
+  'Settings…': 'Einstellungen…',
+  'Quit DS Bot': 'DS Bot beenden',
   'Session views': 'Sitzungsansichten',
   'Prompt trace': 'Prompt-Verlauf',
   'Inactive': 'Inaktiv',

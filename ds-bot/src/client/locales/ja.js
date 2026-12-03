@@ -1,6 +1,10 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Recent Bots': '最近の Bot',
+  'Open DS Bot': 'DS Bot を開く',
+  'Settings…': '設定…',
+  'Quit DS Bot': 'DS Bot を終了',
   'Session views': 'セッション表示',
   'Prompt trace': 'プロンプトの履歴',
   'Inactive': '停止中',

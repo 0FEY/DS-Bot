@@ -1,6 +1,10 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'Recent Bots': 'Bots recientes',
+  'Open DS Bot': 'Abrir DS Bot',
+  'Settings…': 'Ajustes…',
+  'Quit DS Bot': 'Salir de DS Bot',
   'Session views': 'Vistas de sesión',
   'Prompt trace': 'Traza del prompt',
   'Inactive': 'Inactivo',
