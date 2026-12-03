@@ -492,6 +492,34 @@ test('the composer hides and refuses local agents with missing executables', asy
   assert.equal(env.created.length, 0)
 })
 
+test('the composer offers workspace-local models instead of models discovered elsewhere', async (t) => {
+  const env = await start(t)
+  const route = 'local-acp-fake'
+  const cwd = join(env.root, 'project')
+  mkdirSync(cwd)
+  env.rt.botOf('b').workDir = cwd
+  const listModels = env.llm.listModels
+  env.llm.listModels = async provider => provider === route
+    ? [...await listModels(provider), { id: 'other/model', name: 'Other project model' }]
+    : listModels(provider)
+  env.rt.dropCatalog()
+  const calls = []
+  env.rt.localAgentWorkspaceModels = (provider, model, folder, options) => {
+    if (provider !== route) return undefined
+    calls.push({ model, folder, discoverDefault: options.discoverDefault })
+    if (folder !== cwd) return Promise.resolve([])
+    return Promise.resolve([{ id: 'default' }, { id: 'project/model', name: 'Project model' }])
+  }
+
+  const choices = await env.call('chat-model-choices', { sessionId: 'b' })
+  assert.deepEqual(choices.value.localAgents.filter(choice => choice.provider === route).map(choice => choice.ref), [CLI, `${route}/project/model`])
+  assert.ok(calls.some(call => call.model === 'default' && call.folder === cwd && call.discoverDefault))
+  const refused = await env.call('chat-model-select', { sessionId: 'b', ref: `${route}/other/model`, confirm: true })
+  assert.equal(refused.error.code, 'bot/refused')
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: `${route}/project/model`, confirm: true })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+})
+
 test('a composer model choice rolls an idle chat, even within the same engine', async (t) => {
   const env = await start(t)
   const choices = (await env.call('chat-model-choices', { sessionId: 'b' })).value

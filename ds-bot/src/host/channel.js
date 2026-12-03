@@ -891,8 +891,8 @@ export function install(rt) {
           return ok({ modelsKey: modelsKey() })
         case 'chat-model-choices': {
           await rt.load()
-          composerBot(body.sessionId)
-          const choices = await rt.chatModelChoices()
+          const bot = composerBot(body.sessionId)
+          const choices = await rt.chatModelChoices(bot, body.sessionId)
           return ok({ ...composerModelState(composerBot(body.sessionId), body.sessionId), ...choices })
         }
         case 'chat-model-select': {

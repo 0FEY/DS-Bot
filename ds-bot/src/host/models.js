@@ -482,9 +482,24 @@ export function install(rt) {
     try { return (await describe(credentials))?.configured !== false } catch { return true }
   }
 
-  async function chatModelChoices() {
+  async function chatModelChoices(bot, sessionId) {
     const available = (await catalog()).filter(({ ref, provider }) => !rt.isLocalAgentRef(ref) || rt.isLocalAgentInstalled(provider))
-    const choices = await Promise.all(available.map(async ({ ref, provider, providerName, id, name, input, needsKey }) => {
+    const scoped = new Map()
+    for (const entry of available) {
+      if (!rt.isLocalAgentRef(entry.ref) || entry.id !== 'default') continue
+      const scope = await sessionModelScope(sessionId, { cwd: bot.workDir }, entry.ref)
+      const models = workspaceModels(entry.ref, { ...scope, discoverDefault: true })
+      if (models !== undefined) scoped.set(entry.provider, models)
+    }
+    const entries = (await Promise.all(available.map(async (entry) => {
+      const models = scoped.get(entry.provider)
+      if (models === undefined) return [entry]
+      if (entry.id !== 'default') return []
+      return [entry, ...(await models).filter(model => model.id !== 'default').map(model => ({
+        ...entry, ref: `${entry.provider}/${model.id}`, id: model.id, name: model.name ?? model.id,
+      }))]
+    }))).flat()
+    const choices = await Promise.all(entries.map(async ({ ref, provider, providerName, id, name, input, needsKey }) => {
       const local = rt.isLocalAgentRef?.(ref) === true
       const info = local ? undefined : await llm()?.resolveModelInfo?.(provider, id).catch(() => undefined)
       const modalities = info?.inputModalities ?? input
