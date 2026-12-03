@@ -50343,8 +50343,10 @@ var KINDS = [["at", "Once"], ["daily", "Every day"], ["weekly", "Every week"], [
 var EDIT_KINDS = [...KINDS, ["cron", "Cron"], ["rrule", "Custom schedule"]];
 var UNITS = [["minutes", 60, "minutes"], ["hours", 3600, "hours"], ["days", 86400, "days"]];
 var EDIT_UNITS = [["seconds", 1, "seconds"], ...UNITS];
+var GROUP_MEMBER_TARGET = /* @__PURE__ */ Symbol("group member");
 function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
-  const originalTarget = task?.roomId ?? task?.botId;
+  const groupMemberTarget = task?.roomId !== void 0 && task?.botId !== void 0;
+  const originalTarget = groupMemberTarget ? GROUP_MEMBER_TARGET : task?.botId ?? task?.roomId;
   const [target, setTarget] = (0, import_react35.useState)(originalTarget ?? start ?? roster.bots[0]?.id ?? "");
   const [title, setTitle] = (0, import_react35.useState)(task?.title ?? "");
   const [prompt, setPrompt] = (0, import_react35.useState)(task?.prompt ?? "");
@@ -50454,6 +50456,10 @@ function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
         "aria-label": t("Send to"),
         value: target,
         options: [
+          ...groupMemberTarget ? [{
+            value: GROUP_MEMBER_TARGET,
+            label: `${roster.byId[task.botId]?.name ?? task.botId} ${t("in {name}", { name: roster.roomsById[task.roomId]?.name ?? task.roomId })}`
+          }] : [],
           { group: t("Bots"), options: roster.bots.map((bot) => ({ value: bot.id, label: bot.name })) },
           ...roster.rooms.length > 0 ? [{ group: t("Group chats"), options: roster.rooms.map((room2) => ({ value: room2.id, label: room2.name })) }] : []
         ],

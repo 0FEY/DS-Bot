@@ -213,10 +213,11 @@ const KINDS = [['at', 'Once'], ['daily', 'Every day'], ['weekly', 'Every week'],
 const EDIT_KINDS = [...KINDS, ['cron', 'Cron'], ['rrule', 'Custom schedule']]
 const UNITS = [['minutes', 60, 'minutes'], ['hours', 3600, 'hours'], ['days', 86400, 'days']]
 const EDIT_UNITS = [['seconds', 1, 'seconds'], ...UNITS]
+const GROUP_MEMBER_TARGET = Symbol('group member')
 
 function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
-  // A task goes to a Bot's chat or to a group chat, where it reads as your message.
-  const originalTarget = task?.roomId ?? task?.botId
+  const groupMemberTarget = task?.roomId !== undefined && task?.botId !== undefined
+  const originalTarget = groupMemberTarget ? GROUP_MEMBER_TARGET : task?.botId ?? task?.roomId
   const [target, setTarget] = useState(originalTarget ?? start ?? roster.bots[0]?.id ?? '')
   const [title, setTitle] = useState(task?.title ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
@@ -303,6 +304,10 @@ function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
         'aria-label': t('Send to'),
         value: target,
         options: [
+          ...(groupMemberTarget ? [{
+            value: GROUP_MEMBER_TARGET,
+            label: `${roster.byId[task.botId]?.name ?? task.botId} ${t('in {name}', { name: roster.roomsById[task.roomId]?.name ?? task.roomId })}`,
+          }] : []),
           { group: t('Bots'), options: roster.bots.map(bot => ({ value: bot.id, label: bot.name })) },
           ...(roster.rooms.length > 0 ? [{ group: t('Group chats'), options: roster.rooms.map(room => ({ value: room.id, label: room.name })) }] : []),
         ],

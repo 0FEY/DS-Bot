@@ -185,6 +185,29 @@ test('schedule-edit does not share private titles with historical destinations',
   assert.equal(schedule.edits.length, 1, 'DSH must not receive an edit that would notify the prior public destination')
 })
 
+test('schedule-edit preserves a group member Session unless explicitly retargeted', async (t) => {
+  const schedule = hostSchedule()
+  const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessionId: 'group-session', sessions: { w1: 'member-session' } } } }
+  const { ctx, home, call } = setup({ schedule }, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  for (const [target, expected] of [[undefined, 'member-session'], ['g1', 'group-session'], ['w1', 'w2']]) {
+    const { id } = await schedule.create({
+      title: 'Report', prompt: 'Summarize', timing: { kind: 'every', every_seconds: 300 },
+      target: { kind: 'session', sessionId: 'member-session' },
+    })
+    const view = await call('schedules')
+    const task = view.value.tasks.find(task => task.id === id)
+    assert.deepEqual([task.botId, task.roomId, task.sessionId], ['w1', 'g1', 'member-session'])
+    const edited = await call('schedule-edit', {
+      id, sessionId: task.sessionId, expectedUpdatedAt: task.updatedAt, title: 'Updated report', target,
+    })
+    assert.equal(edited.ok, true, JSON.stringify(edited.error))
+    const destination = { kind: 'session', sessionId: expected }
+    assert.deepEqual(schedule.edits.at(-1).patch, { title: 'Updated report', ...(target === undefined ? {} : { target: destination }) })
+    assert.deepEqual(schedule.tasks.get(id).target, destination)
+  }
+})
+
 test('schedule-edit cannot move a group schedule whose details are masked', async (t) => {
   const schedule = hostSchedule()
   const { ctx, home, call } = setup({ schedule })
