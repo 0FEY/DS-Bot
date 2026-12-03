@@ -827,11 +827,10 @@ function frameless(height, material) {
   if (process.platform === 'win32') captionColors(material === 'mica')
 }
 
-// The caption buttons stand on the rightmost open column with Mica (the right sidebar or the
-// conversation) and on the sidebar-colored band without it. Theme variables can resolve apart
-// from what is painted, so the color comes from the element itself: the first one up from it
-// that is not transparent.
-function captionColors(mica) {
+// The caption buttons stand on the rightmost visible column (the right panel or the
+// conversation). Theme variables can resolve apart from what is painted, so the color
+// comes from the element itself: the first one up from it that is not transparent.
+function captionColors() {
   const COALESCE_MS = 80
   const RGB_RE = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+)(%?))?\s*\)$/u
   const HEX_RE = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/iu
@@ -914,7 +913,6 @@ function captionColors(mica) {
     return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`
   }
   const column = () => {
-    if (!mica) return document.querySelector('.dsb-side, div[class*="_sidebarCol"]') ?? document.querySelector('.dsb-frame')
     const right = document.querySelector('.bt-panel, div[class*="_rightbarCol"]')
     return right !== null && right.getBoundingClientRect().width > 0
       ? right
@@ -923,6 +921,7 @@ function captionColors(mica) {
   const FRAME_ATTRS = [
     'style', 'class', 'data-rightbar-collapsed', 'data-rightbar-fullscreen',
     'data-sidebar-collapsed', 'data-sidebar-drawer', 'data-drawer-open',
+    'data-collapsed', 'data-surface',
   ]
   const observedFrames = new WeakSet()
   const observedPortals = new WeakSet()

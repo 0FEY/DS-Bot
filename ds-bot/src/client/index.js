@@ -23,6 +23,7 @@ import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart } from './text.js'
 import { jumpToMountedMessage, messageJumpTarget } from './message-jump.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
+import { UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
 import { installDshAdapter } from './adapter-dsh.js'
 import { lookOf } from './mark.js'
@@ -733,6 +734,16 @@ export function apply(ctx) {
       else if (roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
     },
     renameAgentSession: (agentId, sessionId, title) => after(call('agent-rename', { agentId, sessionId, title })),
+    forkSession: async (sessionId, options = {}) => {
+      const atSeq = Number.isInteger(options?.atSeq) ? options.atSeq : options?.seq
+      const res = await after(call('session-fork', {
+        sessionId,
+        ...(Number.isInteger(atSeq) && atSeq > 0 ? { atSeq } : {}),
+      }))
+      const forkedId = res?.sessionId
+      if (typeof forkedId === 'string' && forkedId !== '') actions.openAgentSession(forkedId)
+      return forkedId
+    },
     // Removing the Agent archives every Session it owns; one of them may fill the
     // main view, and it must not stay there wearing the Bot surface afterwards.
     removeAgent: async (agentId) => {
@@ -1103,7 +1114,7 @@ export function apply(ctx) {
   // so a surface change withdraws the whole group and the outlets re-render.
   // The shell group's sheets. Strip and panel styles also serve the side-chat tabs, which need no bridge.
   const SHELL_SHEETS = [
-    [SHELL_CSS, 'shell'],
+    [UI_CSS + SHELL_CSS, 'shell'],
     [DSH_SHELL_CSS, 'dsh-shell'],
     [SIDEBAR_CSS, 'sidebar'],
     [INBOX_CSS, 'inbox'],

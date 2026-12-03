@@ -19,8 +19,42 @@ const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gi
 const STAGED_MS = 30 * 60_000
 const STAGED_SWEEP_MS = 5 * 60_000
 const STAGED_FILE_MAX = 16 * 1024 * 1024
+const UPLOAD_FILE_MAX = 64 * 1024 * 1024
 const STAGED_TOTAL_MAX = 64 * 1024 * 1024
 const STAGED_MAX_ENTRIES = 20
+
+function decodeHeaderFileName(raw) {
+  if (typeof raw !== 'string' || raw === '') return ''
+  try {
+    return sanitizeFileName(decodeURIComponent(raw))
+  } catch {
+    return sanitizeFileName(raw)
+  }
+}
+
+async function readBoundedBytes(stream, maxBytes, signal) {
+  if (!stream) return { bytes: Buffer.alloc(0) }
+  const reader = stream.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      signal?.throwIfAborted?.()
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return { tooLarge: true }
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+  } finally {
+    try { reader.releaseLock() } catch { /* already released */ }
+  }
+  return { bytes: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total) }
+}
 
 function sanitizeFileName(raw) {
   const base = String(raw ?? '').split(/[\\/]/).pop() ?? ''
@@ -455,10 +489,18 @@ export function install(rt) {
       const mediaTypes = Array.isArray(hostLimits?.mediaTypes)
         ? hostLimits.mediaTypes.filter(type => STAGED_TYPES.has(type))
         : undefined
+      const maxImagesPerMessage = Number.isFinite(hostLimits?.maxImagesPerMessage) && hostLimits.maxImagesPerMessage > 0
+        ? hostLimits.maxImagesPerMessage
+        : undefined
+      const maxMessageImageBytes = Number.isFinite(hostLimits?.maxMessageImageBytes) && hostLimits.maxMessageImageBytes > 0
+        ? hostLimits.maxMessageImageBytes
+        : undefined
       return {
         maxImageBytes,
-        maxFileBytes: STAGED_FILE_MAX,
+        maxFileBytes: UPLOAD_FILE_MAX,
         maxBatchBytes: STAGED_TOTAL_MAX,
+        ...(maxImagesPerMessage !== undefined ? { maxImagesPerMessage } : {}),
+        ...(maxMessageImageBytes !== undefined ? { maxMessageImageBytes } : {}),
         ...(mediaTypes && mediaTypes.length > 0 ? { mediaTypes } : {}),
       }
     })(),
@@ -1121,6 +1163,7 @@ export function install(rt) {
         case 'folders':
         case 'folder-pick':
         case 'folder-list':
+        case 'folder-mkdir':
           await rt.load()
           return ok(await rt.folderEndpoint(endpoint, body, signal))
         case 'team-workspace':
@@ -1134,7 +1177,7 @@ export function install(rt) {
           return ok(await rt.agentPage(String(body.agentId ?? ''), body.cursor ?? undefined, body.steps === true))
         case 'agent-session':
           await rt.load()
-          return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId, body.agentPreset) })
+          return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId, body.agentPreset, body.workDir) })
         case 'agent-adopt':
           await rt.load()
           return ok({ sessionId: await rt.adoptAgentSession(body.agentId, body.sessionId) })
@@ -1146,6 +1189,11 @@ export function install(rt) {
           await rt.load()
           await rt.renameAgentSession(body.agentId, body.sessionId, body.title)
           return ok(true)
+        case 'session-fork':
+          await rt.load()
+          return ok(await rt.forkAgentSession(String(body.sessionId ?? ''), {
+            ...(Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {}),
+          }))
         case 'remove-agent':
           await rt.load()
           await rt.removeAgent(body.agentId)
@@ -1236,6 +1284,11 @@ export function install(rt) {
           return ok(await rt.stopAgent(
             String(body.agentId ?? ''),
             typeof body.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : undefined,
+          ))
+        case 'stop-subagent':
+          return ok(await rt.stopSubagent(
+            String(body.sessionId ?? ''),
+            typeof body.parentSessionId === 'string' && body.parentSessionId !== '' ? body.parentSessionId : undefined,
           ))
         case 'dismiss-question':
           await rt.load()
@@ -1751,6 +1804,13 @@ export function install(rt) {
                       throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
                     }
                     for (const file of files) {
+                      if (typeof file.receiptId === 'string' && file.receiptId !== '' && file.targetSessionId === targetSessionId) {
+                        uploaded.push({ type: 'file', receiptId: file.receiptId })
+                        continue
+                      }
+                      if (file.bytes === undefined) {
+                        throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
+                      }
                       const bytes = file.bytes
                       const receipt = await uploads.uploadStream({
                         sessionId: targetSessionId,
@@ -1871,10 +1931,17 @@ export function install(rt) {
       blocks = Array.isArray(content) ? [...content] : []
       for (const file of files) {
         if (checkFileDispatch !== undefined) await checkFileDispatch()
+        if (typeof file.receiptId === 'string' && file.receiptId !== '' && file.targetSessionId === sessionId) {
+          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: file.receiptId })
+          continue
+        }
         const cached = fileReceipts?.get(file.id)
         if (cached?.sessionId === sessionId) {
           blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: cached.receiptId })
           continue
+        }
+        if (file.load === undefined && file.bytes === undefined) {
+          throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
         }
         const timeout = AbortSignal.timeout(30_000)
         const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
@@ -2049,10 +2116,147 @@ export function install(rt) {
 
   Object.assign(rt, { sendUser, answerQuestion, answerView, resolveUserQuestionWait })
 
+  async function handleBinaryUpload(request) {
+    const jsonRes = (payload, status = 200) => new Response(JSON.stringify(payload), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })
+    try {
+      const readOnlyReason = rt.readOnly?.()
+      if (readOnlyReason !== undefined) {
+        return jsonRes(fail(readOnlyReason, 'bot/read-only'), 200)
+      }
+      const kind = String(request.headers.get('x-upload-kind') ?? 'file').trim().toLowerCase()
+      const name = decodeHeaderFileName(request.headers.get('x-file-name') ?? '')
+      const rawMediaType = String(request.headers.get('x-media-type') ?? request.headers.get('content-type') ?? '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase()
+      const rawSessionId = String(request.headers.get('x-session-id') ?? '').trim()
+
+      if (kind === 'image') {
+        if (!STAGED_TYPES.has(rawMediaType)) {
+          return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
+        }
+        const hostImageMax = ctx.get?.('attachments')?.imageLimits?.maxImageBytes
+        const maxBytes = Number.isFinite(hostImageMax) && hostImageMax > 0
+          ? Math.min(hostImageMax, STAGED_FILE_MAX)
+          : STAGED_FILE_MAX
+        const read = await readBoundedBytes(request.body, maxBytes, request.signal)
+        if (read.tooLarge) {
+          const label = maxBytes >= 1024 * 1024
+            ? `${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MB`
+            : `${Math.max(1, Math.round(maxBytes / 1024))} KB`
+          return jsonRes(fail(`This file is too large to send (max ${label})`, 'bot/refused'), 200)
+        }
+        if (!read.bytes || read.bytes.length === 0) {
+          return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
+        }
+        const data = read.bytes.toString('base64')
+        const now = Date.now()
+        const byteLength = data.length
+        pruneStaged(staged, byteLength, now)
+        const id = randomUUID()
+        staged.set(id, { mediaType: rawMediaType, data, byteLength, ...(name ? { name } : {}), at: now })
+        return jsonRes(ok({ id }), 200)
+      }
+
+      const uploads = ctx.get?.('fileUploads')
+      if (typeof uploads?.uploadStream !== 'function') {
+        return jsonRes(fail('File uploads are not available on this host', 'bot/refused'), 200)
+      }
+      if (name === '') {
+        return jsonRes(fail('This is not a file DS Bot can send', 'bot/invalid'), 200)
+      }
+      const declaredLength = Number(request.headers.get('content-length') ?? '')
+      if (Number.isFinite(declaredLength) && declaredLength > UPLOAD_FILE_MAX) {
+        const label = `${Math.round((UPLOAD_FILE_MAX / (1024 * 1024)) * 10) / 10} MB`
+        return jsonRes(fail(`This file is too large to send (max ${label})`, 'bot/refused'), 200)
+      }
+
+      let targetSessionId = null
+      if (rawSessionId !== '' && /^[\w-]{1,128}$/.test(rawSessionId)) {
+        await rt.load()
+        const past = rt.pastOwners.get(rawSessionId)
+        const room = rt.roomOf(rawSessionId) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+        const resolved = ownThreadTarget(rawSessionId, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : rawSessionId)
+        const isOwned = rt.agentOf?.(resolved) !== undefined
+          || rt.selfOf?.(resolved) !== undefined
+          || rt.chatOwners?.has?.(resolved) === true
+          || rt.roomOf?.(resolved) !== undefined
+          || rt.botOf?.(resolved) !== undefined
+        if (isOwned) targetSessionId = resolved
+      }
+
+      if (targetSessionId !== null && request.body) {
+        let totalBytes = 0
+        let tooLarge = false
+        const reader = request.body.getReader()
+        async function* streamChunks() {
+          try {
+            for (;;) {
+              request.signal?.throwIfAborted?.()
+              const { value, done } = await reader.read()
+              if (done) break
+              if (!value || value.byteLength === 0) continue
+              totalBytes += value.byteLength
+              if (totalBytes > UPLOAD_FILE_MAX) {
+                tooLarge = true
+                await reader.cancel().catch(() => {})
+                throw Object.assign(new Error(`This file is too large to send (max ${Math.round((UPLOAD_FILE_MAX / (1024 * 1024)) * 10) / 10} MB)`), { code: 'bot/refused' })
+              }
+              yield value
+            }
+          } finally {
+            try { reader.releaseLock() } catch { /* already released */ }
+          }
+        }
+        try {
+          const receipt = await uploads.uploadStream({
+            sessionId: targetSessionId,
+            name,
+            data: streamChunks(),
+            signal: request.signal ?? AbortSignal.timeout(120_000),
+          })
+          const now = Date.now()
+          pruneStaged(stagedFiles, 0, now)
+          const id = randomUUID()
+          stagedFiles.set(id, { name, receiptId: receipt.receiptId, targetSessionId, byteLength: 0, fileSize: totalBytes, at: now })
+          return jsonRes(ok({ id }), 200)
+        } catch (error) {
+          if (tooLarge || error?.code === 'bot/refused') {
+            return jsonRes(fail(error?.message || 'This file is too large to send', 'bot/refused'), 200)
+          }
+          throw error
+        }
+      }
+
+      const read = await readBoundedBytes(request.body, UPLOAD_FILE_MAX, request.signal)
+      if (read.tooLarge) {
+        const label = `${Math.round((UPLOAD_FILE_MAX / (1024 * 1024)) * 10) / 10} MB`
+        return jsonRes(fail(`This file is too large to send (max ${label})`, 'bot/refused'), 200)
+      }
+      const now = Date.now()
+      pruneStaged(stagedFiles, read.bytes.length, now)
+      const id = randomUUID()
+      stagedFiles.set(id, { name, bytes: read.bytes, byteLength: read.bytes.length, at: now })
+      return jsonRes(ok({ id }), 200)
+    } catch (error) {
+      if (request.signal?.aborted) return jsonRes(fail('Upload aborted', 'bot/aborted'), 200)
+      return jsonRes(fail(error?.message || 'Upload failed', errorCode(error)), 200)
+    }
+  }
+
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.
   ctx.effect(() => {
     const timer = setInterval(() => sweepStaged(Date.now()), STAGED_SWEEP_MS)
     timer.unref?.()
+    const stopUploadRoute = ctx.connection.fetch.register({
+      path: `${ROUTE}/upload`,
+      methods: ['POST'],
+      requestBody: 'streaming',
+      fetch: handleBinaryUpload,
+    })
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -2074,6 +2278,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopUploadRoute?.()
       return rt.terminalDispose?.()
     }
   }, 'ds-bot: api route')

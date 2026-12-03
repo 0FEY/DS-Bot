@@ -966,7 +966,7 @@ export function install(rt) {
   const pendingTurnVerifications = new Map()
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
-  let retryDelayMs = SCHEDULER_RETRY_INITIAL_MS
+  let retryDelayMs = 0
   /** @type {ReturnType<typeof setInterval> | null} */
   let reconcileTimer = null
   const idleWatchers = new Set()
@@ -1708,11 +1708,11 @@ export function install(rt) {
     }
     if (!hasReady) {
       clearRetryTimer()
-      retryDelayMs = initialMs
+      retryDelayMs = 0
       return
     }
     watchBusySessionsForIdle()
-    if (madeProgress) retryDelayMs = initialMs
+    if (madeProgress) retryDelayMs = 0
     if (retryTimer !== null) return
     const delay = Math.min(Math.max(retryDelayMs, initialMs), maxMs)
     retryDelayMs = Math.min(delay * 2, maxMs)
@@ -1843,7 +1843,7 @@ export function install(rt) {
     } catch { /* best-effort */ }
   }
 
-  async function dispatchClaimedWork(claim, { onError } = {}) {
+  async function dispatchClaimedWork(claim, { onError, syncCallerWaiting = false } = {}) {
     const coordDb = rt.coordDb
     if (isStopped(coordDb)) return 'stopped'
     const { work, claimToken, claimedRevision, claimedInboxSeq, unreadMessages, notes } = claim
@@ -1875,14 +1875,25 @@ export function install(rt) {
       : undefined
     const sessionId = explicitSessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
     if (!sessionId) {
+      const unresolvableErr = Object.assign(
+        new Error(`No active session for ${work.logicalAddress}`),
+        { code: 'coordination/unresolvable_address' },
+      )
+      onError?.(work.workId, unresolvableErr)
       if (work.kind !== 'foreground') {
+        const notifyParents = !syncCallerWaiting
         const res = coordDb.settleWork({
           workId: work.workId,
           outcome: 'failed',
           force: true,
-          error: { code: 'coordination/unresolvable_address', message: `No active session for ${work.logicalAddress}` },
+          notifyParents,
+          summary: unresolvableErr.message,
+          error: { code: unresolvableErr.code, message: unresolvableErr.message },
         })
-        if (res.settled) emitWorkSettled({ outcome: 'failed', ...res })
+        if (res.settled) {
+          emitWorkSettled({ outcome: 'failed', notifyParents, ...res })
+          for (const wId of [...(res.wokenParents ?? []), ...(res.wokenAskers ?? [])]) pendingWorkIds.add(wId)
+        }
       } else {
         coordDb.yieldWork({ workId: work.workId, claimToken, nextStatus: 'idle', expectedRevision: claimedRevision, expectedInboxSeq: claimedInboxSeq })
       }
@@ -1931,6 +1942,7 @@ export function install(rt) {
     activeWorkClaims.set(work.workId, sessionId)
 
     let enqueued = false
+    let sendAttempted = false
     try {
       await rt.ensureCapabilities?.(sessionId)
       if (isStopped(coordDb)) {
@@ -2043,6 +2055,7 @@ export function install(rt) {
       }
 
       const useSteer = msgPayload.steer === true && cliCap?.supportsSteer !== false
+      sendAttempted = true
       if (useSteer && typeof agent.steer === 'function') {
         agent.steer(message, { idempotencyKey: deliveryKey })
       } else {
@@ -2062,6 +2075,7 @@ export function install(rt) {
         onError?.(work.workId, error)
         return 'dispatched'
       }
+      if (sendAttempted && error && typeof error === 'object') error.sendAttempted = true
       releaseClaimRecord(sessionId, claimRecord)
       if (isStopped(coordDb) || error?.code === 'coordination/closed' || error?.code === 'plugin/disposed') {
         return 'stopped'
@@ -2071,13 +2085,19 @@ export function install(rt) {
 
       if (work.kind !== 'foreground' && (isNotFoundSessionError(error) || error?.code === 'bot/unknown')) {
         if (isStopped(coordDb)) return 'stopped'
+        const notifyParents = !syncCallerWaiting
         const res = coordDb.settleWork({
           workId: work.workId,
           outcome: 'failed',
           force: true,
+          notifyParents,
+          summary: String(error?.message ?? error),
           error: { code: error.code, message: error.message },
         })
-        if (res.settled) emitWorkSettled({ outcome: 'failed', ...res })
+        if (res.settled) {
+          emitWorkSettled({ outcome: 'failed', notifyParents, ...res })
+          for (const wId of [...(res.wokenParents ?? []), ...(res.wokenAskers ?? [])]) pendingWorkIds.add(wId)
+        }
         return 'failed'
       }
 
@@ -2104,6 +2124,11 @@ export function install(rt) {
       if (status.status === 'running' || status.status === 'queued') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
+        markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
+        if (error && typeof error === 'object') {
+          error.delivered = true
+          error.adoptedLive = true
+        }
       } else {
         coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
       }
@@ -2168,7 +2193,10 @@ export function install(rt) {
                   excludeSessionIds: collectBusySessions(),
                 })
                 if (!claim) return false
-                const outcome = await dispatchClaimedWork(claim, { onError: notifyError })
+                const outcome = await dispatchClaimedWork(claim, {
+                  onError: notifyError,
+                  syncCallerWaiting: (dispatchErrorListeners.get(claim.work.workId)?.size ?? 0) > 0,
+                })
                 if (outcome === 'stopped') return false
                 if (outcome === 'deferred' || outcome === 'reconciled') deferredWorkIds.add(claim.work.workId)
                 if (outcome === 'dispatched' || outcome === 'settled' || outcome === 'yielded') madeProgress = true

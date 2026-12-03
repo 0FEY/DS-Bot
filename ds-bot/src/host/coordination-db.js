@@ -2236,6 +2236,37 @@ export function openCoordinationDb({
     })
   }
 
+  // Marks a single unconsumed inbox row dropped and clears its `dedup_key` without reusing `seq`,
+  // parking the work idle/waiting when no other unread waking rows remain.
+  function dropUnreadInboxSeq(workId, seq) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work || work.status === 'running' || work.active_delivery_key !== null) return false
+      const ts = now()
+      const targetSeq = Math.max(0, Math.trunc(seq))
+      const updated = db.prepare(`
+        UPDATE inbox
+        SET read_at = ?, dedup_key = NULL, dsh_idempotency_key = NULL
+        WHERE work_id = ? AND seq = ? AND read_at IS NULL
+      `).run(ts, workId, targetSeq)
+      if (updated.changes !== 1) return false
+      const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
+      const remainingWaking = db.prepare("SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND read_at IS NULL AND kind != 'note'")
+        .get(workId).n
+      if (remainingWaking === 0 && work.status === 'queued') {
+        const nextStatus = stmt.countOpenRequiredWaits.get(workId).n > 0 ? 'waiting' : 'idle'
+        db.prepare('UPDATE works SET status = ?, last_consumed_seq = MAX(last_consumed_seq, ?), updated_at = ? WHERE work_id = ?')
+          .run(nextStatus, contiguous, ts, workId)
+        stmt.deleteReady.run(workId)
+      } else {
+        db.prepare('UPDATE works SET last_consumed_seq = MAX(last_consumed_seq, ?), updated_at = ? WHERE work_id = ?')
+          .run(contiguous, ts, workId)
+      }
+      return true
+    })
+  }
+
   // Records `active_turn` on `turn/start` without prematurely marking inbox messages read.
   function recordActiveTurn(workId, turn, { claimToken } = {}) {
     nonEmptyString(workId, 'workId')
@@ -4461,6 +4492,7 @@ export function openCoordinationDb({
     markDelivered,
     ackInbox,
     ackInboxSeq,
+    dropUnreadInboxSeq,
     recordActiveTurn,
     recordDirectDeliveryAttempt,
     parkWaiting,

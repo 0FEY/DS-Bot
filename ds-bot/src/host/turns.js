@@ -801,6 +801,56 @@ export function install(rt) {
     return agents
   }
 
+  // Stop a single subagent session (used when viewing a continuable subagent and clicking Stop).
+  async function stopSubagent(childSessionId, parentSessionId) {
+    await rt.load()
+    if (typeof childSessionId !== 'string' || childSessionId === '') return false
+    const liveAgent = serviceOf(ctx, 'agents')?.get?.(childSessionId)
+    // Derive parentage strictly from trusted host state; never trust caller-supplied parentSessionId alone.
+    const parentOf = (id) => {
+      const fromMap = subagentParent.get(id) ?? subagentJobParents.get(id)
+      if (typeof fromMap === 'string' && fromMap !== '') return fromMap
+      const ag = id === childSessionId ? liveAgent : serviceOf(ctx, 'agents')?.get?.(id)
+      const hdr = ag?.session?.header
+      if (hdr?.origin === 'subagent' && typeof hdr.parentSession === 'string' && hdr.parentSession !== '') {
+        return hdr.parentSession
+      }
+      return undefined
+    }
+    const knownParent = parentOf(childSessionId)
+    if (!knownParent) return false
+    const isDirectOwned = (id) => typeof id === 'string' && id !== '' && (
+      rt.agentOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.chatOwners?.has?.(id) === true
+    )
+    // Walk the trusted ancestor chain to verify both root ownership and optional caller-claimed parentSessionId.
+    const seen = new Set([childSessionId])
+    let cursor = knownParent
+    let ownedRoot = false
+    let matchedClaim = typeof parentSessionId !== 'string' || parentSessionId === ''
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === parentSessionId) matchedClaim = true
+      if (isDirectOwned(cursor)) ownedRoot = true
+      cursor = parentOf(cursor)
+    }
+    if (!ownedRoot || !matchedClaim) return false
+    let stopped = false
+    try {
+      const interrupted = await serviceOf(ctx, 'subagents')?.interrupt?.(childSessionId, { kind: 'user', parentSessionId: knownParent })
+      if (interrupted) stopped = true
+    } catch { /* ignore */ }
+    if (liveAgent && typeof liveAgent.cancel === 'function') {
+      try {
+        liveAgent.cancel({ kind: 'user' })
+        stopped = true
+      } catch { /* ignore */ }
+    }
+    return stopped
+  }
+
   // Stop for a DSH Agent: cancels only `sessionId` when specified (and owned by this Agent),
   // or ends every running Session of the Agent when omitted (e.g. phone-wide Stop).
   async function stopAgent(agentId, sessionId) {
@@ -2612,5 +2662,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

@@ -3,7 +3,9 @@ import { createRoot } from 'react-dom/client'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { ensureLocale, installLocale } from '../../../ds-bot/src/client/i18n.js'
 import { installMotionRest } from '../../../ds-bot/src/client/motion-rest.js'
-import { createLocale, setAppLocaleService } from './locale.js'
+import { readSavedPrefs } from '../../../ds-bot/src/client/team-core/store.js'
+import { readAppearance } from '../../../ds-bot/src/shared/appearance.js'
+import { createLocale, registerBuiltinPresetLocales, setAppLocaleService } from './locale.js'
 import { App } from './app.js'
 import { openSessionFollow } from './api.js'
 import { startInitialStatePrefetch } from './boot-prefetch.js'
@@ -41,6 +43,7 @@ globalThis.dsBotApp?.onSystemLanguage?.((tag) => {
   appLocale.syncSystemTag(tag)
 })
 setAppLocaleService(appLocale)
+registerBuiltinPresetLocales(appLocale)
 installLocale(appLocale, {
   onError: (_lang, err) => { noteClientError('i18n-load', err) },
 })
@@ -85,7 +88,7 @@ document.documentElement.dataset.dsbDesktop = ''
 if (/mac/iu.test(navigator.userAgentData?.platform ?? navigator.platform)) document.documentElement.dataset.mac = ''
 
 // Light or dark before the team arrives; then the team's choice (mode.js).
-paintMode(undefined)
+paintMode(readAppearance(readSavedPrefs()?.appearance).mode)
 
 const root = createRoot(document.getElementById('root'))
 const INITIAL_SYSTEM_LANG_WAIT_MS = 150
