@@ -524,6 +524,30 @@ test('a background part moves on when its deferred local profile is removed', as
   assert.ok(env.selected.some(([id, ref]) => id === task.sessionId && ref === DS))
 })
 
+test('the scheduler keeps a deferred local task out of a busy workspace', async (t) => {
+  const saved = team()
+  Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })
+  const env = await start(t, { saved })
+  const bot = env.rt.botOf('b')
+  const task = await env.rt.openTaskPart(bot, 'b', { id: 'local-work', title: 'Local work', status: 'running' }, { fork: false })
+  env.lastRoute.set('b', { provider: 'local-acp-fake', model: 'default' })
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: DS, confirm: true })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  await until(() => env.archived.some(([id]) => id === 'b'), 'foreground rollover')
+  const other = await env.rt.openTaskPart(bot, bot.sessionId, { id: 'api-work', title: 'API work', status: 'running' }, { fork: false })
+  const db = env.rt.coordDb
+  const { work: local } = db.createWork({ kind: 'task', botId: bot.id, sessionId: task.sessionId, workspaceDir: env.root, workspaceMode: 'read' })
+  const { work: api } = db.createWork({ kind: 'task', botId: bot.id, sessionId: other.sessionId, workspaceDir: env.root, workspaceMode: 'read' })
+
+  db.receiveMessage({ workId: api.workId, kind: 'request', bodyPreview: 'Work in the shared folder', wake: true })
+  await env.rt.kickScheduler({ workId: api.workId })
+  assert.equal(db.getWork(api.workId).status, 'running')
+  db.receiveMessage({ workId: local.workId, kind: 'request', bodyPreview: 'Work in the same folder', wake: true })
+  await env.rt.kickScheduler({ workId: local.workId })
+  assert.equal(db.getWork(local.workId).status, 'queued')
+  assert.equal(env.agentOf(task.sessionId).calls.length, 0)
+})
+
 test('reselecting the active composer model cancels a pending rollover', async (t) => {
   const env = await start(t)
   const agent = env.agentOf('b')

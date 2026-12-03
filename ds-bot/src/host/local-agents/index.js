@@ -496,25 +496,21 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   }
   // The model the Bot asked for decides, not the one last applied, which lags behind it.
   const engineOfBot = bot => engineOf(bot?.model ?? bot?.appliedModel)
-  const localAgentOf = (bot) => {
-    const ref = bot?.model ?? bot?.appliedModel
+  const localAgentOf = (bot, sessionId) => {
+    const held = sessionId === undefined ? undefined : (rt.pendingChatModel?.(sessionId) ?? rt.deferredTaskModel?.(sessionId, bot))
+    const ref = held === undefined ? bot?.model ?? bot?.appliedModel : held.previousRef
     return ref !== undefined && isLocalAgentRef(ref) ? ref : undefined
   }
-  const isLocalAgentSession = (sessionId) => {
-    const pending = rt.pendingChatModel?.(sessionId) ?? rt.deferredTaskModel?.(sessionId)
-    if (pending !== undefined) return isLocalAgentRef(pending.previousRef)
-    const bot = rt.botOf(rt.selfOf(sessionId))
-    return bot !== undefined && localAgentOf(bot) !== undefined
-  }
+  const isLocalAgentSession = sessionId => localAgentOf(rt.botOf(rt.selfOf(sessionId)), sessionId) !== undefined
 
   // Honest execution boundaries for the coordination scheduler (`dsh-adapter.js`):
   // local CLIs own their internal tool loop, cannot be mid-turn forked to background,
   // serialize per CLI session, and require exclusive workspace access unless isolated.
-  const localAgentCapability = (botOrId) => {
+  const localAgentCapability = (botOrId, sessionId) => {
     const bot = typeof botOrId === 'string'
       ? (rt.botOf?.(botOrId) ?? rt.botOf?.(rt.selfOf?.(botOrId)))
       : botOrId
-    const ref = localAgentOf(bot)
+    const ref = localAgentOf(bot, sessionId)
     if (ref === undefined) {
       return {
         isLocalAgent: false,

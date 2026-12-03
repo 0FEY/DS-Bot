@@ -2102,15 +2102,16 @@ export function install(rt) {
 
     // Enforce strict 1:1 active claim mutual exclusion on every session (DSH & local CLI alike),
     // never stealing a session already running a user turn, plus exclusive workspace boundary for local CLI engines.
-    const cliCap = rt.localAgentCapability?.(work.botId)
+    const cliCap = rt.localAgentCapability?.(work.botId, sessionId)
     if (pruneStaleActiveClaim(sessionId) !== undefined) {
       coordDb.requeueInterruptedWork(work.workId, { reason: cliCap?.serialPerSession ? 'cli_session_busy' : 'session_busy' })
       return 'deferred'
     }
-    if (cliCap?.exclusiveWorkspace && work.kind !== 'foreground' && work.workspaceDir) {
-      for (const active of activeClaims.values()) {
+    if (work.kind !== 'foreground' && work.workspaceDir) {
+      for (const [activeSessionId, active] of activeClaims) {
         const runningWork = coordDb.getWork(active.workId)
-        if (runningWork && runningWork.botId === work.botId && runningWork.workspaceDir === work.workspaceDir) {
+        if (runningWork && runningWork.botId === work.botId && runningWork.workspaceDir === work.workspaceDir
+          && (cliCap?.exclusiveWorkspace || rt.localAgentCapability?.(runningWork.botId, activeSessionId)?.exclusiveWorkspace)) {
           coordDb.requeueInterruptedWork(work.workId, { reason: 'cli_workspace_busy' })
           return 'deferred'
         }
