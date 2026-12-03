@@ -50344,7 +50344,7 @@ var EDIT_KINDS = [...KINDS, ["cron", "Cron"], ["rrule", "Custom schedule"]];
 var UNITS = [["minutes", 60, "minutes"], ["hours", 3600, "hours"], ["days", 86400, "days"]];
 var EDIT_UNITS = [["seconds", 1, "seconds"], ...UNITS];
 function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
-  const originalTarget = task?.botId ?? task?.roomId;
+  const originalTarget = task?.roomId ?? task?.botId;
   const [target, setTarget] = (0, import_react35.useState)(originalTarget ?? start ?? roster.bots[0]?.id ?? "");
   const [title, setTitle] = (0, import_react35.useState)(task?.title ?? "");
   const [prompt, setPrompt] = (0, import_react35.useState)(task?.prompt ?? "");

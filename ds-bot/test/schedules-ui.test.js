@@ -198,6 +198,54 @@ test('SchedulesPage edits an existing task and keeps the form open when saving f
   assert.notEqual(next(after), next(before))
 })
 
+test('SchedulesPage can move a Bot’s group task into its direct chat', async (t) => {
+  const globals = { window: globalThis.window, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame }
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) }
+  globalThis.requestAnimationFrame = () => 0
+  globalThis.cancelAnimationFrame = () => {}
+  const code = await loadSchedulesModule()
+  const harness = makeReact()
+  t.after(() => {
+    try { harness.unmount() } finally {
+      for (const [key, value] of Object.entries(globals)) {
+        if (value === undefined) delete globalThis[key]
+        else globalThis[key] = value
+      }
+    }
+  })
+  const createElement = harness.React.createElement
+  let destination
+  harness.React.createElement = (type, props, ...children) => {
+    if (typeof type === 'function' && props?.['aria-label'] === 'Send to') {
+      destination = props
+      return createElement('div', null)
+    }
+    return createElement(type, props, ...children)
+  }
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => harness.React)
+  const room = { id: 'g1', name: 'Launch', members: ['b1'] }
+  const roster = { ...ROSTER, rooms: [room], roomsById: { g1: room } }
+  const task = {
+    id: 'schedule-1', botId: 'b1', roomId: 'g1', sessionId: 'group-member-session',
+    title: 'Morning report', prompt: 'Summarize', kind: 'every', everySeconds: 300,
+    status: 'active', updatedAt: '2026-12-01T00:00:00Z', scheduledAt: '2099-01-01T01:00:00Z',
+  }
+  const view = { available: true, canPause: true, tasks: [task] }
+  const calls = []
+  const actions = { schedules: async () => view, scheduleEdit: async edit => { calls.push(edit); return view } }
+  const draw = () => harness.render(createElement(mod.exports.SchedulesPage, { roster, actions }))
+  draw()
+  await tick()
+  findAll(draw(), node => node.props?.['aria-label'] === 'Edit task')[0].props.onClick()
+  draw()
+  assert.equal(destination.value, 'g1', 'the edit form selects the group delivery target, not its Bot')
+  destination.onChange('b1')
+  findAll(draw(), node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await tick()
+  assert.deepEqual(calls, [{ id: task.id, sessionId: task.sessionId, expectedUpdatedAt: task.updatedAt, target: 'b1' }])
+})
+
 test('SchedulesPage surfaces load errors with Retry instead of hanging on Loading…', async (t) => {
   const code = await loadSchedulesModule()
   const harness = makeReact()

@@ -216,7 +216,7 @@ const EDIT_UNITS = [['seconds', 1, 'seconds'], ...UNITS]
 
 function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
   // A task goes to a Bot's chat or to a group chat, where it reads as your message.
-  const originalTarget = task?.botId ?? task?.roomId
+  const originalTarget = task?.roomId ?? task?.botId
   const [target, setTarget] = useState(originalTarget ?? start ?? roster.bots[0]?.id ?? '')
   const [title, setTitle] = useState(task?.title ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
