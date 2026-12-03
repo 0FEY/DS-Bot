@@ -428,6 +428,9 @@ export const ZH = {
   'Next part: {model}': '下一段：{model}',
   'Next part': '下一段',
   'Chat model: {model}': '聊天模型：{model}',
+  'Future messages will use {model} from the next part.': '从下一段开始，后续消息将使用 {model}。',
+  'This chat already uses {model}.': '此聊天已在使用 {model}。',
+  'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.': '仍可查看此前的消息。下一段只会接收有限的交接内容，不会继承完整的工作上下文或本地 Agent 的内部会话。',
   // Add-provider form
   'Still needed: {fields}': '还差：{fields}',
   'At least one model': '至少一个模型',

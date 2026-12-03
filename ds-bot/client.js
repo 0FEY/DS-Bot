@@ -475,6 +475,9 @@ var init_zh = __esm({
       "Next part: {model}": "下一段：{model}",
       "Next part": "下一段",
       "Chat model: {model}": "聊天模型：{model}",
+      "Future messages will use {model} from the next part.": "从下一段开始，后续消息将使用 {model}。",
+      "This chat already uses {model}.": "此聊天已在使用 {model}。",
+      "Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.": "仍可查看此前的消息。下一段只会接收有限的交接内容，不会继承完整的工作上下文或本地 Agent 的内部会话。",
       // Add-provider form
       "Still needed: {fields}": "还差：{fields}",
       "At least one model": "至少一个模型",
@@ -4388,6 +4391,9 @@ var init_ja = __esm({
       "Next part: {model}": "次のパート：{model}",
       "Next part": "次のパート",
       "Chat model: {model}": "チャットのモデル：{model}",
+      "Future messages will use {model} from the next part.": "次のパートから、今後のメッセージには {model} が使われます。",
+      "This chat already uses {model}.": "このチャットではすでに {model} が使われています。",
+      "Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.": "以前のメッセージは引き続き読めます。次のパートには一部の情報だけが引き継がれ、作業コンテキスト全体やローカルエージェントの内部セッションは引き継がれません。",
       // Add-provider form
       "Still needed: {fields}": "まだ必要: {fields}",
       "At least one model": "モデルを1つ以上",
@@ -8625,6 +8631,9 @@ var init_ko = __esm({
       "Next part: {model}": "다음 파트: {model}",
       "Next part": "다음 파트",
       "Chat model: {model}": "채팅 모델: {model}",
+      "Future messages will use {model} from the next part.": "다음 파트부터 새 메시지에 {model} 모델을 사용합니다.",
+      "This chat already uses {model}.": "이 채팅은 이미 {model} 모델을 사용하고 있습니다.",
+      "Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.": "이전 메시지는 계속 읽을 수 있습니다. 다음 파트에는 일부 정보만 전달되며, 전체 작업 컨텍스트나 로컬 에이전트의 내부 세션은 이어지지 않습니다.",
       // Add-provider form
       "Still needed: {fields}": "아직 필요: {fields}",
       "At least one model": "모델 하나 이상",
@@ -12902,6 +12911,9 @@ var init_es = __esm({
       "Next part: {model}": "Siguiente parte: {model}",
       "Next part": "Siguiente parte",
       "Chat model: {model}": "Modelo del chat: {model}",
+      "Future messages will use {model} from the next part.": "Los mensajes futuros usarán {model} a partir de la siguiente parte.",
+      "This chat already uses {model}.": "Este chat ya usa {model}.",
+      "Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.": "Los mensajes anteriores siguen disponibles para leer. La siguiente parte recibe un traspaso limitado; no hereda todo el contexto de trabajo ni la sesión interna de un agente local.",
       // Add-provider form
       "Still needed: {fields}": "Falta: {fields}",
       "At least one model": "Al menos un modelo",
@@ -17174,6 +17186,9 @@ var init_fr = __esm({
       "Next part: {model}": "Prochaine partie : {model}",
       "Next part": "Prochaine partie",
       "Chat model: {model}": "Modèle du chat : {model}",
+      "Future messages will use {model} from the next part.": "Les prochains messages utiliseront {model} à partir de la prochaine partie.",
+      "This chat already uses {model}.": "Ce chat utilise déjà {model}.",
+      "Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.": "Les messages précédents restent lisibles. La prochaine partie reçoit une transmission limitée ; elle n’hérite ni du contexte de travail complet ni de la session interne d’un agent local.",
       // Add-provider form
       "Still needed: {fields}": "Encore nécessaire : {fields}",
       "At least one model": "Au moins un modèle",
@@ -21411,6 +21426,9 @@ var init_de = __esm({
       "Next part: {model}": "Nächster Teil: {model}",
       "Next part": "Nächster Teil",
       "Chat model: {model}": "Chatmodell: {model}",
+      "Future messages will use {model} from the next part.": "Künftige Nachrichten verwenden ab dem nächsten Teil {model}.",
+      "This chat already uses {model}.": "Dieser Chat verwendet bereits {model}.",
+      "Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.": "Frühere Nachrichten bleiben lesbar. Der nächste Teil erhält eine begrenzte Übergabe; er übernimmt weder den vollständigen Arbeitskontext noch die interne Sitzung eines lokalen Agenten.",
       // Add-provider form
       "Still needed: {fields}": "Noch nötig: {fields}",
       "At least one model": "Mindestens ein Modell",
@@ -81809,13 +81827,21 @@ function chatChoiceDetails(choice) {
   ].filter(Boolean);
 }
 var refreshOnError = (code) => code === "bot/stale" || code === "bot/not-found";
-function SelectionNotice({ notice, contextWarning }) {
-  const parts = /^(Future messages will use |This chat already uses )(.+?)( from the next part\.|\.)$/u.exec(notice);
+function SelectionNotice({ model, contextWarning }) {
+  const slot = "{model}";
+  const text = contextWarning ? t("Future messages will use {model} from the next part.", { model: slot }) : t("This chat already uses {model}.", { model: slot });
+  const [before, after] = text.split(slot);
   return (0, import_react96.createElement)(
     import_react96.Fragment,
     null,
-    parts ? [parts[1], (0, import_react96.createElement)("strong", { key: "label" }, parts[2]), parts[3]] : notice,
-    contextWarning ? (0, import_react96.createElement)("span", { style: { display: "block" } }, contextWarning) : null
+    before,
+    (0, import_react96.createElement)("strong", null, model),
+    after,
+    contextWarning ? (0, import_react96.createElement)(
+      "span",
+      { style: { display: "block" } },
+      t("Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.")
+    ) : null
   );
 }
 function ChatModelPicker({ bot, roster, sessionId, actions }) {
@@ -81859,7 +81885,8 @@ function ChatModelPicker({ bot, roster, sessionId, actions }) {
     try {
       const selection = await call("chat-model-select", { sessionId, ref: choice.ref, ...confirm ? { confirm: true } : {} });
       dismiss();
-      actions.notice({ kind: "success", content: (0, import_react96.createElement)(SelectionNotice, selection) });
+      const model = selection.label ?? /^(?:Future messages will use (.+) from the next part\.|This chat already uses (.+)\.)$/u.exec(selection.notice)?.slice(1).find(Boolean) ?? labelOf2(choice.ref);
+      actions.notice({ kind: "success", content: (0, import_react96.createElement)(SelectionNotice, { model, contextWarning: selection.contextWarning }) });
       if (selection.sessionId !== sessionId) {
         retired.current = true;
         setView(null);

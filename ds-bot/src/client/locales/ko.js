@@ -569,6 +569,9 @@ export const KO = {
   'Next part: {model}': '다음 파트: {model}',
   'Next part': '다음 파트',
   'Chat model: {model}': '채팅 모델: {model}',
+  'Future messages will use {model} from the next part.': '다음 파트부터 새 메시지에 {model} 모델을 사용합니다.',
+  'This chat already uses {model}.': '이 채팅은 이미 {model} 모델을 사용하고 있습니다.',
+  'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.': '이전 메시지는 계속 읽을 수 있습니다. 다음 파트에는 일부 정보만 전달되며, 전체 작업 컨텍스트나 로컬 에이전트의 내부 세션은 이어지지 않습니다.',
   // Add-provider form
   'Still needed: {fields}': '아직 필요: {fields}',
   'At least one model': '모델 하나 이상',

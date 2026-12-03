@@ -39,11 +39,16 @@ export function chatChoiceDetails(choice) {
 
 const refreshOnError = code => code === 'bot/stale' || code === 'bot/not-found'
 
-function SelectionNotice({ notice, contextWarning }) {
-  const parts = /^(Future messages will use |This chat already uses )(.+?)( from the next part\.|\.)$/u.exec(notice)
+function SelectionNotice({ model, contextWarning }) {
+  const slot = '{model}'
+  const text = contextWarning
+    ? t('Future messages will use {model} from the next part.', { model: slot })
+    : t('This chat already uses {model}.', { model: slot })
+  const [before, after] = text.split(slot)
   return h(Fragment, null,
-    parts ? [parts[1], h('strong', { key: 'label' }, parts[2]), parts[3]] : notice,
-    contextWarning ? h('span', { style: { display: 'block' } }, contextWarning) : null)
+    before, h('strong', null, model), after,
+    contextWarning ? h('span', { style: { display: 'block' } },
+      t('Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.')) : null)
 }
 
 export function ChatModelPicker({ bot, roster, sessionId, actions }) {
@@ -89,7 +94,9 @@ export function ChatModelPicker({ bot, roster, sessionId, actions }) {
     try {
       const selection = await call('chat-model-select', { sessionId, ref: choice.ref, ...(confirm ? { confirm: true } : {}) })
       dismiss()
-      actions.notice({ kind: 'success', content: h(SelectionNotice, selection) })
+      const model = selection.label ?? /^(?:Future messages will use (.+) from the next part\.|This chat already uses (.+)\.)$/u
+        .exec(selection.notice)?.slice(1).find(Boolean) ?? labelOf(choice.ref)
+      actions.notice({ kind: 'success', content: h(SelectionNotice, { model, contextWarning: selection.contextWarning }) })
       if (selection.sessionId !== sessionId) {
         retired.current = true
         setView(null)

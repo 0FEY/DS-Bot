@@ -563,6 +563,9 @@ export const FR = {
   'Next part: {model}': 'Prochaine partie : {model}',
   'Next part': 'Prochaine partie',
   'Chat model: {model}': 'Modèle du chat : {model}',
+  'Future messages will use {model} from the next part.': 'Les prochains messages utiliseront {model} à partir de la prochaine partie.',
+  'This chat already uses {model}.': 'Ce chat utilise déjà {model}.',
+  'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.': 'Les messages précédents restent lisibles. La prochaine partie reçoit une transmission limitée ; elle n’hérite ni du contexte de travail complet ni de la session interne d’un agent local.',
   // Add-provider form
   "Still needed: {fields}": "Encore nécessaire : {fields}",
   "At least one model": "Au moins un modèle",

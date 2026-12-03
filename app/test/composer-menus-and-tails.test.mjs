@@ -303,7 +303,8 @@ test('a current Bot DM can pick another model for its next part', async () => {
     }
     if (endpoint === 'chat-model-select') return {
       sessionId: bot.sessionId, currentRef: 'ds/flash', pendingRef: 'ds/pro',
-      notice: 'Future messages will use Pro from the next part.', contextWarning: null,
+      notice: 'Future messages will use Pro from the next part.',
+      contextWarning: 'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.',
     }
     throw new Error(`Unexpected endpoint: ${endpoint}`)
   }
@@ -321,6 +322,16 @@ test('a current Bot DM can pick another model for its next part', async () => {
     assert.ok(find(node => node.props['aria-label'] === 'Chat model: Flash'))
     assert.ok(find(node => node.props['aria-label'] === 'Next part: Pro'))
     assert.equal(notices.length, 1)
+    await ensureLocale('fr')
+    const stopLocale = installLocale(createLocale('fr'))
+    try {
+      const notice = mount(() => notices[0].content, {}).render()
+      assert.equal(textOf(all(notice, node => node.type === 'strong')[0]), 'Pro')
+      assert.match(textOf(notice), /Les prochains messages utiliseront\s+Pro\s+à partir de la prochaine partie\./u)
+      assert.match(textOf(notice), /Les messages précédents restent lisibles\./u)
+    } finally {
+      stopLocale()
+    }
   } finally {
     sandbox.__testCall = previousCall
     inst.unmount()

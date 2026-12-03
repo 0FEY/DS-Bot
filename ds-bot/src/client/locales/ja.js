@@ -563,6 +563,9 @@ export const JA = {
   'Next part: {model}': '次のパート：{model}',
   'Next part': '次のパート',
   'Chat model: {model}': 'チャットのモデル：{model}',
+  'Future messages will use {model} from the next part.': '次のパートから、今後のメッセージには {model} が使われます。',
+  'This chat already uses {model}.': 'このチャットではすでに {model} が使われています。',
+  'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.': '以前のメッセージは引き続き読めます。次のパートには一部の情報だけが引き継がれ、作業コンテキスト全体やローカルエージェントの内部セッションは引き継がれません。',
   // Add-provider form
   "Still needed: {fields}": "まだ必要: {fields}",
   "At least one model": "モデルを1つ以上",
