@@ -2410,24 +2410,27 @@ export function install(rt) {
         // only guard weakly-inferred works.
         const verified = typeof event.verifiedWorkId === 'string' && event.verifiedWorkId === infoWorkId
         const rejectedLiveClaim = initialActive !== undefined && dbWork !== undefined && initialActive.workId === dbWork.workId
-        // Distinguish startup-sweep requeues (which allow non-retried original turns to
-        // settle during restart hydration) from paused/manually-resumed works and delayed
-        // auto-retries (`retried: true`), neither of which may force-settle a `queued` work
-        // with cleared claim fields or an explicitly invalidated pre-pause claimToken.
-        const invalidatedClaim = typeof event.info?.coordClaimToken === 'string' && event.info.coordClaimToken !== ''
-          && Array.isArray(dbWork?.meta?.invalidatedClaimTokens)
-          && dbWork.meta.invalidatedClaimTokens.includes(event.info.coordClaimToken)
-        const requiresLiveRunningClaim = (event.info?.retried === true || dbWork?.meta?.resumedFromPause === true)
-          && ((typeof event.info?.coordClaimToken === 'string' && event.info.coordClaimToken !== '')
-            || (typeof event.info?.coordDeliveryKey === 'string' && event.info.coordDeliveryKey !== ''))
+        // Allowlist restart-hydration fallback: when `event.info` carries claim evidence,
+        // it may settle `dbWork` ONLY if it matches the currently running claim OR (for
+        // non-retried original turns) matches the exact `meta.requeuedClaim` allowlisted by
+        // startup recovery. Manual pause/resume revokes `requeuedClaim`, so pre-pause turns
+        // and stale retries can never force-settle a `queued` work across any number of cycles.
+        const hasClaimEvidenceOnInfo = (typeof event.info?.coordClaimToken === 'string' && event.info.coordClaimToken !== '')
+          || (typeof event.info?.coordDeliveryKey === 'string' && event.info.coordDeliveryKey !== '')
+        const matchesRunningClaim = dbWork?.status === 'running'
+          && (typeof event.info?.coordClaimToken !== 'string' || event.info.coordClaimToken === '' || dbWork.claimToken === event.info.coordClaimToken)
+          && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || dbWork.activeDeliveryKey === event.info.coordDeliveryKey)
+        const requeuedClaim = dbWork?.meta?.requeuedClaim && typeof dbWork.meta.requeuedClaim === 'object'
+          ? dbWork.meta.requeuedClaim
+          : undefined
+        const matchesRequeuedClaim = event.info?.retried !== true
+          && dbWork?.status === 'queued'
+          && requeuedClaim !== undefined
+          && (typeof event.info?.coordClaimToken !== 'string' || event.info.coordClaimToken === '' || requeuedClaim.claimToken === event.info.coordClaimToken)
+          && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || requeuedClaim.deliveryKey === null || requeuedClaim.deliveryKey === event.info.coordDeliveryKey)
         const infoMatchesDbWork = dbWork !== undefined
-          && !invalidatedClaim
           && infoMatchesClaim(event.info, { workId: dbWork.workId, claimToken: dbWork.claimToken, deliveryKey: dbWork.activeDeliveryKey })
-          && (!requiresLiveRunningClaim || (
-            dbWork.status === 'running'
-            && (typeof event.info?.coordClaimToken !== 'string' || event.info.coordClaimToken === '' || dbWork.claimToken === event.info.coordClaimToken)
-            && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || dbWork.activeDeliveryKey === event.info.coordDeliveryKey)
-          ))
+          && (!hasClaimEvidenceOnInfo || matchesRunningClaim || matchesRequeuedClaim)
         if (dbWork
           && !rejectedLiveClaim
           && (verified || (dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work' && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')))

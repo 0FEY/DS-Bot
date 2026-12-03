@@ -3024,6 +3024,38 @@ describe('PR #2951 concurrency review regressions', () => {
       'queued',
       'a non-retried pre-pause turn must never force-settle a manually resumed queued work',
     )
+
+    // Sweep -> manual pause/resume -> new claim -> second sweep: the pre-pause original turn
+    // STILL must never settle the queued work even after a later claim was itself swept.
+    const workCycle = host.rt.coordDb.createWork({
+      workId: 'w-sweep-pause-claim-sweep',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId,
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: workCycle.workId, kind: 'request', bodyPreview: 'cycle 1', wake: true })
+    await host.rt.kickScheduler({ workId: workCycle.workId })
+    const gen1Orig = host.agentOf(sessionId).calls.at(-1)
+    host.rt.coordDb.reconcileDeliveryStatus({ workId: workCycle.workId, deliveryStatus: { status: 'not_found' } })
+    host.rt.coordDb.pauseWork(workCycle.workId, { reason: 'manual_pause' })
+    host.rt.coordDb.resumeWork(workCycle.workId, { resumeChain: false })
+    host.rt.pruneStaleActiveClaim?.(sessionId)
+    const gen2Claim = host.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: workCycle.workId })
+    host.rt.coordDb.beginDeliveryAttempt({ workId: workCycle.workId, claimToken: gen2Claim.claimToken, throughSeq: gen2Claim.claimedInboxSeq, sessionId })
+    host.rt.coordDb.reconcileDeliveryStatus({ workId: workCycle.workId, deliveryStatus: { status: 'not_found' } })
+    assert.equal(host.rt.coordDb.getWork(workCycle.workId).status, 'queued')
+
+    host.run(sessionId, 10, gen1Orig)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Gen1 pre-pause turn finished after gen2 sweep' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 10, reason: { kind: 'completed' } })
+    assert.equal(
+      host.rt.coordDb.getWork(workCycle.workId).status,
+      'queued',
+      'pre-pause gen1 turn must never match gen2 requeuedClaim allowlist',
+    )
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {

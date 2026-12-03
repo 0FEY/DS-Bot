@@ -1842,6 +1842,37 @@ export function openCoordinationDb({
     return rows.map(mapReady)
   }
 
+  // Allowlist metadata for restart-hydration fallback: ONLY a claim requeued by startup
+  // recovery (`reconcileDeliveryStatus` / `requeueInterruptedWork`) may force-settle a
+  // `queued` work via its non-retried original turn; manual pause/resume, new claims, and
+  // terminal settlement immediately revoke that eligibility.
+  const withRequeuedClaimMeta = (workRow) => {
+    const meta = fromJson(workRow.meta_json) ?? {}
+    if (typeof workRow.claim_token === 'string' && workRow.claim_token !== '') {
+      return toJson({
+        ...meta,
+        requeuedClaim: {
+          claimToken: workRow.claim_token,
+          deliveryKey: typeof workRow.active_delivery_key === 'string' && workRow.active_delivery_key !== ''
+            ? workRow.active_delivery_key
+            : null,
+        },
+      })
+    }
+    if (meta.requeuedClaim === undefined) return workRow.meta_json
+    const cleaned = { ...meta }
+    delete cleaned.requeuedClaim
+    return Object.keys(cleaned).length > 0 ? toJson(cleaned) : null
+  }
+
+  const withoutRequeuedClaimMeta = (metaJson) => {
+    const meta = fromJson(metaJson)
+    if (!meta || meta.requeuedClaim === undefined) return metaJson
+    const cleaned = { ...meta }
+    delete cleaned.requeuedClaim
+    return Object.keys(cleaned).length > 0 ? toJson(cleaned) : null
+  }
+
   function claimReady({
     botId,
     workId,
@@ -1888,13 +1919,7 @@ export function openCoordinationDb({
         // consumed by an earlier turn's batch, so batch membership never has to be inferred
         // from `read_at` timestamps (which collide within one millisecond and are absent on
         // an unclaimed work). NULL on rows claimed before this column existed.
-        const workMeta = fromJson(work.meta_json)
-        let nextMetaJson = work.meta_json
-        if (workMeta && workMeta.resumedFromPause !== undefined) {
-          const cleaned = { ...workMeta }
-          delete cleaned.resumedFromPause
-          nextMetaJson = Object.keys(cleaned).length > 0 ? toJson(cleaned) : null
-        }
+        const nextMetaJson = withoutRequeuedClaimMeta(work.meta_json)
         db.prepare(`
           UPDATE works
           SET status = 'running',
@@ -2017,7 +2042,7 @@ export function openCoordinationDb({
           consumesInbox: false,
         },
       }
-      delete nextMeta.resumedFromPause
+      delete nextMeta.requeuedClaim
       db.prepare(`
         UPDATE works
         SET status = 'running',
@@ -2414,6 +2439,7 @@ export function openCoordinationDb({
       }
 
       if (status === 'not_found' || (status === 'aborted' && !consumed)) {
+        const nextMetaJson = withRequeuedClaimMeta(work)
         db.prepare(`
           UPDATE works
           SET status = 'queued',
@@ -2422,9 +2448,10 @@ export function openCoordinationDb({
               claimed_at = NULL,
               active_delivery_key = NULL,
               active_turn = NULL,
+              meta_json = ?,
               updated_at = ?
           WHERE work_id = ?
-        `).run(ts, workId)
+        `).run(nextMetaJson, ts, workId)
         const refreshed = stmt.getWork.get(workId)
         enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, 'restart_reconcile', ts)
         return { action: 'requeue', work: mapWork(stmt.getWork.get(workId)) }
@@ -2447,6 +2474,7 @@ export function openCoordinationDb({
           })
           return { action: 'needs_verification', work: paused.work }
         }
+        const nextMetaJson = withRequeuedClaimMeta(work)
         db.prepare(`
           UPDATE works
           SET status = 'queued',
@@ -2455,9 +2483,10 @@ export function openCoordinationDb({
               claimed_at = NULL,
               active_delivery_key = NULL,
               active_turn = NULL,
+              meta_json = ?,
               updated_at = ?
           WHERE work_id = ?
-        `).run(ts, workId)
+        `).run(nextMetaJson, ts, workId)
         const refreshed = stmt.getWork.get(workId)
         enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority, 'aborted_retry', ts)
         return { action: 'requeue', work: mapWork(stmt.getWork.get(workId)) }
@@ -2849,11 +2878,12 @@ export function openCoordinationDb({
         WHERE work_id = ?
       `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
       const terminalMeta = fromJson(work.meta_json)
-      if (terminalMeta && (terminalMeta.pendingDirectContinuations !== undefined || terminalMeta.activeDirectContinuation !== undefined || terminalMeta.activeDelivery !== undefined)) {
+      if (terminalMeta && (terminalMeta.pendingDirectContinuations !== undefined || terminalMeta.activeDirectContinuation !== undefined || terminalMeta.activeDelivery !== undefined || terminalMeta.requeuedClaim !== undefined)) {
         const cleanedMeta = { ...terminalMeta }
         delete cleanedMeta.pendingDirectContinuations
         delete cleanedMeta.activeDirectContinuation
         delete cleanedMeta.activeDelivery
+        delete cleanedMeta.requeuedClaim
         db.prepare('UPDATE works SET meta_json = ? WHERE work_id = ?').run(toJson(cleanedMeta), workId)
       }
       stmt.deleteReady.run(workId)
@@ -3107,13 +3137,7 @@ export function openCoordinationDb({
         WHERE work_id = ?
       `)
       for (const target of targets) {
-        let nextMetaJson = target.meta_json
-        if (typeof target.claim_token === 'string' && target.claim_token !== '') {
-          const meta = fromJson(target.meta_json) ?? {}
-          const prev = Array.isArray(meta.invalidatedClaimTokens) ? meta.invalidatedClaimTokens : []
-          const nextTokens = prev.includes(target.claim_token) ? prev : [...prev, target.claim_token].slice(-16)
-          nextMetaJson = toJson({ ...meta, invalidatedClaimTokens: nextTokens })
-        }
+        const nextMetaJson = withoutRequeuedClaimMeta(target.meta_json)
         updateStmt.run(status, toSql(reason), toJson(detail), nextMetaJson, ts, target.work_id)
         stmt.deleteReady.run(target.work_id)
         pausedWorkIds.push(target.work_id)
@@ -3166,17 +3190,8 @@ export function openCoordinationDb({
       // Pass 1: move all resumed targets out of paused/needs_verification first so
       // `blockingRequiredWaitsFor` sees concurrently resumed children as live again.
       for (const target of targets) {
-        const meta = fromJson(target.meta_json) ?? {}
-        const prev = Array.isArray(meta.invalidatedClaimTokens) ? meta.invalidatedClaimTokens : []
-        const nextTokens = typeof target.claim_token === 'string' && target.claim_token !== '' && !prev.includes(target.claim_token)
-          ? [...prev, target.claim_token].slice(-16)
-          : prev
-        const nextMeta = {
-          ...meta,
-          resumedFromPause: true,
-          ...(nextTokens.length > 0 ? { invalidatedClaimTokens: nextTokens } : {}),
-        }
-        clearPause.run(resetProgress ? 1 : 0, resetProgress ? 1 : 0, resetProgress ? 1 : 0, toJson(nextMeta), ts, target.work_id)
+        const nextMetaJson = withoutRequeuedClaimMeta(target.meta_json)
+        clearPause.run(resetProgress ? 1 : 0, resetProgress ? 1 : 0, resetProgress ? 1 : 0, nextMetaJson, ts, target.work_id)
         resumedWorkIds.push(target.work_id)
       }
       // Pass 2: queue targets with no open required waits, or non-group targets that have
@@ -3319,6 +3334,8 @@ export function openCoordinationDb({
       }
       const ts = now()
       clearPendingSessionBindMeta(work, ts)
+      const currentForRequeue = stmt.getWork.get(workId)
+      const nextMetaJson = withRequeuedClaimMeta(currentForRequeue)
       db.prepare(`
         UPDATE works
         SET status = 'queued',
@@ -3327,9 +3344,10 @@ export function openCoordinationDb({
             claimed_at = NULL,
             active_delivery_key = NULL,
             active_turn = NULL,
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
-      `).run(ts, workId)
+      `).run(nextMetaJson, ts, workId)
       const refreshed = stmt.getWork.get(workId)
       enqueueReadyInternal(refreshed, priority ?? (refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority), reason, ts)
       return { requeued: true, work: mapWork(refreshed) }
