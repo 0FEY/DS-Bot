@@ -2613,6 +2613,7 @@ export function openCoordinationDb({
   function yieldWork({
     workId,
     claimToken,
+    requeuedClaim,
     nextStatus,
     expectedRevision,
     expectedInboxSeq,
@@ -2622,7 +2623,9 @@ export function openCoordinationDb({
     pauseDetail,
   }) {
     nonEmptyString(workId, 'workId')
-    nonEmptyString(claimToken, 'claimToken')
+    const hasRequeuedClaim = requeuedClaim && typeof requeuedClaim === 'object'
+      && typeof requeuedClaim.claimToken === 'string' && requeuedClaim.claimToken !== ''
+    if (!hasRequeuedClaim) nonEmptyString(claimToken, 'claimToken')
     if (nextStatus !== undefined) {
       oneOf(nextStatus, ['idle', 'waiting', 'paused', 'needs_verification'], 'nextStatus')
     }
@@ -2633,26 +2636,26 @@ export function openCoordinationDb({
       if (TERMINAL_WORK_STATUSES.has(work.status)) {
         return { yielded: false, conflict: true, reason: 'work_terminal', status: work.status, work: mapWork(work) }
       }
-      if (work.status !== 'running' || work.claim_token !== claimToken) {
+      const existingMeta = hasRequeuedClaim ? fromJson(work.meta_json) : undefined
+      if (hasRequeuedClaim) {
+        const liveRequeued = existingMeta?.requeuedClaim
+        const requeuedMatches = work.status === 'queued'
+          && work.claim_token === null
+          && work.active_delivery_key === null
+          && liveRequeued?.claimToken === requeuedClaim.claimToken
+          && liveRequeued?.deliveryKey === (requeuedClaim.deliveryKey ?? null)
+        if (!requeuedMatches) {
+          return { yielded: false, conflict: true, reason: 'claim_mismatch', status: work.status, work: mapWork(work) }
+        }
+      } else if (work.status !== 'running' || work.claim_token !== claimToken) {
         return { yielded: false, conflict: true, reason: 'claim_mismatch', status: work.status, work: mapWork(work) }
       }
 
       const ts = now()
-      if (ackThroughSeq !== undefined) {
-        const bound = Math.max(0, Math.trunc(ackThroughSeq))
-        stmt.ackInbox.run(ts, workId, bound)
-        db.prepare(`
-          UPDATE works
-          SET last_consumed_seq = MAX(last_consumed_seq, ?),
-              last_delivered_seq = MAX(last_delivered_seq, ?)
-          WHERE work_id = ?
-        `).run(bound, bound, workId)
-      }
-
       const openReqWaits = stmt.countOpenRequiredWaits.get(workId).n
       const blockingReqWaits = blockingRequiredWaitsFor(work)
-      const checkRevision = expectedRevision ?? work.claimed_revision
-      const checkSeq = expectedInboxSeq ?? work.claimed_inbox_seq ?? 0
+      const checkRevision = expectedRevision ?? (hasRequeuedClaim ? requeuedClaim.claimedRevision : undefined) ?? work.claimed_revision
+      const checkSeq = expectedInboxSeq ?? (hasRequeuedClaim ? requeuedClaim.claimedInboxSeq : undefined) ?? work.claimed_inbox_seq ?? 0
       const revisionChanged = checkRevision !== null && checkRevision !== undefined && work.revision !== checkRevision
       // When live required waits remain open, non-foreground works hold partial `result`/`answer`
       // messages until all live required waits resolve (ignoring held/paused call children on
@@ -2664,7 +2667,33 @@ export function openCoordinationDb({
         : stmt.hasUnreadWakingAfter.get(workId, checkSeq)
 
       // Silent notes never block yield; only revision changes or unread waking messages do.
-      if ((revisionChanged || unreadWaking) && nextStatus !== 'paused' && nextStatus !== 'needs_verification') {
+      // For allowlisted startup-requeued claims, even pause/needs_verification must not
+      // override newer revisions or unread waking messages, and we never ack on conflict.
+      if (hasRequeuedClaim && (revisionChanged || unreadWaking)) {
+        const latestWakingSeq = stmt.maxWakingInboxSeq.get(workId).max_seq
+        return {
+          yielded: false,
+          conflict: true,
+          reason: revisionChanged ? 'revision_changed' : 'unread_inbox',
+          requeued: true,
+          currentRevision: work.revision,
+          latestWakingSeq,
+          work: mapWork(work),
+        }
+      }
+
+      if (ackThroughSeq !== undefined) {
+        const bound = Math.max(0, Math.trunc(ackThroughSeq))
+        stmt.ackInbox.run(ts, workId, bound)
+        db.prepare(`
+          UPDATE works
+          SET last_consumed_seq = MAX(last_consumed_seq, ?),
+              last_delivered_seq = MAX(last_delivered_seq, ?)
+          WHERE work_id = ?
+        `).run(bound, bound, workId)
+      }
+
+      if (!hasRequeuedClaim && (revisionChanged || unreadWaking) && nextStatus !== 'paused' && nextStatus !== 'needs_verification') {
         const latestWakingSeq = stmt.maxWakingInboxSeq.get(workId).max_seq
         if (releaseOnConflict) {
           db.prepare(`
@@ -2699,6 +2728,14 @@ export function openCoordinationDb({
         targetStatus = 'waiting'
       }
 
+      const nextMetaJson = hasRequeuedClaim && existingMeta?.requeuedClaim !== undefined
+        ? (() => {
+            const cleaned = { ...existingMeta }
+            delete cleaned.requeuedClaim
+            return Object.keys(cleaned).length > 0 ? toJson(cleaned) : null
+          })()
+        : work.meta_json
+
       db.prepare(`
         UPDATE works
         SET status = ?,
@@ -2709,12 +2746,14 @@ export function openCoordinationDb({
             active_turn = NULL,
             pause_reason = ?,
             pause_detail_json = ?,
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
       `).run(
         targetStatus,
         targetStatus === 'paused' || targetStatus === 'needs_verification' ? toSql(pauseReason) : null,
         targetStatus === 'paused' || targetStatus === 'needs_verification' ? toJson(pauseDetail) : null,
+        nextMetaJson,
         ts,
         workId,
       )
@@ -2736,6 +2775,7 @@ export function openCoordinationDb({
     workId,
     outcome,
     claimToken,
+    requeuedClaim,
     expectedRevision,
     expectedInboxSeq,
     ackThroughSeq,
@@ -2743,6 +2783,7 @@ export function openCoordinationDb({
     releaseOnConflict = true,
     summary,
     resultRef,
+    resolveResultRef,
     resultMeta,
     error,
     explicitPublish = false,
@@ -2752,6 +2793,8 @@ export function openCoordinationDb({
   }) {
     nonEmptyString(workId, 'workId')
     oneOf(outcome, ['done', 'failed', 'stopped'], 'outcome')
+    const hasRequeuedClaim = requeuedClaim && typeof requeuedClaim === 'object'
+      && typeof requeuedClaim.claimToken === 'string' && requeuedClaim.claimToken !== ''
 
     return transaction(() => {
       const work = stmt.getWork.get(workId)
@@ -2798,7 +2841,45 @@ export function openCoordinationDb({
         throw new CoordinationError('coordination/foreground_permanent', 'Foreground work stays active and yields to idle instead of settling as done/failed')
       }
 
-      if (!force && outcome === 'done') {
+      if (hasRequeuedClaim) {
+        const liveMeta = fromJson(work.meta_json)
+        const liveRequeued = liveMeta?.requeuedClaim
+        const requeuedMatches = work.status === 'queued'
+          && work.claim_token === null
+          && work.active_delivery_key === null
+          && liveRequeued?.claimToken === requeuedClaim.claimToken
+          && liveRequeued?.deliveryKey === (requeuedClaim.deliveryKey ?? null)
+        if (!requeuedMatches) {
+          return {
+            settled: false,
+            alreadyTerminal: false,
+            conflict: true,
+            reason: 'claim_mismatch',
+            work: mapWork(work),
+            settledCalls: [],
+            wokenParents: [],
+          }
+        }
+        const checkRevision = expectedRevision ?? requeuedClaim.claimedRevision ?? work.claimed_revision
+        const checkSeq = expectedInboxSeq ?? requeuedClaim.claimedInboxSeq ?? work.claimed_inbox_seq ?? 0
+        const revisionChanged = checkRevision !== null && checkRevision !== undefined && work.revision !== checkRevision
+        const unreadWaking = stmt.hasUnreadWakingAfter.get(workId, checkSeq)
+        if (revisionChanged || unreadWaking) {
+          const latestWakingSeq = stmt.maxWakingInboxSeq.get(workId).max_seq
+          return {
+            settled: false,
+            alreadyTerminal: false,
+            conflict: true,
+            reason: revisionChanged ? 'revision_changed' : 'unread_inbox',
+            requeued: false,
+            currentRevision: work.revision,
+            latestWakingSeq,
+            work: mapWork(work),
+            settledCalls: [],
+            wokenParents: [],
+          }
+        }
+      } else if (!force && outcome === 'done') {
         if (claimToken !== undefined && work.claim_token !== claimToken) {
           onWarn?.(
             'ds-bot: settleWork(%s) skipped due to claim_mismatch (status=%s, expectedClaim=%s, actualClaim=%s)',
@@ -2853,6 +2934,8 @@ export function openCoordinationDb({
         }
       }
 
+      const effectiveResultRef = resultRef ?? (typeof resolveResultRef === 'function' ? resolveResultRef() : undefined)
+
       if (ackThroughSeq !== undefined) {
         const bound = Math.max(0, Math.trunc(ackThroughSeq))
         stmt.ackInbox.run(ts, workId, bound)
@@ -2878,7 +2961,7 @@ export function openCoordinationDb({
             finished_at = ?,
             updated_at = ?
         WHERE work_id = ?
-      `).run(outcome, toSql(summary), toSql(resultRef), toJson(error), ts, ts, workId)
+      `).run(outcome, toSql(summary), toSql(effectiveResultRef), toJson(error), ts, ts, workId)
       const terminalMeta = fromJson(work.meta_json)
       if (terminalMeta && (terminalMeta.pendingDirectContinuations !== undefined || terminalMeta.activeDirectContinuation !== undefined || terminalMeta.activeDelivery !== undefined || terminalMeta.requeuedClaim !== undefined)) {
         const cleanedMeta = { ...terminalMeta }
@@ -2962,7 +3045,7 @@ export function openCoordinationDb({
           deliveryStatus,
           work.revision,
           toSql(summary),
-          toSql(resultRef),
+          toSql(effectiveResultRef),
           toJson(error),
           ts,
           ts,
@@ -2986,7 +3069,7 @@ export function openCoordinationDb({
               call.call_id,
               null,
               work.revision,
-              toSql(resultRef),
+              toSql(effectiveResultRef),
               toSql(summary),
               toJson({
                 ...(resultMeta && typeof resultMeta === 'object' ? resultMeta : {}),

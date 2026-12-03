@@ -1092,7 +1092,15 @@ export function install(rt) {
     transientRetryTimers.set(workId, { retryId, timer })
   }
 
+  const claimAuthFor = (active) => active?.requeuedClaimSnapshot !== undefined
+    ? { requeuedClaim: active.requeuedClaimSnapshot }
+    : (typeof active?.claimToken === 'string' && active.claimToken !== ''
+        ? { claimToken: active.claimToken }
+        : undefined)
+
   const pauseForTransientRetry = (coordDb, work, active, failure, hadUserMessage, retryCount) => {
+    const auth = claimAuthFor(active)
+    if (!auth) return false
     const retryId = randomUUID()
     const delay = transientRetryDelayMs(retryCount, failure)
     const pauseDetail = {
@@ -1110,7 +1118,7 @@ export function install(rt) {
     coordDb.transaction(() => {
       yielded = coordDb.yieldWork({
         workId: work.workId,
-        claimToken: active.claimToken,
+        ...auth,
         nextStatus: exceedsCap ? 'needs_verification' : 'paused',
         expectedRevision: active.claimedRevision,
         expectedInboxSeq: active.claimedInboxSeq,
@@ -2301,7 +2309,7 @@ export function install(rt) {
         && turnObservedUserMessages.get(sessionId)?.has(event.turn) === true
       clearTurnDeliveryEvidence(sessionId, event.turn)
 
-      const initialActive = activeClaims.get(sessionId)
+      const initialActive = pruneStaleActiveClaim(sessionId)
       let active = initialActive
       if (active) {
         const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey, turnEvidence)
@@ -2434,20 +2442,26 @@ export function install(rt) {
         if (dbWork
           && !rejectedLiveClaim
           && (verified || (dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work' && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')))
-          && !['done', 'failed', 'stopped'].includes(dbWork.status)
+          && !['done', 'failed', 'stopped', 'paused', 'needs_verification'].includes(dbWork.status)
           && (exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey, turnEvidence)
             || infoMatchesDbWork)) {
           // Turn carrying the work's input completed after a restart/reload before
           // `activeClaims` was hydrated. `info` naming this exact work is proof on its own:
           // it is the message that opened the turn, and the work may have been requeued in
           // the meantime (clearing its durable key) by a sweep that falsely found no delivery.
+          const resolvedClaimedRevision = matchesRequeuedClaim && Number.isInteger(requeuedClaim?.claimedRevision)
+            ? requeuedClaim.claimedRevision
+            : (dbWork.claimedRevision ?? dbWork.revision)
+          const resolvedClaimedInboxSeq = matchesRequeuedClaim && Number.isInteger(requeuedClaim?.claimedInboxSeq)
+            ? requeuedClaim.claimedInboxSeq
+            : (dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0)
           active = {
             workId: dbWork.workId,
             claimToken: dbWork.claimToken,
-            claimedRevision: dbWork.claimedRevision ?? dbWork.revision,
-            claimedInboxSeq: dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0,
+            claimedRevision: resolvedClaimedRevision,
+            claimedInboxSeq: resolvedClaimedInboxSeq,
             deliveryKey: dbWork.activeDeliveryKey,
-            throughSeq: event.verifiedThroughSeq ?? event.info?.coordThroughSeq ?? dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0,
+            throughSeq: event.verifiedThroughSeq ?? event.info?.coordThroughSeq ?? resolvedClaimedInboxSeq,
             logicalAddress: dbWork.logicalAddress,
             forceSettle: true,
             forceSettleStatus: dbWork.status,
@@ -2457,12 +2471,8 @@ export function install(rt) {
                   requeuedClaimSnapshot: {
                     claimToken: requeuedClaim.claimToken,
                     deliveryKey: requeuedClaim.deliveryKey,
-                    claimedRevision: Number.isInteger(requeuedClaim.claimedRevision)
-                      ? requeuedClaim.claimedRevision
-                      : (dbWork.claimedRevision ?? dbWork.revision),
-                    claimedInboxSeq: Number.isInteger(requeuedClaim.claimedInboxSeq)
-                      ? requeuedClaim.claimedInboxSeq
-                      : (dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0),
+                    claimedRevision: resolvedClaimedRevision,
+                    claimedInboxSeq: resolvedClaimedInboxSeq,
                   },
                 }
               : {}),
@@ -2566,6 +2576,7 @@ export function install(rt) {
 
       let blockedBotId
       const wokenAfterFailure = []
+      const activeAuth = claimAuthFor(active)
       if (isYielded || work.kind === 'foreground') {
         if (work.kind === 'foreground' && event.type === 'turn/failed' && !deliveryCommitted) {
           // Pre-commit foreground failure: never ack the unconsumed result batch.
@@ -2579,11 +2590,11 @@ export function install(rt) {
           if (transient && retryCount < TRANSIENT_RETRY_MAX_ATTEMPTS && toolCalls === 0) {
             transientHandled = pauseForTransientRetry(coordDb, work, active, failure, false, retryCount)
           }
-          if (!transientHandled) {
+          if (!transientHandled && activeAuth) {
             const exhausted = transient && retryCount >= TRANSIENT_RETRY_MAX_ATTEMPTS
             coordDb.yieldWork({
               workId: active.workId,
-              claimToken: active.claimToken,
+              ...activeAuth,
               nextStatus: 'needs_verification',
               expectedRevision: active.claimedRevision,
               expectedInboxSeq: active.claimedInboxSeq,
@@ -2599,10 +2610,10 @@ export function install(rt) {
               },
             })
           }
-        } else {
+        } else if (activeAuth) {
           coordDb.yieldWork({
             workId: active.workId,
-            claimToken: active.claimToken,
+            ...activeAuth,
             expectedRevision: active.claimedRevision,
             expectedInboxSeq: deliveryCommitted ? active.claimedInboxSeq : (work.lastConsumedSeq ?? 0),
             ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
@@ -2621,38 +2632,42 @@ export function install(rt) {
           if (toolCalls !== 0) {
             // A transient failure after a tool call has an unknown side-effect boundary. Never
             // blindly re-enter with `(continue work)`: pause for explicit verification instead.
-            transientHandled = coordDb.yieldWork({
-              workId: active.workId,
-              claimToken: active.claimToken,
-              nextStatus: 'needs_verification',
-              expectedRevision: active.claimedRevision,
-              expectedInboxSeq: active.claimedInboxSeq,
-              ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
-              pauseReason: 'transient_failure_after_tool_execution',
-              pauseDetail: {
-                failure,
-                toolCalls: toolCalls ?? null,
-                evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
-                inputCommitted: deliveryCommitted,
-                deliveryKey: active.deliveryKey,
-                message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
-              },
-            }).yielded === true
+            if (activeAuth) {
+              transientHandled = coordDb.yieldWork({
+                workId: active.workId,
+                ...activeAuth,
+                nextStatus: 'needs_verification',
+                expectedRevision: active.claimedRevision,
+                expectedInboxSeq: active.claimedInboxSeq,
+                ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
+                pauseReason: 'transient_failure_after_tool_execution',
+                pauseDetail: {
+                  failure,
+                  toolCalls: toolCalls ?? null,
+                  evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
+                  inputCommitted: deliveryCommitted,
+                  deliveryKey: active.deliveryKey,
+                  message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
+                },
+              }).yielded === true
+            }
           } else {
             const openWaits = coordDb.listWaits({ workId: active.workId, status: 'open' })
             const hasDurableWake = openWaits.some(wait => wait.required === true || wait.kind === 'approval' || wait.kind === 'subagent')
             if (hasDurableWake) {
-              const yielded = coordDb.yieldWork({
-                workId: active.workId,
-                claimToken: active.claimToken,
-                nextStatus: 'waiting',
-                expectedRevision: active.claimedRevision,
-                expectedInboxSeq: active.claimedInboxSeq,
-                ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
-              })
-              // A revision/new revise inbox legitimately requeues the work; that is a handled
-              // outcome, not a failure to force-settle.
-              transientHandled = yielded.yielded === true || yielded.requeued === true
+              if (activeAuth) {
+                const yielded = coordDb.yieldWork({
+                  workId: active.workId,
+                  ...activeAuth,
+                  nextStatus: 'waiting',
+                  expectedRevision: active.claimedRevision,
+                  expectedInboxSeq: active.claimedInboxSeq,
+                  ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
+                })
+                // A revision/new revise inbox legitimately requeues the work; that is a handled
+                // outcome, not a failure to force-settle.
+                transientHandled = yielded.yielded === true || yielded.requeued === true
+              }
             } else {
               transientHandled = pauseForTransientRetry(coordDb, work, active, failure, deliveryCommitted, retryCount)
             }
@@ -2672,7 +2687,13 @@ export function install(rt) {
           res = coordDb.settleWork({
             workId: active.workId,
             outcome: 'failed',
-            force: true,
+            ...(active.requeuedClaimSnapshot !== undefined
+              ? {
+                  requeuedClaim: active.requeuedClaimSnapshot,
+                  expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
+                  expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
+                }
+              : { force: true }),
             error: effectiveFailure,
             resultMeta: buildResultMeta('failed', event.text, effectiveFailure),
           })
@@ -2684,7 +2705,7 @@ export function install(rt) {
         // When a blocking provider/quota error hits a Bot (e.g. LOCAL_AGENT_QUOTA, AUTH),
         // fail its other queued non-foreground works cleanly instead of dispatching them into
         // the blocked agent and draining waiting user messages.
-        if (BLOCKING_CODES.has(failure?.code) && work.botId) {
+        if (BLOCKING_CODES.has(failure?.code) && work.botId && !res.conflict) {
           blockedBotId = work.botId
           for (const queued of coordDb.listWorks({ botId: work.botId, statuses: ['queued'], limit: 200 })) {
             if (queued.kind === 'foreground' || queued.workId === active.workId) continue
@@ -2705,7 +2726,13 @@ export function install(rt) {
         const res = coordDb.settleWork({
           workId: active.workId,
           outcome: 'stopped',
-          force: true,
+          ...(active.requeuedClaimSnapshot !== undefined
+            ? {
+                requeuedClaim: active.requeuedClaimSnapshot,
+                expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
+                expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
+              }
+            : { force: true }),
           error: { code: 'turn/aborted', message: event.reason ?? 'Turn aborted' },
           resultMeta: buildResultMeta('stopped', event.text),
         })
@@ -2716,14 +2743,16 @@ export function install(rt) {
         const hasPendingApproval = rt.waitsForApproval?.(sessionId) === true
         const hasActiveSubagents = rt.hasSubagents?.(sessionId) === true
         if (openReqWaits.length > 0 || hasRunningJobs || hasPendingApproval || hasActiveSubagents) {
-          coordDb.yieldWork({
-            workId: active.workId,
-            claimToken: active.claimToken,
-            nextStatus: 'waiting',
-            expectedRevision: active.claimedRevision,
-            expectedInboxSeq: active.claimedInboxSeq,
-            ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
-          })
+          if (activeAuth) {
+            coordDb.yieldWork({
+              workId: active.workId,
+              ...activeAuth,
+              nextStatus: 'waiting',
+              expectedRevision: active.claimedRevision,
+              expectedInboxSeq: active.claimedInboxSeq,
+              ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
+            })
+          }
         } else {
           const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
           const fullText = rt.answerText?.(active.workId, event.text ?? '', senderName) ?? (event.text ?? '')
@@ -2751,10 +2780,19 @@ export function install(rt) {
               }
               return true
             }
-            if (active.forceSettle ? !forceSettleSnapshotValid() : !activeClaimOwnsWork(rt.coordDb, active)) {
-              return
-            }
-            const resultRef = needsResultFile ? rt.keepResultFile?.(active.workId, fullText) : undefined
+            const settleAuth = active.requeuedClaimSnapshot !== undefined
+              ? {
+                  requeuedClaim: active.requeuedClaimSnapshot,
+                  expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
+                  expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
+                }
+              : (typeof active.claimToken === 'string' && active.claimToken !== ''
+                  ? {
+                      claimToken: active.claimToken,
+                      expectedRevision: active.claimedRevision,
+                      expectedInboxSeq: active.claimedInboxSeq,
+                    }
+                  : { force: true })
             const res = rt.coordDb.transaction(() => {
               if (active.forceSettle ? !forceSettleSnapshotValid() : !activeClaimOwnsWork(rt.coordDb, active)) {
                 return { settled: false }
@@ -2762,19 +2800,12 @@ export function install(rt) {
               const settled = rt.coordDb.settleWork({
                 workId: active.workId,
                 outcome: 'done',
-                ...(active.requeuedClaimSnapshot !== undefined
-                  ? {
-                      expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
-                      expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
-                    }
-                  : (active.forceSettle ? { force: true } : {
-                      claimToken: active.claimToken,
-                      expectedRevision: active.claimedRevision,
-                      expectedInboxSeq: active.claimedInboxSeq,
-                    })),
+                ...settleAuth,
                 ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
                 summary: headOf(fullText, TEXT_KEPT),
-                ...(resultRef ? { resultRef } : {}),
+                ...(needsResultFile && typeof rt.keepResultFile === 'function'
+                  ? { resolveResultRef: () => rt.keepResultFile(active.workId, fullText) }
+                  : {}),
                 resultMeta: {
                   ...buildResultMeta('done', fullText, undefined, long),
                   ...(origLength !== undefined ? { resultLength: origLength } : {}),

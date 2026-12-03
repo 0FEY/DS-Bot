@@ -3201,6 +3201,121 @@ describe('PR #2951 concurrency review regressions', () => {
       true,
       'newer waking update must remain unread in inbox for the next turn',
     )
+
+    // Same requeued + newer-revise scenario: old turn failure, transient failure, abort, or yield
+    // must NOT fail/stop/pause/throw and must leave the work queued with unread update intact.
+    hostUpdated.run(sessionId, 14, origForUpdate)
+    hostUpdated.emit(sessionId, 'turn/end', { turn: 14, reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'old turn error' } } })
+    assert.equal(hostUpdated.rt.coordDb.getWork(workUpdated.workId).status, 'queued', 'requeued original turn permanent failure must not kill newer revision')
+
+    hostUpdated.run(sessionId, 15, origForUpdate)
+    hostUpdated.emit(sessionId, 'turn/end', { turn: 15, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'transient old turn error' } } })
+    assert.equal(hostUpdated.rt.coordDb.getWork(workUpdated.workId).status, 'queued', 'requeued original turn transient failure must not pause/kill newer revision')
+
+    hostUpdated.run(sessionId, 16, origForUpdate)
+    hostUpdated.emit(sessionId, 'turn/end', { turn: 16, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    assert.equal(hostUpdated.rt.coordDb.getWork(workUpdated.workId).status, 'queued', 'requeued original turn abort must not stop newer revision')
+
+    hostUpdated.run(sessionId, 17, origForUpdate)
+    hostUpdated.emit(sessionId, 'turn/end', { turn: 17, reason: { kind: 'yielded' } })
+    assert.equal(hostUpdated.rt.coordDb.getWork(workUpdated.workId).status, 'queued', 'requeued original turn yield must not park newer revision')
+
+    // Requeued original turn WITHOUT newer input: yield parks cleanly, transient failure pauses cleanly (no null claimToken throw).
+    const hostYield = await bootTurnsRetryHost('requeued-orig-yield-and-transient')
+    const workYield = hostYield.rt.coordDb.createWork({
+      workId: 'w-requeued-yield',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    hostYield.rt.coordDb.receiveMessage({ workId: workYield.workId, kind: 'request', bodyPreview: 'park me', wake: true })
+    await hostYield.rt.kickScheduler({ workId: workYield.workId })
+    const origForYield = hostYield.agentOf(sessionId).calls.at(-1)
+    hostYield.rt.coordDb.reconcileDeliveryStatus({ workId: workYield.workId, deliveryStatus: { status: 'not_found' } })
+    hostYield.run(sessionId, 18, origForYield)
+    hostYield.emit(sessionId, 'turn/end', { turn: 18, reason: { kind: 'yielded' } })
+    assert.equal(hostYield.rt.coordDb.getWork(workYield.workId).status, 'idle', 'requeued original turn yield with no newer input should park to idle')
+
+    const workTransient = hostYield.rt.coordDb.createWork({
+      workId: 'w-requeued-transient',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    hostYield.rt.coordDb.receiveMessage({ workId: workTransient.workId, kind: 'request', bodyPreview: 'transient retry me', wake: true })
+    await hostYield.rt.kickScheduler({ workId: workTransient.workId })
+    const origForTransient = hostYield.agentOf(sessionId).calls.at(-1)
+    hostYield.rt.coordDb.reconcileDeliveryStatus({ workId: workTransient.workId, deliveryStatus: { status: 'not_found' } })
+    hostYield.run(sessionId, 19, origForTransient)
+    hostYield.emit(sessionId, 'turn/end', { turn: 19, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'temporary disconnect' } } })
+    assert.equal(hostYield.rt.coordDb.getWork(workTransient.workId).status, 'paused', 'requeued original turn transient failure with no newer input should pause for retry')
+
+    // Unhydrated running-claim fallback + rejected long answer must NOT poison keepResultFile cache
+    // and must requeue work when a newer revision arrived.
+    const hostRunningFallback = await bootTurnsRetryHost('running-fallback-and-keep-result-guard')
+    const parentTask = hostRunningFallback.rt.coordDb.createWork({
+      workId: 'w-parent-task-result-guard',
+      botId: 'chief',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'running',
+      sessionId: 'sess-chief',
+    }).work
+    const childTask = hostRunningFallback.rt.coordDb.createWork({
+      workId: 'w-child-running-fallback',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      parentWorkId: parentTask.workId,
+      status: 'queued',
+      sessionId,
+    }).work
+    hostRunningFallback.rt.coordDb.receiveMessage({ workId: childTask.workId, kind: 'request', bodyPreview: 'initial run', wake: true })
+    const claimed = hostRunningFallback.rt.coordDb.claimReady({ owner: 'test', sessionId, botId: 'worker' })
+    assert.equal(claimed.work.workId, childTask.workId)
+    const deliveryKey = hostRunningFallback.rt.coordDb.beginDeliveryAttempt({
+      workId: childTask.workId,
+      claimToken: claimed.claimToken,
+      throughSeq: claimed.claimedInboxSeq,
+      sessionId,
+    }).deliveryKey
+    assert.equal(hostRunningFallback.rt.hasActiveSessionClaim(sessionId), false, 'simulate unhydrated in-memory activeClaims while SQLite is running')
+    // Caller posts a newer revision while SQLite row is still running.
+    hostRunningFallback.rt.coordDb.receiveMessage({ workId: childTask.workId, kind: 'revise', bodyPreview: 'use short answer', wake: true })
+
+    let keepResultCalls = 0
+    const origKeepResult = hostRunningFallback.rt.keepResultFile
+    hostRunningFallback.rt.keepResultFile = (id, body) => {
+      keepResultCalls += 1
+      return origKeepResult?.(id, body) ?? `${id}.txt`
+    }
+    try {
+      hostRunningFallback.run(sessionId, 20, {
+        content: [{ type: 'text', text: 'initial run' }],
+        source: {
+          kind: 'bot',
+          form: 'relay',
+          role: 'request',
+          idempotencyKey: deliveryKey,
+          coordWorkId: childTask.workId,
+          coordClaimToken: claimed.claimToken,
+          coordDeliveryKey: deliveryKey,
+          coordThroughSeq: claimed.claimedInboxSeq,
+        },
+      })
+      hostRunningFallback.emit(sessionId, 'assistant/message', {
+        message: { content: [{ type: 'text', text: 'STALE_LONG_ANSWER_'.repeat(30) }] },
+      })
+      hostRunningFallback.emit(sessionId, 'turn/end', { turn: 20, reason: { kind: 'completed' } })
+      assert.equal(hostRunningFallback.rt.coordDb.getWork(childTask.workId).status, 'queued', 'unhydrated running fallback must requeue instead of force-settling done over newer revision')
+      assert.equal(keepResultCalls, 0, 'rejected settlement must not invoke keepResultFile and poison result cache')
+    } finally {
+      hostRunningFallback.rt.keepResultFile = origKeepResult
+    }
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
