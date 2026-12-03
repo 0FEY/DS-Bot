@@ -1122,6 +1122,7 @@ export function install(rt) {
         nextStatus: exceedsCap ? 'needs_verification' : 'paused',
         expectedRevision: active.claimedRevision,
         expectedInboxSeq: active.claimedInboxSeq,
+        ...(active.forceSettle ? { respectConflictOnHold: true } : {}),
         ...(hadUserMessage === true && ackThroughSeq !== undefined ? { ackThroughSeq } : {}),
         pauseReason: exceedsCap ? 'transient_failure_retry_after_exceeds_cap' : 'transient_failure_retry',
         pauseDetail: exceedsCap
@@ -1132,7 +1133,7 @@ export function install(rt) {
         coordDb.updateApiMeta?.(work.workId, current => ({ ...current, transientRetryCount: retryCount }))
       }
     })
-    if (yielded.yielded !== true) return false
+    if (yielded.yielded !== true) return yielded.requeued === true
     if (!exceedsCap) armTransientRetryTimer(work.workId, retryId, delay.delayMs)
     return true
   }
@@ -1184,7 +1185,7 @@ export function install(rt) {
     return false
   }
 
-  const pruneStaleActiveClaim = (sessionId) => {
+  const pruneStaleActiveClaim = (sessionId, { turnEnded = false } = {}) => {
     const claim = activeClaims.get(sessionId)
     if (claim === undefined) return undefined
     const coordDb = rt.coordDb
@@ -1197,7 +1198,9 @@ export function install(rt) {
       )
       // `pauseWork` / stagnation updates SQLite without cancelling an in-flight DSH turn;
       // never evict a non-terminal claim while the session's live turn is still running (#2694).
-      const stale = terminal || (released && !isSessionTurnLive(sessionId))
+      // During `turn/end`, the turn has just completed even if the DSH agent has not yet
+      // flipped `status` from `'running'` to `'idle'`, so `turnEnded: true` prunes released claims.
+      const stale = terminal || (released && (turnEnded || !isSessionTurnLive(sessionId)))
       if (stale) {
         if (stoppingWorkIds.has(claim.workId)) return claim
         activeClaims.delete(sessionId)
@@ -2309,7 +2312,7 @@ export function install(rt) {
         && turnObservedUserMessages.get(sessionId)?.has(event.turn) === true
       clearTurnDeliveryEvidence(sessionId, event.turn)
 
-      const initialActive = pruneStaleActiveClaim(sessionId)
+      const initialActive = pruneStaleActiveClaim(sessionId, { turnEnded: true })
       let active = initialActive
       if (active) {
         const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey, turnEvidence)
@@ -2633,12 +2636,13 @@ export function install(rt) {
             // A transient failure after a tool call has an unknown side-effect boundary. Never
             // blindly re-enter with `(continue work)`: pause for explicit verification instead.
             if (activeAuth) {
-              transientHandled = coordDb.yieldWork({
+              const yielded = coordDb.yieldWork({
                 workId: active.workId,
                 ...activeAuth,
                 nextStatus: 'needs_verification',
                 expectedRevision: active.claimedRevision,
                 expectedInboxSeq: active.claimedInboxSeq,
+                ...(active.forceSettle ? { respectConflictOnHold: true } : {}),
                 ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
                 pauseReason: 'transient_failure_after_tool_execution',
                 pauseDetail: {
@@ -2649,7 +2653,8 @@ export function install(rt) {
                   deliveryKey: active.deliveryKey,
                   message: 'Transient failure happened after tool execution (or tool evidence is unavailable); verify before resuming so side effects are not duplicated',
                 },
-              }).yielded === true
+              })
+              transientHandled = yielded.yielded === true || yielded.requeued === true
             }
           } else {
             const openWaits = coordDb.listWaits({ workId: active.workId, status: 'open' })
@@ -2683,17 +2688,25 @@ export function install(rt) {
             }
           : failure
         let res = { settled: false }
+        const failureSettleAuth = active.requeuedClaimSnapshot !== undefined
+          ? {
+              requeuedClaim: active.requeuedClaimSnapshot,
+              expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
+              expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
+            }
+          : (active.forceSettle && typeof active.claimToken === 'string' && active.claimToken !== ''
+              ? {
+                  claimToken: active.claimToken,
+                  expectedRevision: active.claimedRevision,
+                  expectedInboxSeq: active.claimedInboxSeq,
+                  respectConflictOnFailure: true,
+                }
+              : { force: true })
         if (!transientHandled) {
           res = coordDb.settleWork({
             workId: active.workId,
             outcome: 'failed',
-            ...(active.requeuedClaimSnapshot !== undefined
-              ? {
-                  requeuedClaim: active.requeuedClaimSnapshot,
-                  expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
-                  expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
-                }
-              : { force: true }),
+            ...failureSettleAuth,
             error: effectiveFailure,
             resultMeta: buildResultMeta('failed', event.text, effectiveFailure),
           })
@@ -2723,16 +2736,24 @@ export function install(rt) {
           }
         }
       } else if (event.type === 'turn/aborted') {
+        const abortSettleAuth = active.requeuedClaimSnapshot !== undefined
+          ? {
+              requeuedClaim: active.requeuedClaimSnapshot,
+              expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
+              expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
+            }
+          : (active.forceSettle && typeof active.claimToken === 'string' && active.claimToken !== ''
+              ? {
+                  claimToken: active.claimToken,
+                  expectedRevision: active.claimedRevision,
+                  expectedInboxSeq: active.claimedInboxSeq,
+                  respectConflictOnFailure: true,
+                }
+              : { force: true })
         const res = coordDb.settleWork({
           workId: active.workId,
           outcome: 'stopped',
-          ...(active.requeuedClaimSnapshot !== undefined
-            ? {
-                requeuedClaim: active.requeuedClaimSnapshot,
-                expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
-                expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
-              }
-            : { force: true }),
+          ...abortSettleAuth,
           error: { code: 'turn/aborted', message: event.reason ?? 'Turn aborted' },
           resultMeta: buildResultMeta('stopped', event.text),
         })

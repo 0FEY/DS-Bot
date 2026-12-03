@@ -2619,6 +2619,7 @@ export function openCoordinationDb({
     expectedInboxSeq,
     ackThroughSeq,
     releaseOnConflict = true,
+    respectConflictOnHold = false,
     pauseReason,
     pauseDetail,
   }) {
@@ -2667,18 +2668,34 @@ export function openCoordinationDb({
         : stmt.hasUnreadWakingAfter.get(workId, checkSeq)
 
       // Silent notes never block yield; only revision changes or unread waking messages do.
-      // For allowlisted startup-requeued claims, even pause/needs_verification must not
-      // override newer revisions or unread waking messages, and we never ack on conflict.
-      if (hasRequeuedClaim && (revisionChanged || unreadWaking)) {
+      // For recovery fallback claims (`hasRequeuedClaim` or `respectConflictOnHold`), even
+      // pause/needs_verification must not override newer revisions or unread waking messages,
+      // and we never ack on conflict.
+      if ((hasRequeuedClaim || respectConflictOnHold) && (revisionChanged || unreadWaking)) {
         const latestWakingSeq = stmt.maxWakingInboxSeq.get(workId).max_seq
+        if (!hasRequeuedClaim && releaseOnConflict && work.status === 'running') {
+          db.prepare(`
+            UPDATE works
+            SET status = 'queued',
+                claim_token = NULL,
+                claim_owner = NULL,
+                claimed_at = NULL,
+                active_delivery_key = NULL,
+                active_turn = NULL,
+                updated_at = ?
+            WHERE work_id = ?
+          `).run(ts, workId)
+          const refreshed = stmt.getWork.get(workId)
+          enqueueReadyInternal(refreshed, refreshed.kind === 'foreground' ? 'foreground' : 'interactive', 'requeue', ts)
+        }
         return {
           yielded: false,
           conflict: true,
           reason: revisionChanged ? 'revision_changed' : 'unread_inbox',
-          requeued: true,
+          requeued: hasRequeuedClaim || (releaseOnConflict && work.status === 'running'),
           currentRevision: work.revision,
           latestWakingSeq,
-          work: mapWork(work),
+          work: mapWork(stmt.getWork.get(workId)),
         }
       }
 
@@ -2781,6 +2798,7 @@ export function openCoordinationDb({
     ackThroughSeq,
     force = false,
     releaseOnConflict = true,
+    respectConflictOnFailure = false,
     summary,
     resultRef,
     resolveResultRef,
@@ -2879,7 +2897,7 @@ export function openCoordinationDb({
             wokenParents: [],
           }
         }
-      } else if (!force && outcome === 'done') {
+      } else if (!force && (outcome === 'done' || respectConflictOnFailure)) {
         if (claimToken !== undefined && work.claim_token !== claimToken) {
           onWarn?.(
             'ds-bot: settleWork(%s) skipped due to claim_mismatch (status=%s, expectedClaim=%s, actualClaim=%s)',

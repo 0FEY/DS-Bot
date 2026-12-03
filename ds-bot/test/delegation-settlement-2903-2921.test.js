@@ -3316,6 +3316,77 @@ describe('PR #2951 concurrency review regressions', () => {
     } finally {
       hostRunningFallback.rt.keepResultFile = origKeepResult
     }
+
+    // Unhydrated running fallback + newer revision: permanent failure, transient failure, and abort
+    // must ALL requeue to queued instead of failing/pausing/stopping and dropping the unread revision.
+    for (const [idx, reason] of [
+      { kind: 'error', error: { code: 'UNKNOWN', message: 'old running failure' } },
+      { kind: 'error', error: { code: 'TIMEOUT', message: 'old running transient failure' } },
+      { kind: 'aborted', reason: { kind: 'user' } },
+    ].entries()) {
+      const h = await bootTurnsRetryHost(`running-fallback-conflict-${idx}`)
+      const w = h.rt.coordDb.createWork({
+        workId: `w-running-fallback-conflict-${idx}`,
+        botId: 'worker',
+        kind: 'task',
+        originKind: 'bot',
+        status: 'queued',
+        sessionId,
+      }).work
+      h.rt.coordDb.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'initial run', wake: true })
+      const c = h.rt.coordDb.claimReady({ owner: 'test', sessionId, botId: 'worker' })
+      const dk = h.rt.coordDb.beginDeliveryAttempt({
+        workId: w.workId,
+        claimToken: c.claimToken,
+        throughSeq: c.claimedInboxSeq,
+        sessionId,
+      }).deliveryKey
+      const revMsg = h.rt.coordDb.receiveMessage({ workId: w.workId, kind: 'revise', bodyPreview: 'newer revision', wake: true }).message
+      h.run(sessionId, 21 + idx, {
+        content: [{ type: 'text', text: 'initial run' }],
+        source: {
+          kind: 'bot',
+          form: 'relay',
+          role: 'request',
+          idempotencyKey: dk,
+          coordWorkId: w.workId,
+          coordClaimToken: c.claimToken,
+          coordDeliveryKey: dk,
+          coordThroughSeq: c.claimedInboxSeq,
+        },
+      })
+      h.emit(sessionId, 'turn/end', { turn: 21 + idx, reason })
+      assert.equal(h.rt.coordDb.getWork(w.workId).status, 'queued', `unhydrated running fallback (${reason.kind}) must requeue on newer revision`)
+      assert.equal(
+        h.rt.coordDb.listInbox(w.workId, { unreadOnly: true, includeNotes: false }).some(m => m.seq === revMsg.seq),
+        true,
+        `newer revision must stay unread after unhydrated running fallback (${reason.kind})`,
+      )
+    }
+
+    // Requeued work with stale in-memory activeClaims while DSH agent still reports status='running'
+    // during turn/end: must prune stale claim and settle the valid completed answer as done.
+    const hostLiveAgent = await bootTurnsRetryHost('requeued-stale-claim-while-agent-running')
+    const workLiveAgent = hostLiveAgent.rt.coordDb.createWork({
+      workId: 'w-requeued-agent-running',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    hostLiveAgent.rt.coordDb.receiveMessage({ workId: workLiveAgent.workId, kind: 'request', bodyPreview: 'complete while agent running', wake: true })
+    await hostLiveAgent.rt.kickScheduler({ workId: workLiveAgent.workId })
+    const liveCall = hostLiveAgent.agentOf(sessionId).calls.at(-1)
+    hostLiveAgent.rt.coordDb.reconcileDeliveryStatus({ workId: workLiveAgent.workId, deliveryStatus: { status: 'not_found' } })
+    hostLiveAgent.agentOf(sessionId).status = 'running'
+    hostLiveAgent.run(sessionId, 30, liveCall)
+    hostLiveAgent.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Completed answer' }] },
+    })
+    hostLiveAgent.emit(sessionId, 'turn/end', { turn: 30, reason: { kind: 'completed' } })
+    hostLiveAgent.agentOf(sessionId).status = 'idle'
+    assert.equal(hostLiveAgent.rt.coordDb.getWork(workLiveAgent.workId).status, 'done', 'valid completed answer for requeued work must settle even when agent.status is still running during turn/end')
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
