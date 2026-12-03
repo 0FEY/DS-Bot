@@ -99,6 +99,66 @@ test('links and images expose safe open/copy/save actions and reject unsafe sche
     { platform: 'win32', lang: 'en', webContents: wc },
   )
   assert.deepEqual(unsafeTpl, [])
+
+  const badSchemesTpl = buildContextMenuTemplate(
+    { linkURL: 'http:not-a-host', mediaType: 'image', srcURL: 'data:text/html,<script>alert(1)</script>', x: 1, y: 2 },
+    { platform: 'win32', lang: 'en', webContents: wc },
+  )
+  assert.deepEqual(badSchemesTpl, [])
+
+  const safeDataImgTpl = buildContextMenuTemplate(
+    { mediaType: 'image', srcURL: 'data:image/png;base64,AAAA', x: 5, y: 6 },
+    { platform: 'win32', lang: 'en', webContents: wc },
+  )
+  assert.ok(safeDataImgTpl.some(i => i.label === 'Save Image As…'))
+})
+
+test('destroyed webContents guards clicks, rejected openExternal does not throw, and password fields omit Look Up / Speech / spellcheck', async () => {
+  const { wc, calls } = fakeWebContents()
+  let destroyed = false
+  wc.isDestroyed = () => destroyed
+  const tpl = buildContextMenuTemplate(
+    {
+      selectionText: 'secret',
+      isEditable: true,
+      misspelledWord: 'teh',
+      dictionarySuggestions: ['the'],
+      linkURL: 'mailto:user@example.com',
+      mediaType: 'image',
+      srcURL: 'https://example.com/pic.png',
+      x: 10,
+      y: 20,
+    },
+    {
+      platform: 'darwin',
+      lang: 'en',
+      isPackaged: false,
+      webContents: wc,
+      openExternal: () => Promise.reject(new Error('no mail client')),
+    },
+  )
+  // Destroy webContents after menu opens, before user clicks an item.
+  destroyed = true
+  for (const item of tpl) {
+    if (typeof item.click === 'function') item.click()
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [], 'destroyed webContents callbacks must no-op cleanly')
+
+  const pwTpl = buildContextMenuTemplate(
+    {
+      selectionText: 'my-pass',
+      isEditable: true,
+      inputFieldType: 'password',
+      misspelledWord: 'mypass',
+      dictionarySuggestions: ['my pass'],
+    },
+    { platform: 'darwin', lang: 'en', webContents: wc },
+  )
+  assert.equal(pwTpl.some(i => i.label?.includes('Look Up')), false)
+  assert.equal(pwTpl.some(i => i.label === 'Speech'), false)
+  assert.equal(pwTpl.some(i => i.label === 'Add to Dictionary'), false)
+  assert.ok(pwTpl.some(i => i.role === 'paste'))
 })
 
 test('attachContextMenu pops native Electron Menu only when template is non-empty and adds Inspect when unpackaged', () => {

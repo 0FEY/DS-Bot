@@ -26813,6 +26813,24 @@ var writeEntry = (storage, entry) => {
   entry.dirtyKeys.clear();
 };
 var textEntry = (value) => value !== null && typeof value === "object" && typeof value.part === "string" && typeof value.text === "string";
+var normalizeDraftQuotes = (quotes) => {
+  if (!Array.isArray(quotes) || quotes.length === 0) return [];
+  const out = [];
+  for (const item of quotes) {
+    const quote = typeof item?.quote === "string" ? item.quote.trim() : "";
+    if (quote === "") continue;
+    const note = typeof item?.note === "string" ? item.note.trim() : "";
+    out.push({ quote, note });
+  }
+  return out;
+};
+var draftQuotesEqual = (a, b2) => {
+  if (a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
+  }
+  return true;
+};
 function flushDrafts(storage = globalThis.localStorage) {
   if (!storage || typeof storage !== "object") return;
   const entry = storageCache.get(storage);
@@ -26827,6 +26845,11 @@ function readDraftText(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== "string" || chatId === "") return "";
   const entry = entryFor(storage, { sync: true }).texts[chatId];
   return textEntry(entry) ? entry.text : "";
+}
+function readDraftQuotes(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return [];
+  const entry = entryFor(storage, { sync: true }).texts[chatId];
+  return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : [];
 }
 function chatOfSession(roster, sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return void 0;
@@ -26855,14 +26878,15 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
   const entry = entryFor(storage, { sync: true });
   const texts2 = entry.texts;
   const before = texts2[chatId];
+  const existingQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
   let changed = false;
-  if (text === "") {
+  if (text === "" && existingQuotes.length === 0) {
     if (before !== void 0) {
       delete texts2[chatId];
       changed = true;
     }
   } else if (before?.part !== part || before?.text !== text) {
-    texts2[chatId] = { part, text };
+    texts2[chatId] = existingQuotes.length > 0 ? { part, text, quotes: existingQuotes } : { part, text };
     changed = true;
   }
   if (changed) {
@@ -26870,19 +26894,21 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
     writeEntry(storage, entry);
   }
 }
-function keepDraft({ chatId, part, text, files }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
+function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
   keepDraftFiles({ chatId, part, files });
   const entry = entryFor(storage);
   const texts2 = entry.texts;
   const before = texts2[chatId];
+  const nextQuotes = normalizeDraftQuotes(quotes);
+  const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
   let changed = false;
-  if (text === "") {
+  if (text === "" && nextQuotes.length === 0) {
     if (before !== void 0) {
       delete texts2[chatId];
       changed = true;
     }
-  } else if (before?.part !== part || before?.text !== text) {
-    texts2[chatId] = { part, text };
+  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes)) {
+    texts2[chatId] = nextQuotes.length > 0 ? { part, text, quotes: nextQuotes } : { part, text };
     changed = true;
   }
   if (!changed) {
@@ -26910,7 +26936,7 @@ function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
 }
 function hasLivePartDraft({ chatId, part }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true }).texts[chatId];
-  return textEntry(entry) && entry.part === part && entry.text !== "";
+  return textEntry(entry) && entry.part === part && (entry.text !== "" || normalizeDraftQuotes(entry.quotes).length > 0);
 }
 function hasOtherTabPartDraft({ chatId, part, text }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true }).texts[chatId];
@@ -42128,25 +42154,12 @@ function detectSecrets(text) {
     return { ...span, raw, masked, key: `${span.start}:${raw}` };
   });
 }
-function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
-  if (typeof shownText !== "string" || shownText === "") return [];
-  const source = typeof fullText === "string" ? fullText : shownText;
-  const spans = Array.isArray(fullSpans) ? fullSpans : detectSecrets(source);
-  if (spans.length === 0) return [];
-  let sliceStart = 0;
-  if (shownText !== source) {
-    const strippedOffset = source.length - source.replace(/^(\s*\n)+/, "").length;
-    if (source.startsWith(shownText, strippedOffset)) {
-      sliceStart = strippedOffset;
-    } else {
-      const idx = source.indexOf(shownText);
-      if (idx === -1) return detectSecrets(shownText);
-      sliceStart = idx;
-    }
+function projectSecretsToRange(source, fullSpans, sliceStart, sliceEnd) {
+  if (typeof source !== "string" || !Array.isArray(fullSpans) || fullSpans.length === 0 || sliceEnd <= sliceStart) {
+    return [];
   }
-  const sliceEnd = sliceStart + shownText.length;
   const projected = [];
-  for (const span of spans) {
+  for (const span of fullSpans) {
     if (span.end <= sliceStart || span.start >= sliceEnd) continue;
     const visStart = Math.max(span.start, sliceStart);
     const visEnd = Math.min(span.end, sliceEnd);
@@ -42178,6 +42191,24 @@ function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
     });
   }
   return projected;
+}
+function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
+  if (typeof shownText !== "string" || shownText === "") return [];
+  const source = typeof fullText === "string" ? fullText : shownText;
+  const spans = Array.isArray(fullSpans) ? fullSpans : detectSecrets(source);
+  if (spans.length === 0) return [];
+  let sliceStart = 0;
+  if (shownText !== source) {
+    const strippedOffset = source.length - source.replace(/^(\s*\n)+/, "").length;
+    if (source.startsWith(shownText, strippedOffset)) {
+      sliceStart = strippedOffset;
+    } else {
+      const idx = source.indexOf(shownText);
+      if (idx === -1) return detectSecrets(shownText);
+      sliceStart = idx;
+    }
+  }
+  return projectSecretsToRange(source, spans, sliceStart, sliceStart + shownText.length);
 }
 function maskSecrets(text, revealedKeys = null) {
   if (typeof text !== "string" || text === "") return "";
@@ -89482,7 +89513,7 @@ function singleFlight(map, key, run2) {
 var import_react115 = require("react");
 var quoteMarkdown = (text) => text.replace(/\r\n?/gu, "\n").split("\n").map((line) => `> ${line}`).join("\n");
 var annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join("\n\n");
-var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
+var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
 function composeQuotedMessage(quotes, text = "") {
   const parts = [];
   for (const item of Array.isArray(quotes) ? quotes : []) {
@@ -89521,6 +89552,7 @@ function TextSelectionAction({
   sessionId,
   dismiss,
   readText,
+  readCopyText,
   clearSelection,
   inputActions,
   useSession,
@@ -89528,15 +89560,14 @@ function TextSelectionAction({
   actions,
   t: hostT,
   onCopy,
-  initialEditing = false,
   canQuote = true
 }) {
   const sessionEnabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
   const team = useRoster((state) => state.byId[sessionId] !== void 0 || state.roomsById[sessionId] !== void 0);
   const allowQuote = Boolean(canQuote && sessionEnabled);
   const allowAnnotate = Boolean(allowQuote && team);
-  const [editing, setEditing] = (0, import_react115.useState)(() => Boolean(initialEditing && allowAnnotate));
-  const [excerpt, setExcerpt] = (0, import_react115.useState)(() => initialEditing && allowAnnotate ? readText() : null);
+  const [editing, setEditing] = (0, import_react115.useState)(false);
+  const [excerpt, setExcerpt] = (0, import_react115.useState)(null);
   const [annotation, setAnnotation] = (0, import_react115.useState)("");
   const [sending, setSending] = (0, import_react115.useState)(false);
   const [closing, setClosing] = (0, import_react115.useState)(false);
@@ -89544,6 +89575,7 @@ function TextSelectionAction({
   const field = (0, import_react115.useRef)(null);
   const pending = (0, import_react115.useRef)(false);
   const closeTimer = (0, import_react115.useRef)(null);
+  const mountedRef = (0, import_react115.useRef)(true);
   (0, import_react115.useEffect)(() => {
     if (!sessionEnabled && !onCopy) dismiss();
   }, [sessionEnabled, onCopy, dismiss]);
@@ -89552,7 +89584,13 @@ function TextSelectionAction({
     field.current?.focus();
     if (typeof window !== "undefined") window.dispatchEvent(new Event("resize"));
   }, [allowAnnotate, editing]);
-  (0, import_react115.useEffect)(() => () => clearTimeout(closeTimer.current), []);
+  (0, import_react115.useEffect)(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(closeTimer.current);
+    };
+  }, []);
   if (!sessionEnabled && !onCopy) return null;
   const finish = () => {
     setClosing(true);
@@ -89564,22 +89602,24 @@ function TextSelectionAction({
     finish();
   };
   const closeNative = () => {
+    clearTimeout(closeTimer.current);
     clearSelection();
     dismiss();
   };
   const quoteText = () => excerpt ?? readText();
   const copyOnly = async () => {
-    const text = readText();
-    if (text === null) {
+    const text = typeof readCopyText === "function" ? readCopyText() : readText();
+    if (text === null || text === "") {
       dismiss();
       return;
     }
     try {
       const ok = typeof onCopy === "function" ? await onCopy(text) : await copyFallback(text);
-      if (ok === false) return;
+      if (!mountedRef.current || ok === false) return;
       setCopied(true);
       clearTimeout(closeTimer.current);
       closeTimer.current = setTimeout(() => {
+        if (!mountedRef.current) return;
         clearSelection();
         dismiss();
       }, reducedMotion() ? 0 : 420);
@@ -89587,6 +89627,7 @@ function TextSelectionAction({
     }
   };
   const quoteOnly = () => {
+    clearTimeout(closeTimer.current);
     const text = readText();
     if (text === null) {
       dismiss();
@@ -89595,11 +89636,13 @@ function TextSelectionAction({
     if (inputActions.insertQuote(text)) closeNative();
   };
   const startAnnotate = () => {
+    clearTimeout(closeTimer.current);
     const text = readText();
     if (text === null) {
       dismiss();
       return;
     }
+    setCopied(false);
     setExcerpt(text);
     setEditing(true);
   };
@@ -89623,16 +89666,18 @@ function TextSelectionAction({
     setSending(true);
     try {
       await actions.send(sessionId, annotatedMessage(text, annotation));
+      if (!mountedRef.current) return;
       close();
     } catch (error) {
       actions.reportError(error, "text-annotation");
+      if (!mountedRef.current) return;
       setSending(false);
       pending.current = false;
       field.current?.focus();
     }
   };
   const onKeyDown = (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       event.stopPropagation();
       close();
@@ -89645,10 +89690,10 @@ function TextSelectionAction({
     if (action === "add") add();
     else void send();
   };
-  if (!editing) {
+  if (!editing || !allowAnnotate) {
     return (0, import_react115.createElement)(
       "div",
-      { className: "bt-selection-actions", role: "toolbar", "aria-label": t("Quote") },
+      { className: "bt-selection-actions", role: "toolbar", "aria-label": allowQuote ? t("Quote") : t("Copy") },
       (0, import_react115.createElement)("button", {
         type: "button",
         className: "bt-selection-action bt-selection-copy",

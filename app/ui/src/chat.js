@@ -131,6 +131,12 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     return selection?.text ?? null
   }, [selection])
 
+  const readCopyText = useCallback(() => {
+    const raw = window.getSelection?.()?.toString?.() ?? ''
+    if (raw.trim() !== '') return raw
+    return selection?.rawText ?? selection?.text ?? null
+  }, [selection])
+
   const inputActions = useMemo(() => {
     const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
     return { insertQuote, insertAnnotation: insertQuote }
@@ -161,7 +167,8 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     const container = containerRef.current
     const sel = window.getSelection?.()
     if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) return null
-    const text = sel.toString().trim()
+    const rawText = sel.toString()
+    const text = rawText.trim()
     if (text === '') return null
     const range = sel.getRangeAt(0)
     const anchorEl = selectionElementOf(range.startContainer)
@@ -173,6 +180,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     const quotable = Boolean(anchorEl.closest?.('[data-text-interaction-source]') && focusEl.closest?.('[data-text-interaction-source]'))
     return {
       text,
+      rawText,
       quotable,
       rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height },
     }
@@ -182,7 +190,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     if (typeof document === 'undefined' || typeof window === 'undefined') return undefined
     const isInHost = (node) => Boolean(hostRef.current && node && hostRef.current.contains(node))
     const capture = (event) => {
-      if (event?.type === 'mouseup' && event.button === 2) return
+      if (event?.type === 'mouseup' && (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform()))) return
       if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
       const found = readContainerSelection()
       if (!found) {
@@ -190,11 +198,17 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
         return
       }
       setSelection((prev) => {
-        if (prev && prev.text === found.text && prev.quotable === found.quotable && Math.abs(prev.rect.top - found.rect.top) < 2 && Math.abs(prev.rect.left - found.rect.left) < 2) {
+        if (event?.type !== 'mouseup'
+          && prev
+          && prev.text === found.text
+          && prev.rawText === found.rawText
+          && prev.quotable === found.quotable
+          && Math.abs(prev.rect.top - found.rect.top) < 2
+          && Math.abs(prev.rect.left - found.rect.left) < 2) {
           return prev
         }
         seqRef.current += 1
-        return { key: seqRef.current, text: found.text, rect: found.rect, quotable: found.quotable }
+        return { key: seqRef.current, text: found.text, rawText: found.rawText, rect: found.rect, quotable: found.quotable }
       })
     }
     // Never preventDefault on contextmenu so the OS/browser native right-click menu
@@ -274,6 +288,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
         sessionId,
         dismiss,
         readText,
+        readCopyText,
         clearSelection,
         inputActions,
         useSession: useSelectionSession,

@@ -4,8 +4,31 @@
 // selected text, inputs, links, and images get the full native system menu (including
 // macOS Look Up, Speech, Services, spellcheck, Copy/Cut/Paste, link and image actions).
 
-const SAFE_EXTERNAL_URL_RE = /^(?:https?|mailto):/iu
-const SAFE_IMAGE_URL_RE = /^(?:https?|data|blob):/iu
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
+const SAFE_IMAGE_URL_RE = /^(?:https?:\/\/|blob:|data:image\/)/iu
+
+function isSafeExternalUrl(raw) {
+  if (typeof raw !== 'string' || raw === '' || CONTROL_CHAR_RE.test(raw)) return false
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol === 'mailto:') return true
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return /^https?:\/\//iu.test(raw)
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function isSafeImageUrl(raw) {
+  if (typeof raw !== 'string' || raw === '' || CONTROL_CHAR_RE.test(raw)) return false
+  return SAFE_IMAGE_URL_RE.test(raw)
+}
+
+function isAlive(webContents) {
+  return Boolean(webContents && !webContents.isDestroyed?.())
+}
 
 const LABELS = {
   en: {
@@ -120,15 +143,16 @@ export function buildContextMenuTemplate(params, {
   const editFlags = params?.editFlags ?? {}
   const selection = typeof params?.selectionText === 'string' ? params.selectionText.trim() : ''
   const isEditable = params?.isEditable === true
-  const linkURL = typeof params?.linkURL === 'string' && SAFE_EXTERNAL_URL_RE.test(params.linkURL) ? params.linkURL : ''
-  const isImage = params?.mediaType === 'image' && typeof params?.srcURL === 'string' && SAFE_IMAGE_URL_RE.test(params.srcURL)
-  const misspelled = isEditable && typeof params?.misspelledWord === 'string' && params.misspelledWord.trim() !== ''
+  const isPassword = params?.inputFieldType === 'password'
+  const linkURL = isSafeExternalUrl(params?.linkURL) ? params.linkURL : ''
+  const isImage = params?.mediaType === 'image' && isSafeImageUrl(params?.srcURL)
+  const misspelled = isEditable && !isPassword && typeof params?.misspelledWord === 'string' && params.misspelledWord.trim() !== ''
     ? params.misspelledWord.trim()
     : ''
 
   const template = []
 
-  // 1. Spelling suggestions (editable fields only).
+  // 1. Spelling suggestions (editable non-password fields only).
   if (misspelled) {
     const spellingItems = []
     const suggestions = Array.isArray(params?.dictionarySuggestions) ? params.dictionarySuggestions.slice(0, 5) : []
@@ -136,23 +160,23 @@ export function buildContextMenuTemplate(params, {
       if (typeof suggestion !== 'string' || suggestion === '') continue
       spellingItems.push({
         label: suggestion,
-        click: () => { webContents?.replaceMisspelling?.(suggestion) },
+        click: () => { if (isAlive(webContents)) webContents.replaceMisspelling?.(suggestion) },
       })
     }
     if (typeof webContents?.session?.addWordToSpellCheckerDictionary === 'function') {
       spellingItems.push({
         label: L.addToDictionary,
-        click: () => { webContents.session.addWordToSpellCheckerDictionary(misspelled) },
+        click: () => { if (isAlive(webContents)) webContents.session?.addWordToSpellCheckerDictionary?.(misspelled) },
       })
     }
     pushSection(template, spellingItems)
   }
 
-  // 2. macOS native Look Up for selected text.
-  if (isMac && selection !== '' && typeof webContents?.showDefinitionForSelection === 'function') {
+  // 2. macOS native Look Up for selected text (skip password inputs).
+  if (isMac && !isPassword && selection !== '' && typeof webContents?.showDefinitionForSelection === 'function') {
     pushSection(template, [{
       label: L.lookUp(compactLookupLabel(selection)),
-      click: () => { webContents.showDefinitionForSelection() },
+      click: () => { if (isAlive(webContents)) webContents.showDefinitionForSelection?.() },
     }])
   }
 
@@ -161,7 +185,7 @@ export function buildContextMenuTemplate(params, {
     pushSection(template, [
       {
         label: L.openLink,
-        click: () => { void openExternal?.(linkURL) },
+        click: () => { void Promise.resolve(openExternal?.(linkURL)).catch(() => {}) },
       },
       {
         label: L.copyLink,
@@ -176,13 +200,13 @@ export function buildContextMenuTemplate(params, {
     if (typeof webContents?.copyImageAt === 'function') {
       imgItems.push({
         label: L.copyImage,
-        click: () => { webContents.copyImageAt(params.x, params.y) },
+        click: () => { if (isAlive(webContents)) webContents.copyImageAt?.(params.x, params.y) },
       })
     }
     if (typeof webContents?.downloadURL === 'function') {
       imgItems.push({
         label: L.saveImage,
-        click: () => { webContents.downloadURL(params.srcURL) },
+        click: () => { if (isAlive(webContents)) webContents.downloadURL?.(params.srcURL) },
       })
     }
     pushSection(template, imgItems)
@@ -214,8 +238,8 @@ export function buildContextMenuTemplate(params, {
     ])
   }
 
-  // 6. macOS native Speech submenu when text is selected or editable.
-  if (isMac && (selection !== '' || isEditable)) {
+  // 6. macOS native Speech submenu when text is selected or editable (skip password inputs).
+  if (isMac && !isPassword && (selection !== '' || isEditable)) {
     pushSection(template, [{
       label: L.speech,
       submenu: [
@@ -229,7 +253,7 @@ export function buildContextMenuTemplate(params, {
   if (!isPackaged && template.length > 0 && typeof webContents?.inspectElement === 'function') {
     pushSection(template, [{
       label: L.inspect,
-      click: () => { webContents.inspectElement(params.x, params.y) },
+      click: () => { if (isAlive(webContents)) webContents.inspectElement?.(params.x, params.y) },
     }])
   }
 

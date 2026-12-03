@@ -11,12 +11,13 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { EyeIcon, HideIcon } from '../../../ds-bot/src/client/icons.js'
 import { BotMark } from '../../../ds-bot/src/client/mark.js'
 import { userTextParts } from '../../../ds-bot/src/client/user-message.js'
-import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../../../ds-bot/src/shared/secret-mask.js'
+import { detectSecrets, maskSecrets, projectSecretsToRange, projectSecretsToSlice } from '../../../ds-bot/src/shared/secret-mask.js'
 import { sliceMentionRefs } from '../../../ds-bot/src/shared/mentions.js'
 import { extractUserFileRefs, FileRefChip } from './file-references.js'
 
 const URL_HOST_TAIL_RE = /^@[^\s"'`<>()[\]{}]+/
 const QUOTE_LINE_RE = /^>[ \t]?/
+const CODE_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
 const QUOTE_CLAMP_LINES = 3
 const QUOTE_CLAMP_CHARS = 180
 const SESSION_REF_RE = /@\[((?:\\.|[^\]\\])*)\]\(dsh-session:([A-Za-z0-9_-]+)\)/g
@@ -28,41 +29,12 @@ function findSliceBaseOffset(source, slice) {
   if (typeof source !== 'string' || slice === source) return 0
   const strippedOffset = source.length - source.replace(/^(\s*\n)+/, '').length
   if (source.startsWith(slice, strippedOffset)) return strippedOffset
-  const idx = source.indexOf(slice)
-  return idx >= 0 ? idx : 0
-}
-
-function projectSpansToRange(fullSpans, source, sliceStart, sliceEnd) {
-  if (!Array.isArray(fullSpans) || fullSpans.length === 0 || sliceEnd <= sliceStart) return []
-  const projected = []
-  for (const span of fullSpans) {
-    if (span.end <= sliceStart || span.start >= sliceEnd) continue
-    const visStart = Math.max(span.start, sliceStart)
-    const visEnd = Math.min(span.end, sliceEnd)
-    const start = visStart - sliceStart
-    const end = visEnd - sliceStart
-    if (visStart === span.start && visEnd === span.end) {
-      projected.push({ ...span, start, end })
-      continue
-    }
-    const raw = source.slice(visStart, visEnd)
-    const relStart = visStart - span.start
-    const masked = span.masked.slice(relStart, relStart + raw.length)
-    projected.push({
-      start,
-      end,
-      kind: span.kind,
-      raw,
-      masked: masked.length === raw.length ? masked : raw.replace(/[^\r\n]/g, '*'),
-      key: span.key,
-      clipped: true,
-    })
-  }
-  return projected
+  return source.indexOf(slice)
 }
 
 /**
  * Splits `text` into ordered quote (`> ...`) and body blocks with exact source offsets.
+ * Lines inside fenced code blocks (` ``` ` / `~~~`) are never treated as quotes.
  * Ordinary messages with no blockquote lines return a single `body` block.
  */
 export function splitUserMessageBlocks(text) {
@@ -73,12 +45,31 @@ export function splitUserMessageBlocks(text) {
 
   const lines = []
   let pos = 0
+  let fenceChar = ''
+  let fenceLen = 0
   while (pos <= text.length) {
     const nl = text.indexOf('\n', pos)
     const end = nl === -1 ? text.length : nl
     const rawLine = text.slice(pos, end)
     const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    const match = QUOTE_LINE_RE.exec(lineNoCr)
+    let isFenceLine = false
+    if (fenceChar !== '') {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lineNoCr)
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = ''
+        fenceLen = 0
+        isFenceLine = true
+      }
+    } else {
+      const openMatch = CODE_FENCE_OPEN_RE.exec(lineNoCr)
+      if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+        fenceChar = openMatch[1][0]
+        fenceLen = openMatch[1].length
+        isFenceLine = true
+      }
+    }
+    const inCodeFence = fenceChar !== '' || isFenceLine
+    const match = inCodeFence ? null : QUOTE_LINE_RE.exec(lineNoCr)
     lines.push({
       start: pos,
       end,
@@ -483,10 +474,18 @@ export function UserMessageText({
   onOpenFile,
   onRevealFolder,
   interactive = true,
+  parseQuotes = true,
 }) {
   const canOpenFiles = interactive && (typeof onOpenFile === 'function' || typeof onRevealFolder === 'function')
   const raw = text ?? ''
   const blocks = useMemo(() => {
+    if (!parseQuotes) {
+      if (raw === '') return []
+      return [{
+        kind: 'flat',
+        segments: tokenizeUserText(raw, { bots, detectFiles: canOpenFiles, fullText, time, mentionRefs, skillNames }),
+      }]
+    }
     const parsed = splitUserMessageBlocks(raw)
     if (parsed.length === 0) return []
     const hasQuotes = parsed.some(b => b.kind === 'quote')
@@ -496,15 +495,17 @@ export function UserMessageText({
         segments: tokenizeUserText(raw, { bots, detectFiles: canOpenFiles, fullText, time, mentionRefs, skillNames }),
       }]
     }
-    const source = typeof fullText === 'string' && fullText !== '' ? fullText : raw
+    const candidateSource = typeof fullText === 'string' && fullText !== '' ? fullText : raw
+    const foundOffset = findSliceBaseOffset(candidateSource, raw)
+    const source = foundOffset >= 0 ? candidateSource : raw
+    const baseOffset = foundOffset >= 0 ? foundOffset : 0
     const fullSpans = detectSecrets(source)
-    const baseOffset = findSliceBaseOffset(source, raw)
     return parsed.map((block) => {
       if (block.kind === 'quote') {
         return {
           kind: 'quote',
           lines: block.lines.map((ln) => {
-            const secrets = projectSpansToRange(fullSpans, source, baseOffset + ln.contentStart, baseOffset + ln.contentEnd)
+            const secrets = projectSecretsToRange(source, fullSpans, baseOffset + ln.contentStart, baseOffset + ln.contentEnd)
             const refs = sliceMentionRefs(mentionRefs, ln.contentStart, ln.contentEnd)
             return {
               text: ln.text,
@@ -513,14 +514,14 @@ export function UserMessageText({
           }),
         }
       }
-      const secrets = projectSpansToRange(fullSpans, source, baseOffset + block.start, baseOffset + block.end)
+      const secrets = projectSecretsToRange(source, fullSpans, baseOffset + block.start, baseOffset + block.end)
       const refs = sliceMentionRefs(mentionRefs, block.start, block.end)
       return {
         kind: 'body',
         segments: tokenizeSlice(block.text, { bots, detectFiles: canOpenFiles, secrets, time, mentionRefs: refs, skillNames }),
       }
     })
-  }, [raw, fullText, bots, canOpenFiles, time, mentionRefs, skillNames])
+  }, [raw, fullText, bots, canOpenFiles, time, mentionRefs, skillNames, parseQuotes])
 
   const renderOpts = { interactive, revealedSecrets, onToggleSecret, onOpenBot, onOpenSession, onOpenSkill, onOpenFile, onRevealFolder }
   if (blocks.length === 1 && blocks[0].kind === 'flat') {

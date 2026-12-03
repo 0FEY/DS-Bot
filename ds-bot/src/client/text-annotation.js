@@ -5,7 +5,11 @@ import { reducedMotion, SPRING_TAP } from './motion.js'
 
 export const quoteMarkdown = text => text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
 export const annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join('\n\n')
-export const annotationKey = event => event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229
+export const annotationKey = event => event.key === 'Enter'
+  && !event.shiftKey
+  && !event.isComposing
+  && !event.nativeEvent?.isComposing
+  && event.keyCode !== 229
   ? event.ctrlKey || event.metaKey ? 'send' : 'add'
   : null
 
@@ -50,6 +54,7 @@ export function TextSelectionAction({
   sessionId,
   dismiss,
   readText,
+  readCopyText,
   clearSelection,
   inputActions,
   useSession,
@@ -57,15 +62,14 @@ export function TextSelectionAction({
   actions,
   t: hostT,
   onCopy,
-  initialEditing = false,
   canQuote = true,
 }) {
   const sessionEnabled = useSession(state => !state.removed && (state.subagent === null || state.subagent.address.mode === 'continuable' && state.subagent.parentAvailable === true))
   const team = useRoster(state => state.byId[sessionId] !== undefined || state.roomsById[sessionId] !== undefined)
   const allowQuote = Boolean(canQuote && sessionEnabled)
   const allowAnnotate = Boolean(allowQuote && team)
-  const [editing, setEditing] = useState(() => Boolean(initialEditing && allowAnnotate))
-  const [excerpt, setExcerpt] = useState(() => (initialEditing && allowAnnotate ? readText() : null))
+  const [editing, setEditing] = useState(false)
+  const [excerpt, setExcerpt] = useState(null)
   const [annotation, setAnnotation] = useState('')
   const [sending, setSending] = useState(false)
   const [closing, setClosing] = useState(false)
@@ -73,13 +77,20 @@ export function TextSelectionAction({
   const field = useRef(null)
   const pending = useRef(false)
   const closeTimer = useRef(null)
+  const mountedRef = useRef(true)
   useEffect(() => { if (!sessionEnabled && !onCopy) dismiss() }, [sessionEnabled, onCopy, dismiss])
   useEffect(() => {
     if (!allowAnnotate || !editing) return
     field.current?.focus()
     if (typeof window !== 'undefined') window.dispatchEvent(new Event('resize'))
   }, [allowAnnotate, editing])
-  useEffect(() => () => clearTimeout(closeTimer.current), [])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(closeTimer.current)
+    }
+  }, [])
   if (!sessionEnabled && !onCopy) return null
 
   // Selection and navigation changes belong to the host. Explicit closes linger
@@ -90,17 +101,22 @@ export function TextSelectionAction({
     closeTimer.current = setTimeout(dismiss, reducedMotion() ? 0 : 160)
   }
   const close = () => { clearSelection(); finish() }
-  const closeNative = () => { clearSelection(); dismiss() }
+  const closeNative = () => {
+    clearTimeout(closeTimer.current)
+    clearSelection()
+    dismiss()
+  }
   const quoteText = () => excerpt ?? readText()
   const copyOnly = async () => {
-    const text = readText()
-    if (text === null) { dismiss(); return }
+    const text = typeof readCopyText === 'function' ? readCopyText() : readText()
+    if (text === null || text === '') { dismiss(); return }
     try {
       const ok = typeof onCopy === 'function' ? await onCopy(text) : await copyFallback(text)
-      if (ok === false) return
+      if (!mountedRef.current || ok === false) return
       setCopied(true)
       clearTimeout(closeTimer.current)
       closeTimer.current = setTimeout(() => {
+        if (!mountedRef.current) return
         clearSelection()
         dismiss()
       }, reducedMotion() ? 0 : 420)
@@ -109,13 +125,16 @@ export function TextSelectionAction({
     }
   }
   const quoteOnly = () => {
+    clearTimeout(closeTimer.current)
     const text = readText()
     if (text === null) { dismiss(); return }
     if (inputActions.insertQuote(text)) closeNative()
   }
   const startAnnotate = () => {
+    clearTimeout(closeTimer.current)
     const text = readText()
     if (text === null) { dismiss(); return }
+    setCopied(false)
     setExcerpt(text)
     setEditing(true)
   }
@@ -134,16 +153,23 @@ export function TextSelectionAction({
     setSending(true)
     try {
       await actions.send(sessionId, annotatedMessage(text, annotation))
+      if (!mountedRef.current) return
       close()
     } catch (error) {
       actions.reportError(error, 'text-annotation')
+      if (!mountedRef.current) return
       setSending(false)
       pending.current = false
       field.current?.focus()
     }
   }
   const onKeyDown = event => {
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return }
+    if (event.key === 'Escape' && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      return
+    }
     const action = annotationKey(event)
     if (action === null) return
     event.preventDefault()
@@ -152,8 +178,8 @@ export function TextSelectionAction({
     else void send()
   }
 
-  if (!editing) {
-    return h('div', { className: 'bt-selection-actions', role: 'toolbar', 'aria-label': t('Quote') },
+  if (!editing || !allowAnnotate) {
+    return h('div', { className: 'bt-selection-actions', role: 'toolbar', 'aria-label': allowQuote ? t('Quote') : t('Copy') },
       h('button', {
         type: 'button',
         className: 'bt-selection-action bt-selection-copy',

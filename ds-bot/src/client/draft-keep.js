@@ -97,6 +97,26 @@ const writeEntry = (storage, entry) => {
 
 const textEntry = value => value !== null && typeof value === 'object' && typeof value.part === 'string' && typeof value.text === 'string'
 
+const normalizeDraftQuotes = (quotes) => {
+  if (!Array.isArray(quotes) || quotes.length === 0) return []
+  const out = []
+  for (const item of quotes) {
+    const quote = typeof item?.quote === 'string' ? item.quote.trim() : ''
+    if (quote === '') continue
+    const note = typeof item?.note === 'string' ? item.note.trim() : ''
+    out.push({ quote, note })
+  }
+  return out
+}
+
+const draftQuotesEqual = (a, b) => {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
+  }
+  return true
+}
+
 /**
  * Flush any debounced draft writes to browser storage synchronously.
  * @param {Storage} [storage]
@@ -124,6 +144,18 @@ export function readDraftText(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== 'string' || chatId === '') return ''
   const entry = entryFor(storage, { sync: true }).texts[chatId]
   return textEntry(entry) ? entry.text : ''
+}
+
+/**
+ * Read the saved structured quote/annotation chips for `chatId` from browser storage.
+ * @param {string} chatId
+ * @param {Storage} [storage]
+ * @returns {{ quote: string, note: string }[]}
+ */
+export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return []
+  const entry = entryFor(storage, { sync: true }).texts[chatId]
+  return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : []
 }
 
 /**
@@ -179,14 +211,15 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
   const entry = entryFor(storage, { sync: true })
   const texts = entry.texts
   const before = texts[chatId]
+  const existingQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : []
   let changed = false
-  if (text === '') {
+  if (text === '' && existingQuotes.length === 0) {
     if (before !== undefined) {
       delete texts[chatId]
       changed = true
     }
   } else if (before?.part !== part || before?.text !== text) {
-    texts[chatId] = { part, text }
+    texts[chatId] = existingQuotes.length > 0 ? { part, text, quotes: existingQuotes } : { part, text }
     changed = true
   }
   if (changed) {
@@ -197,23 +230,25 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
 
 /**
  * Keep the draft of a chat's current part. A send or a cleared box leaves nothing.
- * @param {{ chatId: string, part: string, text: string, files: readonly { kind: string, file: File }[] }} draft
+ * @param {{ chatId: string, part: string, text: string, files: readonly { kind: string, file: File }[], quotes?: readonly { quote: string, note?: string }[] }} draft
  * @param {Storage} [storage]
  * @param {{ deferMs?: number }} [options]
  */
-export function keepDraft({ chatId, part, text, files }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
+export function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
   keepDraftFiles({ chatId, part, files })
   const entry = entryFor(storage)
   const texts = entry.texts
   const before = texts[chatId]
+  const nextQuotes = normalizeDraftQuotes(quotes)
+  const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : []
   let changed = false
-  if (text === '') {
+  if (text === '' && nextQuotes.length === 0) {
     if (before !== undefined) {
       delete texts[chatId]
       changed = true
     }
-  } else if (before?.part !== part || before?.text !== text) {
-    texts[chatId] = { part, text }
+  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes)) {
+    texts[chatId] = nextQuotes.length > 0 ? { part, text, quotes: nextQuotes } : { part, text }
     changed = true
   }
   if (!changed) {
@@ -257,7 +292,7 @@ export function dropPartDraft({ chatId, part }, storage = globalThis.localStorag
  */
 export function hasLivePartDraft({ chatId, part }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true }).texts[chatId]
-  return textEntry(entry) && entry.part === part && entry.text !== ''
+  return textEntry(entry) && entry.part === part && (entry.text !== '' || normalizeDraftQuotes(entry.quotes).length > 0)
 }
 
 /**

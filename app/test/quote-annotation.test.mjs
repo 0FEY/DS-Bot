@@ -50,6 +50,13 @@ const copiedValues = []
 const dom = installMiniDom()
 const { document, window } = dom
 
+const storageMap = new Map()
+window.localStorage = {
+  getItem: k => (storageMap.has(String(k)) ? storageMap.get(String(k)) : null),
+  setItem: (k, v) => { storageMap.set(String(k), String(v)) },
+  removeItem: k => { storageMap.delete(String(k)) },
+  clear: () => { storageMap.clear() },
+}
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} })
 window.requestAnimationFrame = cb => { cb(); return 1 }
@@ -99,6 +106,15 @@ sandbox.module.exports = sandbox.exports
 runInNewContext(outputFiles[0].text, sandbox)
 
 const { UserMessageText, splitUserMessageBlocks, copyableUserText, Composer, TextSelectionOverlay } = sandbox.module.exports
+
+function createFreshBundleExports() {
+  const fresh = { ...sandbox, module: { exports: {} }, exports: {} }
+  fresh.globalThis = fresh
+  fresh.self = fresh
+  fresh.module.exports = fresh.exports
+  runInNewContext(outputFiles[0].text, fresh)
+  return fresh.module.exports
+}
 
 const plain = v => JSON.parse(JSON.stringify(v))
 const reactProps = (el) => {
@@ -151,6 +167,17 @@ test('splitUserMessageBlocks and UserMessageText render quote blocks cleanly whi
   assert.deepEqual(plain(blocks.map(b => b.kind)), ['quote', 'body', 'quote', 'body'])
   assert.deepEqual(plain(blocks[0].lines.map(l => l.text)), ['日系大眼高光', '改成扁平色块、简单五官、纸感颗粒'])
   assert.equal(blocks[1].text, '感觉不太好，去掉高光')
+
+  // Fenced code blocks containing leading `>` operators stay intact as body text.
+  const fenced = '```js\n> not a quote\nif (a\n> b) {}\n```\n\n> 真正的引用\n\n正文'
+  const fencedBlocks = splitUserMessageBlocks(fenced)
+  assert.equal(fencedBlocks.length, 3)
+  assert.equal(fencedBlocks[0].kind, 'body')
+  assert.ok(fencedBlocks[0].text.includes('> not a quote'))
+  assert.equal(fencedBlocks[1].kind, 'quote')
+  assert.deepEqual(plain(fencedBlocks[1].lines.map(l => l.text)), ['真正的引用'])
+  assert.equal(fencedBlocks[2].kind, 'body')
+  assert.equal(fencedBlocks[2].text, '正文')
 
   const openedBots = []
   const openedFiles = []
@@ -323,7 +350,8 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     useRoster,
   }))
   try {
-    // 1. Selecting text auto-displays floating toolbar with Copy, Quote, Annotate.
+    // 1. Selecting indented code auto-displays floating toolbar with Copy, Quote, Annotate.
+    selected = '    日系大眼高光'
     await React.act(async () => {
       document.dispatchEvent(makeEvent('mouseup', { button: 0 }))
     })
@@ -331,10 +359,10 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     assert.equal(toolbarBtns.length, 3, 'floating bar exposes Copy, Quote, and Annotate')
     assert.deepEqual(plain(toolbarBtns.map(b => b.getAttribute('aria-label'))), ['Copy', 'Quote', 'Annotate'])
 
-    // 2. Clicking Copy writes selected text to clipboard.
+    // 2. Clicking Copy writes exact untrimmed selected text (preserving indentation) to clipboard.
     await React.act(async () => { clickEl(toolbarBtns[0]) })
     await new Promise(resolve => setImmediate(resolve))
-    assert.deepEqual(plain(copiedValues), ['日系大眼高光'])
+    assert.deepEqual(plain(copiedValues), ['    日系大眼高光'])
 
     // 3. Re-select and right-click: never prevents native OS context menu, keeps selection intact,
     //    and hides the floating pill bar so it does not overlap the native menu.
@@ -356,7 +384,8 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     assert.equal(ctxEvent.defaultPrevented, false, 'contextmenu leaves OS/browser native menu unblocked')
     assert.equal(document.body.querySelector('.bt-selection-actions'), null, 'floating bar yields cleanly to native context menu')
 
-    // 4. Re-select and click Quote stages into composer.
+    // 4. Re-select and click Quote stages trimmed text into composer.
+    selected = '    日系大眼高光  '
     await React.act(async () => {
       document.dispatchEvent(makeEvent('mouseup', { button: 0 }))
     })
@@ -366,6 +395,118 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
   } finally {
     view.unmount()
     container.remove()
+  }
+})
+
+test('Composer persists staged quotes across remount/restart, keeps IDs unique, preserves multiline edits, and supports parseQuotes=false', async () => {
+  window.localStorage.clear()
+  const roster = {
+    ready: true,
+    bots: [{ id: 'bot-persist', name: 'Kai', parts: ['bot-persist'] }],
+    byId: { 'bot-persist': { id: 'bot-persist', name: 'Kai', parts: ['bot-persist'] } },
+    roomsById: {},
+    agentOf: {},
+    prefs: { sendKey: 'enter' },
+  }
+  const useRoster = sel => sel(roster)
+  const useUi = sel => sel({ menu: null, voice: null })
+  const useWork = sel => sel({ bots: {}, approvals: [] })
+  const useSessions = sel => sel({ ids: [], byId: {} })
+  const useSessionQueues = sel => sel({})
+  const actions = {
+    speech: () => undefined,
+    openVoice() {},
+    clearQuote() {},
+    canReferenceChat: () => false,
+  }
+  const sent = []
+  const insertQuoteRef = { current: undefined }
+
+  // 1. Stage a quote-only draft and an annotated multiline quote, then unmount (simulate restart).
+  const firstMount = mountDom(React.createElement(Composer, {
+    sessionId: 'bot-persist',
+    placeholder: 'Message Kai',
+    disabled: false,
+    running: false,
+    insertQuoteRef,
+    onSend: async (text) => { sent.push(text) },
+    useRoster,
+    useUi,
+    useWork,
+    useSessions,
+    useSessionQueues,
+    actions,
+  }))
+  await React.act(async () => {
+    insertQuoteRef.current('Quote A', '')
+    insertQuoteRef.current('Quote B', 'Line 1\nLine 2')
+  })
+  assert.equal(firstMount.host.querySelectorAll('.dsb-quote-chip, .dsb-quote-row').length, 2)
+  firstMount.unmount()
+
+  // 2. Fresh renderer load (new VM module state reading the same localStorage) restores quotes with unique IDs.
+  const { Composer: FreshComposer } = createFreshBundleExports()
+  const insertQuoteRef2 = { current: undefined }
+  const secondMount = mountDom(React.createElement(FreshComposer, {
+    sessionId: 'bot-persist',
+    placeholder: 'Message Kai',
+    disabled: false,
+    running: false,
+    insertQuoteRef: insertQuoteRef2,
+    onSend: async (text) => { sent.push(text) },
+    useRoster,
+    useUi,
+    useWork,
+    useSessions,
+    useSessionQueues,
+    actions,
+  }))
+  try {
+    assert.equal(secondMount.host.querySelectorAll('.dsb-quote-chip, .dsb-quote-row').length, 2, 'restores quotes after restart')
+
+    // Stage a third quote; its ID must not collide with restored quotes.
+    await React.act(async () => {
+      insertQuoteRef2.current('Quote C', '')
+    })
+    assert.equal(secondMount.host.querySelectorAll('.dsb-quote-chip, .dsb-quote-row').length, 3)
+
+    // Remove only the third quote -> two remain.
+    const removeButtons = secondMount.host.querySelectorAll('.dsb-quote-x')
+    await React.act(async () => { clickEl(removeButtons[2]) })
+    assert.equal(secondMount.host.querySelectorAll('.dsb-quote-chip, .dsb-quote-row').length, 2, 'removing new quote must not delete restored quotes')
+
+    // Edit multiline annotation in <textarea> -> preserves newline.
+    const noteBtn = secondMount.host.querySelector('.dsb-quote-note')
+    assert.ok(noteBtn)
+    await React.act(async () => { clickEl(noteBtn) })
+    const noteEditor = secondMount.host.querySelector('.dsb-quote-note-input')
+    assert.ok(noteEditor, 'inline annotation editor renders')
+    assert.equal(noteEditor.tagName.toLowerCase(), 'textarea', 'inline annotation editor renders a textarea to preserve newlines')
+    assert.equal(noteEditor.value, 'Line 1\nLine 2')
+    await React.act(async () => {
+      reactProps(noteEditor).onChange?.({ target: { value: 'Line 1 edited\nLine 2 kept' } })
+    })
+    await React.act(async () => {
+      reactProps(noteEditor).onKeyDown?.({ key: 'Enter', shiftKey: false, preventDefault() {}, stopPropagation() {} })
+    })
+    await React.act(async () => { clickEl(secondMount.host.querySelector('.dsb-send')) })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(plain(sent), ['> Quote A\n\n> Quote B\n\nLine 1 edited\nLine 2 kept'])
+  } finally {
+    secondMount.unmount()
+  }
+
+  // 3. Inline queue preview (`parseQuotes: false`) must not emit block-level <blockquote>.
+  const inlineView = mountDom(React.createElement(UserMessageText, {
+    text: '> Excerpt Follow up',
+    interactive: false,
+    parseQuotes: false,
+  }))
+  try {
+    assert.equal(inlineView.host.querySelector('blockquote'), null)
+    assert.equal(inlineView.host.textContent, '> Excerpt Follow up')
+  } finally {
+    inlineView.unmount()
   }
 })
 

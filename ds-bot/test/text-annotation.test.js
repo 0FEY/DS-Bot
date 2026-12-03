@@ -55,7 +55,7 @@ const textOf = node => {
   return ''
 }
 
-function bench({ team = true, sessionId = 'bot', initialEditing = false, canQuote = true } = {}) {
+function bench({ team = true, sessionId = 'bot', canQuote = true, readCopyText = undefined, onCopy = undefined } = {}) {
   runtime.reset()
   const sent = []
   const inserted = []
@@ -69,11 +69,11 @@ function bench({ team = true, sessionId = 'bot', initialEditing = false, canQuot
     useSession: select => select({ removed: false, subagent: null }),
     useRoster: select => select(roster),
     readText: () => selectedText,
+    ...(readCopyText ? { readCopyText } : {}),
     setSelectedText(next) { selectedText = next },
     clearSelection: () => { calls.clear += 1; selectedText = null },
     dismiss: () => { calls.dismiss += 1 },
-    onCopy: async text => { copied.push(text); return true },
-    initialEditing,
+    onCopy: onCopy ?? (async text => { copied.push(text); return true }),
     canQuote,
     inputActions: {
       insertQuote: text => { inserted.push(['quote', text]); return true },
@@ -235,11 +235,27 @@ test('adding from a Bot selection sends quote and annotation to the current comp
   assert.deepEqual(app.calls, { clear: 0, dismiss: 1 }, 'Add must not clear the composer caret')
 })
 
-test('initialEditing opens directly into the annotation editor (e.g. from right-click menu)', () => {
-  const app = bench({ initialEditing: true })
-  const tree = app.render()
-  assert.equal(findAll(tree, 'textarea').length, 1)
-  assert.equal(textOf(findAll(tree, 'blockquote')[0]).includes('The selected text'), true)
+test('Copy uses untrimmed readCopyText and Annotate cancels pending Copy auto-dismiss timer', async t => {
+  const copied = []
+  let resolveCopy
+  const app = bench({
+    readCopyText: () => '    indented code line',
+    onCopy: text => new Promise((resolve) => {
+      copied.push(text)
+      resolveCopy = resolve
+    }),
+  })
+  const buttons = findAll(app.render(), 'button')
+  buttons[0].props.onClick()
+  assert.deepEqual(copied, ['    indented code line'])
+  // Click Annotate immediately after Copy resolves; Copy's close timer must be cancelled.
+  resolveCopy(true)
+  await drain()
+  findAll(app.render(), 'button')[2].props.onClick()
+  assert.equal(findAll(app.render(), 'textarea').length, 1)
+  t.mock.timers.tick(500)
+  assert.equal(app.calls.dismiss, 0, 'Annotate cancels Copy auto-dismiss timer')
+  assert.equal(findAll(app.render(), 'textarea').length, 1)
 })
 
 test('Ctrl+Enter sends the annotated quote to a group through the existing send action', async t => {
