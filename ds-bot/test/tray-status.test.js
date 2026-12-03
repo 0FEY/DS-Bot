@@ -78,14 +78,14 @@ describe('tray status selection', () => {
     assert.equal(rows.length, 8)
   })
 
-  test('detects running or waiting background/scheduled tasks (status, segments, and unanswerable approvals)', () => {
+  test('tracks live task Sessions, read-only live work/approvals, and ignores stale static task.status snapshots', () => {
     const roster = {
       mainBotId: 'main',
       bots: [
         { id: 'main', name: 'Main', sessionId: 's-main' },
         {
-          id: 'bg-status',
-          name: 'ProdTask',
+          id: 'bg-stale',
+          name: 'StaleSnapshot',
           sessionId: 's-fg-idle-0',
           tasks: [{ id: 't0', sessionId: 's-task-0', status: 'running', updatedAt: 4000 }],
         },
@@ -101,18 +101,13 @@ describe('tray status selection', () => {
           sessionId: 's-fg-idle-2',
           tasks: [{ id: 't2', sessionId: 's-task-done' }],
         },
-        {
-          id: 'bg-wait-task',
-          name: 'Approver',
-          sessionId: 's-fg-idle-4',
-          tasks: [{ id: 't3', sessionId: 's-task-wait', status: 'waiting_approval' }],
-        },
         { id: 'ro-wait', name: 'ReadOnlyWait', sessionId: 's-fg-idle-5' },
         { id: 'work-bot', name: 'Worker', sessionId: 's-fg-idle-3' },
       ],
     }
     const statuses = new Map([
       ['s-fg-idle', { running: false }],
+      ['s-task-0', { running: false }],
       ['s-task-run-p2', { running: true }],
       ['s-task-done', { completionUnread: true }],
     ])
@@ -120,23 +115,23 @@ describe('tray status selection', () => {
       roster,
       statuses,
       work: {
-        bots: { 'work-bot': { tool: 'bash' } },
+        bots: { 'work-bot': { sessionId: 's-ro-task', taskId: 'ro-t1' } },
         approvals: [{ botId: 'ro-wait', answerable: false }],
       },
     })
     assert.deepEqual(
       rows.map(row => [row.id, row.state]),
       [
-        ['bg-wait-task', 'waiting'],
         ['ro-wait', 'waiting'],
-        ['bg-status', 'working'],
         ['bg-runner', 'working'],
         ['work-bot', 'working'],
         ['bg-done', 'unread'],
+        ['bg-stale', 'idle'],
+        ['main', 'idle'],
       ],
     )
     assert.equal(
-      workSummaryKey({ bots: { 'work-bot': { tool: 'bash' } }, approvals: [{ botId: 'ro-wait', answerable: false }] }),
+      workSummaryKey({ bots: { 'work-bot': { taskId: 'ro-t1' } }, approvals: [{ botId: 'ro-wait', answerable: false }] }),
       'work-bot|ro-wait',
     )
   })

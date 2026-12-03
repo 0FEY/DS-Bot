@@ -145,11 +145,12 @@ export function selectTrayBots({
     let unread = false
     let lastAt = activityTime(roster?.botTails?.[bot.id]?.lastAt)
 
+    // Task timestamps refine recency ordering, while live running/waiting status comes
+    // strictly from live `statuses`, `work` (including readOnlyLiveOverlay), and `inbox`
+    // so a stale static `task.status` snapshot never pins a finished task as active.
     if (Array.isArray(bot.tasks)) {
       for (const task of bot.tasks) {
         if (!task || typeof task !== 'object') continue
-        if (task.status === 'waiting_approval') pending = true
-        else if (task.status === 'running' || task.status === 'waiting_work') working = true
         for (const stamp of [task.updatedAt, task.finishedAt, task.startedAt]) {
           const at = activityTime(stamp)
           if (at > lastAt) lastAt = at

@@ -76580,8 +76580,6 @@ function selectTrayBots({
     if (Array.isArray(bot.tasks)) {
       for (const task of bot.tasks) {
         if (!task || typeof task !== "object") continue;
-        if (task.status === "waiting_approval") pending = true;
-        else if (task.status === "running" || task.status === "waiting_work") working = true;
         for (const stamp of [task.updatedAt, task.finishedAt, task.startedAt]) {
           const at2 = activityTime(stamp);
           if (at2 > lastAt) lastAt = at2;
