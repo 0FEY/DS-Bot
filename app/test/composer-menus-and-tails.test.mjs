@@ -52,6 +52,7 @@ const entryCode = `
   export { ensureLocale, installLocale } from '../ds-bot/src/client/i18n.js'
   export { createLocale } from './ui/src/locale.js'
   export { mentionSpans } from '../ds-bot/src/shared/mentions.js'
+  export { ComposerPlus } from '../ds-bot/src/client/composer.js'
 `
 
 const { outputFiles } = await build({
@@ -217,6 +218,7 @@ const {
   installLocale,
   createLocale,
   mentionSpans,
+  ComposerPlus,
 } = mod.exports
 
 const resolveType = type => (type && typeof type === 'object' && type.$$typeof === MEMO_TYPE ? type.type : type)
@@ -279,6 +281,51 @@ const textOf = (node) => {
 }
 const plain = v => JSON.parse(JSON.stringify(v))
 const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('a current Bot DM can pick another model for its next part', async () => {
+  const bot = { id: 'b1', sessionId: 'part-2', model: 'ds/flash' }
+  const roster = { ready: true, byId: { b1: bot, 'part-2': bot } }
+  const calls = []
+  const notices = []
+  const inst = mount(ComposerPlus, {
+    sessionId: bot.sessionId,
+    useInput: select => select({}),
+    useRoster: select => select(roster),
+    actions: { notice: notice => notices.push(notice) },
+  })
+  const previousCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'chat-model-choices') return {
+      currentRef: 'ds/flash', pendingRef: null,
+      models: [{ ref: 'ds/flash', name: 'Flash' }, { ref: 'ds/pro', name: 'Pro' }],
+      localAgents: [],
+    }
+    if (endpoint === 'chat-model-select') return {
+      sessionId: bot.sessionId, currentRef: 'ds/flash', pendingRef: 'ds/pro',
+      notice: 'Future messages will use Pro from the next part.', contextWarning: null,
+    }
+    throw new Error(`Unexpected endpoint: ${endpoint}`)
+  }
+  try {
+    inst.render()
+    await tick()
+    const find = (predicate) => all(inst.render(), predicate)[0]
+    find(node => node.props['aria-label'] === 'Chat model: Flash').props.onClick()
+    find(node => node.props.role === 'option' && node.props.title === 'ds/pro').props.onClick()
+    await tick()
+    assert.deepEqual(plain(calls), [
+      ['chat-model-choices', { sessionId: 'part-2' }],
+      ['chat-model-select', { sessionId: 'part-2', ref: 'ds/pro' }],
+    ])
+    assert.ok(find(node => node.props['aria-label'] === 'Chat model: Flash'))
+    assert.ok(find(node => node.props['aria-label'] === 'Next part: Pro'))
+    assert.equal(notices.length, 1)
+  } finally {
+    sandbox.__testCall = previousCall
+    inst.unmount()
+  }
+})
 
 test('activeComposerTrigger and applyTriggerText parse @ mentions and leading / commands cleanly', () => {
   assert.deepEqual(plain(activeComposerTrigger('@wr', 3)), { kind: 'mention', start: 0, end: 3, query: 'wr' })

@@ -18,7 +18,7 @@ export function changesChatEngine(state, target) {
   return engine(state.pendingRef ?? state.currentRef) !== engine(target)
 }
 
-export function chatChoiceGroups({ models, localAgents }) {
+export function chatChoiceGroups({ models = [], localAgents = [] }) {
   const groups = new Map()
   for (const agent of localAgents) {
     if (!groups.has(agent.provider)) {
@@ -55,7 +55,7 @@ export function ChatModelPicker({ bot, roster, sessionId, actions }) {
   const [target, setTarget] = useState(null)
   const [shown, leaving] = useLinger(target, 160)
   const [reload, setReload] = useState(0)
-  const reading = useRef(null)
+  const stopReading = useRef(undefined)
   const saving = useRef(false)
   const retired = useRef(false)
   const { agents, known } = useLocalAgents(isLocalRoute(target?.ref))
@@ -63,24 +63,29 @@ export function ChatModelPicker({ bot, roster, sessionId, actions }) {
 
   useEffect(() => {
     if (saving.current || retired.current) return undefined
-    const controller = new AbortController()
-    reading.current = controller
-    void call('chat-model-choices', { sessionId }, controller.signal).then(choices => {
-      if (controller.signal.aborted) return
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    let stopped = false
+    const stop = () => {
+      stopped = true
+      controller?.abort()
+    }
+    stopReading.current = stop
+    void call('chat-model-choices', { sessionId }, controller?.signal).then(choices => {
+      if (stopped) return
       setView(choices)
       setLoadError('')
     }).catch(failure => {
-      if (controller.signal.aborted) return
+      if (stopped) return
       if (refreshOnError(failure.code)) setView(null)
       setLoadError(failure.message)
     })
-    return () => controller.abort()
+    return stop
   }, [sessionId, roster.revision, roster.modelsKey, reload])
 
   const save = async (choice, confirm = false) => {
     if (saving.current || !view) return
     saving.current = true
-    reading.current?.abort()
+    stopReading.current?.()
     setBusy(true)
     setError('')
     try {

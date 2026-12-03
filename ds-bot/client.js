@@ -81756,7 +81756,7 @@ function changesChatEngine(state, target) {
   const engine = (ref) => isLocalRoute(ref) ? routeOf(ref) : "model";
   return engine(state.pendingRef ?? state.currentRef) !== engine(target);
 }
-function chatChoiceGroups({ models: models2, localAgents }) {
+function chatChoiceGroups({ models: models2 = [], localAgents = [] }) {
   const groups = /* @__PURE__ */ new Map();
   for (const agent of localAgents) {
     if (!groups.has(agent.provider)) {
@@ -81792,30 +81792,35 @@ function ChatModelPicker({ bot, roster, sessionId, actions }) {
   const [target, setTarget] = (0, import_react94.useState)(null);
   const [shown, leaving] = useLinger(target, 160);
   const [reload, setReload] = (0, import_react94.useState)(0);
-  const reading = (0, import_react94.useRef)(null);
+  const stopReading = (0, import_react94.useRef)(void 0);
   const saving = (0, import_react94.useRef)(false);
   const retired = (0, import_react94.useRef)(false);
   const { agents, known } = useLocalAgents(isLocalRoute(target?.ref));
   const dismiss = () => setTarget(null);
   (0, import_react94.useEffect)(() => {
     if (saving.current || retired.current) return void 0;
-    const controller = new AbortController();
-    reading.current = controller;
-    void call("chat-model-choices", { sessionId }, controller.signal).then((choices2) => {
-      if (controller.signal.aborted) return;
+    const controller = typeof AbortController === "function" ? new AbortController() : void 0;
+    let stopped = false;
+    const stop = () => {
+      stopped = true;
+      controller?.abort();
+    };
+    stopReading.current = stop;
+    void call("chat-model-choices", { sessionId }, controller?.signal).then((choices2) => {
+      if (stopped) return;
       setView(choices2);
       setLoadError("");
     }).catch((failure) => {
-      if (controller.signal.aborted) return;
+      if (stopped) return;
       if (refreshOnError(failure.code)) setView(null);
       setLoadError(failure.message);
     });
-    return () => controller.abort();
+    return stop;
   }, [sessionId, roster.revision, roster.modelsKey, reload]);
   const save = async (choice, confirm = false) => {
     if (saving.current || !view) return;
     saving.current = true;
-    reading.current?.abort();
+    stopReading.current?.();
     setBusy(true);
     setError("");
     try {
