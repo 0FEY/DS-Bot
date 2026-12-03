@@ -32,23 +32,27 @@ const DEFAULT_OFFLOAD_PRESSURE_RATIO = 0.5
 // turn's reply flips wording once when that reply lands — the honest cost of
 // telling those two situations apart.
 
-const offloadImageExtensions = {
+// Null prototype: a media type is attacker-controlled input, so the lookup
+// must never resolve prototype members like 'toString'.
+const offloadImageExtensions = Object.assign(Object.create(null), {
   'image/png': '.png',
   'image/jpeg': '.jpg',
   'image/webp': '.webp',
   'image/gif': '.gif',
-}
+})
 
 function offloadedImageIdentity(attachment) {
   const id = String(attachment?.attachmentId ?? 'unknown')
-  return attachment?.name !== undefined ? `${JSON.stringify(attachment.name)} (${id})` : id
+  return typeof attachment?.name === 'string' && attachment.name !== '' ? `${JSON.stringify(attachment.name)} (${id})` : id
 }
 
 function offloadedImageMeta(attachment) {
-  const width = Number(attachment?.width)
-  const height = Number(attachment?.height)
-  const mediaType = typeof attachment?.mediaType === 'string' ? attachment.mediaType : undefined
-  if (!Number.isFinite(width) || !Number.isFinite(height) || mediaType === undefined) return { detail: '', mediaType }
+  const width = attachment?.width
+  const height = attachment?.height
+  const sized = typeof width === 'number' && Number.isFinite(width) && width > 0
+    && typeof height === 'number' && Number.isFinite(height) && height > 0
+  const mediaType = typeof attachment?.mediaType === 'string' && attachment.mediaType !== '' ? attachment.mediaType : undefined
+  if (!sized || mediaType === undefined) return { detail: '', mediaType }
   return { detail: ` (${width}x${height}px, ${mediaType})`, mediaType }
 }
 
@@ -287,11 +291,19 @@ export function install(rt) {
     ? `"${attachment.name}"`
     : `sha256:${String(attachment.attachmentId).slice('sha256:'.length, 'sha256:'.length + 8)}`)
 
+  // processPathFromHostPath returns undefined when this execution world cannot
+  // read that host file (a remote or sandboxed backend): that is a refusal, not
+  // a missing hook, so the raw host path must never leak into model-facing text.
+  // Only an fs service without the hook at all falls back to the host path,
+  // because there the harness host and the execution world are the same.
   function imagePath(attachment) {
     try {
       const hostPath = ctx.get?.('attachments')?.imageHostPath?.(attachment)
       if (hostPath === undefined) return undefined
-      return ctx.get?.('fs')?.processPathFromHostPath?.(hostPath) ?? hostPath
+      const fs = ctx.get?.('fs')
+      return typeof fs?.processPathFromHostPath === 'function'
+        ? fs.processPathFromHostPath(hostPath)
+        : hostPath
     } catch {
       return undefined
     }
@@ -423,13 +435,18 @@ export function install(rt) {
 
   ctx.on('llm/stream', (options, next) => {
     const incoming = options.messages ?? []
-    const bot = options.sessionId !== undefined
-      && rt.isBotSession?.(options.sessionId) === true
-      && rt.isLocalAgentRef?.(`${options.provider}/${options.model}`) !== true
+    // The synchronous fast path must not read isBotSession: session ownership is
+    // populated inside rt.load(), so on a cold start it answers false for a real
+    // Bot session and its offloaded images would fall through to the route's own
+    // "omitted" projection. isLocalAgentRef is load-independent (a pure function
+    // of the provider name), so the offloaded-image case can still be filtered
+    // here; the bot/team checks run after the load below.
+    const notLocalAgent = rt.isLocalAgentRef?.(`${options.provider}/${options.model}`) !== true
     if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options)
-      || !(incoming.some(liveImages) || incoming.some(liveFiles) || (bot && incoming.some(hasOffloadedImage)))) return next()
+      || !(incoming.some(liveImages) || incoming.some(liveFiles) || (notLocalAgent && incoming.some(hasOffloadedImage)))) return next()
     return (async function* imagesAsTextOrPass() {
       await rt.load()
+      const bot = notLocalAgent && isTeamSession(options.sessionId)
       const projected = bot ? withOffloadedImagesAsText(incoming) : incoming
       const hinted = withFileHints(projected, isTeamSession(options.sessionId))
       // `next` cannot take new messages, so a rewritten request starts over. Its

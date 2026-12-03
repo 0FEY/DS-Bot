@@ -201,7 +201,7 @@ test('assembleLlmStream forwards lifetime disposal signal to in-flight streams a
 // A request carrying an uploaded file must tell the model the attachment_id
 // read_document accepts: the file block's handle text names only the saved
 // private path. The llm/stream seam keeps the file block and adds a hint note.
-function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsService } = {}) {
+function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsService, fsService, deferredOwnership = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-files-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const listeners = new Map()
@@ -209,7 +209,7 @@ function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsServ
   const ctx = {
     on: (name, listener) => { listeners.set(name, listener); return () => {} },
     effect: f => f(),
-    get: name => (name === 'attachments' ? attachmentsService : undefined),
+    get: name => (name === 'attachments' ? attachmentsService : name === 'fs' ? fsService : undefined),
     llm: {
       listConfigurableProviders: () => [],
       providerRetryPolicy: () => ({ mode: 'normal', maxRetries: 1, retryableCodes: [], initialDelayMs: 1, maxDelayMs: 5, jitterRatio: 0 }),
@@ -223,15 +223,18 @@ function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsServ
       },
     },
   }
+  // deferredOwnership simulates a cold start: chat/group ownership exists only
+  // inside rt.load(), so isBotSession answers false until the load resolves.
+  let ownershipLoaded = !deferredOwnership
   const rt = {
     ctx, config: {}, home,
     state: { prefs },
     teamTools: [],
     warn: () => {},
-    load: async () => {},
+    load: async () => { ownershipLoaded = true },
     roomOf: () => undefined,
     ownRequest: () => false,
-    isBotSession: () => bot,
+    isBotSession: () => bot && ownershipLoaded,
     readOnly: () => undefined,
     catalog: async () => [{ ref: 'deepseek/v4v', name: 'Vision', input: ['text', 'image'] }],
     defaultRef: () => 'deepseek/v4v',
@@ -905,4 +908,141 @@ test('llm/stream offloaded projection coexists with live image OCR and file hint
   assert.equal(sent[2].type, 'file', 'the file block still rides the request')
   assert.equal(sent[3].type, 'text')
   assert.match(sent[3].text, /attachment_id "sha256:doc-1"/, 'the file hint still lands')
+})
+
+test('llm/stream projects offloaded images carried by tool (read_image) messages in both answered and unanswered positions', async (t) => {
+  const bench = streamBench(t)
+  const toolResult = {
+    role: 'tool',
+    content: [
+      { type: 'text', text: 'read_image result' },
+      { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:tool-img-1', mediaType: 'image/png', bytes: 2, width: 5, height: 5, name: 'tool.png' } },
+    ],
+  }
+  // Answered: an assistant message follows the tool message, so the image was
+  // part of a turn the model already answered.
+  const answered = [
+    { role: 'user', content: [{ type: 'text', text: 'read it' }] },
+    toolResult,
+    { role: 'assistant', content: [{ type: 'text', text: 'it shows a diagram' }] },
+    { role: 'user', content: [{ type: 'text', text: 'what color?' }] },
+  ]
+  assert.equal(await bench.drain(bench.options(answered)), false)
+  const answeredText = bench.streamCalls.at(-1).messages[1].content[1]
+  assert.equal(answeredText.type, 'text', 'the tool-carried offloaded image became text')
+  assert.match(answeredText.text, /delivered to you as an image on its original turn/)
+  assert.match(answeredText.text, /really seen and stays valid/)
+  assert.doesNotMatch(answeredText.text, /omitted/i)
+
+  // Unanswered: the tool message is the newest one, so no reply exists yet.
+  const benchTwo = streamBench(t)
+  const freshTool = {
+    role: 'tool',
+    content: [
+      { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:tool-img-2', mediaType: 'image/png', bytes: 2, width: 5, height: 5, name: 'fresh.png' } },
+    ],
+  }
+  assert.equal(await benchTwo.drain(benchTwo.options([
+    { role: 'user', content: [{ type: 'text', text: 'look again' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'reading' }] },
+    freshTool,
+  ])), false)
+  const unansweredText = benchTwo.streamCalls.at(-1).messages[2].content[0]
+  assert.equal(unansweredText.type, 'text')
+  assert.match(unansweredText.text, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(unansweredText.text, /delivered to you as an image/)
+  assert.doesNotMatch(unansweredText.text, /omitted/i)
+})
+
+test('llm/stream never leaks the raw host path when processPathFromHostPath refuses it with undefined', async (t) => {
+  // A remote/sandboxed fs answers undefined for a host file it cannot read:
+  // the placeholder must fall back to the re-attach wording instead of naming
+  // an unreachable host path the model would try to open.
+  const bench = streamBench(t, {
+    attachmentsService: { imageHostPath: () => '/host/private/seen.png' },
+    fsService: { processPathFromHostPath: () => undefined },
+  })
+  const imageBlock = {
+    type: 'image',
+    offloaded: true,
+    attachment: { attachmentId: 'sha256:refused-path', mediaType: 'image/png', bytes: 9, width: 3, height: 4, name: 'seen.png' },
+  }
+  const messages = [
+    { role: 'user', content: [imageBlock] },
+    { role: 'assistant', content: [{ type: 'text', text: 'saw it' }] },
+    { role: 'user', content: [{ type: 'text', text: 'again' }] },
+  ]
+  await bench.drain(bench.options(messages))
+  const text = bench.streamCalls.at(-1).messages[0].content[0].text
+  assert.doesNotMatch(text, /\/host\/private\/seen\.png/, 'the unreachable host path must not leak into model-facing text')
+  assert.match(text, /No readable copy of it is available here/)
+  assert.match(text, /ask the user to attach the image again if it is needed/)
+  assert.doesNotMatch(text, /omitted/i)
+  // An fs service that maps the path still surfaces the mapped location.
+  const mapped = streamBench(t, {
+    attachmentsService: { imageHostPath: () => '/host/seen.png' },
+    fsService: { processPathFromHostPath: path => path.replace('/host/', '/world/') },
+  })
+  await mapped.drain(mapped.options(messages))
+  const mappedText = mapped.streamCalls.at(-1).messages[0].content[0].text
+  assert.match(mappedText, /"\/world\/seen\.png"/, 'the mapped path, not the raw host path, reaches the model')
+  assert.doesNotMatch(mappedText, /\/host\/seen\.png/)
+})
+
+test('llm/stream on a cold start resolves Bot ownership after rt.load() and still projects offloaded images', async (t) => {
+  // Before rt.load() resolves, chat/group ownership is empty, so a synchronous
+  // isBotSession answers false even for a real Bot session. The projection must
+  // be decided after the load, not at listener entry.
+  const bench = streamBench(t, { deferredOwnership: true })
+  const imageBlock = {
+    type: 'image',
+    offloaded: true,
+    attachment: { attachmentId: 'sha256:cold-1', mediaType: 'image/png', bytes: 1, width: 2, height: 2, name: 'cold.png' },
+  }
+  const messages = [
+    { role: 'user', content: [imageBlock] },
+    { role: 'assistant', content: [{ type: 'text', text: 'saw it' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+  ]
+  const nextUsed = await bench.drain(bench.options(messages))
+  assert.equal(nextUsed, false, 'the offloaded Bot request is redispatched, not short-circuited to the route projection')
+  assert.equal(bench.streamCalls.length, 1)
+  const text = bench.streamCalls[0].messages[0].content[0].text
+  assert.match(text, /delivered to you as an image on its original turn/)
+  assert.doesNotMatch(text, /omitted/i)
+
+  // A classic session on the same cold start still passes through untouched:
+  // bot stays false after the load, so hinted === incoming and next() runs.
+  const classic = streamBench(t, { deferredOwnership: true, bot: false })
+  assert.equal(await classic.drain(classic.options(messages)), true, 'a classic session passes downstream untouched after the load')
+  assert.equal(classic.streamCalls.length, 0)
+})
+
+test('formatOffloadedImageBlock drops degenerate dimensions, empty names, and never reads prototype extensions', () => {
+  // Zero or non-number dimensions must not print "(0x0px, ...)".
+  for (const [width, height] of [[0, 0], [0, 8], [null, 8], ['8', 8], [NaN, 8]]) {
+    const attachment = { attachmentId: 'sha256:deg-1', mediaType: 'image/png', width, height, name: 'd.png' }
+    const out = formatOffloadedImageBlock({ type: 'image', offloaded: true, attachment }, { deliveredEarlier: true, readonlyPath: '/p/d.png' })
+    assert.doesNotMatch(out.text, /0x0px|NaN|undefined/, `width=${width} height=${height}`)
+    assert.doesNotMatch(out.text, /px, image\/png/, `width=${width} height=${height}: degenerate dimensions drop the whole detail clause`)
+  }
+  // Positive finite dimensions still print.
+  const good = formatOffloadedImageBlock(
+    { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:deg-2', mediaType: 'image/png', width: 3, height: 4, name: 'd.png' } },
+    { deliveredEarlier: true, readonlyPath: '/p/d.png' },
+  )
+  assert.match(good.text, /\(3x4px, image\/png\)/)
+  // An empty or non-string name falls back to the bare attachment id.
+  for (const name of ['', null, 7]) {
+    const attachment = { attachmentId: 'sha256:deg-3', mediaType: 'image/png', width: 3, height: 4, name }
+    const out = formatOffloadedImageBlock({ type: 'image', offloaded: true, attachment }, { deliveredEarlier: true })
+    assert.match(out.text, /\[Image sha256:deg-3 was delivered/, `name=${String(name)}`)
+  }
+  // A prototype-member media type must not resolve to a prototype extension.
+  const proto = formatOffloadedImageBlock(
+    { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:deg-4', mediaType: 'toString', width: 3, height: 4, name: 'p.png' } },
+    { deliveredEarlier: true, readonlyPath: '/p/p' },
+  )
+  assert.match(proto.text, /Copy it to a writable path before editing\./)
+  assert.doesNotMatch(proto.text, /ending in/)
 })
