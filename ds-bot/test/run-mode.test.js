@@ -475,6 +475,27 @@ test('an idle composer rollover waits for work owned by the current part', async
   assert.ok(env.selected.some(([id, ref]) => id === env.state().bots.b.sessionId && ref === 'ds/pro'))
 })
 
+test('a composer choice leaves the current background part on its model', async (t) => {
+  const env = await start(t)
+  const bot = env.rt.botOf('b')
+  const { sessionId: taskId, task } = await env.rt.openTaskPart(bot, 'b', { id: 'work', title: 'Work', status: 'running' }, { fork: false })
+  assert.ok(env.selected.some(([id, ref]) => id === taskId && ref === DS))
+  env.lastRoute.set('b', { provider: 'ds', model: 'flash' })
+  env.lastRoute.set(taskId, { provider: 'ds', model: 'flash' })
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: 'ds/pro' })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  assert.ok(!env.selected.some(([id, ref]) => id === taskId && ref === 'ds/pro'))
+  await until(() => env.archived.some(([id]) => id === 'b'), 'foreground rollover')
+  await env.rt.reapplyModel(bot, taskId)
+  assert.ok(!env.selected.some(([id, ref]) => id === taskId && ref === 'ds/pro'))
+  task.workDir = join(env.root, 'task-work')
+  mkdirSync(task.workDir)
+  assert.deepEqual(await env.preStep(taskId), { kind: 'enter', messages: [] })
+  await until(() => env.archived.some(([id]) => id === taskId), 'background rollover')
+  assert.notEqual(task.sessionId, taskId)
+  assert.ok(env.selected.some(([id, ref]) => id === task.sessionId && ref === 'ds/pro'))
+})
+
 test('a running local turn keeps its approval tool after a composer switch', async (t) => {
   const saved = team()
   Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })

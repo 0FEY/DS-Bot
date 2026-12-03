@@ -1,6 +1,6 @@
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
-import { isMissingSessionError, openSessions, ownChatSessions, retiredTaskSessionIds } from './threads.js'
+import { activeTasksOf, isMissingSessionError, openSessions, ownChatSessions, retiredTaskSessionIds, taskOfSession } from './threads.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { agentAvatar } from '../client/agent-routes.js'
@@ -854,6 +854,11 @@ export function install(rt) {
     return pending?.sessionId === sessionId ? pending : undefined
   }
 
+  function deferredTaskModel(sessionId, bot = liveBot(rt.taskOwners?.get(sessionId)?.botId)) {
+    const deferred = taskOfSession(bot, sessionId)?.deferredModel
+    return deferred?.sessionId === sessionId ? deferred : undefined
+  }
+
   async function updateBot(id, patch, actorId, fromSessionId, assertApiAccess, { chatSessionId } = {}) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
@@ -1024,6 +1029,18 @@ export function install(rt) {
           previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
           previousEffort: route?.reasoningEffort ?? bot.appliedEffort,
           turn: rt.live?.get(chatSessionId)?.turn,
+        }
+      }
+      for (const task of activeTasksOf(bot)) {
+        if (task.sessionId === undefined) continue
+        if (chatSessionId === undefined) delete task.deferredModel
+        else if (deferredTaskModel(task.sessionId, bot) === undefined) {
+          const recorded = state.sessionModelSelections?.[task.sessionId]
+          const route = recorded?.resolved ?? recorded
+          task.deferredModel = {
+            sessionId: task.sessionId,
+            previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
+          }
         }
       }
       // A failure that blocked the Bot was its old model's (turns.js).
@@ -1782,7 +1799,7 @@ export function install(rt) {
     agentPresetCatalog,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
-    ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, pendingChatModel, setFlags,
+    ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, pendingChatModel, deferredTaskModel, setFlags,
     agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
     saveSection, reorderSections, deleteSection,
     roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,

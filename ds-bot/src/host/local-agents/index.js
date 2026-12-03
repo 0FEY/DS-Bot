@@ -501,7 +501,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return ref !== undefined && isLocalAgentRef(ref) ? ref : undefined
   }
   const isLocalAgentSession = (sessionId) => {
-    const pending = rt.pendingChatModel?.(sessionId)
+    const pending = rt.pendingChatModel?.(sessionId) ?? rt.deferredTaskModel?.(sessionId)
     if (pending !== undefined) return isLocalAgentRef(pending.previousRef)
     const bot = rt.botOf(rt.selfOf(sessionId))
     return bot !== undefined && localAgentOf(bot) !== undefined

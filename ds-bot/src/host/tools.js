@@ -2189,7 +2189,7 @@ export function install(rt) {
     const wanted = owns || relayOnly
     let held = scoped.get(id)
     const self = owns ? rt.botOf(rt.selfOf(id)) : undefined
-    const pending = owns ? rt.pendingChatModel?.(id) : undefined
+    const pending = owns ? (rt.pendingChatModel?.(id) ?? rt.deferredTaskModel?.(id)) : undefined
     const localBot = rt.isLocalAgentRef?.(pending === undefined ? self?.model ?? self?.appliedModel : pending.previousRef) === true
     if (held !== undefined && (!wanted || held.agent !== agent || held.relay !== relayOnly || (held.tools === true && held.local !== localBot))) {
       unscope(id)

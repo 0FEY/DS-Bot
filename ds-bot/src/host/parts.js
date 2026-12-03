@@ -3957,7 +3957,7 @@ export function install(rt) {
   // this rule, an earlier part opened again and a fresh part whose route did not apply.
   const engineOfRoute = route => (route?.provider && route?.model ? rt.engineOf?.(`${route.provider}/${route.model}`) : undefined)
   function offEngine(agent, place, selection) {
-    if (rt.pendingChatModel?.(agent.id) !== undefined) return false
+    if (rt.pendingChatModel?.(agent.id) !== undefined || rt.deferredTaskModel?.(agent.id) !== undefined) return false
     const wanted = place?.botId === undefined ? undefined : rt.engineOfBot?.(rt.botOf(place.botId))
     if (wanted === undefined) return false
     return [agent.session.requestHeader?.()?.config, selection].some(route => engineOfRoute(route) !== undefined && engineOfRoute(route) !== wanted)
@@ -4682,7 +4682,8 @@ export function install(rt) {
     const pendingModel = rt.pendingChatModel?.(agent.id)
     const nextChatTurn = pendingModel !== undefined && payload.step === 1 && rt.liveOf(agent.id)?.carried !== true
       && (pendingModel.turn === undefined || pendingModel.turn !== payload.turn)
-    const local = pendingModel === undefined ? rt.localAgentOf?.(rt.botOf(rt.selfOf(agent.id))) : pendingModel.previousRef
+    const heldModel = pendingModel ?? rt.deferredTaskModel?.(agent.id)
+    const local = heldModel === undefined ? rt.localAgentOf?.(rt.botOf(rt.selfOf(agent.id))) : heldModel.previousRef
     const route = splitRef(local)?.provider
     if (!nextChatTurn && route !== undefined && rt.isLocalAgentRef?.(local) && rt.isLocalAgentAvailable?.(route) === false) {
       throw new LlmError(`Local agent ${route} is unavailable: its route is owned by another adapter`, 'LOCAL_AGENT_MISSING')

@@ -915,7 +915,7 @@ export function install(rt) {
   function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false, modelScope } = {}) {
     if (readOnly()) return Promise.resolve()
     const run = selecting.then(async () => {
-      if (llm() === undefined || readOnly() || rt.pendingChatModel?.(sessionId) !== undefined) return
+      if (llm() === undefined || readOnly() || rt.pendingChatModel?.(sessionId) !== undefined || rt.deferredTaskModel?.(sessionId) !== undefined) return
       const route = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
       if (!force) {
         const witnessed = state.sessionModelSelections?.[sessionId]
@@ -1083,6 +1083,10 @@ export function install(rt) {
     }
     for (const sessionId of own) {
       if (rt.pendingChatModel?.(sessionId) !== undefined) continue
+      if (rt.deferredTaskModel?.(sessionId, bot) !== undefined) {
+        sessionRetry.delete(sessionId)
+        continue
+      }
       // A Session the library no longer holds cannot take a model, and retrying it
       // would repeat the same not-found on every sync. The Bot keeps the marker so the
       // client can offer a new Session, and a fresh part that replaces the lost one
