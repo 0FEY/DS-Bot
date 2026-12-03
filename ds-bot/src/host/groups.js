@@ -24,6 +24,7 @@ import {
   HISTORY_PAGE,
   HISTORY_TIMEOUT_MS,
   INSTANT_WORK_TOOLS,
+  MESSAGE_INLINE_MAX,
   ROOM_REPLY_TIMEOUT_MS,
   ROOM_STEP_GAP_MS,
   ROOM_WORK_GRACE_MS,
@@ -204,9 +205,13 @@ const roomKickoff = language => `The user just created this group and has not wr
 
 const lostSession = error => error?.code === 'session/not-found' || /\bis corrupt\b|\bcorrupt session log\b/i.test(String(error?.message ?? ''))
 const fileLine = file => `[File "${file.name}" (${file.bytes} bytes) attached]`
-const lineOverflow = line => line?.files?.length === 1 && typeof line.botId === 'string'
-  && (line.overflow === true || /^\[A long message: \d+ characters\. Its start is below; all of it is in the attached file\. Read the file before you act on it\./.test(line.text))
-  ? line.files[0] : undefined
+const lineOverflow = line => {
+  if (line?.files?.length !== 1 || typeof line.botId !== 'string' || line.kind !== undefined) return undefined
+  const [file] = line.files
+  if (line.overflow === true || /^\[A long message: \d+ characters\. Its start is below; all of it is in the attached file\. Read the file before you act on it\./.test(line.text)) return file
+  // Legacy Bot posts can lose the preview marker; their linked file still has the overflow writer's name and size.
+  if (file.bytes > MESSAGE_INLINE_MAX && /^Post from .*\.txt$/su.test(file.name)) return file
+}
 const POST_HEADER = /^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/
 const digestOf = text => createHash('sha256').update(String(text ?? '')).digest('hex').slice(0, 16)
 
@@ -868,13 +873,10 @@ export function install(rt) {
       // The matches may occur only past the preview, in immutable attachment bytes.
       const matches = line => lineOverflow(line) !== undefined || maskRoomLine(line, value => redactDeep(value, mask)) !== line
       // A retained group Session can also hold a post that hasn't reached the room ledger.
-      return room.sessionId !== undefined || room.parts?.length > 0
+      return room.sessionId !== undefined || room.parts?.length > 0 || rt.hasGroupMemory?.(room.id)
         || rt.ledger.records(bookOf(room.id)).some(matches) || room.log?.some(matches)
     }).map(room => room.id),
-    roomOverflow: (room, id) => {
-      const find = lines => lineOverflow(lines.find(line => lineOverflow(line)?.attachmentId === id))
-      return find(room.log ?? []) ?? find(rt.ledger.records(bookOf(room.id)))
-    },
+    roomOverflow,
     scrubGroupVaultPosts: async (mask) => {
       for (const room of Object.values(rt.state.rooms)) {
         const scrub = line => maskRoomLine(lineOverflow(line) === undefined ? line : { ...line, overflow: true }, value => redactDeep(value, mask))
@@ -897,6 +899,12 @@ export function install(rt) {
     searchGroupLog: async (roomId, query) => (await rt.ledger.search(bookOf(roomId), query, { filter: memberLine }))
       .map(line => projectRoomLine(rt.roomOf(roomId), line)),
   })
+
+  function roomOverflow(room, id) {
+    if (id === undefined) return undefined
+    const find = lines => lines.map(lineOverflow).find(file => file?.attachmentId === id)
+    return find(room.log ?? []) ?? find(rt.ledger.records(bookOf(room.id)))
+  }
 
   const noteFailure = (room, member, failure) => {
     const { code, status, message } = failure
@@ -3152,20 +3160,22 @@ export function install(rt) {
     const shown = [...earlier, ...owed.flatMap(result => result.line ?? []), ...current]
     const files = []
     for (const line of shown) {
-      const overflow = lineOverflow(line)
-      if (overflow === undefined) {
-        files.push(...(line.files ?? []))
-        continue
-      }
-      try {
-        const file = await rt.projectRoomOverflow(overflow)
-        if (file === undefined || file.withheld) continue
-        const ref = file.changed
-          ? await ctx.get?.('attachments')?.saveFile({ name: file.name, data: file.bytes })
-          : overflow
-        if (ref !== undefined) files.push(ref)
-      } catch {
-        // The original attachment must not be relayed when a safe copy is unavailable.
+      for (const linked of line.files ?? []) {
+        const overflow = lineOverflow(line) ?? roomOverflow(room, linked.attachmentId)
+        if (overflow === undefined) {
+          files.push(linked)
+          continue
+        }
+        try {
+          const file = await rt.projectRoomOverflow(overflow)
+          if (file === undefined || file.withheld) continue
+          const ref = file.changed
+            ? await ctx.get?.('attachments')?.saveFile({ name: file.name, data: file.bytes })
+            : overflow
+          if (ref !== undefined) files.push(ref)
+        } catch {
+          // The original attachment must not be relayed when a safe copy is unavailable.
+        }
       }
     }
     return { text, images: shown.flatMap(line => line.images ?? []), files, meta: nextMeta }

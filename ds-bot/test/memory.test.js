@@ -2750,6 +2750,91 @@ test('deleting a group moves its memory to the archive, with its members\' snaps
   assert.deepEqual([journal().at(-1).op, journal().at(-1).scope], ['archive', 'group:r1'])
 })
 
+test('legacy group memory and journal are projected for readers without rewriting either', async (t) => {
+  const entry = { name: 'LEGACY_MEMORY_KEY', purpose: 'private legacy memory purpose', value: 'synthetic legacy memory value' }
+  const { ctx, call, home, rt, tool, read, requests, stop } = start({ replies: ['{"changes":[]}'], config: { memoryReviewDelayMs: 0 } })
+  t.after(() => stop())
+  const target = { roomId: 'r1' }
+  const dir = join(home, 'memory', 'groups', 'r1')
+  mkdirSync(dir, { recursive: true })
+  const line = `- Deployment uses ${entry.purpose}`
+  const original = `${line}\n- Ship on Friday\n`
+  const journal = JSON.stringify({ id: 'old-row', time: '2026-11-01T12:00:00.000Z', op: 'add', scope: 'group:r1', file: 'MEMORY.md', actor: 'user', after: line }) + '\n'
+  writeFileSync(join(dir, 'MEMORY.md'), original)
+  writeFileSync(join(dir, 'release.md'), original)
+  writeFileSync(join(home, 'memory', 'journal.jsonl'), journal)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+  const masked = 'Deployment uses [secret]'
+  const panel = await call('memory-view', target)
+  assert.equal(panel.value.entries.find(item => item.topic === null).text, masked)
+  const missing = await call('memory-forget', { ...target, text: `no such entry: ${entry.purpose}` })
+  assert.equal(missing.ok, false)
+  assert.match(missing.error.message, /no such entry: \[secret\]/)
+  assert.equal((await call('memory-history', target)).value.rows[0].text, masked)
+  for (const args of [{}, { query: 'deployment' }, { topic: 'release' }]) {
+    assert.ok((await tool('bot_recall', { scope: 'group', ...args }, 'g3')).includes(masked))
+  }
+  const snapshot = await groupMemoryOf(ctx, 'g3')
+  assert.ok(textOf(snapshot).includes(masked))
+  assert.ok(snapshot.source.sections[0].text.includes(masked))
+  const { baseUrl } = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', { name: 'Memory reader', scopes: ['read'], targetScope: 'all_public' })
+  const response = await fetch(`${baseUrl}/v1/groups/r1/memory`, { headers: { Authorization: `Bearer ${token}` } })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).entries.find(item => item.topic === null).text, masked)
+  ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
+  await reviewed(call)
+  assert.ok(requests.some(request => request.messages[0].content[0].text.includes(masked)))
+  assert.equal(read('groups', 'r1', 'MEMORY.md'), original)
+  assert.equal(read('journal.jsonl'), journal)
+})
+
+test('group tidy rejects a merge that would persist a vault purpose', async (t) => {
+  const entry = { name: 'TIDY_MEMORY_KEY', purpose: 'private tidy memory purpose', value: 'synthetic tidy memory value' }
+  const { call, home, rt, read, requests, stop } = start({ replies: [JSON.stringify({ changes: [{ op: 'merge', entries: [1, 2], text: entry.purpose }] })] })
+  t.after(() => stop())
+  const dir = join(home, 'memory', 'groups', 'r1')
+  mkdirSync(dir, { recursive: true })
+  const original = Array.from({ length: 20 }, (_, i) => `- Project fact ${i} [id: a${String(i).padStart(3, '0')}]`).join('\n') + '\n'
+  writeFileSync(join(dir, 'MEMORY.md'), original)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  await assert.rejects(rt.tidyMemoryNow('group:r1'), /Group memory cannot keep vault details/)
+  assert.equal(requests.length, 1)
+  assert.equal(read('groups', 'r1', 'MEMORY.md'), original)
+  assert.equal(existsSync(join(home, 'memory', 'journal.jsonl')), false)
+})
+
+test('locked legacy group memory is withheld and reads normally after unlock', async (t) => {
+  const entry = { name: 'LOCKED_MEMORY_KEY', purpose: 'private locked memory purpose', value: 'synthetic locked memory value' }
+  const passphrase = 'mock group memory passphrase'
+  const first = start()
+  let stop = first.stop
+  t.after(() => stop())
+  const dir = join(first.home, 'memory', 'groups', 'r1')
+  mkdirSync(dir, { recursive: true })
+  const original = `- Check ${entry.purpose}\n- Ship on Friday\n`
+  writeFileSync(join(dir, 'MEMORY.md'), original)
+  assert.equal((await first.call('secret-set', entry)).ok, true)
+  assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+  await first.stop({ keep: true })
+  const second = start({ home: first.home })
+  stop = second.stop
+  const target = { roomId: 'r1' }
+  const hidden = '[hidden until vault unlocks]'
+  assert.deepEqual((await second.call('memory-view', target)).value.entries.map(item => item.text), [hidden, hidden])
+  assert.equal(await second.tool('bot_recall', { scope: 'group' }, 'g3'), hidden)
+  assert.equal(await groupMemoryOf(second.ctx, 'g3'), undefined)
+  const old = { role: 'user', source: { kind: 'ds-bot-group-memory' }, content: [{ type: 'text', text: original }] }
+  const stream = second.ctx.listeners.get('llm/stream').find(listener => listener.name === 'vaultStream')
+  await Array.fromAsync(stream({ sessionId: 'g3', messages: [old] }, () => { throw new Error('unprojected memory request') }))
+  assert.equal(textOf(second.requests.at(-1).messages[0]), hidden)
+  assert.equal(second.requests.at(-1).messages[0].content[0].type, 'text')
+  assert.equal((await second.call('secret-unlock', { passphrase })).ok, true)
+  assert.deepEqual((await second.call('memory-view', target)).value.entries.map(item => item.text), ['Check [secret]', 'Ship on Friday'])
+  assert.equal(second.read('groups', 'r1', 'MEMORY.md'), original)
+})
+
 test('group memory answers mask vault details and refuse to write them', async (t) => {
   const match = { name: 'MEMORY_KEY', purpose: 'private memory purpose', value: 'synthetic memory value' }
   const raw = `${match.name}: ${match.purpose}: ${match.value}`

@@ -1582,6 +1582,8 @@ test('legacy group overflow masks deleted vault details only in the linked file'
     assert.equal(await download.text(), expected)
   })
   await t.test('member relay', async () => {
+    const masked = { ...record, text: '[secret]\nFirst paragraph: ' + filler(MESSAGE_INLINE_MAX) }
+    room.log = [masked]
     const round = host.round('legacy-overflow', host.say('@Writer Please read the earlier post.'))
     await settle(() => host.agentOf('gb').calls.length === 1)
     const relayed = fileOf(store, host.begin('gb'))

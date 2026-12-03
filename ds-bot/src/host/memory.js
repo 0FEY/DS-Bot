@@ -997,6 +997,18 @@ export function install(rt) {
   }
 
   async function publish({ op, scope, steps, row, signal }) {
+    const roomId = scope.startsWith('group:') ? scope.slice(6) : roomIdOf(row.session)
+    if (roomId !== undefined) {
+      const introduced = [row.after, row.actorName]
+      for (const step of steps) {
+        if (step.action !== 'write' || !step.path.endsWith('.md')) continue
+        const path = inside(root, step.path)
+        const previous = Map.groupBy((await readTextAsync(path)).split('\n'), line => line)
+        if (!await existsAsync(path)) introduced.push(basename(path))
+        for (const line of step.text.split('\n')) if (!previous.get(line)?.pop()) introduced.push(line)
+      }
+      await checkGroupMemoryWrite(groupScope(roomId), introduced)
+    }
     const id = randomUUID()
     const time = nextRowTime()
     const record = pendingRecord({ id, time, op, scope, steps, row: { ...row, mainChanges: await mainChangesAsync(scope, steps, row) } })
@@ -1126,7 +1138,34 @@ export function install(rt) {
     return undefined
   }
   const groupMemoryMask = roomId => rt.groupVaultMask?.(rt.sessionOfRoom(rt.roomOf(roomId)))
-  async function checkGroupMemoryWrite(scope, ...strings) {
+  const projectMemory = (roomId, value) => roomId === undefined ? value
+    : rt.redactGroupVault?.(rt.sessionOfRoom(rt.roomOf(roomId)), value) ?? value
+  const memoryMessageKinds = new Set([OWN_MEMORY_SOURCE, GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE])
+  const projectMemoryMessage = (roomId, message) => {
+    if (!memoryMessageKinds.has(message?.source?.kind)) return message
+    const content = Array.isArray(message.content) ? message.content.map(block => {
+      if (block?.type !== 'text') return block
+      const text = projectMemory(roomId, block.text)
+      return text === block.text ? block : { ...block, text }
+    }) : undefined
+    const sections = Array.isArray(message.source.sections) ? message.source.sections.map(section => {
+      if (section === null || typeof section !== 'object') return section
+      const text = projectMemory(roomId, section.text)
+      return text === section.text ? section : { ...section, text }
+    }) : undefined
+    if (!content?.some((block, index) => block !== message.content[index])
+      && !sections?.some((section, index) => section !== message.source.sections[index])) return message
+    return { ...message, ...(content === undefined ? {} : { content }), source: { ...message.source, ...(sections === undefined ? {} : { sections }) } }
+  }
+  const projectMemorySection = (sessionId, text) => {
+    const roomId = roomIdOf(sessionId)
+    if (roomId === undefined) return text
+    const at = [OWN_HEADING, GROUP_HEADING].map(mark => text.indexOf(mark)).filter(index => index >= 0)
+    if (at.length === 0) return text
+    const start = Math.min(...at)
+    return text.slice(0, start) + projectMemory(roomId, text.slice(start))
+  }
+  async function checkGroupMemoryWrite(scope, strings) {
     if (scope.kind !== 'group') return
     await rt.loadSecrets?.()
     if (rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before changing group memory.'), { code: REFUSED })
@@ -1266,7 +1305,7 @@ export function install(rt) {
 
   async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false, signal }) {
     writable(scope, actor)
-    await checkGroupMemoryWrite(scope, topic, text)
+    await checkGroupMemoryWrite(scope, [topic, text])
     const files = await loadScopeAsync(scope)
     const entries = allEntries(files)
     const same = entries.find(entry => squash(entry.text) === squash(text))
@@ -1338,7 +1377,7 @@ export function install(rt) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
-      await checkGroupMemoryWrite(scope, text)
+      await checkGroupMemoryWrite(scope, [text])
       const files = await loadScopeAsync(scope)
       const old = findOne(files, topic, match, label)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
@@ -2058,9 +2097,9 @@ export function install(rt) {
     ownSnapshots.set(sessionId, ownBody.text)
     if (ownFullLegacy !== undefined) frozen.set(sessionId, ownFullLegacy)
     return {
-      previous: hasLegacySystemEntries ? legacy : undefined,
-      own: ownFullLegacy ?? ownBody.text,
-      ...(group === undefined ? {} : { group }),
+      previous: hasLegacySystemEntries ? projectMemorySection(sessionId, legacy) : undefined,
+      own: projectMemory(roomId, ownFullLegacy ?? ownBody.text),
+      ...(group === undefined ? {} : { group: projectMemory(roomId, group) }),
     }
   }
 
@@ -2068,7 +2107,7 @@ export function install(rt) {
     name: 'bot-memory',
     order: 10320,
     interpolate: false,
-    text: context => sectionFor(context?.agent?.id),
+    text: context => projectMemorySection(context?.agent?.id, sectionFor(context?.agent?.id)),
   }), 'ds-bot: memory section')
 
   // Resident own+team memory and group memory arrive as part-opening snapshot
@@ -2089,6 +2128,12 @@ export function install(rt) {
     const roomId = roomIdOf(agent.id)
     const bot = rt.botOf(rt.selfOf(agent.id))
     if (bot === undefined) return decision
+    if (roomId !== undefined) {
+      await rt.loadSecrets?.()
+      if (rt.groupVaultUnavailable?.()) {
+        return { ...decision, messages: decision.messages.map(message => projectMemoryMessage(roomId, message)) }
+      }
+    }
     await noteWindow(bot, agent.id)
     const member = roomId !== undefined && rt.roomOf(roomId)?.members.includes(bot.id) === true
     let derivedHistory
@@ -2113,6 +2158,9 @@ export function install(rt) {
     if (update !== undefined) front.push(update)
     const recalled = await autoRecallAsync(agent, bot, member ? roomId : undefined, decision, front, historyOf)
     if (recalled !== undefined) front.push(recalled)
+    if (roomId !== undefined) {
+      return { ...decision, messages: [...front, ...decision.messages].map(message => projectMemoryMessage(roomId, message)) }
+    }
     return front.length === 0 ? decision : { ...decision, messages: [...front, ...decision.messages] }
   })
 
@@ -2718,6 +2766,8 @@ export function install(rt) {
       const caller = callerOf(exec)
       if (caller === undefined) return 'Only Bots on the team keep a memory.'
       const self = caller.bot.id
+      if (caller.roomId !== undefined) await rt.loadSecrets?.()
+      const project = value => projectMemory(caller.roomId, value)
       const { scopes, error } = readScopes(args.scope, self, caller.roomId)
       if (error) return error
       const wantsTopic = args.topic !== undefined && String(args.topic).trim() !== ''
@@ -2732,7 +2782,7 @@ export function install(rt) {
           ...(searching ? { entries: await searchEntriesAsync(scope) } : { files: await loadScopeAsync(scope) }),
         }))))
       } catch (failure) {
-        return failure.message
+        return project(failure.message)
       }
       if (wantsTopic) {
         const topic = cleanTopic(args.topic)
@@ -2751,22 +2801,22 @@ export function install(rt) {
           const also = others.length > 0
             ? `\n\n(Also found topic [[${topic}]] in ${others.map(item => `${item.label} (scope "${scopeArg(item)}")`).join(', ')}.)`
             : ''
-          return `Topic [[${topic}]] in ${primary.label} (${sizeNote(primary.file, primary.scope)}):\n${primary.file.content.trim() || '(empty)'}${also}`
+          return project(`Topic [[${topic}]] in ${primary.label} (${sizeNote(primary.file, primary.scope)}):\n${primary.file.content.trim() || '(empty)'}${also}`)
         }
         const known = loaded.flatMap(({ tag, files }) => files.filter(file => file.topic).map(file => `[[${file.topic}]] (${tag})`))
-        return `No topic [[${String(args.topic).slice(0, 60)}]] there. Topics: ${known.join(', ') || 'none yet'}.`
+        return project(`No topic [[${String(args.topic).slice(0, 60)}]] there. Topics: ${known.join(', ') || 'none yet'}.`)
       }
       const day = today()
       const where = (tag, file) => `${tag} · ${file.topic === undefined ? MAIN : `[[${file.topic}]]`}`
       const formatRecallLine = (tag, file, entry) => `[${where(tag, file)}] ${formatEntry(entry.text, entry.meta).slice(2)}${isExpired(entry, day) ? ' [expired]' : ''}`
       if (!searching) {
-        return loaded.map(({ scope, tag, label, files }) => {
+        return project(loaded.map(({ scope, tag, label, files }) => {
           const [main, ...topics] = files
           return [
             `${capital(label)}: ${MAIN} has ${main.entries.length} entries (${sizeNote(main, scope)})${topics.length > 0 ? `; topics ${topics.map(file => `[[${file.topic}]] (${file.entries.length})`).join(', ')}` : '; no topics'}.`,
             ...main.entries.map(entry => formatRecallLine(tag, main, entry)),
           ].join('\n')
-        }).join('\n\n')
+        }).join('\n\n'))
       }
       // The cap is on the user's own words, each counted once, so a long phrase's
       // pairs do not push its end or later words out. Full-corpus BM25 IDF is computed
@@ -2795,11 +2845,11 @@ export function install(rt) {
         .slice(0, RECALL_MAX)
       const names = loaded.map(item => item.label)
       const labels = names.length > 2 ? `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}` : names.join(' and ')
-      if (hits.length === 0) return `Nothing in ${labels} mentions "${query}". read_own_chat searches what was said.`
-      return [
+      if (hits.length === 0) return project(`Nothing in ${labels} mentions "${query}". read_own_chat searches what was said.`)
+      return project([
         every.length > 0 ? `Entries with "${query}" in ${labels}:` : `No entry has all of "${query}"; entries with the most of these words:`,
         ...hits.map(({ entry, tag }) => formatRecallLine(tag, entry.file, entry)),
-      ].join('\n')
+      ].join('\n'))
     },
   }))
 
@@ -3036,6 +3086,7 @@ export function install(rt) {
     const model = keeper.model
     const job = (async () => {
       const budget = await panelBudget(keeper)
+      if (panel.group && rt.groupVaultUnavailable?.()) return
       const request = panel.group
         ? groupSummaryRequest({ name: panel.name, lines: boundedSummaryLines(loaded.group, budget, day), language })
         : summaryRequest({
@@ -3044,7 +3095,7 @@ export function install(rt) {
             team: boundedSummaryLines(loaded.team, Math.floor(budget * 0.3), day),
             language,
           })
-      const raw = await botShot(keeper, SUMMARY_SYSTEM, request, panel.tag)
+      const raw = await botShot(keeper, SUMMARY_SYSTEM, projectMemory(panel.group ? panel.id : undefined, request), panel.tag)
       if (panel.group && rt.groupVaultUnavailable?.()) return
       const text = panel.group ? rt.redactGroupVault?.(panel.tag.sessionId, raw) ?? raw : raw
       const value = { hash, text: text.slice(0, SUMMARY_TEXT_MAX), at: Date.now() }
@@ -3063,6 +3114,8 @@ export function install(rt) {
   // retrying on every poll.
   async function memoryView(body) {
     const panel = panelOf(body)
+    if (panel.group) await rt.loadSecrets?.()
+    const project = value => projectMemory(panel.group ? panel.id : undefined, value)
     const day = today()
     const loaded = await settled(async () => Object.fromEntries(await Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)]))))
     const entries = Object.entries(loaded).flatMap(([tag, files]) => panelEntries(files, tag))
@@ -3076,7 +3129,7 @@ export function install(rt) {
     if (wanted && activeCount > 0 && panel.keeper !== undefined && !summarizing.has(panel.id)) startSummary(panel, loaded, language, hash, day)
     return {
       ...panelBody(panel),
-      entries,
+      entries: entries.map(entry => ({ ...entry, text: project(entry.text), topic: project(entry.topic), by: project(entry.by), source: project(entry.source) })),
       sizes: Object.fromEntries(Object.entries(loaded).map(([tag, files]) => [tag, bodySize(files[0])])),
       limits: { ...MEMORY_LIMITS, ...Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, mainLimit(scope)])) },
       summary: activeCount > 0 && saved !== undefined ? {
@@ -3085,13 +3138,13 @@ export function install(rt) {
       } : null,
       fresh: activeCount === 0 || saved?.hash === hash,
       summarizing: summarizing.has(panel.id),
-      tidy,
+      tidy: tidy === null ? null : { ...tidy, items: project(tidy.items) },
       keys: Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, scopeKey(scope)])),
       places: [
         ...Object.values(state.bots).map(bot => ({ key: scopeKey(ownScope(bot.id)), kind: 'bot', name: bot.name })),
         ...Object.values(state.rooms).map(room => ({ key: scopeKey(groupScope(room.id)), kind: 'group', name: room.name })),
       ],
-      error: failed !== undefined && !summarizing.has(panel.id) ? failed.message : null,
+      error: failed !== undefined && !summarizing.has(panel.id) ? project(failed.message) : null,
     }
   }
 
@@ -3101,10 +3154,12 @@ export function install(rt) {
     const text = String(body.text ?? '').trim().slice(0, ASK_TEXT_MAX)
     if (text === '') throw new Error('Type a question or a change first')
     if (panel.group) await rt.loadSecrets?.()
+    if (panel.group && rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before asking about group memory.'), { code: REFUSED })
     const budget = await panelBudget(panel.keeper)
     const loadedScopes = await settled(async () => Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)])))
     const { numbered, left } = boundedAskEntries(loadedScopes, text, budget)
-    const answer = parseAsk(await botShot(panel.keeper, askSystem(panel.group), askRequest({ name: panel.name, group: panel.group, numbered, left, language: languageNow(), text }), panel.tag))
+    const request = askRequest({ name: panel.name, group: panel.group, numbered, left, language: languageNow(), text })
+    const answer = parseAsk(await botShot(panel.keeper, askSystem(panel.group), projectMemory(panel.group ? panel.id : undefined, request), panel.tag))
     const meta = { source: 'memory panel', by: 'user', added: today() }
     const home = panel.group ? 'group' : 'own'
     const changes = []
@@ -3236,6 +3291,7 @@ export function install(rt) {
         const entry = file?.entries.find(item => item.text === body.text)
         if (entry === undefined) throw noMatch('This entry changed or moved. Reload the memory and try again.')
         const old = { ...entry, file }
+        await checkGroupMemoryWrite(from, [old.file.lines[old.line]])
         await addEntryNow({ scope: to, topic: to.kind === 'team' ? TEAM_SHARED : undefined, text: old.text, meta: { ...old.meta, id: entryId(old) }, actor: USER, label: labelOf(to), moving: true })
         await removeEntryNow({ scope: from, files, old, actor: USER, label: panelLabel(panel, from) })
       })
@@ -3375,6 +3431,8 @@ export function install(rt) {
 
   async function memoryHistory(body) {
     const panel = panelOf(body)
+    if (panel.group) await rt.loadSecrets?.()
+    const project = value => projectMemory(panel.group ? panel.id : undefined, value)
     const before = body.before !== undefined && body.before !== null ? body.before : undefined
     const { page, hasMore, undone } = await settled(async () => {
       const keys = new Set(Object.values(panel.scopes).map(scopeKey))
@@ -3445,8 +3503,8 @@ export function install(rt) {
         time: row.time,
         op: row.op,
         scope: row.scope === 'team' ? 'team' : typeof row.scope === 'string' && row.scope.startsWith('group:') ? 'group' : 'own',
-        text: splitMeta(String((row.op === 'remove' ? row.before : row.after) ?? '').replace(/^\s*[-*]\s+/, '')).text,
-        by: row.actor === 'user' ? 'user' : String(row.actorName ?? row.actor ?? ''),
+        text: project(splitMeta(String((row.op === 'remove' ? row.before : row.after) ?? '').replace(/^\s*[-*]\s+/, '')).text),
+        by: row.actor === 'user' ? 'user' : project(String(row.actorName ?? row.actor ?? '')),
         restored: undone.has(row.id),
       })),
       more: hasMore ? page.at(-1).id : null,
@@ -3591,7 +3649,7 @@ export function install(rt) {
 
   const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf, groupMemoryMask })
 
-  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, readdGuarded: readdGuardedAsync })
+  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, groupMemoryMask, readdGuarded: readdGuardedAsync })
 
   async function memoryTidyUndo(body) {
     const panel = panelOf(body)
@@ -3602,21 +3660,44 @@ export function install(rt) {
   }
 
   async function memoryEndpoint(endpoint, body) {
-    if (endpoint === 'memory-view') return memoryView(body)
-    if (endpoint === 'memory-ask') return memoryAsk(body)
-    if (endpoint === 'memory-forget') return memoryForget(body)
-    if (endpoint === 'memory-pin') return memoryPin(body)
-    if (endpoint === 'memory-tidy-undo') return memoryTidyUndo(body)
-    if (endpoint === 'memory-layer') return memoryLayer(body)
-    if (endpoint === 'memory-move') return memoryMove(body)
-    if (endpoint === 'memory-history') return memoryHistory(body)
-    if (endpoint === 'memory-restore') return memoryRestore(body)
-    throw new Error(`Unknown endpoint ${endpoint}`)
+    return withMemoryProjection(body, async () => {
+      if (endpoint === 'memory-view') return memoryView(body)
+      if (endpoint === 'memory-ask') return memoryAsk(body)
+      if (endpoint === 'memory-forget') return memoryForget(body)
+      if (endpoint === 'memory-pin') return memoryPin(body)
+      if (endpoint === 'memory-tidy-undo') return memoryTidyUndo(body)
+      if (endpoint === 'memory-layer') return memoryLayer(body)
+      if (endpoint === 'memory-move') return memoryMove(body)
+      if (endpoint === 'memory-history') return memoryHistory(body)
+      if (endpoint === 'memory-restore') return memoryRestore(body)
+      throw new Error(`Unknown endpoint ${endpoint}`)
+    })
+  }
+
+  async function withMemoryProjection(body, run) {
+    const roomId = body.roomId == null ? undefined : String(body.roomId)
+    if (roomId === undefined || rt.roomOf(roomId) === undefined) return run()
+    try {
+      return await run()
+    } catch (error) {
+      await rt.loadSecrets?.()
+      const message = projectMemory(roomId, error?.message)
+      if (message === error?.message) throw error
+      throw Object.assign(new Error(message), { code: error.code })
+    }
   }
 
   Object.assign(rt, {
-    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryEdit, memoryAdd, memoryReviews,
+    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews,
+    memoryEdit: body => withMemoryProjection(body, () => memoryEdit(body)),
+    memoryAdd: body => withMemoryProjection(body, () => memoryAdd(body)),
+    hasGroupMemory: roomId => existsSync(dirOf(groupScope(roomId))) || existsSync(summaryPath(roomId)),
+    projectGroupMemoryMessage: (sessionId, message) => {
+      const roomId = roomIdOf(sessionId) ?? rt.roomOwners?.get(sessionId)
+      return roomId === undefined ? message : projectMemoryMessage(roomId, message)
+    },
     memoryReviewEnabled: reviewOn, memoryReviewChanged,
-    memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
+    memoryNews: () => Object.fromEntries([...news].map(([id, entry]) => [id, rt.roomOf(id) === undefined ? entry : { ...entry, text: projectMemory(id, entry.text) }])),
+    botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
   })
 }

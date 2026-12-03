@@ -2002,7 +2002,10 @@ export function install(rt) {
     })
   }
   const llmInput = (options, next) => {
-    if (rt.isCacheAffinityRewritten?.(options) || !hasRedactions || rewritten.has(options.messages)) return next()
+    if (rt.isCacheAffinityRewritten?.(options) || rewritten.has(options.messages)) return next()
+    const sessionId = options.sessionId
+    const group = isGroupSession(sessionId)
+    if (!hasRedactions && !group) return next()
     let messages = options.messages
     if (Array.isArray(messages)) {
       let nextMessages = null
@@ -2010,11 +2013,13 @@ export function install(rt) {
         const message = messages[i]
         const object = message !== null && typeof message === 'object'
         let replaced
-        if (object && redactedMessages.has(message)) replaced = redactedMessages.get(message)
+        if (!hasRedactions) replaced = message
+        else if (object && redactedMessages.has(message)) replaced = redactedMessages.get(message)
         else {
           replaced = redactDeep(message, redact)
           if (object && immutableData(message)) redactedMessages.set(message, freezeCopies(replaced))
         }
+        if (group) replaced = rt.projectGroupMemoryMessage?.(sessionId, replaced) ?? replaced
         if (nextMessages !== null) {
           nextMessages[i] = replaced
         } else if (replaced !== message) {
@@ -2023,8 +2028,8 @@ export function install(rt) {
         }
       }
       if (nextMessages !== null) messages = nextMessages
-    } else messages = redactDeep(messages, redact)
-    const system = redactDeep(options.system, redact)
+    } else if (hasRedactions) messages = redactDeep(messages, redact)
+    const system = hasRedactions ? redactDeep(options.system, redact) : options.system
     if (messages === options.messages && system === options.system) return next()
     const fresh = [...(messages ?? [])]
     rewritten.add(fresh)
