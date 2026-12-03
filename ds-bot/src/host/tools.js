@@ -2067,7 +2067,7 @@ export function install(rt) {
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    const canScheduleInGroup = rt.groupScheduleRoomFor?.(id) !== undefined
+    const canScheduleInGroup = rt.canScheduleInGroup?.(id)
     return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}:${groupVaultShell(id) ? 1 : 0}:${canScheduleInGroup ? 1 : 0}`
   }
 
@@ -2077,7 +2077,7 @@ export function install(rt) {
     if (!rt.isBotSession(id)) return hidden
     const s = scopeOf(id)
     hidden.add(RELAY_ONLY_TOOL)
-    if (rt.groupScheduleRoomFor?.(id) === undefined) hidden.add('group_schedule_create')
+    if (!rt.canScheduleInGroup?.(id)) hidden.add('group_schedule_create')
     if (!groupVaultShell(id)) hidden.add(VAULT_SHELL_TOOL)
     if (!s.main) {
       for (const name of MAIN_ONLY_TOOLS) hidden.add(name)
@@ -2777,7 +2777,7 @@ export function install(rt) {
     }
     const target = exec.arguments?.target
     if (SCHEDULE_TARGET_TOOLS.includes(exec.name) && target !== undefined && target !== 'this_session') {
-      return rt.groupScheduleRoomFor?.(exec.agent.id) === undefined ? SCHEDULE_TARGET_REFUSAL : GROUP_SCHEDULE_TARGET_REFUSAL
+      return rt.canScheduleInGroup?.(exec.agent.id) ? GROUP_SCHEDULE_TARGET_REFUSAL : SCHEDULE_TARGET_REFUSAL
     }
     return DELEGATION_TOOLS.includes(exec.name) ? DELEGATION_REFUSAL : undefined
   })

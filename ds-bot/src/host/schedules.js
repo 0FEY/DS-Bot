@@ -226,16 +226,26 @@ export function install(rt) {
     scheduleGraceTimer.unref?.()
   }
 
+  const hasGroupScheduleService = () => service !== null && hostWide(service)
+  const setService = (next) => {
+    const available = hasGroupScheduleService()
+    service = next
+    if (rt.installed && available !== hasGroupScheduleService()) {
+      rt.syncScopedTools?.()
+      rt.notifyLocalAgentToolsChanged?.()
+    }
+  }
+
   const attach = (sub) => {
     if (disposed) return
     const own = sub.schedule
-    service = own
+    setService(own)
     restartRequired = false
     clearGraceTimer()
     settleAttachWaiters(true)
     sub.effect(() => () => {
       if (service === own) {
-        service = null
+        setService(null)
         if (!disposed) scheduleDeadline = Date.now() + SCHEDULE_ATTACH_GRACE_MS
       }
     }, 'ds-bot: schedule service')
@@ -295,7 +305,7 @@ export function install(rt) {
     const room = rt.roomOf(owner.roomId)
     return room?.members.includes(owner.botId) ? room : undefined
   }
-  rt.groupScheduleRoomFor = groupScheduleRoomFor
+  rt.canScheduleInGroup = sessionId => hasGroupScheduleService() && groupScheduleRoomFor(sessionId) !== undefined
 
   rt.teamTools.push(defineTool({
     name: 'group_schedule_create',
@@ -330,7 +340,7 @@ export function install(rt) {
       const depth = Math.max(agent?.session?.header?.delegationDepth ?? 0, agent?.options?.subagentDepth ?? 0)
       const room = depth === 0 ? groupScheduleRoomFor(agent?.id) : undefined
       if (room === undefined) throw invalid('Only a Bot speaking as a member of its current group chat can schedule a message there.')
-      if (service === null || !hostWide(service)) throw invalid('Automation tasks for group chats are unavailable in DSH.')
+      if (!hasGroupScheduleService()) throw invalid('Automation tasks for group chats are unavailable in DSH.')
       const title = args.title.trim()
       const prompt = args.prompt.trim()
       if (title === '') throw invalid('Give the task a name')

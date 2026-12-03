@@ -1061,7 +1061,7 @@ test('role and context tool pruning adapts across groupless/group, Main/Worker, 
       c: { id: 'c', name: 'Scout', role: 'Scout', sessionId: 'c', createdAt: 3 },
     },
   }
-  const host = start(team)
+  const host = start(team, { schedule: { edit() {} } })
   t.after(host.stop)
   await host.call('state', {})
   for (const id of ['a', 'b', 'c']) await host.agentCreated(id)

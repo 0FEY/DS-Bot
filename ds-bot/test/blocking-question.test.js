@@ -37,10 +37,10 @@ const team = () => ({
 // the first time a Session resolves one. restrict() calls are recorded per Session and
 // throw when deny holds throwOn (a name in the Agent's own scope fails the whole list);
 // ctx.on() listeners are recorded per Session too, with their disposal.
-async function setup({ served = ['read', 'ask_user', QUESTION], goals, throwOn } = {}) {
+async function setup({ served = ['read', 'ask_user', QUESTION], goals, schedule, throwOn } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-blocking-question-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(team()))
-  const ctx = fakeContext({ services: goals === undefined ? {} : { goals } })
+  const ctx = fakeContext({ services: { goals, schedule } })
   const agents = new Map()
   const hidden = []
   const sent = []
@@ -391,7 +391,7 @@ test('schedule edit recovery gives a recurrence accepted by DSH', { skip: time.R
 
 // DSH 0.2.2's schedule tools can deliver to a new Session, outside the team.
 test('a Bot schedules only into its own chat', async (t) => {
-  const { ctx, stop } = await setup()
+  const { ctx, stop } = await setup({ schedule: { edit() {} } })
   t.after(stop)
   const guard = (name, sessionId, args) => ctx.guards.map(check => check({ name, arguments: args, agent: { id: sessionId } })).find(reason => reason !== undefined)
   for (const target of ['new_once', 'new']) {

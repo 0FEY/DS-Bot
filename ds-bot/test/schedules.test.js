@@ -115,12 +115,13 @@ function hostSchedule() {
   }
 }
 
-function setup(services = {}, team = TEAM, existingHome) {
+function setup(services = {}, team = TEAM, existingHome, configureContext) {
   const home = existingHome ?? mkdtempSync(join(tmpdir(), 'dsb-schedules-'))
   if (existingHome === undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext({ services })
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (route) => { ctx.route = route; return register(route) }
+  configureContext?.(ctx)
   const rt = createRuntime(ctx, { home })
   const call = async (endpoint, payload) => (await ctx.route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json()
   return { ctx, home, call, rt }
@@ -269,6 +270,77 @@ test('group_schedule_create requires the host-wide scheduling service', async (t
     }, { agent: { id: 'launch-writer' } }), /Automation tasks/)
   }
   assert.equal(legacy.tasks.size, 0)
+})
+
+test('group schedule discovery and hints follow the host-wide service on a live group session', async (t) => {
+  const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
+  let attach
+  let detach
+  const { ctx, home, rt } = setup({}, team, undefined, (ctx) => {
+    ctx.inject = (deps, callback) => { if (Array.isArray(deps) && deps.includes('schedule')) attach = callback }
+  })
+  t.after(async () => { detach?.(); await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const agent = ctx.scopeAgent('launch-writer')
+  const registered = new Set()
+  agent.ctx.tools.register = ({ name }) => {
+    registered.add(name)
+    return () => registered.delete(name)
+  }
+  await ctx.emitAsync('agent/created', { agent })
+  const name = 'group_schedule_create'
+  const check = (available) => {
+    assert.equal(registered.has(name), available, 'live registration')
+    assert.equal(rt.hiddenTeamToolsFor(agent.id).has(name), !available, 'visibility')
+    const hint = ctx.guards.map(guard => guard({ agent, name: 'schedule_create', arguments: { target: 'new' } })).find(Boolean)
+    assert.match(hint, /this_session/)
+    assert.equal(hint.includes(name), available, 'refusal hint')
+  }
+  const mount = schedule => attach({ schedule, effect: (register) => { detach = register() } })
+  check(false)
+  mount(scheduleService())
+  check(false)
+  detach()
+  mount(hostSchedule())
+  check(true)
+  detach()
+  check(false)
+})
+
+test('group_schedule_create leaves no task when the execution wrapper cannot confirm it because the vault is locked', async (t) => {
+  const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
+  const schedule = hostSchedule()
+  const passphrase = 'test-passphrase'
+  const first = setup({ schedule }, team)
+  let current = first
+  t.after(async () => { await current.ctx.dispose(); rmSync(first.home, { recursive: true, force: true, maxRetries: 5 }) })
+  assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+  await first.ctx.dispose()
+  current = setup({ schedule }, team, first.home)
+  await current.rt.load()
+  const tool = current.rt.teamTools.find(def => def.name === 'group_schedule_create')
+  const args = { title: 'Todos', prompt: 'Share todos', rrule: 'DTSTART:20300101T090000Z\nRRULE:FREQ=DAILY' }
+  const run = async () => {
+    const exec = { agent: { id: 'launch-writer' }, name: tool.name, arguments: args }
+    try {
+      return await current.ctx.listeners.get('tools/execute').reduceRight((next, hook) => () => hook(exec, next), async () => ({
+        isError: false, value: await tool.execute(args, exec),
+      }))()
+    } catch (error) {
+      return { isError: true, error: { message: error.message } }
+    }
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await run()
+    assert.equal(result.isError, true)
+    assert.match(result.error.message, /vault unlocks|vault is locked/i)
+    assert.equal(schedule.tasks.size, 0, 'a rejected call must not arm a schedule')
+  }
+  assert.equal((await current.call('secret-unlock', { passphrase })).ok, true)
+  assert.deepEqual((await run()).value, {
+    id: 'schedule-1', groupName: 'Launch',
+    scheduledAt: '2030-01-01T01:00:00.000Z', scheduledAtLocal: '2030-01-01T01:00:00+00:00',
+  })
+  assert.equal(schedule.tasks.size, 1)
 })
 
 test('a due reminder reaches a group as its prompts', () => {

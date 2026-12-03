@@ -1983,6 +1983,7 @@ export function install(rt) {
     const groupId = await executionGroup(exec)
     if (groupId !== undefined) await loadSecrets()
     if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+      if (exec.name === 'group_schedule_create') throw new Error('The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.')
       if (nativeJobShells.has(exec.name)) throw new Error(`Use ${VAULT_SHELL_TOOL} to run this command in the foreground while the vault is locked.`)
       if (nativeAgentLaunches.has(exec.name) || (exec.arguments?.run_in_background === true && (exec.name === 'terminal_send' || exec.name === 'workflow'))) {
         throw new Error('This tool cannot start asynchronous work in a group while the vault is locked.')
