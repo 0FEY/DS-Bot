@@ -1858,7 +1858,7 @@ describe('PR #2951 concurrency review regressions', () => {
     assert.deepEqual(duplicateDecision, { kind: 'enter', messages: [] }, 'a duplicate pre-step copy never enters the model while the first copy is uncommitted')
     assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1, 'the duplicate still leaves crash recovery evidence intact')
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn: 7, source: second.source })
-    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 0, 'the persisted user/message retires the durable continuation')
+    await waitUntil(() => (rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length === 0, 1_000)
   })
 
   it('restart recovery repumps a continuation that was dequeued but never committed to a model step', async () => {
@@ -1980,7 +1980,23 @@ describe('PR #2951 concurrency review regressions', () => {
     const work = addCardWork(rt, { workId: 'w-card-adopt-inbox-cursor', sessionId, cardId: 'card-adopt-inbox-cursor', callId: 'call-adopt-inbox-cursor' })
     const consumed = rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'already consumed input', wake: false })
     rt.coordDb.ackInbox(work.workId, consumed.message.seq)
-    const unread = rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'still unread input', wake: false })
+    const unreadExchangeId = 'ex-card-adopt-unread-inbox'
+    await rt.recordPairExchange({
+      id: unreadExchangeId,
+      from: 'main',
+      to: 'worker',
+      role: 'request',
+      text: 'still unread input',
+      sessionId,
+      delivered: false,
+    })
+    const unread = rt.coordDb.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      bodyPreview: 'still unread input',
+      wake: false,
+      payload: { pairExchange: { id: unreadExchangeId, from: 'main', to: 'worker' } },
+    })
     rt.coordDb.markDelivered(work.workId, unread.message.seq)
     rt.state.questions[sessionId] = {
       id: 'card-adopt-inbox-cursor',
@@ -1989,12 +2005,15 @@ describe('PR #2951 concurrency review regressions', () => {
       options: [{ label: 'Yes' }],
     }
     await rt.answerQuestion(sessionId, 'card-adopt-inbox-cursor', { selected: ['Yes'] })
+    assert.equal((rt.ledger.records('pair-main-worker') ?? []).some(record => record.event === 'delivered' && record.id === unreadExchangeId), false, 'before restart')
     assert.equal(agent.followups.length, 1)
     const parkedMessage = agent.followups[0].msg
     assert.equal(rt.coordDb.getWork(work.workId).meta?.activeDelivery?.consumesInbox, false)
     rt.coordDb.close()
 
     const restarted = bootFakeChannelHost('startup-adopt-card-consumes-inbox-second', sessionId, first.home)
+    assert.equal(restarted.rt.coordDb.getWork(work.workId).meta?.activeDelivery?.consumesInbox, false)
+    assert.equal(restarted.rt.coordDb.getWork(work.workId).meta?.activeDelivery?.idempotencyKey, restarted.rt.coordDb.getWork(work.workId).activeDeliveryKey)
     restarted.agent.inbox.nextTurn.push(parkedMessage)
     const adoption = await restarted.rt.adoptActiveDelivery(restarted.rt.coordDb.getWork(work.workId), sessionId, { status: 'queued' })
     assert.equal(adoption.adopted, true)
@@ -2013,6 +2032,194 @@ describe('PR #2951 concurrency review regressions', () => {
     await new Promise(resolve => setImmediate(resolve))
     const unreadRows = restarted.rt.coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false })
     assert.deepEqual(unreadRows.map(row => row.seq), [unread.message.seq], 'a pure card continuation must never ack unread coordination inbox input')
+    const directGuardExchangeId = 'ex-card-adopt-direct-ledger-guard'
+    await restarted.rt.recordPairExchange({
+      id: directGuardExchangeId,
+      from: 'main',
+      to: 'worker',
+      role: 'request',
+      text: 'direct ledger guard input',
+      sessionId,
+      delivered: false,
+    })
+    const directGuardUnread = restarted.rt.coordDb.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      bodyPreview: 'direct ledger guard input',
+      wake: false,
+      payload: { pairExchange: { id: directGuardExchangeId, from: 'main', to: 'worker' } },
+    })
+    restarted.rt.markWorkDeliveredPairs(restarted.rt.coordDb.getWork(work.workId), 0, sessionId)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((restarted.rt.ledger.records('pair-main-worker') ?? []).some(record => record.event === 'delivered' && record.id === directGuardExchangeId), false,
+      'consumesInbox=false must not let a zero throughSeq fall back to the old delivered watermark')
+    assert.equal(restarted.rt.coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false }).some(row => row.seq === directGuardUnread.message.seq), true,
+      'the guarded inbox row remains unread')
+  })
+
+  it('real DSH retires a direct continuation only after the session write checkpoint completes', async () => {
+    const idempotencyKey = 'coord-direct:real-flush-checkpoint'
+    const modelHold = Promise.withResolvers()
+    let sawUserMessage = false
+    let checkpointHeld = false
+    const checkpointHold = Promise.withResolvers()
+    const { ctx, rt } = await bootRealRuntime('direct-continuation-flush-checkpoint', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+      },
+      llmHandler: () => heldTextStream(modelHold.promise, 'continuation done'),
+    })
+    ctx.on('session/event', (session, event) => {
+      if (session.id === 'sess-worker' && event.type === 'user/message' && event.data?.source?.idempotencyKey === idempotencyKey) {
+        sawUserMessage = true
+      }
+    })
+    ctx.on('session/flush', (session) => {
+      if (session.id === 'sess-worker' && sawUserMessage && !checkpointHeld) {
+        checkpointHeld = true
+        return checkpointHold.promise
+      }
+    })
+    const work = rt.coordDb.createWork({
+      workId: 'w-card-real-flush-checkpoint',
+      botId: 'worker',
+      kind: 'task',
+      status: 'waiting',
+      sessionId: 'sess-worker',
+    }).work
+    await rt.sendDirectContinuation({
+      sessionId: 'sess-worker',
+      workId: work.workId,
+      idempotencyKey,
+      content: [{ type: 'text', text: 'Yes, continue' }],
+      source: { kind: REPLY_KIND, coordWaitTarget: 'question:q-real-flush' },
+    })
+
+    await waitUntil(() => checkpointHeld, 2_000)
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1,
+      'user/message in memory must not retire SQLite recovery evidence before flush completion')
+    checkpointHold.resolve()
+    await waitUntil(() => (rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length === 0, 2_000)
+    modelHold.resolve()
+  })
+
+  it('real DSH keeps direct continuation recovery evidence when the write checkpoint fails', async () => {
+    const idempotencyKey = 'coord-direct:real-flush-failure'
+    const modelHold = Promise.withResolvers()
+    let sawUserMessage = false
+    let flushFailed = false
+    const { ctx, rt } = await bootRealRuntime('direct-continuation-flush-failure', {
+      bots: {
+        main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+        worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+      },
+      llmHandler: () => heldTextStream(modelHold.promise, 'continuation done'),
+    })
+    ctx.on('session/event', (session, event) => {
+      if (session.id === 'sess-worker' && event.type === 'user/message' && event.data?.source?.idempotencyKey === idempotencyKey) {
+        sawUserMessage = true
+      }
+    })
+    ctx.on('session/flush', (session) => {
+      if (session.id === 'sess-worker' && sawUserMessage && !flushFailed) {
+        flushFailed = true
+        throw new Error('test checkpoint failure')
+      }
+    })
+    const work = rt.coordDb.createWork({
+      workId: 'w-card-real-flush-failure',
+      botId: 'worker',
+      kind: 'task',
+      status: 'waiting',
+      sessionId: 'sess-worker',
+    }).work
+    await rt.sendDirectContinuation({
+      sessionId: 'sess-worker',
+      workId: work.workId,
+      idempotencyKey,
+      content: [{ type: 'text', text: 'Yes, continue' }],
+      source: { kind: REPLY_KIND, coordWaitTarget: 'question:q-real-flush-failure' },
+    })
+
+    await waitUntil(() => flushFailed, 2_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal((rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1,
+      'a failed durability checkpoint must keep the SQLite recovery row for replay')
+    modelHold.resolve()
+  })
+
+  async function prepareSupersededContinuation(tag) {
+    const { rt, ctx, agent, sessionId } = bootFakeChannelHost(tag)
+    const work = addCardWork(rt, { workId: `w-card-${tag}`, sessionId, cardId: `card-${tag}`, callId: `call-${tag}` })
+    rt.state.questions[sessionId] = {
+      id: `card-${tag}`,
+      callId: `call-${tag}`,
+      question: 'Continue?',
+      options: [{ label: 'Yes' }],
+    }
+    await rt.answerQuestion(sessionId, `card-${tag}`, { selected: ['Yes'] })
+    const first = agent.followups[0].msg
+    const preStep = ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    await preStep(
+      { agent, step: 1, messages: [first], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [first] }),
+    )
+    const preserved = rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []
+    rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+    await rt.kickScheduler({ workId: work.workId })
+    await waitUntil(() => agent.followups.length === 2, 1_000)
+    const second = agent.followups[1].msg
+    return { rt, ctx, agent, sessionId, work, first, second, preserved, preStep }
+  }
+
+  it('pre-step rejects an old continuation without overwriting the current SQLite generation', async () => {
+    const { rt, agent, work, first, second, preserved, preStep } = await prepareSupersededContinuation('old-first-generation')
+    const decision = await preStep(
+      { agent, step: 1, messages: [first], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [first] }),
+    )
+    assert.deepEqual(decision, { kind: 'enter', messages: [] })
+    const after = rt.coordDb.getWork(work.workId)
+    assert.equal((after.meta?.pendingDirectContinuations ?? [])[0]?.continuationToken, preserved[0].continuationToken,
+      'the old message must not replace the current pending continuation token')
+    assert.equal(after.status, 'running')
+    assert.equal(after.claimToken, second.source.coordClaimToken)
+    assert.equal(after.activeDeliveryKey, second.source.coordDeliveryKey)
+    assert.equal(rt.hasActiveWorkClaim(work.workId, second.source.coordClaimToken), true)
+  })
+
+  it('pre-step checks every batched continuation instead of letting stale copies hitchhike', async () => {
+    const { rt, agent, work, first, second, preserved, preStep } = await prepareSupersededContinuation('batch-hitchhike')
+    const decision = await preStep(
+      { agent, step: 1, messages: [second, first], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [second, first] }),
+    )
+    assert.deepEqual(decision, { kind: 'enter', messages: [second] }, 'the current copy may enter but the old copy is filtered out')
+    const after = rt.coordDb.getWork(work.workId)
+    assert.equal((after.meta?.pendingDirectContinuations ?? [])[0]?.continuationToken, preserved[0].continuationToken)
+    assert.equal(after.claimToken, second.source.coordClaimToken)
+  })
+
+  it('filtering a duplicate continuation never clears the accepted active claim', async () => {
+    const { rt, agent, work, second, preStep } = await prepareSupersededContinuation('duplicate-keeps-claim')
+    const firstDecision = await preStep(
+      { agent, step: 1, messages: [second], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [second] }),
+    )
+    assert.deepEqual(firstDecision, { kind: 'enter', messages: [second] })
+    const duplicateDecision = await preStep(
+      { agent, step: 1, messages: [second], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [second] }),
+    )
+    assert.deepEqual(duplicateDecision, { kind: 'enter', messages: [] })
+    const after = rt.coordDb.getWork(work.workId)
+    assert.equal(after.status, 'running', 'the duplicate must not yield the running work')
+    assert.equal(after.claimToken, second.source.coordClaimToken)
+    assert.equal(after.activeDeliveryKey, second.source.coordDeliveryKey)
+    assert.equal(rt.hasActiveWorkClaim(work.workId, second.source.coordClaimToken), true,
+      'the accepted in-memory session claim must survive duplicate filtering')
   })
 
   it('terminal settlement clears pending direct continuations', async () => {

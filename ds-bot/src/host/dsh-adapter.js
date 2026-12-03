@@ -374,6 +374,7 @@ export function install(rt) {
   // They stay durable in SQLite; this process-local bridge only prevents a duplicate
   // pre-step copy from entering the model during that short uncommitted window.
   const preStepAcceptedContinuations = new Set()
+  const pendingContinuationFlushes = new Map()
 
   const deliveryEvidenceKeys = (source) => [
     source?.idempotencyKey,
@@ -455,6 +456,7 @@ export function install(rt) {
     source?.coordWorkId ?? '',
     source?.idempotencyKey ?? '',
     source?.coordContinuationToken ?? '',
+    source?.coordClaimToken ?? '',
   ].join('\0')
   const clearPreStepAcceptedContinuations = (sessionId) => {
     const prefix = `${sessionId}\0`
@@ -1265,6 +1267,52 @@ export function install(rt) {
         : item
     )))
   }
+
+  const liveSessionForFlush = (sessionId) => {
+    const sessionsSvc = serviceOf(ctx, 'sessions')
+    const direct = typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sessionId) : undefined
+    if (direct !== undefined) return direct
+    const agentsSvc = serviceOf(ctx, 'agents')
+    return typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId)?.session : undefined
+  }
+
+  // `user/message` is only the in-memory commit point. Keep the SQLite recovery row until
+  // the session durability checkpoint that includes it has completed; a flush failure must
+  // leave the row intact for replay instead of turning the event into an unrecoverable loss.
+  const retirePendingContinuationAfterFlush = (coordDb, sessionId, source) => {
+    const workId = source?.coordWorkId
+    const idempotencyKey = source?.idempotencyKey
+    const continuationToken = source?.coordContinuationToken
+    if (typeof workId !== 'string' || workId === ''
+      || typeof idempotencyKey !== 'string' || idempotencyKey === ''
+      || typeof continuationToken !== 'string' || continuationToken === '') return
+    const flushKey = preStepContinuationKey(sessionId, source)
+    if (pendingContinuationFlushes.has(flushKey)) return
+    const run = (async () => {
+      // Never start the checkpoint synchronously inside `session/event` dispatch: another
+      // listener registered after this one may still be the persistence writer enqueueing
+      // this very event. Yielding first makes the flush observe the complete live batch.
+      await Promise.resolve()
+      try {
+        if (isStopped(coordDb)) return
+        const session = liveSessionForFlush(sessionId)
+        if (session === undefined) return
+        const flushed = await ctx.sessions?.flush?.(session)
+        if (flushed === false) return
+        if (!isStopped(coordDb)) {
+          dropPendingContinuation(coordDb, workId, idempotencyKey, continuationToken)
+          preStepAcceptedContinuations.delete(flushKey)
+        }
+      } catch (error) {
+        if (!disposed && error?.code !== 'coordination/closed' && error?.code !== 'plugin/disposed') {
+          rt.warn?.('ds-bot: durable flush for direct continuation %s on %s failed: %s', idempotencyKey, sessionId, error?.message ?? error)
+        }
+      } finally {
+        if (pendingContinuationFlushes.get(flushKey) === run) pendingContinuationFlushes.delete(flushKey)
+      }
+    })()
+    pendingContinuationFlushes.set(flushKey, run)
+  }
   const continuationTerminal = work => work === undefined || work.status === 'done' || work.status === 'failed' || work.status === 'stopped'
   const releaseUncommittedClaim = (coordDb, active) => {
     if (!active) return
@@ -1391,6 +1439,15 @@ export function install(rt) {
     const work = coordDb.getWork(src.coordWorkId)
     if (continuationTerminal(work)) return false
     const key = typeof src.idempotencyKey === 'string' && src.idempotencyKey !== '' ? src.idempotencyKey : `coord-direct:${src.coordWorkId}:${randomUUID()}`
+    const pendingForKey = pendingContinuationsOf(work).find(item => item?.idempotencyKey === key)
+    const activeBinding = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
+      ? work.meta.activeDirectContinuation
+      : undefined
+    if (activeBinding?.idempotencyKey === key) {
+      if (src.coordContinuationToken !== activeBinding.continuationToken) return false
+      if (pendingForKey === undefined) return false
+    }
+    if (pendingForKey !== undefined && src.coordContinuationToken !== pendingForKey.continuationToken) return false
     const continuationToken = randomUUID()
     putPendingContinuation(coordDb, {
       idempotencyKey: key,
@@ -1409,79 +1466,104 @@ export function install(rt) {
   // continuation after its work was paused/cancelled or after another work reserved the session.
   const gateCoordinationStep = (sessionId, step, claimed, decision) => {
     if (step !== 1 || !Array.isArray(claimed) || decision?.kind !== 'enter') return undefined
-    const coordMessages = claimed.filter(message => message?.source?.coordDirectContinuation === true && typeof message?.source?.coordWorkId === 'string' && message.source.coordWorkId !== '')
+    const isCoordMessage = message => message?.source?.coordDirectContinuation === true
+      && typeof message?.source?.coordWorkId === 'string'
+      && message.source.coordWorkId !== ''
+    const coordMessages = claimed.filter(isCoordMessage)
     if (coordMessages.length === 0) return undefined
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return undefined
-    for (const message of coordMessages) {
-      const src = message.source
-      if (src.coordDirectContinuation === true) {
-        const active = activeClaims.get(sessionId)
-        if (active?.workId !== src.coordWorkId) adoptDirectContinuation(sessionId, src)
-      }
-    }
-    const firstWorkId = coordMessages[0].source.coordWorkId
-    const active = activeClaims.get(sessionId)
-    const work = coordDb.getWork(firstWorkId)
-    const firstSource = coordMessages[0].source
-    const pendingMatches = (workRow, src) => (workRow?.meta?.pendingDirectContinuations ?? []).some(item =>
+
+    const pendingMatches = (workRow, src) => pendingContinuationsOf(workRow).some(item =>
       item?.idempotencyKey === src.idempotencyKey
-      && (typeof src.coordContinuationToken !== 'string' || src.coordContinuationToken === '' || item?.continuationToken === src.coordContinuationToken)
+      && item?.continuationToken === src.coordContinuationToken
     )
-    const firstTokenBound = typeof firstSource.coordContinuationToken === 'string' && firstSource.coordContinuationToken !== ''
-    const owns = active !== undefined
-      && active.workId === firstWorkId
-      && active.deliveryKey === firstSource.idempotencyKey
-      && active.continuationToken === firstSource.coordContinuationToken
-      && active.claimToken === firstSource.coordClaimToken
-      && work?.status === 'running'
-      && work.claimToken === active.claimToken
-      && (!firstTokenBound || pendingMatches(work, firstSource))
-      && !preStepAcceptedContinuations.has(preStepContinuationKey(sessionId, firstSource))
-    if (owns) {
-      // `step/start` is still before DSH appends `user/message`. The durable row is the only
-      // crash recovery evidence, so retire it only when the user/message event proves the write.
-      for (const message of coordMessages) {
-        preStepAcceptedContinuations.add(preStepContinuationKey(sessionId, message.source))
-      }
-      return undefined
+    const activeContinuationOf = workRow => (
+      workRow?.meta?.activeDirectContinuation && typeof workRow.meta.activeDirectContinuation === 'object'
+        ? workRow.meta.activeDirectContinuation
+        : undefined
+    )
+    const activeContinuationMatches = (workRow, src) => {
+      const binding = activeContinuationOf(workRow)
+      return binding?.idempotencyKey === src.idempotencyKey
+        && binding?.continuationToken === src.coordContinuationToken
+        && binding?.claimToken === src.coordClaimToken
     }
+    const adoptionCandidate = (workRow, src) => {
+      const binding = activeContinuationOf(workRow)
+      if (binding?.idempotencyKey === src.idempotencyKey) {
+        return binding.continuationToken === src.coordContinuationToken
+          && binding.claimToken === src.coordClaimToken
+      }
+      return pendingMatches(workRow, src)
+    }
+
+    // Startup/pre-step adoption is generation-aware: a stale queued copy must never create
+    // or hydrate a claim just because it reached the gate before the current redispatch.
     for (const message of coordMessages) {
       const src = message.source
-      const durableBinding = coordDb.getWork(src.coordWorkId)?.meta?.activeDirectContinuation
-      const srcWork = coordDb.getWork(src.coordWorkId)
-      const sameGeneration = (active?.workId === src.coordWorkId
-          && active.deliveryKey === src.idempotencyKey
-          && active.continuationToken === src.coordContinuationToken)
-        || (durableBinding?.idempotencyKey === src.idempotencyKey
-          && durableBinding.continuationToken === src.coordContinuationToken)
-      const duplicateAfterCommit = sameGeneration && srcWork?.status === 'running' && !pendingMatches(srcWork, src)
-      const superseded = (active?.workId === src.coordWorkId
-          && (active.deliveryKey !== src.idempotencyKey || active.continuationToken !== src.coordContinuationToken))
-        || (durableBinding?.idempotencyKey === src.idempotencyKey
-          && typeof durableBinding.continuationToken === 'string'
-          && durableBinding.continuationToken !== src.coordContinuationToken)
-      // A duplicate pre-step copy of a delivery already accepted moments ago is filtered out,
-      // but the original durable row stays untouched until `user/message` proves persistence.
-      if (!preStepAcceptedContinuations.has(preStepContinuationKey(sessionId, src))) {
-        if (superseded || duplicateAfterCommit) {
-          dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
-        } else {
-          preserveDirectContinuationMessage(coordDb, sessionId, message)
-        }
-      }
+      const active = activeClaims.get(sessionId)
+      if (active?.workId === src.coordWorkId) continue
+      if (adoptionCandidate(coordDb.getWork(src.coordWorkId), src)) adoptDirectContinuation(sessionId, src)
     }
-    const invalidatesActiveClaim = active !== undefined
-      && coordMessages.some(message => {
-        const src = message.source
-        return src.coordWorkId === active.workId
-          && src.idempotencyKey === active.deliveryKey
-          && src.coordContinuationToken === active.continuationToken
-          && src.coordClaimToken === active.claimToken
-      })
-    if (invalidatesActiveClaim) releaseUncommittedClaim(coordDb, active)
-    const invalid = new Set(coordMessages)
-    const messages = decision.messages.filter(message => !invalid.has(message))
+
+    const validCounts = new Map()
+    const acceptedKeys = []
+    const invalidReleases = []
+    let sawCoordInDecision = false
+
+    for (const message of coordMessages) {
+      const src = message.source
+      const key = preStepContinuationKey(sessionId, src)
+      const work = coordDb.getWork(src.coordWorkId)
+      const active = activeClaims.get(sessionId)
+      const exactActiveClaim = active !== undefined
+        && active.workId === src.coordWorkId
+        && active.deliveryKey === src.idempotencyKey
+        && active.continuationToken === src.coordContinuationToken
+        && active.claimToken === src.coordClaimToken
+      const workOwnsClaim = work?.status === 'running'
+        && work.claimToken === src.coordClaimToken
+        && work.activeDeliveryKey === src.idempotencyKey
+      const alreadyAccepted = preStepAcceptedContinuations.has(key) || validCounts.has(key)
+
+      // A repeated copy of an accepted or already committed delivery is only filtered.
+      // In particular it must never release the live claim that the first copy legitimately owns.
+      if (alreadyAccepted) continue
+      if (exactActiveClaim && workOwnsClaim && activeContinuationMatches(work, src)) {
+        if (pendingMatches(work, src)) {
+          validCounts.set(key, 1)
+          acceptedKeys.push(key)
+        }
+        // If the exact durable row is already gone, `user/message` has retired it after a
+        // successful durability checkpoint; this copy is a post-commit duplicate and is dropped.
+        continue
+      }
+
+      // Only the exact uncommitted claim generation may release its own memory/SQLite claim.
+      // Older generations, wrong claim tokens and post-commit duplicates are inert by design.
+      if (exactActiveClaim && pendingMatches(work, src)) invalidReleases.push(active)
+      preserveDirectContinuationMessage(coordDb, sessionId, message)
+    }
+
+    for (const key of acceptedKeys) preStepAcceptedContinuations.add(key)
+    for (const active of new Set(invalidReleases)) releaseUncommittedClaim(coordDb, active)
+
+    const remainingValidCounts = new Map(validCounts)
+    const messages = decision.messages.filter((message) => {
+      if (!isCoordMessage(message)) return true
+      sawCoordInDecision = true
+      const key = preStepContinuationKey(sessionId, message.source)
+      const remaining = remainingValidCounts.get(key) ?? 0
+      if (remaining > 0) {
+        remainingValidCounts.set(key, remaining - 1)
+        return true
+      }
+      return false
+    })
+    if (!sawCoordInDecision && validCounts.size === 0) return { kind: 'enter', messages: [] }
+    const removedAny = messages.length !== decision.messages.length
+    if (!removedAny) return undefined
     if (messages.some(message => message?.source?.kind !== 'runtime-context')) return { ...decision, messages }
     return { kind: 'enter', messages: [] }
   }
@@ -1640,12 +1722,17 @@ export function install(rt) {
 
   // Reconciles durable pair-ledger `delivered` marks for inbox rows already committed to a
   // DSH Session (`turn/user-message`, `adoptActiveDelivery`, or post-crash D2 recovery).
-  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId) => {
+  const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId, { consumesInbox } = {}) => {
     if (typeof rt.markPairExchangeDelivered !== 'function') return
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (!coordDb || coordDb.isClosed?.()) return
     const work = typeof workOrId === 'string' ? coordDb.getWork(workOrId) : workOrId
     if (!work) return
+    if (consumesInbox === false) return
+    const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
+      ? work.meta.activeDelivery
+      : undefined
+    if (activeDelivery?.idempotencyKey === work.activeDeliveryKey && activeDelivery.consumesInbox === false) return
     const bound = Number.isInteger(throughSeq) && throughSeq > 0
       ? throughSeq
       : Math.max(work.lastDeliveredSeq ?? 0, work.claimedInboxSeq ?? 0)
@@ -2051,8 +2138,7 @@ export function install(rt) {
         try { coordDb.recordActiveTurn(directClaim.workId, event.turn, { claimToken: directClaim.claimToken }) } catch {}
       }
       if (src?.coordDirectContinuation === true && typeof src.coordWorkId === 'string' && typeof src.idempotencyKey === 'string') {
-        dropPendingContinuation(coordDb, src.coordWorkId, src.idempotencyKey, src.coordContinuationToken)
-        preStepAcceptedContinuations.delete(preStepContinuationKey(sessionId, src))
+        retirePendingContinuationAfterFlush(coordDb, sessionId, src)
       }
       if (src?.coordWorkId && Number.isInteger(src.coordNoteSeq)) {
         // Single-row note ack: NEVER marks earlier unread waking messages read.
@@ -2649,7 +2735,7 @@ export function install(rt) {
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
 
     if (deliveryStatus?.status !== 'queued') {
-      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+      markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
       return { adopted: true, woken: false }
     }
 
@@ -2657,7 +2743,7 @@ export function install(rt) {
       await rt.ensureCapabilities?.(sessionId)
       const agent = await rt.resolveAgent(sessionId)
       if (agent.status === 'running') {
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
         return { adopted: true, woken: false }
       }
 
@@ -2678,7 +2764,7 @@ export function install(rt) {
           else agent.followup(msg)
         }
         await ctx.sessions?.flush?.(agent.session)
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
         return { adopted: true, woken: true }
       }
 
@@ -2707,7 +2793,7 @@ export function install(rt) {
         return { adopted: false, woken: false, paused }
       }
       if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId)
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
       }
       const reconciled = coordDb.reconcileDeliveryStatus({
         workId: work.workId,
@@ -2918,6 +3004,7 @@ export function install(rt) {
     turnDeliveryEvidence.clear()
     turnObservedUserMessages.clear()
     preStepAcceptedContinuations.clear()
+    pendingContinuationFlushes.clear()
     latestObservedTurn.clear()
     pendingBotIds.clear()
     pendingWorkIds.clear()
