@@ -3306,12 +3306,7 @@ export function install(rt) {
       }
       rt.warn?.('ds-bot: adopting queued delivery for %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
       const outcome = coordDb.transaction(() => {
-        const current = coordDb.getWork(work.workId)
-        if (!current || current.status !== 'running'
-          || current.claimToken !== work.claimToken
-          || current.activeDeliveryKey !== work.activeDeliveryKey) {
-          return undefined
-        }
+        if (!snapshotStillMatches()) return undefined
         if (work.kind !== 'foreground' && isNotFoundSessionError(error)) {
           return {
             kind: 'settled',

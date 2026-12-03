@@ -1063,6 +1063,49 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     } finally {
       workerAgent.session.snapshotEvents = origSnapEvents
     }
+
+    // Fifth scenario (R5 P1): catch branch errors (session/not-found or EIO) after session rebind
+    // must NEVER fail or pause the rebound work on the new part.
+    for (const [tag, errFactory] of [
+      ['not-found', () => Object.assign(new Error('old part archived'), { code: 'session/not-found' })],
+      ['eio', () => Object.assign(new Error('transient EIO'), { code: 'EIO' })],
+    ]) {
+      const delErr = env.rt.createCall({
+        workId: `w-adopt-err-rebound-${tag}`,
+        parentWorkId: fgMain.workId,
+        callerBotId: 'main',
+        calleeBotId: 'worker',
+        sessionId: 'sess-worker',
+        title: `Adopt err rebound ${tag}`,
+        initialMessage: { text: `Err rebound ${tag}`, payload: { role: 'request', text: `Err rebound ${tag}` } },
+      })
+      const clmErr = env.rt.coordDb.claimReady({ workId: delErr.childWork.workId })
+      env.rt.coordDb.beginDeliveryAttempt({
+        workId: delErr.childWork.workId,
+        claimToken: clmErr.claimToken,
+        throughSeq: clmErr.claimedInboxSeq,
+        idempotencyKey: `dk-adopt-err-${tag}`,
+        sessionId: 'sess-worker',
+      })
+      const snapErr = env.rt.coordDb.getWork(delErr.childWork.workId)
+      const errGate = Promise.withResolvers()
+      env.rt.ensureCapabilities = async (sid) => {
+        if (sid === 'sess-worker') {
+          await errGate.promise
+          throw errFactory()
+        }
+        return origEnsure?.(sid)
+      }
+      const errAdoptP = env.rt.adoptActiveDelivery(snapErr, 'sess-worker', { status: 'queued' })
+      await Promise.resolve()
+      env.rt.coordDb.rebindSession(delErr.childWork.workId, 'sess-worker-part2')
+      errGate.resolve()
+      const errRes = await errAdoptP
+      assert.equal(errRes.adopted, false)
+      assert.equal(env.rt.coordDb.getWork(delErr.childWork.workId).status, 'running', `${tag} error on old session must not fail/pause rebound work`)
+      assert.equal(env.rt.coordDb.getWork(delErr.childWork.workId).sessionId, 'sess-worker-part2')
+    }
+    env.rt.ensureCapabilities = origEnsure
   })
 
   it('review R3 P1 #1: page-only fallback passes AbortSignal and refuses to requeue when 20-page history is truncated', async () => {
