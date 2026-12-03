@@ -18,9 +18,20 @@ export function subframeNavigationAllowed(url, origin, frame = null) {
   // Initial mount of an inert or srcdoc preview iframe.
   if (url === 'about:blank' || url === 'about:srcdoc') return true
 
-  // Initial mount of an app-created same-origin blob: PDF preview iframe (never from srcdoc).
-  if (typeof origin === 'string' && origin !== '' && url.startsWith(`blob:${origin}/`)) {
-    return true
+  // Same-origin blob: PDF preview iframe: fail closed unless `frame` is present and
+  // explicitly proves it belongs to the trusted app origin (not missing, opaque, or srcdoc),
+  // and the blob URL has a non-empty identifier after `blob:${origin}/`.
+  if (typeof origin === 'string' && origin !== '') {
+    const blobPrefix = `blob:${origin}/`
+    if (
+      frame != null
+      && frameOrigin === origin
+      && frameUrl !== 'about:srcdoc'
+      && url.startsWith(blobPrefix)
+      && url.length > blobPrefix.length
+    ) {
+      return true
+    }
   }
 
   // Refuse all other subframe navigations, including the privileged app loopback origin.

@@ -10,6 +10,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, FileIcon, FolderIcon } from '../../../ds-bot/src/client/icons.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { Switch } from '../../../ds-bot/src/client/ui/controls.js'
 import { renderTokenList, useHighlightedLines } from './code-highlight.js'
 import { prepareHtmlPreview } from './html-preview.js'
 
@@ -1537,14 +1538,11 @@ export function FilePreview({
       }, h(WrapIcon)) : null,
       onToggleAutoRefresh ? h('label', { className: 'dsb-pv-auto' },
         h('span', { className: 'dsb-pv-auto-label' }, t('Auto-refresh')),
-        h('button', {
-          type: 'button',
-          role: 'switch',
-          className: 'bt-switch',
-          'aria-checked': autoRefresh,
-          'aria-label': t('Auto-refresh'),
-          onClick: onToggleAutoRefresh,
-        }, h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))) : null,
+        h(Switch, {
+          on: autoRefresh,
+          label: t('Auto-refresh'),
+          onChange: onToggleAutoRefresh,
+        })) : null,
       onReload ? h('button', {
         type: 'button',
         className: 'bt-icon-btn dsb-pv-reload-ico',

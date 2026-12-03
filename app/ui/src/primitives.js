@@ -1,7 +1,6 @@
 // The window's own versions of the DSH interface primitives the Bot views draw with (see
 // ds-bot/src/client/dsh-primitives.js and vite.config.js).
 import { Fragment, createContext, createElement as h, isValidElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime'
 import { urlAttributes } from 'html-url-attributes'
@@ -14,7 +13,7 @@ import { visit } from 'unist-util-visit'
 import { VFile } from 'vfile'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { splitMarkdownBlocks } from '../../../ds-bot/src/client/markdown-blocks.js'
-import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
 import { ArchiveIcon, CloseIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIcon, StackIcon } from '../../../ds-bot/src/client/icons.js'
 import { renderHighlightedBlock, useHighlightedCode } from './code-highlight.js'
@@ -774,52 +773,45 @@ export function Modal({
 }) {
   const dialogRef = useRef(null)
   const active = Boolean(open)
-  useEscape(() => onClose?.(), active, { priority: ESCAPE_PRIORITY.DIALOG })
-  useModalFocusTrap(dialogRef, active)
-
   if (!active) return null
 
   const closeText = closeLabel || t('Close')
   const dialogClass = ['dsb-modal-dialog', !headless && tone === 'warning' ? 'is-warning' : '', className].filter(Boolean).join(' ')
   const contentClass = ['dsb-modal-content', contentClassName].filter(Boolean).join(' ')
 
-  const node = h('div', { className: 'dsb-modal-layer', role: 'presentation', onKeyDownCapture },
-    h('div', {
-      className: 'dsb-modal-mask',
-      style: backdropBlur ? undefined : { backdropFilter: 'none', WebkitBackdropFilter: 'none' },
-      'aria-hidden': true,
-      onClick: () => onClose?.(),
-    }),
-    h('div', {
-      ref: dialogRef,
-      tabIndex: -1,
-      'data-shortcut-modal': shortcutModal,
-      className: dialogClass,
-      role: 'dialog',
-      'aria-modal': 'true',
-      'aria-label': title,
-    },
-    headless
-      ? children
-      : h(Fragment, null,
-        h('div', { className: contentClass },
-          h('div', { className: 'dsb-modal-header' },
-            h('h2', { className: 'dsb-modal-title' }, title),
-            h('button', {
-              type: 'button',
-              className: 'bt-icon-btn dsb-modal-close',
-              'aria-label': closeText,
-              title: closeText,
-              onClick: () => onClose?.(),
-            }, h(CloseIcon))),
-          description !== undefined && description !== ''
-            ? h('p', { className: 'dsb-modal-desc' }, description)
-            : null,
-          children !== undefined ? h('div', { className: 'dsb-modal-body' }, children) : null),
-        footer !== undefined ? h('div', { className: 'dsb-modal-footer' }, footer) : null)))
-
-  const target = typeof document !== 'undefined' && document?.body ? document.body : null
-  return target ? createPortal(node, target) : node
+  return h(Dialog, {
+    open: active,
+    portal: true,
+    focusTrap: true,
+    autoFocus: false,
+    dialogRef,
+    label: title,
+    maskClassName: 'dsb-modal-layer',
+    scrimClassName: 'dsb-modal-mask',
+    scrimStyle: backdropBlur ? undefined : { backdropFilter: 'none', WebkitBackdropFilter: 'none' },
+    className: dialogClass,
+    dataAttrs: shortcutModal !== undefined ? { 'data-shortcut-modal': shortcutModal } : null,
+    onKeyDownCapture,
+    onClose,
+  },
+  headless
+    ? children
+    : h(Fragment, null,
+      h('div', { className: contentClass },
+        h('div', { className: 'dsb-modal-header' },
+          h('h2', { className: 'dsb-modal-title' }, title),
+          h('button', {
+            type: 'button',
+            className: 'bt-icon-btn dsb-modal-close',
+            'aria-label': closeText,
+            title: closeText,
+            onClick: () => onClose?.(),
+          }, h(CloseIcon))),
+        description !== undefined && description !== ''
+          ? h('p', { className: 'dsb-modal-desc' }, description)
+          : null,
+        children !== undefined ? h('div', { className: 'dsb-modal-body' }, children) : null),
+      footer !== undefined ? h('div', { className: 'dsb-modal-footer' }, footer) : null))
 }
 
 export { JsonBlock } from './json-block.js'

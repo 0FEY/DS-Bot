@@ -373,7 +373,7 @@ function ClassicJobsMenu({ sessionId, feed, readOnly }) {
     h(TerminalIcon),
     h('span', { className: 'dsb-classic-pill-count' }, String(runningCount > 0 ? runningCount : jobs.length)),
     runningCount > 0 ? h('span', { className: 'dsb-classic-bar-dot', 'aria-hidden': true }) : null),
-    open ? h('div', { className: 'dsb-classic-popover dsb-classic-jobs-pop', role: 'dialog', 'aria-label': t('Background jobs') },
+    open ? h('div', { className: 'dsb-classic-popover dsb-classic-jobs-pop', role: 'region', 'aria-label': t('Background jobs') },
       h('div', { className: 'dsb-classic-pop-head' },
         h('span', null, t('Background jobs')),
         runningCount > 0 ? h('span', { className: 'dsb-tool-pill', 'data-tone': 'warn' }, t('{count} running', { count: runningCount })) : null),

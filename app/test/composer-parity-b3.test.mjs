@@ -606,7 +606,7 @@ test('Fix #2 & #3: Classic Chinese slash aliases (/计划, /压缩, /权限, /�
     await tick()
     tree = classic.render()
     assert.equal(ranCmds.length, beforePerm, 'bare /反馈 opens dialog instead of raw host command')
-    const fbDialog = all(tree, n => n.props?.className === 'dsb-fb-dialog')[0]
+    const fbDialog = all(tree, n => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes('dsb-fb-dialog'))[0]
     assert.ok(fbDialog, 'ClassicSessionFeedbackDialog renders on bare /反馈')
     const fbTextarea = all(fbDialog, n => n.type === 'textarea')[0]
     fbTextarea.props.onChange({ target: { value: 'Great experience' } })
@@ -620,7 +620,7 @@ test('Fix #2 & #3: Classic Chinese slash aliases (/计划, /压缩, /权限, /�
     assert.equal(recordedFeedback.length, 1)
     assert.equal(recordedFeedback[0][0], 'classic-1')
     assert.equal(recordedFeedback[0][1].text, 'Great experience')
-    const leavingBackdrop = all(tree, n => n.props?.className === 'dsb-fb-backdrop' && n.props?.['data-leaving'] === true)
+    const leavingBackdrop = all(tree, n => typeof n.props?.className === 'string' && n.props.className.split(/\s+/).includes('dsb-fb-backdrop') && n.props?.['data-leaving'] !== undefined)
     assert.equal(leavingBackdrop.length, 1, 'feedback dialog transitions to closing state after submit')
   } finally {
     classic.unmount()
