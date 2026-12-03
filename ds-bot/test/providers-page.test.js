@@ -669,7 +669,7 @@ test('ModelGo preset page shows Get API key link, enables Add once a key is ente
   assert.deepEqual(calls.opened.at(-1), ['models', 'provider:modelgo'])
 })
 
-test('ModelGo preset enables Add when key is pre-configured and ignores non-https keyUrl', async () => {
+test('ModelGo preset enables Add when key is pre-configured, switches endpoint with protocol, and ignores non-https keyUrl', async () => {
   await open('new:modelgo', {
     detail: {
       id: 'modelgo', name: 'ModelGo', family: 'pi-ai', declared: true, isNew: true, preset: true, sponsored: true,
@@ -678,12 +678,23 @@ test('ModelGo preset enables Add when key is pre-configured and ignores non-http
       key: { ref: 'MODELGO_API_KEY', configured: true, writable: false, source: 'env' }, env: [],
       fields: ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'],
       displayName: { value: 'ModelGo', placeholder: 'ModelGo' },
-      baseURL: { value: 'https://api.modelgo.ai/v1', placeholder: 'https://api.modelgo.ai/v1', env: [] },
-      api: { value: 'openai-completions', choices: ['openai-completions'] },
+      baseURL: {
+        value: 'https://api.modelgo.ai/v1',
+        placeholder: 'https://api.modelgo.ai/v1',
+        env: [],
+        byApi: { 'openai-completions': 'https://api.modelgo.ai/v1', 'anthropic-messages': 'https://api.modelgo.ai' },
+      },
+      api: { value: 'openai-completions', choices: ['openai-completions', 'anthropic-messages'] },
       models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] }, reasoningLevels: ['off', 'low', 'medium', 'high'], listable: true },
       retry: null,
     },
   })
   assert.equal(all().some(node => node.type === 'a' && node.props?.href === 'javascript:alert(1)'), false)
   assert.equal(button('Add provider').props.disabled, false)
+  selectMenu('Protocol').props.onChange('anthropic-messages')
+  render()
+  assert.equal(input('Endpoint').props.value, 'https://api.modelgo.ai')
+  selectMenu('Protocol').props.onChange('openai-completions')
+  render()
+  assert.equal(input('Endpoint').props.value, 'https://api.modelgo.ai/v1')
 })

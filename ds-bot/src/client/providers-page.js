@@ -395,6 +395,12 @@ function ProviderEditor({ kind, id, actions, roster }) {
     setNotice('')
     setDraftState((current) => {
       const next = { ...current, ...patch }
+      if (patch.api && patch.api !== current.api && detail?.baseURL?.byApi && Object.hasOwn(detail.baseURL.byApi, patch.api)) {
+        const knownUrls = Object.values(detail.baseURL.byApi)
+        if (current.baseURL.trim() === '' || knownUrls.includes(current.baseURL.trim())) {
+          next.baseURL = detail.baseURL.byApi[patch.api]
+        }
+      }
       if (patch.api === GEMINI && current.api !== GEMINI) next.models = toGemini(next.models)
       if (detail) {
         const { key: _key, ...kept } = next
@@ -422,7 +428,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
     if ((draft.models ?? []).length === 0) missing.push(t('At least one model'))
   } else if (isPresetNew) {
     if (draft.baseURL.trim() === '') missing.push(t('Endpoint'))
-    if ((draft.models ?? []).length === 0 && !typedKeyNow && !detail.key?.configured) {
+    if (!typedKeyNow && !detail.key?.configured) {
       missing.push(t('API key'))
     }
   }

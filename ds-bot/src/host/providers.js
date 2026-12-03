@@ -5,7 +5,7 @@
 
 import { serviceOf } from './services.js'
 import { CHATGPT_PROVIDER } from './chatgpt.js'
-import { builtinPresets, popularRankOf, presetOf, providerMeta } from './provider-presets.js'
+import { builtinPresets, isOfficialPresetRoute, popularRankOf, presetBaseURL, presetOf, providerMeta } from './provider-presets.js'
 import { PROTOCOLS, protocolsOf, reasoningLevelsOf, retryShapeOf, schemaDefault } from './provider-schema.js'
 export { PROTOCOLS } from './provider-schema.js'
 const PI_AI = 'llm-pi-ai'
@@ -428,7 +428,7 @@ export function install(rt) {
     const addableIds = new Set()
     for (const entry of ctx.llm.listConfigurableProviders()) {
       const profile = profileOf(entry, map)
-      const meta = providerMeta(entry.provider)
+      const meta = providerMeta(entry.provider, { declared: entry.declared === true, baseURL: profile?.baseURL })
       if (entry.settingsNs === PI_AI && profile === undefined) {
         if (entry.declared !== true) {
           addableIds.add(entry.provider)
@@ -469,7 +469,7 @@ export function install(rt) {
         key: ref === undefined ? null : { configured: info?.configured === true, writable: entry.provider !== CHATGPT_PROVIDER && info?.writable !== false },
         removable: entry.provider !== CHATGPT_PROVIDER && entry.settingsNs === PI_AI && profileOf(entry, map, 'user') !== undefined && profileOf(entry, map, 'base') === undefined,
         custom: entry.declared === true,
-        ...(presetOf(entry.provider) !== undefined ? { preset: true } : {}),
+        ...(isOfficialPresetRoute(entry.provider, { declared: entry.declared === true, baseURL: profile?.baseURL }) ? { preset: true } : {}),
         editable: fieldsOf(entry).length > 0,
         ...(meta.sponsored ? { sponsored: true } : {}),
         ...(entry.error ? { error: entry.error } : {}),
@@ -586,18 +586,21 @@ export function install(rt) {
     for (const field of Object.keys(extra)) {
       if (!allowed.includes(field)) throw invalid(`${preset.id} cannot set ${field} here`)
     }
+    if (key === undefined && !keyConfigured) {
+      throw invalid('Enter the API key')
+    }
     const rawName = extra.displayName !== undefined ? extra.displayName : body.name
     const displayName = rawName === undefined || rawName === null
       ? preset.name
       : (cleanField('displayName', rawName, { family: 'pi-ai', declared: true, protocols }) ?? preset.name)
-    const rawURL = extra.baseURL !== undefined ? extra.baseURL : body.baseURL
-    const baseURL = rawURL === undefined || rawURL === null || (typeof rawURL === 'string' && rawURL.trim() === '')
-      ? preset.baseURL
-      : checkEndpoint(rawURL)
     const rawApi = extra.api !== undefined ? extra.api : body.api
     const api = rawApi === undefined || rawApi === null || rawApi === ''
       ? preset.api
       : cleanField('api', rawApi, { family: 'pi-ai', declared: true, protocols })
+    const rawURL = extra.baseURL !== undefined ? extra.baseURL : body.baseURL
+    const baseURL = rawURL === undefined || rawURL === null || (typeof rawURL === 'string' && rawURL.trim() === '')
+      ? presetBaseURL(preset, api)
+      : checkEndpoint(rawURL)
     const rawModels = extra.models !== undefined ? extra.models : body.models
     if (rawModels !== undefined && rawModels !== null && !Array.isArray(rawModels)) {
       throw invalid('The model list must be a list')
@@ -617,9 +620,6 @@ export function install(rt) {
         }
       })
     } else {
-      if (key === undefined && !keyConfigured) {
-        throw invalid('Enter the API key')
-      }
       let discovered
       try {
         discovered = await ctx.llm.discoverModels(PI_AI, {
@@ -707,7 +707,7 @@ export function install(rt) {
         ? { baseURL: draftURL ?? profile?.baseURL ?? entry.defaultBaseURL, ...(draftApi ?? profile?.api ? { api: draftApi ?? profile.api } : {}), ...(typedKey !== undefined ? { apiKey: typedKey } : {}) }
         : preset !== undefined
           ? {
-              baseURL: draftURL ?? preset.baseURL,
+              baseURL: draftURL ?? presetBaseURL(preset, draftApi ?? preset.api),
               ...(protocols.includes(draftApi ?? preset.api) ? { api: draftApi ?? preset.api } : {}),
               ...(typedKey !== undefined ? { apiKey: typedKey } : {}),
             }
@@ -802,8 +802,8 @@ export function install(rt) {
       env: configured ? [] : [{ name: ref, configured: false }],
       fields: ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'],
       displayName: { value: preset.name, placeholder: preset.name },
-      baseURL: { value: preset.baseURL, placeholder: preset.baseURL, env: [] },
-      api: { value: preset.api, choices: protocolsOf(section) },
+      baseURL: { value: preset.baseURL, placeholder: preset.baseURL, env: [], ...(preset.baseURLs ? { byApi: preset.baseURLs } : {}) },
+      api: { value: preset.api, choices: preset.baseURLs ? protocolsOf(section).filter(item => Object.hasOwn(preset.baseURLs, item)) : protocolsOf(section) },
       models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true },
       retry: { ...retryShapeOf(section, ['providers', '_', 'retryPolicy']) ?? retryShapeOf(undefined, []), value: null, inherited: null },
     }
@@ -913,13 +913,16 @@ export function install(rt) {
         }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
     const reasoningLevels = family === 'pi-ai' && declared ? reasoningLevelsOf(section) : []
-    const meta = providerMeta(entry.provider)
+    const officialPreset = isOfficialPresetRoute(entry.provider, { declared, baseURL: profile?.baseURL })
+    const configuredPreset = officialPreset ? presetOf(entry.provider) : undefined
+    const meta = providerMeta(entry.provider, { declared, baseURL: profile?.baseURL })
     return {
       id: entry.provider,
       name: entry.displayName,
       family: family ?? null,
       declared,
       ...(isNew ? { isNew: true } : {}),
+      ...(officialPreset ? { preset: true } : {}),
       ...(meta.sponsored ? { sponsored: true } : {}),
       ...(meta.keyUrl ? { keyUrl: meta.keyUrl } : {}),
       ...(isChatGPT ? { auth: 'chatgpt' } : {}),
@@ -935,8 +938,16 @@ export function install(rt) {
         value: typeof user.baseURL === 'string' ? user.baseURL : '',
         placeholder: (typeof base.baseURL === 'string' && base.baseURL) || entry.defaultBaseURL || (family === 'deepseek' ? DEEPSEEK_ENDPOINT : ''),
         env: entry.baseURLEnv ?? [],
+        ...(configuredPreset?.baseURLs ? { byApi: configuredPreset.baseURLs } : {}),
       },
-      api: { value: api ?? '', choices: family === 'pi-ai' ? protocolsOf(map.get(PI_AI)) : [] },
+      api: {
+        value: api ?? '',
+        choices: family === 'pi-ai'
+          ? (configuredPreset?.baseURLs
+              ? protocolsOf(map.get(PI_AI)).filter(item => Object.hasOwn(configuredPreset.baseURLs, item) || item === api)
+              : protocolsOf(map.get(PI_AI)))
+          : [],
+      },
       models: {
         user: Array.isArray(user.models) ? user.models : null,
         overrides: user.modelOverrides && typeof user.modelOverrides === 'object' ? user.modelOverrides : null,

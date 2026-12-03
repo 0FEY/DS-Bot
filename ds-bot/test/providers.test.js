@@ -678,4 +678,32 @@ test('built-in ModelGo preset handles pre-configured env keys, catalog enrichmen
   conflict.rt.ctx.get('settings').mutate = async () => { throw Object.assign(new Error('conflict'), { code: 'SETTINGS_CONFLICT' }) }
   await assert.rejects(conflict.rt.addProvider({ provider: 'modelgo', key: 'mgk_c' }), err => err?.code === 'bot/stale')
   assert.equal('MODELGO_API_KEY' in conflict.store, false)
+
+  // Manual models cannot bypass the API key requirement on the ModelGo preset.
+  const keyless = dsh()
+  await assert.rejects(keyless.rt.addProvider({ provider: 'modelgo', key: '', config: { models: [{ id: 'claude-sonnet-4-5' }] } }), /Enter the API key/)
+  assert.equal(keyless.writes.length, 0)
+
+  // A pre-existing custom route named "modelgo" pointing elsewhere is not branded as Sponsored.
+  const other = dsh({
+    user: {
+      providers: {
+        modelgo: { displayName: 'Internal Gateway', api: 'openai-completions', baseURL: 'https://internal.example/v1', apiKeyEnv: 'MODELGO_API_KEY', models: [{ id: 'm1' }] },
+      },
+    },
+  })
+  const otherView = await other.rt.providersView()
+  const otherRow = row(otherView, 'modelgo')
+  assert.equal(otherRow?.sponsored, undefined)
+  assert.equal(otherRow?.preset, undefined)
+  const otherDetail = await other.rt.providerDetail('modelgo')
+  assert.equal(otherDetail.sponsored, undefined)
+  assert.equal(otherDetail.preset, undefined)
+  assert.equal(otherDetail.keyUrl, undefined)
+
+  // Switching to anthropic-messages on the ModelGo preset defaults to https://api.modelgo.ai.
+  const anth = dsh()
+  await anth.rt.addProvider({ provider: 'modelgo', key: 'mgk_anth', config: { api: 'anthropic-messages', models: [{ id: 'claude-sonnet-4-5' }] } })
+  assert.equal(anth.writes[0][1][0].value.baseURL, 'https://api.modelgo.ai')
+  assert.equal(anth.writes[0][1][0].value.compat, undefined)
 })

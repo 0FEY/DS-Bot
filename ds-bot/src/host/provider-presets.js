@@ -9,6 +9,12 @@ export const BUILTIN_PROVIDER_PRESETS = Object.freeze({
     name: 'ModelGo',
     api: 'openai-completions',
     baseURL: 'https://api.modelgo.ai/v1',
+    baseURLs: Object.freeze({
+      'openai-completions': 'https://api.modelgo.ai/v1',
+      'openai-responses': 'https://api.modelgo.ai/v1',
+      'anthropic-messages': 'https://api.modelgo.ai',
+    }),
+    officialHosts: Object.freeze(['api.modelgo.ai']),
     keyUrl: 'https://modelgo.ai/?utm_source=dsbot&utm_medium=sponsorship&utm_content=app&campaign_id=dsbot&ad_group_id=app',
     sponsored: true,
   }),
@@ -53,13 +59,44 @@ export function popularRankOf(provider) {
   return POPULAR_RANK.has(provider) ? POPULAR_RANK.get(provider) : undefined
 }
 
-export function providerMeta(provider) {
+export function presetBaseURL(preset, api) {
+  if (!preset) return undefined
+  if (typeof api === 'string' && preset.baseURLs && Object.hasOwn(preset.baseURLs, api)) {
+    return preset.baseURLs[api]
+  }
+  return preset.baseURL
+}
+
+export function isOfficialPresetEndpoint(preset, baseURL) {
+  if (!preset) return false
+  if (typeof baseURL !== 'string' || baseURL.trim() === '') return false
+  let parsed
+  try {
+    parsed = new URL(baseURL.trim())
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:') return false
+  const hosts = Array.isArray(preset.officialHosts) ? preset.officialHosts : []
+  return hosts.includes(parsed.hostname.toLowerCase())
+}
+
+export function isOfficialPresetRoute(provider, { declared = false, baseURL } = {}) {
   const preset = presetOf(provider)
-  const keyUrl = typeof provider === 'string' && Object.hasOwn(PROVIDER_KEY_URLS, provider) ? PROVIDER_KEY_URLS[provider] : undefined
+  if (!preset) return false
+  if (!declared) return true
+  return isOfficialPresetEndpoint(preset, baseURL)
+}
+
+export function providerMeta(provider, { declared = false, baseURL } = {}) {
+  const preset = presetOf(provider)
+  const officialPreset = preset ? isOfficialPresetRoute(provider, { declared, baseURL }) : false
+  const rawKeyUrl = typeof provider === 'string' && Object.hasOwn(PROVIDER_KEY_URLS, provider) ? PROVIDER_KEY_URLS[provider] : undefined
+  const keyUrl = preset && !officialPreset ? undefined : rawKeyUrl
   const popular = popularRankOf(provider)
   return {
     ...(keyUrl ? { keyUrl } : {}),
-    ...(preset?.sponsored ? { sponsored: true } : {}),
+    ...(officialPreset && preset.sponsored ? { sponsored: true } : {}),
     ...(popular !== undefined ? { popular } : {}),
   }
 }
