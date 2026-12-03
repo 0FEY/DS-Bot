@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -858,4 +858,282 @@ test('Issue #3035: local-agent route Bot confirms Web DM durability cleanly with
     text: promptBody,
   })
   assert.deepEqual(retry.body, { ok: true, value: true })
+})
+
+test('Issue #3035: mid-read live switch in observeSession never confirms Web DM durable before replacement flush completes (and fails closed if flush fails)', async (t) => {
+  const host1 = await createRealDshWebHost(t)
+  const state1 = await host1.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+
+  // Helper that triggers a real foreground part switch to a genuinely COLD replacement
+  // session (`live: false`), intercepts DSH `sessionPersistence.stat(replacementSid)` so
+  // `parts.js forward()` attaches the replacement and writes the forwarded message into
+  // live memory (unflushed!) mid-`readSessionEvidence()`, and holds/fails replacement flush.
+  const runMidReadLiveInterleaving = async ({ bodyText, failFlush }) => {
+    const oldSid = host1.rt.chatOf(chief.id)
+    let replacementSid
+    let switched = false
+
+    const origEnsure = host1.rt.ensureCapabilities.bind(host1.rt)
+    const origStat = host1.root.sessionPersistence.stat.bind(host1.root.sessionPersistence)
+    const origFlush = host1.root.sessions.flush.bind(host1.root.sessions)
+    const origReadEvidence = host1.rt.readSessionEvidence
+
+    const statEntered = Promise.withResolvers()
+    const releaseStat = Promise.withResolvers()
+    const forwardFlushHit = Promise.withResolvers()
+    const releaseFlush = Promise.withResolvers()
+    let statIntercepted = false
+    let inReadSessionEvidence = false
+    let replacementReady = false
+    let flushCallCount = 0
+    const observedEvidenceMeta = []
+
+    host1.rt.readSessionEvidence = async (sid, sig, opts) => {
+      const tracking = replacementReady && sid === replacementSid
+      if (tracking) inReadSessionEvidence = true
+      try {
+        const res = await origReadEvidence(sid, sig, opts)
+        if (tracking) observedEvidenceMeta.push({ status: res?.status, persisted: res?.persisted, source: res?.source })
+        return res
+      } finally {
+        if (tracking) inReadSessionEvidence = false
+      }
+    }
+
+    // Hold `ensureCapabilities(replacementSid)` inside `parts.js forward()` until
+    // `tryConfirmReplacements` has entered `sessionPersistence.stat(replacementSid)`
+    // while `replacementSid` is strictly cold (`live: false`).
+    host1.rt.ensureCapabilities = async (sid, ...rest) => {
+      if (replacementReady && sid === replacementSid) {
+        await statEntered.promise
+      }
+      await origEnsure(sid, ...rest)
+      if (!switched && sid === oldSid) {
+        switched = true
+        const moved = await host1.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+        replacementSid = moved.sessionId
+        assert.ok(replacementSid && replacementSid !== oldSid)
+        // Ensure the replacement session is persisted on disk yet strictly COLD (`live: false`)
+        // before `tryConfirmReplacements` reads it.
+        const replAgent = await host1.rt.resolveAgent(replacementSid)
+        await origFlush(replAgent.session)
+        await host1.rt.evictIdleSessions({ forceIds: [replacementSid], allowFollowed: true, idleUnloadMs: 0 })
+        assert.equal(host1.root.sessions.get(replacementSid), undefined, 'replacement must start cold (live: false)')
+        replacementReady = true
+      }
+    }
+
+    host1.root.sessionPersistence.stat = async (sid, opts) => {
+      if (replacementReady && sid === replacementSid && inReadSessionEvidence && !statIntercepted) {
+        statIntercepted = true
+        assert.equal(host1.root.sessions.get(replacementSid), undefined, 'replacement must still be cold when stat begins')
+        statEntered.resolve()
+        await releaseStat.promise
+      }
+      return origStat(sid, opts)
+    }
+
+    host1.root.sessions.flush = async (session) => {
+      if (replacementReady && session.id === replacementSid) {
+        flushCallCount += 1
+        if (flushCallCount === 1) {
+          // `parts.js forward()` has now attached `replacementSid` and enqueued the
+          // forwarded message into live RAM, BEFORE disk flush completes!
+          assert.ok(host1.root.sessions.get(replacementSid) !== undefined, 'replacement must now be live in memory')
+          forwardFlushHit.resolve()
+          releaseStat.resolve()
+        }
+        await releaseFlush.promise
+        if (failFlush) return false
+        return origFlush(session)
+      }
+      return origFlush(session)
+    }
+
+    let sendSettled = false
+    const sendPromise = host1.postBot('send', {
+      sessionId: chief.id,
+      text: bodyText,
+    }).finally(() => { sendSettled = true })
+
+    try {
+      await forwardFlushHit.promise
+      // Give `observeSession` (which switched to live!) and `tryConfirmReplacements` time
+      // to process the unflushed live events. `channel.js` MUST NOT return HTTP 200 yet!
+      await delay(120)
+      assert.equal(sendSettled, false, 'Web DM send must NOT ack HTTP 200 while replacement flush is still pending')
+      assert.ok(
+        observedEvidenceMeta.some(m => m.status === 'ok' && m.persisted === false && m.source === 'live'),
+        `expected readSessionEvidence to observe live-switched source, got ${JSON.stringify(observedEvidenceMeta)}`,
+      )
+
+      releaseFlush.resolve()
+      const res = await sendPromise
+      return { res, replacementSid, flushCallCount }
+    } finally {
+      statEntered.resolve()
+      releaseStat.resolve()
+      releaseFlush.resolve()
+      host1.rt.ensureCapabilities = origEnsure
+      host1.root.sessionPersistence.stat = origStat
+      host1.root.sessions.flush = origFlush
+      host1.rt.readSessionEvidence = origReadEvidence
+    }
+  }
+
+  // Case 1: flush is delayed mid-read, then succeeds -> HTTP 200 returns ONLY after flush completes,
+  // and crash-restart immediately recovers the message on disk.
+  const okBody = `MID-READ-LIVE-OK-${randomUUID()}`
+  const okRun = await runMidReadLiveInterleaving({ bodyText: okBody, failFlush: false })
+  assert.equal(okRun.res.status, 200)
+  assert.deepEqual(okRun.res.body, { ok: true, value: true })
+  assert.ok(okRun.flushCallCount >= 2, 'confirmSessionFlushed must explicitly verify flush on the live-switched replacement')
+
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const persisted = await host2.rt.readSessionEvidence(okRun.replacementSid, undefined, { preferPersisted: true })
+  assert.equal(persisted.status, 'ok')
+  assert.equal(persisted.persisted, true)
+  assert.ok(
+    persisted.events.some(
+      ev => (ev?.type === 'user/message' && textOf(ev.data) === okBody)
+        || (ev?.type === 'agent/inbox/spliced'
+          && Array.isArray(ev.data?.inserted)
+          && ev.data.inserted.some(msg => textOf(msg) === okBody)),
+    ),
+    'confirmed replacement message must be durably on disk after crash-restart',
+  )
+
+  // Wait for the replacement turn to finish cleanly before Case 2.
+  const { agent: repl1 } = await host1.root.sessionController.resolveAgent(okRun.replacementSid)
+  await settle(() => repl1.status === 'idle', 5000, 'replacement turn 1 did not settle')
+
+  // Case 2: same mid-read live switch, but replacement flush FAILS -> must fail closed with
+  // bot/unavailable (never HTTP 200!), and retrying once flush recovers succeeds without duplicating.
+  const failBody = `MID-READ-LIVE-FAIL-${randomUUID()}`
+  const failRun = await runMidReadLiveInterleaving({ bodyText: failBody, failFlush: true })
+  assert.equal(failRun.res.status, 200)
+  assert.equal(failRun.res.body.ok, false, 'failed replacement flush after mid-read live switch must fail closed')
+  assert.equal(failRun.res.body.error.code, 'bot/unavailable')
+  const retryReqId = failRun.res.body.error.details.requestId
+  assert.ok(typeof retryReqId === 'string' && retryReqId.length > 0)
+
+  const retryRes = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId: retryReqId,
+    text: failBody,
+  })
+  assert.deepEqual(retryRes.body, { ok: true, value: true })
+  const eventsAfterRetry = await readAllHistoryEvents(host1, failRun.replacementSid)
+  assert.equal(
+    eventsAfterRetry.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === failBody).length,
+    1,
+    'retry after flush recovery must deliver the message exactly once',
+  )
+})
+
+test('Issue #3035: findAdmittedForSend cold path never marks a mid-read live-switched unflushed event as durable', async (t) => {
+  const host = await createRealDshWebHost(t, { holdStreamFor: 'HOLD-FIND-ADMITTED-' })
+  const state = await host.postBot('state', {})
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  assert.ok(chief)
+  const coldSid = chief.sessionId
+
+  // Materialize `coldSid` on disk, then unload it via the real session pool so it starts strictly cold (`live: false`).
+  const initAgent = await host.rt.resolveAgent(coldSid)
+  await host.root.sessions.flush(initAgent.session)
+  await host.rt.evictIdleSessions({ forceIds: [coldSid], allowFollowed: true, idleUnloadMs: 0 })
+  assert.equal(host.root.sessions.get(coldSid), undefined)
+
+  const reqId = `cold-mid-read-req-${randomUUID()}`
+  const msgBody = `HOLD-FIND-ADMITTED-${randomUUID()}`
+
+  const origStat = host.root.sessionPersistence.stat.bind(host.root.sessionPersistence)
+  const origFlush = host.root.sessions.flush.bind(host.root.sessions)
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  let promptCalls = 0
+  let failFlush = true
+  let injectedDuringStat = false
+
+  host.root.sessionController.prompt = async (req, sig) => {
+    promptCalls += 1
+    return origPrompt(req, sig)
+  }
+  host.root.sessions.flush = async (session) => {
+    if (failFlush && session.id === coldSid) return false
+    return origFlush(session)
+  }
+  host.root.sessionPersistence.stat = async (sid, opts) => {
+    const res = await origStat(sid, opts)
+    if (sid === coldSid && !injectedDuringStat) {
+      injectedDuringStat = true
+      // Mid-`readSessionEvidence()`, attach `coldSid` and write `reqId` into live RAM
+      // WITHOUT flushing to disk (flush is failing!). DSH `observeSession` will see
+      // `attachedDuringStat` and return `{ source: 'live', events: [..., msg] }`.
+      const { agent } = await host.root.sessionController.resolveAgent(coldSid)
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: msgBody }],
+        source: { kind: 'user', rpcId: reqId },
+      }))
+    }
+    return res
+  }
+
+  try {
+    // 1) Direct `findAdmittedForSend` must report admitted=true (preventing duplicate prompt)
+    //    AND durable=false (refusing to treat the live-switched snapshot as persisted disk).
+    const admitted = await host.rt.findAdmittedForSend({
+      ref: chief.id,
+      sessionId: coldSid,
+      requestId: reqId,
+      callerSupplied: true,
+    })
+    assert.equal(injectedDuringStat, true)
+    assert.equal(admitted.admitted, true)
+    assert.equal(admitted.sessionId, coldSid)
+    assert.equal(admitted.durable, false, 'mid-read live-switched evidence must NEVER be marked durable=true')
+
+    // 2) Sending via Web DM with that requestId while flush fails must NOT re-prompt DSH
+    //    and MUST fail closed with bot/unavailable (never HTTP 200).
+    const failRes = await host.postBot('send', {
+      sessionId: chief.id,
+      requestId: reqId,
+      text: msgBody,
+    })
+    assert.equal(promptCalls, 0, 'already-admitted requestId must not trigger a duplicate DSH prompt')
+    assert.equal(failRes.body.ok, false)
+    assert.equal(failRes.body.error.code, 'bot/unavailable')
+    assert.equal(failRes.body.error.details.requestId, reqId)
+
+    // 3) Once flush recovers, retrying confirms durability and survives immediate crash-restart.
+    failFlush = false
+    const okRes = await host.postBot('send', {
+      sessionId: chief.id,
+      requestId: reqId,
+      text: msgBody,
+    })
+    assert.equal(promptCalls, 0)
+    assert.deepEqual(okRes.body, { ok: true, value: true })
+  } finally {
+    host.root.sessionPersistence.stat = origStat
+    host.root.sessions.flush = origFlush
+    host.root.sessionController.prompt = origPrompt
+  }
+
+  const crashDir = host.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const disk = await host2.rt.readSessionEvidence(coldSid, undefined, { preferPersisted: true })
+  assert.equal(disk.status, 'ok')
+  assert.equal(disk.persisted, true)
+  assert.ok(
+    disk.events.some(
+      ev => (ev?.type === 'user/message' && ev.data?.source?.rpcId === reqId)
+        || (ev?.type === 'agent/inbox/spliced'
+          && Array.isArray(ev.data?.inserted)
+          && ev.data.inserted.some(msg => msg?.source?.rpcId === reqId)),
+    ),
+    'confirmed message must survive immediate crash-restart on disk',
+  )
 })

@@ -3516,59 +3516,100 @@ export function install(rt) {
     workSettledListeners.clear()
   }, 'ds-bot: dsh adapter')
 
-  // Shared durable session evidence reader used by `bot-tasks.js` and `resume.js`.
-  // Works on official DSH `0.2.2-rc.5` (`sessionQuery.inspectSession` / `readSession`,
-  // `sessionController.page`), live loaded sessions, and test `inspect` hooks,
-  // distinguishing missing sessions from I/O failures so recovery fails closed on errors.
-  async function readSessionEvidence(sessionId, signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)) {
-    if (typeof sessionId !== 'string' || sessionId === '') return { status: 'not_found', events: [] }
+  // Shared durable session evidence reader used by `bot-tasks.js` and `channel.js`.
+  // Works on official DSH (`sessionQuery.observeSession` / `inspectSession` / `readSession`,
+  // `sessionPersistence.open`, `sessionController.inspect` / `page`), live loaded sessions,
+  // distinguishing missing sessions from I/O failures so recovery fails closed on errors,
+  // and reporting `persisted: true` ONLY when events are proven to come from persisted
+  // storage (never from a live-preferred switch or unflushed in-memory Session).
+  async function readSessionEvidence(sessionId, signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS), options = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      return { status: 'not_found', events: [], persisted: true, source: 'persisted' }
+    }
+    const preferPersisted = options?.preferPersisted === true
     const agentsSvc = serviceOf(ctx, 'agents')
     const sessionsSvc = serviceOf(ctx, 'sessions')
-    const liveSession = (typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId)?.session : undefined)
+    const getLiveSession = () => (
+      (typeof agentsSvc?.get === 'function' ? agentsSvc.get(sessionId)?.session : undefined)
       ?? (typeof sessionsSvc?.get === 'function' ? sessionsSvc.get(sessionId) : undefined)
+    )
+    const liveSession = preferPersisted ? undefined : getLiveSession()
     const liveEvents = typeof liveSession?.snapshotEvents === 'function' ? liveSession.snapshotEvents() : undefined
 
     const preferLiveIfNewer = (result) => {
-      if (Array.isArray(liveEvents) && liveEvents.length > 0) {
-        if (result.status === 'not_found') return { status: 'ok', events: liveEvents }
+      if (!preferPersisted && Array.isArray(liveEvents) && liveEvents.length > 0) {
+        if (result.status === 'not_found') return { status: 'ok', events: liveEvents, persisted: false, source: 'live' }
         if (result.status === 'ok' && liveEvents.length > result.events.length) {
-          return { status: 'ok', events: liveEvents }
+          return { status: 'ok', events: liveEvents, persisted: false, source: 'live' }
         }
       }
       return result
     }
 
     const query = serviceOf(ctx, 'sessionQuery')
-    if (typeof query?.inspectSession === 'function') {
-      try {
-        const events = await query.inspectSession(sessionId, session => session?.snapshotEvents?.() ?? [], signal)
-        return preferLiveIfNewer({ status: 'ok', events: Array.isArray(events) ? events : [] })
-      } catch (error) {
-        if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
-        return { status: 'error', error }
-      }
-    }
-    // Prefer point observation (`observeSession`) over `readSession`: DSH's `readSession`
-    // runs a full persistence corpus `list()` preflight before reading one Session.
+    // Prefer point observation (`observeSession`) over `inspectSession` and `readSession`:
+    // `observeSession` avoids `readSession`'s full-corpus `list()` preflight AND exposes
+    // `obs.source` ('prepared' vs 'live') so durability callers never mistake a mid-read
+    // live-preferred switch for persisted disk evidence.
     if (typeof query?.observeSession === 'function') {
       let obs
       try {
         obs = await query.observeSession(sessionId, { projectionMode: 'none', signal })
         const events = Array.isArray(obs?.events) ? [...obs.events] : []
-        return preferLiveIfNewer({ status: 'ok', events })
+        const isPrepared = obs?.source === 'prepared'
+        const source = isPrepared ? 'persisted' : (obs?.source === 'live' ? 'live' : 'unknown')
+        return preferLiveIfNewer({ status: 'ok', events, persisted: isPrepared, source })
       } catch (error) {
-        if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
+        if (isMissingSessionError(error) || isNotFoundSessionError(error)) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: true, source: 'persisted' })
+        }
         return { status: 'error', error }
       } finally {
         try { obs?.[Symbol.dispose]?.() } catch {}
       }
     }
+    const persistence = serviceOf(ctx, 'sessionPersistence')
+    if (typeof persistence?.open === 'function' && getLiveSession() === undefined) {
+      let handle
+      try {
+        handle = await persistence.open(sessionId, 'read', signal ? { signal } : undefined)
+        const read = await handle.read(0, undefined, signal ? { signal } : undefined)
+        const events = Array.isArray(read?.events) ? [...read.events] : []
+        const stayedCold = getLiveSession() === undefined
+        return preferLiveIfNewer({
+          status: 'ok',
+          events,
+          persisted: stayedCold,
+          source: stayedCold ? 'persisted' : 'unknown',
+        })
+      } catch (error) {
+        if (error?.name === 'SessionPersistenceNotFoundError' || isMissingSessionError(error) || isNotFoundSessionError(error)) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: true, source: 'persisted' })
+        }
+        return { status: 'error', error }
+      } finally {
+        try { await handle?.close?.() } catch {}
+      }
+    }
+    if (typeof query?.inspectSession === 'function') {
+      try {
+        const events = await query.inspectSession(sessionId, session => session?.snapshotEvents?.() ?? [], signal)
+        return preferLiveIfNewer({ status: 'ok', events: Array.isArray(events) ? events : [], persisted: false, source: 'unknown' })
+      } catch (error) {
+        if (isMissingSessionError(error) || isNotFoundSessionError(error)) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: false, source: 'unknown' })
+        }
+        return { status: 'error', error }
+      }
+    }
     if (typeof query?.readSession === 'function') {
       try {
         const seen = await query.readSession(sessionId)
-        return preferLiveIfNewer({ status: 'ok', events: Array.isArray(seen?.events) ? seen.events : [] })
+        return preferLiveIfNewer({ status: 'ok', events: Array.isArray(seen?.events) ? seen.events : [], persisted: false, source: 'unknown' })
       } catch (error) {
-        if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
+        if (isMissingSessionError(error) || isNotFoundSessionError(error)) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: false, source: 'unknown' })
+        }
         return { status: 'error', error }
       }
     }
@@ -3576,9 +3617,11 @@ export function install(rt) {
     if (typeof controller?.inspect === 'function') {
       try {
         const seen = await controller.inspect(sessionId, signal)
-        return preferLiveIfNewer({ status: 'ok', events: Array.isArray(seen?.events) ? seen.events : [] })
+        return preferLiveIfNewer({ status: 'ok', events: Array.isArray(seen?.events) ? seen.events : [], persisted: false, source: 'unknown' })
       } catch (error) {
-        if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
+        if (isMissingSessionError(error) || isNotFoundSessionError(error)) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: false, source: 'unknown' })
+        }
         return { status: 'error', error }
       }
     }
@@ -3590,15 +3633,19 @@ export function install(rt) {
           collected.push(event)
         }
         collected.reverse()
-        if (collected.length === 0 && read.complete) return preferLiveIfNewer({ status: 'not_found', events: [] })
-        return preferLiveIfNewer({ status: 'ok', events: collected })
+        if (collected.length === 0 && read.complete) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: false, source: 'unknown' })
+        }
+        return preferLiveIfNewer({ status: 'ok', events: collected, persisted: false, source: 'unknown' })
       } catch (error) {
-        if (isMissingSessionError(error) || isNotFoundSessionError(error)) return preferLiveIfNewer({ status: 'not_found', events: [] })
+        if (isMissingSessionError(error) || isNotFoundSessionError(error)) {
+          return preferLiveIfNewer({ status: 'not_found', events: [], persisted: false, source: 'unknown' })
+        }
         return { status: 'error', error }
       }
     }
-    if (Array.isArray(liveEvents)) {
-      return { status: 'ok', events: liveEvents }
+    if (!preferPersisted && Array.isArray(liveEvents)) {
+      return { status: 'ok', events: liveEvents, persisted: false, source: 'live' }
     }
     return { status: 'unavailable' }
   }

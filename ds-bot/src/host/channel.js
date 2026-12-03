@@ -2199,6 +2199,44 @@ export function install(rt) {
       return false
     }
 
+    const confirmPersistedCold = async (sid) => {
+      if (typeof rt.readSessionEvidence !== 'function') return false
+      try {
+        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+        if (read?.status === 'ok' && read.persisted === true) {
+          const disk = eventsHaveRequestState(read.events, confirmedRequestId)
+          if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
+            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true })
+            return true
+          }
+          return false
+        }
+        if (read?.status !== 'ok' && read?.status !== 'not_found') return false
+        // Either `readSessionEvidence` switched to live (or an unverified reader) while
+        // awaiting persistence I/O, or the session attached right as `stat` saw not_found.
+        // Never treat an unverified/live read as disk evidence: prove durability via
+        // `confirmLiveCandidate(sid)` if live, or do one persisted re-check if it
+        // already detached cleanly.
+        const after = sessionRequestState(sid, confirmedRequestId)
+        if (after.live) {
+          return await confirmLiveCandidate(sid)
+        }
+        if (read?.status === 'ok') {
+          const recheck = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+          if (recheck?.status === 'ok' && recheck.persisted === true) {
+            const disk = eventsHaveRequestState(recheck.events, confirmedRequestId)
+            if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
+              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true })
+              return true
+            }
+          }
+        }
+        return false
+      } catch {
+        return false
+      }
+    }
+
     // 1. Primary path: confirm the exact session that accepted the prompt, unless it is
     // already a superseded past part without a logged user/message (whose pre-step will
     // forward the prompt onto its replacement part).
@@ -2217,6 +2255,9 @@ export function install(rt) {
             return { durable: true, requestId: confirmedRequestId }
           }
         }
+      }
+      if (!sessionRequestState(deliveredSid, confirmedRequestId).live && await confirmPersistedCold(deliveredSid)) {
+        return { durable: true, requestId: confirmedRequestId }
       }
     }
 
@@ -2241,17 +2282,12 @@ export function install(rt) {
             }
             continue
           }
-          if (typeof rt.readSessionEvidence === 'function') {
-            try {
-              const read = await rt.readSessionEvidence(candidateSid, AbortSignal.timeout(5000))
-              if (read?.status === 'ok') {
-                const disk = eventsHaveRequestState(read.events, confirmedRequestId)
-                if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(candidateSid))) {
-                  rt.noteAdmittedRpc?.(candidateSid, confirmedRequestId, { durable: true })
-                  return true
-                }
-              }
-            } catch {}
+          const wasSuperseded = isSupersededPart(candidateSid)
+          if (await confirmPersistedCold(candidateSid)) return true
+          if ((!wasSuperseded && isSupersededPart(candidateSid))
+            || rt.isSwitchingPart?.(candidateSid) === true
+            || (sessionRequestState(candidateSid, confirmedRequestId).live && isSupersededPart(candidateSid))) {
+            sawHandoffProgress = true
           }
         }
         if (!sawHandoffProgress) break
