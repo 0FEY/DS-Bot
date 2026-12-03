@@ -4002,14 +4002,14 @@ export function openCoordinationDb({
         const childWorkId = legacyWorkToWorkId.get(id)
         const calleeBotId = lw.to ?? lw.from
         if (!childWorkId || !lw.from || !calleeBotId) continue
-        if (!lw.parent && typeof lw.fromPart === 'string' && lw.fromPart !== ''
-          && !sessionToWorkId.has(lw.fromPart)
+        const resolvedParentWorkId = lw.parent ? legacyWorkToWorkId.get(lw.parent) : undefined
+        if (!resolvedParentWorkId && typeof lw.fromPart === 'string' && lw.fromPart !== ''
           && terminalTaskSessions.has(lw.fromPart)) {
           skipped.calls += 1
           retireLegacyMigratedCall(id, childWorkId)
           continue
         }
-        const parentWorkId = (lw.parent && legacyWorkToWorkId.get(lw.parent))
+        const parentWorkId = resolvedParentWorkId
           ?? (lw.fromPart && sessionToWorkId.get(lw.fromPart))
           ?? ensureForegroundWork({ botId: lw.from }).work.workId
         const parent = stmt.getWork.get(parentWorkId)

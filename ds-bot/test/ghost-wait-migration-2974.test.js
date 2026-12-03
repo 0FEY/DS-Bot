@@ -543,5 +543,65 @@ describe('#2974 ghost waits and legacy migration terminal-work safety', () => {
     assert.equal(reDb.getWork(reFgMain.workId)?.status, 'idle')
     assert.equal(reDb.listWaits({ status: 'open', limit: 20 }).length, 0)
     assert.equal(reDb.peekReady({ limit: 20 }).length, 0)
+
+    // R4 P1: also heal pre-migrated need_input handoffs when (a) retired sessionId equals bot.id
+    // or (b) legacy work carries an unresolvable `parent` id alongside a retired `fromPart`.
+    for (const [caseId, legacyWork, retiredIds] of [
+      [
+        'retired-equals-bot-id',
+        { id: 'retired-equals-bot-id', from: 'main', to: 'worker', fromPart: 'main', state: 'need_input', question: 'Q1?', goal: 'G1' },
+        ['main'],
+      ],
+      [
+        'unresolvable-parent',
+        { id: 'unresolvable-parent', from: 'main', to: 'worker', parent: 'gone-parent-id', fromPart: 'sess-retired-gone', state: 'need_input', question: 'Q2?', goal: 'G2' },
+        ['sess-retired-gone'],
+      ],
+    ]) {
+      reDb.createWork({
+        workId: `handoff:${caseId}`,
+        botId: 'worker',
+        kind: 'task',
+        logicalAddress: `task:handoff:${caseId}`,
+        sessionId: 'sess-worker',
+        status: 'waiting',
+        title: legacyWork.goal,
+        meta: { migratedFrom: 'state.works', legacyWorkId: caseId, legacyState: 'need_input' },
+      })
+      reDb.createCall({
+        callId: `call:${caseId}`,
+        parentWorkId: reFgMain.workId,
+        childWorkId: `handoff:${caseId}`,
+        callerBotId: 'main',
+        calleeBotId: 'worker',
+        returnAddress: 'foreground:main',
+        waitId: `wt_legacy_call_${caseId}`,
+        meta: { migratedFrom: 'state.works' },
+      })
+      reDb.addWait({
+        waitId: `wt_legacy_ask_${caseId}`,
+        workId: `handoff:${caseId}`,
+        kind: 'ask',
+        targetId: `legacy_ask:${caseId}`,
+        targetWorkId: reFgMain.workId,
+        meta: { question: legacyWork.question, migratedFrom: 'state.works' },
+      })
+      reDb.parkWaiting(reFgMain.workId)
+
+      reDb.importLegacyState({
+        state: {
+          bots: {
+            main: { id: 'main', name: 'Chief', sessionId: 'sess-main', retiredTaskSessions: retiredIds },
+            worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+          },
+          works: { [caseId]: legacyWork },
+        },
+      })
+      reDb.sweepStarvedWaitingWorks({ reason: `boot_${caseId}` })
+      assert.equal(reDb.getWork(`handoff:${caseId}`)?.status, 'stopped', `${caseId}: handoff must be stopped`)
+      assert.equal(reDb.getCall(`call:${caseId}`)?.status, 'stopped', `${caseId}: call must be stopped`)
+      assert.equal(reDb.getWork(reFgMain.workId)?.status, 'idle', `${caseId}: fg:main must return to idle`)
+      assert.equal(reDb.listWaits({ status: 'open', limit: 20 }).length, 0, `${caseId}: no open waits`)
+    }
   })
 })
