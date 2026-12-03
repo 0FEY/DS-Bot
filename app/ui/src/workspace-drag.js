@@ -10,11 +10,17 @@ function clearActiveDrag() {
   activeDrag = null
 }
 
+function clearOnIdlePointer(event) {
+  if (event && event.buttons === 0) activeDrag = null
+}
+
 function ensureCleanupListeners() {
   if (listenersInstalled || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
   listenersInstalled = true
   window.addEventListener('dragend', clearActiveDrag, true)
   window.addEventListener('pointerup', clearActiveDrag, true)
+  window.addEventListener('blur', clearActiveDrag, true)
+  window.addEventListener('mousemove', clearOnIdlePointer, true)
 }
 
 export function setActiveWorkspaceDrag(entry) {
@@ -45,4 +51,20 @@ export function consumeActiveWorkspaceDrag() {
   const current = peekActiveWorkspaceDrag()
   activeDrag = null
   return current
+}
+
+// Verify that a MIME-less OS file drop actually corresponds to the cached native workspace
+// drag (matching kind and basename) so a stale drag that ended outside Electron never hijacks
+// a subsequent unrelated file attachment dropped from Finder/Explorer.
+export function matchesWorkspaceDragDrop(drag, droppedFiles = [], skippedDirs = 0) {
+  if (!drag || typeof drag.path !== 'string' || drag.path === '') return false
+  const list = Array.isArray(droppedFiles) ? droppedFiles : []
+  const base = drag.path.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || ''
+  if (!base) return false
+  if (drag.kind === 'dir') {
+    if (list.length === 0 && skippedDirs === 1) return true
+    return list.length === 1 && skippedDirs === 0 && String(list[0]?.name ?? '').toLowerCase() === base.toLowerCase()
+  }
+  if (skippedDirs > 0 || list.length !== 1) return false
+  return String(list[0]?.name ?? '').toLowerCase() === base.toLowerCase()
 }

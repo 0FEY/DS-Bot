@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { HTML_INTERACTIVE_CSP, prepareInteractiveHtmlPreview } from '../ui/src/html-preview.js'
-import { consumeActiveWorkspaceDrag, peekActiveWorkspaceDrag, setActiveWorkspaceDrag } from '../ui/src/workspace-drag.js'
+import { consumeActiveWorkspaceDrag, matchesWorkspaceDragDrop, peekActiveWorkspaceDrag, setActiveWorkspaceDrag } from '../ui/src/workspace-drag.js'
 
 // Lightweight DOM stub verifying sanitizeInteractiveDocument's exact DOM operations
 // (no external DOM library required in app/node_modules).
@@ -107,13 +107,19 @@ test('prepareInteractiveHtmlPreview uses DOMParser, removes base/CSP/refresh met
   }
 })
 
-test('workspace-drag tracks and consumes in-window drag payloads for Electron startDrag handoff', () => {
+test('workspace-drag tracks and consumes in-window drag payloads and rejects unrelated external OS drops', () => {
   setActiveWorkspaceDrag({ sessionId: 's1', path: 'docs/README.md', root: '/repo', kind: 'file' })
   assert.deepEqual(peekActiveWorkspaceDrag()?.path, 'docs/README.md')
   const consumed = consumeActiveWorkspaceDrag()
   assert.equal(consumed?.path, 'docs/README.md')
   assert.equal(consumed?.kind, 'file')
   assert.equal(peekActiveWorkspaceDrag(), null)
+  // Matching native Electron drop (same basename) substitutes workspace mention
+  assert.equal(matchesWorkspaceDragDrop(consumed, [{ name: 'README.md' }], 0), true)
+  // Unrelated external OS file drop after native drag ended outside Electron must NOT be hijacked
+  assert.equal(matchesWorkspaceDragDrop(consumed, [{ name: 'photo.png' }], 0), false)
+  assert.equal(matchesWorkspaceDragDrop(consumed, [{ name: 'README.md' }, { name: 'extra.txt' }], 0), false)
+  assert.equal(matchesWorkspaceDragDrop(consumed, [], 0), false)
 })
 
 test('FilePreview never opens local HTML via same-origin text/html blob URL', () => {

@@ -20,7 +20,7 @@ import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
 import { createClassicSessionData } from './classic-session-data.js'
 import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
-import { consumeActiveWorkspaceDrag, peekActiveWorkspaceDrag } from './workspace-drag.js'
+import { consumeActiveWorkspaceDrag, matchesWorkspaceDragDrop, peekActiveWorkspaceDrag } from './workspace-drag.js'
 
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
@@ -593,11 +593,25 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       ? event.dataTransfer.getData(WORKSPACE_FILE_MIME)
       : ''
     const internalWsDrag = consumeActiveWorkspaceDrag()
-    const wsPayload = wsRaw
-      ? parseWorkspaceFilePayload(wsRaw)
-      : (internalWsDrag ? { path: internalWsDrag.path, kind: internalWsDrag.kind === 'dir' ? 'directory' : 'file' } : null)
-    if (wsPayload) {
+    if (wsRaw) {
       event.preventDefault()
+      const wsPayload = parseWorkspaceFilePayload(wsRaw)
+      if (wsPayload) {
+        const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
+        if (mention && typeof insertTextRef.current === 'function') {
+          insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+        } else if (typeof actions.mentionWorkspaceFile === 'function') {
+          actions.mentionWorkspaceFile(activeSessionId, wsPayload.path)
+        } else if (mention) {
+          feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: wsPayload.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
+        }
+      }
+      return
+    }
+    const { files, skippedDirs } = extractDroppedFiles(event.dataTransfer)
+    if (matchesWorkspaceDragDrop(internalWsDrag, files, skippedDirs)) {
+      event.preventDefault()
+      const wsPayload = { path: internalWsDrag.path, kind: internalWsDrag.kind === 'dir' ? 'directory' : 'file' }
       const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
       if (mention && typeof insertTextRef.current === 'function') {
         insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
@@ -608,7 +622,6 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       }
       return
     }
-    const { files, skippedDirs } = extractDroppedFiles(event.dataTransfer)
     if (files.length === 0 && skippedDirs === 0) return
     event.preventDefault()
     addFilesRef.current?.(files, skippedDirs > 0 ? { skippedDirs } : null)
