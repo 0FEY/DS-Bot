@@ -837,39 +837,43 @@ export function install(rt) {
   async function selectOnAgent(sessionId, route) {
     const service = llm()
     if (typeof service?.resolveCallConfig !== 'function') return undefined
-    const agent = typeof rt.resolveAgent === 'function'
-      ? await rt.resolveAgent(sessionId)
-      : ctx.agents?.get?.(sessionId)
-    if (typeof agent?.model?.select !== 'function') return undefined
-    if (!service.listProviders().some(entry => entry.id === route.provider)) {
-      throw Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+    const run = async () => {
+      const agent = typeof rt.resolveAgent === 'function'
+        ? await rt.resolveAgent(sessionId)
+        : serviceOf(ctx, 'agents')?.get?.(sessionId)
+      if (typeof agent?.model?.select !== 'function') return undefined
+      if (!service.listProviders().some(entry => entry.id === route.provider)) {
+        throw Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      let models
+      try {
+        models = await service.listModels(route.provider)
+      } catch (error) {
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      if (!Array.isArray(models) || !models.some(entry => entry.id === route.model)) {
+        throw Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      const selected = {
+        provider: route.provider,
+        model: route.model,
+        ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+      }
+      try {
+        await service.resolveCallConfig(selected)
+      } catch (error) {
+        if (typeof error?.code === 'string' && error.code.startsWith('session/')) throw error
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      if (llm() === undefined || readOnly()) return { selected: { ...selected } }
+      agent.model.select(selected)
+      const sessions = serviceOf(ctx, 'sessions')
+      if (agent.session !== undefined && typeof sessions?.flush === 'function') {
+        await sessions.flush(agent.session)
+      }
+      return { selected: { ...selected } }
     }
-    let models
-    try {
-      models = await service.listModels(route.provider)
-    } catch (error) {
-      throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
-    }
-    if (!Array.isArray(models) || !models.some(entry => entry.id === route.model)) {
-      throw Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
-    }
-    const selected = {
-      provider: route.provider,
-      model: route.model,
-      ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-    }
-    try {
-      await service.resolveCallConfig(selected)
-    } catch (error) {
-      if (error?.code !== undefined) throw error
-      throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
-    }
-    if (llm() === undefined || readOnly()) return { selected: { ...selected } }
-    agent.model.select(selected)
-    if (agent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
-      await ctx.sessions.flush(agent.session)
-    }
-    return { selected: { ...selected } }
+    return typeof rt.withSessionLease === 'function' ? rt.withSessionLease(sessionId, run) : run()
   }
 
   function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false, modelScope } = {}) {
@@ -918,10 +922,11 @@ export function install(rt) {
       }
       // DSH validates the model and level again inside selectModel / selectOnAgent.
       const result = await withSessionModelScope(provider, model, modelScope, select)
+      if (llm() === undefined || readOnly()) return result
       const saved = result?.selected ?? route
       state.sessionModelSelections ??= {}
       state.sessionModelSelections[sessionId] = { requested: { ...route }, resolved: { ...saved } }
-      if (!direct && llm() !== undefined && before?.provider && before?.model && !sameSelection(before, saved)) {
+      if (!direct && before?.provider && before?.model && !sameSelection(before, saved)) {
         await defaults.saveSelection(before).catch(error => rt.warn('ds-bot: the default model was not restored: %s', error))
       }
       await rt.save().catch(error => rt.warn?.('ds-bot: the model selection of %s was not saved: %s', sessionId, error))

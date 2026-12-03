@@ -123,6 +123,9 @@ test('selecting a Bot model via agent.model.select never calls sessionController
   const appended = []
   const flushed = []
   const resolvedConfigs = []
+  const leases = []
+  let activeLeases = 0
+  let isReadOnly = false
   let currentDefault = { provider: 'ollama', model: 'kimi-k3' }
   const defaults = {
     currentSelection: () => (currentDefault ? { ...currentDefault } : undefined),
@@ -130,7 +133,10 @@ test('selecting a Bot model via agent.model.select never calls sessionController
   }
   const session = {
     id: 'bot-s1',
-    append: (type, data) => appended.push({ type, data }),
+    append: (type, data) => {
+      assert.equal(activeLeases > 0, true, 'session lease must be held while writing model/selection')
+      appended.push({ type, data })
+    },
   }
   const agent = {
     id: 'bot-s1',
@@ -145,12 +151,18 @@ test('selecting a Bot model via agent.model.select never calls sessionController
       listModels: async id => (id === 'deepseek' ? [{ id: 'deepseek-v4-pro' }] : [{ id: 'kimi-k3' }]),
       resolveCallConfig: async (selection) => {
         resolvedConfigs.push(selection)
-        if (selection.reasoningEffort === 'invalid') throw new Error('unsupported reasoning effort')
+        if (selection.reasoningEffort === 'invalid') {
+          throw Object.assign(new Error('unsupported reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+        }
+        if (selection.reasoningEffort === 'flip-readonly') isReadOnly = true
         return selection
       },
     },
     sessions: {
-      flush: async (s) => { flushed.push(s.id) },
+      flush: async (s) => {
+        assert.equal(activeLeases > 0, true, 'session lease must be held through flush')
+        flushed.push(s.id)
+      },
     },
     get: name => (name === 'agentDefaultModel' ? defaults : undefined),
     sessionController: {
@@ -163,6 +175,12 @@ test('selecting a Bot model via agent.model.select never calls sessionController
   const rt = {
     ctx,
     state: { bots: {} },
+    readOnly: () => (isReadOnly ? 'read-only' : undefined),
+    withSessionLease: async (id, fn) => {
+      leases.push(id)
+      activeLeases += 1
+      try { return await fn() } finally { activeLeases -= 1 }
+    },
     resolveAgent: async id => (id === 'bot-s1' ? agent : undefined),
     save: async () => {},
     warn() {},
@@ -174,6 +192,8 @@ test('selecting a Bot model via agent.model.select never calls sessionController
   assert.deepEqual(res, { selected: { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'high' } })
   assert.deepEqual(appended, [{ type: 'model/selection', data: { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'high' } }])
   assert.deepEqual(flushed, ['bot-s1'])
+  assert.deepEqual(leases, ['bot-s1'])
+  assert.equal(activeLeases, 0)
   assert.deepEqual(controllerCalls, [])
   assert.deepEqual(defaultWrites, [])
   assert.deepEqual(currentDefault, { provider: 'ollama', model: 'kimi-k3' })
@@ -185,7 +205,7 @@ test('selecting a Bot model via agent.model.select never calls sessionController
   assert.deepEqual(defaultWrites, [])
   assert.deepEqual(controllerCalls, [])
 
-  // Unavailable model or invalid effort fails with session/model-unavailable without mutating agent or default.
+  // Unavailable model or invalid effort (even with an LlmError code) fails with session/model-unavailable.
   await assert.rejects(
     rt.selectSessionModel('bot-s1', { provider: 'deepseek', model: 'missing-model' }, { force: true }),
     error => error.code === 'session/model-unavailable',
@@ -197,6 +217,12 @@ test('selecting a Bot model via agent.model.select never calls sessionController
   assert.equal(appended.length, 2)
   assert.deepEqual(defaultWrites, [])
   assert.equal(resolvedConfigs.length, 3)
+
+  // A host that turns read-only mid-validation writes neither model/selection nor a false witness.
+  const beforeWitness = structuredClone(rt.state.sessionModelSelections['bot-s1'])
+  await rt.selectSessionModel('bot-s1', { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'flip-readonly' }, { force: true })
+  assert.equal(appended.length, 2)
+  assert.deepEqual(rt.state.sessionModelSelections['bot-s1'], beforeWitness)
 })
 
 test('a Bot with no model yet changes nothing until the user picks one', async () => {
