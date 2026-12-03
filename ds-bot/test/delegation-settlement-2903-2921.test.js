@@ -2998,64 +2998,123 @@ describe('PR #2951 concurrency review regressions', () => {
     assert.notEqual(after.claimToken, staleRetry.source.coordClaimToken, 'if scheduler re-claims it, it must use a new claimToken')
 
     // Also verify a non-retried original turn from before pause+resume cannot force-settle a queued resumed work.
-    const workOrig = host.rt.coordDb.createWork({
+    const hostOrig = await bootTurnsRetryHost('stale-orig-queued-no-active')
+    const workOrig = hostOrig.rt.coordDb.createWork({
       workId: 'w-stale-orig-queued',
       botId: 'worker',
       kind: 'task',
+      originKind: 'bot',
       status: 'queued',
       sessionId,
     }).work
-    host.rt.coordDb.receiveMessage({ workId: workOrig.workId, kind: 'request', bodyPreview: 'orig work', wake: true })
-    await host.rt.kickScheduler({ workId: workOrig.workId })
-    const origMsg = host.agentOf(sessionId).calls.at(-1)
+    hostOrig.rt.coordDb.receiveMessage({ workId: workOrig.workId, kind: 'request', bodyPreview: 'orig work', wake: true })
+    await hostOrig.rt.kickScheduler({ workId: workOrig.workId })
+    const origMsg = hostOrig.agentOf(sessionId).calls.at(-1)
     assert.equal(origMsg.source.retried, undefined)
-    host.rt.coordDb.pauseWork(workOrig.workId, { reason: 'manual_pause' })
-    host.rt.coordDb.resumeWork(workOrig.workId, { resumeChain: false })
-    host.rt.pruneStaleActiveClaim?.(sessionId)
-    assert.equal(host.rt.coordDb.getWork(workOrig.workId).status, 'queued')
+    hostOrig.rt.coordDb.pauseWork(workOrig.workId, { reason: 'manual_pause' })
+    hostOrig.rt.coordDb.resumeWork(workOrig.workId, { resumeChain: false })
+    assert.equal(hostOrig.rt.hasActiveSessionClaim(sessionId), false)
+    assert.equal(hostOrig.rt.coordDb.getWork(workOrig.workId).status, 'queued')
 
-    host.run(sessionId, 9, origMsg)
-    host.emit(sessionId, 'assistant/message', {
+    hostOrig.run(sessionId, 9, origMsg)
+    hostOrig.emit(sessionId, 'assistant/message', {
       message: { content: [{ type: 'text', text: 'Pre-pause original turn finished late' }] },
     })
-    host.emit(sessionId, 'turn/end', { turn: 9, reason: { kind: 'completed' } })
+    hostOrig.emit(sessionId, 'turn/end', { turn: 9, reason: { kind: 'completed' } })
     assert.equal(
-      host.rt.coordDb.getWork(workOrig.workId).status,
+      hostOrig.rt.coordDb.getWork(workOrig.workId).status,
       'queued',
       'a non-retried pre-pause turn must never force-settle a manually resumed queued work',
     )
 
-    // Sweep -> manual pause/resume -> new claim -> second sweep: the pre-pause original turn
-    // STILL must never settle the queued work even after a later claim was itself swept.
-    const workCycle = host.rt.coordDb.createWork({
+    // Sweep -> manual pause/resume -> new claim -> second sweep (BEFORE beginDeliveryAttempt,
+    // so requeuedClaim.deliveryKey === null): the pre-pause original turn STILL must never settle it.
+    const hostCycle = await bootTurnsRetryHost('sweep-pause-claim-sweep-null-key')
+    const workCycle = hostCycle.rt.coordDb.createWork({
       workId: 'w-sweep-pause-claim-sweep',
       botId: 'worker',
       kind: 'task',
+      originKind: 'bot',
       status: 'queued',
       sessionId,
     }).work
-    host.rt.coordDb.receiveMessage({ workId: workCycle.workId, kind: 'request', bodyPreview: 'cycle 1', wake: true })
-    await host.rt.kickScheduler({ workId: workCycle.workId })
-    const gen1Orig = host.agentOf(sessionId).calls.at(-1)
-    host.rt.coordDb.reconcileDeliveryStatus({ workId: workCycle.workId, deliveryStatus: { status: 'not_found' } })
-    host.rt.coordDb.pauseWork(workCycle.workId, { reason: 'manual_pause' })
-    host.rt.coordDb.resumeWork(workCycle.workId, { resumeChain: false })
-    host.rt.pruneStaleActiveClaim?.(sessionId)
-    const gen2Claim = host.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: workCycle.workId })
-    host.rt.coordDb.beginDeliveryAttempt({ workId: workCycle.workId, claimToken: gen2Claim.claimToken, throughSeq: gen2Claim.claimedInboxSeq, sessionId })
-    host.rt.coordDb.reconcileDeliveryStatus({ workId: workCycle.workId, deliveryStatus: { status: 'not_found' } })
-    assert.equal(host.rt.coordDb.getWork(workCycle.workId).status, 'queued')
+    hostCycle.rt.coordDb.receiveMessage({ workId: workCycle.workId, kind: 'request', bodyPreview: 'cycle 1', wake: true })
+    await hostCycle.rt.kickScheduler({ workId: workCycle.workId })
+    const gen1Orig = hostCycle.agentOf(sessionId).calls.at(-1)
+    hostCycle.rt.coordDb.reconcileDeliveryStatus({ workId: workCycle.workId, deliveryStatus: { status: 'not_found' } })
+    hostCycle.rt.coordDb.pauseWork(workCycle.workId, { reason: 'manual_pause' })
+    hostCycle.rt.coordDb.resumeWork(workCycle.workId, { resumeChain: false })
+    assert.equal(hostCycle.rt.hasActiveSessionClaim(sessionId), false)
+    // Gen2 claimed and swept BEFORE beginDeliveryAttempt -> requeuedClaim.deliveryKey === null.
+    const gen2Claim = hostCycle.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: workCycle.workId })
+    assert.ok(gen2Claim?.claimToken)
+    hostCycle.rt.coordDb.reconcileDeliveryStatus({ workId: workCycle.workId, deliveryStatus: { status: 'not_found' } })
+    assert.equal(hostCycle.rt.coordDb.getWork(workCycle.workId).meta?.requeuedClaim?.deliveryKey, null)
 
-    host.run(sessionId, 10, gen1Orig)
-    host.emit(sessionId, 'assistant/message', {
-      message: { content: [{ type: 'text', text: 'Gen1 pre-pause turn finished after gen2 sweep' }] },
+    // Even if gen1's turn carries only coordDeliveryKey (without coordClaimToken), null deliveryKey must NOT wildcard-match it.
+    hostCycle.run(sessionId, 10, {
+      content: gen1Orig.content,
+      source: { ...gen1Orig.source, coordClaimToken: undefined },
     })
-    host.emit(sessionId, 'turn/end', { turn: 10, reason: { kind: 'completed' } })
+    hostCycle.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Gen1 key-only turn after gen2 null-key sweep' }] },
+    })
+    hostCycle.emit(sessionId, 'turn/end', { turn: 10, reason: { kind: 'completed' } })
     assert.equal(
-      host.rt.coordDb.getWork(workCycle.workId).status,
+      hostCycle.rt.coordDb.getWork(workCycle.workId).status,
       'queued',
-      'pre-pause gen1 turn must never match gen2 requeuedClaim allowlist',
+      'null requeuedClaim.deliveryKey must never wildcard-match an older coordDeliveryKey',
     )
+
+    // Long-answer upload (`attachLong`) after allowlist match: if the work is paused+resumed
+    // while `attachLong` is in flight, `finalizeDone` must re-verify and abort settlement.
+    const hostLong = await bootTurnsRetryHost('requeued-long-attach-revoke')
+    const workLong = hostLong.rt.coordDb.createWork({
+      workId: 'w-requeued-long-attach',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    hostLong.rt.coordDb.receiveMessage({ workId: workLong.workId, kind: 'request', bodyPreview: 'long task', wake: true })
+    await hostLong.rt.kickScheduler({ workId: workLong.workId })
+    const longOrig = hostLong.agentOf(sessionId).calls.at(-1)
+    hostLong.rt.coordDb.reconcileDeliveryStatus({ workId: workLong.workId, deliveryStatus: { status: 'not_found' } })
+    assert.equal(hostLong.rt.hasActiveSessionClaim(sessionId), false)
+
+    const attachHold = Promise.withResolvers()
+    let attachStarted = false
+    const origAttachLong = hostLong.rt.attachLong
+    hostLong.rt.attachLong = async (text) => {
+      attachStarted = true
+      await attachHold.promise
+      return { text: text.slice(0, 100), files: [], length: text.length }
+    }
+    try {
+      hostLong.run(sessionId, 11, longOrig)
+      hostLong.emit(sessionId, 'assistant/message', {
+        message: { content: [{ type: 'text', text: 'L'.repeat(20_500) }] },
+      })
+      hostLong.emit(sessionId, 'turn/end', { turn: 11, reason: { kind: 'completed' } })
+      await waitUntil(() => attachStarted, 2_000)
+
+      // Pause and resume revokes `requeuedClaim` while `attachLong` is still pending.
+      hostLong.rt.coordDb.pauseWork(workLong.workId, { reason: 'manual_pause' })
+      hostLong.rt.coordDb.resumeWork(workLong.workId, { resumeChain: false })
+      attachHold.resolve()
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.notEqual(
+        hostLong.rt.coordDb.getWork(workLong.workId).status,
+        'done',
+        'revoking requeuedClaim while attachLong is pending must stop finalizeDone from settling done',
+      )
+    } finally {
+      attachHold.resolve()
+      hostLong.rt.attachLong = origAttachLong
+    }
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {

@@ -1453,7 +1453,7 @@ export function install(rt) {
       const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
       if (isStopped(coordDb)) return
       let works = []
-      try { works = coordDb.listWorks({ activeOnly: true, limit: 500 }) } catch { return }
+      try { works = coordDb.listWorks({ activeOnly: true, limit: null }) } catch { return }
       for (const work of works) {
         for (const item of pendingContinuationsOf(work)) {
           await pumpDirectContinuation(work.workId, item.idempotencyKey).catch(() => {})
@@ -2427,7 +2427,7 @@ export function install(rt) {
           && dbWork?.status === 'queued'
           && requeuedClaim !== undefined
           && (typeof event.info?.coordClaimToken !== 'string' || event.info.coordClaimToken === '' || requeuedClaim.claimToken === event.info.coordClaimToken)
-          && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || requeuedClaim.deliveryKey === null || requeuedClaim.deliveryKey === event.info.coordDeliveryKey)
+          && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || requeuedClaim.deliveryKey === event.info.coordDeliveryKey)
         const infoMatchesDbWork = dbWork !== undefined
           && infoMatchesClaim(event.info, { workId: dbWork.workId, claimToken: dbWork.claimToken, deliveryKey: dbWork.activeDeliveryKey })
           && (!hasClaimEvidenceOnInfo || matchesRunningClaim || matchesRequeuedClaim)
@@ -2450,6 +2450,10 @@ export function install(rt) {
             throughSeq: event.verifiedThroughSeq ?? event.info?.coordThroughSeq ?? dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0,
             logicalAddress: dbWork.logicalAddress,
             forceSettle: true,
+            forceSettleStatus: dbWork.status,
+            ...(matchesRequeuedClaim && requeuedClaim !== undefined
+              ? { requeuedClaimSnapshot: { claimToken: requeuedClaim.claimToken, deliveryKey: requeuedClaim.deliveryKey } }
+              : {}),
           }
         }
       }
@@ -2716,7 +2720,26 @@ export function install(rt) {
           const origLength = fullText.length > TEXT_KEPT ? fullText.length : undefined
           const finalizeDone = (long) => {
             if (isStopped(rt.coordDb)) return
-            if (!active.forceSettle && !activeClaimOwnsWork(rt.coordDb, active)) return
+            if (active.forceSettle) {
+              const latest = rt.coordDb.getWork(active.workId)
+              if (!latest || ['done', 'failed', 'stopped', 'paused', 'needs_verification'].includes(latest.status)) return
+              if (active.requeuedClaimSnapshot !== undefined) {
+                const liveRequeued = latest.meta?.requeuedClaim
+                if (latest.status !== 'queued'
+                  || liveRequeued?.claimToken !== active.requeuedClaimSnapshot.claimToken
+                  || liveRequeued?.deliveryKey !== active.requeuedClaimSnapshot.deliveryKey) {
+                  return
+                }
+              } else if (active.forceSettleStatus === 'running') {
+                if (latest.status !== 'running'
+                  || latest.claimToken !== active.claimToken
+                  || latest.activeDeliveryKey !== active.deliveryKey) {
+                  return
+                }
+              }
+            } else if (!activeClaimOwnsWork(rt.coordDb, active)) {
+              return
+            }
             const resultRef = needsResultFile ? rt.keepResultFile?.(active.workId, fullText) : undefined
             if (origLength !== undefined) {
               try { rt.coordDb.updateApiMeta?.(active.workId, { resultLength: origLength }) } catch {}
