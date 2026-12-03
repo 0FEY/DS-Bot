@@ -29,9 +29,11 @@ import {
   teamActions,
 } from '../../../ds-bot/src/client/team-core/index.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
+import { deepEqual } from '../../../ds-bot/src/client/sources.js'
 import { registry } from '../../../ds-bot/src/client/themes.js'
 import { activityTime, mergeActivityTime } from '../../../ds-bot/src/shared/conversation-order.js'
 import { openFeed } from './api.js'
+import { consumeInitialStatePrefetch } from './boot-prefetch.js'
 import { createDesktopAccountBridge, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
 
 export { publishDesktopAccountState, subscribeDesktopAccountState }
@@ -58,7 +60,7 @@ function useSelect(source, selector) {
   return useSyncExternalStore(source.subscribe, read)
 }
 
-const setChanged = (source, value) => { if (JSON.stringify(source.getSnapshot()) !== JSON.stringify(value)) source.set(value) }
+const setChanged = (source, value) => { if (!deepEqual(source.getSnapshot(), value)) source.set(value) }
 
 export function createTeam() {
   const store = createTeamStore({ extraUi: { rightPanel: null }, initialViewport: 1280 })
@@ -226,8 +228,15 @@ export function createTeam() {
   }
 
   const foldWrites = sectionFoldWrites()
+  const pullCall = (endpoint, payload, signal) => {
+    if (endpoint === 'state' && payload?.since === -1 && signal === undefined) {
+      const prefetched = consumeInitialStatePrefetch(payload?.locale)
+      if (prefetched !== null) return prefetched
+    }
+    return call(endpoint, payload, signal)
+  }
   const { pull, reset: resetPull } = createTeamPull({
-    call,
+    call: pullCall,
     store,
     foldWrites,
     onLiveValue: (value) => {
@@ -818,14 +827,28 @@ export function createTeam() {
       const fileFallback = typeof path?.onUnavailable === 'function' ? path.onUnavailable : null
       const currentPanel = ui.getSnapshot().rightPanel
       const existingEntries = Object.values(currentPanel?.previews ?? {})
-      const inferredRoot = fileRoot ?? existingEntries.find(e => typeof e?.root === 'string' && e.root !== '')?.root ?? null
-      const targetCanon = canonicalPreviewPath(target, inferredRoot)
+      const normTarget = normalizePreviewPosix(target)
+      const targetIsAbs = normTarget.startsWith('/') || /^[a-z]:\//.test(normTarget)
+      const activeSid = fileSessionId ?? currentPanel?.sessionId ?? ui.getSnapshot().subject ?? null
+      const rosterSnap = roster.getSnapshot?.() ?? null
+      const primaryRoot = activeSid
+        ? (rosterSnap?.roomsById?.[activeSid]?.workDir || rosterSnap?.byId?.[activeSid]?.workDir || null)
+        : null
+      // Never borrow an arbitrary open preview's root for an unqualified relative chat link:
+      // resolve relative links only against an explicit `fileRoot` or the session's primary root.
+      const effectiveRoot = fileRoot ?? (targetIsAbs ? null : primaryRoot)
+      const targetCanon = canonicalPreviewPath(target, effectiveRoot)
       const matchedExisting = existingEntries.find((entry) => {
         if (!entry) return false
-        const entryCanon = canonicalPreviewPath(entry.path, entry.root ?? inferredRoot)
+        const entryNorm = normalizePreviewPosix(entry.path)
+        const entryIsAbs = entryNorm.startsWith('/') || /^[a-z]:\//.test(entryNorm)
+        const entryRoot = entry.root ?? (entryIsAbs ? null : primaryRoot)
+        // Without a known primary root, do not match an unqualified relative link against an explicit-root tab.
+        if (!targetIsAbs && effectiveRoot === null && entryRoot !== null) return false
+        const entryCanon = canonicalPreviewPath(entry.path, entryRoot)
         return entryCanon !== '' && entryCanon === targetCanon
       })
-      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileSessionId, inferredRoot)
+      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileSessionId, effectiveRoot)
       openWorkspaceTab(tabId, (prev) => {
         const prevEntry = prev.previews?.[tabId] ?? null
         const nextLineNonce = fileLine !== null ? ((prevEntry?.lineNonce ?? 0) + 1) : (prevEntry?.lineNonce ?? 0)
@@ -833,11 +856,11 @@ export function createTeam() {
           ...prev.previews,
           [tabId]: {
             id: tabId,
-            path: prevEntry?.root && !fileRoot ? prevEntry.path : target,
+            path: matchedExisting && prevEntry?.root && !fileRoot ? prevEntry.path : target,
             line: fileLine ?? prevEntry?.line ?? null,
             lineNonce: nextLineNonce,
             sessionId: fileSessionId ?? prevEntry?.sessionId ?? null,
-            root: fileRoot ?? prevEntry?.root ?? null,
+            root: fileRoot ?? (matchedExisting ? (prevEntry?.root ?? null) : null),
             fallback: fileFallback ?? prevEntry?.fallback ?? null,
           },
         }
