@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
@@ -592,4 +593,269 @@ test('Issue #3035: attachment ownership stays safe across pre-prompt failure, po
     { ok: true, value: true },
   )
   assert.equal(promptCalls, 3)
+})
+
+const FAKE_ACP_FIXTURE = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
+
+test('Issue #3035: Web DM send racing a real foreground part switch confirms durability on the forwarded replacement part and fails closed if replacement flush fails', async (t) => {
+  const forwardedBody = `PART-SWITCH-FORWARD-${randomUUID()}-` + 'f'.repeat(256)
+  const host1 = await createRealDshWebHost(t, { holdStreamFor: forwardedBody.slice(0, 24) })
+  const state1 = await host1.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const originalSid = chief.sessionId
+
+  // Trigger a real foreground part switch right after `sendUser` resolves `originalSid`
+  // so `prompt()` lands on the now-past `originalSid` and `parts.js` pre-step intercepts it,
+  // calls `forward()` onto the replacement part, and ends the old step via `takeOverStep`
+  // without writing `user/message` to `originalSid`.
+  let replacementSid
+  const origEnsure = host1.rt.ensureCapabilities.bind(host1.rt)
+  let switchedOnce = false
+  host1.rt.ensureCapabilities = async (sid, ...rest) => {
+    await origEnsure(sid, ...rest)
+    if (!switchedOnce && sid === originalSid) {
+      switchedOnce = true
+      const moved = await host1.rt.recoverNewPart(chief.id, originalSid, { manual: true, clean: true })
+      replacementSid = moved.sessionId
+      assert.ok(replacementSid && replacementSid !== originalSid)
+      assert.ok(host1.rt.pastOwners.has(originalSid), 'original part must be recorded in pastOwners')
+    }
+  }
+
+  // Omit `requestId` just like the first-party Web composer.
+  const sent = await host1.postBot('send', {
+    sessionId: chief.id,
+    text: forwardedBody,
+  })
+  assert.equal(sent.status, 200)
+  assert.deepEqual(sent.body, { ok: true, value: true })
+  assert.ok(replacementSid && replacementSid !== originalSid)
+
+  // Confirm `parts.js` really intercepted and took over the old part (no `user/message` on S1).
+  const oldSession = host1.root.sessions.get(originalSid)
+  const oldUserMatches = (oldSession?.snapshotEvents?.() ?? []).filter(
+    ev => ev?.type === 'user/message' && textOf(ev.data) === forwardedBody,
+  )
+  assert.equal(oldUserMatches.length, 0, 'stale pre-switch part must not have user/message after takeOverStep')
+
+  // Capture disk immediately after HTTP 200 and verify durability on the replacement part after restart.
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const state2 = await host2.postBot('state', {})
+  const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
+  assert.equal(chief2.sessionId, replacementSid)
+  const evidence = await host2.rt.readSessionEvidence(replacementSid)
+  assert.equal(evidence.status, 'ok')
+  const hasOnReplacement = evidence.events.some(
+    ev => (ev?.type === 'user/message' && textOf(ev.data) === forwardedBody)
+      || (ev?.type === 'agent/inbox/spliced'
+        && Array.isArray(ev.data?.inserted)
+        && ev.data.inserted.some(msg => textOf(msg) === forwardedBody)),
+  )
+  assert.equal(hasOnReplacement, true, 'forwarded Web DM must survive immediate crash-restart on replacement part')
+
+  // Fail-closed check: if the replacement part's flush fails, send must still return bot/unavailable
+  // with requestId, and retrying with that requestId once flush recovers succeeds without duplicating.
+  host1.holdGate.resolve()
+  const { agent: currentAgent } = await host1.root.sessionController.resolveAgent(replacementSid)
+  await settle(() => currentAgent.status === 'idle', 5000, 'replacement part did not settle')
+
+  const secondOldSid = replacementSid
+  let thirdSid
+  const origEnsure2 = origEnsure
+  let switchedSecond = false
+  host1.rt.ensureCapabilities = async (sid, ...rest) => {
+    await origEnsure2(sid, ...rest)
+    if (!switchedSecond && sid === secondOldSid) {
+      switchedSecond = true
+      const moved = await host1.rt.recoverNewPart(chief.id, secondOldSid, { manual: true, clean: true })
+      thirdSid = moved.sessionId
+    }
+  }
+  const origFlush = host1.root.sessions.flush.bind(host1.root.sessions)
+  let failReplacementFlush = true
+  host1.root.sessions.flush = async (session) => {
+    if (failReplacementFlush && session.id === thirdSid) return false
+    return origFlush(session)
+  }
+
+  const failClosedBody = `PART-SWITCH-FAILCLOSED-${randomUUID()}`
+  const failRes = await host1.postBot('send', { sessionId: chief.id, text: failClosedBody })
+  assert.equal(failRes.body.ok, false)
+  assert.equal(failRes.body.error.code, 'bot/unavailable')
+  const retryReqId = failRes.body.error.details.requestId
+  assert.ok(typeof retryReqId === 'string' && retryReqId.length > 0)
+  assert.ok(thirdSid && thirdSid !== secondOldSid)
+
+  failReplacementFlush = false
+  const retryRes = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId: retryReqId,
+    text: failClosedBody,
+  })
+  assert.deepEqual(retryRes.body, { ok: true, value: true })
+  const thirdEvents = await readAllHistoryEvents(host1, thirdSid)
+  assert.equal(
+    thirdEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === failClosedBody).length,
+    1,
+    'retrying after replacement flush recovery must deliver the forwarded message exactly once',
+  )
+})
+
+test('Issue #3035: Web DM send that itself triggers a real folder part-switch confirms durability and survives crash-restart on the new part', async (t) => {
+  const switchBody = `TRIGGER-FOLDER-SWITCH-${randomUUID()}-` + 's'.repeat(256)
+  const host1 = await createRealDshWebHost(t, { holdStreamFor: switchBody.slice(0, 24) })
+  const state1 = await host1.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const originalSid = chief.sessionId
+
+  // Resolve the initial session so its header.cwd is anchored in teamDir, then update
+  // the Bot's workDir to a fresh directory so the incoming Web DM send itself triggers
+  // `folderMove` -> `switchBeforeStep` -> `moveOn` -> `forward()` onto a new part.
+  await host1.root.sessionController.resolveAgent(originalSid)
+  const nextWorkDir = join(host1.baseDir, 'switched-workdir')
+  mkdirSync(nextWorkDir, { recursive: true })
+  host1.rt.botOf(chief.id).workDir = nextWorkDir
+  await host1.rt.save()
+
+  // Defer confirmSessionFlushed on the first call until the switch has moved the Bot onto
+  // its replacement part and removed the carried message from the old part's inbox,
+  // exercising the exact post-forward confirmation race end-to-end.
+  const origConfirm = host1.rt.confirmSessionFlushed
+  let waitedForMove = false
+  host1.rt.confirmSessionFlushed = async (sid, reqId) => {
+    if (!waitedForMove && sid === originalSid) {
+      waitedForMove = true
+      await settle(
+        () => host1.rt.chatOf(chief.id) !== originalSid && !host1.rt.isSwitchingPart(originalSid),
+        5000,
+        'send did not trigger real folder part-switch onto a new part',
+      )
+    }
+    return origConfirm(sid, reqId)
+  }
+
+  const sent = await host1.postBot('send', {
+    sessionId: chief.id,
+    text: switchBody,
+  })
+  host1.rt.confirmSessionFlushed = origConfirm
+  assert.equal(sent.status, 200)
+  assert.deepEqual(sent.body, { ok: true, value: true })
+
+  const replacementSid = host1.rt.chatOf(chief.id)
+  assert.notEqual(replacementSid, originalSid, 'send must have switched the Bot to a brand-new replacement part')
+
+  // Verify the original part never logged user/message for switchBody.
+  const oldEvidence = await host1.rt.readSessionEvidence(originalSid)
+  assert.equal(oldEvidence.status, 'ok')
+  assert.equal(
+    oldEvidence.events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === switchBody).length,
+    0,
+    'pre-switch part must not contain user/message after switchBeforeStep takeover',
+  )
+
+  // Immediate crash-restart must recover the prompt on the new replacement part.
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const state2 = await host2.postBot('state', {})
+  const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
+  assert.equal(chief2.sessionId, replacementSid)
+  const newEvents = await readAllHistoryEvents(host2, replacementSid)
+  const newMatches = newEvents.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === switchBody)
+  if (newMatches.length === 0) {
+    const newEvidence = await host2.rt.readSessionEvidence(replacementSid)
+    assert.equal(newEvidence.status, 'ok')
+    assert.ok(
+      newEvidence.events.some(
+        ev => ev?.type === 'agent/inbox/spliced'
+          && Array.isArray(ev.data?.inserted)
+          && ev.data.inserted.some(msg => textOf(msg) === switchBody),
+      ),
+      'switched Web DM must be durably persisted on the new replacement part on disk',
+    )
+  } else {
+    assert.equal(newMatches.length, 1)
+  }
+})
+
+test('Issue #3035: local-agent route Bot confirms Web DM durability cleanly without hanging or false-failing', async (t) => {
+  const host1 = await createRealDshWebHost(t)
+  const added = await host1.postBot('local-agent-add', {
+    name: 'Fake ACP Durability',
+    command: process.execPath,
+    args: [FAKE_ACP_FIXTURE],
+  })
+  assert.equal(added.status, 200)
+  assert.equal(added.body.ok, true)
+  const route = added.body.value.route
+  assert.ok(typeof route === 'string' && route.startsWith('local-acp-'))
+
+  const created = await host1.postBot('create-bot', {
+    name: 'LocalCliBot',
+    role: 'CLI Worker',
+    model: `${route}/default`,
+  })
+  assert.equal(created.status, 200)
+  assert.equal(created.body.ok, true)
+  const cliBot = created.body.value
+  const initialSid = cliBot?.sessionId ?? cliBot?.id
+  assert.ok(cliBot?.id && initialSid)
+
+  // Ensure the Bot's active session is already bound to the local-agent route so the
+  // durability test exercises the direct local-agent prompt -> flush path (no engine switch).
+  await host1.root.sessionController.selectModel({ sessionId: initialSid, provider: route, model: 'default' })
+
+  const promptBody = `LOCAL-AGENT-DM-${randomUUID()}`
+  const requestId = `local-agent-req-${randomUUID()}`
+  const sent = await host1.postBot('send', {
+    sessionId: cliBot.id,
+    requestId,
+    text: promptBody,
+  })
+  assert.equal(sent.status, 200)
+  assert.deepEqual(sent.body, { ok: true, value: true })
+
+  // Capture disk immediately after HTTP 200 and verify the prompt survives restart.
+  const activeSid = host1.rt.chatOf(cliBot.id)
+  assert.equal(activeSid, initialSid, 'local-agent route Bot should stay on its local-agent session')
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const state2 = await host2.postBot('state', {})
+  const cliBot2 = state2.body.value.bots.find(b => b.id === cliBot.id)
+  assert.equal(cliBot2.sessionId, activeSid)
+  const evidence = await host2.rt.readSessionEvidence(cliBot2.sessionId)
+  assert.equal(evidence.status, 'ok')
+  const persisted = evidence.events.some(
+    ev => (ev?.type === 'user/message' && ev.data?.source?.rpcId === requestId && textOf(ev.data) === promptBody)
+      || (ev?.type === 'agent/inbox/spliced'
+        && Array.isArray(ev.data?.inserted)
+        && ev.data.inserted.some(msg => msg?.source?.rpcId === requestId && textOf(msg) === promptBody)),
+  )
+  assert.equal(persisted, true, 'local-agent route Bot Web DM must be durably persisted on disk before HTTP 200')
+
+  // Wait for the local ACP turn to answer and settle cleanly before teardown.
+  const { agent: cliAgent } = await host1.root.sessionController.resolveAgent(activeSid)
+  await settle(
+    () => (cliAgent.session?.snapshotEvents?.() ?? []).some(ev => ev?.type === 'assistant/message'),
+    5000,
+    'local-agent turn did not produce an assistant message',
+  )
+  await settle(() => cliAgent.status === 'idle', 5000, 'local-agent turn did not finish cleanly')
+  // Confirm the real fake-acp local agent actually answered (not a fallback model).
+  const cliHistory = await readAllHistoryEvents(host1, activeSid)
+  assert.ok(
+    cliHistory.some(ev => ev?.type === 'assistant/message' && textOf(ev.data?.message ?? ev.data).includes('ok: ')),
+    `local-agent route Bot must have executed the turn through the real ACP local agent, got ${JSON.stringify(cliHistory.map(ev => ({ type: ev?.type, data: ev?.data })))}`,
+  )
+
+  // Retrying the same requestId after restart deduplicates cleanly without hanging.
+  const retry = await host2.postBot('send', {
+    sessionId: cliBot2.id,
+    requestId,
+    text: promptBody,
+  })
+  assert.deepEqual(retry.body, { ok: true, value: true })
 })
