@@ -49,6 +49,10 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
+      "Recent Bots": "最近的 Bot",
+      "Open DS Bot": "打开 DS Bot",
+      "Settings…": "设置…",
+      "Quit DS Bot": "退出 DS Bot",
       "Session views": "会话视图",
       "Prompt trace": "提示词轨迹",
       "Inactive": "未运行",
@@ -3583,6 +3587,10 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
+      "Recent Bots": "最近の Bot",
+      "Open DS Bot": "DS Bot を開く",
+      "Settings…": "設定…",
+      "Quit DS Bot": "DS Bot を終了",
       "Session views": "セッション表示",
       "Prompt trace": "プロンプトの履歴",
       "Inactive": "停止中",
@@ -7571,6 +7579,10 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
+      "Recent Bots": "최근 Bot",
+      "Open DS Bot": "DS Bot 열기",
+      "Settings…": "설정…",
+      "Quit DS Bot": "DS Bot 종료",
       "Session views": "세션 보기",
       "Prompt trace": "프롬프트 추적",
       "Inactive": "비활성",
@@ -11604,6 +11616,10 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
+      "Recent Bots": "Bots recientes",
+      "Open DS Bot": "Abrir DS Bot",
+      "Settings…": "Ajustes…",
+      "Quit DS Bot": "Salir de DS Bot",
       "Session views": "Vistas de sesión",
       "Prompt trace": "Traza del prompt",
       "Inactive": "Inactivo",
@@ -15637,6 +15653,10 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
+      "Recent Bots": "Bots récents",
+      "Open DS Bot": "Ouvrir DS Bot",
+      "Settings…": "Réglages…",
+      "Quit DS Bot": "Quitter DS Bot",
       "Session views": "Vues de la session",
       "Prompt trace": "Trace du prompt",
       "Inactive": "Inactif",
@@ -19625,6 +19645,10 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
+      "Recent Bots": "Letzte Bots",
+      "Open DS Bot": "DS Bot öffnen",
+      "Settings…": "Einstellungen…",
+      "Quit DS Bot": "DS Bot beenden",
       "Session views": "Sitzungsansichten",
       "Prompt trace": "Prompt-Verlauf",
       "Inactive": "Inaktiv",
@@ -24313,6 +24337,16 @@ function maskOf(shape) {
   return mask;
 }
 var DEFAULT_MASK = maskOf(FALLBACK_SHAPE);
+function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) {
+  const def = SHAPES[shapeId(shape)];
+  const stops = GRADIENTS[color];
+  const gradient2 = stops ? `<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="18" y1="10" x2="78" y2="92">${stops.map(([offset, value]) => `<stop offset="${offset}" stop-color="${value}"/>`).join("")}</linearGradient>` : "";
+  const fill2 = stops ? "url(#g)" : isHex(color) ? color : (INKS[inkName(color)] ?? INKS.gray)[dark ? 1 : 0];
+  const eyes = `<g fill="#000">${def.eyes.map(eyeMarkup).join("").replaceAll('class="bt-eye"', 'fill="#000"')}</g>`;
+  const body = `<g mask="url(#m)">${bodyOf(def, fill2)}</g>`;
+  const wrapped = def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${def.size} ${def.size}"><defs>${gradient2}<mask id="m" ${maskBox(def.size)}>${holes(def, eyes)}</mask></defs>${wrapped}</svg>`;
+}
 
 // src/client/sources.js
 function createSource(initial) {
@@ -50179,12 +50213,12 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
     const timer2 = setTimeout(() => setConfirming(false), 4e3);
     return () => clearTimeout(timer2);
   }, [confirming]);
-  const isMainBot = isMainOf(roster, bot.id);
-  const onlyMain = isMainBot && (roster.mainBotIds ?? []).length === 1;
+  const isMainBot2 = isMainOf(roster, bot.id);
+  const onlyMain = isMainBot2 && (roster.mainBotIds ?? []).length === 1;
   const isTile = roster.mainBotId === bot.id;
   const inGroup = (roster.rooms ?? []).some((room2) => room2.members?.includes(bot.id));
   const privateHint = t("Other Bots cannot read its folder, memory or chats, and you approve what it shares with them.");
-  const privacyHint = bot.private === true ? privateHint : isMainBot ? t("A Main Bot cannot be private.") : inGroup ? t("Leave its group chats before making it private.") : !bot.workDir ? t("Choose a working folder of its own first.") : bot.extraDirs?.length ? t("Remove its extra folders first.") : privateHint;
+  const privacyHint = bot.private === true ? privateHint : isMainBot2 ? t("A Main Bot cannot be private.") : inGroup ? t("Leave its group chats before making it private.") : !bot.workDir ? t("Choose a working folder of its own first.") : bot.extraDirs?.length ? t("Remove its extra folders first.") : privateHint;
   const save = (patch) => readOnly ? void 0 : run2(actions.updateBot(bot.id, patch));
   const savePreset = (id) => {
     if (readOnly) return;
@@ -50226,7 +50260,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         "div",
         { className: "bt-bs-who" },
         (0, import_react35.createElement)("span", { className: "bt-bs-name" }, bot.name),
-        (0, import_react35.createElement)("span", { className: "bt-bs-sub" }, [bot.role, isMainBot ? t("Main Bot") : ""].filter(Boolean).join(" · ") || t("Bot"))
+        (0, import_react35.createElement)("span", { className: "bt-bs-sub" }, [bot.role, isMainBot2 ? t("Main Bot") : ""].filter(Boolean).join(" · ") || t("Bot"))
       )
     ),
     (0, import_react35.createElement)(
@@ -50293,7 +50327,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         label: t("Private"),
         hint: privacyHint,
         on: bot.private === true,
-        disabled: readOnly || bot.private !== true && (isMainBot || inGroup || !bot.workDir || bot.extraDirs?.length > 0),
+        disabled: readOnly || bot.private !== true && (isMainBot2 || inGroup || !bot.workDir || bot.extraDirs?.length > 0),
         onChange: (value) => save({ private: value })
       })
     ),
@@ -50326,7 +50360,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
       ) : (0, import_react35.createElement)(SwitchRow, {
         label: t("Main Bot"),
         hint: bot.private === true ? t("A private Bot cannot be a Main Bot.") : t("Can create and change Bots, and runs every group chat."),
-        on: isMainBot,
+        on: isMainBot2,
         disabled: readOnly || bot.private === true,
         onChange: (on) => run2(actions.setMain(bot.id, on))
       })
@@ -50337,7 +50371,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
       Card2,
       { title: t("Sidebar") },
       (0, import_react35.createElement)(SwitchRow, { label: t("Pin"), hint: t("Kept above the other chats."), on: bot.pinned === true, disabled: readOnly, onChange: (pinned) => run2(actions.setFlags(bot.id, { pinned })) }),
-      isMainBot ? null : (0, import_react35.createElement)(SwitchRow, { label: t("Hide from sidebar"), hint: t("Search still finds it."), on: bot.hidden === true, disabled: readOnly, onChange: (hidden) => run2(actions.setFlags(bot.id, { hidden })) })
+      isMainBot2 ? null : (0, import_react35.createElement)(SwitchRow, { label: t("Hide from sidebar"), hint: t("Search still finds it."), on: bot.hidden === true, disabled: readOnly, onChange: (hidden) => run2(actions.setFlags(bot.id, { hidden })) })
     ),
     (0, import_react35.createElement)(
       Card2,
@@ -50348,7 +50382,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
         (0, import_react35.createElement)("span", { className: "bt-set-copy" }, (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("Duplicate")), (0, import_react35.createElement)("span", { className: "bt-set-hint" }, t("A copy with the same job and model, and fresh memory."))),
         (0, import_react35.createElement)("span", { className: "bt-chevron" }, (0, import_react35.createElement)(ChevronRightIcon))
       ),
-      isMainBot ? null : (0, import_react35.createElement)(
+      isMainBot2 ? null : (0, import_react35.createElement)(
         "button",
         { type: "button", className: "bt-set-row bt-bs-row bt-bs-danger", disabled: readOnly, "data-confirm": confirming || void 0, onClick: remove },
         (0, import_react35.createElement)(
@@ -52880,11 +52914,11 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
     referenceLabels.length > 0 ? (0, import_react42.createElement)("div", { className: "bt-urefs" }, t("Referenced {labels}", { labels: referenceLabels.join(t(", ")) })) : null
   );
 }
-function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick, mentionRefs }) {
+function HostContent({ data, prepared, shown, folded, control, loadImage: loadImage2, renderFactorySlot, onClick, mentionRefs }) {
   const referenceLabels = data.referenceLabels ?? [];
   const content = renderFactorySlot("conversation.chat.user.content", {
     content: { text: shown, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks },
-    loadImage,
+    loadImage: loadImage2,
     facts: mentionRefs === void 0 ? prepared.facts : { ...prepared.facts, botMentionRefs: mentionRefs },
     interactive: true
   });
@@ -52901,7 +52935,7 @@ function HostContent({ data, prepared, shown, folded, control, loadImage, render
   );
 }
 var USER_ROSTER_FIELDS = ["bots", "byId", "roomsById", "imVia", "apiVia", "api"];
-function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage, renderFactorySlot }) {
+function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageImages, openFile, openSkill, loadImage: loadImage2, renderFactorySlot }) {
   const data = node.data ?? {};
   const prev = (0, import_react42.useRef)(null);
   const picked = useRoster((value) => {
@@ -52965,7 +52999,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
     (0, import_react42.createElement)(
       "div",
       { className: "bt-ustack" },
-      prepared === void 0 ? (0, import_react42.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs }) : (0, import_react42.createElement)(HostContent, { ...fold, prepared, loadImage, renderFactorySlot, mentionRefs: shownMentionRefs }),
+      prepared === void 0 ? (0, import_react42.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs }) : (0, import_react42.createElement)(HostContent, { ...fold, prepared, loadImage: loadImage2, renderFactorySlot, mentionRefs: shownMentionRefs }),
       sentAt || via ? (0, import_react42.createElement)("div", { className: "bt-utime", title: clockLabel(data.time) }, ...via ? [(0, import_react42.createElement)(ViaTag, { key: "via", via })] : [], sentAt) : null
     ),
     text === "" ? null : (0, import_react42.createElement)("div", { className: "bt-utools", "data-open": toolsOpen || void 0 }, (0, import_react42.createElement)(CopyButton, { text: copyText }))
@@ -75418,11 +75452,170 @@ function notificationRows({ statuses, roster }) {
   return rows2;
 }
 
+// src/client/tray-status.js
+var STATE_PRIORITY = { waiting: 3, working: 2, unread: 1, idle: 0 };
+var ICON_CACHE_MAX = 64;
+var ICON_PNG_MAX = 16384;
+var iconCache = /* @__PURE__ */ new Map();
+var iconInflight = /* @__PURE__ */ new Map();
+function isMainBot(roster, id) {
+  if (!roster || !id) return false;
+  if (roster.mainBotId === id) return true;
+  return Array.isArray(roster.mainBotIds) && roster.mainBotIds.includes(id);
+}
+function selectTrayBots({
+  roster,
+  statuses,
+  completions,
+  work,
+  updatedAtBySession,
+  max = 6,
+  maxActive = 8
+} = {}) {
+  const bots = Array.isArray(roster?.bots) ? roster.bots : [];
+  if (bots.length === 0) return [];
+  const groupWorking = /* @__PURE__ */ new Set();
+  const rooms = work?.rooms;
+  if (rooms && typeof rooms === "object") {
+    for (const entries2 of Object.values(rooms)) {
+      if (!Array.isArray(entries2)) continue;
+      for (const entry of entries2) {
+        if (typeof entry?.botId === "string" && entry.botId !== "") groupWorking.add(entry.botId);
+      }
+    }
+  }
+  const ranked = [];
+  for (let index = 0; index < bots.length; index += 1) {
+    const bot = bots[index];
+    if (!bot || typeof bot.id !== "string" || !bot.id) continue;
+    const main = isMainBot(roster, bot.id);
+    if (bot.hidden === true && !main) continue;
+    const part = currentPart(bot);
+    const status = statuses?.get?.(part);
+    const waits = waitsOf(roster, { botId: bot.id });
+    const pending = waits.any || status?.pendingInteraction !== void 0;
+    const working = status?.running === true || groupWorking.has(bot.id);
+    const unread = completions?.[part] === true || status?.completionUnread === true;
+    const state = pending ? "waiting" : working ? "working" : unread ? "unread" : "idle";
+    const lastAt = Math.max(
+      activityTime(updatedAtBySession?.[part]),
+      activityTime(roster?.botTails?.[bot.id]?.lastAt)
+    );
+    ranked.push({
+      id: bot.id,
+      name: String(bot.name ?? "").trim() || bot.id,
+      role: typeof bot.role === "string" ? bot.role.trim() : "",
+      state,
+      lastAt,
+      main,
+      index,
+      look: lookOf(bot)
+    });
+  }
+  ranked.sort((a, b2) => STATE_PRIORITY[b2.state] - STATE_PRIORITY[a.state] || b2.lastAt - a.lastAt || Number(b2.main) - Number(a.main) || a.index - b2.index);
+  let activeCount = 0;
+  for (const item of ranked) {
+    if (item.state !== "idle") activeCount += 1;
+  }
+  const limit = Math.min(maxActive, Math.max(max, activeCount));
+  return ranked.slice(0, limit).map(({ id, name, role, state, look }) => ({
+    id,
+    name,
+    role,
+    state,
+    look
+  }));
+}
+var botAvatarSvg = (shape, color, options) => characterStandaloneSvg(shape, color, options);
+function trayIconKey(look, { dark = false } = {}) {
+  if (typeof look?.image === "string" && look.image !== "") return `img:${look.image}`;
+  return `char:${shapeId(look?.shape)}|${String(look?.color ?? "")}|${dark ? 1 : 0}`;
+}
+function cachedTrayBotIcon(look, options) {
+  return lruGet(iconCache, trayIconKey(look, options));
+}
+function loadImage(src) {
+  return new Promise((resolve2, reject) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve2(img);
+    img.onerror = () => reject(new Error("image load failed"));
+    img.src = src;
+  });
+}
+function rasterizeToPng(img, { circular = false, side: side2 = 32, inset = 2 } = {}) {
+  const canvas = document.createElement("canvas");
+  canvas.width = side2;
+  canvas.height = side2;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return void 0;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  if (circular) {
+    const r = side2 / 2 - inset;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(side2 / 2, side2 / 2, r, 0, Math.PI * 2);
+    ctx.closePath();
+    ctx.clip();
+    const w = img.naturalWidth || img.width || side2;
+    const h100 = img.naturalHeight || img.height || side2;
+    const crop = Math.min(w, h100);
+    const draw = side2 - inset * 2;
+    ctx.drawImage(img, (w - crop) / 2, (h100 - crop) / 2, crop, crop, inset, inset, draw, draw);
+    ctx.restore();
+  } else {
+    const draw = side2 - inset * 2;
+    ctx.drawImage(img, inset, inset, draw, draw);
+  }
+  return canvas.toDataURL("image/png");
+}
+async function ensureTrayBotIcon(look, { dark = false } = {}) {
+  const key = trayIconKey(look, { dark });
+  const hit = lruGet(iconCache, key);
+  if (hit !== void 0) return hit;
+  if (typeof document === "undefined" || typeof Image === "undefined") return void 0;
+  const pending = iconInflight.get(key);
+  if (pending) return pending;
+  const isPhoto = typeof look?.image === "string" && look.image !== "";
+  const src = isPhoto ? look.image : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botAvatarSvg(look?.shape, look?.color, { dark }))}`;
+  const promise = loadImage(src).then((img) => {
+    let png = rasterizeToPng(img, { circular: isPhoto, side: 32, inset: isPhoto ? 1.5 : 2 });
+    if (typeof png === "string" && png.length > ICON_PNG_MAX) {
+      png = rasterizeToPng(img, { circular: isPhoto, side: 24, inset: 1 });
+    }
+    if (typeof png === "string" && png.startsWith("data:image/png;base64,") && png.length <= ICON_PNG_MAX) {
+      lruSet(iconCache, key, png, ICON_CACHE_MAX);
+      return png;
+    }
+    return void 0;
+  }).catch(() => void 0).finally(() => {
+    iconInflight.delete(key);
+  });
+  iconInflight.set(key, promise);
+  return promise;
+}
+function trayLabels() {
+  return {
+    recentBots: t("Recent Bots"),
+    working: t("Working"),
+    waiting: t("Waiting for you"),
+    open: t("Open DS Bot"),
+    settings: t("Settings…"),
+    quit: t("Quit DS Bot"),
+    stopAll: t("Stop all")
+  };
+}
+
 // src/client/notification-watcher.js
 var import_react81 = require("react");
+var EMPTY_OBJ = Object.freeze({});
+var useEmptyObj = () => EMPTY_OBJ;
+var useEmptyStr = () => "";
 var bridge = () => typeof window === "undefined" ? void 0 : window.dsBotApp;
 var shellNotify = (notice) => Promise.resolve(bridge()?.notify?.(notice)).catch(() => {
 });
+var readSystemDark = () => typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)").matches : false;
 var prefsNow = () => readNotifyPrefs(typeof localStorage === "undefined" ? null : localStorage.getItem(NOTIFY_KEY));
 var savePrefs = (next) => {
   try {
@@ -75456,21 +75649,64 @@ function changeNotify(change) {
   for (const run2 of listeners2) run2();
   return current;
 }
-function NotificationWatcher({ useSessions, useSessionStatus, useRoster, actions }) {
+function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, actions }) {
   const roster = useRoster((value) => value);
   const statuses = useSessionStatus((map) => map);
+  const completions = (useBotCompletions ?? useEmptyObj)((value) => value);
   const viewing = useSessions((list) => Object.values(list.byId).find((session) => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
+  const botParts = (0, import_react81.useMemo)(() => (roster?.bots ?? []).map((bot) => currentPart(bot)).filter(Boolean), [roster?.bots]);
+  const botUpdatedJson = useSessions((list) => {
+    const stamps = {};
+    for (const part of botParts) {
+      const updatedAt = list?.byId?.[part]?.updatedAt;
+      if (updatedAt !== void 0) stamps[part] = updatedAt;
+    }
+    return JSON.stringify(stamps);
+  });
+  const groupWorkingKey = (useWork ?? useEmptyStr)((work) => {
+    const ids = /* @__PURE__ */ new Set();
+    for (const entries2 of Object.values(work?.rooms ?? EMPTY_OBJ)) {
+      if (!Array.isArray(entries2)) continue;
+      for (const entry of entries2) {
+        if (typeof entry?.botId === "string" && entry.botId !== "") ids.add(entry.botId);
+      }
+    }
+    return ids.size > 0 ? [...ids].sort().join(",") : "";
+  });
+  const [systemDark, setSystemDark] = (0, import_react81.useState)(readSystemDark);
+  const langToken = localeKey();
   const previous = (0, import_react81.useRef)(/* @__PURE__ */ new Map());
   const seeded = (0, import_react81.useRef)(false);
   const lastBadge = (0, import_react81.useRef)(null);
+  const lastTrayKey = (0, import_react81.useRef)(null);
+  const actionsRef = (0, import_react81.useRef)(actions);
+  actionsRef.current = actions;
   (0, import_react81.useEffect)(() => {
     const shell = bridge();
-    const off = shell?.onOpenSession?.((sessionId) => {
-      actions.openSession?.(sessionId);
+    const offSession = shell?.onOpenSession?.((sessionId) => {
+      actionsRef.current?.openSession?.(sessionId);
+    });
+    const offSettings = shell?.onOpenSettings?.(() => {
+      actionsRef.current?.openSettings?.("overview");
     });
     return () => {
-      if (typeof off === "function") off();
+      if (typeof offSession === "function") offSession();
+      if (typeof offSettings === "function") offSettings();
     };
+  }, []);
+  (0, import_react81.useEffect)(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return void 0;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event) => {
+      setSystemDark(Boolean(event?.matches ?? media.matches));
+    };
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", onChange);
+      return () => {
+        media.removeEventListener("change", onChange);
+      };
+    }
+    return void 0;
   }, []);
   (0, import_react81.useEffect)(() => {
     const prefs = current;
@@ -75501,6 +75737,41 @@ function NotificationWatcher({ useSessions, useSessionStatus, useRoster, actions
       bridge()?.setBadge?.(badge);
     }
   }, [statuses, viewing, roster]);
+  (0, import_react81.useEffect)(() => {
+    const shell = bridge();
+    if (typeof shell?.setTrayBots !== "function") return void 0;
+    const updatedAtBySession = JSON.parse(botUpdatedJson);
+    const work = groupWorkingKey === "" ? void 0 : { rooms: { active: groupWorkingKey.split(",").map((botId) => ({ botId })) } };
+    const selected = selectTrayBots({
+      roster,
+      statuses,
+      completions,
+      work,
+      updatedAtBySession
+    });
+    const labels2 = trayLabels();
+    const send = (icons) => {
+      const bots = selected.map((entry, index) => {
+        const icon3 = icons[index];
+        return icon3 ? { id: entry.id, name: entry.name, role: entry.role, state: entry.state, icon: icon3 } : { id: entry.id, name: entry.name, role: entry.role, state: entry.state };
+      });
+      const payload = { bots, labels: labels2 };
+      const key = JSON.stringify(payload);
+      if (key === lastTrayKey.current) return;
+      lastTrayKey.current = key;
+      shell.setTrayBots(payload);
+    };
+    const immediate = selected.map((entry) => cachedTrayBotIcon(entry.look, { dark: systemDark }));
+    send(immediate);
+    if (immediate.every((icon3) => icon3 !== void 0)) return void 0;
+    let cancelled = false;
+    void Promise.all(selected.map((entry, index) => immediate[index] !== void 0 ? Promise.resolve(immediate[index]) : ensureTrayBotIcon(entry.look, { dark: systemDark }))).then((resolved) => {
+      if (!cancelled) send(resolved);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [roster, statuses, completions, botUpdatedJson, groupWorkingKey, systemDark, langToken]);
   return null;
 }
 function isMuted(id) {
@@ -81840,7 +82111,7 @@ function ContextMenu({ menu, roster, actions, useWork, useSessions, leaving = fa
   if (menu.kind === "section" || menu.kind === "section-add") return (0, import_react100.createElement)(SectionMenu, { menu, roster, actions, leaving });
   const entry = bot ?? room2;
   if (entry === void 0) return null;
-  const isMainBot = isMainOf(roster, menu.id);
+  const isMainBot2 = isMainOf(roster, menu.id);
   const isTile = roster.mainBotId === menu.id;
   const mainCount = (roster.mainBotIds ?? []).length;
   const isPrivate = bot?.private === true;
@@ -81861,8 +82132,8 @@ function ContextMenu({ menu, roster, actions, useWork, useSessions, leaving = fa
         const copy2 = await actions.duplicateBot(bot.id);
         actions.openSession(copy2.id);
       }] : null,
-      bot && !isMainBot && !isPrivate ? [t("Make Main Bot"), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
-      bot && isMainBot && mainCount > 1 ? [t("Remove Main Bot role"), StarLineIcon, () => actions.setMain(bot.id, false)] : null
+      bot && !isMainBot2 && !isPrivate ? [t("Make Main Bot"), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
+      bot && isMainBot2 && mainCount > 1 ? [t("Remove Main Bot role"), StarLineIcon, () => actions.setMain(bot.id, false)] : null
     ],
     [
       [t("Copy conversation as Markdown"), CopyIcon, () => {
@@ -81874,8 +82145,8 @@ function ContextMenu({ menu, roster, actions, useWork, useSessions, leaving = fa
     ],
     bot ? (waits?.waits ?? []).map((item) => [t("Give up waiting for {name}", { name: item.name ?? t("a Bot") }), SignOutIcon, () => actions.abandonWork(item.id)]) : [],
     [
-      isMainBot ? null : [t("Hide from sidebar"), HideIcon, () => actions.setFlags(menu.id, { hidden: true })],
-      isMainBot ? null : [deleteLabel, TrashIcon, () => bot ? actions.deleteBot(bot.id) : actions.deleteRoom(menu.id), true, false, true]
+      isMainBot2 ? null : [t("Hide from sidebar"), HideIcon, () => actions.setFlags(menu.id, { hidden: true })],
+      isMainBot2 ? null : [deleteLabel, TrashIcon, () => bot ? actions.deleteBot(bot.id) : actions.deleteRoom(menu.id), true, false, true]
     ]
   ].map((group) => group.filter(Boolean)).filter((group) => group.length > 0);
   return (0, import_react100.createElement)(
@@ -82784,7 +83055,7 @@ function GroupOverview({ room: room2, roster, actions, usage, useWork, useComput
 function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer }) {
   const owner = roster.byId[sessionId];
   const part = owner ? currentPart(owner) : sessionId;
-  const isMainBot = isMainOf(roster, owner?.id);
+  const isMainBot2 = isMainOf(roster, owner?.id);
   const [tab, setTab] = (0, import_react103.useState)(
     startTab === "computer" && owner && roster.computer?.enabled === true ? "computer" : startTab === "browser" && owner ? "browser" : "details"
   );
@@ -82893,7 +83164,7 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
     (0, import_react103.createElement)(
       "div",
       { key: "id", className: "bt-drawer-id", "data-move": side2 },
-      bot ? (0, import_react103.createElement)(BotAvatar, { bot, size: 64, state: botMarkState, main: isMainBot, badge: false, gaze: true, pokeable: true }) : (0, import_react103.createElement)(MemberPile, { room: room2, roster }),
+      bot ? (0, import_react103.createElement)(BotAvatar, { bot, size: 64, state: botMarkState, main: isMainBot2, badge: false, gaze: true, pokeable: true }) : (0, import_react103.createElement)(MemberPile, { room: room2, roster }),
       editing ? (0, import_react103.createElement)("input", {
         className: "bt-drawer-name-input",
         autoFocus: true,
@@ -84601,7 +84872,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
     (0, import_react106.createElement)(
       OverlayBoundary,
       { key: "ds-bot:notifications", name: "notifications", notify: false },
-      (0, import_react106.createElement)(NotificationWatcher, { useSessions, useSessionStatus, useRoster, actions })
+      (0, import_react106.createElement)(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, actions })
     ),
     opening ? (0, import_react106.createElement)(
       OverlayBoundary,
@@ -84973,19 +85244,19 @@ function QueueFile({ attachment, label }) {
     size !== "" ? (0, import_react107.createElement)("span", { className: "bt-queue-filesize" }, size) : null
   );
 }
-function QueueThumb({ attachment, loadImage, label }) {
+function QueueThumb({ attachment, loadImage: loadImage2, label }) {
   const [url, setUrl] = (0, import_react107.useState)(null);
   (0, import_react107.useEffect)(() => {
-    if (typeof loadImage !== "function") return void 0;
+    if (typeof loadImage2 !== "function") return void 0;
     let alive = true;
-    Promise.resolve(loadImage(attachment)).then((resolved) => {
+    Promise.resolve(loadImage2(attachment)).then((resolved) => {
       if (alive && resolved) setUrl(resolved);
     }, () => {
     });
     return () => {
       alive = false;
     };
-  }, [attachment, loadImage]);
+  }, [attachment, loadImage2]);
   return url === null ? (0, import_react107.createElement)("span", { className: "bt-queue-thumb", "aria-hidden": true }) : (0, import_react107.createElement)("img", { className: "bt-queue-thumb", src: url, alt: label });
 }
 function Preview({ text, renderFactorySlot }) {
@@ -85027,7 +85298,7 @@ function QueueDockPresenter({
   running = false,
   queueMutable = true,
   updateQueue,
-  loadImage,
+  loadImage: loadImage2,
   renderFactorySlot,
   actions,
   onWithdraw = null,
@@ -85107,7 +85378,7 @@ function QueueDockPresenter({
               attachments.length > 0 && (0, import_react107.createElement)(
                 "span",
                 { className: "bt-queue-attachments" },
-                attachments.map((item, index) => item.type === "image" ? (0, import_react107.createElement)(QueueThumb, { key: `${item.attachment.attachmentId ?? index}:${index}`, attachment: item.attachment, loadImage, label: t("Queued image") }) : (0, import_react107.createElement)(QueueFile, { key: `${item.attachment.attachmentId ?? item.attachment.name}:${item.attachment.name}:${index}`, attachment: item.attachment, label: t("Queued file {name}", { name: item.attachment.name }) }))
+                attachments.map((item, index) => item.type === "image" ? (0, import_react107.createElement)(QueueThumb, { key: `${item.attachment.attachmentId ?? index}:${index}`, attachment: item.attachment, loadImage: loadImage2, label: t("Queued image") }) : (0, import_react107.createElement)(QueueFile, { key: `${item.attachment.attachmentId ?? item.attachment.name}:${item.attachment.name}:${index}`, attachment: item.attachment, label: t("Queued file {name}", { name: item.attachment.name }) }))
               ),
               (0, import_react107.createElement)(Preview, { text: plain, renderFactorySlot })
             ),
@@ -85162,7 +85433,7 @@ function QueueDockPresenter({
     )
   );
 }
-function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+function QueueDock({ useSession, useProjection, updateQueue, loadImage: loadImage2, renderFactorySlot, actions }) {
   const inbox = useProjection?.("inbox");
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE;
   const queue2 = (0, import_react107.useMemo)(() => {
@@ -85183,7 +85454,7 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
     running,
     queueMutable,
     updateQueue,
-    loadImage,
+    loadImage: loadImage2,
     renderFactorySlot,
     actions
   });

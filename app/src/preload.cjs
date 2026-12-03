@@ -62,10 +62,20 @@ if (startPage !== undefined) {
     },
     notifyStatus: () => ipcRenderer.invoke('ds-bot:notify-status'),
     setBadge: (count) => { ipcRenderer.send('ds-bot:badge', Number(count) || 0) },
+    setTrayBots: (payload) => { const clean = trayBotsOf(payload); if (clean !== undefined) ipcRenderer.send('ds-bot:tray-bots', clean) },
     onOpenSession: (run) => {
-      if (typeof run !== 'function') return
+      if (typeof run !== 'function') return () => {}
       ipcRenderer.removeAllListeners('ds-bot:open-session')
-      ipcRenderer.on('ds-bot:open-session', (_event, sessionId) => { if (typeof sessionId === 'string') run(sessionId) })
+      const handler = (_event, sessionId) => { if (typeof sessionId === 'string') run(sessionId) }
+      ipcRenderer.on('ds-bot:open-session', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:open-session', handler) }
+    },
+    onOpenSettings: (run) => {
+      if (typeof run !== 'function') return () => {}
+      ipcRenderer.removeAllListeners('ds-bot:open-settings')
+      const handler = () => { run() }
+      ipcRenderer.on('ds-bot:open-settings', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:open-settings', handler) }
     },
     computer: (entries) => { ipcRenderer.send('ds-bot:computer', computerEntriesOf(entries)) },
     computerCursor: (event) => { const clean = cursorEventOf(event); if (clean !== undefined) ipcRenderer.send('ds-bot:computer-cursor', clean) },
@@ -198,6 +208,39 @@ if (startPage !== undefined) {
         letGo: typeof labels.letGo === 'string' ? String(labels.letGo).slice(0, 30) : undefined,
       },
     }
+  }
+  const TRAY_STATES = new Set(['waiting', 'working', 'unread', 'idle'])
+  const trayBotsOf = (value) => {
+    if (value === null || typeof value !== 'object') return undefined
+    const list = Array.isArray(value) ? value : Array.isArray(value.bots) ? value.bots : []
+    const bots = []
+    for (const entry of list) {
+      if (entry === null || typeof entry !== 'object') continue
+      const id = typeof entry.id === 'string' ? entry.id.trim().slice(0, 120) : ''
+      const name = typeof entry.name === 'string' ? entry.name.trim().slice(0, 80) : ''
+      if (!id || !name) continue
+      const clean = {
+        id,
+        name,
+        role: typeof entry.role === 'string' ? entry.role.trim().slice(0, 60) : '',
+        state: TRAY_STATES.has(entry.state) ? entry.state : 'idle',
+      }
+      if (typeof entry.icon === 'string' && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(entry.icon) && entry.icon.length <= 16384) {
+        clean.icon = entry.icon
+      }
+      bots.push(clean)
+      if (bots.length >= 8) break
+    }
+    const labels = {}
+    const rawLabels = !Array.isArray(value) && value.labels !== null && typeof value.labels === 'object' ? value.labels : null
+    if (rawLabels !== null) {
+      for (const key of ['recentBots', 'working', 'waiting', 'open', 'settings', 'quit', 'stopAll']) {
+        if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
+          labels[key] = rawLabels[key].trim().slice(0, 40)
+        }
+      }
+    }
+    return { bots, labels }
   }
   const handoffOf = (value) => {
     if (value === null || typeof value !== 'object') return undefined

@@ -8,7 +8,11 @@ import { createTray } from './tray.mjs'
 export const SHELL_TEXT = {
   en: {
     tooltip: 'DS Bot',
+    recentBots: 'Recent Bots',
+    working: 'Working',
+    waiting: 'Waiting for you',
     open: 'Open DS Bot',
+    settings: 'Settings…',
     quit: 'Quit DS Bot',
     notice: 'DS Bot keeps running in the system tray. Its Bots go on working while the window is closed.',
     noticeConfirm: 'OK',
@@ -18,7 +22,11 @@ export const SHELL_TEXT = {
   },
   zh: {
     tooltip: 'DS Bot',
+    recentBots: '最近的 Bot',
+    working: '进行中',
+    waiting: '等你处理',
     open: '打开 DS Bot',
+    settings: '设置…',
     quit: '退出 DS Bot',
     notice: 'DS Bot 会留在系统托盘里继续运行，关掉窗口时 Bot 们照常工作。',
     noticeConfirm: '好',
@@ -28,7 +36,11 @@ export const SHELL_TEXT = {
   },
   'zh-TW': {
     tooltip: 'DS Bot',
+    recentBots: '最近的 Bot',
+    working: '進行中',
+    waiting: '等你處理',
     open: '打開 DS Bot',
+    settings: '設定…',
     quit: '結束 DS Bot',
     notice: 'DS Bot 會留在系統匣裡繼續運行，關掉視窗時 Bot 們照常工作。',
     noticeConfirm: '好',
@@ -38,7 +50,11 @@ export const SHELL_TEXT = {
   },
   ja: {
     tooltip: 'DS Bot',
+    recentBots: '最近の Bot',
+    working: '作業中',
+    waiting: '確認待ち',
     open: 'DS Bot を開く',
+    settings: '設定…',
     quit: 'DS Bot を終了',
     notice: 'DS Bot はシステムトレイで動作し続けます。ウィンドウを閉じても Bot は作業を続けます。',
     noticeConfirm: 'OK',
@@ -48,7 +64,11 @@ export const SHELL_TEXT = {
   },
   ko: {
     tooltip: 'DS Bot',
+    recentBots: '최근 Bot',
+    working: '작업 중',
+    waiting: '확인 대기',
     open: 'DS Bot 열기',
+    settings: '설정…',
     quit: 'DS Bot 종료',
     notice: 'DS Bot은 시스템 트레이에서 계속 실행됩니다. 창을 닫아도 Bot은 계속 작업합니다.',
     noticeConfirm: '확인',
@@ -58,7 +78,11 @@ export const SHELL_TEXT = {
   },
   es: {
     tooltip: 'DS Bot',
+    recentBots: 'Bots recientes',
+    working: 'En curso',
+    waiting: 'Esperándote',
     open: 'Abrir DS Bot',
+    settings: 'Ajustes…',
     quit: 'Salir de DS Bot',
     notice: 'DS Bot sigue ejecutándose en la bandeja del sistema. Sus Bots continúan trabajando mientras la ventana está cerrada.',
     noticeConfirm: 'Aceptar',
@@ -68,7 +92,11 @@ export const SHELL_TEXT = {
   },
   fr: {
     tooltip: 'DS Bot',
+    recentBots: 'Bots récents',
+    working: 'En cours',
+    waiting: 'En attente',
     open: 'Ouvrir DS Bot',
+    settings: 'Réglages…',
     quit: 'Quitter DS Bot',
     notice: 'DS Bot continue de fonctionner dans la barre d’état système. Ses Bots continuent de travailler lorsque la fenêtre est fermée.',
     noticeConfirm: 'OK',
@@ -78,7 +106,11 @@ export const SHELL_TEXT = {
   },
   de: {
     tooltip: 'DS Bot',
+    recentBots: 'Letzte Bots',
+    working: 'Arbeitet',
+    waiting: 'Wartet auf dich',
     open: 'DS Bot öffnen',
+    settings: 'Einstellungen…',
     quit: 'DS Bot beenden',
     notice: 'DS Bot läuft im Systembereich weiter. Seine Bots arbeiten weiter, während das Fenster geschlossen ist.',
     noticeConfirm: 'OK',
@@ -194,8 +226,23 @@ export function createShell(options) {
         Tray: electron.Tray, Menu: electron.Menu, platform,
         image, tooltip: text().tooltip,
         open: { label: text().open, run: () => { open() } },
+        settings: typeof options.openSettings === 'function'
+          ? {
+              label: text().settings ?? 'Settings…',
+              accelerator: options.settingsAccelerator,
+              run: () => { open(); options.openSettings() },
+            }
+          : undefined,
         quit: { label: text().quit, run: () => { quit() } },
         computer: { onAction: (kind, botId) => { options.computer?.(kind, botId) }, stopAll: () => text().stopAll },
+        bots: typeof options.openSession === 'function'
+          ? {
+              header: () => text().recentBots ?? 'Recent Bots',
+              statusLabel: state => text()[state] ?? '',
+              onOpen: (id) => { open(); options.openSession(id) },
+              createIcon: options.createIcon,
+            }
+          : undefined,
         log,
       })
     } catch (error) {
@@ -290,6 +337,10 @@ export function createShell(options) {
     dispose,
     /** The same computer-use entries the floating indicator carries. */
     setComputer: entries => { tray?.setComputer(entries) },
+    /** Recent/active Bots and localized labels for the tray menu. */
+    setBots: payload => { tray?.setBots(payload) },
+    /** Unread/waiting count reflected beside the macOS tray icon. */
+    setBadge: count => { tray?.setBadge(count) },
     hasTray: () => tray !== undefined,
     isQuitting: () => quitting,
     isHidden: (target) => hidden.has(target),

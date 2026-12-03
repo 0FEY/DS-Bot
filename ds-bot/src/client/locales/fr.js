@@ -1,6 +1,10 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
+  'Recent Bots': 'Bots récents',
+  'Open DS Bot': 'Ouvrir DS Bot',
+  'Settings…': 'Réglages…',
+  'Quit DS Bot': 'Quitter DS Bot',
   'Session views': 'Vues de la session',
   'Prompt trace': 'Trace du prompt',
   'Inactive': 'Inactif',

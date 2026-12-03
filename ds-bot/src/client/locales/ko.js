@@ -1,6 +1,10 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Recent Bots': '최근 Bot',
+  'Open DS Bot': 'DS Bot 열기',
+  'Settings…': '설정…',
+  'Quit DS Bot': 'DS Bot 종료',
   'Session views': '세션 보기',
   'Prompt trace': '프롬프트 추적',
   'Inactive': '비활성',

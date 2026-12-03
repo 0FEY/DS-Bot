@@ -1,6 +1,10 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Recent Bots': '最近的 Bot',
+  'Open DS Bot': '打开 DS Bot',
+  'Settings…': '设置…',
+  'Quit DS Bot': '退出 DS Bot',
   'Session views': '会话视图',
   'Prompt trace': '提示词轨迹',
   'Inactive': '未运行',
