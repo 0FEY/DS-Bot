@@ -860,6 +860,10 @@ export function install(rt) {
   Object.assign(rt, {
     keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch, projectRoomLine,
     logRoom: (room, line) => say(room, line),
+    roomsMatchingVault: mask => Object.values(rt.state.rooms).filter(room => {
+      const matches = line => maskRoomLine(line, value => redactDeep(value, mask)) !== line
+      return rt.ledger.records(bookOf(room.id)).some(matches) || room.log?.some(matches)
+    }).map(room => room.id),
     scrubGroupVaultPosts: async (mask) => {
       for (const room of Object.values(rt.state.rooms)) {
         const scrub = line => maskRoomLine(line, value => redactDeep(value, mask))

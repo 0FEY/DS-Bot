@@ -491,7 +491,7 @@ export function install(rt) {
     }
   }
 
-  async function fileText(file, maxLength = TEXT_SHOW_MAX) {
+  async function fileText(file, maxLength = TEXT_SHOW_MAX, mask) {
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) return undefined
     const decoder = new TextDecoder()
@@ -499,14 +499,19 @@ export function install(rt) {
     try {
       for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
         text += decoder.decode(chunk, { stream: true })
-        if (text.length > maxLength) return { text: headOf(text, maxLength), whole: false }
+        if (text.length > maxLength) {
+          const prefix = headOf(text, maxLength)
+          const end = mask?.pendingAt?.(prefix) ?? prefix.length
+          return { text: mask === undefined ? prefix : mask(prefix.slice(0, end)), whole: false }
+        }
       }
     } catch (error) {
       rt.warn('ds-bot: file %s not read: %s', file?.name, error)
       return undefined
     }
     text += decoder.decode()
-    return { text, whole: true }
+    text = mask?.(text) ?? text
+    return { text: headOf(text, maxLength), whole: text.length <= maxLength }
   }
 
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {

@@ -1495,6 +1495,37 @@ const fileOf = (store, post) => {
 const orderOf = message => text(message).match(/Members answer this message one at a time: .+\./)?.[0]
 const togetherOf = message => text(message).match(/Called together with you: [^.]+\./)?.[0]
 
+test('a long group post masks the full text for Show all and the member relay', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const entry = { name: 'POST_KEY', purpose: 'private post purpose', value: 'synthetic post value' }
+  assert.equal((await host.call('secret-set', entry)).ok, true)
+  const raw = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const padding = filler(MESSAGE_INLINE_MAX)
+  await host.tool('post_to_group', { group: 'Ops', message: `@Writer ${raw}\n${padding}\n${raw}` }, 'a')
+  const post = host.takePost()
+  assert.doesNotMatch(postBody(post), /POST_KEY|private post purpose|synthetic post value/)
+  const { file } = fileOf(store, post)
+  const expanded = await host.call('file-text', { file })
+  host.ctx.sessionController.page = async () => ({
+    records: [{ event: { type: 'user/message', seq: 1, data: post } }],
+    hasMore: false,
+  })
+  const download = await host.call('file-download', { sessionId: 'r1', attachmentId: file.attachmentId })
+  const round = host.round('vault-post', post)
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const relayed = fileOf(store, host.begin('gb'))
+  host.finish('gb', 'Read it.')
+  await settle(() => round() !== undefined)
+  assert.equal(expanded.ok, true)
+  const expected = `@Writer [secret]: [secret]: [secret]\n${padding}\n[secret]: [secret]: [secret]`
+  assert.equal(expanded.value.text, expected)
+  assert.equal(download.ok, true)
+  assert.equal(Buffer.from(download.value.bytes, 'base64').toString('utf8'), expected)
+  assert.equal(relayed.whole, expected)
+  assert.equal((await host.call('file-text', { file: { ...file, attachmentId: 'missing' } })).ok, false)
+})
+
 test('a long post calls a member named past the preview, and the preview stays the opening', async (t) => {
   const store = fakeAttachments()
   const host = await start(t, {}, { attachments: store })

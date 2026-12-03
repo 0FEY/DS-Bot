@@ -532,7 +532,8 @@ export function install(rt) {
     secrets.clear()
     groupTombstones = (Array.isArray(parsed.groupTombstones) ? parsed.groupTombstones : [])
       .filter(entry => SECRET_NAME.test(entry?.name ?? '') && typeof entry.purpose === 'string'
-        && (entry.value === undefined || typeof entry.value === 'string') && Array.isArray(entry.bots))
+        && (entry.value === undefined || typeof entry.value === 'string') && Array.isArray(entry.bots)
+        && (entry.rooms === undefined || Array.isArray(entry.rooms) && entry.rooms.every(id => typeof id === 'string')))
     for (const entry of parsed.secrets) {
       if (!SECRET_NAME.test(entry?.name ?? '')) continue
       const common = {
@@ -1110,16 +1111,20 @@ export function install(rt) {
     const priorTombstones = groupTombstones
     const current = secrets.get(name)
     if (previous !== undefined) {
+      const changedMatch = current === undefined || current.purpose !== previous.purpose
+        || current.value !== previous.value || current.kind !== previous.kind
+        || current.reference !== previous.reference || current.providerId !== previous.providerId
       const bots = Object.keys(state.bots ?? {}).filter(botId => canUse(previous, botId)
-        && (current === undefined || !canUse(current, botId) || current.purpose !== previous.purpose
-          || current.value !== previous.value || current.kind !== previous.kind
-          || current.reference !== previous.reference || current.providerId !== previous.providerId)
-        && rt.hasGroupVaultHistory?.(botId))
-      if (bots.length > 0) {
+        && (changedMatch || !canUse(current, botId)) && rt.hasGroupVaultHistory?.(botId))
+      if (bots.length > 0 || changedMatch) {
         const values = previous.kind === 'external'
           ? [...new Set([resolvedValueOf(previous), ...[...retiredExternalRedactions].filter(([, key]) => key === name).map(([value]) => value)])]
           : [previous.value]
-        groupTombstones = [...groupTombstones, ...values.map(value => ({ name, purpose: previous.purpose, ...(value === undefined ? {} : { value }), bots }))]
+        const matches = values.map(value => ({ name, purpose: previous.purpose, ...(value === undefined ? {} : { value }), bots }))
+        const rooms = changedMatch ? rt.roomsMatchingVault?.(redactor(matches, { anonymous: true, metadata: matches })) ?? [] : []
+        if (bots.length > 0 || rooms.length > 0) {
+          groupTombstones = [...groupTombstones, ...matches.map(entry => rooms.length === 0 ? entry : { ...entry, rooms })]
+        }
       }
     }
     if (typeof previous?.value === 'string' && previous.value.length >= MIN_VALUE) {
@@ -1363,6 +1368,7 @@ export function install(rt) {
         for (const botId of new Set(groupTombstones.flatMap(entry => entry.bots))) {
           await purgeGroupTombstones(botId).catch(error => rt.warn('ds-bot: could not purge group vault history: %s', error?.code ?? error?.name))
         }
+        await purgeRemovedRoomTombstones().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
       }
       // A reading host cannot save; unlocking still works in this process.
       await rt.save().catch(() => {})
@@ -1697,8 +1703,18 @@ export function install(rt) {
     if (tombstones.length === 0) return
     const mask = redactor(tombstones, { anonymous: true, metadata: tombstones })
     if (!await rt.scrubGroupVaultPosts?.(mask)) return
+    await replaceGroupTombstones(entry => ({ ...entry, bots: entry.bots.filter(id => id !== botId) }))
+  }
+
+  async function purgeRemovedRoomTombstones() {
+    if (store.locked || !groupTombstones.some(entry => entry.rooms?.some(id => !Object.hasOwn(state.rooms, id)))) return
+    await replaceGroupTombstones(entry => entry.rooms === undefined ? entry
+      : { ...entry, rooms: entry.rooms.filter(id => Object.hasOwn(state.rooms, id)) })
+  }
+
+  async function replaceGroupTombstones(transform) {
     const before = groupTombstones
-    groupTombstones = before.map(entry => ({ ...entry, bots: entry.bots.filter(id => id !== botId) })).filter(entry => entry.bots.length > 0)
+    groupTombstones = before.map(transform).filter(entry => entry.bots.length > 0 || entry.rooms?.length > 0)
     try {
       await persist()
     } catch (error) {
@@ -2183,12 +2199,21 @@ export function install(rt) {
     onSecretPrefsChanged: onPrefsChanged,
     redactSecrets: text => redact(text),
     groupVaultMask,
+    groupVaultUnavailable: () => store.locked || blocked !== undefined,
+    roomFileTextMask: () => {
+      const room = Object.values(state.rooms)[0]
+      return room === undefined ? undefined : groupVaultMask(rt.sessionOfRoom(room))
+    },
     projectGroupFile,
     redactGroupVault,
     redactGroupVaultArgument,
     purgeGroupTombstones: botId => mutate(async () => {
       await loadSecrets()
       await purgeGroupTombstones(botId)
+    }),
+    purgeRemovedRoomTombstones: () => mutate(async () => {
+      await loadSecrets()
+      await purgeRemovedRoomTombstones()
     }),
   })
 }

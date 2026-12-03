@@ -4,6 +4,7 @@
 // suppresses completion notices. Human cancellation passes `'cancelled by the user'`,
 // matching `@deepseek-ai/dsh-api-job-controller`.
 import { serviceOf } from './services.js'
+import { streamVaultText } from './secrets.js'
 
 const SESSION_ID = /^[\w-]{1,128}$/
 const MAX_JOB_ID = 256
@@ -111,6 +112,15 @@ export function install(rt) {
   async function jobEndpoint(name, body = {}) {
     attachEvents()
     const jobs = serviceOf(ctx, 'jobs')
+    const projectJob = (sessionId, job) => {
+      const view = cleanJobView(job)
+      const mask = rt.groupVaultMask?.(sessionId)
+      if (view === null || mask === undefined) return view
+      const { spillPaths: _spillPaths, ...output } = view.output
+      return { ...view, label: mask(view.label), output,
+        ...(view.detail === undefined ? {} : { detail: mask(view.detail) }),
+        ...(view.progress === undefined ? {} : { progress: mask(view.progress) }) }
+    }
 
     if (name === 'list') {
       const sessionId = cleanSessionId(body.sessionId)
@@ -118,7 +128,7 @@ export function install(rt) {
       const list = jobs.list(sessionId)
       return {
         available: true,
-        jobs: (Array.isArray(list) ? list : []).map(cleanJobView).filter(Boolean),
+        jobs: (Array.isArray(list) ? list : []).map(job => projectJob(sessionId, job)).filter(Boolean),
       }
     }
 
@@ -152,9 +162,12 @@ export function install(rt) {
       const refreshed = (() => {
         try { return jobs.get(jobId, sessionId) } catch { return current }
       })()
-      const chunks = Array.isArray(read?.chunks) ? read.chunks : []
+      const mask = rt.groupVaultMask?.(sessionId)
+      const project = mask === undefined ? undefined : streamVaultText(() => mask)
+      const chunks = (Array.isArray(read?.chunks) ? read.chunks : []).map(chunk => project === undefined ? chunk
+        : { ...chunk, text: project({ type: 'text-delta', index: chunk.channel ?? '', text: chunk.text ?? '' }).text })
       return {
-        job: cleanJobView(refreshed),
+        job: projectJob(sessionId, refreshed),
         from: cursor,
         next: Number.isFinite(read?.next) ? read.next : cursor,
         lossy: read?.lossy === true,
@@ -189,7 +202,7 @@ export function install(rt) {
       })()
       return {
         outcome,
-        job: cleanJobView(updated),
+        job: projectJob(sessionId, updated),
       }
     }
 

@@ -1680,10 +1680,15 @@ export function install(rt) {
         return 'Nobody would answer: your post only calls the members you name. Write "@Name" for each member who should answer, or post with report_back: false.'
       }
       const reportBack = !notice && !(member && named.length === 0) && args.report_back !== false
-      const mentionBots = text.length > MESSAGE_INLINE_MAX ? Object.values(rt.state.bots) : undefined
-      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(text), mentionBots)
-      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(text, mentionBots)
-      const long = await rt.attachLong(text, `Post from ${sender.name}.txt`)
+      const groupId = rt.sessionOfRoom(room)
+      const overflow = text.length > MESSAGE_INLINE_MAX
+      if (overflow && rt.groupVaultUnavailable?.()) return 'Unlock the vault in Settings → Secrets before sending a long group post.'
+      const publicText = overflow ? rt.redactGroupVault?.(groupId, text) ?? text : text
+      const mentionBots = overflow ? Object.values(rt.state.bots) : undefined
+      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(publicText), mentionBots)
+      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(publicText, mentionBots)
+      const fileName = `Post from ${sender.name}.txt`
+      const long = await rt.attachLong(publicText, rt.redactGroupVault?.(groupId, fileName) ?? fileName)
       if (long === undefined) return tooLong(text)
 
       const taskOwner = rt.taskOwners?.get(exec.agent?.id)
@@ -1718,7 +1723,7 @@ export function install(rt) {
           } : {}),
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
-          ...(long.length ? { length: long.length, fullText: text } : {}),
+          ...(long.length ? { length: long.length, fullText: publicText } : {}),
           ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
           ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)

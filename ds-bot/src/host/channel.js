@@ -840,7 +840,8 @@ export function install(rt) {
         // A long Bot post's file (attachLong), for the group chat's "Show all".
         case 'file-text': {
           if (typeof body.file?.attachmentId !== 'string') return fail('No file named', 'bot/invalid')
-          const read = await rt.fileText(body.file)
+          await rt.load()
+          const read = await rt.fileText(body.file, undefined, rt.roomFileTextMask())
           return read === undefined ? fail('This file cannot be read here', 'bot/unavailable') : ok(read)
         }
         case 'earlier':

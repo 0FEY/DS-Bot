@@ -1219,6 +1219,31 @@ test('secretEnvForSession returns empty when the encrypted store is locked and r
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
 })
 
+test('a room ledger keeps deleted vault matches without member sessions', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await rt.load()
+  const room = Object.values(rt.state.rooms).find(room => room.sessions?.b2 === 'g-b2')
+  for (const botId of Object.keys(room.sessions)) await rt.dropGroupSession(room, botId)
+  const entry = { name: 'ROOM_ONLY_KEY', purpose: 'private room purpose', value: fresh() }
+  assert.equal((await bench.call('secret-set', entry)).ok, true)
+  const text = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const book = `group-${room.id}`
+  const record = { seq: 1, who: 'User', text, time: Date.now() }
+  rt.ledger.append(book, record)
+  await rt.ledger.written(book)
+  room.log = [record]
+  room.seq = record.seq
+  const check = async () => {
+    assert.equal((await rt.groupLine(room.id, record.seq)).text, '[secret]: [secret]: [secret]')
+    const result = await bench.call('state', {})
+    assert.equal(result.value.rooms.find(entry => entry.id === room.id).preview, '[secret]: [secret]: [secret]')
+  }
+  await check()
+  assert.equal((await bench.call('secret-delete', { name: entry.name })).ok, true)
+  await check()
+})
+
 test('encrypted group tombstones survive restart and are purged only after retained posts are scrubbed', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-retained-'))
   const entry = { name: 'RETAINED_KEY', purpose: 'private retained purpose', value: fresh(), scope: ['b2'] }
