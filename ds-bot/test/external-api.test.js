@@ -139,7 +139,7 @@ function createHarness(initialState, { onPrompt, onUpload } = {}) {
     },
   })
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
-  ctx.sessions = { flush: async () => {}, rename: async () => {} }
+  ctx.sessions = { flush: async () => true, rename: async () => {} }
   ctx.sessionController = {
     resolveAgent: async (sid) => {
       ensureSession(sid)
@@ -158,7 +158,22 @@ function createHarness(initialState, { onPrompt, onUpload } = {}) {
         }
       }
       prompted.push({ requestId, sessionId, content, mode })
-      if (mode === 'queue' && agents.get(sessionId)?.status === 'running') return
+      if (mode === 'queue' && agents.get(sessionId)?.status === 'running') {
+        const s = ensureSession(sessionId)
+        const pendingCount = s.events.filter(ev => ev.type === 'agent/inbox/spliced' && ev.data?.target === 'next-turn').reduce((acc, ev) => acc + (ev.data?.inserted?.length ?? 0) - (ev.data?.removedCount ?? 0), 0)
+        emitSessionEvent(sessionId, {
+          type: 'agent/inbox/spliced',
+          seq: ++seqCounter,
+          time: Date.now(),
+          data: {
+            target: 'next-turn',
+            start: Math.max(0, pendingCount),
+            removedCount: 0,
+            inserted: [{ id: `queued-${seqCounter}`, role: 'user', content, source: { kind: 'user', rpcId: requestId } }],
+          },
+        })
+        return
+      }
       const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n')
       emitSessionEvent(sessionId, { type: 'turn/start', seq: ++seqCounter, time: Date.now(), data: { turn: 1 } })
       emitSessionEvent(sessionId, {
