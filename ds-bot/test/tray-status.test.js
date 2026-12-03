@@ -78,16 +78,22 @@ describe('tray status selection', () => {
     assert.equal(rows.length, 8)
   })
 
-  test('detects running or unread background/scheduled task Sessions even when foreground DM is idle', () => {
+  test('detects running or waiting background/scheduled tasks (status, segments, and unanswerable approvals)', () => {
     const roster = {
       mainBotId: 'main',
       bots: [
         { id: 'main', name: 'Main', sessionId: 's-main' },
         {
+          id: 'bg-status',
+          name: 'ProdTask',
+          sessionId: 's-fg-idle-0',
+          tasks: [{ id: 't0', sessionId: 's-task-0', status: 'running', updatedAt: 4000 }],
+        },
+        {
           id: 'bg-runner',
           name: 'Scheduler',
           sessionId: 's-fg-idle',
-          tasks: [{ id: 't1', sessionId: 's-task-run', parts: ['s-task-run-p2'] }],
+          tasks: [{ id: 't1', sessionId: 's-task-run', segments: [{ sessionId: 's-task-run-p2' }] }],
         },
         {
           id: 'bg-done',
@@ -95,6 +101,13 @@ describe('tray status selection', () => {
           sessionId: 's-fg-idle-2',
           tasks: [{ id: 't2', sessionId: 's-task-done' }],
         },
+        {
+          id: 'bg-wait-task',
+          name: 'Approver',
+          sessionId: 's-fg-idle-4',
+          tasks: [{ id: 't3', sessionId: 's-task-wait', status: 'waiting_approval' }],
+        },
+        { id: 'ro-wait', name: 'ReadOnlyWait', sessionId: 's-fg-idle-5' },
         { id: 'work-bot', name: 'Worker', sessionId: 's-fg-idle-3' },
       ],
     }
@@ -106,18 +119,26 @@ describe('tray status selection', () => {
     const rows = selectTrayBots({
       roster,
       statuses,
-      work: { bots: { 'work-bot': { tool: 'bash' } } },
+      work: {
+        bots: { 'work-bot': { tool: 'bash' } },
+        approvals: [{ botId: 'ro-wait', answerable: false }],
+      },
     })
     assert.deepEqual(
       rows.map(row => [row.id, row.state]),
       [
+        ['bg-wait-task', 'waiting'],
+        ['ro-wait', 'waiting'],
+        ['bg-status', 'working'],
         ['bg-runner', 'working'],
         ['work-bot', 'working'],
         ['bg-done', 'unread'],
-        ['main', 'idle'],
       ],
     )
-    assert.equal(workSummaryKey({ bots: { 'work-bot': { tool: 'bash' } }, approvals: [{ botId: 'bg-done' }] }), 'work-bot|bg-done')
+    assert.equal(
+      workSummaryKey({ bots: { 'work-bot': { tool: 'bash' } }, approvals: [{ botId: 'ro-wait', answerable: false }] }),
+      'work-bot|ro-wait',
+    )
   })
 
   test('botRecentOrderKey stays stable while the top Bot streams and updates when another Bot overtakes it', () => {

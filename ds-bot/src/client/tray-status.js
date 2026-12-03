@@ -35,6 +35,9 @@ export function botSessionIds(bot) {
       if (Array.isArray(task.parts)) {
         for (const part of task.parts) add(part)
       }
+      if (Array.isArray(task.segments)) {
+        for (const seg of task.segments) add(typeof seg === 'string' ? seg : seg?.sessionId)
+      }
     }
   }
   add(bot.sessionId ?? bot.id)
@@ -53,6 +56,14 @@ export function botRecentOrderKey(roster, sessionsById) {
     for (const sid of botSessionIds(bot)) {
       const at = activityTime(sessionsById?.[sid]?.updatedAt)
       if (at > lastAt) lastAt = at
+    }
+    if (Array.isArray(bot?.tasks)) {
+      for (const task of bot.tasks) {
+        for (const stamp of [task?.updatedAt, task?.finishedAt, task?.startedAt]) {
+          const at = activityTime(stamp)
+          if (at > lastAt) lastAt = at
+        }
+      }
     }
     return { id: bot?.id ?? '', lastAt, main: isMainBot(roster, bot?.id), index }
   })
@@ -75,7 +86,7 @@ export function workSummaryKey(work) {
       if (entry && botId !== '') working.add(botId)
     }
     for (const entry of Array.isArray(work.approvals) ? work.approvals : []) {
-      if (typeof entry?.botId === 'string' && entry.botId !== '' && entry.answerable !== false) {
+      if (typeof entry?.botId === 'string' && entry.botId !== '') {
         waiting.add(entry.botId)
       }
     }
@@ -115,7 +126,7 @@ export function selectTrayBots({
       if (entry && botId !== '') activeWork.add(botId)
     }
     for (const entry of Array.isArray(work.approvals) ? work.approvals : []) {
-      if (typeof entry?.botId === 'string' && entry.botId !== '' && entry.answerable !== false) {
+      if (typeof entry?.botId === 'string' && entry.botId !== '') {
         approvalWaiting.add(entry.botId)
       }
     }
@@ -133,6 +144,18 @@ export function selectTrayBots({
     let working = activeWork.has(bot.id)
     let unread = false
     let lastAt = activityTime(roster?.botTails?.[bot.id]?.lastAt)
+
+    if (Array.isArray(bot.tasks)) {
+      for (const task of bot.tasks) {
+        if (!task || typeof task !== 'object') continue
+        if (task.status === 'waiting_approval') pending = true
+        else if (task.status === 'running' || task.status === 'waiting_work') working = true
+        for (const stamp of [task.updatedAt, task.finishedAt, task.startedAt]) {
+          const at = activityTime(stamp)
+          if (at > lastAt) lastAt = at
+        }
+      }
+    }
 
     for (const sid of ownedIds) {
       const status = statuses?.get?.(sid)
