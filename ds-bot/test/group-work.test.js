@@ -2061,7 +2061,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   for (const callId of ['k1', 'k2', 'k3', 'k4']) host.emit('gb', 'tool/result', { callId })
   host.finish('gb', '...')
   await settle(() => result() !== undefined)
-  assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice\n\n...'])
+  assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice', '...'])
 
   const second = host.round('c2', host.say('@Writer 再看一眼'))
   await settle(() => host.agentOf('gb').calls.length === 2)
@@ -2070,7 +2070,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   host.emit('gb', 'tool/result', { callId: 'k5' })
   host.finish('gb', '好了。')
   await settle(() => second() !== undefined)
-  assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 2)
+  assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 3)
 
   const third = host.round('c3', host.say('@Tester 看一下'))
   await settle(() => host.agentOf('gc').calls.length === 1)
@@ -2204,7 +2204,7 @@ test('a final that repeats an older flushed line is kept while a newer line is s
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', 'Tests passed')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change\n\nTests passed'])
+  assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change', 'Tests passed'])
 })
 
 test('a final that repeats the line still held is stored once', async (t) => {
@@ -2334,7 +2334,7 @@ test('Codex group turns show progress during a single CLI step and do not repeat
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => result() !== undefined)
   assert.deepEqual(firstProgress ?? [], ['Starting step 1.'])
-  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.\n\nAll steps completed.'])
+  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.', 'All steps completed.'])
 })
 
 test('a Codex group turn retries a promise that was already shown before reasoning', async (t) => {
@@ -2506,7 +2506,7 @@ test('a Codex written-call retry preserves buffered group progress', async (t) =
   assert.match(text(retry), /wrote a tool call as plain text/)
   host.finish('gb', 'The logs show a port conflict.')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
+  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.', 'The logs show a port conflict.'])
 })
 
 test('a Codex group turn keeps a repeated conclusion after a correction without retrying', async (t) => {
@@ -2705,7 +2705,13 @@ test('after the round went on, lines a member writes close together reach the gr
   await settle(() => host.agentOf('r1').calls.length === 1)
   const done = host.takePost()
   assert.deepEqual([done.source.late, done.source.done, done.source.askedBy], [true, true, 'a'])
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '索引也改完了。\n\n整理好了，在 docs/ 下。'))
+  // No settle-loop here: the held-step flush is awaited ahead of the final reply and
+  // both draw synchronously before the wake relay can be enqueued, so the in-memory
+  // room log is already final once the relay exists.
+  const batch = rt.roomOf('r1').log.filter(line => line.botId === 'b')
+  assert.equal(batch.at(-1).text, '整理好了，在 docs/ 下。', 'the final bubble carries only the final answer')
+  assert.equal(batch.find(line => line.text === '索引也改完了。') !== undefined, true, 'the held step line went out as its own post')
+  assert.ok(batch.find(line => line.text === '索引也改完了。')?.seq < batch.at(-1).seq, 'the held step line lands before the final answer')
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
   await settle(() => true)
   assert.deepEqual(host.agentOf('r1').calls, [])

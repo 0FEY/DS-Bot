@@ -1228,6 +1228,64 @@ test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus 
   assert.equal(db.listInbox(ddRoom.workId, { unreadOnly: true }).length, 0)
 })
 
+test('direct card continuation reconciliation never uses an old delivered watermark to swallow unread inbox input', (t) => {
+  const { db } = makeDb(t)
+  const work = db.createWork({ workId: 'w-card-reconcile', botId: 'botA', kind: 'task', status: 'waiting', sessionId: 'sess-card-reconcile' }).work
+  const first = db.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'unread request 1', wake: false })
+  const second = db.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'unread request 2', wake: false })
+  db.markDelivered(work.workId, second.message.seq)
+  assert.equal(db.getWork(work.workId).lastDeliveredSeq, second.message.seq)
+
+  const key = 'coord-direct:w-card-reconcile:question:card-1:test'
+  const generation = 'continuation-test-1'
+  db.updateWorkMeta(work.workId, meta => ({
+    ...(meta ?? {}),
+    pendingDirectContinuations: [{
+      idempotencyKey: key,
+      continuationToken: generation,
+      sessionId: 'sess-card-reconcile',
+      workId: work.workId,
+      content: [{ type: 'text', text: 'card answer' }],
+      source: {},
+      createdAt: 1,
+    }],
+  }))
+  const claim = db.claimDirectContinuation({
+    workId: work.workId,
+    owner: 'test',
+    sessionId: 'sess-card-reconcile',
+    idempotencyKey: key,
+    continuationToken: generation,
+  })
+  assert.equal(claim.claimed, true)
+  assert.equal(claim.throughSeq, 0, 'card continuation carries no inbox batch watermark')
+
+  const rec = db.reconcileDeliveryStatus({
+    workId: work.workId,
+    deliveryStatus: { status: 'completed', consumed: true, idempotencyKey: key, assistantText: 'card turn done' },
+    autoSettle: true,
+  })
+  assert.equal(rec.action, 'requeue', 'unread inbox input must keep the work alive')
+  const rows = db.listInbox(work.workId, { unreadOnly: false })
+  assert.deepEqual(rows.map(row => row.readAt ?? null), [null, null], 'both unread inbox rows remain unread')
+  assert.equal(db.getWork(work.workId).lastConsumedSeq, 0)
+  assert.equal(db.getWork(work.workId).status, 'queued')
+  assert.equal(first.message.readAt, null)
+})
+
+test('terminal settlement clears activeDelivery-only delivery metadata for every terminal outcome', (t) => {
+  const { db } = makeDb(t)
+  for (const outcome of ['done', 'failed', 'stopped']) {
+    const work = db.createWork({ workId: `w-terminal-active-delivery-${outcome}`, botId: 'botA', kind: 'task', status: 'running' }).work
+    db.updateWorkMeta(work.workId, meta => ({
+      ...(meta ?? {}),
+      activeDelivery: { idempotencyKey: `delivery-${outcome}`, throughSeq: 0, consumesInbox: false },
+    }))
+    db.settleWork({ workId: work.workId, outcome, force: true, summary: outcome })
+    assert.equal(db.getWork(work.workId).meta?.activeDelivery, undefined, `${outcome} must clear activeDelivery`)
+  }
+})
+
 test('install(rt) keeps coordination.sqlite lazy until written and exposes existingCoordDb/hasExistingCoordDb', () => {
   const dir = tempDir('dsb-coord-lazy-')
   const dbPath = join(dir, 'coordination.sqlite')
