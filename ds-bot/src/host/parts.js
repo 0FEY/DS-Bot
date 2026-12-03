@@ -5003,6 +5003,7 @@ export function install(rt) {
       rt.warn('ds-bot: %s could not move on to the picked model: %s', bot.name, error)
     }
   }
+  rt.followChatModel = followChatModel
 
   ctx.on('agent/request-error', async (payload, next) => {
     const failure = payload.failure
@@ -6553,5 +6554,4 @@ export function install(rt) {
   }
 
   Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
-  rt.followChatModel = followChatModel
 }
