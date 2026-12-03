@@ -636,6 +636,34 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('kickScheduler stops cleanly on write lease loss errors', async () => {
+    for (const code of ['ELOCKLOST', 'bot/read-only', 'coordination/readonly']) {
+      const home = makeHome()
+      const ctx = makeFakeCtx()
+      const warnings = []
+      const leaseError = Object.assign(new Error(`write lease lost: ${code}`), { code })
+      const coordDb = {
+        readonly: false,
+        isClosed: () => false,
+        claimReady() { throw leaseError },
+        listWorks: () => [],
+        peekReady: () => [],
+      }
+      const rt = {
+        ctx,
+        home,
+        coordDb,
+        readOnly: () => undefined,
+        warn: (...args) => warnings.push(args),
+      }
+      installAdapter(rt)
+
+      await rt.kickScheduler()
+      assert.deepEqual(warnings, [], `${code} is a clean scheduler stop, not a dispatch warning`)
+      ctx.dispose()
+    }
+  })
+
   it('kickScheduler avoids CLI livelock and merges concurrent workId kicks without dropping later targets', async () => {
     const home = makeHome()
     const cliAgent1 = makeFakeAgent('sess-cli-1')

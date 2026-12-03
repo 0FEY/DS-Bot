@@ -440,6 +440,7 @@ export function openCoordinationDb({
   }
   const assertWriteFence = writeFence ?? (() => {})
   const inMemory = dbPath === ':memory:'
+  if (!readonly) assertWriteFence()
   if (!readonly && !inMemory) {
     mkdirSync(dirname(dbPath), { recursive: true })
   }
@@ -501,6 +502,7 @@ export function openCoordinationDb({
   )
 
   const snapshotCorruptFilesBeforeClose = (corruptCause) => {
+    assertWriteFence()
     const backupCtx = createBackupContext()
     // Snapshot `-wal` and `-journal` BEFORE `conn.close()`, since SQLite may unlink
     // sidecar files while closing a malformed database handle.
@@ -529,6 +531,7 @@ export function openCoordinationDb({
 
   const backupAndClearCorruptFiles = (corruptCause, preSaved = undefined) => {
     if (inMemory || readonly) return
+    assertWriteFence()
     const backupCtx = preSaved ?? createBackupContext()
     let currentPath = dbPath
     try {
@@ -586,6 +589,7 @@ export function openCoordinationDb({
   }
 
   const openAndInit = (allowCorruptReset) => {
+    if (!readonly) assertWriteFence()
     let conn
     try {
       conn = readonly
@@ -691,6 +695,7 @@ export function openCoordinationDb({
           // while preserving full atomic crash-safe transactions. Switch only after
           // schema init/migration succeeds so a corrupt WAL-mode DB keeps its `-wal`
           // sidecar intact for pre-close backup before any reset.
+          assertWriteFence()
           conn.exec('PRAGMA journal_mode = DELETE')
         }
       }
@@ -1043,7 +1048,11 @@ export function openCoordinationDb({
         return result
       } catch (error) {
         txSettledEvents = []
-        try { db.exec('ROLLBACK') } finally { txDepth = 0 }
+        try {
+          if (!closed) db.exec('ROLLBACK')
+        } catch {} finally {
+          txDepth = 0
+        }
         throw error
       }
     }
@@ -1059,8 +1068,10 @@ export function openCoordinationDb({
     } catch (error) {
       txSettledEvents.length = settledMark
       try {
-        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
-        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        if (!closed) {
+          try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`) } catch {}
+          try { db.exec(`RELEASE SAVEPOINT ${sp}`) } catch {}
+        }
       } finally {
         txDepth -= 1
       }

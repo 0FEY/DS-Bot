@@ -822,6 +822,7 @@ test('a team write lease dies on lock loss and never revives after the lock is r
   const lease = rt.teamWriteLease()
   assert.equal(lease.access, 'locked')
   assert.doesNotThrow(() => rt.assertTeamWriteLease(lease))
+  assert.throws(() => rt.assertTeamWriteLease({ ...lease, access: 'unknown' }), { code: 'ELOCKLOST' })
 
   fs.writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-owner', since: Date.now() }))
   assert.equal(rt.teamWriteLease(), undefined)

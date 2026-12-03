@@ -438,6 +438,7 @@ export function install(rt) {
       // An unusable lock (a read-only or odd file system) must not stop the team; a
       // save that then cannot write still rejects.
       lockBroken = true
+      lockOwned = false
       holder = undefined
       warn('ds-bot: cannot lock %s, so another dsh on the same data could undo changes: %s', home, error)
     }
@@ -1358,6 +1359,7 @@ export function install(rt) {
       if (!lockBroken) throw leaseLockLostError()
       return
     }
+    if (lease.access !== 'locked') throw leaseLockLostError()
     if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) throw leaseLockLostError()
   }
 
