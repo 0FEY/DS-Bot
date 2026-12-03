@@ -351,10 +351,10 @@ test('200 stream frames across 10 animation frames: ComposerArea renders 0 times
   const root = createRoot(container)
   const team = makeTeam(true)
   try {
-    act(() => {
+    await act(async () => {
       root.render(h(Chat, { sessionId: 'b1', team }))
+      await tick()
     })
-    await tick()
     const stream = sse.get('b1')
     assert.ok(stream, 'session follow stream opened')
 
@@ -436,10 +436,10 @@ test('200 stream frames in a single animation frame coalesce into 1 Transcript c
   const root = createRoot(container)
   const team = makeTeam(true)
   try {
-    act(() => {
+    await act(async () => {
       root.render(h(Chat, { sessionId: 'b1', team }))
+      await tick()
     })
-    await tick()
     const stream = sse.get('b1')
     assert.ok(stream)
 
