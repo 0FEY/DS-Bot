@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
 import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -45,13 +45,15 @@ export { isOverloadFailure, normalizeFailureCode }
 export function turnFailure(error) {
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   const code = normalizeFailureCode(error)
-  const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
+  const status = httpStatusOfError(error, raw)
+  const authLike = code === 'AUTH' || (code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED' && (status === 401 || status === 403))
+  const message = authLike || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {
     code,
     message,
-    ...(typeof error?.status === 'number' ? { status: error.status } : {}),
+    ...(status === undefined ? {} : { status }),
     ...(requestId === undefined ? {} : { requestId }),
     ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
   }
@@ -2080,7 +2082,7 @@ export function install(rt) {
         const reason = event.data?.reason
         const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
         const failure = rawFailure !== undefined && overflowFailure
-          ? { ...rawFailure, code: 'CONTEXT_WINDOW_EXCEEDED' }
+          ? { ...rawFailure, code: rawFailure.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' }
           : rawFailure
         if (failure !== undefined) noteTurnFailure(id, failure)
         if (failure?.code === 'HOSTED_ENGINE_ROUTE') {
