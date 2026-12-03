@@ -816,6 +816,16 @@ export function install(rt) {
         let deliveryStatus
         try {
           deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
+          if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
+            const held = await rt.hasHeldPartDelivery?.(sessionId, work)
+            // A concurrent part retry may already have moved the original claim
+            // since the status query. Let that delivery finish with its original key.
+            if (held || rt.hasActiveWorkClaim?.(work.workId, work.claimToken)) {
+              liveTaskSessions.add(sessionId)
+              if (held) await rt.heldBack()
+              continue
+            }
+          }
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
           const corrupt = rt.isCorruptSessionError?.(error)

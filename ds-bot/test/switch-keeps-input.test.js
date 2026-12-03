@@ -566,6 +566,63 @@ test('a marked earlier part hands its kept input on after a restart, once, and i
   assert.deepEqual(second.state().switching, {})
 })
 
+test('a refused Bot delivery executes and settles once after restart', async t => {
+  let host = await start({ onFollowup(sid, message) {
+    if (sid !== 'b' && message.source?.coordWorkId === 'fg:b') throw new Error('new part refused delivery')
+  } })
+  t.after(() => host.stop())
+  const db = host.rt.coordDb
+  const { work: { workId } } = db.ensureForegroundWork({ botId: 'b', sessionId: 'b' })
+  db.receiveMessage({ workId, kind: 'ask', wake: true, payload: { role: 'ask_back', renderedText: 'Ask once' } })
+  await host.rt.kickScheduler()
+  const original = host.agentOf('b').calls.find(([, m]) => m.source.coordWorkId === workId)[1]
+  await moveWorkspace(host)
+  host.emit('b', 'turn/start', { turn: 1 })
+  await host.preStep('b', [original])
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await until(() => host.state().switching.b && host.agentOf('b').inbox.nextTurn.length === 1
+    && host.warnings.some(w => w.includes('new part refused delivery')))
+  assert.deepEqual(host.agentOf('b').inbox.nextTurn, [original])
+  assert.equal(db.getWork(workId).status, 'running')
+  const sid = host.rt.chatOf('b')
+  const home = host.home
+  await host.stop({ keep: true })
+
+  const queued = []
+  const events = []
+  host = await start({ home, services: { sessionQuery: {
+    observeSession: async id => ({ events: id === sid ? events : [], inheritedEventCount: 0 }),
+  } }, onFollowup(id, message) {
+    if (id === sid && message.source?.coordWorkId === workId) queued.push(message)
+  } })
+  const executions = []
+  let settlements = 0
+  const finishQueued = () => {
+    for (const message of queued.splice(0)) {
+      const turn = executions.length + 1
+      const before = host.rt.coordDb.getWork(workId).status
+      for (const [type, data] of [
+        ['turn/start', { turn }], ['user/message', message],
+        ['turn/end', { turn, reason: { kind: 'completed' } }],
+      ]) {
+        events.push({ seq: events.length + 1, type, data })
+        host.emit(sid, type, data)
+      }
+      executions.push(message.source.idempotencyKey)
+      if (before === 'running' && host.rt.coordDb.getWork(workId).status === 'idle') settlements++
+    }
+  }
+  await host.rt.adoptLiveWork()
+  await host.rt.kickScheduler()
+  finishQueued()
+  await host.rt.heldBack()
+  finishQueued()
+  assert.deepEqual(executions, [original.source.idempotencyKey])
+  assert.equal(settlements, 1)
+  assert.equal(host.rt.coordDb.getWork(workId).status, 'idle')
+  assert.deepEqual(host.agentOf('b').inbox.nextTurn, [])
+})
+
 test('a marked part that stayed current is woken for its kept input, once, in order', async (t) => {
   const fail = { create: true, flush: true }
   const host = await start({ fail, services })

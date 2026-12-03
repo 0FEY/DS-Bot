@@ -2893,8 +2893,8 @@ export function install(rt) {
       : base
   }
 
-  function followupPartInput(agent, message) {
-    const restoreClaim = rt.movePartDeliveryClaim?.(message, agent.id)
+  function followupPartInput(agent, message, heldSessionId) {
+    const restoreClaim = rt.movePartDeliveryClaim?.(message, agent.id, heldSessionId)
     try {
       agent.followup(message)
     } catch (error) {
@@ -2905,7 +2905,7 @@ export function install(rt) {
 
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
-  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false, onForwarded } = {}) {
+  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false, onForwarded, heldOrigins } = {}) {
     if (target === undefined || messages.length === 0) return
     await rt.ensureCapabilities(target)
     const agent = await rt.resolveAgent(target)
@@ -2946,7 +2946,7 @@ export function install(rt) {
       if (isSilentRelay(message)) {
         if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
       } else if (isWakingSource(message.source)) {
-        followupPartInput(agent, copy)
+        followupPartInput(agent, copy, heldOrigins?.get(message))
         flushNeeded = true
       } else {
         agent.inject(copy)
@@ -3326,6 +3326,18 @@ export function install(rt) {
 
   let heldBackRun
   let heldBackAgain = false
+  async function hasHeldPartDelivery(target, work) {
+    if (!work.activeDeliveryKey) return false
+    for (const [sid, owner] of Object.entries(state.switching ?? {})) {
+      if (sid === target || owner.missing || owner.contentBlocked || threadTargetOf(sid, owner) !== target) continue
+      const agent = await rt.resolveAgent(sid)
+      if ([...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(({ source }) =>
+        source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
+        && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken)) return true
+    }
+    return false
+  }
+
   function heldBack() {
     if (heldBackRun !== undefined) {
       heldBackAgain = true
@@ -3575,6 +3587,7 @@ export function install(rt) {
           }
         }
         const toForward = []
+        const heldOrigins = new Map()
         for (let i = 0; i < ready.length; i += 1) {
           const entry = ready[i]
           if (entry.owner.runtimeLost === true && entry.agent?.session !== undefined) {
@@ -3588,11 +3601,14 @@ export function install(rt) {
             const ex = msg.source?.exchangeId
             const superseded = (key !== undefined && latestTransferPart.get(key) > i)
               || (explicitTransfer === undefined && ex !== undefined && latestExchangePart.get(ex) > i)
-            if (!superseded) toForward.push(msg)
+            if (!superseded) {
+              heldOrigins.set(msg, entry.sessionId)
+              toForward.push(msg)
+            }
           }
         }
         if (isToolHistoryRepair) registerToolHistoryRecoveryMessages(target, toForward)
-        await forward(ready[ready.length - 1].owner, toForward, target, { recordToolHistoryRecovery: isToolHistoryRepair })
+        await forward(ready[ready.length - 1].owner, toForward, target, { recordToolHistoryRecovery: isToolHistoryRepair, heldOrigins })
         // Target admission is now durable on disk: remove acknowledged originals at once
         // so a later switch of `target` before reminder/archive cleanup cannot replay
         // prompts `target` already answered.
@@ -6553,5 +6569,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }

@@ -1246,13 +1246,27 @@ export function install(rt) {
     return busy
   }
 
+  // Startup reconciliation and the part retry can run in either order. Reattach
+  // the parked original before forwarding, including when the successor refuses again.
+  function restoreHeldPartClaim(sessionId, source) {
+    if (source?.kind !== SOURCE_KIND || !source.coordWorkId || !source.idempotencyKey
+      || activeWorkClaims.has(source.coordWorkId)) return
+    const work = rt.existingCoordDb?.()?.getWork(source.coordWorkId)
+    if (work?.status !== 'running' || work.activeDeliveryKey !== source.idempotencyKey
+      || work.claimToken !== source.coordClaimToken || work.activeDeliveryKey !== source.coordDeliveryKey
+      || pruneStaleActiveClaim(sessionId) !== undefined) return
+    activeClaims.set(sessionId, claimFromWork(work))
+    activeWorkClaims.set(work.workId, sessionId)
+  }
+
   // Reserve the successor for the exact delivery being handed on. A refused
   // enqueue puts ownership back; after admission even a failed flush can leave
   // a live turn on the successor, so the claim must stay with that turn.
-  function movePartDeliveryClaim(message, target) {
+  function movePartDeliveryClaim(message, target, heldSessionId) {
     const source = message.source
     const direct = source?.kind === REPLY_KIND && source.coordDirectContinuation === true
     if ((!direct && source?.kind !== SOURCE_KIND) || !source.coordWorkId || !source.idempotencyKey) return
+    if (heldSessionId !== undefined) restoreHeldPartClaim(heldSessionId, source)
     const from = activeWorkClaims.get(source.coordWorkId)
     if (from === undefined || from === target) return
     const claim = activeClaims.get(from)
@@ -3174,6 +3188,35 @@ export function install(rt) {
     if (liveEntry !== undefined && liveEntry.turn === -1) liveEntry.turn = turn
   }
 
+  function claimFromWork(work) {
+    const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
+      && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey
+      ? work.meta.activeDelivery
+      : undefined
+    const activeContinuation = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
+      && work.meta.activeDirectContinuation.idempotencyKey === work.activeDeliveryKey
+      && work.meta.activeDirectContinuation.claimToken === work.claimToken
+      ? work.meta.activeDirectContinuation
+      : undefined
+    const nonConsumingDelivery = activeDelivery?.consumesInbox === false
+    return {
+      workId: work.workId,
+      claimToken: work.claimToken,
+      claimedRevision: work.claimedRevision ?? work.revision,
+      claimedInboxSeq: work.claimedInboxSeq ?? work.lastDeliveredSeq ?? 0,
+      deliveryKey: work.activeDeliveryKey,
+      ...(typeof activeContinuation?.continuationToken === 'string' && activeContinuation.continuationToken !== ''
+        ? { continuationToken: activeContinuation.continuationToken }
+        : {}),
+      throughSeq: nonConsumingDelivery
+        ? 0
+        : (Number.isInteger(activeDelivery?.throughSeq) ? activeDelivery.throughSeq : (work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0)),
+      exactSeq: nonConsumingDelivery ? null : (Number.isInteger(activeDelivery?.exactSeq) ? activeDelivery.exactSeq : null),
+      ...(activeDelivery?.consumesInbox !== undefined ? { consumesInbox: activeDelivery.consumesInbox === true } : {}),
+      logicalAddress: work.logicalAddress,
+    }
+  }
+
   // Re-attaches an active claim after restart/reload (`adopt_live`) and wakes parked B2a
   // queued deliveries (`status: 'queued'`) in DSH without duplicating inbox entries.
   async function adoptActiveDelivery(work, sessionId, deliveryStatus) {
@@ -3202,32 +3245,7 @@ export function install(rt) {
       return true
     }
 
-    const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
-      && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey
-      ? work.meta.activeDelivery
-      : undefined
-    const activeContinuation = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
-      && work.meta.activeDirectContinuation.idempotencyKey === work.activeDeliveryKey
-      && work.meta.activeDirectContinuation.claimToken === work.claimToken
-      ? work.meta.activeDirectContinuation
-      : undefined
-    const nonConsumingDelivery = activeDelivery?.consumesInbox === false
-    const claimRecord = {
-      workId: work.workId,
-      claimToken: work.claimToken,
-      claimedRevision: work.claimedRevision ?? work.revision,
-      claimedInboxSeq: work.claimedInboxSeq ?? work.lastDeliveredSeq ?? 0,
-      deliveryKey: work.activeDeliveryKey,
-      ...(typeof activeContinuation?.continuationToken === 'string' && activeContinuation.continuationToken !== ''
-        ? { continuationToken: activeContinuation.continuationToken }
-        : {}),
-      throughSeq: nonConsumingDelivery
-        ? 0
-        : (Number.isInteger(activeDelivery?.throughSeq) ? activeDelivery.throughSeq : (work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0)),
-      exactSeq: nonConsumingDelivery ? null : (Number.isInteger(activeDelivery?.exactSeq) ? activeDelivery.exactSeq : null),
-      ...(activeDelivery?.consumesInbox !== undefined ? { consumesInbox: activeDelivery.consumesInbox === true } : {}),
-      logicalAddress: work.logicalAddress,
-    }
+    const claimRecord = claimFromWork(work)
     activeClaims.set(sessionId, claimRecord)
     activeWorkClaims.set(work.workId, sessionId)
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
