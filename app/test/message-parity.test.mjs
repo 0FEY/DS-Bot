@@ -1403,8 +1403,9 @@ test('every t() key in app/ui/src exists across all supported locales and previo
 test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, single-tilde disabled, and math/table copy serialization', async () => {
   await ensureKatex()
 
-  // 1. Desktop CJK strong matches upstream DSH `cjkFriendlyStrong` (close-side punctuation rule),
-  //    single-tilde is disabled while double-tilde stays, and non-prose contexts suffer zero leaks.
+  // 1. Desktop CJK strong handles both closing-side (matching upstream DSH `cjkFriendlyStrong`)
+  //    and opening-side CJK punctuation (`预算先写**「待报价」**，`, `WWST**「认证」**API`),
+  //    while keeping pure ASCII CommonMark, single-tilde disabled, and non-prose contexts leak-free.
   const collectStrongText = (mdast) => {
     const out = []
     const plain = n => (n.value ?? (Array.isArray(n.children) ? n.children.map(plain).join('') : ''))
@@ -1422,7 +1423,6 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     '中文**重要！**后续',
     '中文**步骤（一）**说明',
     '前缀 **「含`code`标题」**后续',
-    '这是**“重要”**内容',
     '\\*\\*重要！\\*\\*后续',
     '[x](https://example.com "中文**重要！**后续")',
     '[x](<https://example.com/中文**重要！**后续>)',
@@ -1450,8 +1450,32 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     }
   }
 
+  // Opening-side and bidirectional CJK punctuation strong cases (beyond upstream close-only).
+  const bidirectionalSamples = [
+    ['预算先写**「三星 Find 接入与认证：待报价」**，三星自家', ['「三星 Find 接入与认证：待报价」']],
+    ['主张写**「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」**。', ['「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」']],
+    ['这是**“重要”**内容', ['“重要”']],
+    ['支持**（可选）**功能与**(括号)**说明', ['（可选）', '(括号)']],
+    ['WWST**「认证」**API 和 2026**（草案）**v2', ['「认证」', '（草案）']],
+    ['**中文**「补充」**更多**', ['中文', '更多']],
+    ['*一**中文**，后面*', ['中文']],
+    ['foo**(bar)**baz', []],
+  ]
+  for (const [sample, expectedStrongs] of bidirectionalSamples) {
+    const sampleView = mountDom(React.createElement(MarkdownText, {
+      text: sample,
+      labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+    }))
+    try {
+      const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      assert.deepEqual(actualStrongs, expectedStrongs, `bidirectional CJK strong for: ${sample}`)
+    } finally {
+      sampleView.unmount()
+    }
+  }
+
   const md = [
-    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及这是**“字面”**内容和\\*\\*重要！\\*\\*后续。',
+    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及预算先写**「待报价」**，还有\\*\\*重要！\\*\\*后续。',
     '',
     '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
     '',
@@ -1484,8 +1508,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
   try {
     await flush()
     const strongs = Array.from(view.host.querySelectorAll('strong')).map(el => el.textContent)
-    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」'])
-    assert.ok(view.host.textContent.includes('这是**“字面”**内容'), 'opening-side-only CJK strong stays literal to match DSH plugin')
+    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」', '「待报价」'])
     assert.ok(view.host.textContent.includes('**重要！**后续'), 'escaped asterisks stay literal')
     const dels = Array.from(view.host.querySelectorAll('del')).map(el => el.textContent)
     assert.deepEqual(dels, ['已删除'], 'single ~ never triggers strikethrough while ~~ still works')
@@ -1496,7 +1519,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
     const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
     assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
-    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是**「y」**')
+    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是「y」')
     assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
 
     // 2. Copy selection restores `$...$` and `$$...$$` for math nodes, returns null for plain text.

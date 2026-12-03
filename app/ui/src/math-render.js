@@ -3,7 +3,10 @@
 // avoiding currency false positives (`$5 and $10`). KaTeX and its stylesheet load only
 // when a message actually contains math.
 import { createElement as h, memo, useEffect, useMemo, useState } from 'react'
-import { cjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
+import { attention } from 'micromark-core-commonmark'
+import { unicodePunctuation } from 'micromark-util-character'
+import { classifyCharacter } from 'micromark-util-classify-character'
+import { codes, constants } from 'micromark-util-symbol'
 
 let katexApi = null
 let katexLoadPromise = null
@@ -319,10 +322,98 @@ function walkMarkdownProse(text, onProseChar) {
   return out.join('')
 }
 
+const CJK_CHARACTER_RE = /\p{Script_Extensions=Han}|\p{Script_Extensions=Hiragana}|\p{Script_Extensions=Katakana}|\p{Script_Extensions=Hangul}|\p{Script_Extensions=Bopomofo}/u
+const CJK_OPEN_PUNCT_RE = /[「『（【《〈〔｛［“‘]/
+const CJK_CLOSE_PUNCT_RE = /[」』）】》〉〕｝］”’！？。，、：；]/
+const NON_OPEN_PUNCT_RE = /[」』）】》〉〕｝］”’！？。，、：；)\]}.,;:!?]/
+
+function isCjkCharacter(code) {
+  return code !== null && code >= 0 && CJK_CHARACTER_RE.test(String.fromCodePoint(code))
+}
+
+function isCjkOpenPunct(code) {
+  return code !== null && code >= 0 && CJK_OPEN_PUNCT_RE.test(String.fromCodePoint(code))
+}
+
+function isCjkClosePunct(code) {
+  return code !== null && code >= 0 && CJK_CLOSE_PUNCT_RE.test(String.fromCodePoint(code))
+}
+
+function isNonOpenPunct(code) {
+  return code !== null && code >= 0 && NON_OPEN_PUNCT_RE.test(String.fromCodePoint(code))
+}
+
+function tokenizeCjkFriendlyAttention(effects, ok, nok) {
+  const configuredAttentionMarkers = this.parser.constructs.attentionMarkers.null
+  if (configuredAttentionMarkers === undefined) {
+    throw new Error('micromark CommonMark attention markers are unavailable')
+  }
+  const attentionMarkers = configuredAttentionMarkers
+  const previous = this.previous
+  const before = classifyCharacter(previous)
+  let marker = codes.eof
+
+  return start
+
+  function start(code) {
+    if (code !== codes.asterisk) return nok(code)
+    marker = code
+    effects.enter('attentionSequence')
+    return inside(code)
+  }
+
+  function inside(code) {
+    if (code === marker) {
+      effects.consume(code)
+      return inside
+    }
+
+    const token = effects.exit('attentionSequence')
+    const after = classifyCharacter(code)
+    const commonMarkOpen = !after
+      || (after === constants.characterGroupPunctuation && Boolean(before))
+      || attentionMarkers.includes(code)
+    const commonMarkClose = !before
+      || (before === constants.characterGroupPunctuation && Boolean(after))
+      || attentionMarkers.includes(previous)
+    const markerCount = token.end.offset - token.start.offset
+    // Exclude closing/terminal punctuation on the opening side so patterns like
+    // `*一**中文**，后面*` still close `**` without tripping CommonMark's multiple-of-3 rule.
+    const cjkStrongOpen = markerCount >= 2 && (
+      (isCjkCharacter(previous) && unicodePunctuation(code) && !isNonOpenPunct(code))
+      || (previous !== null && !before && isCjkOpenPunct(code))
+    )
+    const cjkStrongClose = markerCount >= 2 && (
+      (unicodePunctuation(previous) && isCjkCharacter(code))
+      || (isCjkClosePunct(previous) && code !== null && !after)
+    )
+
+    token._open = commonMarkOpen || cjkStrongOpen
+    token._close = commonMarkClose || cjkStrongClose
+    return ok(code)
+  }
+}
+
+const cjkFriendlyStrongExtension = {
+  text: {
+    [codes.asterisk]: {
+      name: 'cjkFriendlyAttention',
+      resolveAll: attention.resolveAll,
+      tokenize: tokenizeCjkFriendlyAttention,
+    },
+  },
+}
+
 /**
- * Remark plugin that injects DSH's upstream `cjkFriendlyStrong` micromark syntax
- * extension via `micromarkExtensions`, keeping desktop CJK strong emphasis identical
- * to plugin mode (`dsh web`) with zero source-text mutation.
+ * Micromark syntax extension that allows `**` / `***` strong emphasis to both open and
+ * close cleanly across CJK text and punctuation without source-text mutation.
+ */
+export function cjkFriendlyStrong() {
+  return cjkFriendlyStrongExtension
+}
+
+/**
+ * Remark plugin that registers `cjkFriendlyStrong` via `micromarkExtensions`.
  */
 export function remarkCjkFriendlyStrong() {
   const data = this.data()
