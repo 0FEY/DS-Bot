@@ -76,6 +76,9 @@
     }
   },
   "dialogs": {
+    "app/ui/src/engine-settings.js": {
+      "role:'alertdialog'": 1
+    },
     "app/ui/src/image-lightbox.js": {
       "role:'dialog'": 1
     },
@@ -94,6 +97,9 @@
     "ds-bot/src/client/group-search.js": {
       "role:'dialog'": 1
     },
+    "ds-bot/src/client/inbox.js": {
+      "role:'dialog'": 1
+    },
     "ds-bot/src/client/memory-panel.js": {
       "role:'dialog'": 1
     },
@@ -102,6 +108,9 @@
     },
     "ds-bot/src/client/palette.js": {
       "role:'dialog'": 1
+    },
+    "ds-bot/src/client/providers-page.js": {
+      "role:'alertdialog'": 1
     },
     "ds-bot/src/client/reload-recovery.js": {
       "role:'alertdialog'": 1
@@ -122,11 +131,18 @@
     "ds-bot/src/client/usage-page.js": {
       "role:'dialog'": 1
     },
+    "ds-bot/src/client/user-message.js": {
+      "role:'dialog'": 1
+    },
     "ds-bot/src/client/voice.js": {
       "role:'dialog'": 1
     }
   },
-  "selects": {},
+  "selects": {
+    "app/ui/src/classic-session-ui.js": {
+      "h('select')": 2
+    }
+  },
   "sliders": {},
   "switches": {},
   "topBanners": {}

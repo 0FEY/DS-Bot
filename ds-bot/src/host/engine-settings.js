@@ -12,9 +12,15 @@ const MAX_SPEC_LENGTH = 500
 const AGENT_PRESET_SETTINGS_NS = 'agent-preset-registry'
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const CREDENTIAL_REF_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
+const MAX_CREDENTIAL_REFS = 16
+const MAX_CREDENTIAL_VALUE_BYTES = 16 * 1024
 const APP_BOOT_MODULE = '@deepseek-ai/dsh-app-boot'
+const PLUGIN_INVENTORY_MODULE = '@deepseek-ai/dsh-host-plugin-inventory'
 const CORE_DS_BOT_BUNDLES = new Set(['ds-bot', '@deepseek-ai/ds-bot', 'dsbot-engine', '@deepseek-ai/dsh-base'])
 const MAX_PKG_JSON_BYTES = 256 * 1024
+const INACTIVITY_DAYS = new Set([7, 30, 90])
+const DAY_MS = 86_400_000
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
@@ -243,21 +249,57 @@ export function install(rt) {
     if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
   }
 
-  async function passiveSessionMap(signal) {
+  const PASSIVE_LIST_TTL_MS = 3_000
+  let passiveCache
+  let passiveInFlight
+  let passiveEpoch = 0
+  const dropPassiveCache = () => {
+    passiveEpoch += 1
+    passiveCache = undefined
+    passiveInFlight = undefined
+  }
+  const offSaved = rt.onSaved?.(dropPassiveCache)
+  const offReleased = rt.onSessionReleased?.(dropPassiveCache)
+  const offUnarchiving = rt.onSessionUnarchiving?.(dropPassiveCache)
+  const safeEffect = (fn, label) => {
+    try {
+      if (typeof ctx.effect === 'function') ctx.effect(fn, label)
+    } catch { /* test stubs may expose a strict Proxy without `effect` */ }
+  }
+  safeEffect(() => () => {
+    offSaved?.()
+    offReleased?.()
+    offUnarchiving?.()
+    passiveEpoch += 1
+    passiveCache = undefined
+    passiveInFlight = undefined
+  }, 'ds-bot: engine-settings passive session cache')
+
+  async function fetchPassiveSessionMap() {
     const byId = new Map()
+    const timeout = AbortSignal.timeout(15_000)
     if (typeof ctx.sessionController?.list === 'function') {
       try {
-        const listed = await ctx.sessionController.list({}, signal ?? AbortSignal.timeout(15_000))
+        const listed = await ctx.sessionController.list({}, timeout)
         const items = Array.isArray(listed?.items) ? listed.items : (Array.isArray(listed) ? listed : [])
         for (const item of items) {
           const id = item?.sessionId ?? item?.id
           if (typeof id !== 'string' || id === '') continue
+          const updatedAt = Number.isFinite(item.updatedAt) ? item.updatedAt : 0
+          const projections = item.projections?.values
+          const lastPromptAt = projections?.sessionListMetadata?.lastPromptAt
           byId.set(id, {
             id,
             title: titleFromItem(item),
-            updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+            updatedAt,
+            ...(Number.isFinite(lastPromptAt) && lastPromptAt > 0 && updatedAt >= lastPromptAt
+              ? { activityHintAt: updatedAt } : {}),
             running: item.running === true,
             blank: item.blank === true,
+            subagent: item.origin === 'subagent',
+            awaitingInput: (projections?.userQuestions?.active?.length ?? 0) > 0
+              || (projections?.inbox?.['next-turn']?.length ?? 0) > 0
+              || (projections?.inbox?.['next-step']?.length ?? 0) > 0,
             cwd: typeof item.cwd === 'string' ? item.cwd : undefined,
           })
         }
@@ -267,7 +309,7 @@ export function install(rt) {
     const persistence = ctx.get?.('sessionPersistence')
     if (typeof persistence?.list === 'function') {
       try {
-        const snaps = await persistence.list({ signal: signal ?? AbortSignal.timeout(15_000) })
+        const snaps = await persistence.list({ signal: AbortSignal.timeout(15_000) })
         for (const snap of snaps ?? []) {
           const id = snap?.header?.id
           if (typeof id !== 'string' || id === '') continue
@@ -285,6 +327,35 @@ export function install(rt) {
     return byId
   }
 
+  async function passiveSessionMap(signal) {
+    if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    if (passiveCache !== undefined && Date.now() - passiveCache.at < PASSIVE_LIST_TTL_MS) {
+      return passiveCache.byId
+    }
+    if (passiveInFlight === undefined) {
+      const epoch = passiveEpoch
+      const run = fetchPassiveSessionMap().then((byId) => {
+        if (passiveInFlight === run) passiveInFlight = undefined
+        if (passiveEpoch === epoch) passiveCache = { at: Date.now(), byId }
+        return byId
+      }, (error) => {
+        if (passiveInFlight === run) passiveInFlight = undefined
+        throw error
+      })
+      passiveInFlight = run
+    }
+    const pending = passiveInFlight
+    if (!signal) return pending
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      signal.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
+
   function workspaceIdBySession() {
     const map = new Map()
     const workspaces = typeof ctx.workspaceRegistry?.list === 'function' ? ctx.workspaceRegistry.list() : []
@@ -294,28 +365,304 @@ export function install(rt) {
     return map
   }
 
+  const ownedByTeam = id => (typeof rt.isTeamSession === 'function'
+    ? rt.isTeamSession(id)
+    : rt.selfOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.pastOwners?.has?.(id) === true)
+
+  function classicSessionIds() {
+    const ids = new Set()
+    for (const agent of Object.values(state.agents ?? {})) {
+      for (const id of agent.sessions ?? []) ids.add(id)
+    }
+    return ids
+  }
+
+  const archivedIds = () => Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
+    ? ctx.workspaceRegistry.archivedSessionIds
+    : []
+
+  function hasBlockedWork(id) {
+    const agent = safeService('agents')?.get?.(id)
+    if (agent?.status === 'running'
+      || (agent?.inbox?.nextTurn?.length ?? 0) > 0
+      || (agent?.inbox?.nextStep?.length ?? 0) > 0
+      || rt.live?.get(id)?.turn !== undefined
+      || rt.hasPendingRecovery?.(id) === true
+      || rt.hasSubagents?.(id) === true
+      || rt.hasPendingApproval?.(id) === true
+      || rt.waitsForApproval?.(id) === true
+      || state.questions?.[id] !== undefined
+      || state.views?.[id] !== undefined
+      || (rt.unreadOf?.(id)?.length ?? 0) > 0) return true
+    if (typeof rt.runningJobs !== 'function') return false
+    const jobs = rt.runningJobs(id)
+    return jobs === undefined || jobs.length > 0
+  }
+
+  async function sessionActivityAt(id, signal) {
+    const query = safeService('sessionQuery')
+    if (typeof query?.observeSession !== 'function') return undefined
+    let observation
+    try {
+      observation = await query.observeSession(id, { projectionMode: 'all', signal })
+      const projections = observation.projections?.values
+      const nextTurn = projections?.inbox?.['next-turn']
+      const nextStep = projections?.inbox?.['next-step']
+      const questions = projections?.userQuestions?.active
+      if (![nextTurn, nextStep, questions].every(items => Array.isArray(items) && items.length === 0)) return undefined
+      let latest
+      for (const event of observation.events) {
+        if (event.type !== 'user/message' && event.type !== 'assistant/message'
+          && !(event.type === 'agent/inbox/spliced'
+            && event.data.inserted.some(message => message.source.kind === 'schedule'))) continue
+        if (!Number.isFinite(event.time) || event.time <= 0) return undefined
+        latest = Math.max(latest ?? 0, event.time)
+      }
+      return latest
+    } catch {
+      return undefined
+    } finally {
+      observation?.[Symbol.dispose]()
+    }
+  }
+
+  function safeService(name) {
+    if (typeof ctx.get === 'function') return ctx.get(name)
+    return ctx[name]
+  }
+
   function settingsService() {
-    return ctx.get?.('settings') ?? ctx.settings
+    return safeService('settings')
   }
 
   function accountService() {
-    return ctx.get?.('deepseekAccount') ?? ctx.deepseekAccount
+    return safeService('deepseekAccount')
   }
 
   function pluginManagerService() {
-    return ctx.get?.('pluginManager') ?? ctx.pluginManager
+    return safeService('pluginManager')
+  }
+
+  function pluginInventoryService() {
+    return safeService('pluginInventory')
+  }
+
+  let pluginInventoryPromise = null
+  const loadPluginInventory = () => {
+    pluginInventoryPromise ??= (async () => {
+      try {
+        const loader = ctx.get?.('loader')
+        if (typeof loader?.import === 'function') {
+          const exports = await loader.import(PLUGIN_INVENTORY_MODULE)
+          return exports?.readPluginInventory ?? exports?.default?.readPluginInventory ?? null
+        }
+        const mod = await import(PLUGIN_INVENTORY_MODULE)
+        return mod?.readPluginInventory ?? null
+      } catch {
+        return null
+      }
+    })()
+    return pluginInventoryPromise
   }
 
   function agentPresetsService() {
-    return ctx.get?.('agentPresets') ?? ctx.agentPresets
+    return safeService('agentPresets')
   }
 
   function webService() {
-    return ctx.get?.('web') ?? ctx.web
+    return safeService('web')
   }
 
   function llmService() {
-    return ctx.get?.('llm') ?? ctx.llm
+    return safeService('llm')
+  }
+
+  function credentialsService() {
+    return safeService('credentials')
+  }
+
+  function validateCredentialRef(raw) {
+    const ref = typeof raw === 'string' ? raw.trim() : ''
+    if (!CREDENTIAL_REF_RE.test(ref)) throw invalid('A valid credential reference is required')
+    return ref
+  }
+
+  const providerKeyRefFor = provider => `${String(provider).toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+
+  function addValidRef(set, raw) {
+    if (typeof raw !== 'string') return
+    const trimmed = raw.trim()
+    if (CREDENTIAL_REF_RE.test(trimmed)) set.add(trimmed)
+  }
+
+  function schemaDefaultOf(schema, key) {
+    if (!schema || typeof schema !== 'object') return undefined
+    const refs = schema.refs
+    const at = node => (typeof node === 'number' || typeof node === 'string' ? refs?.[String(node)] : node)
+    const root = at(schema.uid ?? schema)
+    const dict = root?.dict ?? (Array.isArray(root?.list) ? root.list.map(at).find(item => item?.dict)?.dict : undefined)
+    const field = at(dict?.[key])
+    return typeof field?.meta?.default === 'string' ? field.meta.default.trim() : undefined
+  }
+
+  function collectSchemaCredentialDefaults(schema, out) {
+    if (!schema || typeof schema !== 'object') return
+    const refs = schema.refs
+    const at = node => (typeof node === 'number' || typeof node === 'string' ? refs?.[String(node)] : node)
+    const seen = new Set()
+    const walk = (rawNode, depth) => {
+      if (depth > 6) return
+      const node = at(rawNode)
+      if (!node || typeof node !== 'object' || seen.has(node)) return
+      seen.add(node)
+      if (node.meta?.role === 'credential-ref' && typeof node.meta?.default === 'string') {
+        addValidRef(out, node.meta.default)
+      }
+      if (node.dict && typeof node.dict === 'object') {
+        for (const child of Object.values(node.dict)) walk(child, depth + 1)
+      }
+      if (Array.isArray(node.list)) {
+        for (const child of node.list) walk(child, depth + 1)
+      }
+      if (node.inner) walk(node.inner, depth + 1)
+    }
+    walk(schema.uid ?? schema, 0)
+  }
+
+  function collectObjApiKeyEnvs(node, out, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 5) return
+    if (Array.isArray(node)) {
+      for (const item of node) collectObjApiKeyEnvs(item, out, depth + 1)
+      return
+    }
+    for (const [key, val] of Object.entries(node)) {
+      if (typeof val === 'string' && /apikeyenv$/i.test(key)) {
+        addValidRef(out, val)
+      } else if (val && typeof val === 'object') {
+        collectObjApiKeyEnvs(val, out, depth + 1)
+      }
+    }
+  }
+
+  const WEB_CREDENTIAL_FIELDS = {
+    'web-search-deepseek': ['apiKeyEnv'],
+    'web-deepseek-api': ['searchApiKeyEnv', 'fetchApiKeyEnv'],
+  }
+
+  async function webCredentialPolicy() {
+    const staticDefaults = new Set()
+    const configured = new Set()
+    const modelRefs = new Set()
+
+    const settings = settingsService()
+    let descriptors = []
+    if (settings && typeof settings.describe === 'function') {
+      try {
+        const listed = settings.describe({ redactSecrets: true })
+        if (Array.isArray(listed)) descriptors = listed
+      } catch {}
+    }
+
+    for (const desc of descriptors) {
+      const ns = String(desc?.ns ?? '')
+      const webFields = WEB_CREDENTIAL_FIELDS[ns]
+      if (webFields) {
+        for (const field of webFields) {
+          addValidRef(staticDefaults, schemaDefaultOf(desc?.schema, field))
+          addValidRef(staticDefaults, desc?.base?.[field])
+          addValidRef(configured, desc?.value?.[field])
+        }
+        continue
+      }
+      // Every non-web-search namespace's credential refs (e.g. llm-deepseek-api-key, llm-pi-ai)
+      // are owned by that component and must never be mutated through web-search settings.
+      collectSchemaCredentialDefaults(desc?.schema, modelRefs)
+      collectObjApiKeyEnvs(desc?.value, modelRefs)
+      collectObjApiKeyEnvs(desc?.base, modelRefs)
+      collectObjApiKeyEnvs(desc?.user, modelRefs)
+      if (ns === 'llm-pi-ai') {
+        for (const layer of [desc?.value?.providers, desc?.base?.providers, desc?.user?.providers]) {
+          if (!layer || typeof layer !== 'object') continue
+          for (const id of Object.keys(layer)) addValidRef(modelRefs, providerKeyRefFor(id))
+        }
+      }
+    }
+
+    const llm = llmService()
+    if (llm && typeof llm.listConfigurableProviders === 'function') {
+      try {
+        for (const entry of llm.listConfigurableProviders() ?? []) {
+          if (typeof entry?.provider === 'string' && entry.provider.trim() !== '') {
+            addValidRef(modelRefs, providerKeyRefFor(entry.provider.trim()))
+          }
+          for (const env of entry?.nativeAuth?.env ?? []) addValidRef(modelRefs, env)
+          for (const env of entry?.baseURLEnv ?? []) addValidRef(modelRefs, env)
+        }
+      } catch {}
+    }
+    if (llm && typeof llm.listProviders === 'function') {
+      try {
+        for (const provider of llm.listProviders() ?? []) {
+          if (typeof provider?.id === 'string' && provider.id.trim() !== '') {
+            addValidRef(modelRefs, providerKeyRefFor(provider.id.trim()))
+          }
+        }
+      } catch {}
+    }
+    if (typeof rt.cachedCatalog === 'function') {
+      try {
+        for (const entry of rt.cachedCatalog() ?? []) {
+          if (typeof entry?.provider === 'string' && entry.provider.trim() !== '') {
+            addValidRef(modelRefs, providerKeyRefFor(entry.provider.trim()))
+          }
+        }
+      } catch {}
+    }
+
+    const creds = credentialsService()
+    if (creds && typeof creds.listRecords === 'function') {
+      try {
+        for (const record of await creds.listRecords() ?? []) {
+          const key = typeof record?.key === 'string' ? record.key : ''
+          const scope = key.includes('/') ? key.slice(0, key.indexOf('/')) : ''
+          const id = key.includes('/') ? key.slice(key.indexOf('/') + 1) : ''
+          if (/^(?:llm|model|provider|deepseek-account)/i.test(scope)) {
+            addValidRef(modelRefs, record?.ref)
+            addValidRef(modelRefs, record?.env)
+            if (id) addValidRef(modelRefs, providerKeyRefFor(id))
+          }
+        }
+      } catch {}
+    }
+
+    return { staticDefaults, configured, modelRefs }
+  }
+
+  function checkWebCredentialAccess(ref, policy, { forWrite }) {
+    const inStatic = policy.staticDefaults.has(ref)
+    const inConfigured = policy.configured.has(ref)
+    if (!inStatic && !inConfigured) {
+      throw refused(`Credential reference "${ref}" is not managed by web search settings`)
+    }
+    if (policy.modelRefs.has(ref)) {
+      if (forWrite || !inStatic) {
+        throw refused(`Credential "${ref}" is managed by model settings. Update it in Settings → Models.`)
+      }
+      return { managedBy: 'models' }
+    }
+    return { managedBy: null }
+  }
+
+  function cleanCredentialInfo(info, extra = {}) {
+    return {
+      configured: Boolean(info?.configured),
+      writable: extra.managedBy === 'models' ? false : info?.writable !== false,
+      ...(typeof info?.source === 'string' && info.source !== '' ? { source: info.source } : {}),
+      ...(extra.managedBy ? { managedBy: extra.managedBy } : {}),
+    }
   }
 
   function cleanWebProvider(provider) {
@@ -327,7 +674,7 @@ export function install(rt) {
   }
 
   function profileContextService() {
-    return ctx.get?.('profileContext') ?? ctx.profileContext ?? null
+    return safeService('profileContext') ?? null
   }
 
   function resolveUiPluginsPath() {
@@ -554,6 +901,34 @@ export function install(rt) {
         const view = await account.signOut(accountClientOf(body, rt))
         return { available: true, view }
       }
+      case 'account-running-tasks': {
+        const account = accountService()
+        if (account === undefined) return { available: false, running: false }
+        let running = false
+        let unknown = false
+        if (typeof account.hasRunningAccountTasks === 'function') {
+          try {
+            running = Boolean(await account.hasRunningAccountTasks())
+          } catch {
+            unknown = true
+          }
+        }
+        if (!running) {
+          for (const viewFn of [rt.workView, rt.roomWorkView, rt.agentWorkView, rt.turnsView]) {
+            if (typeof viewFn !== 'function') continue
+            try {
+              const map = viewFn()
+              if (map && typeof map === 'object' && Object.keys(map).length > 0) {
+                running = true
+                break
+              }
+            } catch {
+              unknown = true
+            }
+          }
+        }
+        return { available: true, running, ...(unknown ? { unknown: true } : {}) }
+      }
       case 'plugins-list': {
         const pm = pluginManagerService()
         if (pm === undefined) return { available: false, bundles: [], plugins: [] }
@@ -600,6 +975,78 @@ export function install(rt) {
           ...(uiPluginsDir ? { uiPluginsDir } : {}),
           bundles,
           plugins,
+        }
+      }
+      case 'plugins-inventory': {
+        const fiberPhaseOf = (phase, state) => {
+          if (typeof phase === 'string' || phase === null) return phase
+          if (state === 0) return 'pending'
+          if (state === 1) return 'loading'
+          if (state === 2) return 'active'
+          if (state === 3) return 'failed'
+          if (state === 5) return 'unloading'
+          return null
+        }
+        const cleanInventoryEntry = entry => ({
+          entryId: String(entry?.entryId ?? entry?.id ?? ''),
+          moduleName: String(entry?.moduleName ?? ''),
+          enabled: entry?.enabled !== false,
+          fiberPhase: fiberPhaseOf(entry?.fiberPhase, entry?.fiberState),
+          ...(typeof entry?.diagnostic === 'string' && entry.diagnostic !== '' ? { diagnostic: entry.diagnostic } : {}),
+          ...(entry?.meta === undefined ? {} : { meta: entry.meta }),
+        })
+        const cleanPresetGroup = group => ({
+          id: String(group?.id ?? ''),
+          ...(typeof group?.name === 'string' && group.name !== '' ? { name: group.name } : {}),
+          isDefault: Boolean(group?.isDefault),
+          ...(typeof group?.broken === 'string' && group.broken !== '' ? { broken: group.broken } : {}),
+          rows: Array.isArray(group?.rows)
+            ? group.rows.map(row => ({
+              entryId: row?.entryId === null || row?.entryId === undefined ? null : String(row.entryId),
+              moduleName: String(row?.moduleName ?? ''),
+              enabled: row?.enabled === 'conditional' ? 'conditional' : Boolean(row?.enabled),
+              ...(typeof row?.condition === 'string' && row.condition !== '' ? { condition: row.condition } : {}),
+              fiberPhase: fiberPhaseOf(row?.fiberPhase, row?.fiberState),
+              ...(row?.meta === undefined ? {} : { meta: row.meta }),
+            }))
+            : [],
+        })
+        const svc = pluginInventoryService()
+        if (svc !== undefined && typeof svc.list === 'function') {
+          try {
+            const snap = await svc.list()
+            return {
+              available: true,
+              entries: Array.isArray(snap?.entries) ? snap.entries.map(cleanInventoryEntry) : [],
+              agentPresets: Array.isArray(snap?.agentPresets) ? snap.agentPresets.map(cleanPresetGroup) : [],
+            }
+          } catch {}
+        }
+        const readFn = await loadPluginInventory()
+        const loader = safeService('loader')
+        if (typeof readFn === 'function' && loader && typeof loader.entries === 'function') {
+          try {
+            const snap = await readFn({ get: safeService, loader, baseUrl: ctx.baseUrl })
+            return {
+              available: true,
+              entries: Array.isArray(snap?.entries) ? snap.entries.map(cleanInventoryEntry) : [],
+              agentPresets: Array.isArray(snap?.agentPresets) ? snap.agentPresets.map(cleanPresetGroup) : [],
+            }
+          } catch {}
+        }
+        const pm = pluginManagerService()
+        const presets = agentPresetsService()
+        if (pm === undefined && presets === undefined) {
+          return { available: false, entries: [], agentPresets: [] }
+        }
+        const [rawPlugins, rawCompositions] = await Promise.all([
+          typeof pm?.listPlugins === 'function' ? pm.listPlugins() : [],
+          typeof presets?.compositionInventory === 'function' ? presets.compositionInventory() : [],
+        ])
+        return {
+          available: true,
+          entries: Array.isArray(rawPlugins) ? rawPlugins.map(cleanInventoryEntry) : [],
+          agentPresets: Array.isArray(rawCompositions) ? rawCompositions.map(cleanPresetGroup) : [],
         }
       }
       case 'plugins-open-ui-dir': {
@@ -732,16 +1179,7 @@ export function install(rt) {
       }
       case 'archived-list': {
         await rt.load()
-        const ids = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-          ? [...ctx.workspaceRegistry.archivedSessionIds]
-          : []
-        const ownedByTeam = id => (typeof rt.isTeamSession === 'function'
-          ? rt.isTeamSession(id)
-          : rt.selfOf?.(id) !== undefined
-            || rt.botOf?.(id) !== undefined
-            || rt.roomOf?.(id) !== undefined
-            || rt.pastOwners?.has?.(id) === true)
-        const restorableIds = ids.reverse().filter(id => !ownedByTeam(id))
+        const restorableIds = [...archivedIds()].reverse().filter(id => !ownedByTeam(id))
         const byId = restorableIds.length > 0 ? await passiveSessionMap(signal) : new Map()
         const sessions = restorableIds.map((id) => {
           const meta = byId.get(id)
@@ -760,18 +1198,10 @@ export function install(rt) {
         await rt.load()
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
         if (sessionId === '') throw invalid('A session id is required')
-        const archived = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-          ? ctx.workspaceRegistry.archivedSessionIds
-          : []
-        if (!archived.includes(sessionId)) throw notFound('This session is not archived')
-        const ownedByTeam = typeof rt.isTeamSession === 'function'
-          ? rt.isTeamSession(sessionId)
-          : rt.selfOf?.(sessionId) !== undefined
-            || rt.botOf?.(sessionId) !== undefined
-            || rt.roomOf?.(sessionId) !== undefined
-            || rt.pastOwners?.has?.(sessionId) === true
-        if (ownedByTeam) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
+        if (!archivedIds().includes(sessionId)) throw notFound('This session is not archived')
+        if (ownedByTeam(sessionId)) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
         await ctx.workspaceRegistry.unarchiveSession(sessionId)
+        dropPassiveCache()
         let adoptedAgentId = null
         const ownedByAgent = rt.agentOf?.(sessionId) !== undefined
         if (!ownedByAgent && body.adopt !== false) {
@@ -796,6 +1226,78 @@ export function install(rt) {
           search: Array.isArray(raw?.search) ? raw.search.map(cleanWebProvider).filter(p => p.id !== '') : [],
           fetch: Array.isArray(raw?.fetch) ? raw.fetch.map(cleanWebProvider).filter(p => p.id !== '') : [],
         }
+      }
+      case 'credentials-describe': {
+        const creds = credentialsService()
+        if (creds === undefined || typeof creds.describe !== 'function') {
+          return { available: false, views: {} }
+        }
+        const rawRefs = Array.isArray(body.refs) ? body.refs : (body.ref !== undefined ? [body.ref] : [])
+        if (rawRefs.length === 0 || rawRefs.length > MAX_CREDENTIAL_REFS) {
+          throw invalid('Credential describe requires 1 to 16 references')
+        }
+        const unique = [...new Set(rawRefs.map(validateCredentialRef))]
+        const policy = await webCredentialPolicy()
+        const accessByRef = new Map()
+        for (const ref of unique) {
+          accessByRef.set(ref, checkWebCredentialAccess(ref, policy, { forWrite: false }))
+        }
+        const views = {}
+        for (const ref of unique) {
+          const info = await creds.describe(ref)
+          views[ref] = cleanCredentialInfo(info, accessByRef.get(ref))
+        }
+        return { available: true, views }
+      }
+      case 'credentials-set': {
+        writeCheck()
+        const settings = settingsService()
+        if (settings !== undefined && !settings.writable) {
+          throw refused('Engine settings are read-only in this profile')
+        }
+        const creds = credentialsService()
+        if (creds === undefined || typeof creds.set !== 'function') {
+          throw refused('Credential storage is not available on this host')
+        }
+        const ref = validateCredentialRef(body.ref)
+        const policy = await webCredentialPolicy()
+        checkWebCredentialAccess(ref, policy, { forWrite: true })
+        const value = typeof body.value === 'string' ? body.value.trim() : ''
+        if (value === '' || Buffer.byteLength(value, 'utf8') > MAX_CREDENTIAL_VALUE_BYTES) {
+          throw invalid('A non-empty credential value is required')
+        }
+        if (typeof creds.describe === 'function') {
+          const current = await creds.describe(ref)
+          if (current?.writable === false) {
+            throw refused(`Credential "${ref}" is managed externally and cannot be modified here`)
+          }
+        }
+        await creds.set(ref, value)
+        const info = typeof creds.describe === 'function' ? await creds.describe(ref) : { configured: true, writable: true }
+        return { ref, ...cleanCredentialInfo(info) }
+      }
+      case 'credentials-unset': {
+        writeCheck()
+        const settings = settingsService()
+        if (settings !== undefined && !settings.writable) {
+          throw refused('Engine settings are read-only in this profile')
+        }
+        const creds = credentialsService()
+        if (creds === undefined || typeof creds.unset !== 'function') {
+          throw refused('Credential storage is not available on this host')
+        }
+        const ref = validateCredentialRef(body.ref)
+        const policy = await webCredentialPolicy()
+        checkWebCredentialAccess(ref, policy, { forWrite: true })
+        if (typeof creds.describe === 'function') {
+          const current = await creds.describe(ref)
+          if (current?.writable === false || current?.source === 'env') {
+            throw refused(`Credential "${ref}" is managed externally and cannot be cleared here`)
+          }
+        }
+        await creds.unset(ref)
+        const info = typeof creds.describe === 'function' ? await creds.describe(ref) : { configured: false, writable: true }
+        return { ref, ...cleanCredentialInfo(info) }
       }
       case 'model-catalog': {
         const llm = llmService()
@@ -844,10 +1346,7 @@ export function install(rt) {
       }
       case 'classic-sessions': {
         await rt.load()
-        const agentIds = new Set()
-        for (const agent of Object.values(state.agents ?? {})) {
-          for (const sid of agent.sessions ?? []) agentIds.add(sid)
-        }
+        const agentIds = classicSessionIds()
         if (agentIds.size === 0) return { sessions: [] }
         const [byId, wsBySession] = await Promise.all([
           passiveSessionMap(signal),
@@ -865,6 +1364,73 @@ export function install(rt) {
           }
         })
         return { sessions }
+      }
+      case 'inactive-sessions-set': {
+        writeCheck()
+        await rt.load()
+        const { days } = body
+        if (days !== null && !INACTIVITY_DAYS.has(days)) throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
+        const commit = () => {
+          if (days === null) delete state.prefs.classicInactivityDays
+          else state.prefs.classicInactivityDays = days
+        }
+        await rt.save({
+          required: true,
+          stage: () => {
+            const prefs = state.prefs
+            const hadValue = Object.hasOwn(prefs, 'classicInactivityDays')
+            const previous = prefs.classicInactivityDays
+            commit()
+            return () => {
+              if (hadValue) prefs.classicInactivityDays = previous
+              else delete prefs.classicInactivityDays
+            }
+          },
+          commit,
+        })
+        return { enabled: days !== null, days }
+      }
+      case 'inactive-sessions': {
+        await rt.load()
+        const days = state.prefs?.classicInactivityDays
+        if (!INACTIVITY_DAYS.has(days)) return { enabled: false, days: null, sessions: [] }
+        const result = { enabled: true, days, sessions: [] }
+        if (classicSessionIds().size === 0 || rt.schedulesPending?.() === true) return result
+        const [byId, scheduled] = await Promise.all([
+          passiveSessionMap(signal),
+          rt.blockedScheduleSessionIds?.(),
+        ])
+        if (rt.schedulesPending?.() === true) return result
+        const archived = new Set(archivedIds())
+        const workspaces = workspaceIdBySession()
+        const now = Date.now()
+        const cutoff = now - days * DAY_MS
+        const timeout = AbortSignal.timeout(15_000)
+        const historySignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+        for (const id of classicSessionIds()) {
+          const meta = byId.get(id)
+          if (meta?.activityHintAt === undefined || meta.activityHintAt >= cutoff
+            || meta.running || meta.blank || meta.subagent || meta.awaitingInput
+            || ownedByTeam(id) || archived.has(id) || scheduled?.has(id) || hasBlockedWork(id)) continue
+          if (historySignal.aborted) break
+          const activityAt = await sessionActivityAt(id, historySignal)
+          if (activityAt === undefined || hasBlockedWork(id)) continue
+          const updatedAt = Math.max(meta.activityHintAt, activityAt)
+          if (updatedAt >= cutoff) continue
+          result.sessions.push({
+            id,
+            title: meta.title,
+            updatedAt,
+            inactiveDays: Math.floor((now - updatedAt) / DAY_MS),
+            ...(workspaces.has(id) ? { workspaceId: workspaces.get(id) } : {}),
+            ...(meta.cwd ? { cwd: meta.cwd } : {}),
+          })
+        }
+        signal?.throwIfAborted()
+        if (timeout.aborted) throw refused('Classic inactivity preview timed out')
+        if (rt.schedulesPending?.() === true) return { ...result, sessions: [] }
+        result.sessions.sort((a, b) => a.updatedAt - b.updatedAt)
+        return result
       }
       default:
         throw notFound(`Unknown endpoint engine-${name}`)

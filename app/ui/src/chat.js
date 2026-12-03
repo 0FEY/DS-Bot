@@ -14,7 +14,10 @@ import {
   withdrawQueuedText,
 } from './composer-area.js'
 import { revokeUrl } from './failed-send-bar.js'
+import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
+import { createClassicSessionData } from './classic-session-data.js'
+import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
 
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
@@ -77,12 +80,10 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     return selection?.text ?? null
   }, [selection])
 
-  const inputActions = useMemo(() => ({
-    insertQuote: (raw) => {
-      if (typeof insertQuoteRef?.current !== 'function') return false
-      return insertQuoteRef.current(raw) === true
-    },
-  }), [insertQuoteRef])
+  const inputActions = useMemo(() => {
+    const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
+    return { insertQuote, insertAnnotation: insertQuote }
+  }, [insertQuoteRef])
 
   const place = useCallback((rect) => {
     if (!rect || typeof window === 'undefined') return null
@@ -226,17 +227,21 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
 // One conversation in the main view, split into `Transcript` (subscribes to the live
 // streaming session log) and `ComposerArea` (composer, docks, and queue, isolated from
 // streaming frames so streaming tokens never re-render the input or docks).
-export function Chat({ sessionId, team, registry, classic = false }) {
+export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange }) {
   const { actions, hooks, chat: feed } = team
-  const roster = hooks.useRoster(value => value)
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
+  const bot = hooks.useRoster(value => value.byId[sessionId])
+  const room = hooks.useRoster(value => value.roomsById[sessionId])
   const isRoom = room !== undefined
   // Always follow the Bot's current segment (parts may roll over mid-conversation).
   const activeSessionId = isRoom ? sessionId : (bot ? currentPart(bot) : sessionId)
-  const agentId = !isRoom && !bot ? (roster.agentOf?.[activeSessionId] ?? roster.agentOf?.[sessionId]) : undefined
+  const agentId = hooks.useRoster(value => (!isRoom && !bot ? (value.agentOf?.[activeSessionId] ?? value.agentOf?.[sessionId]) : undefined))
+  const readOnly = hooks.useRoster(value => Boolean(value.readOnly))
   const isAgent = agentId !== undefined
   const isClassic = Boolean(classic || isAgent)
+  const classicSessionId = isAgent ? activeSessionId : null
+  const classicData = useMemo(() => classicSessionId ? createClassicSessionData(classicSessionId) : null, [classicSessionId])
+  const classicTabs = useClassicTab()
+  const traceActive = Boolean(classicData && classicTabs.tab === 'trace')
   const name = bot?.name ?? room?.name ?? (isAgent ? 'DSH Agent' : '')
 
   const [pending, setPending] = useState([])
@@ -255,7 +260,7 @@ export function Chat({ sessionId, team, registry, classic = false }) {
   const isRoomRef = useRef(isRoom)
   isRoomRef.current = isRoom
   const chatRef = useRef(null)
-  const composerRootRef = useRef(null)
+  const [composerRootEl, setComposerRootEl] = useState(null)
   const scroller = useRef(null)
   const seenQueuedIdsRef = useRef(new Set())
 
@@ -317,6 +322,10 @@ export function Chat({ sessionId, team, registry, classic = false }) {
   }, [clearPendingUsers])
 
   const viewingSubagent = !isRoom && subagentStack.length > 0 ? subagentStack.at(-1) : null
+  useEffect(() => {
+    onViewingSubagentChange?.(Boolean(viewingSubagent))
+    return () => { onViewingSubagentChange?.(false) }
+  }, [Boolean(viewingSubagent), onViewingSubagentChange])
   const viewedSessionId = viewingSubagent ? viewingSubagent.sessionId : activeSessionId
   const subagentAncestors = useMemo(() => {
     if (!viewingSubagent || subagentStack.length <= 1 || !activeSessionId) return undefined
@@ -338,31 +347,44 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     transcriptRef.current?.resetFollow?.()
     setSubagentStack(prev => prev.slice(0, Math.max(0, depth)))
   }, [])
-
-  useEffect(() => {
-    document.body?.toggleAttribute?.('data-bt-room', isRoom)
-    return () => { document.body?.removeAttribute?.('data-bt-room') }
-  }, [isRoom])
-
-  useEffect(() => {
-    const root = composerRootRef.current
-    const chatEl = chatRef.current
-    if (!root || !chatEl) return undefined
-    const writeHeight = () => {
-      const hPx = Math.round(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
-      if (hPx > 0) chatEl.style.setProperty('--bt-composer-h', `${hPx}px`)
-    }
-    writeHeight()
-    if (typeof ResizeObserver !== 'function') return undefined
-    const observer = new ResizeObserver(writeHeight)
-    observer.observe(root)
-    return () => observer.disconnect()
+  const selectClassicSubagent = useCallback((path) => {
+    transcriptRef.current?.resetFollow?.()
+    setSubagentStack(path)
   }, [])
 
+  useEffect(() => {
+    const root = composerRootEl
+    const chatEl = chatRef.current
+    if (!root || !chatEl) return undefined
+    let lastPx = 0
+    const applyPx = (raw) => {
+      const hPx = Math.round(raw)
+      if (hPx > 0 && hPx !== lastPx) {
+        lastPx = hPx
+        const next = `${hPx}px`
+        if (chatEl.style.getPropertyValue('--bt-composer-h') !== next) {
+          chatEl.style.setProperty('--bt-composer-h', next)
+        }
+      }
+    }
+    applyPx(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries?.[0]
+        const boxH = entry?.borderBoxSize?.[0]?.blockSize ?? entry?.contentRect?.height
+        applyPx(boxH ?? root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+      })
+      observer.observe(root)
+      return () => observer.disconnect()
+    }
+    return undefined
+  }, [composerRootEl])
+
   // Shown at once: the message can arrive on the follow/feed before the request returns.
-  const send = useCallback(async (text, items = []) => {
+  const send = useCallback(async (text, items = [], options = {}) => {
     transcriptRef.current?.followBottom?.()
     const myGen = sendGen.current
+    const sendMode = options?.mode === 'steer' ? 'steer' : (options?.mode === 'queue' ? 'queue' : undefined)
     const pendingAttachments = items.map(item => (item.isImage
       ? { type: 'image', attachment: { name: item.name, previewUrl: item.previewUrl } }
       : { type: 'file', attachment: { name: item.name, bytes: item.size } }))
@@ -370,7 +392,7 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     const fileCount = items.length - imageCount
     const entry = {
       requestId: `pending-${++pendingSendSeq}`,
-      queued: runningRef.current && !isRoomRef.current,
+      queued: runningRef.current && !isRoomRef.current && sendMode !== 'steer',
       kind: 'user',
       text,
       attachments: pendingAttachments,
@@ -384,12 +406,34 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     }
     setPending(list => [...list, entry])
     const cancelSent = actions.noteSent(activeSessionId, { requestId: entry.requestId, text: entry.text, time: entry.time })
-    try {
-      const { images: imageIds, files: fileIds } = await stageAttachmentItems(items, actions)
-      if (imageIds.length > 0 || fileIds.length > 0) {
-        await actions.send(activeSessionId, text, { images: imageIds, files: fileIds })
+    let lastHadPreStaged = false
+    const dispatchSend = async (forceReupload) => {
+      const { images: imageIds, files: fileIds, hadPreStaged } = await stageAttachmentItems(items, actions, {
+        forceReupload,
+        pendingUploads: options?.pendingUploads,
+        limits: options?.limits,
+      })
+      if (!forceReupload) lastHadPreStaged = hadPreStaged
+      const sendOpts = {
+        ...(imageIds.length > 0 ? { images: imageIds } : {}),
+        ...(fileIds.length > 0 ? { files: fileIds } : {}),
+        ...(sendMode === 'steer' ? { mode: 'steer' } : {}),
+      }
+      if (Object.keys(sendOpts).length > 0) {
+        await actions.send(activeSessionId, text, sendOpts)
       } else {
         await actions.send(activeSessionId, text)
+      }
+    }
+    try {
+      try {
+        await dispatchSend(false)
+      } catch (firstError) {
+        if (firstError?.code === 'bot/stale' && lastHadPreStaged) {
+          await dispatchSend(true)
+        } else {
+          throw firstError
+        }
       }
       // Ownership of previewUrls transfers here: if pending already cleared (e.g. fast SSE or
       // rollover before React committed a re-render), revoke immediately via `entry.removed`.
@@ -405,7 +449,6 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     }
   }, [activeSessionId, actions])
 
-  const readOnly = Boolean(roster.readOnly)
   const roomId = room?.id
   const botId = bot?.id
   const onStop = useMemo(() => {
@@ -479,7 +522,7 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     addFilesRef.current?.(event.dataTransfer.files)
   }
 
-  const activeChatId = chatOfSession(roster, activeSessionId)?.id ?? null
+  const activeChatId = hooks.useRoster(r => chatOfSession(r, activeSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? activeSessionId
   const onWithdraw = useCallback(
     text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: activeSessionId, text }),
@@ -497,73 +540,97 @@ export function Chat({ sessionId, team, registry, classic = false }) {
     [pending],
   )
 
+  const transcript = h(ChatErrorBoundary, { name: 'transcript', resetKey: viewedSessionId ?? activeSessionId, variant: 'pane', actions },
+    h(Transcript, {
+      sessionId,
+      activeSessionId,
+      viewedSessionId,
+      viewingSubagent,
+      subagentStack,
+      subagentAncestors,
+      bot,
+      room,
+      isRoom,
+      isAgent,
+      isClassic,
+      classicData,
+      name,
+      readOnly,
+      pending,
+      transcriptPending,
+      scrollerRef: scroller,
+      transcriptRef,
+      onClearPendingUsers: clearPendingUsers,
+      onSessionUser,
+      onWritingChange,
+      onOpenSubagent: openSubagent,
+      onPopSubagent: popSubagent,
+      onSelectSubagentDepth: selectSubagentDepth,
+      actions,
+      hooks,
+      feed,
+      registry,
+    }))
+  const composer = h(ChatErrorBoundary, { name: 'composer', resetKey: activeSessionId, variant: 'compact', actions },
+    h(ComposerArea, {
+      activeSessionId,
+      botId,
+      isRoom,
+      isClassic,
+      name,
+      locked,
+      waitingForModel,
+      readOnly,
+      viewingSubagent,
+      dmWriting,
+      pendingQueue,
+      composerRootRef: setComposerRootEl,
+      addFilesRef,
+      withdrawRef,
+      insertQuoteRef,
+      runningRef,
+      onSend: send,
+      onStop,
+      onWithdraw,
+      popSubagent,
+      actions,
+      hooks,
+      feed,
+    }))
   return h('div', {
     ref: chatRef,
     className: isClassic ? 'dsb-chat dsb-classic-chat' : 'dsb-chat',
     'data-classic': isClassic ? '' : undefined,
+    'data-bt-room': isRoom ? '' : undefined,
     'data-dragging': dragging || undefined,
-    onDragEnter,
-    onDragOver,
-    onDragLeave,
-    onDrop,
+    onDragEnter: traceActive ? undefined : onDragEnter,
+    onDragOver: traceActive ? undefined : onDragOver,
+    onDragLeave: traceActive ? undefined : onDragLeave,
+    onDrop: traceActive ? undefined : onDrop,
   },
   dragging ? h('div', { className: 'dsb-dropzone', 'aria-hidden': true },
     h('div', { className: 'dsb-dropzone-card' }, t('Drop files to attach'))) : null,
-  h(Transcript, {
-    sessionId,
-    activeSessionId,
-    viewedSessionId,
-    viewingSubagent,
-    subagentStack,
-    subagentAncestors,
-    bot,
-    room,
-    isRoom,
-    isAgent,
-    isClassic,
-    name,
-    readOnly,
-    pending,
-    transcriptPending,
-    scrollerRef: scroller,
-    transcriptRef,
-    onClearPendingUsers: clearPendingUsers,
-    onSessionUser,
-    onWritingChange,
-    onOpenSubagent: openSubagent,
-    onPopSubagent: popSubagent,
-    onSelectSubagentDepth: selectSubagentDepth,
-    actions,
-    hooks,
-    feed,
-    registry,
-  }),
-  h(ComposerArea, {
-    activeSessionId,
-    botId,
-    isRoom,
-    isClassic,
-    name,
-    locked,
-    waitingForModel,
-    readOnly,
-    viewingSubagent,
-    dmWriting,
-    pendingQueue,
-    composerRootRef,
-    addFilesRef,
-    withdrawRef,
-    insertQuoteRef,
-    runningRef,
-    onSend: send,
-    onStop,
-    onWithdraw,
-    popSubagent,
-    actions,
-    hooks,
-    feed,
-  }),
-  !viewingSubagent && !readOnly ? h(TextSelectionOverlay, {
+  classicData ? h(ClassicSessionBar, {
+    key: `bar:${classicSessionId}`,
+    sessionId: classicSessionId,
+    data: classicData,
+    tabs: classicTabs,
+    viewedId: viewingSubagent?.sessionId,
+    onSelect: selectClassicSubagent,
+  }) : null,
+  classicData ? h('div', { className: 'dsb-classic-panels' },
+    h('section', { ...classicTabs.panelProps('conversation'), className: 'dsb-classic-conversation', inert: traceActive },
+      transcript, composer),
+    h(ClassicPromptTrace, {
+      key: classicSessionId,
+      sessionId: classicSessionId,
+      data: classicData,
+      active: traceActive,
+      panelProps: classicTabs.panelProps('trace'),
+    })) : transcript,
+  classicData ? null : composer,
+  classicData && !viewingSubagent ? h(ClassicStatsFooter, { data: classicData }) : null,
+  !viewingSubagent && !readOnly && !traceActive ? h(TextSelectionOverlay, {
     sessionId: activeSessionId,
     containerRef: scroller,
     insertQuoteRef,

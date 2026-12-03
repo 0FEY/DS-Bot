@@ -32,6 +32,11 @@ export function usePendingLearning(sessionId, useRoster) {
 // Learning proposals rendered as a native pod + panel inside DynamicIsland.
 export function LearningIslandPod({ proposals, open, onToggle, actions, onFailure, onResolved }) {
   if (!proposals || proposals.length === 0) return null
+  const handleFailure = onFailure ?? ((proposal, failure) => {
+    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) })
+    else failedAnswers.delete(proposal.id)
+  })
+  const handleResolved = onResolved ?? ((id) => { failedAnswers.delete(id) })
   return h(IslandPod, {
     dotTone: 'star',
     label: t('Awaiting approval'),
@@ -44,8 +49,8 @@ export function LearningIslandPod({ proposals, open, onToggle, actions, onFailur
         key: proposal.id,
         proposal,
         initialError: failedAnswers.get(proposal.id)?.error,
-        onFailure,
-        onResolved,
+        onFailure: handleFailure,
+        onResolved: handleResolved,
         actions,
       }))),
   })

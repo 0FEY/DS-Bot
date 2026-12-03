@@ -57,6 +57,17 @@ export function streamReasoningMs(stream) {
   return first === undefined ? undefined : Math.max(0, last - first)
 }
 
+export function extractImageBlocks(blocks) {
+  const out = []
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    if (block?.type !== 'image') continue
+    if (block.attachment?.attachmentId || (typeof block.data === 'string' && block.data !== '' && typeof block.mediaType === 'string' && block.mediaType !== '')) {
+      out.push(block)
+    }
+  }
+  return out
+}
+
 function stringifyArgs(raw) {
   if (typeof raw === 'string') return raw
   if (raw === undefined || raw === null) return ''
@@ -118,6 +129,7 @@ function classifyUserMessage(event, { turn, roster, sessionId }) {
       time: event.time,
       turn,
       text,
+      mentionRefs: event.botMentions?.lines,
       attachments,
       rest,
       content,
@@ -140,13 +152,19 @@ function classifyUserMessage(event, { turn, roster, sessionId }) {
   }
   if (source.kind === 'bot') {
     if (source.handoff === true) return { kind: 'part-start', key: `part:${event.seq}`, seq: event.seq, time: event.time, turn }
-    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true) return null
+    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled') return null
     if (source.role === 'update') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'update' }
     if (source.role === 'resume' || source.resumed === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'resume' }
     if (source.role === 'retry' || source.retried === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'retry' }
     if (source.role === 'continue') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'continue' }
     if (source.role === 'report') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'report', roomId: source.roomId }
-    if (source.role === 'request' || source.role === 'reply' || source.role === 'stopped') {
+    if (
+      source.role === 'request'
+      || source.role === 'reply'
+      || source.role === 'stopped'
+      || source.role === 'ask_back'
+      || source.role === 'answer'
+    ) {
       return {
         kind: 'event',
         key: `ev:${event.seq}`,
@@ -356,6 +374,9 @@ function buildCommittedRows(events, roster, sessionId) {
   // and PTC nested dispatches update the exact ToolCallBlock in place without wrapper drift.
   const callsById = new Map()
   const turnStarts = new Map()
+  const turnReasoningTotals = new Map()
+  const startsAtZero = events[0]?.seq === 0
+  let minSeenTurn
   let currentTurn
   let currentStep
   const hidden = turn => hiddenTurn(roster, sessionId, turn)
@@ -467,6 +488,7 @@ function buildCommittedRows(events, roster, sessionId) {
     if (item.type === 'turn/start') {
       if (Number.isInteger(item.data?.turn)) {
         currentTurn = item.data.turn
+        if (minSeenTurn === undefined || currentTurn < minSeenTurn) minSeenTurn = currentTurn
         if (!turnStarts.has(currentTurn)) {
           turnStarts.set(currentTurn, Number.isFinite(item.time) ? { seq: item.seq, time: item.time } : { seq: item.seq })
         }
@@ -561,16 +583,24 @@ function buildCommittedRows(events, roster, sessionId) {
     if (item.type === 'assistant/message') {
       const turn = item.data?.turn ?? currentTurn
       const step = item.data?.step ?? currentStep
+      if (Number.isInteger(turn) && (minSeenTurn === undefined || turn < minSeenTurn)) minSeenTurn = turn
       if (hidden(turn)) continue
       const content = Array.isArray(item.data?.message?.content) ? item.data.message.content : []
       const { reasoning, activity } = splitReasoning(content)
-      const reasoningMs = streamReasoningMs(item.data?.stream)
+      const stepReasoningMs = streamReasoningMs(item.data?.stream)
+      const images = extractImageBlocks(content)
+      if (Number.isInteger(turn) && stepReasoningMs !== undefined) {
+        let bucket = turnReasoningTotals.get(turn)
+        if (!bucket) { bucket = { ms: 0, timed: false, rows: [] }; turnReasoningTotals.set(turn, bucket) }
+        bucket.ms += stepReasoningMs
+        bucket.timed = true
+      }
       const texts = content
         .filter(block => block?.type === 'text' && typeof block.text === 'string')
         .map(block => stripToolCallTags(block.text))
         .filter(text => text.trim() !== '')
-      if (reasoning !== '' || activity.length > 0 || texts.length > 0) {
-        rows.push({
+      if (reasoning !== '' || activity.length > 0 || texts.length > 0 || images.length > 0) {
+        const row = {
           kind: 'assistant',
           key: `assistant:${item.seq}`,
           seq: item.seq,
@@ -579,12 +609,22 @@ function buildCommittedRows(events, roster, sessionId) {
           turn,
           step,
           reasoning,
-          reasoningMs,
+          reasoningMs: stepReasoningMs,
+          turnReasoningMs: undefined,
+          turnHasStart: !Number.isInteger(turn) || startsAtZero || turnStarts.has(turn) || (minSeenTurn !== undefined && minSeenTurn < turn),
           activity,
           texts,
+          mentionRefsByText: item.botMentions?.assistant,
+          images,
           streaming: false,
           thinkingLive: false,
-        })
+        }
+        if (Number.isInteger(turn) && reasoning !== '') {
+          let bucket = turnReasoningTotals.get(turn)
+          if (!bucket) { bucket = { ms: 0, timed: false, rows: [] }; turnReasoningTotals.set(turn, bucket) }
+          bucket.rows.push(row)
+        }
+        rows.push(row)
       }
       // Keep tool-call blocks committed on assistant/message in `preparing` until `tool/call`
       // arrives so cards never unmount and flicker between assistant/message and tool/call.
@@ -772,7 +812,25 @@ function buildCommittedRows(events, roster, sessionId) {
     }
   }
 
-  return { rows, callsById }
+  for (const [turn, bucket] of turnReasoningTotals) {
+    if (!bucket.timed) continue
+    const hasStart = startsAtZero || turnStarts.has(turn) || (minSeenTurn !== undefined && minSeenTurn < turn)
+    let primaryIdx = -1
+    for (let idx = bucket.rows.length - 1; idx >= 0; idx -= 1) {
+      if (bucket.rows[idx].reasoning !== '') {
+        primaryIdx = idx
+        break
+      }
+    }
+    for (let idx = 0; idx < bucket.rows.length; idx += 1) {
+      const row = bucket.rows[idx]
+      row.turnReasoningMs = bucket.ms
+      row.turnHasStart = hasStart
+      row.isPrimaryTurnThinking = idx === primaryIdx
+    }
+  }
+
+  return { rows, callsById, turnReasoningTotals }
 }
 
 // Live in-progress reply rows from DSH's BlockAssembler, rebuilt per stream chunk. They
@@ -788,11 +846,14 @@ function writingRows(log, committed, roster, sessionId) {
   const taken = new Set()
   const attemptId = log.writing?.attemptId ?? 'live'
   const { reasoning, activity } = splitReasoning(writing)
+  const images = extractImageBlocks(writing)
+  const priorBucket = Number.isInteger(writingTurn) ? committed.turnReasoningTotals?.get(writingTurn) : undefined
+  const priorReasoningMs = priorBucket?.timed ? priorBucket.ms : 0
   const texts = writing
     .filter(block => block?.type === 'text' && typeof block.text === 'string')
     .map(block => stripToolCallTags(block.text))
     .filter(text => text.trim() !== '')
-  if (reasoning !== '' || activity.length > 0 || texts.length > 0) {
+  if (reasoning !== '' || activity.length > 0 || texts.length > 0 || images.length > 0) {
     rows.push({
       kind: 'assistant',
       key: `writing:${attemptId}`,
@@ -803,10 +864,14 @@ function writingRows(log, committed, roster, sessionId) {
       attemptId,
       reasoning,
       reasoningMs: undefined,
+      turnReasoningMs: undefined,
+      priorReasoningMs,
+      turnHasStart: true,
       activity,
       texts,
+      images,
       streaming: true,
-      thinkingLive: reasoning !== '' && texts.length === 0,
+      thinkingLive: reasoning !== '' && texts.length === 0 && images.length === 0,
     })
   }
   let toolIdx = 0

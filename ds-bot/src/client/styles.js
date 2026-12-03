@@ -1,9 +1,9 @@
-import { scaleCss } from './css-scale.js'
 import { INKS } from './inks.js'
 import { DEFAULT_MASK } from './characters.js'
 import { MENTION_ORIGIN } from './text.js'
 import { SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, SPRING_STRETCH, SPRING_POP, spring } from './motion.js'
 import { DSH_NARROW } from './frame-layout.js'
+export { installStyles, installLastStyles, installCompiledStyles } from './style-install.js'
 
 // The pill stretches for "Memory updated" on SPRING_STRETCH, and its icon pops on
 // SPRING_POP; it closes on SPRING_SHAPE.
@@ -58,7 +58,7 @@ body[data-bt-motion=lively] :is(.bt-row,.bt-tile)>.bt-mark:hover .bt-badge-alert
 .bt-stack-more{font-size:11px;line-height:16px;color:var(--bt-ink-3);margin-left:3px!important}
 
 .bt-side{display:flex;flex-direction:column;min-height:0;flex:1 1 auto;gap:2px;padding:0 12px 8px 0;color:var(--bt-ink);font-family:var(--bt-font)}
-.bt-side-top{display:flex;flex-wrap:nowrap;justify-content:flex-start;align-items:center;gap:4px;padding:10px 6px 6px 4px}
+.bt-side-top{display:flex;flex-wrap:nowrap;justify-content:flex-start;align-items:center;gap:2px;height:52px;box-sizing:border-box;flex:none;margin-right:-12px;padding:0 2px 0 4px}
 .bt-brand{display:inline-flex;align-items:center;gap:6px;margin-right:auto;padding:4px 8px 4px 4px;border:0;border-radius:8px;background:none;cursor:pointer;font-family:inherit;font-size:15px;line-height:20px;font-weight:600;letter-spacing:-.01em;color:var(--bt-ink);white-space:nowrap}
 .bt-brand-whale{display:inline-flex;color:var(--bt-accent)}
 .bt-round{flex:none;width:36px;height:36px;border-radius:50%;border:1px solid var(--bt-line);background:var(--bt-main);color:var(--bt-ink);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:background-color .12s ease,transform .12s ease}
@@ -74,7 +74,7 @@ body[data-bt-motion=lively] :is(.bt-row,.bt-tile)>.bt-mark:hover .bt-badge-alert
 .bt-side:not(.bt-rail)>.bt-list::-webkit-scrollbar-track{background:transparent}
 .bt-side:not(.bt-rail)>.bt-list::-webkit-scrollbar-thumb{border:4px solid transparent;border-radius:6px;background:color-mix(in srgb,var(--bt-ink) 16%,transparent) padding-box}
 .bt-side:not(.bt-rail)>.bt-list:hover::-webkit-scrollbar-thumb{background-color:color-mix(in srgb,var(--bt-ink) 30%,transparent)}
-.bt-tile-wrap{display:flex;justify-content:center;padding:20px 0 15px}
+.bt-tile-wrap{display:flex;justify-content:center;padding:12px 0 14px}
 .bt-tile{position:relative;display:flex;flex-direction:column;align-items:center;gap:4px;width:95px;padding:6px 8px 4px;border-radius:16px;border:0;background:transparent;color:var(--bt-ink);cursor:pointer;font-family:inherit;transition:background-color .12s ease}
 .bt-tile:hover{background:var(--bt-hover)}
 .bt-tile[aria-current=page]{background:var(--bt-active)}
@@ -99,8 +99,13 @@ body[data-bt-motion=lively] :is(.bt-row,.bt-tile)>.bt-mark:hover .bt-badge-alert
    Mica the app styles DSH's sidebar the same way, via --bt-leftcol-fill there);
    it stays under the shell's title-bar switch (z 30) and the popovers (z 60),
    and the floating drawer keeps the opaque fill over the conversation. */
-.bt-leftcol{position:fixed;left:0;top:0;bottom:0;z-index:25;display:flex;--bt-lc-clear:var(--bt-top-clearance,var(--bt-titlebar-h,0px));background:var(--bt-leftcol-fill,var(--bt-sidebar));border-right:.5px solid var(--bt-line);box-sizing:border-box;padding:calc(var(--bt-lc-clear) + 6px) 12px 6px;color:var(--bt-ink);font-family:var(--bt-font)}
+.bt-leftcol{position:fixed;left:0;top:0;bottom:0;z-index:25;display:flex;--bt-lc-clear:var(--bt-top-clearance,var(--bt-titlebar-h,0px));background:var(--bt-leftcol-fill,var(--bt-sidebar));border-right:.5px solid var(--bt-line);box-sizing:border-box;padding:var(--bt-top-clearance,0px) 12px 6px;color:var(--bt-ink);font-family:var(--bt-font)}
 html[data-windows-titlebar] .bt-leftcol,html[data-platform=darwin] .bt-leftcol{border-right:none}
+html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]){padding-top:0}
+html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top{height:var(--bt-titlebar-h,52px);padding:0 2px 0 calc(var(--bt-caption-start,0px) + 34px);-webkit-app-region:drag;app-region:drag}
+html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top :is(a,button,input,textarea,select,[role=button]){-webkit-app-region:no-drag;app-region:no-drag}
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-leftcol:not([data-left=rail]) .bt-side-top{justify-content:flex-end}
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-leftcol:not([data-left=rail]) .bt-side-top .bt-brand{display:none}
 .bt-leftcol[data-sliding]{will-change:transform}
 .bt-leftcol[data-leaving]{pointer-events:none}
 @media (prefers-reduced-motion:reduce){.bt-leftcol[data-folding],[data-bt-center]{transition:none}}
@@ -321,7 +326,7 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-drop{position:absolute;top:calc(100% + 4px);left:32px;width:min(550px,calc(100% - 64px));display:flex;flex-direction:column;padding:6px;max-height:min(420px,60vh);overflow-y:auto;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);border:.5px solid var(--bt-glass-rim);border-radius:12px;box-shadow:var(--bt-glass-shadow);box-sizing:border-box;z-index:10;transform-origin:24px 0;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .14s ease-out}
 .bt-option{display:flex;align-items:center;gap:10px;border:0;background:none;border-radius:8px;padding:7px 8px;min-height:36px;box-sizing:border-box;font-size:13px;line-height:18px;color:var(--bt-ink);cursor:pointer;text-align:left;width:100%}
 .bt-option[aria-selected=true]{background:var(--bt-active)}
-.bt-drop-list>.bt-option:not([aria-selected=true]):hover{background:var(--bt-hover)}
+.bt-drop-list:not([data-glide])>.bt-option:not([aria-selected=true]):hover{background:var(--bt-hover)}
 .bt-option-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-option-hint{font-size:11px;color:var(--bt-ink-2);flex:none;animation:bt-veil-in .16s ease-out}
 .bt-option-icon{width:22px;height:22px;border-radius:50%;background:var(--bt-hover);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;flex:none}
@@ -360,6 +365,15 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
    window. Where the chrome top already clears the title bar the band is 0. */
 html[data-windows-titlebar]:not([data-fullscreen]) :is(.bt-pane,.bt-panel){--bt-caption-band:calc(var(--bt-titlebar-h,0px) - var(--bt-chrome-top,0px));padding-top:var(--bt-caption-band)}
 html[data-windows-titlebar]:not([data-fullscreen]) :is(.bt-pane,.bt-panel)::before{content:"";position:absolute;top:0;left:0;right:0;height:var(--bt-caption-band);-webkit-app-region:drag}
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=windows] .bt-panel::before{border-bottom:.5px solid var(--bt-line);box-sizing:border-box}
+/* On macOS the traffic lights sit at the top-left, leaving the top-right free:
+   the right side panel reaches the window's top edge cleanly with no 52px dead zone,
+   and its top row (.bt-ptabs / .bt-drawer-top / .bt-subhead) carries the drag region. */
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel{--bt-caption-band:0px;padding-top:0}
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel::before{display:none}
+/* A narrow macOS overlay panel spans the full window (left: 0), so its top row
+   clears the top-left traffic lights horizontally while staying in the 52px band. */
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel[data-overlay]>.bt-ptabs,html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-panel[data-overlay]>.bt-panel-view>:is(.bt-drawer-top,.bt-subhead){padding-left:calc(var(--bt-caption-start,76px) + 12px)}
 /* Full-window modal layers and opening covers sit directly under body, which frameless hosts
    mark no-drag so popovers keep clicks. Chromium inherits -webkit-app-region and collects
    regions in layout-tree order rather than z-index, so layers with a full-bleed scrim/backdrop
@@ -383,10 +397,14 @@ html[data-platform=darwin]:not([data-windows-titlebar]):not([data-fullscreen]) :
 html[data-platform=darwin] .bt-browser-layer{-webkit-app-region:initial}
 html[data-platform=darwin] .bt-panel>[data-window-drag],html[data-platform=darwin] .bt-panel>.bt-panel-view>[data-window-drag]{-webkit-app-region:drag}
 html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,button,input,textarea,select,[role=button],[role=tab],[role=menuitem],[role=menu],[contenteditable=true]){-webkit-app-region:no-drag}
+html[data-windows-titlebar] body[data-bt-os=macos] .bt-browser-layer{-webkit-app-region:initial}
+html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel>[data-window-drag],html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel>.bt-panel-view>[data-window-drag]{-webkit-app-region:drag;app-region:drag}
+html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,button,input,textarea,select,[role=button],[role=tab],[role=menuitem],[role=menu],[contenteditable=true]){-webkit-app-region:no-drag;app-region:no-drag}
 .bt-pane{position:fixed;top:var(--bt-chrome-top,0px);right:0;bottom:0;z-index:45;pointer-events:auto;background:var(--bt-main);color:var(--bt-ink);display:flex;font-family:var(--bt-font)}
 .bt-dialog{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-dialog .bt-head{height:62px}
 .bt-dialog-log{flex:1;overflow-y:auto;padding:8px 16px 20px;width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;box-sizing:border-box}
+.bt-clean-history .bt-dialog-log{max-height:55vh}
 .bt-dialog-foot{display:flex;justify-content:center;padding:10px 10px 16px}
 .bt-exchange{animation:bt-sheet-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .24s ease-out both}
 .bt-exchange[data-leaving]{animation:bt-sheet-out .22s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
@@ -431,9 +449,14 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-panel-grip:hover,.bt-panel[data-dragging] .bt-panel-grip{background:linear-gradient(to right,transparent 4px,var(--bt-line-2) 4px,var(--bt-line-2) 6px,transparent 6px)}
 .bt-drag-shield{position:fixed;inset:0;z-index:45;cursor:col-resize}
 .bt-panel-view{flex:1;min-height:0;display:flex;flex-direction:column}
-.bt-drawer-top{display:flex;justify-content:flex-end;gap:8px;padding:12px 17px 6px 12px}
-.bt-drawer-id{display:flex;flex-direction:column;align-items:center;padding:14px 16px 0}
-.bt-drawer-id>.bt-mark,.bt-drawer-id>.bt-cluster,.bt-drawer-id>.bt-pile{margin-bottom:16px}
+.bt-drawer-top{display:flex;justify-content:flex-end;align-items:center;gap:4px;min-height:52px;box-sizing:border-box;padding:11px 12px}
+:is(.bt-drawer-top,.bt-subhead)[data-window-drag]{padding-top:11px}
+.bt-drawer-top>span{display:inline-flex;align-items:center}
+.bt-drawer-top .bt-round{width:30px;height:30px;border:0;background:transparent;color:var(--bt-ink-2)}
+.bt-drawer-top .bt-round:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-drawer-top .bt-round svg{width:16px;height:16px}
+.bt-drawer-id{display:flex;flex-direction:column;align-items:center;padding:8px 16px 0}
+.bt-drawer-id>.bt-mark,.bt-drawer-id>.bt-cluster,.bt-drawer-id>.bt-pile{margin-bottom:12px}
 .bt-pile{display:flex;align-items:center;justify-content:center;line-height:0}
 .bt-pile-face{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:44px;height:44px;border-radius:50%;background:var(--bt-main);box-shadow:0 0 0 3px var(--bt-main);animation:bt-pile-in .36s cubic-bezier(.34,1.56,.64,1) backwards}
 .bt-pile-face+.bt-pile-face{margin-left:-10px}
@@ -444,11 +467,12 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-drawer-name:hover{background:var(--bt-hover)}
 .bt-drawer-name-input{font-size:17px;line-height:24px;text-align:center;border:.5px solid var(--bt-line-2);border-radius:6px;padding:0 6px;background:var(--bt-main);color:var(--bt-ink);outline:none;font-weight:500}
 .bt-drawer-role{font-size:12px;line-height:16px;color:var(--bt-ink-3);margin-top:6px;text-align:center}
-.bt-drawer-role-input{width:min(100%,220px);min-height:28px;box-sizing:border-box;margin-top:4px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:16px;text-align:center;outline:none;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
-.bt-drawer-role-input:hover{background:var(--bt-hover)}
-.bt-drawer-role-input:focus{background:var(--bt-main);border-color:var(--bt-line-2);color:var(--bt-ink)}
+.bt-drawer-role-input{width:min(100%,220px);max-width:min(100%,220px);min-height:24px;box-sizing:border-box;margin-top:4px;padding:2px 10px;border:1px solid transparent;border-radius:999px;background:transparent;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:16px;text-align:center;outline:none;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+@supports (field-sizing:content){.bt-drawer-role-input{width:auto;field-sizing:content;min-width:64px}.bt-drawer-role-input:focus{min-width:min(100%,140px)}}
+.bt-drawer-role-input:hover{background:var(--bt-hover);color:var(--bt-ink-2)}
+.bt-drawer-role-input:focus{background:var(--bt-card);border-color:var(--bt-line-2);border-radius:8px;color:var(--bt-ink)}
 .bt-drawer-role-input:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-drawer-role-input::placeholder{color:var(--bt-ink-3);opacity:.7}
+.bt-drawer-role-input::placeholder{color:var(--bt-ink-3);opacity:.72}
 .bt-tabs{position:relative;display:flex;justify-content:center;gap:2px;margin:16px 16px 0}
 .bt-tab{position:relative;z-index:1;border:0;background:none;border-radius:999px;padding:4px 8px;font-size:13px;line-height:20px;color:var(--bt-ink-2);cursor:pointer;white-space:nowrap}
 .bt-tab:hover{color:var(--bt-ink)}
@@ -513,7 +537,7 @@ html[data-platform=darwin] .bt-panel [data-window-drag] :is(.bt-ptabs-in,a,butto
 .bt-about[data-editable]:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-more{border:0;background:none;color:var(--bt-ink-3);font-size:12px;line-height:16px;cursor:pointer;padding:2px 0}
 .bt-more:hover{color:var(--bt-ink)}
-.bt-subhead{display:flex;align-items:center;gap:4px;padding:10px 12px 4px}
+.bt-subhead{display:flex;align-items:center;gap:4px;min-height:52px;box-sizing:border-box;padding:11px 12px}
 .bt-subhead-title{flex:1;font-size:15px;line-height:24px;font-weight:600;padding-left:4px}
 .bt-icon-btn{width:28px;height:28px;border-radius:50%;border:0;background:none;color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
 .bt-icon-btn:hover{background:var(--bt-hover);color:var(--bt-ink)}
@@ -533,7 +557,7 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 :is(.bt-settings-layer,.bt-mem-layer)[data-leaving]>[role=dialog]{animation:bt-dialog-sink .16s cubic-bezier(.4,0,1,1) forwards}
 @keyframes bt-dialog-rise{from{translate:0 12px;scale:.96}}
 @keyframes bt-dialog-sink{to{opacity:0;translate:0 6px;scale:.975;filter:var(--bt-fx-blur-3,blur(3px))}}
-@media (prefers-reduced-motion:reduce){.bt-settings,.bt-scrim,.bt-settings-page>*{animation:bt-fade .12s ease-out!important}}
+@media (prefers-reduced-motion:reduce){.bt-settings,.bt-scrim{animation:bt-fade .12s ease-out!important}}
 .bt-settings-rail{width:var(--bt-set-nav-w);flex:none;display:flex;flex-direction:column;min-height:0;border-right:.5px solid var(--bt-line);background:color-mix(in srgb,var(--bt-sidebar) 88%,var(--bt-main));box-sizing:border-box}
 .bt-set-search{flex:none;display:flex;align-items:center;gap:7px;margin:20px 12px 14px;padding:0 6px 0 10px;height:34px;border-radius:10px;border:.5px solid var(--bt-line);background:var(--bt-card);color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:16px;text-align:left;cursor:pointer;transition:border-color .14s ease,box-shadow .14s ease,color .14s ease}
 .bt-set-search:hover{color:var(--bt-ink-2);border-color:var(--bt-line-2)}
@@ -588,14 +612,15 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 .bt-settings-usage[data-off]{position:absolute;top:0;left:var(--bt-set-nav-w);width:calc(var(--bt-set-w) - var(--bt-set-nav-w));height:100%;box-sizing:border-box;content-visibility:hidden;visibility:hidden;opacity:0;overflow:hidden;pointer-events:none}
 .bt-settings-main{flex:none;display:flex;flex-direction:column;min-width:0;min-height:0;width:calc(var(--bt-set-w) - var(--bt-set-nav-w));height:var(--bt-set-h)}
 .bt-settings-head{display:flex;align-items:center;gap:10px;min-height:32px;padding:20px 60px 12px 28px}
-.bt-settings-head h2{margin:0;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.015em;animation:bt-fade .1s ease-out}
+.bt-settings-head h2{margin:0;font-size:22px;line-height:30px;font-weight:600;letter-spacing:-.015em}
 .bt-settings-head[data-parts]{padding-bottom:4px}
 .bt-settings-head>.bt-icon-btn{animation:bt-back-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-fade .12s ease-out}
 @keyframes bt-back-in{from{translate:6px 0;scale:.8}}
 .bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
-.bt-settings-page>:not(.bt-us){animation:bt-fade .09s ease-out backwards}
-.bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards,bt-fade .14s ease-out backwards}
-.bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards,bt-fade .14s ease-out backwards}
+@media (prefers-reduced-motion:no-preference){
+  .bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards}
+  .bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards}
+}
 @keyframes bt-page-in{from{transform:translateX(12px)}}
 @keyframes bt-page-out{from{transform:translateX(-12px)}}
 .bt-settings-close{position:absolute;top:20px;right:20px;width:32px;height:32px;border-radius:50%;border:0;background:var(--bt-hover);color:var(--bt-ink-2);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
@@ -657,10 +682,10 @@ body[data-ds-dark-theme] .bt-main-pill[aria-pressed=true]{background:color-mix(i
 .bt-key-compact .bt-secret-field{width:220px}
 .bt-key-compact .bt-send{height:32px}
 .bt-ov-section{display:flex;flex-direction:column;gap:10px}
-.bt-ov-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:0 4px}
+.bt-ov-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 4px}
 .bt-ov-head>h3{margin:0;font-size:13px;line-height:18px;font-weight:600}
-.bt-ov-link{display:inline-flex;gap:12px;border:0;background:none;padding:0;font:inherit;font-size:12px;line-height:16px;color:var(--bt-ink-2);cursor:pointer}
-.bt-ov-link:hover{color:var(--bt-ink)}
+.bt-ov-link{display:inline-flex;align-items:center;gap:12px;min-height:28px;border:0;border-radius:6px;background:none;padding:0 8px;margin-right:-8px;font:inherit;font-size:12px;line-height:16px;color:var(--bt-ink-2);cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-ov-link:hover{color:var(--bt-ink);background:var(--bt-hover)}
 .bt-ov-team{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:8px}
 .bt-ov-bot{min-width:0;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 8px 12px;border-radius:12px;border:.5px solid var(--bt-glass-rim);background:var(--bt-card);box-shadow:var(--bt-card-shadow);color:var(--bt-ink);font:inherit;cursor:pointer;transition:border-color .14s ease,background-color .14s ease}
 .bt-ov-bot:hover{border-color:var(--bt-line-2)}
@@ -823,7 +848,11 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-set-model .bt-set-control{flex:0 1 auto;min-width:0;max-width:65%}
 .bt-set-number{width:112px}
 .bt-set-places .bt-set-hint{overflow-wrap:anywhere}
-.bt-set-hint.bt-danger{color:var(--bt-danger)}
+.bt-set-network .bt-set-proxy-form>.bt-set-row+.bt-set-row{border-top:.5px solid var(--bt-line)}
+.bt-set-network .bt-set-proxy-form>.bt-set-row>.bt-set-control{flex:0 1 65%;min-width:0;justify-content:flex-end}
+.bt-set-proxy-input{width:min(320px,100%);max-width:320px}
+.bt-set-proxy-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
+.bt-set-hint.bt-danger,.bt-set-note.bt-danger{color:var(--bt-danger)}
 .bt-set-bot{flex:1;display:flex;align-items:center;gap:10px;min-width:0}
 .bt-browser-note{margin:0;padding:12px 16px;color:var(--bt-ink-2);font-size:12px;line-height:18px}
 .bt-browser-grant{display:flex;align-items:center;gap:12px;padding:12px 16px}
@@ -926,7 +955,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 @keyframes bt-plg-shine{0%{background-position:100% 0}100%{background-position:0 0}}
 @keyframes bt-plg-done{0%{opacity:.4;transform:scale(.94)}100%{opacity:1;transform:none}}
 .bt-plg-text{min-width:0;display:flex;flex-direction:column;gap:1px}
-.bt-plg-name{display:flex;align-items:center;gap:6px;min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}
+.bt-plg-name{display:flex;align-items:center;flex-wrap:wrap;gap:3px 6px;min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}
 .bt-plg-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-plg-name .bt-tag{flex:none}
 .bt-plg-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -992,9 +1021,15 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-ver{flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .bt-la-path{font-size:12px;line-height:16px;font-family:var(--bt-mono);color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-la-note{margin-top:2px}
-.bt-la-actions{gap:8px}
+.bt-la-actions{gap:8px;flex-wrap:wrap}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
+.bt-la-quota{padding:10px 16px 12px;border-top:.5px solid var(--bt-line)}
+.bt-la-quota-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.bt-la-quota-group{margin-top:10px;overflow-wrap:anywhere}
+.bt-la-quota-label{margin:0;font-size:13px;line-height:18px;font-weight:500}
+.bt-la-quota-windows{list-style:none;margin:4px 0 0;padding:0;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
+.bt-la-quota-windows>li{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;padding:3px 0}
 .bt-set-form{display:flex;flex-direction:column;gap:12px;padding:14px 16px}
 .bt-set-form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .bt-set-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
@@ -1104,7 +1139,7 @@ html[data-windows-titlebar] .bt-title-toggle{position:fixed;left:calc(12px + var
 html[data-windows-titlebar] .bt-title-toggle:hover{background:var(--bt-hover)}
 /* Elsewhere the switch shows only while the column is hidden, where the column's
    own top row had it. */
-html:not([data-windows-titlebar]) .bt-title-toggle{position:fixed;left:12px;top:calc(var(--bt-top-clearance,0px) + 6px);z-index:30}
+html:not([data-windows-titlebar]) .bt-title-toggle{position:fixed;left:12px;top:calc(var(--bt-top-clearance,0px) + 8px);z-index:30}
 
 .bt-voice-pane{flex-direction:column;align-items:center;justify-content:center;animation:bt-fade .2s ease-out}
 .bt-voice-stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;max-width:560px;text-align:center}
@@ -1219,7 +1254,7 @@ body[data-ds-dark-theme] .bt-menu{background:color-mix(in srgb,var(--bt-card) 96
 .bt-palette-clear:hover{color:var(--bt-ink)}
 .bt-palette-clear svg{width:12px;height:12px}
 .bt-palette-list{position:relative;height:402px;height:min(402px,54vh);height:min(402px,54dvh);overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:2px;box-sizing:border-box}
-.bt-palette-list>.bt-thumb,.bt-drop-list>.bt-thumb{left:0;right:0;border-radius:8px;background:var(--bt-active)}
+.bt-palette-list>.bt-thumb,.bt-drop-list>.bt-thumb{left:0;right:0;border-radius:8px;background:var(--bt-active);will-change:transform}
 .bt-palette-list>.bt-thumb{left:8px;right:8px}
 :is(.bt-palette-list,.bt-drop-list)[data-glide] [aria-selected=true]{background:transparent}
 :is(.bt-palette-row,.bt-palette-section,.bt-drop-list>.bt-option){position:relative;z-index:1}
@@ -1276,7 +1311,7 @@ body[data-ds-dark-theme] .bt-menu{background:color-mix(in srgb,var(--bt-card) 96
 @keyframes bt-check-pop{from{opacity:0;scale:.4}}
 @media (prefers-reduced-motion:reduce){.bt-menu,.bt-avedit,.bt-react-strip{animation:bt-fade .1s ease-out}.bt-react-strip button,.bt-q-check,.bt-color[aria-pressed=true] span,.bt-sel-tick svg{animation:none}.bt-sel-caret{transition:none}}
 .bt-brand:hover{background:var(--bt-hover)}
-.bt-drop-list{position:relative;display:flex;flex-direction:column;gap:2px}
+.bt-drop-list{position:relative;flex:none;display:flex;flex-direction:column;gap:2px;overflow:hidden;isolation:isolate;contain:layout paint}
 .bt-sel{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;width:auto;min-width:min(148px,100%);max-width:100%;height:34px;box-sizing:border-box;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-card);color:var(--bt-ink);padding:0 10px 0 12px;font:inherit;font-size:13px;line-height:18px;font-weight:450;text-align:left;cursor:pointer;outline:none;transition:background-color .12s ease,border-color .12s ease,box-shadow .12s ease}
 .bt-sel:hover:not(:disabled),.bt-sel[aria-expanded=true]{background:var(--bt-hover);border-color:color-mix(in srgb,var(--bt-ink) 24%,transparent)}
 .bt-sel:disabled{opacity:.45;cursor:default}
@@ -1621,11 +1656,16 @@ export const CONVERSATION_CSS = `
 @keyframes bt-message-jump-fade{75%{outline-color:var(--bt-accent)}to{outline-color:transparent}}
 .bt-think{font-size:13px;line-height:18px;color:var(--bt-ink-2);margin:2px 0 4px;max-width:calc(var(--bt-msg-w) * 100%)}
 body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
-.bt-think summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px}
+.bt-think summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:6px;max-width:100%;min-width:0}
 .bt-think summary::-webkit-details-marker{display:none}
-.bt-think-time{font-variant-numeric:tabular-nums;white-space:nowrap}
-/* Five lines of the 18px line height; the rest scrolls inside the box. */
-.bt-think-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px;padding-left:10px;border-left:2px solid var(--bt-line-2);max-height:90px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;outline:none}
+.bt-think-time{flex:none;font-variant-numeric:tabular-nums;white-space:nowrap}
+.bt-think-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-3)}
+/* Expanded reasoning scrolls inside a compact bordered panel rendered as Markdown. */
+.bt-think-text{overflow-wrap:anywhere;margin-top:6px;padding-left:10px;border-left:2px solid var(--bt-line-2);max-height:140px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;outline:none}
+.bt-think-text .md_markdown{font-size:13px;line-height:18px;color:var(--bt-ink-2)}
+.bt-think-text .md_markdown>:first-child{margin-top:0}
+.bt-think-text .md_markdown>:last-child{margin-bottom:0}
+.bt-think-text .md_markdown p{margin:4px 0}
 .bt-think-text:focus-visible{border-left-color:var(--bt-ink-2)}
 .bt-think-text[data-fade=top]{mask-image:linear-gradient(to bottom,transparent,#000 18px)}
 .bt-think-text[data-fade=bottom]{mask-image:linear-gradient(to top,transparent,#000 18px)}
@@ -1750,7 +1790,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
   .bt-utools[data-open]{opacity:1;visibility:visible}
   .bt-utools button{width:44px;height:44px}
 }
-body[data-bt-room] .bt-voice{display:none!important}
+:is(body[data-bt-room],.dsb-chat[data-bt-room]) .bt-voice{display:none!important}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
@@ -1839,6 +1879,7 @@ body[data-bt-room] .bt-voice{display:none!important}
 .bt-utime{margin-top:-4px;font-size:11px;line-height:14px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;white-space:nowrap}
 .bt-earlier .bt-event{margin:4px 0}
 .bt-agent-activity{display:flex;flex-direction:column;gap:2px;margin:4px 0 6px;max-width:100%}
+.bt-agent-acts .bt-agent-activity{margin:6px 0 0;white-space:normal;max-height:140px}
 .bt-agent-act{display:flex;align-items:center;gap:8px;min-height:22px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);min-width:0}
 .bt-agent-act-mark{flex:0 0 6px;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);opacity:.55}
 .bt-agent-act-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -1872,11 +1913,6 @@ body[data-bt-effects=off] :is([data-bt-enter="new"],[data-bt-enter="after-collap
 `
 
 // -------------------------------------------------------------------------
-
-// DSH's ClientModuleSystem claims every <style> without a `data-plugin` for the module
-// it is materializing and deletes a module's styles when it unloads. Ours carry our
-// module id from the start, so another plugin's claim or teardown never takes them.
-const PLUGIN_ID = 'ds-bot'
 
 // The part of a style sheet that only reaches DS Bot's own elements: selectors on a
 // `.bt-` class, the `--bt-*` variables on the page root, and the keyframes they run.
@@ -1929,161 +1965,6 @@ export function botOwnCss(css) {
     if (own.length > 0) out += `${own.join(',')}{${body}}\n`
   }
   return out
-}
-
-// Corners and text sizes follow the appearance (css-scale.js); the theme and the
-// appearance sheets hold no such sizes, and the user's own stylesheet is kept as written.
-export function installStyles(text, tag) {
-  const style = document.createElement('style')
-  style.dataset.dshBot = tag
-  style.dataset.plugin = PLUGIN_ID
-  style.textContent = scaleCss(text)
-  document.head.appendChild(style)
-  if (lastSheet?.isConnected) document.head.appendChild(lastSheet)
-  return style
-}
-
-// The user's own stylesheet (appearance.js) stays after every DS Bot sheet, so a rule of
-// theirs wins over one of ours with the same specificity, as "loaded last" promises.
-let lastSheet = null
-export function installLastStyles(tag) {
-  const style = document.createElement('style')
-  style.dataset.dshBot = tag
-  style.dataset.plugin = PLUGIN_ID
-  document.head.appendChild(style)
-  lastSheet = style
-  return style
-}
-
-// Shell chrome only exposes hashed CSS-module classes (`hem6sG_footArea`,
-// `_bubble_12mhf_1`), so the overrides above match on name fragments. Substring
-// attribute selectors bypass the style engine's class index, and ~20 of them made
-// every style recalc about ten times slower. Rewrite each one into the exact class
-// names defined by the loaded stylesheets; keep the substring form when none match.
-const FRAGMENT_SELECTOR = /\[class\*="(_[\w-]+)"\]/g
-const CLASS_TOKEN = /\.((?:\\.|[\w-])+)/g
-
-function sheetClassNames(sheet) {
-  const names = []
-  const visit = (rules) => {
-    for (const rule of rules) {
-      if (rule.selectorText) for (const match of rule.selectorText.matchAll(CLASS_TOKEN)) names.push(match[1])
-      if (rule.cssRules) visit(rule.cssRules)
-    }
-  }
-  try { visit(sheet.cssRules) } catch { /* cross-origin sheet */ }
-  return names
-}
-
-function compileFragmentSelectors(text, names) {
-  const compiled = new Map()
-  return text.replace(FRAGMENT_SELECTOR, (whole, fragment) => {
-    if (!compiled.has(fragment)) {
-      const exact = []
-      for (const name of names) if (name.includes(fragment)) exact.push(`.${name}`)
-      compiled.set(fragment, exact.length ? `:is(${exact.join(',')})` : whole)
-    }
-    return compiled.get(fragment)
-  })
-}
-
-const compiledEntries = new Set()
-const sheetCache = new WeakMap()
-let headObserver = null
-let headTimer = 0
-let headLoadAttached = false
-
-function collectSheetNames() {
-  const names = new Set()
-  for (const sheet of document.styleSheets) {
-    if (sheet.ownerNode?.dataset?.dshBot) continue
-    let list = sheetCache.get(sheet)
-    if (!list) { list = sheetClassNames(sheet); sheetCache.set(sheet, list) }
-    for (const name of list) names.add(name)
-  }
-  return names
-}
-
-function flushCompiledStyles(onlyMissing = false) {
-  let names = null
-  for (const entry of compiledEntries) {
-    if (entry.disposed) continue
-    if (!entry.style.isConnected) document.head.appendChild(entry.style)
-    if (onlyMissing || !entry.needsCompile) continue
-    if (names === null) names = collectSheetNames()
-    const next = compileFragmentSelectors(entry.text, names)
-    if (entry.style.textContent !== next) entry.style.textContent = next
-  }
-}
-
-const scheduleCompiledFlush = () => {
-  clearTimeout(headTimer)
-  headTimer = setTimeout(() => flushCompiledStyles(false), 120)
-}
-
-const onStyleLinkLoad = (event) => {
-  if (event.target instanceof HTMLLinkElement) scheduleCompiledFlush()
-}
-
-function syncHeadWatchers() {
-  if (compiledEntries.size === 0) {
-    headObserver?.disconnect()
-    headObserver = null
-    if (headLoadAttached) {
-      document.removeEventListener('load', onStyleLinkLoad, true)
-      headLoadAttached = false
-    }
-    clearTimeout(headTimer)
-    return
-  }
-  if (headObserver === null) {
-    const shell = node => node?.dataset?.dshBot === undefined
-    headObserver = new MutationObserver((records) => {
-      let missing = false
-      let shellChanged = false
-      for (const record of records) {
-        for (const removed of record.removedNodes) {
-          for (const entry of compiledEntries) {
-            if (entry.style === removed) { missing = true; break }
-          }
-          if (shell(removed)) shellChanged = true
-        }
-        for (const added of record.addedNodes) {
-          if (shell(added)) shellChanged = true
-        }
-      }
-      if (missing) flushCompiledStyles(true)
-      if (shellChanged && [...compiledEntries].some(entry => entry.needsCompile)) scheduleCompiledFlush()
-    })
-    headObserver.observe(document.head, { childList: true })
-  }
-  const anyCompile = [...compiledEntries].some(entry => entry.needsCompile)
-  if (anyCompile && !headLoadAttached) {
-    document.addEventListener('load', onStyleLinkLoad, true)
-    headLoadAttached = true
-  } else if (!anyCompile && headLoadAttached) {
-    document.removeEventListener('load', onStyleLinkLoad, true)
-    headLoadAttached = false
-  }
-}
-
-export function installCompiledStyles(source, tag) {
-  const text = scaleCss(source)
-  const needsCompile = /\[class\*="_[\w-]+"\]/.test(text)
-  const style = installStyles(needsCompile ? '' : text, tag)
-  const entry = { style, text, needsCompile, disposed: false }
-  compiledEntries.add(entry)
-  if (needsCompile) {
-    const next = compileFragmentSelectors(text, collectSheetNames())
-    if (style.textContent !== next) style.textContent = next
-  }
-  syncHeadWatchers()
-  return () => {
-    entry.disposed = true
-    compiledEntries.delete(entry)
-    syncHeadWatchers()
-    style.remove()
-  }
 }
 
 // The classic page's return button draws its surface from these. Agent mode withdraws the

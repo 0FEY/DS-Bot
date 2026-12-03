@@ -37,11 +37,17 @@ test('approval context reads full group messages through the ledger interface', 
   const room = { id: 'r', name: 'Ops', members: [], sessions: {}, log: [], seq: 0 }
   rt.state.rooms.r = room
   const text = 'Report context. '.repeat(200) + 'Send only to Alice.'
-  rt.logRoom(room, { who: 'User', text })
+  // The write path carries the original message's identity: the review binds
+  // the ledger line to its source event, never to lookalike text.
+  rt.logRoom(room, { who: 'User', text, messageId: 'm-1', eventSeq: 41, eventSession: rt.sessionOfRoom(room) })
   rt.resolveAgent = async id => ({ session: { id }, inbox: { nextStep: [], nextTurn: [] } })
-  rt.eventsBackwards = async function* () { yield { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } } }
+  rt.eventsBackwards = async function* () {
+    yield { type: 'user/message', seq: 41, data: { id: 'm-1', source: { kind: 'user' }, content: [{ type: 'text', text }] } }
+  }
   const context = await reviewContext(rt, { roomId: 'r' })
-  assert.deepEqual(context, [{ source: 'user', text }])
+  assert.deepEqual(context.filter(line => line.source !== 'snapshot'), [
+    { source: 'user', text, id: 'u41' },
+  ])
 })
 
 // Listeners run in registration order; the team tools are not in this list
@@ -52,11 +58,18 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'effect ds-bot: session recovery',
+    'on workspace/session-archived',
+    'on workspace/session-unarchiving',
+    'effect ds-bot: session lifecycle',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
+    'on session/event',
     'on agent/pre-step',
     'effect ds-bot: dsh adapter',
     'on agent/pre-step (prepend)',
+    'on agent/assistant-stream',
+    'on session/event',
     'on agent/request-error (prepend)',
     'on llm/adapters-updated',
     'on credentials/reference-updated',
@@ -68,6 +81,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on subagent/start',
     'on subagent/end',
     'on agent/inbox/claimed',
+    'on agent/assistant-stream',
     'on session/event',
     'on subagent/start',
     'on subagent/end',
@@ -78,6 +92,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session/event',
     'effect ds-bot: lost hand-offs',
     'effect ds-bot: requests dedup cache',
+    'on session/event',
+    'on agent/status',
+    'on agent/disposed',
+    'on workspace/session-archived',
+    'effect ds-bot: session pool',
     'effect ds-bot: privacy cache',
     'on tools/execute',
     'on session-manager/session-deleted',
@@ -116,8 +135,9 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/execute',
     'on approval/request (prepend)',
     'effect ds-bot: extra folders section',
-    'prompt bot-extra-folders 642',
+    'prompt bot-extra-folders 10315',
     'effect ds-bot: resume lifecycle',
+    'on session/event',
     'effect ds-bot: memory recovery',
     'effect ds-bot: memory section',
     'prompt bot-memory 10320',
@@ -140,12 +160,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'on session/event',
     'on agent/disposed',
-    // bot-tasks.js: approval status bridge, foreground inbox handoff, and turn/end task settlement.
-    'effect ds-bot: bot-tasks approval bridge',
+    // bot-tasks.js: retired L3/L4 cleanup, send-admission RPC tracking, and group-relay discard hooks.
+    'effect ds-bot: retired bot-tasks cleanup',
     'on agent/inbox/inserted',
     'on agent/inbox/discarded',
     'on session/event',
-    'on agent/disposed',
     // changes.js: the announced workspace/changes turn, remembered for the group row.
     'on session/event',
     'on llm/stream',
@@ -158,6 +177,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'effect ds-bot: load secrets',
     'effect ds-bot: connectors',
+    'on workspace/session-archived',
     'prompt feature-packs 10310',
     'on session/event',
     'on agent/created',
@@ -166,8 +186,10 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on agent/status',
     'effect ds-bot: learning',
     'on agent/disposed',
+    'on workspace/session-archived',
     'on tools/pre-execute',
     'on tools/execute',
+    'on agent/inbox/inserted',
     'on agent/status',
     'on agent/created',
     'on agent/disposed',
@@ -179,9 +201,12 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'effect ds-bot: computer use section',
     'prompt computer-use:ds-bot 0',
+    'on workspace/session-archived',
     'effect ds-bot: computer use',
     'effect ds-bot: inbox',
     'on llm/stream',
+    'on llm/stream',
+    'effect ds-bot: provider concurrency gate',
     'effect ds-bot: usage ledger',
     'on llm/stream',
     'on session/event',
@@ -214,8 +239,10 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'route GET /api/bot/session',
     'effect ds-bot: session follows',
     'effect ds-bot: background jobs',
+    'effect ds-bot: engine-settings passive session cache',
     'on session/event',
     'effect ds-bot: im',
+    'on agent/inbox/inserted',
     'effect ds-bot: external API gateway',
     'effect ds-bot: phone link',
     'on agent/inbox/discarded',

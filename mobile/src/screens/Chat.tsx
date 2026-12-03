@@ -4,6 +4,7 @@ import { useIsFocused, useNavigation } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { downloadFile } from '../team/file-download'
+import { PreviewError, fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
 import type { Agent, Approval, Bot, Question, Room } from '../connection.ts'
 import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
@@ -23,7 +24,8 @@ import { ActionRow, Dock, ViewJumpStrip } from './chat/dock.tsx'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
-import { Actions, Item, keysOf, PhotoViewer, PhotoViewerCtx, type ChatItem, type FileRef, type ImageRef } from './chat/items.tsx'
+import { DocumentView } from './chat/document-view'
+import { Actions, Item, keysOf, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/client/mark-states.js'
 import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
@@ -298,28 +300,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const approvals = (team?.work?.approvals ?? []).filter((entry: Approval) => (
     entry.sessionId === sessionId
     || (entry.roomId !== undefined && entry.roomId === room?.id)
-    || (bot !== undefined && entry.roomId === undefined && entry.botId === bot.id && entry.taskId !== undefined)
   ))
-  const activeTasks = useMemo(() => {
-    const active = new Set(['running', 'waiting_work', 'waiting_approval'])
-    if (room !== undefined) {
-      const list: { botId: string; botName: string; task: NonNullable<Bot['tasks']>[number] }[] = []
-      for (const memberId of room.members ?? []) {
-        const member = (team?.bots ?? []).find(b => b.id === memberId)
-        if (!member) continue
-        for (const task of member.tasks ?? []) {
-          if (task.roomId === room.id && active.has(task.status)) list.push({ botId: member.id, botName: member.name, task })
-        }
-      }
-      return list
-    }
-    if (bot !== undefined) {
-      return (bot.tasks ?? [])
-        .filter(task => !task.roomId && active.has(task.status))
-        .map(task => ({ botId: bot.id, botName: bot.name, task }))
-    }
-    return []
-  }, [bot, room, team?.bots])
   const doing = bot !== undefined ? ownWorkOf(team, bot.id) : undefined
   const secrets = (team?.secretRequests?.[bot?.id ?? ''] ?? []).filter((r: { status?: string }) => r.status === 'pending')
   const connectorRequests = (team?.connectorRequests?.[bot?.id ?? ''] ?? []).filter((r: { status?: string }) => r.status === 'pending')
@@ -343,19 +324,25 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const [readerText, setReaderText] = useState<string | null>(null)
   const [readerTitle, setReaderTitle] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
+  const [preview, setPreview] = useState<{ name: string; body?: FilePreview; error?: string } | null>(null)
+  const previewRequest = useRef<AbortController | null>(null)
+  const closePreview = useCallback(() => {
+    previewRequest.current?.abort()
+    setPreview(null)
+  }, [])
+  useEffect(() => {
+    closePreview()
+    return () => previewRequest.current?.abort()
+  }, [chatKey, closePreview])
   const [photos, setPhotos] = useState<{ sessionId: string; refs: ImageRef[]; index: number } | null>(null)
   // Save hands the file to the phone: the host sends its bytes, the app writes them
   // to a cache file, and the system share sheet lets Android put it in Downloads or
   // open it in a viewer. A refusal names the reason in the same line as file errors.
   const saveFile = useCallback((file: FileRef) => {
     setFileError(null)
-    const targetSession = file.sessionId ?? sessionId
-    const payload = file.attachmentId !== undefined
-      ? { sessionId: targetSession, attachmentId: file.attachmentId }
-      : { sessionId: targetSession, seq: file.seq, index: file.index }
     void (async () => {
       try {
-        const saved = await downloadFile(call, payload)
+        const saved = await downloadFile(call, fileTarget(file, sessionId))
         await shareFile(saved)
       } catch (failure) {
         const msg = (failure as { message?: string })?.message
@@ -363,13 +350,34 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       }
     })()
   }, [call, sessionId])
-  const openFile = useCallback((file: { name: string; attachmentId?: string }) => {
+  const readLongMessage = useCallback((file: FileRef) => {
     void call('file-text', { file }).then(result => {
       const read = result as { text?: string; truncated?: boolean } | string
       setReaderTitle(file.name)
       setReaderText(typeof read === 'string' ? read : read?.text ?? '')
     }, (failure: { code?: string; message?: string }) => setFileError(failure?.message ?? t('This file cannot be read here')))
   }, [call])
+  const openFile = useCallback((file: FileRef) => {
+    if (Platform.OS !== 'android' || previewFormat(file.name) === undefined) {
+      if (file.attachmentId === undefined) saveFile(file)
+      else readLongMessage(file)
+      return
+    }
+    previewRequest.current?.abort()
+    const request = new AbortController()
+    previewRequest.current = request
+    setFileError(null)
+    setPreview({ name: file.name })
+    void readFilePreview(call, file, sessionId, request.signal).then(body => {
+      if (!request.signal.aborted) setPreview({ name: file.name, body })
+    }, failure => {
+      if (request.signal.aborted) return
+      const msg = failure instanceof PreviewError
+        ? t(failure.kind === 'too-large' ? 'This file is too large to preview' : 'This file cannot be read here')
+        : ((failure as { message?: string })?.message || t('This file cannot be read here'))
+      setPreview({ name: file.name, error: msg })
+    })
+  }, [call, readLongMessage, saveFile, sessionId])
   // One stable toggle per steps row, so a memoized row is not redrawn for a new closure.
   const toggles = useRef(new Map<string, () => void>())
   const toggleOf = (key: string) => {
@@ -577,10 +585,10 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         <Item stamp={row.stamp} author={inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined} admin={inRoom && item.botId !== undefined && item.botId === admin}
           item={item} p={p} flat={flat} maxWidth={item.kind === 'bot' || item.kind === 'post' ? botMax : userMax} inRoom={inRoom} sessionId={sessionId}
           pendingView={inlineByKey.get(row.key)} onViewSettled={handleViewSettled}
-          onLongPress={setMenuText} onOpenFile={openFile} onSaveFile={saveFile} onRetry={retry} open={openSteps[skey]} onToggle={toggleOf(skey)} />
+          onLongPress={setMenuText} onOpenFile={openFile} onReadLongMessage={readLongMessage} onSaveFile={saveFile} onRetry={retry} open={openSteps[skey]} onToggle={toggleOf(skey)} />
       </ErrorBoundary>
     )
-  }, [inRoom, botsById, admin, p, flat, botMax, userMax, sessionId, inlineByKey, handleViewSettled, openFile, saveFile, retry, openSteps])
+  }, [inRoom, botsById, admin, p, flat, botMax, userMax, sessionId, inlineByKey, handleViewSettled, openFile, readLongMessage, saveFile, retry, openSteps])
 
   const empty = page !== null && rows.length === 0
   return (
@@ -588,7 +596,6 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={KEYBOARD_GAP - insets.bottom} style={[styles.screen, { backgroundColor: p.main }]}>
       {header}
       {room !== undefined && (room as { goal?: Goal }).goal ? <GoalBar goal={(room as { goal?: Goal }).goal!} p={p} /> : null}
-      {activeTasks.length > 0 ? <TasksBar tasks={activeTasks} inRoom={inRoom} call={call} p={p} /> : null}
       <View style={styles.list} onLayout={event => setChatWidth(event.nativeEvent.layout.width - 24)}>
         {gone
           ? <Text style={[type.caption, { color: p.ink3, textAlign: 'center', marginTop: 24 }]}>{t('No messages yet')}</Text>
@@ -662,7 +669,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
           </Pressable>
         ) : null}
       </View>
-      {bot?.blocked !== undefined ? <BlockedCard bot={bot} p={p} /> : null}
+      {bot?.blocked != null ? <BlockedCard bot={bot} p={p} /> : null}
       {bot !== undefined || room !== undefined ? <ComputerCards bot={bot} room={room} p={p} /> : null}
       {running && doingBot ? <ActionRow bot={doingBot} doing={doingText} state={workMarkState(doing ?? roomWork[0])} p={p} dark={dark} /> : null}
       <ViewJumpStrip
@@ -690,6 +697,22 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
             <Text style={[type.settingsRow, { color: p.accent }]}>{t('Done')}</Text>
           </Pressable>
         </View>
+      </Modal>
+      <Modal visible={preview !== null} animationType="slide" onRequestClose={closePreview}>
+        {preview !== null ? (
+          <View style={[styles.reader, { backgroundColor: p.main, paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingTop: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: p.line }}>
+              <Text accessibilityRole="header" numberOfLines={1} style={[type.settingsRow, { color: p.ink, flex: 1 }]}>{preview.name}</Text>
+              <Pressable accessibilityRole="button" onPress={closePreview} style={{ minHeight: 44, paddingLeft: 16, justifyContent: 'center' }}>
+                <Text style={[type.settingsRow, { color: p.accent }]}>{t('Done')}</Text>
+              </Pressable>
+            </View>
+            {preview.error !== undefined ? <Text accessibilityRole="alert" style={[type.bubble, { color: p.ink, margin: 20 }]}>{preview.error}</Text>
+              : preview.body === undefined ? <ActivityIndicator style={styles.loading} color={p.accent} />
+                : preview.body.kind === 'html' ? <DocumentView content={preview.body.content} p={p} />
+                  : <ScrollView contentContainerStyle={{ padding: 20 }}><Text selectable style={[type.bubble, { color: p.ink }]}>{preview.body.content}</Text></ScrollView>}
+          </View>
+        ) : null}
       </Modal>
       <PhotoViewer open={photos} onClose={() => setPhotos(null)} />
     </KeyboardAvoidingView>
@@ -726,45 +749,6 @@ function stampOf(items: ChatItem[], index: number): string | undefined {
 interface Goal { status?: string; idle?: boolean; title?: string; current?: number; stages?: { title?: string; status?: string; tasks?: { status?: string }[] }[] }
 const REPORTED = new Set(['reported', 'done'])
 const RUNNING = new Set(['active', 'paused'])
-function TasksBar({ tasks, inRoom, call, p }: { tasks: { botId: string; botName: string; task: NonNullable<Bot['tasks']>[number] }[]; inRoom: boolean; call: (endpoint: string, body?: Record<string, unknown>) => Promise<unknown>; p: ReturnType<typeof useTheme>['p'] }) {
-  const [open, setOpen] = useState(false)
-  const [stopping, setStopping] = useState<string | null>(null)
-  const waiting = tasks.filter(item => item.task.status === 'waiting_approval').length
-  const label = tasks.length === 1 ? tasks[0].task.title : t('{count} background tasks running', { count: tasks.length })
-  const stopOne = async (botId: string, taskId: string) => {
-    setStopping(taskId)
-    try { await call('bot-stop-task', { botId, taskId }) }
-    catch { /* host refresh reconciles */ }
-    finally { setStopping(curr => (curr === taskId ? null : curr)) }
-  }
-  return (
-    <View style={[styles.goal, { backgroundColor: p.card, borderColor: p.line }]}>
-      <Pressable accessibilityRole="button" onPress={() => setOpen(v => !v)} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: waiting > 0 ? '#e3a008' : p.accent }} />
-        <Text style={[type.small, { color: p.ink, fontWeight: '500', flex: 1 }]} numberOfLines={1}>{label}</Text>
-        <Text style={[type.caption, { color: p.ink3 }]}>{tasks.length}</Text>
-      </Pressable>
-      {open ? (
-        <View style={{ marginTop: 10, gap: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.line, paddingTop: 10 }}>
-          {tasks.map(({ botId, botName, task }) => (
-            <View key={task.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={[type.small, { color: p.ink, fontWeight: '500' }]} numberOfLines={1}>{task.title}</Text>
-                <Text style={[type.caption, { color: task.status === 'waiting_approval' ? '#e3a008' : p.ink3 }]} numberOfLines={1}>
-                  {[inRoom ? botName : '', task.status === 'waiting_approval' ? t('Waiting for approval') : t('Running')].filter(Boolean).join(' · ')}
-                </Text>
-              </View>
-              <Pressable accessibilityRole="button" disabled={stopping === task.id} onPress={() => void stopOne(botId, task.id)}
-                style={{ paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12, backgroundColor: p.hover, opacity: stopping === task.id ? 0.45 : 1 }}>
-                <Text style={[type.caption, { color: p.danger, fontWeight: '600' }]}>{t('Stop')}</Text>
-              </Pressable>
-            </View>
-          ))}
-        </View>
-      ) : null}
-    </View>
-  )
-}
 
 function GoalBar({ goal, p }: { goal: Goal; p: ReturnType<typeof useTheme>['p'] }) {
   const [open, setOpen] = useState(false)

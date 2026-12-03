@@ -1,6 +1,6 @@
 {
   "name": "ds-bot",
-  "version": "0.4.2",
+  "version": "0.4.5",
   "description": "DS Bot: a team of long-lived Bots for DeepSeek Harness, with Main Bots, Bot-to-Bot messages and group chats",
   "keywords": [
     "dsh-plugin",
@@ -81,11 +81,21 @@
     "@deepseek-ai/schemastery": "*"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-fs-patch": { "optional": true },
-    "@deepseek-ai/dsh-ptc-runtime": { "optional": true },
-    "@deepseek-ai/dsh-tool-executor-native": { "optional": true },
-    "@deepseek-ai/dsh-tool-executor-ptc": { "optional": true },
-    "@deepseek-ai/schemastery": { "optional": true }
+    "@deepseek-ai/dsh-fs-patch": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-ptc-runtime": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-executor-native": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tool-executor-ptc": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
   },
   "dsh": {
     "client": {

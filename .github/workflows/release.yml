@@ -100,14 +100,20 @@ jobs:
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
           prev_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude='*-*' HEAD^ 2>/dev/null || true)"
-          # Only inspect commits introduced by this release (HEAD itself, and for merge commits the
-          # second-parent range HEAD^1..HEAD), never older main history on HEAD^1 so a regular
-          # release after a hotfix cannot inherit the previous hotfix's trailer.
+          # Only inspect release commits introduced by this release (HEAD^..HEAD for squash/FF, or
+          # HEAD^1..HEAD for merge commits), matching strictly on the commit subject (`release: v<version>`)
+          # for commits touching release metadata (pathspec :(top) works from working-directory: ds-bot)
+          # so ordinary dev commits or commit bodies cannot smuggle trailers.
+          merge_commit_msg=""
           if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            release_commits_msg="$(git log --format=%B HEAD^1..HEAD 2>/dev/null || true)"
+            merge_commit_msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            release_range=(HEAD^1..HEAD)
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            release_range=(HEAD^..HEAD)
           else
-            release_commits_msg="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+            release_range=(-1 HEAD)
           fi
+          release_commits_msg="$(git log --no-merges -z --format='%s%x1f%B' "${release_range[@]}" -- ':(top)ds-bot/package.json' ':(top)CHANGELOG.md' ':(top)ds-bot/src/shared/release-notes-generated.js' 2>/dev/null | MSYS_NO_PATHCONV=1 TARGET_TAG="v$version" node -e 'const fs=require("fs"),t="release: "+process.env.TARGET_TAG.trim();for(const r of fs.readFileSync(0,"utf8").split("\0")){const i=r.indexOf("\x1f");if(i<0)continue;const s=r.slice(0,i).replaceAll("\r","");if(s===t||(s.startsWith(t)&&" \t".includes(s[t.length])))process.stdout.write(r.slice(i+1).replaceAll("\r","")+"\n")}' || true)"
           args=(--version "v$version" --repo "$GITHUB_REPOSITORY" --head-ref HEAD)
           if [ -n "$prev_tag" ]; then
             args+=(--base-ref "$prev_tag")
@@ -115,8 +121,12 @@ jobs:
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_RUN" = "true" ]; then
             args+=(--allow-open)
           elif grep -Fq '<!-- hotfix -->' <<< "$RELEASE_BODY" \
-            || grep -qE '(^Hotfix-Release:\s*true$|Merge pull request #[0-9]+ from [^/]+/(hotfix/|fix/hot-))' <<< "$release_commits_msg"; then
+            || grep -qE '^Hotfix-Release:\s*true$' <<< "$release_commits_msg" \
+            || grep -qE 'Merge pull request #[0-9]+ from [^/]+/(hotfix/|fix/hot-)' <<< "$merge_commit_msg"; then
             args+=(--hotfix)
+          elif grep -Fq '<!-- daily-train -->' <<< "$RELEASE_BODY" \
+            || grep -qE '^Daily-Release-Train:\s*true$' <<< "$release_commits_msg"; then
+            args+=(--daily-train)
           fi
           node ../scripts/check-release-milestone.mjs "${args[@]}"
       - name: Decide Android APK build scope
@@ -167,7 +177,7 @@ jobs:
                 # Exclude generated release-notes metadata that changes on every release bump so
                 # desktop-only releases can reuse the previous signed Android APK.
                 changed="$(git -c core.quotepath=false diff --name-only "$apk_tag..HEAD" | grep -Ev '^ds-bot/src/shared/release-notes(-generated\.js|\.json)$' || true)"
-                if ! grep -qE '^(mobile/|link/|\.github/gradle/|ds-bot/src/shared/|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects)\.js$|ds-bot/src/client/(avatar|locales)/)' <<< "$changed"; then
+                if ! grep -qE '^(mobile/|link/|\.github/gradle/|ds-bot/src/shared/|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)' <<< "$changed"; then
                   build_android=false
                   fallback_version="$apk_ver"
                   fallback_size="$apk_size"

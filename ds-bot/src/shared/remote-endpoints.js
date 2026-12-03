@@ -37,7 +37,7 @@ export const TEAM_ENDPOINTS = new Set([
   'memory-layer', 'memory-move', 'memory-pin', 'memory-restore',
   'memory-tidy-undo', 'memory-view', 'models', 'new-part',
   'notices', 'presets', 'private-release', 'provider-add',
-  'provider-key', 'provider-models', 'provider-models-save', 'provider-remove',
+  'provider-detail', 'provider-key', 'provider-models', 'provider-remove', 'provider-save',
   'providers', 'push-register', 'push-unregister', 'remove-agent',
   'repo-stars', 'recover-session', 'resume', 'resume-room-pause', 'resume-work',
   'room-chat', 'room-progress', 'room-todo', 'run-stats',
@@ -71,6 +71,7 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'release-notes-claim',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
+  'local-agent-quota',
 ])
 
 // The only computer-prefixed endpoints a paired phone may use. Every other computer-*

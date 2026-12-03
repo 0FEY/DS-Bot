@@ -63,6 +63,23 @@ test('a theme id does not reach the native theme', () => {
   assert.equal(nativeThemeSource(null), undefined)
 })
 
+test('the Settings scrim dims without backdrop blur over macOS window material (#2619)', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const rule = /html\[data-windows-titlebar\] body\[data-bt-os=macos\]\[data-bt-material=on\] \.bt-settings-layer>\.bt-scrim\{([^}]*)\}/u.exec(css)
+  assert.ok(rule, 'the vibrancy override is scoped to the Settings scrim with window material on')
+  assert.match(rule[1], /(?:^|;)\s*-webkit-backdrop-filter:\s*none;/u)
+  assert.match(rule[1], /(?:^|;)\s*backdrop-filter:\s*none;/u)
+  assert.doesNotMatch(rule[1], /\b(?:background|opacity|animation)\b/u)
+})
+
+test('the frameless sidebar drag strip reserves space outside its bounds for the toggle', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const rule = /html\[data-windows-titlebar\] body \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{([^}]*)\}/u.exec(css)
+  assert.ok(rule)
+  assert.match(rule[1], /(?:^|;)margin-left:calc\(var\(--bt-caption-start,0px\) \+ 34px\)(?:;|$)/u)
+  assert.match(rule[1], /(?:^|;)padding-left:0(?:;|$)/u)
+})
+
 test('modal cards, pickers and app-shell dialogs keep a top drag strip in frameless windows', () => {
   const cardCss = readFileSync(new URL('../src/page-card.css', import.meta.url), 'utf8')
   const cardStrip = /:is\(html\[data-windows-titlebar\],html\[data-frame=band\]\):not\(\[data-fullscreen\]\) \.dsb-card-layer::before\{([^}]*)\}/u.exec(cardCss)
@@ -94,6 +111,32 @@ test('modal cards, pickers and app-shell dialogs keep a top drag strip in framel
   assert.match(shellStrip[2], /-webkit-app-region:drag/)
   assert.match(shellStrip[2], /app-region:drag/)
 
-  assert.match(appCss, /\.dsb-lightbox>\.dsb-lightbox-close\{[^}]*z-index:2[^}]*-webkit-app-region:no-drag/)
-  assert.match(appCss, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-lightbox>\.dsb-lightbox-close\{top:calc\(var\(--bt-titlebar-h,var\(--dsb-band\)\) \+ 12px\)\}/)
+  assert.match(appCss, /\.dsb-lightbox>:is\(\.dsb-lightbox-close,\.dsb-lightbox-save\)\{[^}]*z-index:3[^}]*-webkit-app-region:no-drag/)
+  assert.match(appCss, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-lightbox>:is\(\.dsb-lightbox-close,\.dsb-lightbox-save\)\{top:calc\(var\(--bt-titlebar-h,var\(--dsb-band\)\) \+ 12px\)\}/)
+})
+
+test('side panels and panes do not double-offset Windows caption buttons horizontally below the caption band', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const stylesJs = readFileSync(new URL('../../ds-bot/src/client/styles.js', import.meta.url), 'utf8')
+  // styles.js already shifts .bt-panel and .bt-pane below the Windows caption bar via padding-top.
+  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) :is\(\.bt-pane,\.bt-panel\)\{[^}]*padding-top:var\(--bt-caption-band\)/)
+  // Therefore app.css must not also reserve horizontal titlebar button clearance on their top rows.
+  assert.doesNotMatch(appCss, /--dsb-buttons-w/)
+  assert.doesNotMatch(appCss, /\.bt-panel[^}]*\.bt-drawer-top\{[^}]*padding-right:/)
+  assert.doesNotMatch(appCss, /\.bt-panel \.bt-ptabs\{[^}]*padding-right:/)
+  assert.doesNotMatch(appCss, /\.bt-pane :is\(\.bt-to,\.bt-create-head\)\{[^}]*padding-right:/)
+  // Strip-less drawer top rows breathe cleanly inside the unified 52px top band,
+  // Windows keeps a hairline separating the OS caption band from the panel toolbar below,
+  // and macOS panels reach the window's top edge with no dead caption band.
+  assert.equal(CAPTION_HEIGHT, 52)
+  assert.match(stylesJs, /:is\(\.bt-drawer-top,\.bt-subhead\)\[data-window-drag\]\{padding-top:11px\}/)
+  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=windows\] \.bt-panel::before\{border-bottom:\.5px solid var\(--bt-line\);box-sizing:border-box\}/)
+  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel\{--bt-caption-band:0px;padding-top:0\}/)
+  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel::before\{display:none\}/)
+  assert.match(stylesJs, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel\[data-overlay\]>\.bt-ptabs,html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=macos\] \.bt-panel\[data-overlay\]>\.bt-panel-view>:is\(\.bt-drawer-top,\.bt-subhead\)\{padding-left:calc\(var\(--bt-caption-start,76px\) \+ 12px\)\}/)
+  assert.match(stylesJs, /html\[data-windows-titlebar\] body\[data-bt-os=macos\] \.bt-panel>\[data-window-drag\],html\[data-windows-titlebar\] body\[data-bt-os=macos\] \.bt-panel>\.bt-panel-view>\[data-window-drag\]\{-webkit-app-region:drag;app-region:drag\}/)
+  const startCss = readFileSync(new URL('../src/start/start.css', import.meta.url), 'utf8')
+  const cardCss = readFileSync(new URL('../src/page-card.css', import.meta.url), 'utf8')
+  assert.match(startCss, /\.band\{[^}]*height:52px/)
+  assert.match(cardCss, /--dsb-card-top:var\(--bt-titlebar-h,52px\)/)
 })

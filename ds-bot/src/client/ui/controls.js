@@ -10,11 +10,11 @@ import { SelectMenu } from '../select-menu.js'
 
 export { Segmented, SelectMenu }
 
-export function Switch({ on, label, disabled = false, onChange }) {
+export function Switch({ on, label, disabled = false, className = '', onChange }) {
   return h('button', {
     type: 'button',
     role: 'switch',
-    className: 'bt-switch',
+    className: className ? `bt-switch ${className}` : 'bt-switch',
     'aria-checked': on,
     'aria-label': label,
     disabled,
@@ -34,17 +34,18 @@ export function SwitchRow({ label, hint = null, on, disabled = false, onChange, 
 }
 
 // Settings save on blur or Enter, with no Save button; Escape restores the saved value.
-export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, onSave, onDone }) {
+export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, disabled = false, onSave, onDone }) {
   const [draft, setDraft] = useState(null)
   const reverting = useRef(false)
   const field = useRef(null)
   useEffect(() => {
     const node = field.current
-    if (!autoFocus || !node) return
+    if (!autoFocus || disabled || !node) return
     node.focus()
     node.setSelectionRange(node.value.length, node.value.length)
   }, [])
   const commit = () => {
+    if (disabled) return
     const next = draft?.trim()
     if (reverting.current) { reverting.current = false; setDraft(null); onDone?.(); return }
     if (next === undefined || next === (value ?? '') || (required && next === '')) {
@@ -71,9 +72,10 @@ export function InlineText({ label, value, placeholder, required = false, maxLen
     placeholder,
     maxLength,
     required,
+    disabled,
     'aria-label': label,
     spellCheck: false,
-    onChange: event => setDraft(event.target.value),
+    onChange: event => { if (!disabled) setDraft(event.target.value) },
     onBlur: commit,
     onKeyDown: (event) => {
       if (event.key === 'Escape' && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
@@ -122,12 +124,13 @@ export function SettingRow({ label, hint = null, stack = false, asLabel = false,
   children ? h('div', { className: 'bt-set-control' }, children) : null)
 }
 
-export function Choice({ label, value, options, pick, className = 'bt-look-seg', translate = true }) {
+export function Choice({ label, value, options, pick, className = 'bt-look-seg', translate = true, disabled = false }) {
   return h(Segmented, { label, value, className }, options.map(([id, text]) => h('button', {
     key: id,
     type: 'button',
     'aria-pressed': value === id,
-    onClick: () => { if (value !== id) pick(id) },
+    disabled,
+    onClick: () => { if (!disabled && value !== id) pick(id) },
   }, translate ? t(text) : text)))
 }
 

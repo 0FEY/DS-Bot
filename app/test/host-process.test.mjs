@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as host from '../src/host-process.mjs'
 
 test('Linux uses the bundled plain Node, not Electron in Node mode', () => {
@@ -63,6 +63,115 @@ test('hostStoppedMessage includes the termination signal when the Host is killed
   assert.equal(host.hostStoppedMessage(null, null), 'The DSH Host stopped (exit null)')
   assert.equal(host.hostStoppedMessage(null, 'SIGKILL'), 'The DSH Host stopped (exit null, signal SIGKILL)')
   assert.equal(host.hostStoppedMessage(null, 'SIGTERM'), 'The DSH Host stopped (exit null, signal SIGTERM)')
+})
+
+test('scrubHostEnv drops the inherited command-line Git config group, case-insensitively (#2291)', () => {
+  const scrubbed = host.scrubHostEnv({
+    GIT_CONFIG_COUNT: '2',
+    git_config_count: '2',
+    GIT_CONFIG_PARAMETERS: "'core.quotePath=true'",
+    Git_Config_Parameters: "'core.quotePath=true'",
+    GIT_CONFIG_KEY_0: 'core.quotePath',
+    Git_Config_Key_10: 'core.quotePath',
+    GIT_CONFIG_VALUE_0: 'true',
+    git_config_value_3: 'false',
+    PATH: '/usr/bin',
+  })
+  assert.deepEqual(scrubbed, { PATH: '/usr/bin' })
+})
+
+test('scrubHostEnv keeps real Git config files and unrelated entries without mutating its input', () => {
+  const env = {
+    GIT_CONFIG_GLOBAL: '/tmp/gitconfig',
+    GIT_CONFIG_SYSTEM: '/etc/gitconfig',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: '1',
+    PATH: '/usr/bin',
+    HOME: '/home/test',
+  }
+  const before = { ...env }
+  const scrubbed = host.scrubHostEnv(env)
+  assert.deepEqual(env, before)
+  assert.notEqual(scrubbed, env)
+  assert.deepEqual(scrubbed, {
+    GIT_CONFIG_GLOBAL: '/tmp/gitconfig',
+    GIT_CONFIG_SYSTEM: '/etc/gitconfig',
+    GIT_CONFIG_NOSYSTEM: '1',
+    PATH: '/usr/bin',
+    HOME: '/home/test',
+  })
+})
+
+// The real failure chain end to end: a parent shell injects GIT_CONFIG_COUNT/KEY/VALUE,
+// the Host child used to inherit them, and dsh-subprocess's scrubbedParentEnv() then drops
+// only GIT_CONFIG_KEY_n — git exits 128 on the partial group (#2291). The Host entry below
+// runs in the real HostProcess child, checks its own environment, and proves both the fixed
+// path (git config --list exits 0) and the unfixed one (same command, partial group, 128).
+test('the Host child starts free of inherited command-line Git config and its git works', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-git-env-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) })
+  const globalConfig = join(work, 'gitconfig')
+  writeFileSync(globalConfig, '[user]\n\tname = DS Bot Host Test\n')
+  const subprocessModuleUrl = pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-subprocess')).href
+  const entry = join(work, 'git-env-host.mjs')
+  writeFileSync(entry, `
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { scrubbedParentEnv } from ${JSON.stringify(subprocessModuleUrl)}
+
+const run = promisify(execFile)
+const inherited = Object.keys(process.env)
+  .filter(key => key.toUpperCase().startsWith('GIT_CONFIG_'))
+  .map(key => key.toUpperCase())
+  .sort()
+const runGit = async (extra) => {
+  try {
+    const { stdout } = await run('git', ['config', '--list'], { env: { ...scrubbedParentEnv(), ...extra } })
+    return { code: 0, stdout }
+  } catch (error) {
+    return { code: error.code, stdout: error.stdout, stderr: error.stderr }
+  }
+}
+const fixed = await runGit({})
+const unfixed = await runGit({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_VALUE_0: 'true' })
+process.send({
+  type: 'ready', url: 'http://127.0.0.1:0',
+  injections: [{ inherited, global: process.env.GIT_CONFIG_GLOBAL ?? null, nosystem: process.env.GIT_CONFIG_NOSYSTEM ?? null, fixed, unfixed }],
+})
+process.on('message', message => { if (message?.type === 'shutdown') process.exit(0) })
+`)
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_CONFIG_')))
+  const failures = []
+  const child = new host.HostProcess({
+    entry,
+    cwd: work,
+    env: {
+      ...baseEnv,
+      DS_BOT_RUNTIME_DIR: work,
+      GIT_CONFIG_COUNT: '1',
+      Git_Config_Key_0: 'core.quotePath',
+      GIT_CONFIG_VALUE_0: 'true',
+      GIT_CONFIG_PARAMETERS: "'core.quotePath=true'",
+      GIT_CONFIG_GLOBAL: globalConfig,
+      GIT_CONFIG_NOSYSTEM: '1',
+    },
+    pnpm: '',
+    onFailure: error => failures.push(error),
+    output: () => {},
+  }, process.platform === 'linux' ? 'darwin' : process.platform)
+  try {
+    const { injections } = await child.start()
+    const [{ inherited, global, nosystem, fixed, unfixed }] = injections
+    assert.deepEqual(inherited, ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM'])
+    assert.equal(global, globalConfig)
+    assert.equal(nosystem, '1')
+    assert.equal(fixed.code, 0, `git config --list in the scrubbed child: ${String(fixed.stderr)}`)
+    assert.match(fixed.stdout, /^user\.name=DS Bot Host Test\r?$/mu)
+    assert.equal(unfixed.code, 128, 'the same command with the partial group must fail, or this test proves nothing')
+  } finally {
+    await child.stop()
+  }
+  assert.deepEqual(failures, [])
 })
 
 test('HostProcess reports a non-zero exit with stderr tail when a running Host exits', async (t) => {

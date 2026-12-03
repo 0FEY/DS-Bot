@@ -3,17 +3,16 @@
 // without triggering approval or composer shortcuts underneath.
 import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { fileSizeText } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { CloseIcon, ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
-import { previewImageCache, revokeBlobUrl } from './image-cache.js'
+import { fileSizeText, previewImageCache, revokeBlobUrl } from './image-cache.js'
 
 /**
  * Full-screen image viewer portaled to `document.body`, dismissed via Esc, backdrop click, or close button.
  * Any full-size `blob:` URL returned by `loadFull` is owned by the lightbox and revoked on close or unmount.
  */
-export function ImageLightbox({ open, src, loadFull, alt, caption, onClose }) {
+export function ImageLightbox({ open, src, loadFull, alt, caption, downloadName, onClose }) {
   const [fullSrc, setFullSrc] = useState(null)
   const ownedFullUrlRef = useRef(null)
   const closeBtn = useRef(null)
@@ -94,6 +93,7 @@ export function ImageLightbox({ open, src, loadFull, alt, caption, onClose }) {
     title: t('Close'),
     onClick: () => onClose?.(),
   }, h(CloseIcon)),
+  downloadName ? h('a', { className: 'dsb-lightbox-save', href: shown, download: downloadName }, t('Save')) : null,
   h('figure', { className: 'dsb-lightbox-fig' },
     h('img', { className: 'dsb-lightbox-img', src: shown, alt: label }),
     caption ? h('figcaption', { className: 'dsb-lightbox-cap' }, caption) : null))

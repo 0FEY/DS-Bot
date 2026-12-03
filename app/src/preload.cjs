@@ -47,6 +47,8 @@ if (startPage !== undefined) {
     browser: browserBridge(),
     // The app's own updater, for the About row's state and buttons.
     updates: updatesBridge(),
+    // The app's own network proxy setting (system / custom / direct), applied live.
+    proxy: proxyBridge(),
     // Computer use: the OS idle time behind the foreground gate, and the floating
     // indicator's entries; the window answers its buttons.
     idleSeconds: () => ipcRenderer.invoke('ds-bot:idle-seconds'),
@@ -101,6 +103,21 @@ if (startPage !== undefined) {
       ipcRenderer.on('ds-bot:shortcut', handler)
       return () => { ipcRenderer.removeListener('ds-bot:shortcut', handler) }
     },
+    // Right-panel local integrations: open in external app, native file drag-out, image copy/save.
+    openInApp: {
+      list: (target) => ipcRenderer.invoke('ds-bot:open-in-app-list', workspaceTargetOf(target)),
+      open: (appId, target, dirPath) => ipcRenderer.invoke(
+        'ds-bot:open-in-app-open',
+        String(appId ?? ''),
+        workspaceTargetOf(target, dirPath),
+      ),
+    },
+    startDrag: (target) => {
+      const req = workspaceTargetOf(target)
+      if (req.path || req.sessionId) ipcRenderer.send('ds-bot:start-drag', req)
+    },
+    copyImage: (base64, mime) => ipcRenderer.invoke('ds-bot:copy-image', String(base64 ?? ''), typeof mime === 'string' ? mime : ''),
+    saveImage: (base64, name) => ipcRenderer.invoke('ds-bot:save-image', String(base64 ?? ''), typeof name === 'string' ? name : 'image.png'),
     systemLanguage: () => ipcRenderer.invoke('ds-bot:system-language'),
     onSystemLanguage: (run) => {
       if (typeof run !== 'function') return () => {}
@@ -122,6 +139,22 @@ if (startPage !== undefined) {
   }
   // Cursor events carry the Bot's last point: finite numbers, an enum, booleans,
   // bounded strings, a hex color and an optional bounded avatar data URL.
+  const workspaceTargetOf = (target, dirPath) => {
+    if (target !== null && typeof target === 'object') {
+      return {
+        sessionId: typeof target.sessionId === 'string' ? target.sessionId : '',
+        path: typeof target.path === 'string' ? target.path : '',
+        dirPath: typeof target.dirPath === 'string' ? target.dirPath : (typeof dirPath === 'string' ? dirPath : ''),
+        expectedRoot: typeof target.expectedRoot === 'string' ? target.expectedRoot : '',
+      }
+    }
+    return {
+      sessionId: '',
+      path: typeof target === 'string' ? target : '',
+      dirPath: typeof dirPath === 'string' ? dirPath : '',
+      expectedRoot: '',
+    }
+  }
   const cursorEventOf = (value) => {
     if (value === null || typeof value !== 'object') return undefined
     const clean = {}
@@ -702,6 +735,20 @@ function browserBridge() {
         set.delete(listener)
         if (set.size === 0 && listeners.get(id) === set) listeners.delete(id)
       }
+    },
+  }
+}
+
+function proxyBridge() {
+  return {
+    get: () => ipcRenderer.invoke('ds-bot:proxy-get'),
+    set: (next) => {
+      if (next === null || typeof next !== 'object') return Promise.reject(new Error('Invalid proxy settings'))
+      return ipcRenderer.invoke('ds-bot:proxy-set', {
+        mode: typeof next.mode === 'string' ? next.mode : '',
+        url: typeof next.url === 'string' ? next.url : '',
+        bypass: typeof next.bypass === 'string' ? next.bypass : '',
+      })
     },
   }
 }

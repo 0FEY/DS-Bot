@@ -7,6 +7,8 @@ import { writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { CheckIcon, ChevronRightIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { elapsedLabel } from '../../../ds-bot/src/client/text.js'
+import { clipAnsiSpans, hasAnsiSequence, parseAnsiSpans, renderAnsiSpans } from './ansi.js'
+import { CardErrorBoundary } from './error-boundary.js'
 import { SlotOutlet, TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
 
 const SUMMARY_KEYS = ['description', 'file_path', 'path', 'command', 'cmd', 'query', 'pattern', 'url', 'to', 'bot', 'group', 'name', 'title']
@@ -14,8 +16,10 @@ const SUMMARY_MAX = 96
 const FOLD_LINES = 12
 const FOLD_CHARS = 1200
 
-const NOOP_OPEN_FILE = () => {}
+const NOOP_OPEN_FILE = Object.assign(() => {}, { noop: true })
 const NOOP_LOAD_IMAGE = () => Promise.resolve(undefined)
+
+export const isInteractiveOpenFile = fn => typeof fn === 'function' && fn.noop !== true
 
 function compactLine(value) {
   const flat = String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -26,7 +30,7 @@ export function argSummary(args) {
   if (!args) return ''
   for (const key of SUMMARY_KEYS) {
     const value = args.textPrefix?.(key, SUMMARY_MAX + 1) ?? args.text?.(key)
-    if (value && value.trim() !== '') return compactLine(value)
+    if (typeof value === 'string' && value.trim() !== '') return compactLine(value)
   }
   const keys = typeof args.keys === 'function' ? args.keys() : []
   for (const key of keys) {
@@ -76,13 +80,22 @@ export function clipLongText(text) {
   return { shown: `${head}\n…`, folded: true, lines: split.length }
 }
 
-export function CodeSection({ label, text, error = false }) {
+export function CodeSection({ label, text, error = false, ansi = false }) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
-  const clipped = useMemo(() => clipLongText(text), [text])
-  const visible = expanded || !clipped.folded ? text : clipped.shown
+  const ansiData = useMemo(() => {
+    if (!ansi || !hasAnsiSequence(text)) return null
+    const parsed = parseAnsiSpans(text)
+    const clipped = clipAnsiSpans(parsed, FOLD_LINES, FOLD_CHARS)
+    return { parsed, clipped }
+  }, [ansi, text])
+  const clipped = useMemo(() => (ansiData ? ansiData.clipped : clipLongText(text)), [ansiData, text])
+  const copyText = ansiData ? ansiData.clipped.plain : text
+  const content = ansiData
+    ? renderAnsiSpans(expanded || !ansiData.clipped.folded ? ansiData.parsed : ansiData.clipped.shown)
+    : (expanded || !clipped.folded ? text : clipped.shown)
   const copy = () => {
-    void writeClipboard(text).then((ok) => {
+    void writeClipboard(copyText).then((ok) => {
       if (!ok) return
       setCopied(true)
       setTimeout(() => setCopied(false), 1000)
@@ -98,7 +111,7 @@ export function CodeSection({ label, text, error = false }) {
         title: copied ? t('Copied') : t('Copy'),
         onClick: copy,
       }, copied ? h(CheckIcon) : h(CopyIcon))),
-    h('pre', { className: 'dsb-tool-pre' }, h('code', null, visible)),
+    h('pre', { className: 'dsb-tool-pre' }, h('code', null, content)),
     clipped.folded ? h('button', {
       type: 'button',
       className: 'dsb-tool-fold',
@@ -169,6 +182,10 @@ function phaseOf(block, fallback) {
   return fallback ?? 'start'
 }
 
+function ToolCardFallbackView({ render }) {
+  return render()
+}
+
 function ToolCallBranch({
   block, cwd, openFile, loadImage, registry, fallback,
   sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
@@ -197,9 +214,14 @@ function ToolCallBranch({
   }
   const subCalls = Array.isArray(block?.subCalls) ? block.subCalls : []
   const renderFallback = () => (typeof fallback === 'function' ? fallback(ownerProps) : h(GenericToolCard, ownerProps))
-  // Orphan tool/result with no toolName bypasses slot lookup so it never matches an unkeyed slot.
+  // Orphan tool/result with no toolName bypasses slot lookup so it never matches an unkeyed slot,
+  // while still isolating render errors to this card alone.
   const card = toolName === ''
-    ? renderFallback()
+    ? h(CardErrorBoundary, {
+      name: 'tool-card',
+      resetKey: `${callId}:${phase}`,
+      actions,
+    }, h(ToolCardFallbackView, { render: renderFallback }))
     : h(SlotOutlet, {
       registry,
       name: TOOL_VIEW_SLOT,
