@@ -476,6 +476,22 @@ test('a running local turn keeps its approval tool after a composer switch', asy
   assert.equal(env.created.length, 0)
 })
 
+test('the composer hides and refuses local agents with missing executables', async (t) => {
+  const saved = team()
+  const ref = 'local-acp-missing/default'
+  saved.localAgents.custom.push({ id: 'missing', name: 'Missing Agent', command: join(process.execPath, 'missing') })
+  const env = await start(t, { saved })
+  assert.ok((await env.rt.catalog()).some(choice => choice.ref === ref))
+  const choices = await env.call('chat-model-choices', { sessionId: 'b' })
+  assert.ok(choices.value.localAgents.some(choice => choice.ref === CLI))
+  assert.ok(!choices.value.localAgents.some(choice => choice.ref === ref))
+
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref, confirm: true })
+  assert.equal(picked.error.code, 'bot/refused')
+  assert.equal(env.state().bots.b.model, DS)
+  assert.equal(env.created.length, 0)
+})
+
 test('a composer model choice rolls an idle chat, even within the same engine', async (t) => {
   const env = await start(t)
   const choices = (await env.call('chat-model-choices', { sessionId: 'b' })).value

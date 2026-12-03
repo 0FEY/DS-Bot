@@ -900,6 +900,9 @@ export function install(rt) {
           const bot = composerBot(body.sessionId)
           const route = typeof body.ref === 'string' ? splitRef(body.ref) : undefined
           if (!route?.provider || !route.model) return fail('Choose a provider/model.', 'bot/invalid')
+          if (rt.isLocalAgentRef(body.ref.trim()) && !rt.isLocalAgentInstalled(route.provider.trim())) {
+            return fail(`The local agent for ${body.ref.trim()} is not available.`, 'bot/refused')
+          }
           const updated = await rt.updateBot(bot.id, { model: body.ref, changeEngine: body.confirm === true }, undefined, undefined, undefined, { chatSessionId: body.sessionId })
           const ref = updated.model
           const sessionId = rt.chatOf(bot.id)

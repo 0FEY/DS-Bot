@@ -483,7 +483,8 @@ export function install(rt) {
   }
 
   async function chatModelChoices() {
-    const choices = await Promise.all((await catalog()).map(async ({ ref, provider, providerName, id, name, input, needsKey }) => {
+    const available = (await catalog()).filter(({ ref, provider }) => !rt.isLocalAgentRef(ref) || rt.isLocalAgentInstalled(provider))
+    const choices = await Promise.all(available.map(async ({ ref, provider, providerName, id, name, input, needsKey }) => {
       const local = rt.isLocalAgentRef?.(ref) === true
       const info = local ? undefined : await llm()?.resolveModelInfo?.(provider, id).catch(() => undefined)
       const modalities = info?.inputModalities ?? input
