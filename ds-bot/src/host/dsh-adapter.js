@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
@@ -420,7 +420,7 @@ export function install(rt) {
   const workSettledListeners = new Set()
   /** @type {Array<(payload: any) => Promise<any> | any>} */
   const promptGates = []
-  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string}>} */
+  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, transferredMessageId?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string}>} */
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
@@ -1277,6 +1277,52 @@ export function install(rt) {
     return busy
   }
 
+  // Startup reconciliation and the part retry can run in either order. Reattach
+  // the parked original before forwarding, including when the successor refuses again.
+  function restoreHeldPartClaim(sessionId, source) {
+    if (source?.kind !== SOURCE_KIND || !source.coordWorkId || !source.idempotencyKey
+      || activeWorkClaims.has(source.coordWorkId)) return
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return
+    const work = coordDb.getWork(source.coordWorkId)
+    if (work?.status !== 'running' || work.activeDeliveryKey !== source.idempotencyKey
+      || work.claimToken !== source.coordClaimToken || work.activeDeliveryKey !== source.coordDeliveryKey
+      || pruneStaleActiveClaim(sessionId) !== undefined) return
+    activeClaims.set(sessionId, claimFromWork(work))
+    activeWorkClaims.set(work.workId, sessionId)
+  }
+
+  // Reserve the successor for the exact delivery being handed on. A refused
+  // enqueue puts ownership back; after admission even a failed flush can leave
+  // a live turn on the successor, so the claim must stay with that turn.
+  function movePartDeliveryClaim(message, target, heldSessionId) {
+    const source = message.source
+    const direct = source?.kind === REPLY_KIND && source.coordDirectContinuation === true
+    if ((!direct && source?.kind !== SOURCE_KIND) || !source.coordWorkId || !source.idempotencyKey) return
+    if (heldSessionId !== undefined) restoreHeldPartClaim(heldSessionId, source)
+    const from = activeWorkClaims.get(source.coordWorkId)
+    if (from === undefined || from === target) return
+    const claim = activeClaims.get(from)
+    if (claim?.workId !== source.coordWorkId || claim.deliveryKey !== source.idempotencyKey) return
+    if (!matchesActiveRetryDelivery(source, claim) || (direct && claim.continuationToken !== source.coordContinuationToken)) return
+    if (pruneStaleActiveClaim(target) !== undefined) {
+      throw new Error(`Cannot hand on delivery to part ${target} while it is handling another delivery`)
+    }
+    const move = (oldId, newId) => {
+      activeClaims.delete(oldId)
+      activeClaims.set(newId, claim)
+      activeWorkClaims.set(claim.workId, newId)
+    }
+    const previousTransfer = claim.transferredMessageId
+    if (direct) claim.transferredMessageId = message.id
+    move(from, target)
+    return () => {
+      if (activeClaims.get(target) !== claim) return
+      if (direct) claim.transferredMessageId = previousTransfer
+      move(target, from)
+    }
+  }
+
   const liveInboxHasPendingMessages = (sessionId) => {
     const inbox = ctx.get?.('agents')?.get?.(sessionId)?.inbox
     return (inbox?.nextStep?.length ?? 0) > 0 || (inbox?.nextTurn?.length ?? 0) > 0
@@ -1688,7 +1734,10 @@ export function install(rt) {
       // In particular it must never release the live claim that the first copy legitimately owns.
       if (alreadyAccepted) continue
       if (exactActiveClaim && workOwnsClaim && activeContinuationMatches(work, src)) {
-        if (pendingMatches(work, src)) {
+        // A switch can hand on a turn after its old user/message retired the pending row.
+        const transferred = message.id !== undefined && active.transferredMessageId === message.id
+        if (transferred || pendingMatches(work, src)) {
+          if (transferred) delete active.transferredMessageId
           validCounts.set(key, 1)
           acceptedKeys.push(key)
         }
@@ -3172,6 +3221,35 @@ export function install(rt) {
     if (liveEntry !== undefined && liveEntry.turn === -1) liveEntry.turn = turn
   }
 
+  function claimFromWork(work) {
+    const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
+      && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey
+      ? work.meta.activeDelivery
+      : undefined
+    const activeContinuation = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
+      && work.meta.activeDirectContinuation.idempotencyKey === work.activeDeliveryKey
+      && work.meta.activeDirectContinuation.claimToken === work.claimToken
+      ? work.meta.activeDirectContinuation
+      : undefined
+    const nonConsumingDelivery = activeDelivery?.consumesInbox === false
+    return {
+      workId: work.workId,
+      claimToken: work.claimToken,
+      claimedRevision: work.claimedRevision ?? work.revision,
+      claimedInboxSeq: work.claimedInboxSeq ?? work.lastDeliveredSeq ?? 0,
+      deliveryKey: work.activeDeliveryKey,
+      ...(typeof activeContinuation?.continuationToken === 'string' && activeContinuation.continuationToken !== ''
+        ? { continuationToken: activeContinuation.continuationToken }
+        : {}),
+      throughSeq: nonConsumingDelivery
+        ? 0
+        : (Number.isInteger(activeDelivery?.throughSeq) ? activeDelivery.throughSeq : (work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0)),
+      exactSeq: nonConsumingDelivery ? null : (Number.isInteger(activeDelivery?.exactSeq) ? activeDelivery.exactSeq : null),
+      ...(activeDelivery?.consumesInbox !== undefined ? { consumesInbox: activeDelivery.consumesInbox === true } : {}),
+      logicalAddress: work.logicalAddress,
+    }
+  }
+
   // Re-attaches an active claim after restart/reload (`adopt_live`) and wakes parked B2a
   // queued deliveries (`status: 'queued'`) in DSH without duplicating inbox entries.
   async function adoptActiveDelivery(work, sessionId, deliveryStatus) {
@@ -3200,32 +3278,7 @@ export function install(rt) {
       return true
     }
 
-    const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
-      && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey
-      ? work.meta.activeDelivery
-      : undefined
-    const activeContinuation = work.meta?.activeDirectContinuation && typeof work.meta.activeDirectContinuation === 'object'
-      && work.meta.activeDirectContinuation.idempotencyKey === work.activeDeliveryKey
-      && work.meta.activeDirectContinuation.claimToken === work.claimToken
-      ? work.meta.activeDirectContinuation
-      : undefined
-    const nonConsumingDelivery = activeDelivery?.consumesInbox === false
-    const claimRecord = {
-      workId: work.workId,
-      claimToken: work.claimToken,
-      claimedRevision: work.claimedRevision ?? work.revision,
-      claimedInboxSeq: work.claimedInboxSeq ?? work.lastDeliveredSeq ?? 0,
-      deliveryKey: work.activeDeliveryKey,
-      ...(typeof activeContinuation?.continuationToken === 'string' && activeContinuation.continuationToken !== ''
-        ? { continuationToken: activeContinuation.continuationToken }
-        : {}),
-      throughSeq: nonConsumingDelivery
-        ? 0
-        : (Number.isInteger(activeDelivery?.throughSeq) ? activeDelivery.throughSeq : (work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0)),
-      exactSeq: nonConsumingDelivery ? null : (Number.isInteger(activeDelivery?.exactSeq) ? activeDelivery.exactSeq : null),
-      ...(activeDelivery?.consumesInbox !== undefined ? { consumesInbox: activeDelivery.consumesInbox === true } : {}),
-      logicalAddress: work.logicalAddress,
-    }
+    const claimRecord = claimFromWork(work)
     activeClaims.set(sessionId, claimRecord)
     activeWorkClaims.set(work.workId, sessionId)
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
@@ -3697,6 +3750,7 @@ export function install(rt) {
     },
     dispatchNote,
     moveSilentNotes,
+    movePartDeliveryClaim,
     retireForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,
