@@ -204,9 +204,9 @@ describe('#2974 ghost waits and legacy migration terminal-work safety', () => {
     assert.equal(db.getWork('w-manual-shell').status, 'idle')
     assert.equal(db.getCall('call:manual-shell').status, 'open')
 
-    // Orphaned ask cancellation left a synthetic note so the woken asker knows why nobody answered.
+    // Orphaned ask cancellation left a waking synthetic answer so the asker (including foreground) knows why nobody answered.
     const askerInbox = db.listInbox('w-asker')
-    assert.ok(askerInbox.some(m => m.kind === 'note' && m.bodyPreview.includes('ended') && m.bodyPreview.includes('before answering')))
+    assert.ok(askerInbox.some(m => m.kind === 'answer' && m.bodyPreview.includes('ended') && m.bodyPreview.includes('before answering')))
   })
 
   it('reconcileTasksAfterRestart unstarves waiting parents of retired task:* works and waitingView/statusOf ignore terminal calls', async () => {
@@ -376,5 +376,104 @@ describe('#2974 ghost waits and legacy migration terminal-work safety', () => {
     })
     assert.equal(db.getWork('room-batch:dead-batch:member:worker'), undefined)
     assert.equal(db.peekReady({ limit: 20 }).length, 0)
+
+    // R2 P1 #1: legacy handoff referencing a retired/stopped task session in state.json
+    // (skipped by includeSettledTasks=false) must NOT fall back to fg:main or trigger a ghost turn.
+    db.importLegacyState({
+      state: {
+        bots: {
+          main: {
+            id: 'main',
+            name: 'Chief',
+            sessionId: 'sess-main',
+            retiredTaskSessions: ['sess-retired-only'],
+            tasks: [{ id: 'settled-parent', sessionId: 'sess-settled-parent', status: 'stopped', title: 'Settled parent' }],
+          },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+        },
+        works: {
+          'from-settled-task': {
+            id: 'from-settled-task',
+            from: 'main',
+            to: 'worker',
+            fromPart: 'sess-settled-parent',
+            state: 'open',
+            goal: 'Must not attach to fg:main',
+          },
+          'from-retired-list': {
+            id: 'from-retired-list',
+            from: 'main',
+            to: 'worker',
+            fromPart: 'sess-retired-only',
+            state: 'open',
+            goal: 'Must not attach to fg:main either',
+          },
+        },
+      },
+    })
+    assert.equal(db.getWork('handoff:from-settled-task')?.status, 'stopped')
+    assert.equal(db.getWork('handoff:from-retired-list')?.status, 'stopped')
+    assert.equal(db.listCalls({ status: 'open', limit: 20 }).length, 0)
+    assert.equal(db.sweepStarvedWaitingWorks({ reason: 'boot_after_retired_frompart' }).swept, 0)
+    assert.equal(db.peekReady({ limit: 20 }).length, 0)
+
+    // R2 P1 #2: retiring an orphan handoff must NEVER stop a child work that still has another live caller.
+    const fgMain = db.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    db.createWork({
+      workId: 'handoff:shared-live-child',
+      botId: 'helper',
+      kind: 'task',
+      logicalAddress: 'task:handoff:shared-live-child',
+      sessionId: 'sess-helper',
+      status: 'waiting',
+    })
+    db.createCall({
+      callId: 'call:live-caller',
+      parentWorkId: fgMain.workId,
+      childWorkId: 'handoff:shared-live-child',
+      callerBotId: 'main',
+      calleeBotId: 'helper',
+      returnAddress: 'foreground:main',
+    })
+    db.importLegacyState({
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main', retiredTaskSessions: ['sess-dead-root'] },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+          helper: { id: 'helper', name: 'Helper', sessionId: 'sess-helper' },
+        },
+        works: {
+          'orphan-root-2': {
+            id: 'orphan-root-2',
+            from: 'main',
+            to: 'worker',
+            fromPart: 'sess-dead-root',
+            state: 'open',
+            goal: 'Orphan root',
+            open: ['shared-live-child'],
+          },
+          'shared-live-child': {
+            id: 'shared-live-child',
+            from: 'worker',
+            to: 'helper',
+            parent: 'orphan-root-2',
+            state: 'open',
+            goal: 'Already owned by live caller',
+          },
+        },
+      },
+    })
+    assert.equal(db.getWork('handoff:orphan-root-2')?.status, 'stopped')
+    assert.equal(db.getWork('handoff:shared-live-child')?.status, 'waiting', 'child with live caller must stay active')
+    assert.equal(db.getCall('call:live-caller')?.status, 'open', 'live caller call must stay open')
+    assert.equal(db.getCall('call:shared-live-child')?.status, 'stopped', 'dead orphan outgoing call is archived')
+
+    // R2 P2: foreground work waiting on a stale ask target wakes as queued with the synthetic answer.
+    db.createWork({ workId: 'w-dead-ask-target', botId: 'worker', kind: 'task', logicalAddress: 'task:w-dead-ask-target', sessionId: 'sess-worker', status: 'stopped' })
+    db.addWait({ waitId: 'wt-fg-stale-ask', workId: fgMain.workId, kind: 'ask', targetId: 'ask:fg-dead', targetWorkId: 'w-dead-ask-target', required: true })
+    db.parkWaiting(fgMain.workId)
+    db.sweepStarvedWaitingWorks({ reason: 'boot_stale_fg_ask' })
+    assert.equal(db.getWork(fgMain.workId).status, 'queued')
+    assert.ok(db.listInbox(fgMain.workId).some(m => m.kind === 'answer' && m.bodyPreview.includes('w-dead-ask-target')))
   })
 })

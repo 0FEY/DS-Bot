@@ -3617,7 +3617,7 @@ export function openCoordinationDb({
           askWait.work_id,
           seq,
           dedupKey,
-          'note',
+          'answer',
           askWait.target_logical_address ?? 'system:recovery',
           askWait.target_bot_id ?? null,
           null,
@@ -3974,6 +3974,15 @@ export function openCoordinationDb({
         const childWorkId = legacyWorkToWorkId.get(id)
         const calleeBotId = lw.to ?? lw.from
         if (!childWorkId || !lw.from || !calleeBotId) continue
+        if (!lw.parent && typeof lw.fromPart === 'string' && lw.fromPart !== ''
+          && !sessionToWorkId.has(lw.fromPart)
+          && terminalTaskSessions.has(lw.fromPart)) {
+          skipped.calls += 1
+          if (newlyCreatedLegacyHandoffs.has(childWorkId)) {
+            orphanedLegacyHandoffs.add(childWorkId)
+          }
+          continue
+        }
         const parentWorkId = (lw.parent && legacyWorkToWorkId.get(lw.parent))
           ?? (lw.fromPart && sessionToWorkId.get(lw.fromPart))
           ?? ensureForegroundWork({ botId: lw.from }).work.workId
@@ -4029,15 +4038,27 @@ export function openCoordinationDb({
         }
       }
 
-      // Retire newly imported legacy handoffs whose parent was already terminal (and cascade
-      // to any child handoffs attached to them), so they never sit unowned in `waiting` and
-      // trigger a ghost `(continue work)` turn on startup sweep (#2974).
-      for (const orphanWorkId of orphanedLegacyHandoffs) {
+      // Retire newly imported legacy handoffs whose parent was already terminal, walking
+      // descendants safely without stopping any child that still has another live caller
+      // or already existed before this import (#2974).
+      const orphanQueue = [...orphanedLegacyHandoffs]
+      const orphanTs = now()
+      while (orphanQueue.length > 0) {
+        const orphanWorkId = orphanQueue.shift()
+        if (!newlyCreatedLegacyHandoffs.has(orphanWorkId)) continue
         const orphan = stmt.getWork.get(orphanWorkId)
         if (!orphan || TERMINAL_WORK_STATUSES.has(orphan.status)) continue
         const hasOpenIncoming = db.prepare("SELECT 1 FROM calls WHERE child_work_id = ? AND status = 'open' LIMIT 1").get(orphanWorkId)
         if (hasOpenIncoming !== undefined) continue
-        stopWork(orphanWorkId, { reason: 'legacy_parent_terminal', cascadeChildren: true, notifyParents: false })
+        const outgoingChildren = stmt.openCallsForParent.all(orphanWorkId).map(c => c.child_work_id)
+        stopWork(orphanWorkId, { reason: 'legacy_parent_terminal', cascadeChildren: false, notifyParents: false })
+        for (const nextChildId of outgoingChildren) {
+          db.prepare("UPDATE calls SET status = 'stopped', delivery_status = 'archived', updated_at = ?, settled_at = COALESCE(settled_at, ?) WHERE parent_work_id = ? AND child_work_id = ? AND status = 'open'")
+            .run(orphanTs, orphanTs, orphanWorkId, nextChildId)
+          if (newlyCreatedLegacyHandoffs.has(nextChildId)) {
+            orphanQueue.push(nextChildId)
+          }
+        }
       }
 
       const roomReports = legacyState?.roomReports && typeof legacyState.roomReports === 'object' ? legacyState.roomReports : {}
