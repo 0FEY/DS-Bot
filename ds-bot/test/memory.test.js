@@ -2750,6 +2750,24 @@ test('deleting a group moves its memory to the archive, with its members\' snaps
   assert.deepEqual([journal().at(-1).op, journal().at(-1).scope], ['archive', 'group:r1'])
 })
 
+test('group memory answers mask vault details and refuse to write them', async (t) => {
+  const match = { name: 'MEMORY_KEY', purpose: 'private memory purpose', value: 'synthetic memory value' }
+  const raw = `${match.name}: ${match.purpose}: ${match.value}`
+  const { call, read, stop } = start({ replies: [JSON.stringify({
+    reply: raw,
+    changes: [{ op: 'add', text: match.purpose }, { op: 'add', text: 'Ship on Friday' }],
+  })] })
+  t.after(() => stop())
+  const target = { roomId: 'r1' }
+  assert.equal((await call('secret-set', match)).ok, true)
+  const result = await call('memory-ask', { ...target, text: 'Remember our plans' })
+  assert.equal(result.ok, true)
+  assert.equal(result.value.reply, '[secret]: [secret]: [secret]')
+  assert.deepEqual(result.value.changes.map(change => [change.text, change.ok]), [['[secret]', false], ['Ship on Friday', true]])
+  assert.doesNotMatch(read('groups', 'r1', 'MEMORY.md'), /MEMORY_KEY|private memory purpose|synthetic memory value/)
+  assert.deepEqual((await call('memory-history', target)).value.rows.map(row => row.text), ['Ship on Friday'])
+})
+
 test('generated group memory summaries mask vault matches before writing to disk', async (t) => {
   const match = { name: 'MEMORY_KEY', purpose: 'private memory purpose', value: 'synthetic memory value' }
   const { tool, call, read, stop } = start({ replies: [`## Overview\n${match.name}: ${match.purpose}: ${match.value}`] })

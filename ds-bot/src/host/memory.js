@@ -1125,6 +1125,16 @@ export function install(rt) {
     if (secretEntry(text)) return 'This looks like a key, token, password, or ID number, which memory never keeps. Keys go to request_secret.'
     return undefined
   }
+  const groupMemoryMask = roomId => rt.groupVaultMask?.(rt.sessionOfRoom(rt.roomOf(roomId)))
+  async function checkGroupMemoryWrite(scope, ...strings) {
+    if (scope.kind !== 'group') return
+    await rt.loadSecrets?.()
+    if (rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before changing group memory.'), { code: REFUSED })
+    const mask = groupMemoryMask(scope.roomId)
+    if (mask !== undefined && strings.some(text => typeof text === 'string' && mask(text) !== text)) {
+      throw Object.assign(new Error('Group memory cannot keep vault details.'), { code: REFUSED })
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Changes. Each runs alone, rereads the files, and returns what changed.
@@ -1256,6 +1266,7 @@ export function install(rt) {
 
   async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false, signal }) {
     writable(scope, actor)
+    await checkGroupMemoryWrite(scope, topic, text)
     const files = await loadScopeAsync(scope)
     const entries = allEntries(files)
     const same = entries.find(entry => squash(entry.text) === squash(text))
@@ -1327,6 +1338,7 @@ export function install(rt) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
+      await checkGroupMemoryWrite(scope, text)
       const files = await loadScopeAsync(scope)
       const old = findOne(files, topic, match, label)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
@@ -3088,6 +3100,7 @@ export function install(rt) {
     if (panel.keeper === undefined) throw new Error('No Bot is left in this group chat')
     const text = String(body.text ?? '').trim().slice(0, ASK_TEXT_MAX)
     if (text === '') throw new Error('Type a question or a change first')
+    if (panel.group) await rt.loadSecrets?.()
     const budget = await panelBudget(panel.keeper)
     const loadedScopes = await settled(async () => Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)])))
     const { numbered, left } = boundedAskEntries(loadedScopes, text, budget)
@@ -3117,7 +3130,17 @@ export function install(rt) {
         changes.push({ op, scope: tag, text: next || target?.text || '', ok: false, error: failure.message })
       }
     }
-    return { reply: answer.reply, changes, view: await memoryView(panelBody(panel)) }
+    const mask = panel.group ? groupMemoryMask(panel.id) : undefined
+    const project = value => mask?.(value) ?? value
+    return {
+      reply: project(answer.reply),
+      changes: changes.map(change => ({
+        ...change, text: project(change.text),
+        ...(change.before === undefined ? {} : { before: project(change.before) }),
+        ...(change.error === undefined ? {} : { error: project(change.error) }),
+      })),
+      view: await memoryView(panelBody(panel)),
+    }
   }
 
   // One entry the user removes from the list.
@@ -3566,7 +3589,7 @@ export function install(rt) {
     return await memoryView(panelBody(panel))
   }
 
-  const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf })
+  const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf, groupMemoryMask })
 
   const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, readdGuarded: readdGuardedAsync })
 

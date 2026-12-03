@@ -401,7 +401,9 @@ export function installReview(rt, memory) {
         // diagnostics say what was not kept, not only why.
         const held = op === 'remove' ? `the removal of "${clip(target.text, 160)}"` : `the entry "${clip(text, 160)}"`
         const aimed = `${fileName(op === 'add' ? { topic } : target.file)} of ${label}`
-        rt.warn('ds-bot: memory review of %s left out a change: %s for %s: %s', name, held, aimed, failure?.message ?? failure)
+        const mask = scope.kind === 'group' ? memory.groupMemoryMask(scope.roomId) : undefined
+        const detail = `${held} for ${aimed}: ${failure?.message ?? failure}`
+        rt.warn('ds-bot: memory review of %s left out a change: %s', name, mask?.(detail) ?? detail)
         if (!ROUTED.has(failure?.code)) failed ??= failure
       }
     }
