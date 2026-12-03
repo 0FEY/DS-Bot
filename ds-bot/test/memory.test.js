@@ -2750,6 +2750,21 @@ test('deleting a group moves its memory to the archive, with its members\' snaps
   assert.deepEqual([journal().at(-1).op, journal().at(-1).scope], ['archive', 'group:r1'])
 })
 
+test('generated group memory summaries mask vault matches before writing to disk', async (t) => {
+  const match = { name: 'MEMORY_KEY', purpose: 'private memory purpose', value: 'synthetic memory value' }
+  const { tool, call, read, stop } = start({ replies: [`## Overview\n${match.name}: ${match.purpose}: ${match.value}`] })
+  t.after(() => stop())
+  const target = { roomId: 'r1' }
+  assert.equal((await call('memory-view', { ...target, summarize: true })).value.summary, null)
+  assert.equal((await call('secret-set', match)).ok, true)
+  await tool('bot_remember', { text: 'Ship on Friday' }, 'g3')
+  await call('memory-view', { ...target, summarize: true })
+  for (let tries = 0; tries < 200 && (await call('memory-view', target)).value.summarizing; tries += 1) await settle()
+  const expected = '## Overview\n[secret]: [secret]: [secret]'
+  assert.equal((await call('memory-view', target)).value.summary.text, expected)
+  assert.equal(JSON.parse(read('summaries', 'r1.json')).text, expected)
+})
+
 test('a group\'s memory panel shows only the group memory, and what the user changes there stays there', async (t) => {
   const replies = ['## Overview\nThe group ships on Friday.', JSON.stringify({ reply: 'Done.', changes: [{ op: 'add', text: 'Demo on Monday', team: true }, { op: 'remove', entry: 1 }] })]
   const { tool, call, read, requests, stop } = start({ replies })

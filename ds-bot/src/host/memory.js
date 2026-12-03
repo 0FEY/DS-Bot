@@ -3032,7 +3032,9 @@ export function install(rt) {
             team: boundedSummaryLines(loaded.team, Math.floor(budget * 0.3), day),
             language,
           })
-      const text = await botShot(keeper, SUMMARY_SYSTEM, request, panel.tag)
+      const raw = await botShot(keeper, SUMMARY_SYSTEM, request, panel.tag)
+      if (panel.group && rt.groupVaultUnavailable?.()) return
+      const text = panel.group ? rt.redactGroupVault?.(panel.tag.sessionId, raw) ?? raw : raw
       const value = { hash, text: text.slice(0, SUMMARY_TEXT_MAX), at: Date.now() }
       summaries.set(panel.id, value)
       summaryFailures.delete(panel.id)
@@ -3065,7 +3067,10 @@ export function install(rt) {
       entries,
       sizes: Object.fromEntries(Object.entries(loaded).map(([tag, files]) => [tag, bodySize(files[0])])),
       limits: { ...MEMORY_LIMITS, ...Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, mainLimit(scope)])) },
-      summary: activeCount > 0 && saved !== undefined ? { text: saved.text, at: saved.at } : null,
+      summary: activeCount > 0 && saved !== undefined ? {
+        text: panel.group ? rt.redactGroupVault?.(panel.tag.sessionId, saved.text) ?? saved.text : saved.text,
+        at: saved.at,
+      } : null,
       fresh: activeCount === 0 || saved?.hash === hash,
       summarizing: summarizing.has(panel.id),
       tidy,
