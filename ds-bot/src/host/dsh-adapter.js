@@ -1,7 +1,7 @@
 // Unified DSH execution adapter (D1–D4 dual-mode with 0.2.2-rc.5 fallback) and single
 // coordination scheduler pump consuming `rt.coordDb` ready cards in strict priority order.
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
@@ -340,6 +340,76 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
     ...(wantedKey !== undefined ? { idempotencyKey: wantedKey } : {}),
     toolCalls: 0,
     interruptedTools: [],
+  }
+}
+
+const PERSISTED_SESSION_PROBE_MAX_DEPTH = 3
+const PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT = 512
+
+const matchesPersistedSessionFile = (name, sessionId) => (
+  name === `${sessionId}.jsonl`
+  || name.startsWith(`${sessionId}.jsonl.`)
+  || name.endsWith(`-${sessionId}.jsonl`)
+  || name.endsWith(`_${sessionId}.jsonl`)
+  || name.includes(`-${sessionId}.jsonl.`)
+  || name.includes(`_${sessionId}.jsonl.`)
+)
+
+const isPersistedJsonlFile = item => item.isFile() && (item.name.endsWith('.jsonl') || item.name.includes('.jsonl.'))
+
+const readDirEntries = async (dir) => {
+  try {
+    return await readdir(dir, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+}
+
+const scanPersistedSessionDir = async (sessionId, dir, depth) => {
+  if (depth > PERSISTED_SESSION_PROBE_MAX_DEPTH) return false
+  const entries = await readDirEntries(dir)
+  if (entries === undefined) return false
+  for (const entry of entries) {
+    if (entry.isFile() && matchesPersistedSessionFile(entry.name, sessionId)) return true
+    if (entry.isDirectory()) {
+      const full = join(dir, entry.name)
+      // Real DSH JSONL layout: `<sessionsRoot>/<cwdKey>/<sessionId>/session.v4.jsonl[.zst]`
+      if (entry.name === sessionId) {
+        const children = await readDirEntries(full)
+        if (children?.some(isPersistedJsonlFile) === true) return true
+      }
+      if (await scanPersistedSessionDir(sessionId, full, depth + 1)) return true
+    }
+  }
+  return false
+}
+
+const scanPersistedSessionFileOnDisk = async (sessionId, roots) => {
+  for (const root of roots) {
+    if (await scanPersistedSessionDir(sessionId, root, 0)) return true
+  }
+  return false
+}
+
+export function createPersistedSessionFileProbe(resolveRoots) {
+  const inFlight = new Map()
+  return (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return Promise.resolve(false)
+    const roots = []
+    for (const root of resolveRoots() ?? []) {
+      if (typeof root === 'string' && root !== '' && !roots.includes(root)) roots.push(root)
+    }
+    const key = JSON.stringify([sessionId, roots])
+    const existing = inFlight.get(key)
+    if (existing !== undefined) return existing
+    const scan = scanPersistedSessionFileOnDisk(sessionId, roots)
+    if (inFlight.size >= PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT) return scan
+    let tracked
+    tracked = scan.finally(() => {
+      if (inFlight.get(key) === tracked) inFlight.delete(key)
+    })
+    inFlight.set(key, tracked)
+    return tracked
   }
 }
 
@@ -764,8 +834,7 @@ export function install(rt) {
   // reported `SESSION_QUERY_SESSION_NOT_FOUND` / `session/not-found`: in that case
   // cold-read MUST fail closed (`session/log_unreadable`) so recovery pauses as
   // `needs_verification` rather than fabricating `not_found` and blindly re-running.
-  const hasPersistedSessionFileOnDisk = (sessionId) => {
-    if (typeof sessionId !== 'string' || sessionId === '') return false
+  const persistedSessionProbeRoots = () => {
     const roots = new Set()
     const persistenceRoot = ctx.get?.('sessionPersistence')?.root
     if (typeof persistenceRoot === 'string' && persistenceRoot !== '') roots.add(persistenceRoot)
@@ -774,50 +843,12 @@ export function install(rt) {
       roots.add(join(rt.home, 'sessions'))
       roots.add(join(dirname(rt.home), 'sessions'))
     }
-    const matchesSessionFile = (name) => (
-      name === `${sessionId}.jsonl`
-      || name.startsWith(`${sessionId}.jsonl.`)
-      || name.endsWith(`-${sessionId}.jsonl`)
-      || name.endsWith(`_${sessionId}.jsonl`)
-      || name.includes(`-${sessionId}.jsonl.`)
-      || name.includes(`_${sessionId}.jsonl.`)
-    )
-    const hasJsonlInDir = (dir) => {
-      try {
-        return readdirSync(dir, { withFileTypes: true }).some(
-          item => item.isFile() && (item.name.endsWith('.jsonl') || item.name.includes('.jsonl.')),
-        )
-      } catch {
-        return false
-      }
-    }
-    const scanDir = (dir, depth) => {
-      if (depth > 3 || !existsSync(dir)) return false
-      let entries
-      try {
-        entries = readdirSync(dir, { withFileTypes: true })
-      } catch {
-        return false
-      }
-      for (const entry of entries) {
-        if (entry.isFile() && matchesSessionFile(entry.name)) return true
-        if (entry.isDirectory()) {
-          const full = join(dir, entry.name)
-          // Real DSH JSONL layout: `<sessionsRoot>/<cwdKey>/<sessionId>/session.v4.jsonl[.zst]`
-          if (entry.name === sessionId && hasJsonlInDir(full)) return true
-          if (scanDir(full, depth + 1)) return true
-        }
-      }
-      return false
-    }
-    for (const root of roots) {
-      if (scanDir(root, 0)) return true
-    }
-    return false
+    return roots
   }
+  const hasPersistedSessionFileOnDisk = createPersistedSessionFileProbe(persistedSessionProbeRoots)
 
-  const handleNotFoundSessionError = (sessionId, error) => {
-    if (hasPersistedSessionFileOnDisk(sessionId)) {
+  const handleNotFoundSessionError = async (sessionId, error) => {
+    if (await hasPersistedSessionFileOnDisk(sessionId)) {
       throw Object.assign(
         new Error(`Persisted session log for ${sessionId} exists on disk but could not be read/indexed`),
         { code: 'session/log_unreadable', cause: error },
@@ -833,7 +864,7 @@ export function install(rt) {
   const verifyNotFoundAgainstDisk = async (sessionId, result, signal) => {
     if (result?.status !== 'not_found') return result
     if (ctx.get?.('agents')?.get?.(sessionId) !== undefined) return result
-    if (!hasPersistedSessionFileOnDisk(sessionId)) return result
+    if (!await hasPersistedSessionFileOnDisk(sessionId)) return result
     const sessionQuery = ctx.get?.('sessionQuery')
     if (typeof sessionQuery?.observeSession !== 'function') return result
     let obs

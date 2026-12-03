@@ -636,6 +636,7 @@ export function install(rt) {
       }
     }
     const model = await defaultModelOf(body)
+    const defaultBotPreset = await defaultPresetOf(body)
     const reviewRef = body.memoryReviewModel
     let memoryReviewModel
     if (reviewRef !== undefined && reviewRef !== null) {
@@ -652,7 +653,7 @@ export function install(rt) {
     const before = structuredClone(state.prefs)
     let secretChanges
     try {
-      secretChanges = applyPrefs(body, model, approvalModel, memoryReviewModel, requests)
+      secretChanges = applyPrefs(body, model, approvalModel, memoryReviewModel, defaultBotPreset, requests)
     } catch (error) {
       for (const key of Object.keys(state.prefs)) delete state.prefs[key]
       Object.assign(state.prefs, before)
@@ -680,7 +681,19 @@ export function install(rt) {
     return rt.resolveModel(ref)
   }
 
-  function applyPrefs(body, model, approvalModel, memoryReviewModel, requests) {
+  // The agent preset new Bots start on when a create names none. It is checked now, so
+  // a missing, broken or incompatible preset is refused when the user chooses it.
+  async function defaultPresetOf(body) {
+    const raw = body.defaultBotPreset
+    if (raw === undefined || raw === null) return raw
+    if (typeof raw !== 'string') throw invalid('An agent preset must be named by its id')
+    const id = raw.trim()
+    if (id === '') return null
+    return rt.checkedPreset(id)
+  }
+  modelRequests.defaultBotPreset = 0
+
+  function applyPrefs(body, model, approvalModel, memoryReviewModel, defaultBotPreset, requests) {
     if (body.theme !== undefined) {
       if (typeof body.theme !== 'string' || !/^[a-z][\w-]{0,31}$/.test(body.theme)) throw invalid('Unknown theme')
       state.prefs.theme = body.theme
@@ -721,6 +734,12 @@ export function install(rt) {
         if (!state.prefs.approvalModel) rt.cancelApprovalReviews?.({})
         if (model === null || model === '' || model === undefined) delete state.prefs.defaultBotModel
         else state.prefs.defaultBotModel = model
+      }
+    }
+    if (body.defaultBotPreset !== undefined) {
+      if (requests.defaultBotPreset === undefined || requests.defaultBotPreset === modelRequests.defaultBotPreset) {
+        if (defaultBotPreset === null || defaultBotPreset === undefined) delete state.prefs.defaultBotPreset
+        else state.prefs.defaultBotPreset = defaultBotPreset
       }
     }
     if (body.thinking !== undefined) {

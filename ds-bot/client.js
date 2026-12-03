@@ -27947,6 +27947,7 @@ var CACHED_PREF_KEYS = [
   "flatWidth",
   "thinking",
   "defaultBotModel",
+  "defaultBotPreset",
   "enterToSend",
   "runningEnter"
 ];
@@ -41492,6 +41493,7 @@ html[data-windows-titlebar] :not([class*="_collapsed"])>[class*="_logoRow"]{heig
    it into the caption area as the standalone desktop app does. */
 html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]){padding-top:var(--bt-lc-clear)}
 html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top{height:52px;padding:0 2px 0 4px;-webkit-app-region:no-drag;app-region:no-drag}
+html[data-platform=darwin] .bt-side-top button{-webkit-app-region:no-drag}
 /* Hide DSH's own sidebar toggles everywhere they mount: logoRow, macOS topStrip, and the
    shell.leading seat (narrow drawers <768px and collapsed macOS frames, which also carries
    DSH's New Session button on desktop). Left visible, the leading opener bleeds through
@@ -48961,7 +48963,7 @@ function presetRow(row, current2, pick2) {
     (0, import_react32.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, row.id === current2 ? (0, import_react32.createElement)(CheckIcon) : null)
   );
 }
-function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRefresh, onPick, wide = false, disabled = false, portalRef }) {
+function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRefresh, onPick, allowReselect = false, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
   const state = presetState(value, presets, dsBotDefault);
   const rows2 = presetRows(value, presets, dsBotDefault);
@@ -48977,7 +48979,7 @@ function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRe
   const pick2 = (id) => {
     close();
     const next = typeof id === "string" && id !== "" ? id : null;
-    if (next !== current2) onPick(next);
+    if (allowReselect || next !== current2) onPick(next);
   };
   const children = [
     error ? (0, import_react32.createElement)("div", { className: "bt-preset-error", role: "alert" }, t("The preset list could not be loaded.")) : null,
@@ -49071,7 +49073,7 @@ function createPayload({ name, look, image, model, effort, brief, agentPreset, o
   if (model) payload.model = model;
   if (effort !== void 0) payload.effort = effort;
   if (brief) payload.brief = brief;
-  if (agentPreset) payload.agentPreset = agentPreset;
+  if (agentPreset !== void 0) payload.agentPreset = agentPreset;
   if (sectionId) payload.sectionId = sectionId;
   return payload;
 }
@@ -65209,8 +65211,11 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const [ownLook, setOwnLook] = (0, import_react65.useState)(false);
   const [effort, setEffort] = (0, import_react65.useState)(void 0);
   const [agentEffort, setAgentEffort] = (0, import_react65.useState)(void 0);
-  const [agentPreset, setAgentPreset] = (0, import_react65.useState)(null);
+  const [pickedPreset, setPickedPreset] = (0, import_react65.useState)(void 0);
   const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
+  const inheritedPreset = presetState(roster.prefs?.defaultBotPreset, presets, dsBotDefault);
+  const usableInheritedPreset = !inheritedPreset.pending && !inheritedPreset.missing && inheritedPreset.broken === void 0;
+  const agentPreset = pickedPreset === void 0 ? usableInheritedPreset ? inheritedPreset.id : null : pickedPreset;
   const [busy, setBusy] = (0, import_react65.useState)(false);
   const [error, setError] = (0, import_react65.useState)("");
   const fileRef = (0, import_react65.useRef)(null);
@@ -65232,7 +65237,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
     setError("");
     setBusy(true);
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? void 0 : agentPreset, ownLook, sectionId: start?.sectionId }));
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? void 0 : pickedPreset, ownLook, sectionId: start?.sectionId }));
       onCreated(bot);
     } catch (failure) {
       setError(failure?.message ?? String(failure));
@@ -65254,7 +65259,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   };
   const defaultInfo = defaultPreset(presets, dsBotDefault);
   const createPresetError = Boolean(presetError) || agentPreset === null && defaultInfo.error;
-  const createPresetNote = presetError ? t("The preset list could not be loaded.") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets, dsBotDefault).name }) : defaultInfo.fallback || defaultInfo.error ? defaultInfo.description : t("The Bot runs on the default agent preset.");
+  const createPresetNote = presetError ? t("The preset list could not be loaded.") : pickedPreset === void 0 && inheritedPreset.pending ? t("Loading…") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets, dsBotDefault).name }) : defaultInfo.fallback || defaultInfo.error ? defaultInfo.description : t("The Bot runs on the default agent preset.");
   const worn = local && chosen !== "" && !ownLook ? agentAvatar(routeOf(chosen))?.image : void 0;
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look;
   const card = (0, import_react65.createElement)(
@@ -65363,7 +65368,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       "div",
       { className: "bt-field" },
       (0, import_react65.createElement)("span", { className: "bt-field-label" }, t("Agent preset")),
-      (0, import_react65.createElement)(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
+      (0, import_react65.createElement)(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setPickedPreset, onRefresh: refreshPresets, allowReselect: true, wide: true, portalRef }),
       (0, import_react65.createElement)("span", { className: createPresetError ? "bt-note bt-danger" : "bt-note", role: createPresetError ? "alert" : void 0 }, createPresetNote)
     ) : null,
     error ? (0, import_react65.createElement)("div", { className: "bt-error", role: "alert", style: { padding: 0 } }, error) : null,
@@ -74832,6 +74837,7 @@ var SEARCH_ENTRIES = [
   { id: "account", label: "Account", group: "Account", page: "account", icon: "account", keywords: "account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值" },
   { id: "general", label: "General", group: "General", page: "general", icon: "general", keywords: "basics language workspace 语言 工作区" },
   { id: "default-model", label: "Default model", group: "General", page: "general", icon: "general", keywords: "new bots model 默认模型" },
+  { id: "default-agent-preset", label: "Agent preset", group: "General", page: "general", icon: "general", keywords: "new bots team default preset 新建 默认预设" },
   { id: "enter-send", label: "Enter sends message", group: "General", page: "general", icon: "general", keywords: "input keyboard enter 回车 发送" },
   { id: "locations", label: "Locations", group: "General", page: "general", icon: "general", keywords: "team workspace data location folder path 目录 位置 文件夹 总工作区 数据位置" },
   { id: "network", label: "Proxy", group: "General", page: "general", icon: "general", requiresDesktopProxy: true, keywords: "network proxy http https socks socks5 pac system direct custom clash tun 代理 网络 系统代理 直连 自定义" },
@@ -76746,6 +76752,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
   const prefs = roster.prefs ?? {};
   const readOnly = Boolean(roster?.readOnly);
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === "agent");
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
   const [advancedOpen, setAdvancedOpen] = (0, import_react86.useState)(() => Boolean(openAdvanced));
   (0, import_react86.useEffect)(() => {
     if (openAdvanced) setAdvancedOpen(true);
@@ -76760,8 +76767,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
     ) : null,
     (0, import_react86.createElement)(
       SettingSection,
-      { key: "basics", title: t("Basics") },
-      basicDsh.includes("language") ? dshItem(dsh, "language") : null,
+      { key: "new-bots", title: t("New Bots") },
       (0, import_react86.createElement)(
         SettingRow,
         { label: t("Default model"), className: "bt-set-model", tour: "default-model" },
@@ -76778,6 +76784,26 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
         }),
         prefs.defaultBotModel ? (0, import_react86.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotModel: null })) }, t("Reset")) : null
       ),
+      (0, import_react86.createElement)(
+        SettingRow,
+        { label: t("Agent preset"), className: "bt-set-model" },
+        (0, import_react86.createElement)(AgentPresetMenu, {
+          value: prefs.defaultBotPreset,
+          presets,
+          dsBotDefault,
+          error: presetError,
+          onRefresh: refreshPresets,
+          onPick: (defaultBotPreset) => run2(actions.setPrefs({ defaultBotPreset })),
+          wide: true,
+          disabled: readOnly
+        }),
+        prefs.defaultBotPreset ? (0, import_react86.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotPreset: null })) }, t("Reset")) : null
+      )
+    ),
+    (0, import_react86.createElement)(
+      SettingSection,
+      { key: "basics", title: t("Basics") },
+      basicDsh.includes("language") ? dshItem(dsh, "language") : null,
       (0, import_react86.createElement)(
         SettingRow,
         { label: t("Enter sends message") },
