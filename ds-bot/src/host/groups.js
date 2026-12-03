@@ -49,7 +49,7 @@ import {
   waitsOnMember,
 } from './room-message.js'
 import { createRoomReports } from './room-reports.js'
-import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, textOf } from './text.js'
+import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { GROUP_REF, output } from './tools.js'
 import { failureLine } from './turns.js'
 import { REPLY_ELISION, parseReplies, presentedFiles, relayRange } from '../shared/group-replies.js'
@@ -625,7 +625,12 @@ export function install(rt) {
   const drawLine = (room, record) => {
     rt.roomLineAdded?.(room, record)
     if (!memberLine(record)) return record
-    room.log = [...room.log, cutLine(record)].slice(-ROOM_LOG_MAX)
+    // Insert in seq order, not plain append: a ledger-gated line draws after its write
+    // resolves while an ungated line with a higher seq may already be in the window — the
+    // transcript the members read must still follow the book.
+    const line = cutLine(record)
+    const at = Number.isInteger(line.seq) ? room.log.findIndex(other => Number.isInteger(other.seq) && other.seq > line.seq) : -1
+    room.log = (at === -1 ? [...room.log, line] : [...room.log.slice(0, at), line, ...room.log.slice(at)]).slice(-ROOM_LOG_MAX)
     for (const listener of roomLineListeners) {
       try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
@@ -2526,10 +2531,12 @@ export function install(rt) {
     await ctx.sessions?.flush?.(agent.session)
   }
 
+  // Reasoning markup some OpenAI-compatible gateways inline into the text stream never
+  // reaches the room: recovery paths publish this text verbatim, so strip it at extraction.
   const assistantTextOf = (content) => {
-    if (typeof content === 'string') return content
+    if (typeof content === 'string') return stripReasoning(content)
     if (!Array.isArray(content)) return ''
-    return content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('')
+    return stripReasoning(content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join(''))
   }
 
   function pendingRoomClarification(handle, workId) {
@@ -2561,7 +2568,7 @@ export function install(rt) {
         && work.activeDeliveryKey === roomClarificationKey(work.workId, answer.seq)
       if (consumedAnswer) handle.ackInboxSeq(work.workId, answer.seq)
       if (asking || (answer !== undefined && !consumedAnswer)) {
-        const progress = stripOwnName(member.name, String(deliveryStatus?.assistantText ?? '').trim())
+        const progress = stripOwnName(member.name, stripReasoning(String(deliveryStatus?.assistantText ?? '').trim()))
         if (progress && !isPass(progress)) say(room, { who: member.name, botId: member.id, text: progress, route: roomVisible() })
         if (asking) handle.parkWaiting(work.workId)
         else {
@@ -2589,7 +2596,7 @@ export function install(rt) {
     }
     const unreadResults = hasOpenWaits ? [] : unreadChildResultsOf(work.workId)
     if (deliveryStatus?.status === 'completed' && unreadResults.length > 0) {
-      const recoveredText = stripOwnName(member.name, String(deliveryStatus.assistantText ?? '').trim())
+      const recoveredText = stripOwnName(member.name, stripReasoning(String(deliveryStatus.assistantText ?? '').trim()))
       if (recoveredText && !isPass(recoveredText)) {
         say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() })
       }
@@ -2598,7 +2605,7 @@ export function install(rt) {
       return true
     }
     if (deliveryStatus?.status === 'completed') {
-      const recoveredText = stripOwnName(member.name, String(deliveryStatus.assistantText ?? '').trim())
+      const recoveredText = stripOwnName(member.name, stripReasoning(String(deliveryStatus.assistantText ?? '').trim()))
       const record = recoveredText && !isPass(recoveredText)
         ? say(room, { who: member.name, botId: member.id, text: recoveredText })
         : undefined
@@ -3258,6 +3265,7 @@ export function install(rt) {
         ...(slot.resultRef ? { resultRef: slot.resultRef } : {}),
         ...(slot.workId ? { work: slot.workId, batchKey: slot.workId } : {}),
         ...(slot.resumedUpstream ? { resumedUpstream: true } : {}),
+        ...(slot.userOriginated ? { userOriginated: true } : {}),
       })
       room.seen[member.id] = seenAt
       if (meta !== undefined) rt.contextRuntime?.setGroupMeta?.(sessionId, meta, { persist: false })
@@ -3338,6 +3346,7 @@ export function install(rt) {
     inviteText,
     invitePosterId,
     dedupExcludeExchangeId,
+    userOriginated = false,
   } = {}) {
     if (callees.length === 0) return { ok: true }
     // An invite (no explicit delegation call, no result, no resume) wakes its members
@@ -3394,6 +3403,7 @@ export function install(rt) {
       if (moves && waiting !== -1) round.slots.splice(waiting, 1)
       slot.note = note
       slot.batch = round.batches
+      if (userOriginated === true) slot.userOriginated = true
       if (workId !== undefined) slot.workId = workId
       if (effectiveBy === undefined) delete slot.by
       else slot.by = effectiveBy
@@ -3466,6 +3476,7 @@ export function install(rt) {
         if (peer === undefined || !room.members.includes(peer.id)) continue
         callIn(round, [peer], 'the user continued after a pause', work.meta?.callerBotId, {
           existingChildren: new Map([[peer.id, work.workId]]),
+          userOriginated: true,
         })
       }
     }
@@ -3570,7 +3581,7 @@ export function install(rt) {
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       const speakers = addressedMembers(invite, members)
       const note = mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user'
-      callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '' })
+      callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '', userOriginated: true })
     }
     resumePausedRoomWorks(room, round, { reason: 'user_message' })
     saveSoon()
@@ -4088,6 +4099,7 @@ export function install(rt) {
           if (peer && room.members.includes(peer.id)) {
             callIn(round, [peer], 'the user continued after a pause', work.meta?.callerBotId, {
               existingChildren: new Map([[peer.id, work.workId]]),
+              userOriginated: true,
             })
           }
         }
@@ -4131,7 +4143,7 @@ export function install(rt) {
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
-      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '' })
+      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '', userOriginated: true })
       resumePausedRoomWorks(room, round, { reason: 'user_message' })
       clearDequeuedPost(round, room.id, post)
     }
@@ -4384,6 +4396,7 @@ export function install(rt) {
           if (peer && room.members.includes(peer.id)) {
             callIn(round, [peer], 'the user continued after a pause', work.meta?.callerBotId, {
               existingChildren: new Map([[peer.id, work.workId]]),
+              userOriginated: true,
             })
           }
         }
@@ -4487,6 +4500,7 @@ export function install(rt) {
             ordered,
             inviteText: post.fullText ?? post.text ?? '',
             ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
+            ...(userPost(post) || post.goal === 'draft' || post.goal === 'resume' ? { userOriginated: true } : {}),
           })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
@@ -5281,7 +5295,7 @@ export function install(rt) {
   }
   rt.postToRoom = postToRoom
 
-  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn, duration } = {}) {
+  async function lateRoomReply(sessionId, info, reply, { shown = false, toolCount = 0, turn, duration, steps = '' } = {}) {
     const owner = rt.groupOwners.get(sessionId)
     const room = rt.roomOf(owner?.roomId ?? info.roomId)
     const member = rt.botOf(owner?.botId)
@@ -5289,6 +5303,18 @@ export function install(rt) {
     enterLate(room.id)
     let keepExplicit = false
     try {
+      // Held step narration publishes strictly BEFORE the final reply (#2731): the flush
+      // is awaited here, so a ledger-gated step line is drawn (and relayed to IM/mobile)
+      // before the answer exists, and a cold room enqueues the step's relay ahead of the
+      // reply's instead of the other way around. A refused step write must not eat the
+      // reply, so a failure is told and the turn goes on.
+      if (steps !== '') {
+        try {
+          await postStep(sessionId, info, steps)
+        } catch (error) {
+          rt.warn('ds-bot: step lines of %s not posted before the reply: %s', member.name, error?.message ?? error)
+        }
+      }
       const text = stripOwnName(member.name, reply)
       const files = await takePresented(room.id, member.id)
       const hasFiles = files.length > 0
@@ -5581,7 +5607,9 @@ export function install(rt) {
     if (member === undefined) return parts
     const entry = held.get(sessionId)
     const echoes = entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
-    return withoutRetryEchoes(parts, echoes, part => stripOwnName(member.name, part))
+    // Echo comparison must match what roomStepText publishes: reasoning stripped first,
+    // then the own-name prefix — a retried line whose reasoning copy differs still echoes.
+    return withoutRetryEchoes(parts, echoes, part => stripOwnName(member.name, stripReasoning(part)))
   }
   const flushSteps = (sessionId) => {
     const entry = held.get(sessionId)
@@ -5597,7 +5625,10 @@ export function install(rt) {
   rt.roomStepText = async (sessionId, info, raw, first, { local = false } = {}) => {
     const { room, member } = memberIn(sessionId, info) ?? {}
     if (room === undefined) return
-    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, part)).filter(text => !isPass(text))
+    // Reasoning markup comes off before the own-name prefix: a line that opens with a
+    // <think> span still has its `Name:` stripped once the span is gone, and the pass
+    // check never sees markup a gateway inlined around it.
+    const parts = (Array.isArray(raw) ? raw : [raw]).map(part => stripOwnName(member.name, stripReasoning(part))).filter(text => !isPass(text))
     if (parts.length === 0) return
     const entry = held.get(sessionId) ?? { last: 0, lines: [] }
     held.set(sessionId, entry)
@@ -5629,24 +5660,48 @@ export function install(rt) {
     entry.last = Date.now()
     return entry.lines.splice(0).join('\n\n')
   }
+  // Splits a finished turn into what publishes as step narration and what publishes as
+  // the final reply (#2731). NOTHING is posted here: the caller delivers `steps` ahead
+  // of `reply` through the path its settlement already owns — a live round waiter takes
+  // them synchronously so `said`/`posted` count them, a late turn awaits the post before
+  // the answer goes out, and either way the step lines land strictly before the reply.
   rt.withRoomSteps = (sessionId, lines, reply, { local = false, info, lastTextBlock } = {}) => {
     const entry = held.get(sessionId)
+    const member = memberIn(sessionId, info)?.member
     const replay = local && info?.retried === true && entry?.key === stepKey(sessionId, info, true) ? entry.retryEchoes : undefined
     if (reply === '' && replay?.next?.length > 0 && replay.last !== entry.lastLine && lastTextBlock !== undefined) {
-      const member = memberIn(sessionId, info)?.member
-      if (member !== undefined && !isPass(stripOwnName(member.name, lastTextBlock))) reply = replay.last
+      if (member !== undefined && !isPass(stripOwnName(member.name, stripReasoning(lastTextBlock)))) reply = replay.last
     }
-    const text = typeof reply === 'string' ? reply : ''
-    const repeated = !local && text !== '' && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
+    // The dedupe comparisons below run against `lines`/`lastLine`/`posted`, which
+    // roomStepText already normalized with stripReasoning + stripOwnName — the reply
+    // must be normalized the same way or a `Name:` echo never compares equal (#2731).
+    const raw = stripReasoning(typeof reply === 'string' ? reply : '')
+    const text = member !== undefined ? stripOwnName(member.name, raw) : raw
+    // A reply that is exactly one narration line still held in the buffer is no repeat
+    // at all — it simply never went out. It publishes as the final reply (with the
+    // reply's route, claims and wakes), and only the earlier narration is steps.
+    let steps = lines
+    let final = text
+    if (!local && text !== '' && lines !== '') {
+      if (text === lines) {
+        steps = ''
+      } else if (lines.endsWith(`\n\n${text}`)) {
+        steps = lines.slice(0, lines.length - text.length - 2)
+      }
+    }
+    // Only the most recent line counts as a repeat: a reply echoing an older step while
+    // newer narration intervened is a deliberate conclusion and stays visible. `posted`
+    // only matches with an empty buffer — the buffer's own tail was promoted above.
+    const repeated = !local && text !== '' && steps === lines
+      && (text === entry?.lastLine || (lines === '' && text === entry?.posted))
     if (entry !== undefined) {
       entry.lastLine = undefined
       entry.posted = undefined
       if (entry.timer === undefined && entry.lines.length === 0) held.delete(sessionId)
     }
-    if (lines === '') return repeated ? '' : reply
-    if (isPass(reply) || repeated) return lines
-    return `${lines}\n\n${reply}`
+    return { steps, reply: repeated ? '' : final }
   }
+  rt.postRoomStep = (sessionId, info, text) => postStep(sessionId, info, text)
   rt.dropRoomStepEcho = (sessionId) => {
     const entry = held.get(sessionId)
     if (entry === undefined) return
