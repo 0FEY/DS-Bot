@@ -331,10 +331,10 @@ export function sendJson(res, status, data, extraHeaders = {}) {
 
 export function sendError(res, error, extraHeaders = {}) {
   const status = Number.isInteger(error?.status) ? error.status
-    : error?.code === 'bot/not-found' || error?.code === 'room/not-found' ? 404
+    : error?.code === 'bot/not-found' || error?.code === 'room/not-found' || error?.code === 'memory/no-match' ? 404
     : error?.code === 'bot/read-only' ? 503
     : error?.code === 'bot/invalid' ? 400
-    : error?.code === 'bot/forbidden' || error?.code === 'bot/refused' ? 403
+    : error?.code === 'bot/forbidden' || error?.code === 'bot/refused' || error?.code === 'memory/refused' ? 403
     : error?.code === 'bot/stale' ? 409
     : 500
   // Only intentional domain errors may name themselves on the wire. An

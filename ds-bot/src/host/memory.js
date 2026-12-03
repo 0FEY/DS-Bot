@@ -996,16 +996,27 @@ export function install(rt) {
     return changes
   }
 
-  async function publish({ op, scope, steps, row, signal }) {
+  async function publish({ op, scope, steps, row, signal, pin }) {
     const roomId = scope.startsWith('group:') ? scope.slice(6) : roomIdOf(row.session)
     if (roomId !== undefined) {
-      const introduced = [row.after, row.actorName]
+      const introduced = [row.actorName]
+      if (pin === undefined) introduced.push(row.after)
+      else {
+        const previous = splitMeta(row.before)
+        const next = splitMeta(row.after)
+        if (previous.meta.id !== next.meta.id) introduced.push(next.meta.id)
+        if (previous.meta.pinned !== next.meta.pinned) introduced.push(next.meta.pinned)
+      }
       for (const step of steps) {
         if (step.action !== 'write' || !step.path.endsWith('.md')) continue
         const path = inside(root, step.path)
         const previous = Map.groupBy((await readTextAsync(path)).split('\n'), line => line)
         if (!await existsAsync(path)) introduced.push(basename(path))
-        for (const line of step.text.split('\n')) if (!previous.get(line)?.pop()) introduced.push(line)
+        for (const line of step.text.split('\n')) {
+          if (previous.get(line)?.pop()) continue
+          if (pin !== undefined && line === row.after && basename(path) === row.file && previous.get(row.before)?.pop()) continue
+          introduced.push(line)
+        }
       }
       await checkGroupMemoryWrite(groupScope(roomId), introduced)
     }
@@ -1373,13 +1384,13 @@ export function install(rt) {
   }
 
   // The entry keeps its place; `topic` only narrows where to look.
-  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false, signal }) {
+  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false, signal, select }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
       await checkGroupMemoryWrite(scope, [text])
       const files = await loadScopeAsync(scope)
-      const old = findOne(files, topic, match, label)
+      const old = select === undefined ? findOne(files, topic, match, label) : await select(files)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
       const duplicate = allEntries(files).find(entry => squash(entry.text) === squash(text) && !(entry.file === old.file && entry.line === old.line))
       if (duplicate !== undefined) {
@@ -1414,12 +1425,12 @@ export function install(rt) {
     })
   }
 
-  function removeEntry({ scope, topic, match, actor, label, topicOnly = false, signal }) {
+  function removeEntry({ scope, topic, match, actor, label, topicOnly = false, signal, select }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
       const files = await loadScopeAsync(scope)
-      const old = findOne(files, topic, match, label)
+      const old = select === undefined ? findOne(files, topic, match, label) : await select(files)
       if (topicOnly && old.file.topic === undefined) {
         throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
       }
@@ -3198,12 +3209,23 @@ export function install(rt) {
     }
   }
 
+  const selectPanelEntry = (scope, body) => scope.kind !== 'group' ? undefined : async files => {
+    await rt.loadSecrets?.()
+    const project = value => projectMemory(scope.roomId, value)
+    const entries = allEntries(files).filter(entry =>
+      project(entry.file.topic ?? null) === (body.topic ?? null) && project(entry.text) === body.text)
+    if (entries.length !== 1) throw noMatch(entries.length === 0
+      ? `No group memory entry matches "${body.text ?? ''}". Reload the memory and try again.`
+      : 'More than one group memory entry matches.')
+    return entries[0]
+  }
+
   // One entry the user removes from the list.
   async function memoryForget(body) {
     const panel = panelOf(body)
     const scope = panel.scopes[body.scope] ?? panel.scopes[panel.group ? 'group' : 'own']
     const topic = body.topic === null || body.topic === undefined ? undefined : cleanTopic(body.topic)
-    await removeEntry({ scope, topic, match: String(body.text ?? ''), actor: USER, label: panelLabel(panel, scope) })
+    await removeEntry({ scope, topic, match: String(body.text ?? ''), actor: USER, label: panelLabel(panel, scope), select: selectPanelEntry(scope, body) })
     return await memoryView(panelBody(panel))
   }
 
@@ -3221,7 +3243,7 @@ export function install(rt) {
     const scope = panel.scopes[body.scope] ?? panel.scopes[panel.group ? 'group' : 'own']
     const text = userEntry(body.next)
     const meta = { source: 'memory panel', by: 'user', added: today() }
-    await replaceEntry({ scope, topic: userTopic(body.topic), match: String(body.text ?? ''), text, meta, actor: USER, label: panelLabel(panel, scope) })
+    await replaceEntry({ scope, topic: userTopic(body.topic), match: String(body.text ?? ''), text, meta, actor: USER, label: panelLabel(panel, scope), select: selectPanelEntry(scope, body) })
     return memoryView(panelBody(panel))
   }
   async function memoryAdd(body) {
@@ -3308,13 +3330,15 @@ export function install(rt) {
     await queued(async () => {
       await recoverPending()
       writable(scope, USER)
-      const old = findOne(await loadScopeAsync(scope), topic, String(body.text ?? ''), label)
+      const files = await loadScopeAsync(scope)
+      const select = selectPanelEntry(scope, body)
+      const old = select === undefined ? findOne(files, topic, String(body.text ?? ''), label) : await select(files)
       const { pinned: _pinned, ...meta } = old.meta
       const line = formatEntry(old.text, { ...meta, id: entryId(old), ...(body.pin === true ? { pinned: 'user' } : {}) })
       const lines = [...old.file.lines]
       const before = lines[old.line]
       lines[old.line] = line
-      await publish({ op: 'replace', scope: scopeKey(scope), steps: [writeStep(old.file.path, joinLines(lines))], row: { op: 'replace', scope: scopeKey(scope), file: old.file.file, ...actorOf(USER), before, after: line } })
+      await publish({ op: 'replace', scope: scopeKey(scope), steps: [writeStep(old.file.path, joinLines(lines))], row: { op: 'replace', scope: scopeKey(scope), file: old.file.file, ...actorOf(USER), before, after: line }, pin: body.pin === true })
     })
     return await memoryView(panelBody(panel))
   }

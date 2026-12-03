@@ -1967,6 +1967,10 @@ export function install(rt) {
     if (active !== undefined) activeShellRedactions.add(active)
     try {
       const result = await next()
+      if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+        const message = '[hidden until vault unlocks]'
+        return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
+      }
       if (result === null || typeof result !== 'object') return result
       const rotated = active !== undefined && startedWith !== redactionEntries
       const mask = groupId !== undefined ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metadata, { storage: true })

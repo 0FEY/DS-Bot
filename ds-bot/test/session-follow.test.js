@@ -663,6 +663,7 @@ test('group assistant streams and checkpoint request records mask vault phrases'
   })
   t.after(stop)
   assert.equal((await call('secret-set', entry)).ok, true)
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
   const snapshot = (await call('session-page', { sessionId: 'group-member' })).value
   for (const { event } of snapshot.records) {
     assert.match(JSON.stringify(event), /Echo: \[secret\], \[secret\], \[secret\]\./)
