@@ -1,14 +1,14 @@
 // Headless notification watcher & prefs store split out of notifications.js so cold start
 // never imports bot-settings.js (and Settings/Appearance/Model modules) just for `Switch`.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { localeKey } from './i18n.js'
 import { NOTIFY_KEY, badgeOf, noticeText, notificationRows, notifyKind, readNotifyPrefs, writeNotifyPrefs } from './notify.js'
-import { currentPart } from './text.js'
-import { cachedTrayBotIcon, ensureTrayBotIcon, selectTrayBots, trayLabels } from './tray-status.js'
+import { botRecentOrderKey, cachedTrayBotIcon, ensureTrayBotIcon, selectTrayBots, trayIconKey, trayLabels, workSummaryKey } from './tray-status.js'
 
 const EMPTY_OBJ = Object.freeze({})
 const useEmptyObj = () => EMPTY_OBJ
 const useEmptyStr = () => ''
+const useZero = () => 0
 
 const bridge = () => (typeof window === 'undefined' ? undefined : window.dsBotApp)
 const shellNotify = notice => Promise.resolve(bridge()?.notify?.(notice)).catch(() => {})
@@ -47,30 +47,14 @@ export function changeNotify(change) {
   return current
 }
 
-export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, actions }) {
+export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions }) {
   const roster = useRoster(value => value)
   const statuses = useSessionStatus(map => map)
   const completions = (useBotCompletions ?? useEmptyObj)(value => value)
+  const registryRev = (useRegistry ?? useZero)(value => value)
   const viewing = useSessions(list => Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null)
-  const botParts = useMemo(() => (roster?.bots ?? []).map(bot => currentPart(bot)).filter(Boolean), [roster?.bots])
-  const botUpdatedJson = useSessions((list) => {
-    const stamps = {}
-    for (const part of botParts) {
-      const updatedAt = list?.byId?.[part]?.updatedAt
-      if (updatedAt !== undefined) stamps[part] = updatedAt
-    }
-    return JSON.stringify(stamps)
-  })
-  const groupWorkingKey = (useWork ?? useEmptyStr)((work) => {
-    const ids = new Set()
-    for (const entries of Object.values(work?.rooms ?? EMPTY_OBJ)) {
-      if (!Array.isArray(entries)) continue
-      for (const entry of entries) {
-        if (typeof entry?.botId === 'string' && entry.botId !== '') ids.add(entry.botId)
-      }
-    }
-    return ids.size > 0 ? [...ids].sort().join(',') : ''
-  })
+  const recentOrderKey = useSessions(list => botRecentOrderKey(roster, list?.byId))
+  const workKey = (useWork ?? useEmptyStr)(workSummaryKey)
   const [systemDark, setSystemDark] = useState(readSystemDark)
   const langToken = localeKey()
   const previous = useRef(new Map())
@@ -133,26 +117,37 @@ export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, 
   useEffect(() => {
     const shell = bridge()
     if (typeof shell?.setTrayBots !== 'function') return undefined
-    const updatedAtBySession = JSON.parse(botUpdatedJson)
-    const work = groupWorkingKey === ''
+    const recencyRank = new Map()
+    if (recentOrderKey !== '') {
+      const ids = recentOrderKey.split(',')
+      for (let i = 0; i < ids.length; i += 1) recencyRank.set(ids[i], i)
+    }
+    const [workingPart = '', waitingPart = ''] = workKey.split('|')
+    const work = workingPart === '' && waitingPart === ''
       ? undefined
-      : { rooms: { active: groupWorkingKey.split(',').map(botId => ({ botId })) } }
+      : {
+          bots: workingPart === '' ? undefined : Object.fromEntries(workingPart.split(',').map(id => [id, true])),
+          approvals: waitingPart === '' ? undefined : waitingPart.split(',').map(botId => ({ botId })),
+        }
     const selected = selectTrayBots({
-      roster, statuses, completions, work, updatedAtBySession,
+      roster, statuses, completions, work, recencyRank,
     })
     const labels = trayLabels()
+    const labelsSig = `${labels.recentBots}\0${labels.working}\0${labels.waiting}\0${labels.open}\0${labels.settings}\0${labels.quit}\0${labels.stopAll}`
+    const iconKeys = selected.map(entry => trayIconKey(entry.look, { dark: systemDark }))
     const send = (icons) => {
+      const sigParts = [labelsSig]
       const bots = selected.map((entry, index) => {
         const icon = icons[index]
+        sigParts.push(`${entry.id}\0${entry.name}\0${entry.role}\0${entry.state}\0${icon ? iconKeys[index] : ''}`)
         return icon
           ? { id: entry.id, name: entry.name, role: entry.role, state: entry.state, icon }
           : { id: entry.id, name: entry.name, role: entry.role, state: entry.state }
       })
-      const payload = { bots, labels }
-      const key = JSON.stringify(payload)
+      const key = sigParts.join('\n')
       if (key === lastTrayKey.current) return
       lastTrayKey.current = key
-      shell.setTrayBots(payload)
+      shell.setTrayBots({ bots, labels })
     }
 
     const immediate = selected.map(entry => cachedTrayBotIcon(entry.look, { dark: systemDark }))
@@ -168,7 +163,7 @@ export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, 
       if (!cancelled) send(resolved)
     })
     return () => { cancelled = true }
-  }, [roster, statuses, completions, botUpdatedJson, groupWorkingKey, systemDark, langToken])
+  }, [roster, statuses, completions, recentOrderKey, workKey, systemDark, langToken, registryRev])
 
   return null
 }

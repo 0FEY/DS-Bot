@@ -1,7 +1,7 @@
 // Tray menu Bot summary & Retina icon rasterizer for the desktop shell.
 // Kept free of Settings / heavy UI imports so cold start stays lean.
 import { activityTime } from '../shared/conversation-order.js'
-import { characterStandaloneSvg, lookOf, shapeId } from './characters.js'
+import { characterStandaloneSvg, fnv1a, lookOf, shapeId, shapeRevision } from './characters.js'
 import { t } from './i18n.js'
 import { waitsOf } from './inbox-summary.js'
 import { lruGet, lruSet } from './lru.js'
@@ -19,6 +19,72 @@ function isMainBot(roster, id) {
   return Array.isArray(roster.mainBotIds) && roster.mainBotIds.includes(id)
 }
 
+/** Collect every Session id owned by a Bot (foreground parts + background/scheduled tasks). */
+export function botSessionIds(bot) {
+  if (!bot || typeof bot !== 'object') return []
+  const ids = new Set()
+  const add = (value) => { if (typeof value === 'string' && value !== '') ids.add(value) }
+  add(currentPart(bot))
+  if (Array.isArray(bot.parts)) {
+    for (const part of bot.parts) add(part)
+  }
+  if (Array.isArray(bot.tasks)) {
+    for (const task of bot.tasks) {
+      if (!task || typeof task !== 'object') continue
+      add(task.sessionId)
+      if (Array.isArray(task.parts)) {
+        for (const part of task.parts) add(part)
+      }
+    }
+  }
+  add(bot.sessionId ?? bot.id)
+  return [...ids]
+}
+
+/**
+ * Compact ordering key for Bots by recency so streaming updates to an already-top Bot
+ * do not churn React renders or IPC serialization.
+ */
+export function botRecentOrderKey(roster, sessionsById) {
+  const bots = Array.isArray(roster?.bots) ? roster.bots : []
+  if (bots.length === 0) return ''
+  const entries = bots.map((bot, index) => {
+    let lastAt = activityTime(roster?.botTails?.[bot?.id]?.lastAt)
+    for (const sid of botSessionIds(bot)) {
+      const at = activityTime(sessionsById?.[sid]?.updatedAt)
+      if (at > lastAt) lastAt = at
+    }
+    return { id: bot?.id ?? '', lastAt, main: isMainBot(roster, bot?.id), index }
+  })
+  entries.sort((a, b) => (b.lastAt - a.lastAt) || (Number(b.main) - Number(a.main)) || (a.index - b.index))
+  return entries.map(entry => entry.id).join(',')
+}
+
+/** Compact summary key of active/waiting Bot ids from the work store. */
+export function workSummaryKey(work) {
+  const working = new Set()
+  const waiting = new Set()
+  if (work && typeof work === 'object') {
+    for (const entries of Object.values(work.rooms ?? {})) {
+      if (!Array.isArray(entries)) continue
+      for (const entry of entries) {
+        if (typeof entry?.botId === 'string' && entry.botId !== '') working.add(entry.botId)
+      }
+    }
+    for (const [botId, entry] of Object.entries(work.bots ?? {})) {
+      if (entry && botId !== '') working.add(botId)
+    }
+    for (const entry of Array.isArray(work.approvals) ? work.approvals : []) {
+      if (typeof entry?.botId === 'string' && entry.botId !== '' && entry.answerable !== false) {
+        waiting.add(entry.botId)
+      }
+    }
+  }
+  const w = working.size > 0 ? [...working].sort().join(',') : ''
+  const a = waiting.size > 0 ? [...waiting].sort().join(',') : ''
+  return `${w}|${a}`
+}
+
 /**
  * Pick the most relevant Bots for the system tray menu: waiting/working/unread
  * first, then most recently active.
@@ -29,19 +95,28 @@ export function selectTrayBots({
   completions,
   work,
   updatedAtBySession,
+  recencyRank,
   max = 6,
   maxActive = 8,
 } = {}) {
   const bots = Array.isArray(roster?.bots) ? roster.bots : []
   if (bots.length === 0) return []
 
-  const groupWorking = new Set()
-  const rooms = work?.rooms
-  if (rooms && typeof rooms === 'object') {
-    for (const entries of Object.values(rooms)) {
+  const activeWork = new Set()
+  const approvalWaiting = new Set()
+  if (work && typeof work === 'object') {
+    for (const entries of Object.values(work.rooms ?? {})) {
       if (!Array.isArray(entries)) continue
       for (const entry of entries) {
-        if (typeof entry?.botId === 'string' && entry.botId !== '') groupWorking.add(entry.botId)
+        if (typeof entry?.botId === 'string' && entry.botId !== '') activeWork.add(entry.botId)
+      }
+    }
+    for (const [botId, entry] of Object.entries(work.bots ?? {})) {
+      if (entry && botId !== '') activeWork.add(botId)
+    }
+    for (const entry of Array.isArray(work.approvals) ? work.approvals : []) {
+      if (typeof entry?.botId === 'string' && entry.botId !== '' && entry.answerable !== false) {
+        approvalWaiting.add(entry.botId)
       }
     }
   }
@@ -52,35 +127,48 @@ export function selectTrayBots({
     if (!bot || typeof bot.id !== 'string' || !bot.id) continue
     const main = isMainBot(roster, bot.id)
     if (bot.hidden === true && !main) continue
-    const part = currentPart(bot)
-    const status = statuses?.get?.(part)
+    const ownedIds = botSessionIds(bot)
     const waits = waitsOf(roster, { botId: bot.id })
-    const pending = waits.any || status?.pendingInteraction !== undefined
-    const working = status?.running === true || groupWorking.has(bot.id)
-    const unread = completions?.[part] === true || status?.completionUnread === true
+    let pending = waits.any || approvalWaiting.has(bot.id)
+    let working = activeWork.has(bot.id)
+    let unread = false
+    let lastAt = activityTime(roster?.botTails?.[bot.id]?.lastAt)
+
+    for (const sid of ownedIds) {
+      const status = statuses?.get?.(sid)
+      if (status?.pendingInteraction !== undefined) pending = true
+      if (status?.running === true) working = true
+      if (completions?.[sid] === true || status?.completionUnread === true) unread = true
+      const at = activityTime(updatedAtBySession?.[sid])
+      if (at > lastAt) lastAt = at
+    }
+
     const state = pending ? 'waiting' : working ? 'working' : unread ? 'unread' : 'idle'
-    const lastAt = Math.max(
-      activityTime(updatedAtBySession?.[part]),
-      activityTime(roster?.botTails?.[bot.id]?.lastAt),
-    )
+    const rank = recencyRank instanceof Map ? (recencyRank.get(bot.id) ?? Number.MAX_SAFE_INTEGER) : null
     ranked.push({
       id: bot.id,
       name: String(bot.name ?? '').trim() || bot.id,
       role: typeof bot.role === 'string' ? bot.role.trim() : '',
       state,
       lastAt,
+      rank,
       main,
       index,
       look: lookOf(bot),
     })
   }
 
-  ranked.sort((a, b) => (
-    (STATE_PRIORITY[b.state] - STATE_PRIORITY[a.state])
-    || (b.lastAt - a.lastAt)
-    || (Number(b.main) - Number(a.main))
-    || (a.index - b.index)
-  ))
+  ranked.sort((a, b) => {
+    const byState = STATE_PRIORITY[b.state] - STATE_PRIORITY[a.state]
+    if (byState !== 0) return byState
+    if (a.rank !== null && b.rank !== null) {
+      const byRank = a.rank - b.rank
+      if (byRank !== 0) return byRank
+    }
+    const byTime = b.lastAt - a.lastAt
+    if (byTime !== 0) return byTime
+    return (Number(b.main) - Number(a.main)) || (a.index - b.index)
+  })
 
   let activeCount = 0
   for (const item of ranked) {
@@ -95,9 +183,16 @@ export function selectTrayBots({
 /** Standalone 100x100 SVG for a built-in Bot character with concrete hex fills (no CSS vars). */
 export const botAvatarSvg = (shape, color, options) => characterStandaloneSvg(shape, color, options)
 
+function shortFingerprint(text) {
+  const h1 = fnv1a(text).toString(36)
+  const mid = text.length > 64 ? text.slice(text.length >> 1, (text.length >> 1) + 64) : text
+  const h2 = fnv1a(`${text.length}:${mid}:${text.slice(-32)}`).toString(36)
+  return `${text.length}:${h1}:${h2}`
+}
+
 export function trayIconKey(look, { dark = false } = {}) {
-  if (typeof look?.image === 'string' && look.image !== '') return `img:${look.image}`
-  return `char:${shapeId(look?.shape)}|${String(look?.color ?? '')}|${dark ? 1 : 0}`
+  if (typeof look?.image === 'string' && look.image !== '') return `img:${shortFingerprint(look.image)}`
+  return `char:${shapeRevision()}:${shapeId(look?.shape)}|${String(look?.color ?? '')}|${dark ? 1 : 0}`
 }
 
 export function cachedTrayBotIcon(look, options) {

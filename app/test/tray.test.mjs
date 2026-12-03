@@ -163,4 +163,20 @@ describe('the tray', () => {
     win.tray.setBadge(5)
     assert.equal(win.titles.length, 0)
   })
+
+  test('sanitizes Unicode bidi/zero-width control characters and slices emoji safely by code point', () => {
+    const app = harness({ platform: 'darwin', withBots: true })
+    const longEmoji = '🐳'.repeat(30)
+    app.tray.setBots({
+      bots: [
+        { id: 'b1', name: 'Safe\u202eSpoof\u200bName', role: 'Ops\u2066Role', state: 'idle' },
+        { id: 'b2', name: longEmoji, role: '', state: 'idle' },
+      ],
+    })
+    const menu = app.menus.at(-1)
+    assert.equal(menu[1].label, 'Safe Spoof Name · Ops Role')
+    assert.equal([...menu[2].label].length, 24)
+    assert.ok(menu[2].label.endsWith('…'))
+    assert.equal(/\p{Cs}/u.test(menu[2].label), false, 'must not leave broken lone surrogates')
+  })
 })

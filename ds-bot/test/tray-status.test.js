@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { botAvatarSvg, selectTrayBots } from '../src/client/tray-status.js'
+import { bumpShapeRevision } from '../src/client/characters.js'
+import { botAvatarSvg, botRecentOrderKey, selectTrayBots, trayIconKey, workSummaryKey } from '../src/client/tray-status.js'
 
 describe('tray status selection', () => {
   test('ranks waiting > working > unread > idle and falls back to recent activity', () => {
@@ -76,9 +77,67 @@ describe('tray status selection', () => {
     const rows = selectTrayBots({ roster: { bots }, statuses, max: 6, maxActive: 8 })
     assert.equal(rows.length, 8)
   })
+
+  test('detects running or unread background/scheduled task Sessions even when foreground DM is idle', () => {
+    const roster = {
+      mainBotId: 'main',
+      bots: [
+        { id: 'main', name: 'Main', sessionId: 's-main' },
+        {
+          id: 'bg-runner',
+          name: 'Scheduler',
+          sessionId: 's-fg-idle',
+          tasks: [{ id: 't1', sessionId: 's-task-run', parts: ['s-task-run-p2'] }],
+        },
+        {
+          id: 'bg-done',
+          name: 'Reporter',
+          sessionId: 's-fg-idle-2',
+          tasks: [{ id: 't2', sessionId: 's-task-done' }],
+        },
+        { id: 'work-bot', name: 'Worker', sessionId: 's-fg-idle-3' },
+      ],
+    }
+    const statuses = new Map([
+      ['s-fg-idle', { running: false }],
+      ['s-task-run-p2', { running: true }],
+      ['s-task-done', { completionUnread: true }],
+    ])
+    const rows = selectTrayBots({
+      roster,
+      statuses,
+      work: { bots: { 'work-bot': { tool: 'bash' } } },
+    })
+    assert.deepEqual(
+      rows.map(row => [row.id, row.state]),
+      [
+        ['bg-runner', 'working'],
+        ['work-bot', 'working'],
+        ['bg-done', 'unread'],
+        ['main', 'idle'],
+      ],
+    )
+    assert.equal(workSummaryKey({ bots: { 'work-bot': { tool: 'bash' } }, approvals: [{ botId: 'bg-done' }] }), 'work-bot|bg-done')
+  })
+
+  test('botRecentOrderKey stays stable while the top Bot streams and updates when another Bot overtakes it', () => {
+    const roster = {
+      mainBotId: 'main',
+      bots: [
+        { id: 'main', name: 'Main', sessionId: 's-main' },
+        { id: 'b1', name: 'One', sessionId: 's-1', tasks: [{ id: 't1', sessionId: 's-1-task' }] },
+      ],
+    }
+    const k1 = botRecentOrderKey(roster, { 's-main': { updatedAt: 2000 }, 's-1': { updatedAt: 1000 } })
+    const k2 = botRecentOrderKey(roster, { 's-main': { updatedAt: 2500 }, 's-1': { updatedAt: 1000 } })
+    const k3 = botRecentOrderKey(roster, { 's-main': { updatedAt: 2500 }, 's-1-task': { updatedAt: 3000 } })
+    assert.equal(k1, k2, 'streaming updates on already-top Bot keep order key unchanged')
+    assert.notEqual(k2, k3, 'newer activity on another Bot task updates order key')
+    assert.equal(k3, 'b1,main')
+  })
 })
 
-describe('tray avatar SVG', () => {
+describe('tray avatar SVG and cache keys', () => {
   test('renders standalone SVG with concrete colors and no CSS variables', () => {
     const light = botAvatarSvg('whale', 'black', { dark: false })
     const dark = botAvatarSvg('whale', 'black', { dark: true })
@@ -93,5 +152,17 @@ describe('tray avatar SVG', () => {
     assert.match(dark, /fill="#FFFFFF"/)
     assert.match(grad, /linearGradient id="g"/)
     assert.match(custom, /fill="#12ab34"/)
+  })
+
+  test('shape revision invalidates character icon keys and photo keys use compact fingerprints', () => {
+    const before = trayIconKey({ shape: 'whale', color: 'deepseek' }, { dark: false })
+    bumpShapeRevision()
+    const after = trayIconKey({ shape: 'whale', color: 'deepseek' }, { dark: false })
+    assert.notEqual(before, after)
+
+    const hugePhoto = `data:image/webp;base64,${'A'.repeat(20000)}`
+    const photoKey = trayIconKey({ image: hugePhoto })
+    assert.ok(photoKey.startsWith('img:'), 'photo key uses img prefix')
+    assert.ok(photoKey.length < 64, 'photo key stays compact instead of duplicating the data URL')
   })
 })

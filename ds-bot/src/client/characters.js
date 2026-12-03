@@ -162,6 +162,10 @@ export function maskOf(shape) {
   }
   return mask
 }
+let shapeRev = 0
+export const shapeRevision = () => shapeRev
+export const bumpShapeRevision = () => { shapeRev += 1 }
+
 export const DEFAULT_MASK = maskOf(FALLBACK_SHAPE)
 
 /** Standalone SVG for a built-in character with concrete hex fills (no CSS variables). */

@@ -24336,6 +24336,11 @@ function maskOf(shape) {
   }
   return mask;
 }
+var shapeRev = 0;
+var shapeRevision = () => shapeRev;
+var bumpShapeRevision = () => {
+  shapeRev += 1;
+};
 var DEFAULT_MASK = maskOf(FALLBACK_SHAPE);
 function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) {
   const def = SHAPES[shapeId(shape)];
@@ -33945,6 +33950,7 @@ function registerShape(id, shape) {
   const refresh = () => {
     markupCache.clear();
     maskCache.clear();
+    bumpShapeRevision();
     registry.set((value) => value + 1);
   };
   refresh();
@@ -75463,24 +75469,92 @@ function isMainBot(roster, id) {
   if (roster.mainBotId === id) return true;
   return Array.isArray(roster.mainBotIds) && roster.mainBotIds.includes(id);
 }
+function botSessionIds(bot) {
+  if (!bot || typeof bot !== "object") return [];
+  const ids = /* @__PURE__ */ new Set();
+  const add = (value) => {
+    if (typeof value === "string" && value !== "") ids.add(value);
+  };
+  add(currentPart(bot));
+  if (Array.isArray(bot.parts)) {
+    for (const part of bot.parts) add(part);
+  }
+  if (Array.isArray(bot.tasks)) {
+    for (const task of bot.tasks) {
+      if (!task || typeof task !== "object") continue;
+      add(task.sessionId);
+      if (Array.isArray(task.parts)) {
+        for (const part of task.parts) add(part);
+      }
+    }
+  }
+  add(bot.sessionId ?? bot.id);
+  return [...ids];
+}
+function botRecentOrderKey(roster, sessionsById) {
+  const bots = Array.isArray(roster?.bots) ? roster.bots : [];
+  if (bots.length === 0) return "";
+  const entries2 = bots.map((bot, index) => {
+    let lastAt = activityTime(roster?.botTails?.[bot?.id]?.lastAt);
+    for (const sid of botSessionIds(bot)) {
+      const at2 = activityTime(sessionsById?.[sid]?.updatedAt);
+      if (at2 > lastAt) lastAt = at2;
+    }
+    return { id: bot?.id ?? "", lastAt, main: isMainBot(roster, bot?.id), index };
+  });
+  entries2.sort((a, b2) => b2.lastAt - a.lastAt || Number(b2.main) - Number(a.main) || a.index - b2.index);
+  return entries2.map((entry) => entry.id).join(",");
+}
+function workSummaryKey(work) {
+  const working = /* @__PURE__ */ new Set();
+  const waiting = /* @__PURE__ */ new Set();
+  if (work && typeof work === "object") {
+    for (const entries2 of Object.values(work.rooms ?? {})) {
+      if (!Array.isArray(entries2)) continue;
+      for (const entry of entries2) {
+        if (typeof entry?.botId === "string" && entry.botId !== "") working.add(entry.botId);
+      }
+    }
+    for (const [botId, entry] of Object.entries(work.bots ?? {})) {
+      if (entry && botId !== "") working.add(botId);
+    }
+    for (const entry of Array.isArray(work.approvals) ? work.approvals : []) {
+      if (typeof entry?.botId === "string" && entry.botId !== "" && entry.answerable !== false) {
+        waiting.add(entry.botId);
+      }
+    }
+  }
+  const w = working.size > 0 ? [...working].sort().join(",") : "";
+  const a = waiting.size > 0 ? [...waiting].sort().join(",") : "";
+  return `${w}|${a}`;
+}
 function selectTrayBots({
   roster,
   statuses,
   completions,
   work,
   updatedAtBySession,
+  recencyRank,
   max = 6,
   maxActive = 8
 } = {}) {
   const bots = Array.isArray(roster?.bots) ? roster.bots : [];
   if (bots.length === 0) return [];
-  const groupWorking = /* @__PURE__ */ new Set();
-  const rooms = work?.rooms;
-  if (rooms && typeof rooms === "object") {
-    for (const entries2 of Object.values(rooms)) {
+  const activeWork = /* @__PURE__ */ new Set();
+  const approvalWaiting = /* @__PURE__ */ new Set();
+  if (work && typeof work === "object") {
+    for (const entries2 of Object.values(work.rooms ?? {})) {
       if (!Array.isArray(entries2)) continue;
       for (const entry of entries2) {
-        if (typeof entry?.botId === "string" && entry.botId !== "") groupWorking.add(entry.botId);
+        if (typeof entry?.botId === "string" && entry.botId !== "") activeWork.add(entry.botId);
+      }
+    }
+    for (const [botId, entry] of Object.entries(work.bots ?? {})) {
+      if (entry && botId !== "") activeWork.add(botId);
+    }
+    for (const entry of Array.isArray(work.approvals) ? work.approvals : []) {
+      if (typeof entry?.botId === "string" && entry.botId !== "" && entry.answerable !== false) {
+        approvalWaiting.add(entry.botId);
       }
     }
   }
@@ -75490,29 +75564,45 @@ function selectTrayBots({
     if (!bot || typeof bot.id !== "string" || !bot.id) continue;
     const main = isMainBot(roster, bot.id);
     if (bot.hidden === true && !main) continue;
-    const part = currentPart(bot);
-    const status = statuses?.get?.(part);
+    const ownedIds = botSessionIds(bot);
     const waits = waitsOf(roster, { botId: bot.id });
-    const pending = waits.any || status?.pendingInteraction !== void 0;
-    const working = status?.running === true || groupWorking.has(bot.id);
-    const unread = completions?.[part] === true || status?.completionUnread === true;
+    let pending = waits.any || approvalWaiting.has(bot.id);
+    let working = activeWork.has(bot.id);
+    let unread = false;
+    let lastAt = activityTime(roster?.botTails?.[bot.id]?.lastAt);
+    for (const sid of ownedIds) {
+      const status = statuses?.get?.(sid);
+      if (status?.pendingInteraction !== void 0) pending = true;
+      if (status?.running === true) working = true;
+      if (completions?.[sid] === true || status?.completionUnread === true) unread = true;
+      const at2 = activityTime(updatedAtBySession?.[sid]);
+      if (at2 > lastAt) lastAt = at2;
+    }
     const state = pending ? "waiting" : working ? "working" : unread ? "unread" : "idle";
-    const lastAt = Math.max(
-      activityTime(updatedAtBySession?.[part]),
-      activityTime(roster?.botTails?.[bot.id]?.lastAt)
-    );
+    const rank = recencyRank instanceof Map ? recencyRank.get(bot.id) ?? Number.MAX_SAFE_INTEGER : null;
     ranked.push({
       id: bot.id,
       name: String(bot.name ?? "").trim() || bot.id,
       role: typeof bot.role === "string" ? bot.role.trim() : "",
       state,
       lastAt,
+      rank,
       main,
       index,
       look: lookOf(bot)
     });
   }
-  ranked.sort((a, b2) => STATE_PRIORITY[b2.state] - STATE_PRIORITY[a.state] || b2.lastAt - a.lastAt || Number(b2.main) - Number(a.main) || a.index - b2.index);
+  ranked.sort((a, b2) => {
+    const byState = STATE_PRIORITY[b2.state] - STATE_PRIORITY[a.state];
+    if (byState !== 0) return byState;
+    if (a.rank !== null && b2.rank !== null) {
+      const byRank = a.rank - b2.rank;
+      if (byRank !== 0) return byRank;
+    }
+    const byTime = b2.lastAt - a.lastAt;
+    if (byTime !== 0) return byTime;
+    return Number(b2.main) - Number(a.main) || a.index - b2.index;
+  });
   let activeCount = 0;
   for (const item of ranked) {
     if (item.state !== "idle") activeCount += 1;
@@ -75527,9 +75617,15 @@ function selectTrayBots({
   }));
 }
 var botAvatarSvg = (shape, color, options) => characterStandaloneSvg(shape, color, options);
+function shortFingerprint(text) {
+  const h1 = fnv1a(text).toString(36);
+  const mid = text.length > 64 ? text.slice(text.length >> 1, (text.length >> 1) + 64) : text;
+  const h210 = fnv1a(`${text.length}:${mid}:${text.slice(-32)}`).toString(36);
+  return `${text.length}:${h1}:${h210}`;
+}
 function trayIconKey(look, { dark = false } = {}) {
-  if (typeof look?.image === "string" && look.image !== "") return `img:${look.image}`;
-  return `char:${shapeId(look?.shape)}|${String(look?.color ?? "")}|${dark ? 1 : 0}`;
+  if (typeof look?.image === "string" && look.image !== "") return `img:${shortFingerprint(look.image)}`;
+  return `char:${shapeRevision()}:${shapeId(look?.shape)}|${String(look?.color ?? "")}|${dark ? 1 : 0}`;
 }
 function cachedTrayBotIcon(look, options) {
   return lruGet(iconCache, trayIconKey(look, options));
@@ -75612,6 +75708,7 @@ var import_react81 = require("react");
 var EMPTY_OBJ = Object.freeze({});
 var useEmptyObj = () => EMPTY_OBJ;
 var useEmptyStr = () => "";
+var useZero = () => 0;
 var bridge = () => typeof window === "undefined" ? void 0 : window.dsBotApp;
 var shellNotify = (notice) => Promise.resolve(bridge()?.notify?.(notice)).catch(() => {
 });
@@ -75649,30 +75746,14 @@ function changeNotify(change) {
   for (const run2 of listeners2) run2();
   return current;
 }
-function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, actions }) {
+function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions }) {
   const roster = useRoster((value) => value);
   const statuses = useSessionStatus((map) => map);
   const completions = (useBotCompletions ?? useEmptyObj)((value) => value);
+  const registryRev = (useRegistry ?? useZero)((value) => value);
   const viewing = useSessions((list) => Object.values(list.byId).find((session) => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
-  const botParts = (0, import_react81.useMemo)(() => (roster?.bots ?? []).map((bot) => currentPart(bot)).filter(Boolean), [roster?.bots]);
-  const botUpdatedJson = useSessions((list) => {
-    const stamps = {};
-    for (const part of botParts) {
-      const updatedAt = list?.byId?.[part]?.updatedAt;
-      if (updatedAt !== void 0) stamps[part] = updatedAt;
-    }
-    return JSON.stringify(stamps);
-  });
-  const groupWorkingKey = (useWork ?? useEmptyStr)((work) => {
-    const ids = /* @__PURE__ */ new Set();
-    for (const entries2 of Object.values(work?.rooms ?? EMPTY_OBJ)) {
-      if (!Array.isArray(entries2)) continue;
-      for (const entry of entries2) {
-        if (typeof entry?.botId === "string" && entry.botId !== "") ids.add(entry.botId);
-      }
-    }
-    return ids.size > 0 ? [...ids].sort().join(",") : "";
-  });
+  const recentOrderKey = useSessions((list) => botRecentOrderKey(roster, list?.byId));
+  const workKey = (useWork ?? useEmptyStr)(workSummaryKey);
   const [systemDark, setSystemDark] = (0, import_react81.useState)(readSystemDark);
   const langToken = localeKey();
   const previous = (0, import_react81.useRef)(/* @__PURE__ */ new Map());
@@ -75740,26 +75821,37 @@ function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork
   (0, import_react81.useEffect)(() => {
     const shell = bridge();
     if (typeof shell?.setTrayBots !== "function") return void 0;
-    const updatedAtBySession = JSON.parse(botUpdatedJson);
-    const work = groupWorkingKey === "" ? void 0 : { rooms: { active: groupWorkingKey.split(",").map((botId) => ({ botId })) } };
+    const recencyRank = /* @__PURE__ */ new Map();
+    if (recentOrderKey !== "") {
+      const ids = recentOrderKey.split(",");
+      for (let i = 0; i < ids.length; i += 1) recencyRank.set(ids[i], i);
+    }
+    const [workingPart = "", waitingPart = ""] = workKey.split("|");
+    const work = workingPart === "" && waitingPart === "" ? void 0 : {
+      bots: workingPart === "" ? void 0 : Object.fromEntries(workingPart.split(",").map((id) => [id, true])),
+      approvals: waitingPart === "" ? void 0 : waitingPart.split(",").map((botId) => ({ botId }))
+    };
     const selected = selectTrayBots({
       roster,
       statuses,
       completions,
       work,
-      updatedAtBySession
+      recencyRank
     });
     const labels2 = trayLabels();
+    const labelsSig = `${labels2.recentBots}\0${labels2.working}\0${labels2.waiting}\0${labels2.open}\0${labels2.settings}\0${labels2.quit}\0${labels2.stopAll}`;
+    const iconKeys = selected.map((entry) => trayIconKey(entry.look, { dark: systemDark }));
     const send = (icons) => {
+      const sigParts = [labelsSig];
       const bots = selected.map((entry, index) => {
         const icon3 = icons[index];
+        sigParts.push(`${entry.id}\0${entry.name}\0${entry.role}\0${entry.state}\0${icon3 ? iconKeys[index] : ""}`);
         return icon3 ? { id: entry.id, name: entry.name, role: entry.role, state: entry.state, icon: icon3 } : { id: entry.id, name: entry.name, role: entry.role, state: entry.state };
       });
-      const payload = { bots, labels: labels2 };
-      const key = JSON.stringify(payload);
+      const key = sigParts.join("\n");
       if (key === lastTrayKey.current) return;
       lastTrayKey.current = key;
-      shell.setTrayBots(payload);
+      shell.setTrayBots({ bots, labels: labels2 });
     };
     const immediate = selected.map((entry) => cachedTrayBotIcon(entry.look, { dark: systemDark }));
     send(immediate);
@@ -75771,7 +75863,7 @@ function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork
     return () => {
       cancelled = true;
     };
-  }, [roster, statuses, completions, botUpdatedJson, groupWorkingKey, systemDark, langToken]);
+  }, [roster, statuses, completions, recentOrderKey, workKey, systemDark, langToken, registryRev]);
   return null;
 }
 function isMuted(id) {
@@ -84872,7 +84964,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
     (0, import_react106.createElement)(
       OverlayBoundary,
       { key: "ds-bot:notifications", name: "notifications", notify: false },
-      (0, import_react106.createElement)(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, actions })
+      (0, import_react106.createElement)(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions })
     ),
     opening ? (0, import_react106.createElement)(
       OverlayBoundary,

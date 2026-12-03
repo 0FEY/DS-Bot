@@ -5,9 +5,27 @@ const MAX_BOTS = 8
 const MAX_ICON_CACHE = 64
 
 function sanitizeLine(value, max) {
-  const clean = String(value ?? '').replace(/[\r\n\t\u0000-\u001f]+/gu, ' ').replace(/\s+/gu, ' ').trim()
-  if (clean.length <= max) return clean
-  return `${clean.slice(0, Math.max(1, max - 1))}…`
+  const clean = String(value ?? '')
+    .replace(/[\r\n\t\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  const points = [...clean]
+  if (points.length <= max) return clean
+  return `${points.slice(0, Math.max(1, max - 1)).join('')}…`
+}
+
+function hashText(text) {
+  let value = 2166136261
+  for (let i = 0; i < text.length; i += 1) value = Math.imul(value ^ text.charCodeAt(i), 16777619)
+  return (value >>> 0).toString(36)
+}
+
+function botsSignature(bots, labels) {
+  const rowPart = bots.map((entry) => {
+    const iconTag = entry.icon ? `${entry.icon.length}:${hashText(entry.icon)}` : ''
+    return `${entry.id}\0${entry.name}\0${entry.role}\0${entry.state}\0${iconTag}`
+  }).join('\n')
+  return `${rowPart}\u001f${JSON.stringify(labels)}`
 }
 
 function formatBotLabel(entry, statusLabelOf) {
@@ -89,7 +107,7 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, setting
   let computerKey = '[]'
   let botRows = []
   let labelOverrides = {}
-  let botsKey = '[]|{}'
+  let botsKey = botsSignature([], {})
   let badge = 0
   const iconCache = new Map()
 
@@ -200,7 +218,7 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, setting
     /** Recent/active Bots shown in the tray menu, with optional localized copy overrides. */
     setBots(payload) {
       const normalized = normalizeBots(payload)
-      const nextKey = `${JSON.stringify(normalized.bots)}|${JSON.stringify(normalized.labels)}`
+      const nextKey = botsSignature(normalized.bots, normalized.labels)
       if (nextKey === botsKey) return
       botsKey = nextKey
       botRows = normalized.bots
