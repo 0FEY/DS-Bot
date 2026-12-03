@@ -2143,7 +2143,7 @@ function createWindow() {
     child.webContents.on('will-redirect', away)
   })
   contents.on('will-frame-navigate', (details) => {
-    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin)) return
+    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame)) return
     details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {
