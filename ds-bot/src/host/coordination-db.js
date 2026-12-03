@@ -1385,6 +1385,13 @@ export function openCoordinationDb({
     })
   }
 
+  function clearApiIdempotencyKey(workId) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      db.prepare('UPDATE works SET api_idempotency_key = NULL, updated_at = ? WHERE work_id = ?').run(now(), workId)
+    })
+  }
+
   function updateWorkMeta(workId, patch) {
     nonEmptyString(workId, 'workId')
     return transaction(() => {
@@ -4721,6 +4728,7 @@ export function openCoordinationDb({
     createWork,
     rebindSession,
     updateApiMeta,
+    clearApiIdempotencyKey,
     updateWorkMeta,
     receiveMessage,
     addWait,

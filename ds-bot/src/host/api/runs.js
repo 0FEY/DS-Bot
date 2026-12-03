@@ -744,6 +744,8 @@ export function createRunCoordinator(rt, auth) {
     run.pendingAction = null
     run.error = error
     tracker.uploadAbort?.abort()
+    tracker.releaseAttachments?.()
+    tracker.releaseAttachments = null
     tracker.releaseSlot?.()
     tracker.releaseSlot = null
 
@@ -1556,6 +1558,11 @@ export function createRunCoordinator(rt, auth) {
     tryPendingGroupLaunches()
   })
 
+  function releaseAllAttachments(attachments) {
+    if (!Array.isArray(attachments)) return
+    for (const attachment of attachments) attachment.release?.()
+  }
+
   async function sendChatPrompt(tracker, principal, text, attachments, requestSignal) {
     const { run: record, uploadAbort } = tracker
     const dispatchSignal = requestSignal ? AbortSignal.any([requestSignal, uploadAbort.signal]) : uploadAbort.signal
@@ -1568,28 +1575,55 @@ export function createRunCoordinator(rt, auth) {
       assertRunAuthorized(record, principal)
       if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     }
-    const content = text === '' ? [] : [{ type: 'text', text }]
-    const files = []
-    for (const attachment of attachments) {
-      if (attachment.mime !== undefined) {
-        await checkFileDispatch()
-        const bytes = await attachment.load(dispatchSignal)
-        content.push({ type: 'image', mediaType: attachment.mime, data: bytes.toString('base64') })
-      } else {
-        files.push({ id: attachment.id, name: attachment.name, load: attachment.load, contentIndex: content.length + files.length })
+    try {
+      const content = text === '' ? [] : [{ type: 'text', text }]
+      const files = []
+      for (const attachment of attachments) {
+        if (attachment.mime !== undefined) {
+          await checkFileDispatch()
+          const bytes = await attachment.load(dispatchSignal)
+          content.push({ type: 'image', mediaType: attachment.mime, data: bytes.toString('base64') })
+        } else {
+          files.push({ id: attachment.id, name: attachment.name, load: attachment.load, contentIndex: content.length + files.length })
+        }
       }
+      const result = await rt.sendUser({
+        sessionId: record.target.id,
+        content,
+        requestId: record.requestId,
+        idempotencyKey: record.requestId,
+        files,
+        checkFileDispatch,
+        dispatchSignal,
+        fileReceipts: files.length > 0 ? (tracker.fileReceipts ??= new Map()) : undefined,
+        beforePrompt: record.target.kind === 'bot' ? () => { tracker.dispatched = true } : undefined,
+      })
+      if (result?.deferred !== true) {
+        for (const attachment of attachments) {
+          attachment.markConsumed?.()
+          attachment.release?.()
+        }
+      }
+      return result
+    } catch (error) {
+      // Underlying readFile / uploadStream rejects with a raw AbortError / DOMException
+      // when the client disconnects mid-transfer. Normalize before-dispatch client aborts
+      // so the caller releases Idempotency-Key instead of permanently caching a failed Run.
+      if (!tracker.dispatched && requestSignal?.aborted && error?.code !== 'api/client-closed') {
+        throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed', cause: error })
+      }
+      throw error
     }
-    return rt.sendUser({
-      sessionId: record.target.id,
-      content,
-      requestId: record.requestId,
-      idempotencyKey: record.requestId,
-      files,
-      checkFileDispatch,
-      dispatchSignal,
-      fileReceipts: files.length > 0 ? (tracker.fileReceipts ??= new Map()) : undefined,
-      beforePrompt: record.target.kind === 'bot' ? () => { tracker.dispatched = true } : undefined,
-    })
+  }
+
+  function releasePreDispatchIdempotency(record, idemKey) {
+    if (idemKey === undefined) return
+    const db = writableDb()
+    if (db) {
+      try { db.clearApiIdempotencyKey?.(workIdOf(record.runId)) } catch { /* best-effort */ }
+    } else if (memIdem.get(idemKey)?.runId === record.runId) {
+      memIdem.delete(idemKey)
+    }
   }
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
@@ -1612,9 +1646,12 @@ export function createRunCoordinator(rt, auth) {
       targetKind: 'bot',
       targetId: bot.id,
       idempotencyKey,
-      payload: { targetKind: 'bot', targetId: bot.id, mode: cleanMode, text: cleanText, title: title ?? null, attachments: attachments.map(a => a.id ?? a.name) },
+      payload: { targetKind: 'bot', targetId: bot.id, mode: cleanMode, text: cleanText, title: title ?? null, attachments: attachments.map(a => a.fingerprint ?? a.id ?? a.name) },
     })
-    if (idemRecord.replay !== undefined) return { run: idemRecord.replay, replayed: true }
+    if (idemRecord.replay !== undefined) {
+      for (const attachment of attachments) attachment.markConsumed?.()
+      return { run: idemRecord.replay, replayed: true }
+    }
 
     const slot = auth.acquireRunSlot(principal)
     if (!slot.ok) throw Object.assign(new Error(slot.message), { status: slot.status, code: slot.code, details: slot.details })
@@ -1707,14 +1744,21 @@ export function createRunCoordinator(rt, auth) {
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
       if (record.status === 'stopped' && !tracker.dispatched) return { run: toPublicView(record), replayed: false }
       finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
+      if (!tracker.dispatched && error?.code === 'api/client-closed') {
+        releasePreDispatchIdempotency(record, idemRecord.key)
+      }
       throw error
     }
   }
 
   async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal }) {
-    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
+    if (!writes()) {
+      releaseAllAttachments(attachments)
+      throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
+    }
     let cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
+      releaseAllAttachments(attachments)
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
     }
     // Prepend explicit @mentions if the caller passed `mentions` not already in the body.
@@ -1729,17 +1773,30 @@ export function createRunCoordinator(rt, auth) {
       if (prefix.length > 0) cleanText = `${prefix.join(' ')} ${cleanText}`.trim()
     }
 
-    const idemRecord = checkIdempotency({
-      tokenId: principal.keyId,
-      targetKind: 'group',
-      targetId: room.id,
-      idempotencyKey,
-      payload: { targetKind: 'group', targetId: room.id, text: cleanText, mentions, attachments: attachments.map(a => a.id ?? a.name) },
-    })
-    if (idemRecord.replay !== undefined) return { run: idemRecord.replay, replayed: true }
+    let idemRecord
+    try {
+      idemRecord = checkIdempotency({
+        tokenId: principal.keyId,
+        targetKind: 'group',
+        targetId: room.id,
+        idempotencyKey,
+        payload: { targetKind: 'group', targetId: room.id, text: cleanText, mentions, attachments: attachments.map(a => a.fingerprint ?? a.id ?? a.name) },
+      })
+    } catch (error) {
+      releaseAllAttachments(attachments)
+      throw error
+    }
+    if (idemRecord.replay !== undefined) {
+      for (const attachment of attachments) attachment.markConsumed?.()
+      releaseAllAttachments(attachments)
+      return { run: idemRecord.replay, replayed: true }
+    }
 
     const slot = auth.acquireRunSlot(principal)
-    if (!slot.ok) throw Object.assign(new Error(slot.message), { status: slot.status, code: slot.code, details: slot.details })
+    if (!slot.ok) {
+      releaseAllAttachments(attachments)
+      throw Object.assign(new Error(slot.message), { status: slot.status, code: slot.code, details: slot.details })
+    }
 
     const runId = newRunId()
     const requestId = `api:${principal.keyId}:${runId}`
@@ -1778,6 +1835,7 @@ export function createRunCoordinator(rt, auth) {
       lastRoomSeq: Number(room.seq ?? 0),
       roomHeardActivity: false,
       releaseSlot: slot.release,
+      releaseAttachments: () => releaseAllAttachments(attachments),
       uploadAbort: new AbortController(),
       tryLaunch: null,
       requestSignal: signal,
@@ -1800,6 +1858,8 @@ export function createRunCoordinator(rt, auth) {
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
       byRequestId.delete(requestId)
       active.delete(runId)
+      tracker.releaseAttachments?.()
+      tracker.releaseAttachments = null
       tracker.releaseSlot?.()
       tracker.releaseSlot = null
       throw error
@@ -1825,6 +1885,9 @@ export function createRunCoordinator(rt, auth) {
       } catch (error) {
         if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
         finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
+        if (!tracker.dispatched && error?.code === 'api/client-closed') {
+          releasePreDispatchIdempotency(record, idemRecord.key)
+        }
       } finally {
         launching = false
       }
@@ -2276,6 +2339,8 @@ export function createRunCoordinator(rt, auth) {
     }
     for (const tracker of active.values()) {
       tracker.uploadAbort?.abort()
+      tracker.releaseAttachments?.()
+      tracker.releaseAttachments = null
       for (const resolve of tracker.waiters.splice(0, tracker.waiters.length)) resolve(toPublicView(tracker.run))
     }
   }
