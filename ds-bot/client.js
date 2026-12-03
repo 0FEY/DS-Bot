@@ -84964,18 +84964,36 @@ function QueueDockPresenter({
     )
   );
 }
-function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
-  const inbox = useProjection?.("inbox");
+function QueueDock({ sessionId, useRoster, useSession, useProjection, loadMaskedQueue, updateQueue, loadImage, renderFactorySlot, actions }) {
+  const rosterReady = useRoster?.((roster) => roster.ready) ?? true;
+  const group = useRoster?.((roster) => roster.roomsById?.[sessionId] !== void 0 || roster.rooms?.some((room2) => room2.parts?.includes(sessionId)) === true || roster.byId?.[sessionId]?.tasks?.some((task) => task.roomId !== void 0 && (task.sessionId === sessionId || task.parts?.includes(sessionId))) === true) ?? false;
+  const locked = useRoster?.((roster) => roster.secretStore?.locked === true) ?? false;
+  const nextTurn = useProjection?.("inbox")?.["next-turn"];
+  const request2 = (0, import_react105.useMemo)(() => rosterReady && group && loadMaskedQueue ? { sessionId, loadMaskedQueue } : null, [rosterReady, group, sessionId, loadMaskedQueue, nextTurn, locked]);
+  const [masked, setMasked] = (0, import_react105.useState)(null);
+  (0, import_react105.useEffect)(() => {
+    if (request2 === null) return void 0;
+    let stale = false;
+    void Promise.resolve().then(() => request2.loadMaskedQueue(request2.sessionId)).then((rows2) => {
+      if (!stale && Array.isArray(rows2)) setMasked({ request: request2, rows: rows2 });
+    }).catch(() => {
+    });
+    return () => {
+      stale = true;
+    };
+  }, [request2]);
+  const sourceRows = !rosterReady ? EMPTY_QUEUE : group ? masked !== null && masked.request === request2 ? masked.rows : EMPTY_QUEUE : nextTurn ?? EMPTY_QUEUE;
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE;
   const queue2 = (0, import_react105.useMemo)(() => {
-    const rows2 = (inbox?.["next-turn"] ?? EMPTY_QUEUE).filter((row) => OWN_QUEUE_KINDS.has(row.source?.kind));
+    const rows2 = sourceRows.filter((row) => OWN_QUEUE_KINDS.has(row.source?.kind));
     const inChat = new Set(pendingSubmissions.filter((item) => item.placement === "transcript").map((item) => item.requestId));
     return inChat.size === 0 ? rows2 : rows2.filter(({ source }) => source === null || typeof source !== "object" || !("rpcId" in source) || !inChat.has(source.rpcId));
-  }, [inbox, pendingSubmissions]);
+  }, [sourceRows, pendingSubmissions]);
   const pendingQueue = (0, import_react105.useMemo)(() => {
+    if (!rosterReady || group) return EMPTY_QUEUE;
     const admitted = new Set(queue2.flatMap(({ source }) => source !== null && typeof source === "object" && "rpcId" in source ? [source.rpcId] : []));
     return pendingSubmissions.filter((submission) => submission.placement === "queued" && !admitted.has(submission.requestId));
-  }, [pendingSubmissions, queue2]);
+  }, [rosterReady, group, pendingSubmissions, queue2]);
   const running = useSession?.((s) => s.running) === true;
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === void 0 || s.subagent.address?.mode === "continuable") ?? true;
   if (queue2.length + pendingQueue.length === 0) return null;
@@ -86389,8 +86407,11 @@ function apply(ctx) {
       offStyles();
     };
   }, "ds-bot: settings shell");
+  const loadMaskedQueue = async (sessionId) => (await call("session-controls", { sessionId }))?.queue;
   const queueFace = (sessionId) => ({
     ...face(),
+    sessionId,
+    loadMaskedQueue,
     updateQueue: async (itemId, action) => await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment)
   });
