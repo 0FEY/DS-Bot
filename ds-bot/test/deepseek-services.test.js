@@ -363,6 +363,29 @@ test('read_document reads a workspace path through ctx.fs and spills a long resu
   assert.match(out, /more characters in the saved result/)
 })
 
+test('read_document projects group OCR text before it creates a spill', async (t) => {
+  const spills = []
+  const fs = {
+    resolve: async () => ({ targetKey: '/work/POST_KEY.pdf', displayPath: '/work/POST_KEY.pdf' }),
+    stat: async () => ({ type: 'file', size: 3, version: 'v' }),
+    processPath: target => target.displayPath,
+    readBytes: async () => new Uint8Array([37, 80, 68, 70]),
+  }
+  const spillStore = { saveText: async input => { spills.push(input); return { locator: input.suggestedName, bytes: input.content.length } } }
+  const { rt } = setup({ keys: { DEEPSEEK_API_KEY: 'sk-1' }, fs, spillStore, sessions: { bot1: 'bot1' }, prefs: { deepseekServices: { ocr: true } } })
+  let locked = false
+  rt.redactGroupVault = (id, text) => id !== 'bot1' ? text : locked ? '[hidden until vault unlocks]' : text.replaceAll('POST_KEY', '[secret]')
+  stubFetch(t, () => json({ pages: [{ index: 0, text: 'POST_KEY '.repeat(3000) }] }))
+  const input = { path: 'POST_KEY.pdf', purpose: 'rich_layout_recognition' }
+  await readTool(rt).execute(input, exec(sessionWithFile('x')))
+  assert.equal(spills.length, 1)
+  assert.equal(spills[0].content, `[page 0]\n${'[secret] '.repeat(3000)}`)
+  assert.doesNotMatch(spills[0].suggestedName, /POST_KEY/)
+  locked = true
+  assert.match(await readTool(rt).execute(input, exec(sessionWithFile('x'))), /hidden until vault unlocks/)
+  assert.equal(spills.length, 1)
+})
+
 test('read_document keeps a long result inline when there is no spill store', async (t) => {
   const fs = {
     resolve: async (path, { cwd }) => ({ targetKey: `${cwd}/${path}`, displayPath: `${cwd}/${path}` }),

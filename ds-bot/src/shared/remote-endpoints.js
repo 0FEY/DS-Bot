@@ -24,7 +24,7 @@ export const TEAM_ENDPOINTS = new Set([
   'diagnostics', 'diagnostics-clear', 'diagnostics-log', 'dismiss-question',
   'dismiss-view', 'dsh-update-install', 'duplicate-bot', 'earlier',
   'efforts', 'exchange', 'exchange-text', 'file-download',
-  'file-text', 'folder-list', 'folders', 'goal-control',
+  'file-text', 'folder-list', 'folder-mkdir', 'folders', 'goal-control',
   'goal-draft', 'group-relay-replies', 'group-rows', 'group-search',
   'hello', 'im-add', 'im-chat', 'im-login-start',
   'im-login-wait', 'im-pair', 'im-remove', 'im-retry',
@@ -49,7 +49,7 @@ export const TEAM_ENDPOINTS = new Set([
   'set-main', 'set-prefs', 'side-ask', 'side-cancel',
   'side-close', 'side-new', 'stage-file', 'stage-image',
   'state', 'stop-agent', 'stop-chat', 'stop-member-work',
-  'stop-room-work', 'task-cancel', 'task-note', 'team-workspace',
+  'stop-room-work', 'stop-subagent', 'task-cancel', 'task-note', 'team-workspace',
   'thinking', 'update-bot', 'update-check', 'update-install',
   'update-room', 'usage', 'usage-summary', 'view-reply',
 ])

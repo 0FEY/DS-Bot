@@ -265,7 +265,7 @@ test('REST avatar mutations return validation errors as 400 and retain internal 
     const internal = await request(mutation, { image })
     assert.equal(internal.status, 500)
     assert.equal(internal.data.error.code, 'api/internal-error')
-    assert.equal(internal.data.error.message, 'Internal fixture failure')
+    assert.equal(internal.data.error.message, 'Internal server error')
     mock.mock.restore()
   }
 })
@@ -1241,6 +1241,9 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.deepEqual(notedSessions, [oldId])
   assert.equal(h.rt.chatOf('b1'), oldId)
   assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean', 'note-during-clean'])
+  // Failed recovery rollback must retire the uncommitted orphan fresh part instead of leaking it.
+  assert.deepEqual(archived, [freshId])
+  archived.length = 0
 
   const moveSchedules = h.rt.moveSchedules
   const schedulesPending = h.rt.schedulesPending
@@ -1294,6 +1297,7 @@ test('new-part after an input-content block keeps old history and waits for new 
 })
 
 test('group chat multi-member batch settlement collects ordered replies', async (t) => {
+  const vault = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
       const room = rt.roomOf(sessionId)
@@ -1309,8 +1313,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
         rt.publishFeed?.('room', { roomId: room.id })
       }, 15)
       setTimeout(() => {
-        room.seq = 2
-        room.log.push({ seq: 2, botId: 'b2', who: 'Analyst', text: 'Here is the analysis', time: Date.now() })
+        rt.logRoom(room, { botId: 'b2', who: 'Analyst', text: `Here is the analysis: ${vault.name}, ${vault.value}, ${vault.purpose}.` })
         activeFlag = false
         emitSessionEvent(sessionId, { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'rel_1', content: [{ type: 'text', text: '{}' }] } } })
         rt.publishFeed?.('room', { roomId: room.id })
@@ -1319,6 +1322,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   })
   t.after(h.stop)
   await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', vault)
   const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await h.rt.apiEndpoint('api-token-create', {
     name: 'GroupCaller',
@@ -1349,6 +1353,168 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.equal(run.output.messages[0].name, 'Chief')
   assert.equal(run.output.messages[1].name, 'Analyst')
   assert.ok(run.output.text.includes('Here is the analysis'))
+  assert.match(run.output.text, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  const eventStream = await fetch(`${view.baseUrl}/v1/runs/${run.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then(response => response.text())
+  assert.match(eventStream, /event: group\.message/)
+  assert.match(eventStream, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  for (const surface of [run.output, eventStream, h.rt.roomOf('r1').log, h.rt.ledger.record('group-r1', 2)]) {
+    assert.doesNotMatch(JSON.stringify(surface), /PRIVATE_KEY|synthetic vault value|private vault purpose/)
+  }
+})
+
+for (const withRoomWork of [true, false]) test(`a group API run waiting on a private secret exposes only generic waiting text (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      if (withRoomWork) rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name, purpose }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'waiting_human')
+  assert.equal(run.pendingAction?.summary, 'Waiting for the user to answer a private request.')
+  assert.equal(run.pendingAction.canRespondViaApi, false)
+  assert.equal(JSON.stringify(run).includes(name), false)
+  assert.equal(JSON.stringify(run).includes(purpose), false)
+  if (!withRoomWork) {
+    assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+    const agent = (h.ensureSession('g_b2'), h.agents.get('g_b2'))
+    let reply
+    agent.followup = message => { reply = message }
+    await h.rt.secretEndpoint('secret-cancel', { requestId: run.pendingAction.actionId })
+    assert.equal(reply?.source.idempotencyKey, `secret:${run.pendingAction.actionId}`)
+    const readRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then(res => res.json())
+    assert.equal((await readRun()).status, 'waiting_human')
+    const emit = (type, data) => h.emitSessionEvent('g_b2', { type, seq: agent.session.seq, time: Date.now(), data })
+    emit('turn/start', { turn: 2 })
+    emit('user/message', { content: reply.content, source: reply.source })
+    h.rt.logRoom(h.rt.roomOf('r1'), { who: 'Analyst', botId: 'b2', text: 'Continued after human input.' })
+    emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    const done = await readRun()
+    assert.equal(done.status, 'completed')
+    assert.ok(done.output.text.includes('Continued after human input.'))
+  }
+})
+
+async function checkGroupVaultApproval(t, tool) {
+  const name = 'PRIVATE_VAULT_KEY'
+  const purpose = 'private operation purpose'
+  const command = 'echo $DSH_SECRET_' + name
+  let approval
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, agents, triggerApproval }) {
+      if (!rt.roomOf(sessionId)) return
+      h.ensureSession('g_b2')
+      rt.callDetail = () => ({ command, description: purpose })
+      approval = triggerApproval({
+        agent: agents.get('g_b2'), toolName: tool, callId: 'vault-test',
+        reason: purpose + ': ' + name, displayReason: { en: purpose, zh: name },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', { name, purpose, value: 'synthetic vault value' })
+  const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  try {
+    assert.equal(run.pendingAction?.kind, 'approval')
+    assert.match(run.pendingAction.summary, tool === 'vault_shell' ? /Run a vault command/ : /bash: \[secret\]: \[secret\]/)
+    for (const surface of [run, h.rt.approvalsView()]) {
+      const projection = JSON.stringify(surface)
+      assert.equal(projection.includes(name), false)
+      assert.equal(projection.includes(purpose), false)
+    }
+  } finally {
+    const [entry] = h.rt.approvalsView()
+    if (entry) h.rt.answerApproval(entry.id, 'reject')
+    await approval
+  }
+}
+
+test('vault shell approval exposes only generic information to group API callers and approval cards', t => checkGroupVaultApproval(t, 'vault_shell'))
+test('native Bash approval masks vault metadata for group API callers', t => checkGroupVaultApproval(t, 'bash'))
+
+test('stopping a direct invite with a private action stops the group API run', async (t) => {
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name: 'GROUP_TEST_KEY', purpose: 'Private work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  assert.equal(run.status, 'waiting_human')
+  const request = h.rt.state.secretRequests.b2.find(item => item.id === run.pendingAction.actionId)
+  assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+  assert.equal(await h.rt.stopRoomWork('r1'), true)
+  assert.equal(request.status, 'canceled')
+  assert.equal(h.rt.groupSecretSession('b2', request), 'g_b2')
+  h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 20, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted' } } })
+  await h.rt.save()
+  const after = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+  assert.equal(after.status, 'stopped')
+  assert.equal(after.error?.code, 'api/cancelled')
+  assert.equal(after.pendingAction ?? null, null)
+})
+
+for (const withRoomWork of [true, false]) test(`a new group API run ignores a prior private secret request (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      rt.logRoom(room, { who: 'Analyst', botId: 'b2', text: 'New work completed.' })
+      emitSessionEvent('g_b2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  if (withRoomWork) h.rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+  const tool = h.rt.teamTools.find(entry => entry.name === 'request_secret')
+  await tool.execute({ name: 'EARLIER_REQUEST', purpose: 'Earlier group work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+  const [prior] = h.rt.state.secretRequests.b2
+  assert.equal(h.rt.coordDb.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${prior.id}` }).length, Number(withRoomWork))
+
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'New work unrelated to the key', mentions: ['b2'], wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'completed')
+  assert.equal(run.output.text, 'Analyst: New work completed.')
+  assert.equal(prior.status, 'pending')
 })
 
 test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {
@@ -1629,4 +1795,318 @@ test('a group run only tracks replies after its own message has arrived', { time
   await secondAdmitted.promise
   replies.get('Second request')('Second reply')
   assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
+})
+
+test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {
+  // Regression test for the run.error leak: a turn failure whose message
+  // carries the corrupt-session recovery guidance (absolute session-log paths
+  // inside repair shell commands) lands in the stored run.error and rides
+  // inside NORMAL run payloads — past every thrown-error sanitizer. The Run
+  // coordinator's public view and the MCP boundary must both scrub it.
+  const corruptMessage = 'Session log is corrupt and quarantined read-only; original data was not modified. '
+    + 'Quit DS Bot, keep a backup of /Users/<user>/dsh/sessions/abc.jsonl, and run: '
+    + 'ds-bot repair-session "/Users/<user>/dsh/sessions/abc.jsonl" "/Users/<user>/dsh/sessions/abc.jsonl.repaired"'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, emitSessionEvent, nextSeq }) {
+      emitSessionEvent(sessionId, {
+        type: 'turn/end',
+        seq: nextSeq(),
+        time: Date.now(),
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'session/log_unreadable', message: corruptMessage } } },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Error probe', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // REST: send with wait so the failure settles inside the response run itself.
+  const response = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'corrupt the log', wait: 5 }),
+  })
+  assert.equal(response.status, 200)
+  const run = await response.json()
+  assert.equal(run.status, 'failed', JSON.stringify(run))
+  assert.equal(run.error.code, 'session/log_unreadable', 'the domain error code survives on the wire')
+  assert.equal(run.error.message, 'Internal server error', 'the unreadable-log guidance is masked wholesale')
+  const restWire = JSON.stringify(run)
+  assert.ok(!restWire.includes('/Users/'), 'no host filesystem path leaks through REST')
+  assert.ok(!restWire.includes('repair-session'), 'no operator shell guidance leaks through REST')
+
+  // The persisted copy reads back scrubbed too.
+  const reread = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(r => r.json())
+  assert.equal(reread.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(reread).includes('/Users/'))
+
+  // MCP over the real gateway: both dsbot_get_run and dsbot_send_to_bot return
+  // the same scrubbed error inside their normal tool results.
+  const rpc = (id, name, args) => fetch(`${view.baseUrl}/mcp`, {
+    method: 'POST', headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+  }).then(r => r.json())
+  const got = await rpc(1, 'dsbot_get_run', { runId: run.runId })
+  const gotRun = JSON.parse(got.result.content[0].text)
+  assert.equal(gotRun.error.code, 'session/log_unreadable')
+  assert.equal(gotRun.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(got).includes('/Users/'), 'no host path leaks through dsbot_get_run')
+  assert.ok(!JSON.stringify(got).includes('repair-session'), 'no operator shell guidance leaks through dsbot_get_run')
+
+  const sent = await rpc(2, 'dsbot_send_to_bot', { bot: 'Chief', text: 'again', waitSeconds: 5 })
+  const sentRun = JSON.parse(sent.result.content[0].text)
+  assert.equal(sentRun.status, 'failed')
+  assert.equal(sentRun.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(sent).includes('/Users/'), 'no host path leaks through dsbot_send_to_bot')
+})
+
+// Parse SSE frames from a ReadableStream until `done(frames)` returns true.
+async function readSseFrames(response, done, timeoutMs = 4_000) {
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const frames = []
+  let buffer = ''
+  const deadline = Date.now() + timeoutMs
+  const parseFrame = (raw) => {
+    let id = null
+    let event = null
+    const dataLines = []
+    for (const line of raw.split('\n')) {
+      if (line.startsWith('id:')) id = line.slice(3).trim()
+      else if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    }
+    if (!event && dataLines.length === 0) return null
+    const rawData = dataLines.join('\n')
+    let data = rawData
+    try { data = JSON.parse(rawData) } catch {}
+    return { id, event, data, raw }
+  }
+  while (Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now())
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise(resolve => setTimeout(() => resolve({ timeout: true }), remaining)),
+    ])
+    if (chunk.timeout || chunk.done) break
+    buffer += decoder.decode(chunk.value, { stream: true })
+    let cut
+    while ((cut = buffer.indexOf('\n\n')) !== -1) {
+      const parsed = parseFrame(buffer.slice(0, cut))
+      buffer = buffer.slice(cut + 2)
+      if (parsed) frames.push(parsed)
+    }
+    if (done(frames)) break
+  }
+  await reader.cancel().catch(() => {})
+  return frames
+}
+
+test('global SSE live and replay streams sanitize run.error identically to single-run SSE', async (t) => {
+  const corruptMessage = 'Session log is corrupt and quarantined read-only; original data was not modified. '
+    + 'Quit DS Bot, keep a backup of /Users/<user>/dsh/sessions/abc.jsonl, and run: '
+    + 'ds-bot repair-session "/Users/<user>/dsh/sessions/abc.jsonl"'
+  const pathTurnMessage = 'Failed while reading /Users/<user>/dsh/sessions/turn.jsonl with Bearer sk-secret123456789'
+  let call = 0
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, emitSessionEvent, nextSeq }) {
+      call += 1
+      const error = call === 1
+        ? { code: 'session/log_unreadable', message: corruptMessage }
+        : { code: 'bot/turn-failed', message: pathTurnMessage }
+      emitSessionEvent(sessionId, {
+        type: 'turn/end',
+        seq: nextSeq(),
+        time: Date.now(),
+        data: { turn: 1, reason: { kind: 'error', error } },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Global SSE probe', scopes: ['read', 'message', 'event:ingest'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // Emit one benign anchor event first so we have a Last-Event-ID before the failures.
+  const anchorRes = await fetch(`${view.baseUrl}/v1/events`, {
+    method: 'POST', headers, body: JSON.stringify({ target: { kind: 'bot', id: 'b1' }, title: 'anchor', summary: 'start', dryRun: true }),
+  })
+  assert.ok(anchorRes.ok, `expected 2xx from /v1/events, got ${anchorRes.status}`)
+
+  // Connect live global SSE stream before triggering the two failing runs.
+  const liveCtrl = new AbortController()
+  const liveRes = await fetch(`${view.baseUrl}/v1/events/stream?botId=b1`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: liveCtrl.signal,
+  })
+  assert.equal(liveRes.status, 200)
+  const livePromise = readSseFrames(liveRes, frames => frames.filter(f => f.event === 'run.failed').length >= 2)
+
+  // Trigger a harmless anchor event on the live stream to obtain an exact event id before the failures.
+  await fetch(`${view.baseUrl}/v1/events`, {
+    method: 'POST', headers, body: JSON.stringify({ target: { kind: 'bot', id: 'b1' }, title: 'before-fail', summary: 'marker', dryRun: true }),
+  })
+  const run1 = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'fail 1', wait: 5 }),
+  }).then(r => r.json())
+  const run2 = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'fail 2', wait: 5 }),
+  }).then(r => r.json())
+
+  const liveFrames = await livePromise
+  liveCtrl.abort()
+
+  const assertSanitizedPair = (frames, label) => {
+    const failed = frames.filter(f => f.event === 'run.failed')
+    assert.equal(failed.length, 2, `${label}: expected 2 run.failed frames, got ${JSON.stringify(frames)}`)
+    const first = failed.find(f => f.data?.runId === run1.runId)
+    const second = failed.find(f => f.data?.runId === run2.runId)
+    assert.ok(first && second, `${label}: both runs present`)
+    assert.equal(first.data.error.code, 'session/log_unreadable', `${label}: code preserved`)
+    assert.equal(first.data.error.message, 'Internal server error', `${label}: corrupt-log guidance masked`)
+    assert.ok(!first.raw.includes('/Users/'), `${label}: no host path in run 1`)
+    assert.ok(!first.raw.includes('repair-session'), `${label}: no repair command in run 1`)
+
+    assert.equal(second.data.error.code, 'bot/turn-failed', `${label}: turn-failed code preserved`)
+    assert.match(second.data.error.message, /^Failed while reading /, `${label}: safe prose kept`)
+    assert.ok(!second.raw.includes('/Users/'), `${label}: no host path in run 2`)
+    assert.ok(!second.raw.includes('sk-secret123456789'), `${label}: no credential in run 2`)
+  }
+
+  assertSanitizedPair(liveFrames, 'global SSE live')
+
+  // Replay via Last-Event-ID from the marker event right before the two failures.
+  const marker = liveFrames.find(f => f.event === 'external.event')
+  assert.ok(marker?.id, `marker event id present: ${JSON.stringify(liveFrames)}`)
+  const replayCtrl = new AbortController()
+  const replayRes = await fetch(`${view.baseUrl}/v1/events/stream?botId=b1`, {
+    headers: { Authorization: `Bearer ${token}`, 'Last-Event-ID': marker.id },
+    signal: replayCtrl.signal,
+  })
+  assert.equal(replayRes.status, 200)
+  const replayFrames = await readSseFrames(replayRes, frames => frames.filter(f => f.event === 'run.failed').length >= 2)
+  replayCtrl.abort()
+  assertSanitizedPair(replayFrames, 'global SSE replay')
+
+  // Single-run SSE replay matches the exact same sanitized payload.
+  const singleCtrl = new AbortController()
+  const singleRes = await fetch(`${view.baseUrl}/v1/runs/${run1.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: singleCtrl.signal,
+  })
+  assert.equal(singleRes.status, 200)
+  const singleFrames = await readSseFrames(singleRes, frames => frames.some(f => f.event === 'run.failed'))
+  singleCtrl.abort()
+  const singleFailed = singleFrames.find(f => f.event === 'run.failed')
+  assert.deepEqual(singleFailed?.data?.error, { code: 'session/log_unreadable', message: 'Internal server error' })
+})
+
+test('REST 503 bot/read-only and non-500 errors strip host paths, hostnames, and PIDs while keeping local store diagnostics', async (t) => {
+  const { sendError } = await import('../src/host/api/routes.js')
+  const h = createHarness()
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'ReadOnly probe', scopes: ['read', 'message', 'team:manage'], targetScope: 'all_public', confirmHighRisk: true,
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // 1) Simulate real store.js read-only diagnostic messages (both lock-holder
+  // and stuck-state shapes) on the live gateway: REST (503) and MCP must return
+  // the fixed public message without leaking host data path, hostname, or PID.
+  const lockMsg = 'The Bot team in /Users/<user>/Agent/dsbot is open in another dsh (Web or Desktop, pid 42424 on Secret-MacBook.local). This window shows the team but cannot change it; close the other one and reload.'
+  const stuckMsg = 'The Bot team file /Users/<user>/Agent/dsbot/state.json could not be read (EACCES). DS Bot does not change it; fix or move the file and reload.'
+  const realReadOnly = h.rt.readOnly
+  try {
+    for (const diagnostic of [lockMsg, stuckMsg]) {
+      h.rt.readOnly = () => diagnostic
+      // Local desktop UI / store.js diagnostic stays intact on rt.readOnly().
+      assert.equal(h.rt.readOnly(), diagnostic)
+
+      const restRes = await fetch(`${view.baseUrl}/v1/bots`, {
+        method: 'POST', headers, body: JSON.stringify({ name: 'NewBot' }),
+      })
+      assert.equal(restRes.status, 503)
+      const restBody = await restRes.json()
+      assert.equal(restBody.error.code, 'bot/read-only')
+      assert.equal(restBody.error.message, 'Host is read-only')
+      const restWire = JSON.stringify(restBody)
+      assert.ok(!restWire.includes('/Users/'), 'REST 503 leaks no host path')
+      assert.ok(!restWire.includes('Secret-MacBook.local'), 'REST 503 leaks no hostname')
+      assert.ok(!restWire.includes('42424'), 'REST 503 leaks no PID')
+      assert.ok(!restWire.includes('EACCES'), 'REST 503 leaks no OS error')
+
+      const runRes = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+        method: 'POST', headers, body: JSON.stringify({ text: 'hi' }),
+      })
+      assert.equal(runRes.status, 503)
+      const runBody = await runRes.json()
+      assert.equal(runBody.error.code, 'bot/read-only')
+      assert.equal(runBody.error.message, 'Host is read-only')
+      assert.ok(!JSON.stringify(runBody).includes('/Users/'))
+
+      const mcpRes = await fetch(`${view.baseUrl}/mcp`, {
+        method: 'POST', headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dsbot_send_to_bot', arguments: { bot: 'Chief', text: 'hi' } } }),
+      }).then(r => r.json())
+      const mcpErr = JSON.parse(mcpRes.result.content[0].text).error
+      assert.equal(mcpErr.code, 'bot/read-only')
+      assert.equal(mcpErr.message, 'Host is read-only')
+      assert.ok(!JSON.stringify(mcpRes).includes('/Users/'))
+      assert.ok(!JSON.stringify(mcpRes).includes('Secret-MacBook.local'))
+      assert.ok(!JSON.stringify(mcpRes).includes('42424'))
+    }
+  } finally {
+    h.rt.readOnly = realReadOnly
+  }
+
+  // 2) Direct sendError check for non-500 errors thrown from deeper host layers
+  // (e.g. store/session/turn layers): paths, credentials, lock PID/hostname,
+  // and corrupt-session operator guidance must all be sanitized on the wire.
+  const capture = (error) => {
+    let status
+    let body
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead(code) { status = code },
+      end(payload) { body = JSON.parse(payload); this.writableEnded = true },
+    }
+    sendError(res, error)
+    return { status, body }
+  }
+
+  const roDirect = capture(Object.assign(new Error(lockMsg), { code: 'bot/read-only' }))
+  assert.equal(roDirect.status, 503)
+  assert.equal(roDirect.body.error.code, 'bot/read-only')
+  assert.equal(roDirect.body.error.message, 'Host is read-only')
+  assert.ok(!JSON.stringify(roDirect.body).includes('/Users/'))
+  assert.ok(!JSON.stringify(roDirect.body).includes('Secret-MacBook.local'))
+  assert.ok(!JSON.stringify(roDirect.body).includes('42424'))
+
+  const non500Path = capture(Object.assign(
+    new Error('Cannot load /Users/<user>/private/state.json with Bearer sk-secret123456789'),
+    { status: 400, code: 'bot/invalid' },
+  ))
+  assert.equal(non500Path.status, 400)
+  assert.equal(non500Path.body.error.code, 'bot/invalid')
+  assert.match(non500Path.body.error.message, /^Cannot load /)
+  assert.ok(!JSON.stringify(non500Path.body).includes('/Users/'), '400 error strips host path')
+  assert.ok(!JSON.stringify(non500Path.body).includes('sk-secret123456789'), '400 error strips credentials')
+
+  const non500Corrupt = capture(Object.assign(
+    new Error('Quit DS Bot, keep a backup of /Users/<user>/dsh/sessions/abc.jsonl, and run: ds-bot repair-session "/Users/<user>/dsh/sessions/abc.jsonl"'),
+    { status: 503, code: 'session/log_unreadable' },
+  ))
+  assert.equal(non500Corrupt.status, 503)
+  assert.equal(non500Corrupt.body.error.code, 'session/log_unreadable')
+  assert.equal(non500Corrupt.body.error.message, 'Internal server error')
+  assert.ok(!JSON.stringify(non500Corrupt.body).includes('/Users/'))
+  assert.ok(!JSON.stringify(non500Corrupt.body).includes('repair-session'))
 })

@@ -8,7 +8,7 @@ const stubs = {
   'cells.js': 'export const workPhrase = () => ""\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
   'primitives.js': `
-    export const MarkdownText = ({ text }) => ({ type: 'markdown', props: { text, children: [text] } })
+    export const MarkdownText = ({ text, onOpenFile, onRevealFolder }) => ({ type: 'markdown', props: { text, onOpenFile, onRevealFolder, children: [text] } })
     export const writeClipboard = async (value) => { globalThis.__copied.push(value); return true }
     export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
     export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -62,13 +62,15 @@ const stubs = {
 }
 
 const entryCode = `
-  export { parseDelimitedTable, computeCodeWindow, FilePreview, HtmlPreviewFrame, HtmlPreviewNotice } from './ui/src/file-preview.js'
+  export { parseDelimitedTable, computeCodeWindow, FilePreview, HtmlPreviewFrame, HtmlPreviewNotice, resolveRelativePreviewPath, convertImageBlobToPng } from './ui/src/file-preview.js'
+  export { parseFileTarget } from './ui/src/file-references.js'
   export { createLocalLineEditor, createTerminalKeyHandler, estimateTerminalDimensions, parseAnsiSpans, readXtermTheme, WorkspaceTerminal } from './ui/src/workspace-terminal.js'
   export { ChangesReview } from './ui/src/changes-review.js'
   export { RightPanel, WorkspacePaneBody, buildWorkspaceTabs, buildWorkspacePluginMenuItems } from './ui/src/right-panel.js'
   export { createPluginRuntime } from './ui/src/plugin-runtime.js'
   export { createSlotRegistry, RIGHT_PANE_TAB_SLOT } from './ui/src/slots.js'
   export { createTeam } from './ui/src/team.js'
+  export { FolderMenu } from '../ds-bot/src/client/folder-menu.js'
 `
 
 const { outputFiles } = await build({
@@ -163,6 +165,7 @@ const revokedUrls = []
 const windowEvents = []
 const resizeObservers = []
 const winListeners = new Map()
+const docListeners = new Map()
 const docCaptureListeners = new Map()
 const mod = { exports: {} }
 const sandbox = {
@@ -208,13 +211,13 @@ const sandbox = {
   document: {
     body: {},
     addEventListener(type, fn, capture) {
-      if (capture) {
-        if (!docCaptureListeners.has(type)) docCaptureListeners.set(type, new Set())
-        docCaptureListeners.get(type).add(fn)
-      }
+      const target = capture ? docCaptureListeners : docListeners
+      if (!target.has(type)) target.set(type, new Set())
+      target.get(type).add(fn)
     },
     removeEventListener(type, fn, capture) {
-      if (capture) docCaptureListeners.get(type)?.delete(fn)
+      const target = capture ? docCaptureListeners : docListeners
+      target.get(type)?.delete(fn)
     },
     documentElement: { addEventListener() {}, removeEventListener() {} },
   },
@@ -233,6 +236,9 @@ const {
   FilePreview,
   HtmlPreviewFrame,
   HtmlPreviewNotice,
+  resolveRelativePreviewPath,
+  convertImageBlobToPng,
+  parseFileTarget,
   createLocalLineEditor,
   createTerminalKeyHandler,
   estimateTerminalDimensions,
@@ -248,6 +254,7 @@ const {
   createSlotRegistry,
   RIGHT_PANE_TAB_SLOT,
   createTeam,
+  FolderMenu,
 } = mod.exports
 
 const makeHostEl = (tag) => {
@@ -534,7 +541,7 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
           { id: 'b2', name: 'Beta', sessions: ['b2'] },
         ],
         rooms: [{ id: 'r1', name: 'Crew', members: ['b1', 'b2'], sessions: ['r1'] }],
-        agents: [{ id: 'ag1', name: 'DSH Agent', sessions: ['as1', 'as2'] }],
+        agents: [{ id: 'ag1', name: 'DSH Agent', sessions: ['as1', 'as2', 'as3'] }],
         sideChats: { b1: [{ id: 'sc1', entries: [{ question: 'Quick Q' }] }] },
       }
     }
@@ -780,16 +787,20 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
     assert.equal(snap.details, null, 'closing last workspace tab in Classic Agent mode closes the unified panel')
     assert.equal(snap.rightPanel, null)
 
-    // Classic Agent switch when only stale preview is open closes the panel cleanly.
+    // Switching back to a Classic Agent session with saved previews restores its preview tab;
+    // switching to a fresh session when only stale preview is open closes the panel cleanly.
     team.actions.openFile('src/app.js')
     assert.equal(probe.render().props.details, 'as2')
     team.actions.openAgentSession('as1')
+    assert.equal(probe.render().props.details, 'as1')
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), [appPreviewId])
+    team.actions.openAgentSession('as3')
     assert.equal(probe.render().props.details, null)
     assert.equal(probe.render().props.rightPanel, null)
 
     // Surface switch clears panel and rightPanel cleanly.
     team.actions.openFiles()
-    assert.equal(probe.render().props.details, 'as1')
+    assert.equal(probe.render().props.details, 'as3')
     await team.actions.setSurface('bot')
     assert.equal(probe.render().props.details, null)
     assert.equal(probe.render().props.rightPanel, null)
@@ -945,7 +956,7 @@ test('Unified right sidebar coexists across Details, Side chat, Files, Preview, 
       registry: reg,
       visible: true,
     })
-    assert.match(textOf(tree), /console\.log\(1\)/)
+    assert.match(textOf(tree).replace(/\s+/g, ''), /console\.log\(1\)/)
   } finally {
     panelInst.unmount()
   }
@@ -1427,10 +1438,10 @@ test('FileTree watches workspace changes, refreshes without losing expansion/sel
     readmeBtn.props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 160 })
     tree = panel.render()
     const menuItems = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem')
-    assert.deepEqual(menuItems.map(item => textOf(item).trim()), ['Open', 'Show in folder', 'Open in default app', 'Copy path', 'Copy relative path'])
+    assert.deepEqual(menuItems.map(item => textOf(item).trim()), ['Open', 'Mention in chat', 'Show in folder', 'Open in default app', 'Copy path', 'Copy relative path'])
 
     // Show in folder invokes workspace-open reveal WITH expectedRoot.
-    menuItems[1].props.onClick()
+    menuItems.find(item => textOf(item).trim() === 'Show in folder').props.onClick()
     await tick()
     tree = panel.render()
     assert.equal(calls.some(([ep, b]) => ep === 'workspace-open' && b.path === 'README.md' && b.action === 'reveal' && b.expectedRoot === '/repo'), true)
@@ -1439,13 +1450,13 @@ test('FileTree watches workspace changes, refreshes without losing expansion/sel
     // Reopen context menu, Copy path & Copy relative path.
     readmeBtn.props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 160 })
     tree = panel.render()
-    all(tree, n => n.type === 'button' && n.props?.role === 'menuitem')[3].props.onClick()
+    all(tree, n => n.type === 'button' && n.props?.role === 'menuitem').find(item => textOf(item).trim() === 'Copy path').props.onClick()
     await tick()
     assert.equal(sandbox.__copied.at(-1), '/repo/README.md')
 
     readmeBtn.props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 160 })
     tree = panel.render()
-    all(tree, n => n.type === 'button' && n.props?.role === 'menuitem')[4].props.onClick()
+    all(tree, n => n.type === 'button' && n.props?.role === 'menuitem').find(item => textOf(item).trim() === 'Copy relative path').props.onClick()
     await tick()
     assert.equal(sandbox.__copied.at(-1), 'README.md')
 
@@ -1481,7 +1492,7 @@ test('FileTree watches workspace changes, refreshes without losing expansion/sel
     tree = panel.render()
     assert.ok(calls.filter(([ep]) => ep === 'workspace-list').length > listsBeforeHello, 'SSE hello triggers tree catch-up refresh')
     assert.ok(calls.filter(([ep]) => ep === 'workspace-watch').length > watchesBeforeHello, 'unresumed SSE hello renews workspace watch')
-    assert.match(textOf(tree), /Showing first 500 entries/, 'truncated subfolder renders visible truncation notice')
+    assert.match(textOf(tree), /Load more/, 'truncated subfolder renders interactive Load more control')
 
     // Toggling "Show hidden" must NOT tear down or restart the OS watcher!
     const watchesBeforeHidden = calls.filter(([ep]) => ep === 'workspace-watch').length
@@ -2152,18 +2163,30 @@ test('FilePreview virtualizes large code files, toggles word wrap, zooms images 
     imgView.unmount()
   }
 
-  // 3. PDF zoom controls update iframe #zoom fragment.
+  // 3. PDF zoom controls scale smoothly without remounting the iframe (preserves scroll/page) and support Fit-to-Width.
   const pdfView = mount(FilePreview, {
     file: { kind: 'pdf', name: 'doc.pdf', path: 'doc.pdf', size: 128, mime: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64') },
   })
   try {
     pdfView.render()
     let tree = pdfView.render()
+    const initialIframe = all(tree, n => n.type === 'iframe')[0]
+    assert.ok(initialIframe)
+    const initialSrc = String(initialIframe.props.src)
+    const initialKey = initialIframe.key
     const zoomIn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Zoom in')[0]
     zoomIn.props.onClick()
     tree = pdfView.render()
-    const iframe = all(tree, n => n.type === 'iframe')[0]
-    assert.match(String(iframe.props.src), /#zoom=125$/)
+    const zoomedIframe = all(tree, n => n.type === 'iframe')[0]
+    assert.equal(zoomedIframe.key, initialKey, 'PDF iframe key stays stable across zoom changes')
+    assert.equal(String(zoomedIframe.props.src), initialSrc, 'PDF iframe src does not reload on zoom')
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('dsb-pv-pdf-stage') && n.props?.['data-zoom'] === '125').length, 1)
+    const fitBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Reset zoom')[0]
+    assert.ok(fitBtn)
+    fitBtn.props.onClick()
+    tree = pdfView.render()
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('dsb-pv-pdf-stage') && n.props?.['data-zoom'] === 'fit').length, 1)
+    assert.match(textOf(all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Reset zoom')[0]), /Fit to width/)
   } finally {
     pdfView.unmount()
   }
@@ -3743,5 +3766,907 @@ test('FileTree remembers and displays per-directory Open-in-App defaults indepen
   } finally {
     inst.unmount()
     sandbox.window.dsBotApp = prevBridge
+  }
+})
+
+test('FileTree switches between multiple workspace roots, reveals paths in extra folders, and forwards selected root to terminal', async () => {
+  const calls = []
+  const roots = [
+    { path: '/proj-a', name: 'proj-a', primary: true },
+    { path: '/proj-b', name: 'proj-b', primary: false },
+  ]
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'workspace-list') {
+      const targetRoot = body?.root || '/proj-a'
+      if (targetRoot === '/proj-b') {
+        if (body?.path === 'docs') {
+          return {
+            root: '/proj-b',
+            rootName: 'proj-b',
+            roots,
+            path: 'docs',
+            truncated: false,
+            entries: [{ name: 'api.md', path: 'docs/api.md', kind: 'file', size: 20, ext: '.md' }],
+          }
+        }
+        return {
+          root: '/proj-b',
+          rootName: 'proj-b',
+          roots,
+          path: '',
+          truncated: false,
+          entries: [{ name: 'docs', path: 'docs', kind: 'dir', size: 0, ext: '' }],
+        }
+      }
+      return {
+        root: '/proj-a',
+        rootName: 'proj-a',
+        roots,
+        path: '',
+        truncated: false,
+        entries: [{ name: 'index.js', path: 'index.js', kind: 'file', size: 12, ext: '.js' }],
+      }
+    }
+    if (endpoint === 'workspace-watch') return { watchId: `w-${body?.root || 'a'}`, root: body?.root || '/proj-a', recursive: true }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    if (endpoint === 'terminal-list') return []
+    if (endpoint === 'terminal-shells') return { shells: [{ id: '/bin/zsh', name: 'zsh', path: '/bin/zsh', isDefault: true }] }
+    if (endpoint === 'terminal-open') {
+      return { id: 't-extra', cwd: body?.root || '/proj-a', title: 'proj-b', pty: true, exited: false, exitCode: null }
+    }
+    return {}
+  }
+
+  const team = createTeam()
+  const inst = mount(RightPanel, { sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'] }, team })
+  try {
+    inst.render()
+    await tick()
+    let tree = inst.render()
+
+    // Multi-root header button shows primary name + count badge (2).
+    const rootBtn = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-ft-root-btn'))[0]
+    assert.ok(rootBtn, 'multi-root button renders when multiple workspace roots exist')
+    assert.match(textOf(rootBtn), /proj-a/)
+    assert.match(textOf(rootBtn), /2/)
+    assert.match(textOf(tree), /index\.js/)
+
+    // Open root picker menu and switch to extra project `/proj-b`.
+    rootBtn.props.onClick()
+    tree = inst.render()
+    const rootItems = all(tree, n => n.type === 'button' && n.props?.role === 'menuitemradio')
+    assert.equal(rootItems.length, 2, 'root picker lists primary and extra folders')
+    rootItems[1].props.onClick()
+    inst.render()
+    await tick()
+    tree = inst.render()
+    assert.match(textOf(tree), /docs/, 'switching root loads extra folder tree')
+    assert.equal(calls.some(([ep, b]) => ep === 'workspace-list' && b?.root === '/proj-b'), true)
+    assert.equal(calls.some(([ep, b]) => ep === 'workspace-watch' && b?.root === '/proj-b'), true)
+
+    // Switch to Terminal tab: opening a terminal forwards the active extra root `/proj-b`.
+    inst.render({ sessionId: 'b1', panel: { tab: 'terminal', tabs: ['files', 'terminal'], terminalNonce: 1 }, team })
+    await tick()
+    inst.render({ sessionId: 'b1', panel: { tab: 'terminal', tabs: ['files', 'terminal'], terminalNonce: 1 }, team })
+    await tick()
+    assert.equal(calls.some(([ep, b]) => ep === 'terminal-open' && b?.root === '/proj-b'), true, 'new terminal inherits active extra project root')
+
+    // Revealing an absolute path back in `/proj-a` auto-switches back to `/proj-a`.
+    inst.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'], revealDir: '/proj-a', revealNonce: 2 }, team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'], revealDir: '/proj-a', revealNonce: 2 }, team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files', 'terminal'], revealDir: '/proj-a', revealNonce: 2 }, team })
+    assert.match(textOf(tree), /index\.js/, 'revealDir switches root when path belongs to another allowed project')
+
+    // Closing the root picker with Tab must not yank focus back to the trigger button.
+    let triggerFocusCount = 0
+    const rootBtn2 = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-ft-root-btn'))[0]
+    rootBtn2.props.ref.current = {
+      focus() { triggerFocusCount += 1 },
+      contains() { return false },
+      getBoundingClientRect() { return { left: 16, top: 40, bottom: 68, width: 120 } },
+    }
+    rootBtn2.props.onClick()
+    inst.render()
+    await tick()
+    for (const fn of [...(docListeners.get('keydown') ?? [])]) fn({ type: 'keydown', key: 'Tab', preventDefault() {} })
+    inst.render()
+    await tick()
+    assert.equal(triggerFocusCount, 0, 'Tab closes WorkspaceRootMenu without refocusing the trigger')
+  } finally {
+    inst.unmount()
+  }
+
+  // Terminal-only panel (Files tab never mounted) still fetches workspace roots for the terminal folder picker.
+  const termOnly = mount(RightPanel, { sessionId: 'b1', panel: { tab: 'terminal', tabs: ['terminal'], terminalNonce: 1 }, team })
+  try {
+    termOnly.render()
+    await tick()
+    termOnly.render()
+    await tick()
+    let tree = termOnly.render()
+    const optionsBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'New terminal options')[0]
+    assert.ok(optionsBtn, 'terminal options button renders without Files tab')
+    optionsBtn.props.onClick()
+    tree = termOnly.render()
+    const folderItems = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /proj-a|proj-b/.test(textOf(n)))
+    assert.equal(folderItems.length, 2, 'terminal-only panel lists all workspace roots in its folder menu')
+  } finally {
+    termOnly.unmount()
+  }
+
+  // Group chat on a rolled segment (`room.sessionId !== room.id`) refreshes workspace roots
+  // when the group's extraDirs change (for both Files and terminal-only panels).
+  let groupRoster = {
+    rooms: [{ id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: [] }],
+    roomsById: {
+      'room-1': { id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: [] },
+      'room-1-seg2': { id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: [] },
+    },
+    bots: [],
+    byId: {},
+  }
+  const groupTeam = {
+    ...team,
+    useRoster: selector => selector(groupRoster),
+  }
+  const callsBeforeGroup = calls.length
+  const groupTerm = mount(RightPanel, { sessionId: 'room-1-seg2', panel: { tab: 'terminal', tabs: ['terminal'], terminalNonce: 1 }, team: groupTeam })
+  try {
+    groupTerm.render()
+    await tick()
+    const listCount1 = calls.slice(callsBeforeGroup).filter(([ep, b]) => ep === 'workspace-list' && b?.sessionId === 'room-1-seg2').length
+    assert.equal(listCount1, 1, 'terminal-only group panel loads initial roots via rolled sessionId')
+    const updatedRoom = { id: 'room-1', sessionId: 'room-1-seg2', workDir: '/proj-a', extraDirs: ['/proj-b'] }
+    groupRoster = {
+      rooms: [updatedRoom],
+      roomsById: { 'room-1': updatedRoom, 'room-1-seg2': updatedRoom },
+      bots: [],
+      byId: {},
+    }
+    groupTerm.render({ sessionId: 'room-1-seg2', panel: { tab: 'terminal', tabs: ['terminal'], terminalNonce: 1 }, team: groupTeam })
+    await tick()
+    const listCount2 = calls.slice(callsBeforeGroup).filter(([ep, b]) => ep === 'workspace-list' && b?.sessionId === 'room-1-seg2').length
+    assert.equal(listCount2, 2, 'updating group extraDirs on a rolled sessionId refreshes workspace roots')
+  } finally {
+    groupTerm.unmount()
+  }
+})
+
+test('FileTree paginates large folders with Load more and forwards includeHidden to search without disabling gitignore', async () => {
+  const calls = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'workspace-list') {
+      const offset = body?.offset ?? 0
+      if (offset === 0) {
+        return {
+          root: '/big',
+          rootName: 'big',
+          roots: [{ path: '/big', name: 'big', primary: true }],
+          path: '',
+          entries: [
+            { name: 'a.txt', path: 'a.txt', kind: 'file', size: 10 },
+            { name: 'b.txt', path: 'b.txt', kind: 'file', size: 10 },
+          ],
+          offset: 0,
+          total: 4,
+          truncated: true,
+        }
+      }
+      return {
+        root: '/big',
+        rootName: 'big',
+        roots: [{ path: '/big', name: 'big', primary: true }],
+        path: '',
+        entries: [
+          { name: 'c.txt', path: 'c.txt', kind: 'file', size: 10 },
+          { name: 'd.txt', path: 'd.txt', kind: 'file', size: 10 },
+        ],
+        offset,
+        total: 4,
+        truncated: false,
+      }
+    }
+    if (endpoint === 'workspace-search') {
+      return {
+        root: '/big',
+        searchId: null,
+        entries: [{ name: '.env', path: '.env', kind: 'file', size: 20 }],
+        done: true,
+        incomplete: false,
+        incompleteReasons: [],
+      }
+    }
+    if (endpoint === 'workspace-watch') return { watchId: 'w-big', root: '/big', recursive: true, mode: 'recursive' }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    return {}
+  }
+
+  const team = {
+    feed: { on: () => () => {} },
+    actions: {},
+    useRoster: selector => selector({ bots: [], byId: {}, rooms: [], roomsById: {} }),
+  }
+  const view = mount(RightPanel, { sessionId: 's-big', panel: { tab: 'files', tabs: ['files'] }, team })
+  try {
+    view.render()
+    await tick()
+    let tree = view.render()
+    const loadMoreBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-ft-more')[0]
+    assert.ok(loadMoreBtn, 'truncated folder renders interactive Load more button')
+    assert.match(textOf(loadMoreBtn), /Load more \(2 remaining\)/)
+
+    loadMoreBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    const listCalls = calls.filter(([ep]) => ep === 'workspace-list')
+    assert.equal(listCalls.at(-1)[1].offset, 2, 'Load more requests next page starting at current entry count')
+    const fileNames = all(tree, n => n.type === 'button' && n.props?.role === 'treeitem').map(n => textOf(n))
+    assert.equal(fileNames.some(txt => txt.includes('c.txt')), true)
+    assert.equal(fileNames.some(txt => txt.includes('d.txt')), true)
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'dsb-ft-more').length, 0, 'Load more button disappears once all entries are loaded')
+
+    // Toggle Show hidden ON and search: includeHidden is forwarded while keeping gitignore decoupled.
+    const hiddenBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Show hidden'))[0]
+    assert.ok(hiddenBtn)
+    hiddenBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    const searchInput = all(tree, n => n.type === 'input' && n.props?.type === 'search')[0]
+    searchInput.props.onChange({ target: { value: 'env' } })
+    view.render()
+    await new Promise(r => setTimeout(r, 200))
+    await tick()
+    const searchCall = calls.find(([ep, b]) => ep === 'workspace-search' && b?.query === 'env')
+    assert.ok(searchCall, 'search triggered after typing')
+    assert.equal(searchCall[1].includeHidden, true)
+    assert.equal(searchCall[1].respectGitignore, undefined, 'Show hidden keeps gitignore filtering decoupled')
+  } finally {
+    view.unmount()
+  }
+})
+
+test('openFile does not reuse an extra-project preview tab for unqualified relative chat links, and dir reads reveal with full root path', async () => {
+  const calls = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'state') {
+      return {
+        revision: 1,
+        modelsKey: 'm1',
+        mainBotId: 'b1',
+        bots: [{ id: 'b1', name: 'Alpha', workDir: '/proj-a', extraDirs: ['/proj-b'], sessions: ['b1'] }],
+        rooms: [],
+        agents: [],
+        sideChats: {},
+      }
+    }
+    if (endpoint === 'workspace-read') {
+      if (body.path === '/proj-b/docs') {
+        return { kind: 'dir', root: '/proj-b', path: 'docs' }
+      }
+      return { kind: 'markdown', name: 'README.md', path: body.path, root: body.root ?? '/proj-a', size: 12, text: '# Hello' }
+    }
+    if (endpoint === 'workspace-list') {
+      const root = body.root || '/proj-a'
+      return {
+        root,
+        rootName: root === '/proj-b' ? 'proj-b' : 'proj-a',
+        roots: [
+          { path: '/proj-a', name: 'proj-a', primary: true },
+          { path: '/proj-b', name: 'proj-b', primary: false },
+        ],
+        path: body.path ?? '',
+        entries: [],
+        truncated: false,
+      }
+    }
+    if (endpoint === 'workspace-watch') return { watchId: 'w-1', root: body.root || '/proj-a', recursive: true, mode: 'recursive' }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    return {}
+  }
+
+  const team = createTeam()
+  await team.actions.refreshLocale()
+  team.actions.openSession('b1')
+
+  const probe = mount(() => ({
+    type: 'probe',
+    props: team.hooks.useUi(s => ({ rightPanel: s.rightPanel })),
+  }), {})
+  try {
+    // 1. Open an extra-project preview tab, then click an unqualified relative chat link with the same basename.
+    team.actions.openFile({ path: 'README.md', root: '/proj-b', sessionId: 'b1' })
+    const snap1 = probe.render().props.rightPanel
+    const extraTabId = snap1.tab
+    assert.equal(snap1.previews[extraTabId].root, '/proj-b')
+
+    team.actions.openFile({ path: 'README.md', sessionId: 'b1' })
+    const snap2 = probe.render().props.rightPanel
+    const primaryTabId = snap2.tab
+    assert.notEqual(primaryTabId, extraTabId, 'relative chat link opens a separate tab instead of reusing extra-project tab')
+    assert.equal(snap2.previews[primaryTabId].root, null, 'relative chat link keeps root null so host resolves primary project')
+  } finally {
+    probe.unmount()
+  }
+
+  // 2. When workspace-read resolves an extra-project directory, revealFolder receives the rooted path `/proj-b/docs`.
+  const revealed = []
+  const closed = []
+  const dirTeam = {
+    feed: { on: () => () => {} },
+    actions: {
+      revealFolder: (arg) => revealed.push(arg),
+      closeWorkspaceTab: (id) => closed.push(id),
+    },
+    useRoster: selector => selector({ bots: [], byId: {}, rooms: [], roomsById: {} }),
+  }
+  const panelState = {
+    tab: 'preview:dir-1',
+    tabs: ['preview:dir-1'],
+    previews: { 'preview:dir-1': { id: 'preview:dir-1', path: '/proj-b/docs', root: null, sessionId: 'b1' } },
+  }
+  const view = mount(RightPanel, { sessionId: 'b1', panel: panelState, team: dirTeam })
+  try {
+    view.render()
+    await tick()
+    view.render()
+    await tick()
+    assert.deepEqual(plain(revealed), [{ path: '/proj-b/docs', sessionId: 'b1' }], 'dir reveal preserves extra project root')
+    assert.deepEqual(plain(closed), ['preview:dir-1'])
+  } finally {
+    view.unmount()
+  }
+})
+
+test('P0 regression: multi-root FileTree reveal resets truncatedDirs as a Map (never Set) so loading truncated subdirectories never throws TypeError', async () => {
+  const roots = [
+    { path: '/proj-a', name: 'proj-a', primary: true },
+    { path: '/proj-b', name: 'proj-b', primary: false },
+  ]
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-watch') return { watchId: 'w-multi-map', root: body.root || '/proj-a', recursive: true }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    if (endpoint === 'workspace-list') {
+      const root = body.root || '/proj-a'
+      if (root === '/proj-b' && body.path === 'big') {
+        if ((body.offset ?? 0) === 0) {
+          return {
+            root: '/proj-b', rootName: 'proj-b', roots, path: 'big',
+            entries: [{ name: 'a.txt', path: 'big/a.txt', kind: 'file', size: 1, ext: '.txt' }],
+            truncated: true, total: 2,
+          }
+        }
+        return {
+          root: '/proj-b', rootName: 'proj-b', roots, path: 'big',
+          entries: [{ name: 'b.txt', path: 'big/b.txt', kind: 'file', size: 1, ext: '.txt' }],
+          truncated: false, total: 2,
+        }
+      }
+      return {
+        root, rootName: root === '/proj-b' ? 'proj-b' : 'proj-a', roots, path: '',
+        entries: root === '/proj-b'
+          ? [{ name: 'big', path: 'big', kind: 'dir', size: 0, ext: '' }]
+          : [{ name: 'index.js', path: 'index.js', kind: 'file', size: 10, ext: '.js' }],
+        truncated: false,
+      }
+    }
+    return {}
+  }
+
+  const fakeTeam = { feed: { on: () => () => {} }, actions: {}, useRoster: sel => sel({ bots: [], byId: {}, rooms: [], roomsById: {} }) }
+  const panelA = { tab: 'files', tabs: ['files'], revealDir: null, revealNonce: 0 }
+  const view = mount(RightPanel, { sessionId: 'b1', panel: panelA, team: fakeTeam })
+  try {
+    view.render()
+    await tick()
+    view.render()
+    // Switch roots via revealDir into /proj-b/big which is truncated — previously crashed with `next.set is not a function` because setTruncatedDirs(new Set()) was used!
+    view.render({ sessionId: 'b1', panel: { tab: 'files', tabs: ['files'], revealDir: '/proj-b/big', revealNonce: 1 }, team: fakeTeam })
+    await tick()
+    await tick()
+    view.render()
+    await tick()
+    let tree = view.render()
+    const moreBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-ft-more')[0]
+    assert.ok(moreBtn, 'truncated subdir under switched root renders Load more button without crashing')
+    moreBtn.props.onClick()
+    await tick()
+    await tick()
+    tree = view.render()
+    assert.match(textOf(tree), /b\.txt/)
+  } finally {
+    view.unmount()
+  }
+})
+
+test('FilePreview supports Reload, Open in App / Reveal in Folder toolbar & unpreviewable fallbacks, relative Markdown links, chunked Load more, HTML Interactive toggle + Open in browser, PNG canvas fallback, and #L10-L20 range highlighting', async () => {
+  // 1. Relative path resolver handles ./, ../, bare filenames, hashes, and folders.
+  assert.equal(resolveRelativePreviewPath('./setup.md', 'docs/guides'), 'docs/guides/setup.md')
+  assert.equal(resolveRelativePreviewPath('../api/ref.md', 'docs/guides'), 'docs/api/ref.md')
+  assert.equal(resolveRelativePreviewPath('src/app.js', ''), 'src/app.js')
+  assert.equal(resolveRelativePreviewPath('/abs/path.md', 'docs'), '/abs/path.md')
+
+  // 2. parseFileTarget extracts startLine and endLine from path#L10-L20.
+  const rangeMatch = parseFileTarget('src/app.js#L10-L20')
+  assert.equal(rangeMatch.path, 'src/app.js')
+  assert.equal(rangeMatch.line, 10)
+  assert.equal(rangeMatch.endLine, 20)
+
+  // 3. Code preview highlights entire line range #L2-L4, shows persistent Reload + Open/Reveal actions, and chunked Load more banner.
+  let reloadCalls = 0
+  let loadMoreCalls = 0
+  let openDefaultCalls = 0
+  let revealCalls = 0
+  const codeText = ['l1', 'l2', 'l3', 'l4', 'l5'].join('\n')
+  const codeView = mount(FilePreview, {
+    file: { kind: 'code', language: 'javascript', name: 'app.js', path: 'src/app.js', size: 1000, text: codeText, truncated: true, hasMore: true, nextOffset: 500, totalBytes: 1000 },
+    line: 2,
+    endLine: 4,
+    lineNonce: 1,
+    onReload: () => { reloadCalls += 1 },
+    onLoadMore: () => { loadMoreCalls += 1 },
+    onOpenInDefaultApp: () => { openDefaultCalls += 1 },
+    onRevealInFolder: () => { revealCalls += 1 },
+  })
+  try {
+    const tree = codeView.render()
+    const highlighted = all(tree, n => n.type === 'tr' && n.props?.['data-target-line'] === '')
+    assert.equal(highlighted.length, 3, 'lines 2, 3, and 4 must all be highlighted')
+    const reloadBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Reload')[0]
+    assert.ok(reloadBtn, 'persistent Reload button must exist in FilePreview header')
+    reloadBtn.props.onClick()
+    assert.equal(reloadCalls, 1)
+    const revealBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Show in folder')[0]
+    assert.ok(revealBtn)
+    revealBtn.props.onClick()
+    assert.equal(revealCalls, 1)
+    const openBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Open in app')[0]
+    assert.ok(openBtn)
+    openBtn.props.onClick()
+    assert.equal(openDefaultCalls, 1)
+    const loadMoreBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Load more'))[0]
+    assert.ok(loadMoreBtn, 'chunked Load more button must render for truncated text/code files')
+    loadMoreBtn.props.onClick()
+    assert.equal(loadMoreCalls, 1)
+  } finally {
+    codeView.unmount()
+  }
+
+  // 4. Unpreviewable states (binary, too-large, office-unavailable, error) render Open in app & Reveal in folder buttons.
+  for (const stateCase of [
+    { file: { kind: 'binary', name: 'archive.bin', path: 'archive.bin', size: 4096 } },
+    { file: { kind: 'too-large', name: 'huge.zip', path: 'huge.zip', size: 50 * 1024 * 1024 } },
+    { file: { kind: 'office-unavailable', name: 'deck.pptx', path: 'deck.pptx', size: 2048, reason: 'unavailable' } },
+    { file: null, error: 'Read failed', filePath: 'broken.txt' },
+  ]) {
+    let opened = 0
+    let revealed = 0
+    const v = mount(FilePreview, {
+      ...stateCase,
+      onOpenInDefaultApp: () => { opened += 1 },
+      onRevealInFolder: () => { revealed += 1 },
+    })
+    try {
+      const tree = v.render()
+      const openBtns = all(tree, n => n.type === 'button' && textOf(n).includes('Open in app'))
+      const revealBtns = all(tree, n => n.type === 'button' && textOf(n).includes('Show in folder'))
+      assert.ok(openBtns.length >= 1, `unpreviewable ${stateCase.file?.kind ?? 'error'} shows Open in app button`)
+      assert.ok(revealBtns.length >= 1, `unpreviewable ${stateCase.file?.kind ?? 'error'} shows Show in folder button`)
+      openBtns[0].props.onClick()
+      revealBtns[0].props.onClick()
+      assert.equal(opened, 1)
+      assert.equal(revealed, 1)
+    } finally {
+      v.unmount()
+    }
+  }
+
+  // 5. Markdown preview wires onOpenFile and onRevealFolder resolving relative paths against dirname(file.path).
+  const openedMdLinks = []
+  const revealedMdDirs = []
+  const mdView = mount(FilePreview, {
+    file: { kind: 'markdown', name: 'guide.md', path: 'docs/sub/guide.md', size: 64, text: '[Next](./next.md)' },
+    onOpenFile: arg => openedMdLinks.push(arg),
+    onRevealFolder: arg => revealedMdDirs.push(arg),
+  })
+  try {
+    const tree = mdView.render()
+    const mdNode = all(tree, n => n.type === 'markdown')[0]
+    assert.ok(mdNode)
+    mdNode.props.onOpenFile({ path: './next.md', line: 5, endLine: 8 })
+    mdNode.props.onRevealFolder({ path: '../shared' })
+    assert.deepEqual(plain(openedMdLinks), [{ path: 'docs/sub/next.md', line: 5, endLine: 8 }])
+    assert.deepEqual(plain(revealedMdDirs), [{ path: 'docs/shared' }])
+  } finally {
+    mdView.unmount()
+  }
+
+  // 6. HTML preview defaults to strict static sandbox, opts in to allow-scripts via Interactive toggle, and exposes Open in browser.
+  const staticFrame = mount(HtmlPreviewFrame, { html: '<p>Hi</p>', title: 'demo.html', interactive: false })
+  try {
+    const iframe = all(staticFrame.render(), n => n.type === 'iframe')[0]
+    assert.equal(iframe.props.sandbox, '', 'HTML preview defaults to safe empty sandbox')
+  } finally {
+    staticFrame.unmount()
+  }
+  const interactiveFrame = mount(HtmlPreviewFrame, { html: '<p>Hi</p>', title: 'demo.html', interactive: true })
+  try {
+    const iframe = all(interactiveFrame.render(), n => n.type === 'iframe')[0]
+    assert.equal(iframe.props.sandbox, 'allow-scripts', 'Interactive mode enables allow-scripts sandbox')
+  } finally {
+    interactiveFrame.unmount()
+  }
+  let htmlOpened = 0
+  const htmlView = mount(FilePreview, {
+    file: { kind: 'html', name: 'demo.html', path: 'demo.html', size: 64, text: '<html><body><script>console.log(1)</script><p>Hi</p></body></html>' },
+    onOpenInDefaultApp: () => { htmlOpened += 1 },
+  })
+  try {
+    let tree = htmlView.render()
+    const toggleBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Interactive'))[0]
+    assert.ok(toggleBtn)
+    assert.equal(toggleBtn.props['aria-pressed'], false)
+    toggleBtn.props.onClick()
+    tree = htmlView.render()
+    assert.equal(all(tree, n => n.type === 'button' && textOf(n).includes('Interactive'))[0].props['aria-pressed'], true)
+    assert.match(textOf(tree), /Interactive mode enabled/)
+    const openBrowserBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Open in browser'))[0]
+    assert.ok(openBrowserBtn)
+    openBrowserBtn.props.onClick()
+    assert.equal(htmlOpened, 1)
+  } finally {
+    htmlView.unmount()
+  }
+
+  // 7. convertImageBlobToPng returns PNG blobs unchanged and converts non-PNG blobs via offscreen canvas.
+  const pngBlob = { type: 'image/png', size: 10 }
+  assert.equal(await convertImageBlobToPng(pngBlob), pngBlob)
+  const prevCreateEl = sandbox.document.createElement
+  const prevCreateImageBitmap = sandbox.createImageBitmap
+  sandbox.createImageBitmap = async () => ({ width: 4, height: 3, close() {} })
+  sandbox.document.createElement = (tag) => {
+    if (tag === 'canvas') {
+      return {
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage() {} }),
+        toBlob: (cb, mime) => cb({ type: mime, converted: true }),
+      }
+    }
+    return prevCreateEl?.(tag)
+  }
+  try {
+    const converted = await convertImageBlobToPng({ type: 'image/jpeg', size: 20 })
+    assert.equal(converted.type, 'image/png')
+    assert.equal(converted.converted, true)
+  } finally {
+    sandbox.document.createElement = prevCreateEl
+    sandbox.createImageBitmap = prevCreateImageBitmap
+  }
+})
+
+test('Per-session right panel preview tabs persist across Bot switches and reloads, and support Close Others / Close to Right', async () => {
+  storageMap.clear()
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'state') {
+      return {
+        revision: 1,
+        modelsKey: 'm1',
+        mainBotId: 'b1',
+        bots: [
+          { id: 'b1', name: 'Alpha', sessions: ['b1'] },
+          { id: 'b2', name: 'Beta', sessions: ['b2'] },
+        ],
+        rooms: [],
+        agents: [],
+        sideChats: {},
+      }
+    }
+    return {}
+  }
+
+  const team = createTeam()
+  await team.actions.refreshLocale()
+  team.actions.openSession('b1')
+  const probe = mount(() => ({
+    type: 'probe',
+    props: team.hooks.useUi(s => ({ details: s.details, view: s.view, rightPanel: s.rightPanel })),
+  }), {})
+  try {
+    team.actions.openFiles()
+    team.actions.openFile({ path: 'src/a.js', line: 10, endLine: 20 })
+    const tabA = probe.render().props.rightPanel.tab
+    team.actions.openFile('src/b.js')
+    const tabB = probe.render().props.rightPanel.tab
+    team.actions.openFile('src/c.js')
+    const tabC = probe.render().props.rightPanel.tab
+    assert.equal(probe.render().props.rightPanel.previews[tabA].endLine, 20)
+
+    // Switch to b2 -> b1 previews are saved in localStorage and hidden on b2.
+    team.actions.openSession('b2')
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files'])
+
+    // Switch back to b1 -> b1 previews and active tab are restored!
+    team.actions.openSession('b1')
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA, tabB, tabC])
+    assert.equal(probe.render().props.rightPanel.tab, tabC)
+    assert.ok(storageMap.get('dsb.workspace.tabs.v1')?.includes('src/a.js'))
+
+    // Close to Right from tabA removes tabB and tabC, keeping files and tabA.
+    team.actions.closeWorkspaceTabsToRight(tabA)
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), ['files', tabA])
+
+    // Close Others on tabA keeps only tabA.
+    team.actions.closeOtherWorkspaceTabs(tabA)
+    assert.deepEqual(plain(probe.render().props.rightPanel.tabs), [tabA])
+  } finally {
+    probe.unmount()
+  }
+})
+
+test('WorkspaceTerminal scopes tabs by sessionId, renders Restart / Reconnect actions, and sets minimumContrastRatio 4.5', async () => {
+  sandbox.__xterms.length = 0
+  const calls = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'terminal-list') {
+      return [
+        { id: 't-b1', sessionId: 'b1', title: 'b1-shell', cwd: '/repo', cols: 80, rows: 24, pty: true, exited: true, exitCode: 0, start: 1, end: 0, parts: [] },
+        { id: 't-b2', sessionId: 'b2', title: 'b2-shell', cwd: '/other', cols: 80, rows: 24, pty: true, exited: false, start: 1, end: 0, parts: [] },
+      ]
+    }
+    if (endpoint === 'terminal-shells') return { defaultId: '/bin/zsh', shells: [{ id: '/bin/zsh', name: 'zsh', path: '/bin/zsh', isDefault: true }] }
+    if (endpoint === 'terminal-open') return { id: 't-new', sessionId: body.sessionId, title: 'restarted', cwd: body.cwd || '/repo', cols: 80, rows: 24, pty: true, exited: false }
+    return {}
+  }
+
+  let feedHandler = null
+  const feed = { on: (fn) => { feedHandler = fn; return () => {} } }
+  const view = mount(WorkspaceTerminal, { sessionId: 'b1', feed, active: true })
+  try {
+    view.render()
+    await tick()
+    let tree = view.render()
+
+    // Only b1's terminal is visible; b2's terminal is filtered out!
+    const tabTexts = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-term-tab-btn')).map(n => textOf(n).trim())
+    assert.equal(tabTexts.length, 1)
+    assert.match(tabTexts[0], /b1-shell/)
+    assert.equal(calls.some(([ep, b]) => ep === 'terminal-list' && b?.sessionId === 'b1'), true)
+
+    // Exited banner exposes primary "New terminal" restart button.
+    const restartBtn = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-term-restart-btn'))[0]
+    assert.ok(restartBtn, 'exited terminal banner must expose New terminal restart button')
+    restartBtn.props.onClick()
+    await tick()
+    assert.equal(calls.some(([ep, b]) => ep === 'terminal-open' && b?.sessionId === 'b1'), true)
+
+    // Xterm constructor sets minimumContrastRatio: 4.5 for light-theme readability.
+    assert.ok(sandbox.__xterms.length > 0)
+    assert.equal(sandbox.__xterms.at(-1).options.minimumContrastRatio, 4.5)
+
+    // Feed disconnect surfaces Reconnect button.
+    feedHandler?.('disconnect')
+    tree = view.render()
+    const reconnectBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Reconnect'))[0]
+    assert.ok(reconnectBtn, 'disconnected terminal must expose Reconnect button')
+  } finally {
+    view.unmount()
+  }
+})
+
+test('FileTree supports keyboard nav, Collapse all, .gitignore toggle, Mention in chat, HTML5 drag payload, and distinct file-type icons', async () => {
+  const calls = []
+  const mentioned = []
+  const opened = []
+  sandbox.__testCall = async (endpoint, body) => {
+    calls.push([endpoint, body])
+    if (endpoint === 'workspace-watch') return { watchId: 'w-p2', root: '/repo', recursive: true }
+    if (endpoint === 'workspace-unwatch') return { ok: true }
+    if (endpoint === 'workspace-list') {
+      if (body.path === 'src') {
+        return {
+          root: '/repo', rootName: 'repo', path: 'src', truncated: false,
+          entries: [{ name: 'index.ts', path: 'src/index.ts', kind: 'file', size: 10, ext: '.ts' }],
+        }
+      }
+      return {
+        root: '/repo', rootName: 'repo', path: '', truncated: false,
+        entries: [
+          { name: 'src', path: 'src', kind: 'dir', size: 0, ext: '' },
+          { name: 'README.md', path: 'README.md', kind: 'file', size: 20, ext: '.md' },
+          { name: 'logo.png', path: 'logo.png', kind: 'file', size: 30, ext: '.png' },
+        ],
+      }
+    }
+    if (endpoint === 'workspace-search') {
+      return { done: true, entries: [{ name: 'dist.js', path: 'dist/dist.js', kind: 'file', size: 5, ext: '.js' }] }
+    }
+    return {}
+  }
+
+  const fakeTeam = {
+    feed: { on: () => () => {} },
+    actions: {
+      openFile: arg => opened.push(arg),
+      mentionWorkspaceFile: (sid, p) => mentioned.push([sid, p]),
+    },
+    useRoster: sel => sel({ bots: [], byId: {}, rooms: [], roomsById: {} }),
+  }
+  const view = mount(RightPanel, { sessionId: 'b1', panel: { tab: 'files', tabs: ['files'] }, team: fakeTeam })
+  try {
+    view.render()
+    await tick()
+    let tree = view.render()
+
+    // 1. Distinct file-type icons rendered for markdown vs image.
+    assert.ok(all(tree, n => n.props?.['data-file-icon'] === 'markdown').length >= 1)
+    assert.ok(all(tree, n => n.props?.['data-file-icon'] === 'image').length >= 1)
+
+    // 2. HTML5 drag on FileTree row sets application/x-dsb-workspace-file.
+    const readmeRow = all(tree, n => n.type === 'button' && n.props?.['data-tree-path'] === 'README.md')[0]
+    assert.ok(readmeRow)
+    const dragData = {}
+    readmeRow.props.onDragStart({
+      preventDefault() {},
+      dataTransfer: { setData: (k, v) => { dragData[k] = v }, effectAllowed: '' },
+    })
+    assert.equal(JSON.parse(dragData['application/x-dsb-workspace-file']).path, 'README.md')
+
+    // 3. Mention in chat context menu action calls actions.mentionWorkspaceFile.
+    readmeRow.props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 80, clientY: 80 })
+    tree = view.render()
+    const mentionItem = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && textOf(n).includes('Mention in chat'))[0]
+    assert.ok(mentionItem)
+    mentionItem.props.onClick()
+    assert.deepEqual(mentioned, [['b1', 'README.md']])
+
+    // 4. Keyboard navigation: ArrowRight expands `src`, ArrowDown focuses next row, Collapse all collapses expanded dirs.
+    const srcRow = all(tree, n => n.type === 'button' && n.props?.['data-tree-path'] === 'src')[0]
+    assert.equal(typeof srcRow.props.onKeyDown, 'function', 'FileTree row must handle keyboard navigation')
+    let focusedTarget = null
+    const mockItem1 = { focus() { focusedTarget = 'src' } }
+    const mockItem2 = { focus() { focusedTarget = 'src/index.ts' } }
+    const mockTree = { querySelectorAll: () => [mockItem1, mockItem2] }
+    mockItem1.closest = () => mockTree
+    srcRow.props.onKeyDown({ key: 'ArrowRight', preventDefault() {}, currentTarget: mockItem1 })
+    await tick()
+    tree = view.render()
+    assert.match(textOf(tree), /index\.ts/, 'ArrowRight expands collapsed directory')
+    all(tree, n => n.type === 'button' && n.props?.['data-tree-path'] === 'src')[0].props.onKeyDown({
+      key: 'ArrowDown',
+      preventDefault() {},
+      currentTarget: mockItem1,
+    })
+    assert.equal(focusedTarget, 'src/index.ts', 'ArrowDown moves focus to next visible treeitem')
+
+    const collapseBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Collapse all')[0]
+    assert.ok(collapseBtn)
+    collapseBtn.props.onClick()
+    tree = view.render()
+    assert.doesNotMatch(textOf(tree), /index\.ts/, 'Collapse all collapses open directories')
+
+    // 5. .gitignore filter toggle passes respectGitignore: false to workspace-search when toggled off.
+    const gitignoreBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Use .gitignore')[0]
+    assert.ok(gitignoreBtn)
+    gitignoreBtn.props.onClick()
+    tree = view.render()
+    const searchInput = all(tree, n => n.type === 'input' && n.props?.type === 'search')[0]
+    searchInput.props.onChange({ target: { value: 'dist' } })
+    view.render()
+    await new Promise(r => setTimeout(r, 200))
+    await tick()
+    const searchCall = calls.find(([ep, b]) => ep === 'workspace-search' && b?.query === 'dist')
+    assert.ok(searchCall)
+    assert.equal(searchCall[1].respectGitignore, false)
+  } finally {
+    view.unmount()
+  }
+})
+
+test('FolderMenu auto-uses browseView on Web Remote clients (without window.dsBotApp) with Show hidden, New folder, and clickable breadcrumbs', async () => {
+  const prevApp = sandbox.window.dsBotApp
+  delete sandbox.window.dsBotApp
+  const pickCalls = []
+  const listCalls = []
+  const mkdirCalls = []
+  const actions = {
+    folders: async () => ({ team: '/home/user/work', data: '/data', picker: 'native', folders: [] }),
+    folderPick: async () => { pickCalls.push(1); return '/should-not-run' },
+    folderList: async (path, opts) => {
+      listCalls.push([path, opts])
+      const target = path || '/home/user/work'
+      return {
+        path: target,
+        home: '/home/user',
+        crumbs: [
+          { name: '/', path: '/' },
+          { name: 'home', path: '/home' },
+          { name: 'user', path: '/home/user' },
+          { name: 'work', path: '/home/user/work' },
+        ],
+        entries: opts?.includeHidden
+          ? [{ name: '.dot', path: `${target}/.dot`, hidden: true }, { name: 'sub', path: `${target}/sub`, hidden: false }]
+          : [{ name: 'sub', path: `${target}/sub`, hidden: false }],
+        truncated: false,
+      }
+    },
+    folderMkdir: async (parent, name) => {
+      mkdirCalls.push([parent, name])
+      return { path: `${parent}/${name}`, name }
+    },
+  }
+
+  const view = mount(FolderMenu, {
+    value: '/home/user/work',
+    multiple: false,
+    actions,
+    run: p => p,
+    onPick() {},
+  })
+  view.onCommit = (root) => {
+    for (const btn of all(root, n => n.type === 'button' && n.props?.ref?.current)) {
+      if (typeof btn.props.ref.current.getBoundingClientRect !== 'function') {
+        btn.props.ref.current.getBoundingClientRect = () => ({ left: 40, top: 40, right: 240, bottom: 72, width: 200, height: 32 })
+      }
+    }
+  }
+  try {
+    let tree = view.render()
+    const trigger = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-folder-trigger'))[0]
+    assert.ok(trigger)
+    trigger.props.onClick()
+    await tick()
+    view.render()
+    await tick()
+    tree = view.render()
+
+    // Click "Browse folders…" / "Choose a folder…": must open browseView via folderList, NEVER host folderPick!
+    const browseBtn = all(tree, n => n.type === 'button' && /Browse folders|Choose a folder/.test(textOf(n)))[0]
+    assert.ok(browseBtn)
+    browseBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    assert.equal(pickCalls.length, 0, 'Web Remote client must not invoke host native folderPick')
+    assert.equal(listCalls.length, 1)
+
+    // Click Show hidden toggle -> re-lists with includeHidden: true.
+    const hiddenBtn = all(tree, n => n.type === 'button' && /Show hidden|Hide hidden/.test(textOf(n)))[0]
+    assert.ok(hiddenBtn, 'browseView must render Show hidden toggle')
+    hiddenBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    assert.equal(listCalls.at(-1)[1]?.includeHidden, true)
+    assert.match(textOf(tree), /\.dot/)
+
+    // Click New folder -> type name -> submit calls folderMkdir.
+    const newFolderBtn = all(tree, n => n.type === 'button' && /New folder/.test(textOf(n)))[0]
+    assert.ok(newFolderBtn, 'browseView must render New folder button')
+    newFolderBtn.props.onClick()
+    tree = view.render()
+    const input = all(tree, n => n.type === 'input' && n.props?.placeholder === 'New folder name')[0]
+    assert.ok(input)
+    input.props.onChange({ target: { value: 'my-project' } })
+    tree = view.render()
+    const createBtn = all(tree, n => n.type === 'button' && /^Create$/.test(textOf(n).trim()))[0]
+    assert.ok(createBtn)
+    createBtn.props.onClick()
+    await tick()
+    tree = view.render()
+    assert.deepEqual(mkdirCalls, [['/home/user/work', 'my-project']])
+
+    // Clickable breadcrumb navigates up to /home.
+    const homeCrumb = all(tree, n => n.type === 'button' && textOf(n).trim() === 'home')[0]
+    assert.ok(homeCrumb, 'browseView must render clickable breadcrumbs')
+    homeCrumb.props.onClick()
+    await tick()
+    assert.equal(listCalls.at(-1)[0], '/home')
+  } finally {
+    view.unmount()
+    if (prevApp !== undefined) sandbox.window.dsBotApp = prevApp
   }
 })
