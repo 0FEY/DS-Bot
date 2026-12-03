@@ -48,7 +48,6 @@ function* chunksOf(reply) {
 // answer; `noteReplies` are answered in order on purpose 'handoff'.
 async function switchPart(t, { decision = 'switch', noteReplies = [], tokens = 1_000_000, refuseHandoff = false }) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-handoff-purpose-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
   const requests = []
   const wirePurposes = []
   const warnings = []
@@ -57,6 +56,10 @@ async function switchPart(t, { decision = 'switch', noteReplies = [], tokens = 1
   const followed = []
   const queue = [...noteReplies]
   const ctx = fakeContext({ services: { tokenMeter: { measure: () => ({ totalTokens: tokens }) } } })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
   ctx.logger = {
     warn: (template, ...args) => warnings.push(say(template, ...args)),
     info: (template, ...args) => infos.push(say(template, ...args)),
@@ -432,7 +435,6 @@ test('the local agents adapter digests handoff without opening a CLI session and
 
 test('handoff note with live image in history still passes through images.js for text-only models, keeps prefix cache affinity, and meters under compaction', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-handoff-image-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
   const warnings = []
   const followed = []
   const wireNotes = []
@@ -450,6 +452,10 @@ test('handoff note with live image in history still passes through images.js for
     { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Reviewed the diagram; ready for part two.' }] },
   ]
   const ctx = fakeContext({ services: { tokenMeter: { measure: () => ({ totalTokens: 1_000_000 }) } } })
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
   ctx.logger = { warn: (tpl, ...args) => warnings.push(format(tpl, ...args)), info: () => {} }
   ctx.sessions = { flush: async () => {}, messageProjections: [] }
   ctx.workspaceRegistry = { archiveSession: async () => {} }
