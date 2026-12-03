@@ -3272,12 +3272,15 @@ export function install(rt) {
         if (paused.wokenParents?.length > 0) void kickScheduler()
         return { adopted: false, woken: false, paused }
       }
-      const reconciled = coordDb.reconcileDeliveryStatus({
-        workId: work.workId,
-        deliveryStatus: rechecked,
-        autoSettle: true,
-        expectedClaimToken: work.claimToken,
-        expectedDeliveryKey: key,
+      const reconciled = coordDb.transaction(() => {
+        if (!snapshotStillMatches()) return { action: 'stale_snapshot' }
+        return coordDb.reconcileDeliveryStatus({
+          workId: work.workId,
+          deliveryStatus: rechecked,
+          autoSettle: true,
+          expectedClaimToken: work.claimToken,
+          expectedDeliveryKey: key,
+        })
       })
       if (reconciled.action === 'stale_snapshot') {
         return { adopted: false, woken: false, reconciled }

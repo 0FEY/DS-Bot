@@ -1016,6 +1016,53 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(adopted3.woken, false)
     assert.equal(adopted3.reconciled?.action, 'stale_snapshot')
     assert.equal(workerAgent.followups.length, 1, 'old session must never be woken after session rebind')
+
+    // Fourth scenario (R4 P1 #2): parked message already left old inbox, and old session log shows completed,
+    // while work was rebound to a new part session -> recheck must return stale_snapshot and NEVER settle done.
+    const delegated4 = env.rt.createCall({
+      workId: 'w-adopt-recheck-rebound',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Adopt recheck rebound',
+      initialMessage: { text: 'Old part recheck prompt', payload: { role: 'request', text: 'Old part recheck prompt' } },
+    })
+    const claimed4 = env.rt.coordDb.claimReady({ workId: delegated4.childWork.workId })
+    env.rt.coordDb.beginDeliveryAttempt({
+      workId: delegated4.childWork.workId,
+      claimToken: claimed4.claimToken,
+      throughSeq: claimed4.claimedInboxSeq,
+      idempotencyKey: 'dk-adopt-recheck-old',
+      sessionId: 'sess-worker',
+    })
+    const origSnapEvents = workerAgent.session.snapshotEvents
+    workerAgent.session.snapshotEvents = () => [
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Old part recheck prompt' }], source: { idempotencyKey: 'dk-adopt-recheck-old' } } },
+      { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Old part done' }] } } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const workSnap4 = env.rt.coordDb.getWork(delegated4.childWork.workId)
+    const capGate4 = Promise.withResolvers()
+    env.rt.ensureCapabilities = async (sid) => {
+      if (sid === 'sess-worker') await capGate4.promise
+      return origEnsure?.(sid)
+    }
+    try {
+      const adoptPromise4 = env.rt.adoptActiveDelivery(workSnap4, 'sess-worker', { status: 'queued' })
+      await Promise.resolve()
+      env.rt.coordDb.rebindSession(delegated4.childWork.workId, 'sess-worker-part2')
+      capGate4.resolve()
+      const adopted4 = await adoptPromise4
+      assert.equal(adopted4.adopted, false)
+      assert.equal(adopted4.woken, false)
+      assert.equal(adopted4.reconciled?.action, 'stale_snapshot')
+      assert.equal(env.rt.coordDb.getWork(delegated4.childWork.workId).status, 'running')
+      assert.equal(env.rt.coordDb.getWork(delegated4.childWork.workId).sessionId, 'sess-worker-part2')
+    } finally {
+      workerAgent.session.snapshotEvents = origSnapEvents
+    }
   })
 
   it('review R3 P1 #1: page-only fallback passes AbortSignal and refuses to requeue when 20-page history is truncated', async () => {
@@ -1084,6 +1131,23 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(res2.reason, 'delivery_history_truncated')
     assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'running')
     assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), true)
+
+    // Case 3 (R4 P1 #1): startup recovery reconcileDeliveryStatus also fails closed to needs_verification
+    // on truncated page history instead of requeuing with a fresh key and duplicating delivery.
+    const queriedStatus = await env.rt.queryDeliveryStatus('sess-worker', { idempotencyKey: key2 })
+    assert.equal(queriedStatus.status, 'not_found')
+    assert.equal(queriedStatus.truncated, true)
+    const reconciled = env.rt.coordDb.reconcileDeliveryStatus({
+      workId: delegated.childWork.workId,
+      deliveryStatus: queriedStatus,
+      autoSettle: true,
+      expectedClaimToken: env.rt.coordDb.getWork(delegated.childWork.workId).claimToken,
+      expectedDeliveryKey: key2,
+    })
+    assert.equal(reconciled.action, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'needs_verification')
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).pauseReason, 'delivery_history_truncated')
+    assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === delegated.childWork.workId), false)
   })
 
   it('review P1 #4 & P2: cross-session answer_work preserves parent failure notice, and transient EIO reports queued retry instead of throwing', async () => {

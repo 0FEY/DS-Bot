@@ -2492,6 +2492,18 @@ export function openCoordinationDb({
         return { action: 'adopt_live', work: mapWork(stmt.getWork.get(workId)) }
       }
 
+      if (status === 'not_found' && deliveryStatus.truncated === true) {
+        db.prepare('UPDATE works SET active_delivery_key = NULL, active_turn = NULL WHERE work_id = ?').run(workId)
+        const paused = pauseWork(workId, {
+          status: 'needs_verification',
+          reason: 'delivery_history_truncated',
+          detail: {
+            deliveryKey: deliveryStatus.idempotencyKey ?? work.active_delivery_key,
+          },
+        })
+        return { action: 'needs_verification', work: paused.work }
+      }
+
       if (status === 'not_found' || (status === 'aborted' && !consumed)) {
         const nextMetaJson = withRequeuedClaimMeta(work)
         db.prepare(`
