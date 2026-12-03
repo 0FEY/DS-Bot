@@ -282,6 +282,7 @@ export const FR = {
   "Move section up": "Monter la section",
   "Move section down": "Descendre la section",
   "Ungroup section": "Dissocier la section",
+  "Move to section": "Déplacer vers une section",
   "Remove from section": "Retirer de la section",
   "Move to new section…": "Déplacer vers une nouvelle section…",
   "Add to {name}": "Ajouter à {name}",

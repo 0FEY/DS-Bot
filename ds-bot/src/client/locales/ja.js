@@ -282,6 +282,7 @@ export const JA = {
   "Move section up": "セクションを上へ移動",
   "Move section down": "セクションを下へ移動",
   "Ungroup section": "セクションを解除",
+  "Move to section": "セクションへ移動",
   "Remove from section": "セクションから外す",
   "Move to new section…": "新しいセクションへ移動…",
   "Add to {name}": "{name} に追加",

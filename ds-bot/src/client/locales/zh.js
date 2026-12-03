@@ -143,6 +143,7 @@ export const ZH = {
   'Move section up': '上移分组',
   'Move section down': '下移分组',
   'Ungroup section': '解散分组',
+  'Move to section': '移动到分组',
   'Remove from section': '移出分组',
   'Move to new section…': '移至新分组…',
   'Add to {name}': '添加到 {name}',

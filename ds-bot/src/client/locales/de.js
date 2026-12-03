@@ -283,6 +283,7 @@ export const DE = {
   'Move section up': 'Abschnitt nach oben',
   'Move section down': 'Abschnitt nach unten',
   'Ungroup section': 'Abschnitt auflösen',
+  'Move to section': 'In Abschnitt verschieben',
   'Remove from section': 'Aus Abschnitt entfernen',
   'Move to new section…': 'In neuen Abschnitt verschieben…',
   'Add to {name}': 'Zu {name} hinzufügen',

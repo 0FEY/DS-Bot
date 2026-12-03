@@ -9,6 +9,7 @@ import { build } from 'esbuild'
 import { createRuntime } from '../index.js'
 import { orderConversations, reorderIdList } from '../src/shared/conversation-order.js'
 import { fakeContext } from './fake-ctx.js'
+import { makeStatefulReact } from './stateful-react.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const { outputFiles } = await build({
@@ -722,4 +723,160 @@ test('concurrent pin-order/set-flags and section-order/section-delete never reve
   assert.equal(disk.bots.writer.pinOrder, 1)
   assert.equal(disk.bots.editor.sectionId, sec3.id)
   assert.equal(disk.bots.editor.pinOrder, undefined)
+})
+
+test('ContextMenu collapses section moves into a secondary Move to section submenu for Bots, Rooms, and DSH Agents', async () => {
+  const stateful = makeStatefulReact()
+  const h = stateful.React.createElement
+  const docListeners = new Map()
+  const winListeners = new Map()
+  const addL = map => (type, fn) => {
+    if (!map.has(type)) map.set(type, new Set())
+    map.get(type).add(fn)
+  }
+  const remL = map => (type, fn) => map.get(type)?.delete(fn)
+  const subMod = { exports: {} }
+  runInNewContext(outputFiles[0].text, {
+    module: subMod,
+    exports: subMod.exports,
+    require: name => (name === 'react' ? stateful.React : name === 'react-dom' ? { createPortal: node => node } : {}),
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener: addL(winListeners), removeEventListener: remL(winListeners) },
+    document: { activeElement: null, body: {}, documentElement: { hasAttribute: () => false }, addEventListener: addL(docListeners), removeEventListener: remL(docListeners) },
+    setTimeout,
+    clearTimeout,
+  })
+  const { ContextMenu: StatefulMenu } = subMod.exports
+  const pressEscape = () => {
+    const event = { key: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true }, stopPropagation() {} }
+    for (const fn of [...(docListeners.get('keydown') ?? [])]) fn(event)
+    for (const fn of [...(winListeners.get('keydown') ?? [])]) fn(event)
+  }
+
+  const walk = (node, pred, out = []) => {
+    if (Array.isArray(node)) { node.forEach(child => walk(child, pred, out)); return out }
+    if (!node || typeof node !== 'object') return out
+    if (pred(node)) out.push(node)
+    walk(node.children ?? node.props?.children, pred, out)
+    return out
+  }
+  const labelOf = btn => walk(btn, n => n.props?.className === 'bt-menu-label')[0]?.children?.[0]
+
+  const chief = { id: 'chief', name: 'Chief', createdAt: 1 }
+  const writer = { id: 'writer', name: 'Writer', createdAt: 2, sectionId: 'sec-1' }
+  const room = { id: 'r1', name: 'Room', members: ['writer'], createdAt: 3 }
+  const agent = { id: 'agent-1', name: 'DSH Agent', createdAt: 4, sectionId: 'sec-2' }
+  const sections = [
+    { id: 'sec-1', name: '产品设计', color: 'blue' },
+    { id: 'sec-2', name: '研发工程', color: 'green' },
+  ]
+  const roster = {
+    mainBotId: 'chief',
+    mainBotIds: ['chief'],
+    bots: [chief, writer],
+    rooms: [room],
+    sections,
+    byId: { chief, writer },
+    roomsById: { r1: room },
+    agentsById: { 'agent-1': agent },
+    exchangeTurns: {},
+  }
+  const calls = []
+  const actions = {
+    closeMenu: () => calls.push(['close']),
+    setFlags: (id, patch) => calls.push(['flags', id, patch]),
+    saveSection: async payload => { calls.push(['saveSection', payload]); return { id: 'sec-new' } },
+    beginSectionRename: id => calls.push(['renameSection', id]),
+    reportError: err => { throw err },
+  }
+
+  try {
+    // 1) Bot menu with existing sections: main menu only has single "Move to section" trigger
+    const botMenu = { kind: 'bot', id: 'writer', x: 100, y: 120 }
+    let tree = stateful.render(h(StatefulMenu, { menu: botMenu, roster, actions }))
+    let menus = walk(tree, n => n.type === 'div' && n.props?.role === 'menu')
+    assert.equal(menus.length, 1, 'secondary popup stays closed until triggered')
+    const mainLabels = walk(menus[0], n => n.type === 'button').map(labelOf)
+    assert.ok(mainLabels.includes('Move to section'))
+    assert.equal(mainLabels.includes('产品设计'), false, 'sections must not be listed flat in main menu')
+    assert.equal(mainLabels.includes('Remove from section'), false)
+    assert.equal(mainLabels.includes('Move to new section…'), false)
+
+    // Hovering the trigger opens the sibling .bt-menu-sub popup
+    const triggerBtn = walk(menus[0], n => n.type === 'button' && labelOf(n) === 'Move to section')[0]
+    assert.equal(triggerBtn.props['aria-haspopup'], 'menu')
+    assert.equal(triggerBtn.props['aria-expanded'], false)
+    triggerBtn.props.onMouseEnter()
+
+    tree = stateful.render(h(StatefulMenu, { menu: botMenu, roster, actions }))
+    menus = walk(tree, n => n.type === 'div' && n.props?.role === 'menu')
+    assert.equal(menus.length, 2, 'secondary popup renders as sibling role="menu"')
+    const subMenu = menus[1]
+    assert.match(subMenu.props.className, /\bbt-menu\b/)
+    assert.match(subMenu.props.className, /\bbt-menu-sub\b/)
+    const subBtns = walk(subMenu, n => n.type === 'button')
+    assert.deepEqual(subBtns.map(labelOf), ['产品设计', '研发工程', 'Remove from section', 'Move to new section…'])
+    assert.equal(subBtns[0].props['aria-checked'], true)
+    assert.equal(subBtns[1].props['aria-checked'], false)
+
+    // First Escape closes only the submenu; second Escape closes the main menu
+    pressEscape()
+    assert.deepEqual(calls, [], 'first Escape closes only submenu, not main menu')
+    tree = stateful.render(h(StatefulMenu, { menu: botMenu, roster, actions }))
+    assert.equal(walk(tree, n => n.type === 'div' && n.props?.role === 'menu').length, 1)
+    pressEscape()
+    assert.deepEqual(calls, [['close']], 'second Escape closes main menu')
+
+    // Re-open submenu and click target section, Remove from section, and Move to new section…
+    calls.length = 0
+    walk(tree, n => n.type === 'button' && labelOf(n) === 'Move to section')[0].props.onMouseEnter()
+    tree = stateful.render(h(StatefulMenu, { menu: botMenu, roster, actions }))
+    const openSubBtns = walk(walk(tree, n => n.type === 'div' && n.props?.role === 'menu')[1], n => n.type === 'button')
+    openSubBtns[1].props.onClick()
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['close'], ['flags', 'writer', { sectionId: 'sec-2' }]])
+
+    calls.length = 0
+    openSubBtns[2].props.onClick()
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['close'], ['flags', 'writer', { sectionId: null }]])
+
+    calls.length = 0
+    openSubBtns[3].props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+      ['close'],
+      ['saveSection', { items: ['writer'] }],
+      ['renameSection', 'sec-new'],
+    ])
+
+    // 2) Ungrouped Room submenu omits "Remove from section"
+    stateful.unmount()
+    const roomMenu = { kind: 'room', id: 'r1', x: 100, y: 120 }
+    tree = stateful.render(h(StatefulMenu, { menu: roomMenu, roster, actions }))
+    const roomTrigger = walk(tree, n => n.type === 'button' && labelOf(n) === 'Move to section')[0]
+    roomTrigger.props.onClick({ detail: 1 })
+    tree = stateful.render(h(StatefulMenu, { menu: roomMenu, roster, actions }))
+    const roomSubBtns = walk(walk(tree, n => n.type === 'div' && n.props?.role === 'menu')[1], n => n.type === 'button')
+    assert.deepEqual(roomSubBtns.map(labelOf), ['产品设计', '研发工程', 'Move to new section…'])
+
+    // 3) DSH Agent menu also collapses section moves into the secondary popup
+    stateful.unmount()
+    const agentMenu = { kind: 'agent', id: 'agent-1', x: 80, y: 80 }
+    tree = stateful.render(h(StatefulMenu, { menu: agentMenu, roster, actions }))
+    const agentTrigger = walk(tree, n => n.type === 'button' && labelOf(n) === 'Move to section')[0]
+    assert.ok(agentTrigger, 'AgentMenu renders Move to section trigger')
+    agentTrigger.props.onMouseEnter()
+    tree = stateful.render(h(StatefulMenu, { menu: agentMenu, roster, actions }))
+    const agentMenus = walk(tree, n => n.type === 'div' && n.props?.role === 'menu')
+    assert.equal(agentMenus.length, 2)
+    assert.deepEqual(walk(agentMenus[1], n => n.type === 'button').map(labelOf), ['产品设计', '研发工程', 'Remove from section', 'Move to new section…'])
+
+    // 4) Zero sections renders direct 1-click "Move to new section…" in main menu without submenu
+    stateful.unmount()
+    const emptyRoster = { ...roster, sections: [], byId: { chief, writer: { ...writer, sectionId: undefined } } }
+    const emptyTree = stateful.render(h(StatefulMenu, { menu: botMenu, roster: emptyRoster, actions }))
+    const emptyLabels = walk(emptyTree, n => n.type === 'button').map(labelOf)
+    assert.equal(emptyLabels.includes('Move to section'), false)
+    assert.ok(emptyLabels.includes('Move to new section…'))
+  } finally {
+    stateful.unmount()
+  }
 })

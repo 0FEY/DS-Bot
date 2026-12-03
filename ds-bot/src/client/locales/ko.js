@@ -283,6 +283,7 @@ export const KO = {
   'Move section up': '섹션 위로 이동',
   'Move section down': '섹션 아래로 이동',
   'Ungroup section': '섹션 해제',
+  'Move to section': '섹션으로 이동',
   'Remove from section': '섹션에서 제거',
   'Move to new section…': '새 섹션으로 이동…',
   'Add to {name}': '{name}에 추가',
