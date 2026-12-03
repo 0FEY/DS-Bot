@@ -2973,9 +2973,12 @@ export function install(rt) {
   // still work while it is being unloaded.
   const restore = (agent, messages) => {
     for (const message of [...messages].reverse()) {
+      const key = transferKeyOf(message)
       const exchangeId = message.source?.exchangeId
       const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
-      if (pending.some(queued => queued.id === message.id || (exchangeId !== undefined && queued.source?.exchangeId === exchangeId))) continue
+      if (pending.some(queued => (key !== undefined && transferKeyOf(queued) === key)
+        || (message.source?.transferId === undefined && queued.source?.transferId === undefined
+          && exchangeId !== undefined && queued.source?.exchangeId === exchangeId))) continue
       agent.inbox.prepend(inboxTargetOf(message), message)
     }
   }

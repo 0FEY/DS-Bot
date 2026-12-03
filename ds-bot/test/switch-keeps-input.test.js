@@ -404,6 +404,28 @@ test('a partially forwarded batch runs once across a second part switch', async 
   assert.deepEqual(agentOf('b').inbox.nextTurn, [])
 })
 
+test('restoring inputs sharing an exchange keeps distinct transfers in order', async t => {
+  const host = await start()
+  t.after(host.stop)
+  const moved = await host.call('new-part', { botId: 'b', sessionId: 'b', manual: true, clean: true })
+  assert.equal(moved.ok, true)
+  await until(() => host.archived.some(([id]) => id === 'b'))
+  host.agentOf(host.rt.chatOf('b')).followup = () => { throw new Error('target refused input') }
+  const first = said('m1', 'Original request', 'shared-exchange')
+  const second = said('m2', 'Resume note', 'shared-exchange')
+  first.source.transferId = 'request'
+  second.source.transferId = 'resume'
+  await host.preStep('b', [first, second])
+  const parked = host.agentOf('b').inbox.nextTurn
+  assert.deepEqual(parked.map(m => m.id), ['m1', 'm2'])
+  await host.preStep('b', [{ ...first, id: 'retry' }])
+  assert.deepEqual(parked.map(m => m.id), ['m1', 'm2'])
+  const legacy = said('old', 'Legacy input', 'legacy-exchange')
+  await host.preStep('b', [legacy])
+  await host.preStep('b', [{ ...legacy, id: 'old-copy' }])
+  assert.deepEqual(parked.map(m => m.id), ['old', 'm1', 'm2'])
+})
+
 for (const failure of ['successor refusal', 'disk full', 'plugin unload']) {
   test(`late input on an earlier part survives ${failure} and reaches the successor once`, async t => {
     const host = await start()
