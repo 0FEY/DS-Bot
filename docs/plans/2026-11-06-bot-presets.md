@@ -21,8 +21,14 @@ DSH 的 Agent 预设决定一个 Session 有哪些工具、提示段和技能。
 - 这个检查**不缓存**：同一个 id 下的组成可能随时变（用户在 DSH 里改了插件），所以每次建会话、每次判断都重新查一遍，没有 60 秒之类的时间窗。
 - 用户把显式选择清回默认时，Bot 上记一个内部标记 `agentPresetDefault`（只有 `true` 一个值）：它表示「默认是用户自己挑的」，好让换段失败后在下一轮补上。这个标记**不出现在 Bot 的对外记录里**（`api/bot` 的 `state` 不带它），也不是一个能设的字段；它只跟着 `state.json` 存，坏值（不是 `true`）或和显式 id 同时存在的，在载入时丢掉。清空时另存 `agentPresetDefaultPending`，记录当前私聊和群会话的 id：宿主无法给出默认 id 或兼容检查 API 时，这些段仍会换到由 DSH 默认组成的新段；失败后保留待办供重启重试，成功后移除对应 id，避免重复换段。从没设过预设的旧 Bot 没有这些标记，保留它那些段原来的预设。
 - 已存的预设后来被目录拿掉或变 `broken`：Bot 保持原样，现有段继续跑，设置界面把它标成 missing / broken，提示用户另选；DS Bot 不替它换预设。
-- 复制一个 Bot 带上它的 `agentPreset`；原预设已失效时复制失败并报错，而不是让副本换一套组成。
+- 复制一个 Bot 带上它的 `agentPreset`；原预设已失效时复制失败并报错，而不是让副本换一套组成。原 Bot 没有显式选择时，副本也停在默认上，不取「新 Bot 默认预设」。
 - `state.json` 里坏掉的 `agentPreset` 值（非字符串或空白）在载入时丢弃，回到默认，而不是让每个会话都建不起来。
+
+### 新 Bot 默认预设（#2946）
+
+- 用户可以给团队设一个「新 Bot 默认预设」，存进 `state.prefs.defaultBotPreset`（预设 id）。和新 Bot 默认模型（`defaultBotModel`）一样，它只决定**新建** Bot 的起点：建 Bot 时没有指定预设（建 Bot 表单没选、Main Bot 的 `create_bot`、外部 API 建 Bot），新 Bot 就把它存成自己的 `agentPreset`。已有的 Bot 不受影响，显式选择（含 `null`，即明确选默认）仍优先。
+- 只有用户能设：通过 `api/bot` 的 `set-prefs`（`defaultBotPreset: id | null`）。设的时候按显式选择的标准严格检查（在目录里、能启动、与 Bot 兼容），不合格的直接报错，这次修改的其他字段也不保存。Bot 没有改它的工具，也不能借 `create_bot` 指定预设。
+- 已存的新 Bot 默认预设后来失效：建 Bot 不失败，跳过它并记一条警告，新 Bot 停在 DS Bot 的默认上；设定本身保留，预设恢复后照常生效。`state.json` 里空白或非字符串的值在载入时丢弃。
 
 ### 会话一致
 
@@ -47,7 +53,7 @@ DSH 的 Agent 预设决定一个 Session 有哪些工具、提示段和技能。
 ### 界面和通道
 
 - `api/bot` 的 `presets` 操作（只读，另一个 dsh 持有团队时也可答）返回 `{ presets: [{ id, name?, description?, broken? }] }`：这个 profile 的预设目录；坏的、以及与 Bot 不兼容的，留在列表里带原因，让选择器能显示但禁选。
-- `create-bot` / `update-bot` 的 payload 接受 `agentPreset`：字符串 id 或 `null`（清掉显式选择，回到默认）。未提供即不改。`null` 表示用户自己挑了默认，Bot 上因此记下内部标记 `agentPresetDefault`（不对外暴露，见上）。
+- `create-bot` / `update-bot` 的 payload 接受 `agentPreset`：字符串 id 或 `null`（清掉显式选择，回到默认）。未提供即不改；`create-bot` 未提供时取新 Bot 默认预设（见上）。`null` 表示用户自己挑了默认，Bot 上因此记下内部标记 `agentPresetDefault`（不对外暴露，见上）。
 - 建 Bot 表单和 Bot 设置里有一个 Agent preset 选择器：第一项是默认项，后面是目录里每个预设。第一项的名字和提示**跟着目录走**：目录里有可用的 `standard` 时叫「Default (Standard)」，没有时叫「Default (DSH default)」；目录还没读到时第一项只写「Default」，Bot 设置那一行显示「Loading…」，读到之后才定名。选默认项等于清掉显式选择。`broken`（含不兼容）的禁选并显示原因；已选但不在目录里的显示为「Missing preset」，并带着原来的 id，不静默换成别的预设。选择器打开时重新取一次目录。
 - 选择器只在 DSH 模型运行方式下显示；本地 Agent CLI 使用自己的组成。切换到本地 CLI 时保留 Bot 已存的 DSH 预设，但不应用、不校验它，也不因它触发换段；承载 CLI 的 DSH 会话沿用默认组成来提供团队工具。切回模型运行方式后继续使用保存的选择。
 
@@ -67,3 +73,4 @@ DSH 的 Agent 预设决定一个 Session 有哪些工具、提示段和技能。
 ## 变更
 
 - 2026-11-06：初版定稿（#1039）。
+- 2026-12-03：加新 Bot 默认预设（#2946）。
