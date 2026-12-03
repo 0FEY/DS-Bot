@@ -691,7 +691,7 @@ export function install(rt) {
     if (parentRunning && !agent?.cancel) return false
     const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
       .filter(child => child.parentTurn === turn).map(child => child.childId)
-    if (parentRunning) agent.cancel({ kind: 'user' })
+    if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
     if (children.length > 0) await stopSubagents(sessionId, { childIds: children })
     return parentRunning || children.length > 0
   }

@@ -2292,6 +2292,32 @@ test('the user stops a member\'s work in a group, and the group shows it', async
   assert.deepEqual(log.map(line => [line.who, line.kind]), [['Writer', 'stopped']])
 })
 
+test('stopping pinned activity preserves both inbox queues', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.ctx.sessionController.events = async () => ({
+    records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const agent = host.agentOf('gb')
+  const completion = { id: 'prior-job', source: { kind: 'tool-jobs', jobId: 'past-job' } }
+  const message = { id: 'queued-user', source: { kind: 'user' } }
+  agent.inbox.nextStep.push(completion)
+  agent.inbox.nextTurn.push(message)
+  agent.cancel = (reason, options) => {
+    agent.cancelled.push(reason)
+    if (!options?.keepInbox) {
+      agent.inbox.nextStep.length = 0
+      agent.inbox.nextTurn.length = 0
+    }
+  }
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(agent.cancelled, [{ kind: 'user' }])
+  assert.deepEqual(agent.inbox.nextStep, [completion])
+  assert.deepEqual(agent.inbox.nextTurn, [message])
+})
+
 test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {
   const host = await start(t)
   const scope = { roomId: 'r1', botId: 'b' }
