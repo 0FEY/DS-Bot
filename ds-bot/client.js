@@ -85202,9 +85202,9 @@ function SessionQueueDock(props) {
   const queue2 = useSessionQueues((queues) => queues?.[sessionId]) ?? EMPTY_QUEUE;
   const running = useSession((s) => s.running) === true;
   const queueMutable = useSession((s) => s.subagent == null || s.subagent.address?.mode === "continuable");
-  if (privateQueue) return (0, import_react105.createElement)(QueueDock, props);
+  if (privateQueue) return (0, import_react107.createElement)(QueueDock, props);
   if (queue2.length === 0) return null;
-  return (0, import_react105.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions });
+  return (0, import_react107.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions });
 }
 var QUEUE_CSS = `
 .bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
