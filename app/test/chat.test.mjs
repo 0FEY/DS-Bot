@@ -220,7 +220,7 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Mounts a Bot's chat with `prefs` in the roster, types a draft, and returns the
 // send log plus the rendered tree accessor.
-const view = (prefs, ready = true, question, { ui = {}, waitForSend } = {}) => {
+const view = (prefs, ready = true, question, { ui = {}, waitForSend, stageFile = async () => ({ id: 'staged-follow-up' }) } = {}) => {
   const listeners = new Set()
   const sent = []
   const answered = []
@@ -228,7 +228,7 @@ const view = (prefs, ready = true, question, { ui = {}, waitForSend } = {}) => {
   const team = {
     actions: {
       noteSent() {},
-      stageFile: async () => ({ id: 'staged-follow-up' }),
+      stageFile,
       send: async (sessionId, text, options) => { sent.push([sessionId, text]); await waitForSend?.(options) },
       speech: () => undefined,
       openVoice() {},
@@ -345,6 +345,79 @@ test('undoing an attachment addition keeps the unconfirmed send request ID', asy
     unmount()
   }
 })
+
+async function checkStoredSendRetry(withAttachment) {
+  const attempts = []
+  const replies = []
+  let staged = 0
+  const waitForSend = options => {
+    attempts.push(options)
+    return new Promise((resolve, reject) => { replies.push({ resolve, reject }) })
+  }
+  const { tree, pushFrame, unmount } = view({ enterToSend: true }, true, undefined, {
+    waitForSend,
+    stageFile: async () => ({ id: `staged-${++staged}` }),
+  })
+  const pendingCount = () => all(tree(), n => n.props?.className === 'dsb-pending-meta').length
+  try {
+    await tick()
+    pushFrame({ type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false })
+    const file = { name: 'receipt.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
+    const addFile = () => {
+      all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [file], value: '' } })
+    }
+    if (withAttachment) {
+      addFile()
+      await tick()
+    }
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(pendingCount(), 1)
+
+    const { requestId } = attempts[0]
+    const unavailable = () => Object.assign(new Error('Not confirmed'), {
+      code: 'bot/unavailable', details: { requestId, restageAttachments: withAttachment },
+    })
+    pushFrame({ type: 'event', event: { type: 'user/message', seq: 1, time: Date.now(), data: {
+      source: { kind: 'user', rpcId: requestId },
+      content: [
+        { type: 'text', text: 'hi' },
+        ...(withAttachment ? [{ type: 'file', attachment: { attachmentId: 'stored-file', name: file.name, bytes: file.size } }] : []),
+      ],
+    } } })
+    await tick()
+    assert.equal(pendingCount(), 0)
+    replies[0].reject(unavailable())
+    await tick()
+    assert.equal(attempts.length, 2)
+    assert.equal(pendingCount(), 0, 'restaging does not add another bubble')
+    replies[1].reject(unavailable())
+    await tick()
+
+    if (!withAttachment) {
+      addFile()
+      await tick()
+      all(tree(), n => n.props?.className === 'dsb-attach-x')[0].props.onClick()
+    }
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(attempts.length, 3)
+    assert.ok(attempts.every(attempt => attempt.requestId === requestId))
+    if (withAttachment) assert.equal(new Set(attempts.map(attempt => attempt.files[0])).size, 3)
+    else assert.ok(attempts.every(attempt => attempt.files === undefined))
+    assert.equal(pendingCount(), 0, 'manual retry does not reinsert a bubble for an already stored send')
+    replies[2].resolve(true)
+    await tick()
+    assert.equal(pendingCount(), 0, 'a real ack does not leave a second bubble after the stored row')
+    assert.equal(textarea(tree()).props.value, '')
+    assert.equal(all(tree(), n => n.props?.className === 'bt-umsg').length, 1, 'the stored user row remains')
+  } finally {
+    unmount()
+  }
+}
+
+test('a stored attachment send does not regain a pending bubble when retried', () => checkStoredSendRetry(true))
+test('a stored text-only send does not regain a pending bubble after adding and removing a file', () => checkStoredSendRetry(false))
 
 test('acknowledging sent text leaves a follow-up attachment without the sent text', async () => {
   let acknowledge

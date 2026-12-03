@@ -2,6 +2,7 @@ import { createElement as h, memo, useCallback, useEffect, useLayoutEffect, useM
 import { createPortal } from 'react-dom'
 import { chatOfSession } from '../../../ds-bot/src/client/draft-keep.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { lruSet } from '../../../ds-bot/src/client/lru.js'
 import { newSendRequestId, updateSendRequest } from '../../../ds-bot/src/client/send-request.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { TextSelectionAction } from '../../../ds-bot/src/client/text-annotation.js'
@@ -27,6 +28,9 @@ import { consumeActiveWorkspaceDrag, matchesWorkspaceDragDrop, peekActiveWorkspa
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
 const NO_OBJ_HOOK = selector => selector(EMPTY_OBJ)
+const MAX_CONFIRMED_SENDS = 256
+const hasRequestId = id => typeof id === 'string' && id !== ''
+const matchesRequest = (entry, id) => entry.requestId === id || entry.request.requestId === id
 
 export {
   ComposerArea,
@@ -344,6 +348,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const [composerRootEl, setComposerRootEl] = useState(null)
   const scroller = useRef(null)
   const seenQueuedIdsRef = useRef(new Set())
+  const confirmedSendsRef = useRef(new Map())
 
   useEffect(() => {
     sendGen.current += 1
@@ -373,6 +378,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [])
 
   const clearPendingUsers = useCallback((freshUsers, initial) => {
+    for (const { requestId } of freshUsers) {
+      if (hasRequestId(requestId)) lruSet(confirmedSendsRef.current, requestId, true, MAX_CONFIRMED_SENDS)
+    }
     setPending((list) => {
       if (list.length === 0) return list
       const next = list.slice()
@@ -380,10 +388,12 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       for (const item of freshUsers) {
         const itemImages = item.images ?? item.imageRefs?.length ?? 0
         const itemFiles = item.fileCount ?? item.fileRefs?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
-        const at = next.findIndex(entry => entry.text === item.text
-          && entry.imageCount === itemImages
-          && entry.fileCount === itemFiles
-          && (!initial || !Number.isFinite(item.time) || item.time >= entry.time - 2000))
+        const at = hasRequestId(item.requestId)
+          ? next.findIndex(entry => matchesRequest(entry, item.requestId))
+          : next.findIndex(entry => entry.text === item.text
+            && entry.imageCount === itemImages
+            && entry.fileCount === itemFiles
+            && (!initial || !Number.isFinite(item.time) || item.time >= entry.time - 2000))
         if (at >= 0) removed.push(...next.splice(at, 1))
       }
       for (const entry of removed) {
@@ -398,6 +408,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     clearPendingUsers([{
       text,
       time,
+      requestId: summary?.requestId,
       images: summary?.images ?? 0,
       fileCount: summary?.files ?? 0,
     }], initial)
@@ -497,6 +508,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     const imageCount = items.filter(item => item.isImage).length
     const fileCount = items.length - imageCount
     const entry = {
+      request,
       requestId: request.requestId,
       queued: runningRef.current && !isRoomRef.current && sendMode !== 'steer',
       kind: 'user',
@@ -510,9 +522,18 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       revoked: false,
       time: Date.now(),
     }
-    setPending(list => [...list, entry])
+    const confirmed = () => confirmedSendsRef.current.has(request.requestId) || confirmedSendsRef.current.has(entry.requestId)
+    setPending(list => {
+      if (confirmed() || list.some(item => matchesRequest(item, request.requestId))) {
+        entry.removed = true
+        revokeEntryUrls(entry)
+        return list
+      }
+      return [...list, entry]
+    })
     const targetId = composerSessionId
-    const cancelSent = actions.noteSent(targetId, { requestId: entry.requestId, text: entry.text, time: entry.time })
+    const cancelSent = confirmed() ? undefined
+      : actions.noteSent(targetId, { requestId: entry.requestId, text: entry.text, time: entry.time })
     let staged
     const dispatchSend = async (forceReupload) => {
       if (staged === undefined || forceReupload) {
@@ -545,6 +566,10 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       // rollover before React committed a re-render), revoke immediately via `entry.removed`.
       entry.settled = true
       if (entry.removed) revokeEntryUrls(entry)
+      if (confirmed()) {
+        if (typeof cancelSent === 'function') cancelSent()
+        if (sendGen.current === myGen) clearPendingUsers([{ requestId: request.requestId }], false)
+      }
     } catch (error) {
       updateSendRequest(request, error)
       if (typeof cancelSent === 'function') cancelSent()
@@ -554,7 +579,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       }
       throw error
     }
-  }, [composerSessionId, actions])
+  }, [composerSessionId, actions, clearPendingUsers])
 
   const roomId = room?.id
   const botId = bot?.id
@@ -608,7 +633,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
         if (block?.type === 'image') images += 1
         else if (block?.type === 'file') files += 1
       }
-      return { text: queueRowText(blocks), images, fileCount: files }
+      return { text: queueRowText(blocks), images, fileCount: files, requestId: row?.source?.rpcId }
     })
     clearPendingUsers(queuedUsers, false)
   }, [queuedRows, clearPendingUsers])
