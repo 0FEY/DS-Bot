@@ -3,9 +3,11 @@ import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createRuntime } from '../index.js'
+import { readBodyBuffer } from '../src/host/api/routes.js'
 import { fakeContext } from './fake-ctx.js'
 
 const CLI_PATH = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
@@ -255,6 +257,18 @@ test('OpenAI compatibility layer accepts data-URL images, sniffs real MIME, bloc
     const err = await res.json()
     assert.equal(err.error.code, 'api/invalid-attachment')
   }
+
+  // 5b. Unsupported OpenAI content part types return 400 explicitly instead of being silently dropped
+  const unsupportedPart = await fetch(`${view.openaiUrl}/chat/completions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: 'dsbot/bot/b1',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'check' }, { type: 'input_file', file_id: 'file_123' }] }],
+    }),
+  })
+  assert.equal(unsupportedPart.status, 400)
+  assert.equal((await unsupportedPart.json()).error.code, 'api/invalid-attachment')
 
   // 6. OpenAI stream: true with image + group target dsbot/group/r1
   const streamRes = await fetch(`${view.openaiUrl}/chat/completions`, {
@@ -529,6 +543,33 @@ test('MCP supports image attachments on send tools and dsbot_read_file returns n
     arguments: { fileRef: imgFile.fileRef },
   })
   assert.equal(denied.result.isError, true)
+
+  // 6. Bot DM history maps both imageRefs and fileRefs to downloadable fileRefs
+  const origChatPage = h.rt.chatPage
+  h.rt.chatPage = async () => ({
+    items: [{
+      id: '20',
+      kind: 'user',
+      text: 'DM with files',
+      images: 1,
+      imageRefs: [{ attachmentId: 'att_img_1', mime: 'image/png', name: 'dm.png' }],
+      fileRefs: [{ attachmentId: 'att_txt_1', name: 'spec.json', bytes: 11 }],
+    }],
+    cursor: null,
+  })
+  t.after(() => { h.rt.chatPage = origChatPage })
+  const botHist = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    headers: { Authorization: `Bearer ${fullToken}` },
+  }).then(r => r.json())
+  assert.equal(botHist.items[0].files.length, 2)
+  const [dmImg, dmTxt] = botHist.items[0].files
+  const dmTxtMcp = await mcpCall(fullToken, 'tools/call', {
+    name: 'dsbot_read_file',
+    arguments: { fileRef: dmTxt.fileRef },
+  })
+  assert.equal(dmTxtMcp.result.isError, undefined)
+  assert.equal(dmTxtMcp.result.content[0].text, '{"ok":true}')
+  assert.ok(dmImg.fileRef.startsWith('file_'))
 })
 
 test('ds-bot CLI send --attach uploads single, multiple, image-only, and UTF-8 named attachments', async (t) => {
@@ -605,4 +646,126 @@ test('ds-bot CLI send --attach uploads single, multiple, image-only, and UTF-8 n
   assert.equal(missingFile.code, 1)
   const emptyRes = await runCli(['send', '--bot', 'Chief', '--attach', emptyFile])
   assert.equal(emptyRes.code, 1)
+})
+
+test('aggregate in-flight body budget bounds concurrent large requests and releases cleanly', async () => {
+  const s1 = new PassThrough()
+  s1.headers = { 'content-length': '600' }
+  const s2 = new PassThrough()
+  s2.headers = { 'content-length': '500' }
+
+  const p1 = readBodyBuffer(s1, 1_000, { budgetLimit: 1_000 })
+  await assert.rejects(
+    () => readBodyBuffer(s2, 1_000, { budgetLimit: 1_000 }),
+    error => error.status === 429 && error.code === 'api/payload-budget-exceeded',
+  )
+
+  // Chunked stream without content-length also respects remaining budget
+  const chunked = new PassThrough()
+  chunked.headers = {}
+  const pChunked = readBodyBuffer(chunked, 1_000, { budgetLimit: 1_000 })
+  chunked.write(Buffer.alloc(300, 1))
+  chunked.write(Buffer.alloc(200, 2))
+  await assert.rejects(
+    () => pChunked,
+    error => error.status === 429 && error.code === 'api/payload-budget-exceeded',
+  )
+
+  s1.end(Buffer.alloc(600, 3))
+  const buf1 = await p1
+  assert.equal(buf1.length, 600)
+
+  // Budget is fully released after completion
+  const s3 = new PassThrough()
+  s3.headers = { 'content-length': '900' }
+  const p3 = readBodyBuffer(s3, 1_000, { budgetLimit: 1_000 })
+  s3.end(Buffer.alloc(900, 4))
+  assert.equal((await p3).length, 900)
+})
+
+test('pre-dispatch client abort during attachment staging releases Idempotency-Key for retry, and consumed uploads reclaim staging slots', async (t) => {
+  const h = createHarness()
+  t.after(h.stop)
+  await h.rt.load()
+  await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'Retry & Quota',
+    scopes: ['read', 'message'],
+    targetScope: 'all_public',
+  })
+  const view = h.rt.apiView()
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // 1. Stall the first file uploadStream so the client can abort before dispatch
+  const origFileUploads = h.ctx.get('fileUploads')
+  let firstUpload = true
+  let releaseStall
+  const stalledStarted = new Promise(resolve => {
+    const origGet = h.ctx.get
+    h.ctx.get = name => {
+      if (name !== 'fileUploads') return origGet(name)
+      return {
+        uploadStream: async (opts) => {
+          if (firstUpload) {
+            firstUpload = false
+            resolve()
+            await new Promise((res, rej) => {
+              releaseStall = res
+              opts.signal?.addEventListener('abort', () => rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true })
+            })
+          }
+          return origFileUploads.uploadStream(opts)
+        },
+      }
+    }
+  })
+
+  const upl = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream', 'X-Filename': 'big.txt' },
+    body: Buffer.from('attachment payload'),
+  }).then(r => r.json())
+
+  const ac = new AbortController()
+  const abortedReq = fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST',
+    headers: { ...headers, 'Idempotency-Key': 'abort-before-dispatch' },
+    body: JSON.stringify({ text: 'Send doc', attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
+    signal: ac.signal,
+  }).catch(err => err)
+
+  await stalledStarted
+  ac.abort()
+  await abortedReq
+  releaseStall?.()
+  // Let server finish abort cleanup before retrying with the same Idempotency-Key
+  await new Promise(resolve => setTimeout(resolve, 60))
+
+  const beforeRetryPrompts = h.prompted.length
+  const retryRes = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    method: 'POST',
+    headers: { ...headers, 'Idempotency-Key': 'abort-before-dispatch' },
+    body: JSON.stringify({ text: 'Send doc', attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
+  })
+  assert.equal(retryRes.status, 200)
+  const retryRun = await retryRes.json()
+  assert.equal(retryRun.status, 'completed')
+  assert.equal(h.prompted.length, beforeRetryPrompts + 1)
+
+  // 2. Sending 22 sequential uploaded images reclaims consumed upload slots without hitting 429
+  for (let i = 0; i < 22; i += 1) {
+    const up = await fetch(`${view.baseUrl}/v1/uploads`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/png', 'X-Filename': `img-${i}.png` },
+      body: PNG_BYTES,
+    })
+    assert.equal(up.status, 201, `upload ${i} should succeed after prior uploads were consumed`)
+    const { uploadId } = await up.json()
+    const send = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text: `msg ${i}`, attachments: [{ uploadId }], wait: 5 }),
+    })
+    assert.equal(send.status, 200)
+  }
 })

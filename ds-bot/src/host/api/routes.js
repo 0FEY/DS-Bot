@@ -16,6 +16,10 @@ export const UPLOAD_BODY_LIMIT = 32 * 1024 * 1024 // 32 MiB
 // Base64 expands raw bytes by 4/3; allow enough JSON headroom for 32 MiB of
 // decoded attachments plus message metadata while still bounding raw requests.
 export const MULTIMODAL_JSON_BODY_LIMIT = Math.ceil((UPLOAD_BODY_LIMIT * 4) / 3) + JSON_BODY_LIMIT
+// Aggregate in-flight request body memory cap across all concurrent connections
+// so many parallel multimodal requests cannot amplify heap usage unboundedly.
+export const INFLIGHT_BODY_BYTES_LIMIT = 128 * 1024 * 1024 // 128 MiB
+let inFlightBodyBytes = 0
 const UPLOAD_TTL_MS = 30 * 60_000
 const UPLOADS_PER_TOKEN = 20
 const UPLOAD_BYTES_PER_TOKEN = 128 * 1024 * 1024
@@ -435,21 +439,39 @@ export function sendError(res, error, extraHeaders = {}) {
   sendJson(res, status, { error: { code, message, details } }, headers)
 }
 
-export async function readBodyBuffer(req, maxBytes) {
+export async function readBodyBuffer(req, maxBytes, { budgetLimit = INFLIGHT_BODY_BYTES_LIMIT } = {}) {
   const declared = Number(req.headers['content-length'])
   if (Number.isFinite(declared) && declared > maxBytes) {
     throw httpError(413, 'api/payload-too-large', `Request body exceeds limit of ${maxBytes} bytes`)
   }
+  const reserve = Number.isFinite(declared) && declared > 0 ? Math.floor(declared) : 0
+  if (reserve > 0 && inFlightBodyBytes + reserve > budgetLimit) {
+    throw httpError(429, 'api/payload-budget-exceeded', 'Too many large request bodies in flight; retry shortly', { retryAfterMs: 1_000 })
+  }
+  let accounted = reserve
+  inFlightBodyBytes += reserve
   const chunks = []
   let total = 0
-  for await (const chunk of req) {
-    total += chunk.length
-    if (total > maxBytes) {
-      throw httpError(413, 'api/payload-too-large', `Request body exceeds limit of ${maxBytes} bytes`)
+  try {
+    for await (const chunk of req) {
+      total += chunk.length
+      if (total > maxBytes) {
+        throw httpError(413, 'api/payload-too-large', `Request body exceeds limit of ${maxBytes} bytes`)
+      }
+      const extra = Math.max(0, total - accounted)
+      if (extra > 0) {
+        if (inFlightBodyBytes + extra > budgetLimit) {
+          throw httpError(429, 'api/payload-budget-exceeded', 'Too many large request bodies in flight; retry shortly', { retryAfterMs: 1_000 })
+        }
+        inFlightBodyBytes += extra
+        accounted += extra
+      }
+      chunks.push(chunk)
     }
-    chunks.push(chunk)
+    return Buffer.concat(chunks)
+  } finally {
+    inFlightBodyBytes = Math.max(0, inFlightBodyBytes - accounted)
   }
-  return Buffer.concat(chunks)
 }
 
 export async function readJsonBody(req, maxBytes = JSON_BODY_LIMIT) {
@@ -661,7 +683,14 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           }
         }
         resolved.push({
-          id: uploadId, fingerprint: staged.fingerprint ?? uploadId, name: staged.name, mime: detectedMime, load,
+          id: uploadId,
+          fingerprint: staged.fingerprint ?? uploadId,
+          name: staged.name,
+          mime: detectedMime,
+          load,
+          markConsumed: () => {
+            if (uploads.get(uploadId) === staged) staged.consumedAt = Date.now()
+          },
         })
         continue
       }
@@ -934,19 +963,40 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       const cap = Math.max(1, Math.min(200, Number(limit) || 60))
       const items = (page.items ?? []).slice(-cap).map(item => {
         const out = { ...item }
-        if (Array.isArray(item.imageRefs)) {
-          out.files = item.imageRefs.map(ref => ({
-            fileRef: runs.registerFile({
-              kind: 'image',
-              sessionId: item.sessionId ?? rt.chatOf(bot.id),
-              botId: bot.id,
-              attachmentId: ref.attachmentId,
-              name: ref.name ?? 'image',
-              mime: ref.mime ?? 'image/png',
-            }),
-            name: ref.name ?? 'image',
-            mime: ref.mime ?? 'image/png',
-          }))
+        const sessionId = item.sessionId ?? rt.chatOf(bot.id)
+        if (Array.isArray(item.imageRefs) && item.imageRefs.length > 0) {
+          const images = item.imageRefs
+            .filter(ref => typeof ref?.attachmentId === 'string' && ref.attachmentId !== '')
+            .map(ref => ({
+              fileRef: runs.registerFile({
+                kind: 'image',
+                sessionId,
+                botId: bot.id,
+                attachmentId: ref.attachmentId,
+                name: ref.name || 'image',
+                mime: ref.mime || 'image/png',
+              }),
+              name: ref.name || 'image',
+              mime: ref.mime || 'image/png',
+            }))
+          if (images.length > 0) out.files = [...(out.files ?? []), ...images]
+        }
+        if (Array.isArray(item.fileRefs) && item.fileRefs.length > 0) {
+          const attached = item.fileRefs
+            .filter(ref => typeof ref?.attachmentId === 'string' && ref.attachmentId !== '')
+            .map(ref => ({
+              fileRef: runs.registerFile({
+                kind: 'attachment',
+                sessionId,
+                botId: bot.id,
+                attachmentId: ref.attachmentId,
+                name: ref.name || 'file',
+                mime: ref.mime || 'application/octet-stream',
+              }),
+              name: ref.name || 'file',
+              mime: ref.mime || 'application/octet-stream',
+            }))
+          if (attached.length > 0) out.files = [...(out.files ?? []), ...attached]
         }
         return out
       })
@@ -1517,6 +1567,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       let count = 0
       let total = 0
       const now = Date.now()
+      const consumed = []
       for (const [id, entry] of uploads) {
         if (now - entry.createdAt >= UPLOAD_TTL_MS) {
           uploads.delete(id)
@@ -1524,12 +1575,26 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         } else if (entry.tokenId === principal.keyId) {
           count += 1
           total += entry.size
+          if (entry.consumedAt !== undefined) consumed.push(entry)
         }
       }
       for (const entry of pendingUploads.values()) {
         if (entry.tokenId === principal.keyId) {
           count += 1
           total += entry.size
+        }
+      }
+      // Reclaim oldest already-dispatched uploads before enforcing per-token
+      // staging budgets so normal multi-message CLI/REST usage never hits the
+      // 20-upload cap, while unused uploads stay strictly bounded.
+      if ((count >= UPLOADS_PER_TOKEN || total + size > UPLOAD_BYTES_PER_TOKEN) && consumed.length > 0) {
+        consumed.sort((a, b) => a.consumedAt - b.consumedAt)
+        for (const entry of consumed) {
+          if (count < UPLOADS_PER_TOKEN && total + size <= UPLOAD_BYTES_PER_TOKEN) break
+          uploads.delete(entry.id)
+          void rm(entry.path, { force: true }).catch(() => {})
+          count -= 1
+          total -= entry.size
         }
       }
       if (count >= UPLOADS_PER_TOKEN) throw httpError(429, 'api/upload-limit', 'A token may stage at most 20 live uploads', { retryAfterMs: UPLOAD_TTL_MS })

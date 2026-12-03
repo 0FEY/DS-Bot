@@ -38,6 +38,8 @@ function extractLastUserInput(messages) {
             url: rawUrl,
             ...(typeof part.name === 'string' && part.name.trim() !== '' ? { name: part.name } : {}),
           })
+        } else {
+          throw httpError(400, 'api/invalid-attachment', `Unsupported content part type "${String(part.type ?? '')}"; supported types are text and image_url`)
         }
       }
       return { text: texts.join('\n').trim(), attachments }

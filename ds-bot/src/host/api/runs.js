@@ -1579,7 +1579,7 @@ export function createRunCoordinator(rt, auth) {
         files.push({ id: attachment.id, name: attachment.name, load: attachment.load, contentIndex: content.length + files.length })
       }
     }
-    return rt.sendUser({
+    const result = await rt.sendUser({
       sessionId: record.target.id,
       content,
       requestId: record.requestId,
@@ -1590,6 +1590,20 @@ export function createRunCoordinator(rt, auth) {
       fileReceipts: files.length > 0 ? (tracker.fileReceipts ??= new Map()) : undefined,
       beforePrompt: record.target.kind === 'bot' ? () => { tracker.dispatched = true } : undefined,
     })
+    if (result?.deferred !== true) {
+      for (const attachment of attachments) attachment.markConsumed?.()
+    }
+    return result
+  }
+
+  function releasePreDispatchIdempotency(record, idemKey) {
+    if (idemKey === undefined) return
+    const db = writableDb()
+    if (db) {
+      try { db.clearApiIdempotencyKey?.(workIdOf(record.runId)) } catch { /* best-effort */ }
+    } else if (memIdem.get(idemKey)?.runId === record.runId) {
+      memIdem.delete(idemKey)
+    }
   }
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
@@ -1707,6 +1721,9 @@ export function createRunCoordinator(rt, auth) {
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
       if (record.status === 'stopped' && !tracker.dispatched) return { run: toPublicView(record), replayed: false }
       finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
+      if (!tracker.dispatched && error?.code === 'api/client-closed') {
+        releasePreDispatchIdempotency(record, idemRecord.key)
+      }
       throw error
     }
   }
@@ -1825,6 +1842,9 @@ export function createRunCoordinator(rt, auth) {
       } catch (error) {
         if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
         finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
+        if (!tracker.dispatched && error?.code === 'api/client-closed') {
+          releasePreDispatchIdempotency(record, idemRecord.key)
+        }
       } finally {
         launching = false
       }
