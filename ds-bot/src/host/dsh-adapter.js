@@ -2403,12 +2403,21 @@ export function install(rt) {
         // only guard weakly-inferred works.
         const verified = typeof event.verifiedWorkId === 'string' && event.verifiedWorkId === infoWorkId
         const rejectedLiveClaim = initialActive !== undefined && dbWork !== undefined && initialActive.workId === dbWork.workId
+        const hasClaimEvidenceOnInfo = (typeof event.info?.coordClaimToken === 'string' && event.info.coordClaimToken !== '')
+          || (typeof event.info?.coordDeliveryKey === 'string' && event.info.coordDeliveryKey !== '')
+        const infoMatchesDbWork = dbWork !== undefined
+          && infoMatchesClaim(event.info, { workId: dbWork.workId, claimToken: dbWork.claimToken, deliveryKey: dbWork.activeDeliveryKey })
+          && (!hasClaimEvidenceOnInfo || (
+            dbWork.status === 'running'
+            && (typeof event.info?.coordClaimToken !== 'string' || event.info.coordClaimToken === '' || dbWork.claimToken === event.info.coordClaimToken)
+            && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || dbWork.activeDeliveryKey === event.info.coordDeliveryKey)
+          ))
         if (dbWork
           && !rejectedLiveClaim
           && (verified || (dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work' && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')))
           && !['done', 'failed', 'stopped'].includes(dbWork.status)
           && (exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey, turnEvidence)
-            || infoMatchesClaim(event.info, { workId: dbWork.workId, claimToken: dbWork.claimToken, deliveryKey: dbWork.activeDeliveryKey }))) {
+            || infoMatchesDbWork)) {
           // Turn carrying the work's input completed after a restart/reload before
           // `activeClaims` was hydrated. `info` naming this exact work is proof on its own:
           // it is the message that opened the turn, and the work may have been requeued in

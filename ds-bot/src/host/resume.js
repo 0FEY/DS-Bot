@@ -839,6 +839,16 @@ export function install(rt) {
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         const reconciled = coordDb.transaction(() => {
+          // Re-verify inside the write transaction that the work still holds the exact
+          // claimToken + activeDeliveryKey snapshot we queried before `await queryDeliveryStatus`.
+          // Otherwise a slow D2 query for an earlier completed turn could overwrite and
+          // prematurely settle a newer running claim/turn on the same work.
+          const current = coordDb.getWork(work.workId)
+          if (!current || current.status !== 'running'
+            || current.claimToken !== work.claimToken
+            || current.activeDeliveryKey !== work.activeDeliveryKey) {
+            return { action: 'stale_snapshot', work: current ?? work }
+          }
           let reconcileResultMeta
           if (work.kind !== 'foreground' && (deliveryStatus?.status === 'completed' || deliveryStatus?.status === 'failed')) {
             const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
@@ -872,6 +882,8 @@ export function install(rt) {
             workId: work.workId,
             deliveryStatus,
             autoSettle: true,
+            expectedClaimToken: work.claimToken,
+            expectedDeliveryKey: work.activeDeliveryKey,
             ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
           })
           // A direct task turn can have consumed its entire inbox before shutdown.
@@ -911,6 +923,7 @@ export function install(rt) {
         // requeue would be a contentless ghost turn, so it is dropped silently instead; a
         // genuinely completed shell still settles through `autoSettle` above with its
         // recovered D2 reply text.
+        if (reconciled.action === 'stale_snapshot') continue
         const hadDeliveryEvidence = deliveryStatus?.consumed === true
           || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
           || Number.isInteger(work.activeTurn)

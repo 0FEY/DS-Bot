@@ -2315,6 +2315,8 @@ export function openCoordinationDb({
     deliveryStatus,
     autoSettle = false,
     resultMeta,
+    expectedClaimToken,
+    expectedDeliveryKey,
   }) {
     nonEmptyString(workId, 'workId')
     if (!deliveryStatus || typeof deliveryStatus !== 'object') {
@@ -2325,6 +2327,12 @@ export function openCoordinationDb({
       if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
       if (TERMINAL_WORK_STATUSES.has(work.status)) {
         return { action: 'already_terminal', work: mapWork(work) }
+      }
+      if (expectedClaimToken !== undefined && work.claim_token !== expectedClaimToken) {
+        return { action: 'stale_snapshot', work: mapWork(work) }
+      }
+      if (expectedDeliveryKey !== undefined && work.active_delivery_key !== expectedDeliveryKey) {
+        return { action: 'stale_snapshot', work: mapWork(work) }
       }
       const ts = now()
       if (work.status === 'paused' || work.status === 'needs_verification') {

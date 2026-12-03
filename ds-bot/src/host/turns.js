@@ -227,12 +227,19 @@ export const promisesWork = text => typeof text === 'string' && text.trim().leng
 export function install(rt) {
   const { ctx, state } = rt
 
+  const hasCoordClaimOnInfo = (info) => (
+    typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
+    && typeof info?.coordClaimToken === 'string' && info.coordClaimToken !== ''
+    && typeof info?.coordDeliveryKey === 'string' && info.coordDeliveryKey !== ''
+  )
+
   // The retry goes where the turn's trigger came from: a group round's waiter or a
   // Bot's request keeps its exchange; anything else is a nudge in the Bot's own chat.
   const retryTurn = (id, info, note, text, { retryDeliveryKey } = {}) => {
     const keeps = info !== undefined && (info.role === 'room' || info.role === 'reply' || expectsReply(info))
     const hasCoordWork = typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
-    const nextCoordKey = hasCoordWork && typeof retryDeliveryKey === 'string' && retryDeliveryKey !== ''
+    const hasCoordClaim = hasCoordClaimOnInfo(info)
+    const nextCoordKey = hasCoordClaim && typeof retryDeliveryKey === 'string' && retryDeliveryKey !== ''
       ? retryDeliveryKey
       : undefined
     return rt.deliver({
@@ -2148,7 +2155,7 @@ export function install(rt) {
         const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''
         entry.retrying = retry
         if (retry) {
-          const retryDeliveryKey = typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
+          const retryDeliveryKey = hasCoordClaimOnInfo(info)
             ? `coord-retry:${info.coordWorkId}:${randomUUID()}`
             : undefined
           const onRetryFailed = (label, error) => {

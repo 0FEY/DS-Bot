@@ -2903,4 +2903,137 @@ describe('PR #2951 concurrency review regressions', () => {
     host.emit(sessionId, 'turn/end', { turn: 3, reason: { kind: 'completed' } })
     await waitUntil(() => host.rt.coordDb.getWork(work.workId).status === 'done', 2_000)
   })
+
+  it('adoptLiveWork ignores a stale delayed queryDeliveryStatus once a newer claim/deliveryKey owns the work', async () => {
+    const host = await bootTurnsRetryHost('adopt-stale-query-snapshot')
+    const sessionId = 'sess-worker'
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-adopt-stale-snapshot',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId,
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'turn 1', wake: true })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const gen1 = host.rt.coordDb.getWork(work.workId)
+    assert.equal(gen1.status, 'running')
+
+    // Hold `queryDeliveryStatus` for gen1 while the work transitions to a brand-new running claim (gen2).
+    const queryHold = Promise.withResolvers()
+    let queryStarted = false
+    const origQuery = host.rt.queryDeliveryStatus
+    const origHasActive = host.rt.hasActiveWorkClaim
+    host.rt.hasActiveWorkClaim = () => false
+    host.rt.queryDeliveryStatus = async () => {
+      queryStarted = true
+      await queryHold.promise
+      return { status: 'completed', turn: 1, consumed: true, assistantText: 'gen1 done' }
+    }
+    try {
+      const adoptPromise = host.rt.adoptLiveWork()
+      await waitUntil(() => queryStarted, 2_000)
+
+      // Advance the work to a brand-new running claim generation while the old query is in flight.
+      host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+      host.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+      host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'turn 2', wake: true })
+      const gen2Claim = host.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: work.workId })
+      assert.ok(gen2Claim?.claimToken, 'gen2 must acquire a new claimToken')
+      const gen2Attempt = host.rt.coordDb.beginDeliveryAttempt({
+        workId: work.workId,
+        claimToken: gen2Claim.claimToken,
+        throughSeq: gen2Claim.claimedInboxSeq,
+        sessionId,
+      })
+      assert.notEqual(gen2Claim.claimToken, gen1.claimToken)
+      assert.notEqual(gen2Attempt.deliveryKey, gen1.activeDeliveryKey)
+
+      queryHold.resolve()
+      await adoptPromise
+
+      const afterAdopt = host.rt.coordDb.getWork(work.workId)
+      assert.equal(afterAdopt.status, 'running', 'delayed D2 completed result for gen1 must never settle gen2 as done')
+      assert.equal(afterAdopt.claimToken, gen2Claim.claimToken)
+      assert.equal(afterAdopt.activeDeliveryKey, gen2Attempt.deliveryKey)
+    } finally {
+      queryHold.resolve()
+      host.rt.queryDeliveryStatus = origQuery
+      host.rt.hasActiveWorkClaim = origHasActive
+    }
+  })
+
+  it('a delayed stale retry never settles a paused-and-resumed queued work when activeClaims is empty', async () => {
+    const host = await bootTurnsRetryHost('stale-retry-queued-no-active-claim')
+    const sessionId = 'sess-worker'
+    const { work, retry: staleRetry } = await startRetryableWork(host, 'w-stale-retry-queued')
+
+    // Pause and resume without claiming yet: SQLite is `queued` with claimToken = null, activeDeliveryKey = null.
+    // Also clear any in-memory active claim on the session (e.g. fresh adapter after restart).
+    host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    host.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+    host.rt.pruneStaleActiveClaim?.(sessionId)
+    // Ensure in-memory activeClaim is absent by triggering an unrelated empty turn end or direct check.
+    const queuedRow = host.rt.coordDb.getWork(work.workId)
+    assert.equal(queuedRow.status, 'queued')
+    assert.equal(queuedRow.claimToken, null)
+    assert.equal(queuedRow.activeDeliveryKey, null)
+
+    // Delayed stale retry from the old claimToken arrives and completes with no live claim in memory.
+    host.run(sessionId, 2, staleRetry)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Stale retry finished' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+    assert.equal(
+      host.rt.coordDb.getWork(work.workId).status,
+      'queued',
+      'stale retry carrying an old claimToken must never synchronously settle a queued resumed work',
+    )
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+
+    const after = host.rt.coordDb.getWork(work.workId)
+    assert.notEqual(after.status, 'done', 'stale retry must never settle the resumed work as done')
+    assert.notEqual(after.claimToken, staleRetry.source.coordClaimToken, 'if scheduler re-claims it, it must use a new claimToken')
+  })
+
+  it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
+    const host = await bootTurnsRetryHost('group-ask-back-unclaimed-retry')
+    const sessionId = 'sess-worker'
+    const agent = host.agentOf(sessionId)
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-group-ask-back-queued',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId,
+    }).work
+
+    // Group direct clarification carries coordWorkId without a scheduler claim (no coordClaimToken/coordDeliveryKey).
+    const directGroupAsk = {
+      content: [{ type: 'text', text: 'Quick clarification in group' }],
+      source: {
+        kind: SOURCE_KIND,
+        form: 'relay',
+        role: 'ask_back',
+        exchangeId: 'ex-group-clarify-1',
+        idempotencyKey: 'ex-group-clarify-1',
+        senderSessionId: 'sess-main',
+        coordWorkId: work.workId,
+      },
+    }
+    host.run(sessionId, 1, directGroupAsk)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    await waitUntil(() => agent.calls.length === 1, 2_000)
+    const retryMsg = agent.calls[0]
+    assert.equal(retryMsg.source.retried, true)
+    assert.equal(retryMsg.source.coordWorkId, work.workId)
+    assert.equal(retryMsg.source.coordClaimToken, undefined)
+    assert.equal(host.rt.coordDb.getWork(work.workId).status, 'queued')
+  })
 })
