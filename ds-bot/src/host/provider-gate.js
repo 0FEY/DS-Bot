@@ -10,7 +10,7 @@
 import { SOURCE_KIND } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { isOverloadFailure, normalizeFailureCode } from './overload.js'
-import { serviceOf } from './services.js'
+import { rootOf, serviceOf, unwrapService } from './services.js'
 
 const DEFAULT_RECOVERY_WINDOW_MS = 60_000
 const CONGESTION_CODES = new Set(['TIMEOUT', 'RATE_LIMIT', 'SERVER', 'TRANSPORT'])
@@ -19,9 +19,15 @@ const CONGESTION_CODES = new Set(['TIMEOUT', 'RATE_LIMIT', 'SERVER', 'TRANSPORT'
 const GATE_STORES_KEY = Symbol.for('ds-bot:provider-gate-stores')
 const gateStores = () => (globalThis[GATE_STORES_KEY] ??= new WeakMap())
 
+// Prefer the application root context so all plugin fibers share one gate store.
+// Under Cordis strict inject (DSH 0.2.3+) reading `ctx.root` throws, so fall back
+// to the unwrapped `llm` service object (Cordis wraps each read in a fresh proxy,
+// so unwrapping preserves identity across in-place plugin reloads). The final
+// `ctx` fallback is only for synthetic test stubs with no `llm` service.
 function storeKeyOf(ctx) {
-  if (ctx?.root !== undefined && typeof ctx.root === 'object' && ctx.root !== null) return ctx.root
-  const llm = serviceOf(ctx, 'llm')
+  const root = rootOf(ctx)
+  if (root !== undefined) return root
+  const llm = unwrapService(serviceOf(ctx, 'llm'))
   if (llm !== undefined && typeof llm === 'object' && llm !== null) return llm
   return typeof ctx === 'object' && ctx !== null ? ctx : undefined
 }

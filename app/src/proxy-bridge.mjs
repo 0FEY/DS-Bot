@@ -42,6 +42,20 @@ const tlsServername = (host) => {
   return bare && isIP(bare) === 0 ? bare : undefined
 }
 
+// Options for tls.connect() wrapping an already-connected socket that tunnels to `host`.
+// `host` must always be passed: when a custom createConnection hands https.request a
+// pre-established socket, Node performs certificate chain and hostname verification inside
+// tls.connect() itself (never in the http layer), and verification matches against
+// servername ?? host. Without `host`, an IP-literal target (which carries no servername,
+// per RFC 6066) verifies against `undefined` and always fails with
+// ERR_TLS_CERT_ALTNAME_INVALID. `servername` is added only for real hostnames so IP targets
+// neither send a forbidden IP SNI nor trip DEP0123.
+const tlsTargetOptions = (socket, host) => {
+  const bare = stripBrackets(host)
+  const servername = tlsServername(bare)
+  return { socket, host: bare, ...(servername ? { servername } : {}) }
+}
+
 function safeEqual(a, b) {
   const left = Buffer.from(String(a ?? ''))
   const right = Buffer.from(String(b ?? ''))
@@ -57,42 +71,52 @@ function parseConnectAuthority(raw) {
   return parseAuthority(raw)
 }
 
-function readExact(socket, count, buffered, timeoutMs) {
+// Handshake bytes are read in paused mode ('readable' + read(n)), never in flowing mode, and
+// only the exact handshake bytes are consumed. Bytes that already belong to the tunneled
+// protocol (e.g. an early HTTP response or TLS records coalesced into the same TCP segment as
+// the proxy reply) therefore stay inside the socket's internal buffer, where Node's HTTP parser
+// and TLS layer pick them up natively once the socket is handed over. Never use 'data' listeners
+// plus socket.unshift() here: on a socket that has entered flowing mode, unshifted bytes are
+// reordered past or silently dropped by Node's HTTP parser (llhttp consumes the internal buffer,
+// not the streams2 unshift queue), corrupting or hanging the forwarded response.
+function readExact(socket, count, timeoutMs) {
   return new Promise((resolve, reject) => {
-    let chunks = buffered.length > 0 ? [buffered] : []
-    let total = buffered.length
-    if (total >= count) {
-      const merged = Buffer.concat(chunks)
-      resolve({ data: merged.subarray(0, count), rest: merged.subarray(count) })
-      return
-    }
+    let buffered = Buffer.alloc(0)
     const timer = setTimeout(() => {
       cleanup()
       reject(new Error('Proxy handshake timed out'))
     }, timeoutMs)
-    const onData = (chunk) => {
-      chunks.push(chunk)
-      total += chunk.length
-      if (total >= count) {
+    const drain = () => {
+      let chunk
+      while (buffered.length < count && (chunk = socket.read(count - buffered.length)) !== null) {
+        buffered = Buffer.concat([buffered, chunk])
+      }
+      if (buffered.length >= count) {
         cleanup()
-        const merged = Buffer.concat(chunks)
-        resolve({ data: merged.subarray(0, count), rest: merged.subarray(count) })
+        resolve(buffered)
       }
     }
     const onError = (error) => { cleanup(); reject(error) }
     const onClose = () => { cleanup(); reject(new Error('Proxy connection closed during handshake')) }
+    const onEnd = () => { cleanup(); reject(new Error('Proxy connection closed during handshake')) }
     function cleanup() {
       clearTimeout(timer)
-      socket.off('data', onData)
+      socket.off('readable', drain)
       socket.off('error', onError)
       socket.off('close', onClose)
+      socket.off('end', onEnd)
     }
-    socket.on('data', onData)
+    socket.on('readable', drain)
     socket.on('error', onError)
     socket.on('close', onClose)
+    socket.on('end', onEnd)
+    drain()
   })
 }
 
+// Reads one byte at a time in paused mode so consumption stops exactly at the end of the
+// CRLFCRLF terminator and not a single byte of the tunneled protocol is pulled out of the
+// socket's internal buffer (see readExact for why that matters).
 function readHeaderBlock(socket, timeoutMs) {
   return new Promise((resolve, reject) => {
     let buf = Buffer.alloc(0)
@@ -100,30 +124,40 @@ function readHeaderBlock(socket, timeoutMs) {
       cleanup()
       reject(new Error('Upstream proxy CONNECT timed out'))
     }, timeoutMs)
-    const onData = (chunk) => {
-      buf = Buffer.concat([buf, chunk])
-      const end = buf.indexOf('\r\n\r\n')
-      if (end !== -1) {
-        cleanup()
-        resolve({ headerText: buf.subarray(0, end).toString('latin1'), rest: buf.subarray(end + 4) })
-        return
-      }
-      if (buf.length > MAX_UPSTREAM_HEADER_BYTES) {
-        cleanup()
-        reject(new Error('Upstream proxy response headers too large'))
+    const drain = () => {
+      let chunk
+      while ((chunk = socket.read(1)) !== null) {
+        buf = Buffer.concat([buf, chunk])
+        const len = buf.length
+        if (len >= 4
+          && buf[len - 4] === 0x0d && buf[len - 3] === 0x0a
+          && buf[len - 2] === 0x0d && buf[len - 1] === 0x0a) {
+          cleanup()
+          resolve({ headerText: buf.subarray(0, len - 4).toString('latin1') })
+          return
+        }
+        if (len > MAX_UPSTREAM_HEADER_BYTES) {
+          cleanup()
+          reject(new Error('Upstream proxy response headers too large'))
+          return
+        }
       }
     }
     const onError = (error) => { cleanup(); reject(error) }
     const onClose = () => { cleanup(); reject(new Error('Upstream proxy closed before CONNECT completed')) }
+    const onEnd = () => { cleanup(); reject(new Error('Upstream proxy closed before CONNECT completed')) }
     function cleanup() {
       clearTimeout(timer)
-      socket.off('data', onData)
+      socket.off('readable', drain)
       socket.off('error', onError)
       socket.off('close', onClose)
+      socket.off('end', onEnd)
     }
-    socket.on('data', onData)
+    socket.on('readable', drain)
     socket.on('error', onError)
     socket.on('close', onClose)
+    socket.on('end', onEnd)
+    drain()
   })
 }
 
@@ -169,14 +203,14 @@ async function dialHttpConnect(candidate, targetHost, targetPort, timeoutMs) {
     if (auth) lines.push(`Proxy-Authorization: ${auth}`)
     lines.push('Proxy-Connection: Keep-Alive', '', '')
     socket.write(lines.join('\r\n'))
-    const { headerText, rest } = await readHeaderBlock(socket, timeoutMs)
+    const { headerText } = await readHeaderBlock(socket, timeoutMs)
     const statusLine = headerText.split('\r\n')[0] ?? ''
     const match = statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})/u)
     const status = match ? Number(match[1]) : 0
     if (status < 200 || status >= 300) {
       throw new Error(`Upstream proxy rejected CONNECT with HTTP ${String(status)}`)
     }
-    return { socket, rest }
+    return { socket }
   } catch (error) {
     socket.destroy()
     throw error
@@ -188,7 +222,7 @@ async function dialSocks5(candidate, targetHost, targetPort, timeoutMs) {
   try {
     const hasAuth = Boolean(candidate.username || candidate.password)
     socket.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]))
-    let { data: greeting, rest } = await readExact(socket, 2, Buffer.alloc(0), timeoutMs)
+    const greeting = await readExact(socket, 2, timeoutMs)
     if (greeting[0] !== 0x05) throw new Error('Invalid SOCKS5 greeting version')
     const method = greeting[1]
     if (method === 0x02) {
@@ -197,9 +231,8 @@ async function dialSocks5(candidate, targetHost, targetPort, timeoutMs) {
       const passBuf = Buffer.from(candidate.password, 'utf8')
       if (userBuf.length > 255 || passBuf.length > 255) throw new Error('SOCKS5 credentials exceed 255 bytes')
       socket.write(Buffer.concat([Buffer.from([0x01, userBuf.length]), userBuf, Buffer.from([passBuf.length]), passBuf]))
-      const authReply = await readExact(socket, 2, rest, timeoutMs)
-      rest = authReply.rest
-      if (authReply.data[0] !== 0x01 || authReply.data[1] !== 0x00) throw new Error('SOCKS5 authentication failed')
+      const authReply = await readExact(socket, 2, timeoutMs)
+      if (authReply[0] !== 0x01 || authReply[1] !== 0x00) throw new Error('SOCKS5 authentication failed')
     } else if (method !== 0x00) {
       throw new Error(`SOCKS5 proxy selected unsupported auth method ${String(method)}`)
     }
@@ -219,24 +252,22 @@ async function dialSocks5(candidate, targetHost, targetPort, timeoutMs) {
     portBuf.writeUInt16BE(targetPort, 0)
     socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), addrPart, portBuf]))
 
-    const headReply = await readExact(socket, 4, rest, timeoutMs)
-    rest = headReply.rest
-    if (headReply.data[0] !== 0x05 || headReply.data[1] !== 0x00) {
-      throw new Error(`SOCKS5 CONNECT failed with code ${String(headReply.data[1])}`)
+    const headReply = await readExact(socket, 4, timeoutMs)
+    if (headReply[0] !== 0x05 || headReply[1] !== 0x00) {
+      throw new Error(`SOCKS5 CONNECT failed with code ${String(headReply[1])}`)
     }
-    const atyp = headReply.data[3]
+    const atyp = headReply[3]
     let remaining = 0
     if (atyp === 0x01) remaining = 4 + 2
     else if (atyp === 0x04) remaining = 16 + 2
     else if (atyp === 0x03) {
-      const lenReply = await readExact(socket, 1, rest, timeoutMs)
-      rest = lenReply.rest
-      remaining = lenReply.data[0] + 2
+      const lenReply = await readExact(socket, 1, timeoutMs)
+      remaining = lenReply[0] + 2
     } else {
       throw new Error(`Unsupported SOCKS5 address type ${String(atyp)}`)
     }
-    const tailReply = await readExact(socket, remaining, rest, timeoutMs)
-    return { socket, rest: tailReply.rest }
+    await readExact(socket, remaining, timeoutMs)
+    return { socket }
   } catch (error) {
     socket.destroy()
     throw error
@@ -258,9 +289,9 @@ async function dialSocks4(candidate, targetHost, targetPort, timeoutMs) {
       payload = Buffer.concat([Buffer.from([0x04, 0x01]), portBuf, Buffer.from([0x00, 0x00, 0x00, 0x01]), userBuf, Buffer.from([0x00]), Buffer.from(bareHost, 'utf8'), Buffer.from([0x00])])
     }
     socket.write(payload)
-    const reply = await readExact(socket, 8, Buffer.alloc(0), timeoutMs)
-    if (reply.data[0] !== 0x00 || reply.data[1] !== 0x5a) throw new Error(`SOCKS4 CONNECT failed with code ${String(reply.data[1])}`)
-    return { socket, rest: reply.rest }
+    const reply = await readExact(socket, 8, timeoutMs)
+    if (reply[0] !== 0x00 || reply[1] !== 0x5a) throw new Error(`SOCKS4 CONNECT failed with code ${String(reply[1])}`)
+    return { socket }
   } catch (error) {
     socket.destroy()
     throw error
@@ -270,7 +301,7 @@ async function dialSocks4(candidate, targetHost, targetPort, timeoutMs) {
 async function dialCandidate(candidate, targetHost, targetPort, timeoutMs) {
   if (candidate.type === 'direct') {
     const socket = await connectSocket({ host: targetHost, port: targetPort }, timeoutMs)
-    return { socket, rest: Buffer.alloc(0) }
+    return { socket }
   }
   if (candidate.type === 'http' || candidate.type === 'https') {
     return dialHttpConnect(candidate, targetHost, targetPort, timeoutMs)
@@ -432,7 +463,6 @@ export async function createProxyBridge({
       if (closed || aborted || res.destroyed) return
       const headers = cleanForwardHeaders(req.headers, target.host)
       const transport = target.protocol === 'https:' ? https : http
-      const targetSni = tlsServername(targetHost)
 
       let lastError
       for (const candidate of candidates) {
@@ -442,15 +472,18 @@ export async function createProxyBridge({
             const socket = await connectSocket({ host: targetHost, port: targetPort }, timeoutMs)
             if (closed || aborted || res.destroyed) { socket.destroy(); return }
             upstreamSocket = trackSocket(socket)
+            // `agent` must stay unset: with `agent: false` Node constructs a throwaway Agent
+            // whose createSocket ignores options.createConnection entirely, silently discarding
+            // the pre-dialed socket and opening a second, direct connection (bypassing the
+            // tunnel and leaking DNS). With no agent at all, ClientRequest invokes
+            // createConnection exactly once and never pools into globalAgent.
             upstreamReq = transport.request({
               host: targetHost,
               port: targetPort,
               method: req.method,
               path: `${target.pathname}${target.search}`,
               headers,
-              agent: false,
-              createConnection: () => (target.protocol === 'https:' ? tls.connect({ socket, ...(targetSni ? { servername: targetSni } : {}) }) : socket),
-              timeout: timeoutMs,
+              createConnection: () => (target.protocol === 'https:' ? tls.connect(tlsTargetOptions(socket, targetHost)) : socket),
             })
             break
           }
@@ -472,15 +505,12 @@ export async function createProxyBridge({
               method: req.method,
               path: target.href,
               headers: proxyAuth ? { ...headers, 'proxy-authorization': proxyAuth } : headers,
-              agent: false,
               createConnection: () => socket,
-              timeout: timeoutMs,
             })
             break
           }
-          const { socket, rest } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs)
+          const { socket } = await dialCandidate(candidate, targetHost, targetPort, timeoutMs)
           if (closed || aborted || res.destroyed) { socket.destroy(); return }
-          if (rest.length > 0) socket.unshift(rest)
           upstreamSocket = trackSocket(socket)
           upstreamReq = transport.request({
             host: targetHost,
@@ -488,17 +518,24 @@ export async function createProxyBridge({
             method: req.method,
             path: `${target.pathname}${target.search}`,
             headers,
-            agent: false,
-            createConnection: () => (target.protocol === 'https:' ? tls.connect({ socket, ...(targetSni ? { servername: targetSni } : {}) }) : socket),
-            timeout: timeoutMs,
+            createConnection: () => (target.protocol === 'https:' ? tls.connect(tlsTargetOptions(socket, targetHost)) : socket),
           })
           break
         } catch (error) {
+          // The socket is pre-dialed before the request adopts it, so a throw after the dial
+          // (e.g. request construction) must not leak it; the error handler below would only
+          // destroy it once every candidate has failed.
+          upstreamSocket?.destroy()
+          upstreamSocket = undefined
           lastError = error
         }
       }
       if (closed || aborted || res.destroyed) { upstreamReq?.destroy(); upstreamSocket?.destroy(); return }
       if (!upstreamReq) throw lastError ?? new Error('No proxy candidate succeeded')
+
+      // ClientRequest ignores options.timeout when agent is unset with a custom
+      // createConnection, so arm the socket timeout explicitly (disarmed on response).
+      upstreamReq.setTimeout(timeoutMs)
 
       upstreamReq.on('response', (upstreamRes) => {
         upstreamReq.setTimeout(0)
@@ -547,7 +584,7 @@ export async function createProxyBridge({
     void (async () => {
       const targetUrl = `https://${formatHost(authority.host)}:${String(authority.port)}`
       const candidates = await resolveCandidates(targetUrl, authority.host, authority.port, 'https:')
-      const { socket: upstream, rest } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs)
+      const { socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs)
       trackSocket(upstream)
       if (closed || clientSocket.destroyed) {
         upstream.destroy()
@@ -561,7 +598,8 @@ export async function createProxyBridge({
       upstream.on('close', () => { clientSocket.destroy() })
 
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (rest.length > 0) clientSocket.write(rest)
+      // Any bytes the upstream target sent while the handshake was being read (paused mode)
+      // never left the socket's internal buffer, so piping flushes them ahead of live data.
       if (head && head.length > 0) upstream.write(head)
       clientSocket.pipe(upstream)
       upstream.pipe(clientSocket)

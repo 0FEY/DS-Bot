@@ -13,6 +13,7 @@ import { viewReply } from '../parts.js'
 import { textOf } from '../text.js'
 import { turnFailure } from '../turns.js'
 import { usageChunk } from '../usage.js'
+import { sanitizeRunError } from './routes.js'
 
 const EVENT_BUFFER_MAX = 400
 const IDEMPOTENCY_MAX_LEN = 200
@@ -656,22 +657,36 @@ export function createRunCoordinator(rt, auth) {
       },
       pendingAction: record.pendingAction ? { ...record.pendingAction } : null,
       usage: { ...record.usage },
-      error: record.error ? { ...record.error } : null,
+      // The stored error is written by turn failures and restart reconciliation,
+      // whose messages can carry operator-facing detail (corrupt-session repair
+      // guidance names absolute session-log paths). External readers only ever
+      // see the scrubbed form; the raw object stays internal.
+      error: record.error ? sanitizeRunError({ ...record.error }) : null,
     }
   }
 
   function emitRunEvent(tracker, type, data) {
     tracker.eventSeq += 1
-    const entry = { id: `${tracker.run.runId}:${tracker.eventSeq}`, event: type, data: { runId: tracker.run.runId, ...data } }
+    // Single-run and global SSE frames (both live and replayed) are external-
+    // facing: scrub any error payload once here and reuse it for every stream.
+    const payload = {
+      runId: tracker.run.runId,
+      ...data,
+      ...(data?.error !== undefined && data.error !== null ? { error: sanitizeRunError(data.error) } : {}),
+    }
+    const entry = {
+      id: `${tracker.run.runId}:${tracker.eventSeq}`,
+      event: type,
+      data: payload,
+    }
     tracker.events.push(entry)
     if (tracker.events.length > EVENT_BUFFER_MAX) tracker.events.shift()
     for (const listener of tracker.listeners) {
       try { listener(entry) } catch { /* isolate subscriber errors */ }
     }
     rt.apiEmitGlobal?.(type, {
-      runId: tracker.run.runId,
       target: tracker.run.target,
-      ...data,
+      ...payload,
     })
   }
 
@@ -1481,7 +1496,7 @@ export function createRunCoordinator(rt, auth) {
         throw Object.assign(new Error('Run ended before dispatch'), { status: 409, code: 'api/cancelled' })
       }
       assertRunAuthorized(record, principal)
-      if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+      if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     }
     const content = text === '' ? [] : [{ type: 'text', text }]
     const files = []
@@ -1508,7 +1523,7 @@ export function createRunCoordinator(rt, auth) {
   }
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
-    if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     if (mode === 'task') {
       throw Object.assign(
         new Error('External API mode="task" was retired because per-Bot background task sessions were removed (#2808). Use mode="chat" instead.'),
@@ -1627,7 +1642,7 @@ export function createRunCoordinator(rt, auth) {
   }
 
   async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal }) {
-    if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     let cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })

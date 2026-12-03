@@ -70,7 +70,7 @@ export function roundEventText(name: string, event: string | undefined, text?: s
     failed: () => t('{name} could not answer: {reason}', { name, reason: text ?? code ?? '' }),
     lookup: () => (text ? t('{name} looked up its own chat for “{text}”', { name, text }) : t('{name} looked up its own chat', { name })),
     missed: () => t("{name} didn't answer in time", { name }),
-    'admin-passed': () => t('{name} did not answer or call anyone; call a member with @Name', { name }),
+    'admin-passed': () => t('{name} did not answer or delegate to anyone. The user can address a member with @Name.', { name }),
     resumed: () => t('{name} was cut off by a restart and picked its work back up', { name }),
     cut: () => t('{name} was cut off by a restart again and stopped', { name }),
     approval: () => t('{name} paused for your approval', { name }),

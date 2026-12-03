@@ -43,6 +43,20 @@ test('Bots get a scoped progress rule without changing the private/group prompt 
   assert.equal(prompt('group-worker'), prompt('worker'))
 })
 
+test('the shared Bot prompt distinguishes user mentions from same-group delegation', (t) => {
+  const { ctx, prompt } = start()
+  t.after(() => ctx.dispose())
+  const groupRule = prompt('group-worker').split('\n').find(line => line.startsWith('- Each group has a separate conversation.'))
+  assert.match(groupRule, /Group members see your messages as you work/)
+  assert.match(groupRule, /The user can address members with @Name/)
+  assert.match(groupRule, /Mentions in your replies are for display only/)
+  assert.match(groupRule, /Use delegate_work for a concrete task or question/)
+  assert.match(groupRule, /Your final answer to a delegated request goes back to its caller automatically/)
+  assert.match(groupRule, /use intent "request" and put @Name for each assignee in the tool message/)
+  assert.match(groupRule, /A summary of returned results is visible to the group and calls nobody/)
+  assert.match(groupRule, /From outside a group use post_to_group/)
+})
+
 // 公开#1499: a Bot that is handed a saved path and finds `read` closed to a PDF has to know where to go next.
 test('Bots are told how to open a PDF the user attached, once, in the shared prefix', (t) => {
   const { ctx, prompt } = start()

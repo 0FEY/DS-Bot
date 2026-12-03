@@ -297,6 +297,29 @@ test('ask_back suspends work without closing, answer_work resumes it, and closed
   await assert.rejects(() => tool('answer_work', { work_id: 'W1', answer: '收到' }, 'a'), /already closed/)
 })
 
+test('a Bot that asked back shows as waiting since it asked, not since the work it waits on began', async (t) => {
+  const { rt, agents, emit, tool, stop } = await start()
+  t.after(stop)
+
+  await tool('delegate_work', { to: 'Writer', goal: 'clean old backups' }, 'a')
+  const req = agents.get('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await delay(20)
+  const before = Date.now()
+  await tool('ask_back', { question: '删 10 月还是 11 月的备份？' }, 'b')
+  const after = Date.now()
+  emit('b', 'assistant/message', assistantText('waiting for Chief'))
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settled(() => (agents.get('a')?.calls.length ?? 0) >= 1)
+
+  const waits = rt.waitingView().b?.waits ?? []
+  assert.equal(waits.length, 1)
+  assert.equal(waits[0].to, 'a')
+  assert.ok(rt.coordDb.getWork(waits[0].id).createdAt < before, 'the asked work began before the question')
+  assert.ok(waits[0].at >= before && waits[0].at <= after, `wait time ${waits[0].at} is outside the ask window [${before}, ${after}]`)
+})
+
 test('cancel_work and stop_bot cancel silently via dispatchNote without waking the target or echoing back', async (t) => {
   const { rt, agents, emit, tool, stop } = await start()
   t.after(stop)

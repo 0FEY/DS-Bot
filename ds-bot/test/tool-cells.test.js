@@ -244,7 +244,7 @@ test('a group whose admin passed alone shows the notice', () => {
   const replies = [{ kind: 'admin-passed', botId: 'chief', name: 'Chief', time: at(0, 14, 5) }]
   const out = show(call('group_relay', 'direct', { content: { replies } }), { sessionId: 'room' })
   const events = findAll(out, node => node.props?.className === 'bt-event').map(text)
-  assert.deepEqual(events, ['Chief did not answer or call anyone; call a member with @Name'])
+  assert.deepEqual(events, ['Chief did not answer or delegate to anyone. The user can address a member with @Name.'])
 })
 
 // The trigger of a post in a group chat carries the event's time, not the post's.
