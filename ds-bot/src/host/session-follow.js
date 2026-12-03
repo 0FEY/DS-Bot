@@ -30,7 +30,7 @@ const preview = value => typeof value === 'string' ? value.trim().slice(0, 1200)
 const messagePreview = content => preview(typeof content === 'string' ? content : Array.isArray(content)
   ? content.filter(block => block?.type === 'text').map(block => preview(block.text)).join('\n') : '')
 
-function activityTrace(events, turn, redact) {
+function activityTrace(events, turn) {
   const rows = []
   const calls = new Map()
   let startedAt
@@ -44,7 +44,7 @@ function activityTrace(events, turn, redact) {
     else if (type === 'turn/end') {
       finishedAt = time
       reason = data.reason?.kind
-      recentError = preview(redact(data.reason?.error?.message ?? data.reason?.message)) || recentError
+      if (data.reason?.error || data.reason?.message) recentError ||= 'The turn ended with an error.'
     } else if (type === 'step/start') step = data.step
     else if (type === 'tool/call' || type === 'tool/ptc-dispatch-start') {
       const row = { seq, kind: 'tool', name: preview(data.name ?? data.toolName), step: data.step ?? step, status: 'running' }
@@ -56,9 +56,8 @@ function activityTrace(events, turn, redact) {
       const row = calls.get(id) ?? { seq, kind: 'tool', name: preview(data.name ?? data.toolName), step: data.step ?? step }
       if (!calls.has(id)) rows.push(row)
       const error = message.error ?? data.error
-      row.text = messagePreview(message.content) || preview(redact(typeof error === 'string' ? error : error?.message))
       row.status = message.isError || data.isError || data.ok === false || error != null ? 'failed' : 'done'
-      if (row.status === 'failed' && row.text) recentError = row.text
+      if (row.status === 'failed') recentError = 'A tool call failed.'
     } else if (type === 'assistant/message') {
       const text = messagePreview(data.message?.content)
       if (text) rows.push({ seq, kind: 'output', text, step: data.step ?? step })
@@ -419,7 +418,7 @@ export function install(rt) {
     const redact = value => rt.redactGroupVault(sessionId, value)
     const relevant = records.filter(event => event.data?.turn === turn)
     if (relevant.length === 0 && live?.turn !== turn) throw missing('Group work details are no longer available')
-    const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn, redact)
+    const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn)
     const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
     const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
     const approval = current && rt.waitsForApproval?.(sessionId)

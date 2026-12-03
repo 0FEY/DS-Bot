@@ -105,16 +105,16 @@ test('group activity is scoped to the selected member and pins only the requeste
   assert.equal(result.value.status, 'stopped')
   assert.equal(result.value.startedAt, 101)
   assert.equal(result.value.finishedAt, 107)
-  assert.equal(result.value.recentError, 'Read failed')
+  assert.equal(result.value.recentError, 'A tool call failed.')
   assert.deepEqual(result.value.rows, [
-    { seq: 4, kind: 'tool', name: 'read', step: 1, status: 'failed', text: 'Read failed' },
+    { seq: 4, kind: 'tool', name: 'read', step: 1, status: 'failed' },
     { seq: 6, kind: 'output', step: 1, text: 'Trying again' },
   ])
   assert.doesNotMatch(JSON.stringify(result), /internal group prompt|hidden reasoning|New work/)
   assert.equal((await activity()).value.turn, 2)
 })
 
-test('group activity shows a program sub-call string error without output', async (t) => {
+test('group activity shows that a program sub-call failed without exposing its error text', async (t) => {
   const { call, stop } = start({
     team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
     page: async () => ({
@@ -127,8 +127,29 @@ test('group activity shows a program sub-call string error without output', asyn
   })
   t.after(stop)
   const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
-  assert.equal(value.recentError, 'Sub-call timed out')
-  assert.deepEqual(value.rows, [{ seq: 2, kind: 'tool', name: 'read', status: 'failed', text: 'Sub-call timed out' }])
+  assert.equal(value.recentError, 'A tool call failed.')
+  assert.deepEqual(value.rows, [{ seq: 2, kind: 'tool', name: 'read', status: 'failed' }])
+})
+
+test('group activity never shares private archive, memory or tool exception text', async (t) => {
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        { type: 'turn/start' },
+        { type: 'tool/call', data: { name: 'read_own_chat', callId: 'archive' } },
+        { type: 'tool/result', data: { message: { toolCallId: 'archive', content: 'private archive fixture' } } },
+        { type: 'tool/ptc-dispatch-start', data: { name: 'bot_recall', subCallId: 'memory' } },
+        { type: 'tool/ptc-dispatch', data: { subCallId: 'memory', error: 'personal memory fixture' } },
+        { type: 'turn/end', data: { reason: { kind: 'error', message: 'private exception fixture' } } },
+      ].map(({ type, data }, seq) => ({ event: { type, seq, data: { turn: 1, ...data } } })),
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.deepEqual(value.rows.map(({ name, status }) => [name, status]), [['read_own_chat', 'done'], ['bot_recall', 'failed']])
+  assert.equal(value.recentError, 'A tool call failed.')
+  assert.doesNotMatch(JSON.stringify(value), /private archive fixture|personal memory fixture|private exception fixture/)
 })
 
 test('Classic trace pages a fixed journal, reconstructs old and new request surfaces, and excludes Bot chats', async (t) => {
