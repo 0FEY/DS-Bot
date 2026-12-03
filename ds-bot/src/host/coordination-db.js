@@ -1888,6 +1888,13 @@ export function openCoordinationDb({
         // consumed by an earlier turn's batch, so batch membership never has to be inferred
         // from `read_at` timestamps (which collide within one millisecond and are absent on
         // an unclaimed work). NULL on rows claimed before this column existed.
+        const workMeta = fromJson(work.meta_json)
+        let nextMetaJson = work.meta_json
+        if (workMeta && workMeta.resumedFromPause !== undefined) {
+          const cleaned = { ...workMeta }
+          delete cleaned.resumedFromPause
+          nextMetaJson = Object.keys(cleaned).length > 0 ? toJson(cleaned) : null
+        }
         db.prepare(`
           UPDATE works
           SET status = 'running',
@@ -1898,9 +1905,10 @@ export function openCoordinationDb({
               claimed_inbox_seq = ?,
               claimed_from_seq = ?,
               started_at = COALESCE(started_at, ?),
+              meta_json = ?,
               updated_at = ?
           WHERE work_id = ?
-        `).run(claimToken, toSql(owner), ts, maxSeq, work.last_consumed_seq ?? 0, ts, ts, work.work_id)
+        `).run(claimToken, toSql(owner), ts, maxSeq, work.last_consumed_seq ?? 0, ts, nextMetaJson, ts, work.work_id)
 
         const unread = unreadRows.map(mapInbox)
         return {
@@ -2009,6 +2017,7 @@ export function openCoordinationDb({
           consumesInbox: false,
         },
       }
+      delete nextMeta.resumedFromPause
       db.prepare(`
         UPDATE works
         SET status = 'running',
@@ -3093,11 +3102,19 @@ export function openCoordinationDb({
             claimed_at = NULL,
             pause_reason = ?,
             pause_detail_json = ?,
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
       `)
       for (const target of targets) {
-        updateStmt.run(status, toSql(reason), toJson(detail), ts, target.work_id)
+        let nextMetaJson = target.meta_json
+        if (typeof target.claim_token === 'string' && target.claim_token !== '') {
+          const meta = fromJson(target.meta_json) ?? {}
+          const prev = Array.isArray(meta.invalidatedClaimTokens) ? meta.invalidatedClaimTokens : []
+          const nextTokens = prev.includes(target.claim_token) ? prev : [...prev, target.claim_token].slice(-16)
+          nextMetaJson = toJson({ ...meta, invalidatedClaimTokens: nextTokens })
+        }
+        updateStmt.run(status, toSql(reason), toJson(detail), nextMetaJson, ts, target.work_id)
         stmt.deleteReady.run(target.work_id)
         pausedWorkIds.push(target.work_id)
       }
@@ -3141,6 +3158,7 @@ export function openCoordinationDb({
             stagnation_count = CASE WHEN ? = 1 THEN 0 ELSE stagnation_count END,
             stagnation_key = CASE WHEN ? = 1 THEN NULL ELSE stagnation_key END,
             progress_signature = CASE WHEN ? = 1 THEN NULL ELSE progress_signature END,
+            meta_json = ?,
             updated_at = ?
         WHERE work_id = ?
       `)
@@ -3148,7 +3166,17 @@ export function openCoordinationDb({
       // Pass 1: move all resumed targets out of paused/needs_verification first so
       // `blockingRequiredWaitsFor` sees concurrently resumed children as live again.
       for (const target of targets) {
-        clearPause.run(resetProgress ? 1 : 0, resetProgress ? 1 : 0, resetProgress ? 1 : 0, ts, target.work_id)
+        const meta = fromJson(target.meta_json) ?? {}
+        const prev = Array.isArray(meta.invalidatedClaimTokens) ? meta.invalidatedClaimTokens : []
+        const nextTokens = typeof target.claim_token === 'string' && target.claim_token !== '' && !prev.includes(target.claim_token)
+          ? [...prev, target.claim_token].slice(-16)
+          : prev
+        const nextMeta = {
+          ...meta,
+          resumedFromPause: true,
+          ...(nextTokens.length > 0 ? { invalidatedClaimTokens: nextTokens } : {}),
+        }
+        clearPause.run(resetProgress ? 1 : 0, resetProgress ? 1 : 0, resetProgress ? 1 : 0, toJson(nextMeta), ts, target.work_id)
         resumedWorkIds.push(target.work_id)
       }
       // Pass 2: queue targets with no open required waits, or non-group targets that have

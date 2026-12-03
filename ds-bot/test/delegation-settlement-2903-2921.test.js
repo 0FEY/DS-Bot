@@ -2996,6 +2996,34 @@ describe('PR #2951 concurrency review regressions', () => {
     const after = host.rt.coordDb.getWork(work.workId)
     assert.notEqual(after.status, 'done', 'stale retry must never settle the resumed work as done')
     assert.notEqual(after.claimToken, staleRetry.source.coordClaimToken, 'if scheduler re-claims it, it must use a new claimToken')
+
+    // Also verify a non-retried original turn from before pause+resume cannot force-settle a queued resumed work.
+    const workOrig = host.rt.coordDb.createWork({
+      workId: 'w-stale-orig-queued',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId,
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: workOrig.workId, kind: 'request', bodyPreview: 'orig work', wake: true })
+    await host.rt.kickScheduler({ workId: workOrig.workId })
+    const origMsg = host.agentOf(sessionId).calls.at(-1)
+    assert.equal(origMsg.source.retried, undefined)
+    host.rt.coordDb.pauseWork(workOrig.workId, { reason: 'manual_pause' })
+    host.rt.coordDb.resumeWork(workOrig.workId, { resumeChain: false })
+    host.rt.pruneStaleActiveClaim?.(sessionId)
+    assert.equal(host.rt.coordDb.getWork(workOrig.workId).status, 'queued')
+
+    host.run(sessionId, 9, origMsg)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Pre-pause original turn finished late' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 9, reason: { kind: 'completed' } })
+    assert.equal(
+      host.rt.coordDb.getWork(workOrig.workId).status,
+      'queued',
+      'a non-retried pre-pause turn must never force-settle a manually resumed queued work',
+    )
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
