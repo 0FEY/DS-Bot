@@ -1450,25 +1450,36 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     }
   }
 
-  // Opening-side and bidirectional CJK punctuation strong cases (beyond upstream close-only).
+  // Opening-side and bidirectional CJK punctuation strong cases (beyond upstream close-only),
+  // plus negative matrix for non-opening punctuation (`@`, `#`, `/`, `-`, `%`, `&`) and pure ASCII.
   const bidirectionalSamples = [
-    ['预算先写**「三星 Find 接入与认证：待报价」**，三星自家', ['「三星 Find 接入与认证：待报价」']],
-    ['主张写**「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」**。', ['「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」']],
-    ['这是**“重要”**内容', ['“重要”']],
-    ['支持**（可选）**功能与**(括号)**说明', ['（可选）', '(括号)']],
-    ['WWST**「认证」**API 和 2026**（草案）**v2', ['「认证」', '（草案）']],
-    ['**中文**「补充」**更多**', ['中文', '更多']],
-    ['*一**中文**，后面*', ['中文']],
-    ['foo**(bar)**baz', []],
+    { md: '预算先写**「三星 Find 接入与认证：待报价」**，三星自家', strong: ['「三星 Find 接入与认证：待报价」'], em: [], literalStars: false },
+    { md: '主张写**「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」**。', strong: ['「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」'], em: [], literalStars: false },
+    { md: '这是**“重要”**内容', strong: ['“重要”'], em: [], literalStars: false },
+    { md: '支持**（可选）**功能与**(括号)**说明', strong: ['（可选）', '(括号)'], em: [], literalStars: false },
+    { md: '中文**"引号"**后面', strong: ['"引号"'], em: [], literalStars: false },
+    { md: 'WWST**「认证」**API 和 2026**（草案）**v2', strong: ['「认证」', '（草案）'], em: [], literalStars: false },
+    { md: '**中文**「补充」**更多**', strong: ['中文', '更多'], em: [], literalStars: false },
+    { md: '*一**中文**，后面*', strong: ['中文'], em: ['一中文，后面'], literalStars: false },
+    { md: '中文**@mention**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**#tag**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**/tmp**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**-flag**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**%s**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**&foo**后续', strong: [], em: [], literalStars: true },
+    { md: 'foo**(bar)**baz', strong: [], em: [], literalStars: true },
   ]
-  for (const [sample, expectedStrongs] of bidirectionalSamples) {
+  for (const { md: sample, strong: expectedStrongs, em: expectedEms, literalStars } of bidirectionalSamples) {
     const sampleView = mountDom(React.createElement(MarkdownText, {
       text: sample,
       labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
     }))
     try {
       const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      const actualEms = Array.from(sampleView.host.querySelectorAll('em')).map(el => el.textContent)
       assert.deepEqual(actualStrongs, expectedStrongs, `bidirectional CJK strong for: ${sample}`)
+      assert.deepEqual(actualEms, expectedEms, `no accidental <em> for: ${sample}`)
+      assert.equal(sampleView.host.textContent.includes('**'), literalStars, `literal ** expectation for: ${sample}`)
     } finally {
       sampleView.unmount()
     }

@@ -193,14 +193,20 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .md_markdown img{max-width:100%;border-radius:6px}
 .md_markdown ul.contains-task-list{list-style:none;padding-left:2px}
 .md_markdown li.task-list-item>input[type=checkbox]{margin:0 7px 0 0;vertical-align:-2px;accent-color:var(--bt-accent)}
-.md_markdown.md-compact :is(h1,h2,h3,h4,h5,h6){font-size:inherit;line-height:inherit;font-weight:600;padding-bottom:0;border-bottom:0;letter-spacing:0;color:inherit}
-.md_markdown.md-compact strong{color:inherit}
-.md_markdown.md-compact blockquote{padding:2px 0 2px 10px;border-left-width:2px;border-radius:0;background:none}
-.md_markdown.md-compact hr{margin:8px 0}
+.bt-think-text .md_markdown :is(h1,h2,h3,h4,h5,h6){font-size:inherit;line-height:inherit;font-weight:600;padding-bottom:0;border-bottom:0;letter-spacing:0;color:inherit}
+.bt-think-text .md_markdown strong{color:inherit}
+.bt-think-text .md_markdown blockquote{padding:2px 0 2px 10px;border-left-width:2px;border-radius:0;background:none}
+.bt-think-text .md_markdown hr{margin:8px 0}
 .bt-ububble .md_markdown :is(strong,h1,h2,h3,h4,h5,h6){color:inherit}
 .bt-ububble .md_markdown :is(h1,h2){border-bottom-color:color-mix(in srgb,currentColor 20%,transparent)}
+.bt-ububble .md_markdown del{color:color-mix(in srgb,currentColor 62%,transparent)}
 .bt-ububble .md_markdown blockquote{border-left-color:color-mix(in srgb,currentColor 35%,transparent);background:color-mix(in srgb,currentColor 8%,transparent);color:inherit}
 .bt-ububble .md_markdown :not(pre)>code{background:color-mix(in srgb,currentColor 14%,transparent);box-shadow:inset 0 0 0 .5px color-mix(in srgb,currentColor 20%,transparent);color:inherit}
+.bt-ububble .md_markdown .md-table-wrap{border-color:color-mix(in srgb,currentColor 22%,transparent)}
+.bt-ububble .md_markdown :is(th,td){border-color:color-mix(in srgb,currentColor 20%,transparent)}
+.bt-ububble .md_markdown thead th{background:color-mix(in srgb,currentColor 12%,transparent);color:inherit}
+.bt-ububble .md_markdown tbody tr:nth-child(even){background:color-mix(in srgb,currentColor 6%,transparent)}
+.bt-ububble .md_markdown hr{border-top-color:color-mix(in srgb,currentColor 24%,transparent)}
 .dsb-md-img-btn{padding:0;margin:0;border:0;background:none;font:inherit;color:inherit;cursor:zoom-in;display:inline-block;max-width:100%;line-height:0;border-radius:6px;vertical-align:bottom}
 .dsb-md-img-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .dsb-md-img-fallback{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,transparent);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink-3);font-size:12px;line-height:16px;vertical-align:middle}

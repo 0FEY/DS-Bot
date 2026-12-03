@@ -323,12 +323,16 @@ function walkMarkdownProse(text, onProseChar) {
 }
 
 const CJK_CHARACTER_RE = /\p{Script_Extensions=Han}|\p{Script_Extensions=Hiragana}|\p{Script_Extensions=Katakana}|\p{Script_Extensions=Hangul}|\p{Script_Extensions=Bopomofo}/u
-const CJK_OPEN_PUNCT_RE = /[「『（【《〈〔｛［“‘]/
-const CJK_CLOSE_PUNCT_RE = /[」』）】》〉〕｝］”’！？。，、：；]/
-const NON_OPEN_PUNCT_RE = /[」』）】》〉〕｝］”’！？。，、：；)\]}.,;:!?]/
+const OPEN_PUNCT_RE = /[\p{Ps}\p{Pi}"']/u
+const CJK_OPEN_PUNCT_RE = /[「『（【《〈〔｛［“‘〝〖〘〚]/
+const CJK_CLOSE_PUNCT_RE = /[」』）】》〉〕｝］”’〟〗〙〛！？。，、：；]/
 
 function isCjkCharacter(code) {
   return code !== null && code >= 0 && CJK_CHARACTER_RE.test(String.fromCodePoint(code))
+}
+
+function isOpenPunct(code) {
+  return code !== null && code >= 0 && OPEN_PUNCT_RE.test(String.fromCodePoint(code))
 }
 
 function isCjkOpenPunct(code) {
@@ -337,10 +341,6 @@ function isCjkOpenPunct(code) {
 
 function isCjkClosePunct(code) {
   return code !== null && code >= 0 && CJK_CLOSE_PUNCT_RE.test(String.fromCodePoint(code))
-}
-
-function isNonOpenPunct(code) {
-  return code !== null && code >= 0 && NON_OPEN_PUNCT_RE.test(String.fromCodePoint(code))
 }
 
 function tokenizeCjkFriendlyAttention(effects, ok, nok) {
@@ -377,10 +377,11 @@ function tokenizeCjkFriendlyAttention(effects, ok, nok) {
       || (before === constants.characterGroupPunctuation && Boolean(after))
       || attentionMarkers.includes(previous)
     const markerCount = token.end.offset - token.start.offset
-    // Exclude closing/terminal punctuation on the opening side so patterns like
-    // `*一**中文**，后面*` still close `**` without tripping CommonMark's multiple-of-3 rule.
+    // Allow `**` / `***` to open only before explicit opening punctuation (`Ps`/`Pi`/`"`/`'`)
+    // in CJK prose or before CJK opening punctuation, avoiding false positives on `@`/`#`/`/`/`-`
+    // and preventing closing/terminal punctuation (`*一**中文**，后面*`) from acting as an opener.
     const cjkStrongOpen = markerCount >= 2 && (
-      (isCjkCharacter(previous) && unicodePunctuation(code) && !isNonOpenPunct(code))
+      (isCjkCharacter(previous) && isOpenPunct(code))
       || (previous !== null && !before && isCjkOpenPunct(code))
     )
     const cjkStrongClose = markerCount >= 2 && (
