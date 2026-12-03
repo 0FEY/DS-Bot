@@ -292,6 +292,104 @@ test('the MCP bridge suspends the turn and the next stream answers it', async (t
   assert.match(second.text, /tool said: Kai says hi back/)
 })
 
+test('Devin idle resume reconnects team tools without interrupting a session in the same workspace', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-devin-resume-'))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+  })
+
+  const send = (sessionId, messages) => collect(adapter.stream(options(sessionId, messages, { provider: 'local-devin-cli' })))
+  const first = [user('m1', 'hello')]
+  await send('a', first)
+  await send('b', first)
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const savedId = records.a.cliSessionId
+  const childOf = live => (live.engine.workerOf(live.engineSession) ?? live.engine).child
+  const bProcess = childOf(b)
+
+  await adapter.closeLive(a, { idle: true })
+  assert.equal(a.mcp.server.listening, false)
+  for (const id of ['a', 'b']) {
+    const messages = [...first, user('m2', 'call-tool')]
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const result = await send(id, [...messages, toolResult('m3', call.calls[0].id, `reply for ${id}`)])
+    assert.equal(result.text, `tool said: reply for ${id}`)
+  }
+  assert.equal(records.a.cliSessionId, savedId)
+  assert.equal(adapter.live.get('a').engineSession.resumed, true)
+  assert.equal(childOf(adapter.live.get('b')), bProcess)
+})
+
+for (const busy of ['once', 'always']) {
+  test(`Devin ACP retries the same session and bridge when the saved session is busy: ${busy}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-busy-'))
+    const record = join(dir, 'calls.jsonl')
+    const engine = new AcpEngine('local-devin-cli', {
+      ...ENGINES['local-devin-cli'], command: process.execPath,
+      args: [FIXTURES.acp, `--load-busy-${busy}`, '--record', record],
+    }, { findExecutable: path => path })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const mcp = { url: 'http://127.0.0.1:4321/mcp', token: 'fixture' }
+    const resumeId = 'saved-devin-session'
+    const opening = engine.open('s1', { cwd: dir, resumeId, mcp })
+    if (busy === 'always') await assert.rejects(opening, /already open/i)
+    else assert.equal((await opening).resumed, true)
+
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(calls.length >= 2)
+    assert.equal(calls[0].params.mcpServers[0].url, mcp.url)
+    for (const { method, params } of calls) {
+      assert.equal(method, 'session/load')
+      assert.equal(params.sessionId, resumeId)
+      assert.deepEqual(params.mcpServers, calls[0].params.mcpServers)
+    }
+  })
+}
+
+for (const [variant, helpOutput, launchArgs] of [
+  ['legacy', 'Usage: devin acp', ['acp']],
+  ['process model supported', 'Options: --process-model <model>', ['acp', '--process-model=in-process']],
+  ['help command fails', null, null],
+]) {
+  test(`Devin ACP startup negotiates compatible arguments: ${variant}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-cli-'))
+    const record = join(dir, 'argv.jsonl')
+    const script = join(dir, 'devin.mjs')
+    writeFileSync(script, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(record)}, JSON.stringify(args) + '\\n')
+if (args.includes('--help')) {
+  const help = ${JSON.stringify(helpOutput)}
+  if (help === null) process.exit(1)
+  console.log(help)
+} else await import(${JSON.stringify(new URL('./fixtures/fake-acp.mjs', import.meta.url).href)})
+`, { mode: 0o755 })
+    const bin = process.platform === 'win32' ? join(dir, 'devin.cmd') : script
+    if (process.platform === 'win32') writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+    const engine = new AcpEngine('local-devin-cli', ENGINES['local-devin-cli'], { findExecutable: () => bin })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const opening = engine.open('test', { cwd: dir })
+    if (launchArgs === null) await assert.rejects(opening, /Could not check Devin ACP options/)
+    else await opening
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const expected = [['acp', '--help']]
+    if (launchArgs !== null) expected.push(launchArgs)
+    assert.deepEqual(calls, expected)
+  })
+}
+
 test('queued calls finish later streams', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
