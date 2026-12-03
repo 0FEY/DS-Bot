@@ -1006,6 +1006,13 @@ test('routes and modes', () => {
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
+test('ACP selects full_access only for the full-access preset', () => {
+  const modes = [{ id: 'full_access' }]
+  assert.equal(acpMode('read-only', modes), undefined)
+  assert.equal(acpMode('workspace-write', modes), undefined)
+  assert.equal(acpMode('danger-full-access', modes), 'full_access')
+})
+
 test('acp: a resumed session that lists no modes keeps the ones its CLI listed', async (t) => {
   const records = { s2: { route: 'local-acp-fake', cliSessionId: 'acp-old', model: 'default' } }
   const adapter = makeAdapter({ records, preset: 'workspace-write', acpArgs: ['--cursor-modes'] })
