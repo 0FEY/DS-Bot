@@ -312,9 +312,10 @@ export function install(rt) {
   const queueRoomMessage = (roomId, item) => roomInbox.set(roomId, [...(roomInbox.get(roomId) ?? []), item])
   // Member turns of a group round the user stopped: what they end with stays out of the group.
   const stoppedRoomTurns = new Set()
-  // Running DSH subagents spawned by each Bot Session: parentSessionId -> Map<childId, {childId, label?, since}>.
-  /** @type {Map<string, Map<string, {childId:string, label?:string, since:number}>>} */
+  // Running DSH subagents spawned by each Bot Session: parentSessionId -> Map<childId, info>.
+  /** @type {Map<string, Map<string, {childId:string, label?:string, since:number, parentTurn?:number, workId?:string}>>} */
   const subagentsByParent = new Map()
+  const stoppedRoomSubagentTurns = new Map()
   /** @type {Map<string, string>} childId -> parentSessionId */
   const subagentParent = new Map()
   // Subagent child IDs and parent Sessions whose subagents were stopped by the user;
@@ -427,6 +428,7 @@ export function install(rt) {
     }
     return undefined
   }
+  rt.stoppedRoomSubagentAt = (id, turn) => stoppedRoomSubagentTurns.get(`${id}:${turn}`)
 
   const subagentsForWork = (sessionId, workId) => {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof workId !== 'string' || workId === '') return []
@@ -628,6 +630,19 @@ export function install(rt) {
       childIds = descendantSubagentIds(sessionId)
     }
     if (childIds.length === 0) return false
+    if (rt.groupOwners.has(sessionId) && map !== undefined) {
+      const stoppedAt = Date.now()
+      for (const childId of childIds) {
+        const turn = map.get(childId)?.parentTurn
+        if (turn === undefined) continue
+        const key = `${sessionId}:${turn}`
+        stoppedRoomSubagentTurns.delete(key)
+        stoppedRoomSubagentTurns.set(key, stoppedAt)
+        if (stoppedRoomSubagentTurns.size > STOPPED_KEPT) {
+          stoppedRoomSubagentTurns.delete(stoppedRoomSubagentTurns.keys().next().value)
+        }
+      }
+    }
     if (scoped) {
       if (map !== undefined) {
         for (const childId of childIds) map.delete(childId)

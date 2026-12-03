@@ -423,16 +423,20 @@ export function install(rt) {
     const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
     const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
     const approval = current && rt.waitsForApproval?.(sessionId)
+    const helperRunning = rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn
+    const helperStoppedAt = rt.stoppedRoomSubagentAt?.(sessionId, turn)
     const status = approval ? 'approval'
       : workStatus === 'paused' || workStatus === 'needs_verification' ? 'blocked'
         : current && (rt.state.questions[sessionId] || rt.state.views[sessionId]) ? 'input'
-          : live?.turn === turn || subagentTurn === turn ? 'running'
-            : workStatus === 'waiting' ? 'waiting'
-              : trace.reason === 'completed' ? 'done' : trace.reason === 'aborted' ? 'stopped'
-                : trace.reason || workStatus === 'failed' ? 'failed' : 'ended'
+          : live?.turn === turn || helperRunning ? 'running'
+            : helperStoppedAt !== undefined ? 'stopped'
+              : workStatus === 'waiting' ? 'waiting'
+                : trace.reason === 'completed' ? 'done' : trace.reason === 'aborted' ? 'stopped'
+                  : trace.reason || workStatus === 'failed' ? 'failed' : 'ended'
     return {
       ...trace, status, sessionId, turn,
-      finishedAt: subagentTurn === turn ? undefined : trace.finishedAt,
+      finishedAt: helperRunning ? undefined
+        : helperStoppedAt === undefined ? trace.finishedAt : Math.max(helperStoppedAt, trace.finishedAt ?? 0),
       startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
       trigger: preview(trigger), goal: preview(redact(goal)),
       truncated: trace.truncated || (trace.startedAt === undefined && older.hasMore === true),
