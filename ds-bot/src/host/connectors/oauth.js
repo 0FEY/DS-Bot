@@ -14,6 +14,19 @@ export const CIMD_CLIENT_ID = 'https://dsbot.app/oauth/client.json'
 
 const timed = (request = fetch) => (url, init) => request(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(TIMEOUT_MS) })
 
+// Strict issuer validation runs first. Some real authorization servers publish a
+// mismatched issuer in otherwise valid metadata; only that concrete SDK failure
+// uses its narrow skip flag, while schema parsing and every other check still run.
+const authorizationServerMetadata = async (authorizationServerUrl, send) => {
+  const { discoverAuthorizationServerMetadata, IssuerMismatchError } = await loadMcpClient()
+  try {
+    return await discoverAuthorizationServerMetadata(authorizationServerUrl, { fetchFn: send })
+  } catch (error) {
+    if (!(error instanceof IssuerMismatchError) || error.kind !== 'metadata') return undefined
+    return discoverAuthorizationServerMetadata(authorizationServerUrl, { fetchFn: send, skipIssuerValidation: true }).catch(() => undefined)
+  }
+}
+
 const https = (url, what) => {
   if (!/^https:\/\//i.test(String(url))) throw new Error(`${what} addresses must start with https://`)
 }
@@ -22,9 +35,7 @@ const https = (url, what) => {
 export async function discover(serverUrl, { fetch: request = fetch, originFallback = true } = {}) {
   const {
     discoverOAuthProtectedResourceMetadata,
-    discoverAuthorizationServerMetadata,
     extractWWWAuthenticateParams,
-    IssuerMismatchError,
   } = await loadMcpClient()
   const send = timed(request)
   https(serverUrl, 'Connector')
@@ -39,12 +50,7 @@ export async function discover(serverUrl, { fetch: request = fetch, originFallba
   } catch { resourceMetadata = undefined }
   // Older servers publish AS metadata on the MCP origin with no protected-resource doc.
   const asUrl = resourceMetadata?.authorization_servers?.[0] ?? (originFallback ? new URL(serverUrl).origin : serverUrl)
-  let metadata
-  try {
-    metadata = await discoverAuthorizationServerMetadata(asUrl, { fetchFn: send })
-  } catch (error) {
-    if (error instanceof IssuerMismatchError) metadata = await discoverAuthorizationServerMetadata(asUrl, { fetchFn: send, skipIssuerValidation: true }).catch(() => undefined)
-  }
+  const metadata = await authorizationServerMetadata(asUrl, send)
   const scope = challenge.scope ?? resourceMetadata?.scopes_supported?.join(' ')
   return {
     authorizationServerUrl: String(asUrl),
@@ -161,9 +167,8 @@ export async function refreshTokens(discovery, clientInformation, refreshToken, 
 
 // Re-discovers AS metadata for a stored authorization server (after a restart).
 export async function rediscover(stored, { fetch: request = fetch } = {}) {
-  const { discoverAuthorizationServerMetadata } = await loadMcpClient()
   const send = timed(request)
-  const metadata = await discoverAuthorizationServerMetadata(stored.authorizationServerUrl, { fetchFn: send }).catch(() => undefined)
+  const metadata = await authorizationServerMetadata(stored.authorizationServerUrl, send)
   return { authorizationServerUrl: stored.authorizationServerUrl, metadata, resource: stored.resource, scope: stored.scope }
 }
 

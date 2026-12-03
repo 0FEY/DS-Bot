@@ -34,9 +34,11 @@ function runtime(t, saved) {
   if (saved !== undefined) fs.writeFileSync(statePath, typeof saved === 'string' ? saved : JSON.stringify(saved))
   const warnings = []
   const disposers = []
+  const services = new Map()
   let disposed
   const ctx = {
     logger: { warn: (...args) => warnings.push(args) },
+    provide: (name, value) => services.set(name, value),
     effect(execute) {
       const dispose = execute()
       if (typeof dispose === 'function') disposers.push(dispose)
@@ -59,8 +61,30 @@ function runtime(t, saved) {
     await dispose()
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   })
-  return { rt, home, statePath, warnings, dispose }
+  return { rt, home, statePath, warnings, dispose, services }
 }
+
+test('dsBotRoster exposes only the current own-chat Session lookup by stable Bot ID', async t => {
+  const { rt, services } = runtime(t, {
+    version: 1,
+    bots: { coder: { id: 'coder', name: 'Coder' } },
+    rooms: { room: { id: 'room', members: ['coder'] } },
+  })
+  await rt.load()
+  const roster = services.get('dsBotRoster')
+  assert.ok(roster, 'the in-process dsBotRoster service is registered')
+  assert.deepEqual(Object.keys(roster), ['botOf'])
+  assert.equal(roster.botOf('coder'), 'coder')
+
+  rt.state.bots.coder.sessionId = 'coder-part-2'
+  assert.equal(roster.botOf('coder'), 'coder-part-2')
+  assert.equal(roster.botOf('coder-part-2'), undefined)
+  assert.equal(roster.botOf('room'), undefined)
+  assert.equal(roster.botOf('__proto__'), undefined)
+
+  delete rt.state.bots.coder
+  assert.equal(roster.botOf('coder'), undefined)
+})
 
 test('legacy review switches migrate into the permission mode and keep the team model', async t => {
   const { rt, statePath } = runtime(t, { version: 1,
