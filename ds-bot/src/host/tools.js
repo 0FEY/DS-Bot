@@ -2303,8 +2303,8 @@ export function install(rt) {
       for (const dispose of held.disposers) {
         try { runSelfToolOp(() => dispose()) } catch (error) { rt.warn('ds-bot: a scoped tool of %s was not removed: %s', id, error) }
       }
-      for (const dispose of held.contextDisposers ?? []) {
-        try { dispose() } catch (error) { rt.warn('ds-bot: a scoped context of %s was not removed: %s', id, error) }
+      for (const dispose of held.nonToolDisposers ?? []) {
+        try { dispose() } catch (error) { rt.warn('ds-bot: a scoped cleanup of %s failed: %s', id, error) }
       }
     })
   }
@@ -3020,7 +3020,7 @@ export function install(rt) {
           interpolate: false,
           text: '',
         })
-        if (typeof dispose === 'function') (held.contextDisposers ??= []).push(dispose)
+        if (typeof dispose === 'function') (held.nonToolDisposers ??= []).push(dispose)
         shadowed.add(name)
       } catch (error) {
         if (/already registered/i.test(String(error?.message ?? error))) {
@@ -3049,7 +3049,7 @@ export function install(rt) {
       if (shadows.length > 0) {
         const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
         held.agent = agent
-        held.disposers.push(...shadows)
+        ;(held.nonToolDisposers ??= []).push(...shadows)
         scoped.set(id, held)
       }
       if (agent === undefined || !rt.isBotSession(id)) return

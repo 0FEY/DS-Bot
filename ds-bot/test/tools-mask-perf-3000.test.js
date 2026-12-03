@@ -853,6 +853,18 @@ test('#3000 unscope prompt context cleanup does not consume self-tool budget for
   await rt.load()
   rt.connectorOffFor = botId => (botId === 'b1' ? ['notion_'] : [])
 
+  const origShadowShells = rt.shadowShells
+  let shellDisposerInjected = false
+  rt.shadowShells = (agent) => {
+    const cleanups = origShadowShells?.(agent) ?? []
+    if (agent.session?.id !== 'b0') return cleanups
+    return [...cleanups, () => {
+      if (shellDisposerInjected) return
+      shellDisposerInjected = true
+      root.tools.register(makeDummyTool('notion_pages'))
+    }]
+  }
+
   const a0 = await root.agentLoop.create(SessionId('b0'), { provider: 'unscope-ctx-test', model: 'test' })
   const a1 = await root.agentLoop.create(SessionId('b1'), { provider: 'unscope-ctx-test', model: 'test' })
   rt.hideBotUnusedTools(a0)
@@ -868,15 +880,18 @@ test('#3000 unscope prompt context cleanup does not consume self-tool budget for
     root.tools.register(makeDummyTool('notion_search'))
   })
 
-  // Unscoping b0 runs systemPrompt context disposers without granting a self-tool budget,
-  // so the re-entrant global notion_search registration must still mask b1 and broadcast.
+  // Unscoping b0 runs non-tool disposers (shadowShells + systemPrompt contexts) without granting
+  // a self-tool budget, so re-entrant global tool registrations must still mask b1 and broadcast.
   root.emit('agent/disposed', { agent: a0 })
   await Promise.resolve()
 
   assert.equal(injected, true, 'system-prompt/change must fire during unscope')
+  assert.equal(shellDisposerInjected, true, 'shadowShells cleanup must fire during unscope')
   const globalNames = new Set(root.tools.definitions().map(d => d.name))
-  assert.equal(globalNames.has('notion_search'), true, 're-entrant global tool must exist on root')
+  assert.equal(globalNames.has('notion_search'), true, 're-entrant global tool from prompt cleanup must exist on root')
+  assert.equal(globalNames.has('notion_pages'), true, 're-entrant global tool from shadowShells cleanup must exist on root')
   const b1Names = new Set(root.tools.definitions(a1).map(d => d.name))
   assert.equal(b1Names.has('notion_search'), false, 'Bot B with notion_ off must mask global tool registered during Bot A prompt cleanup')
+  assert.equal(b1Names.has('notion_pages'), false, 'Bot B with notion_ off must mask global tool registered during Bot A shadowShells cleanup')
   assert.ok(notifications.includes(undefined), 're-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()')
 })
