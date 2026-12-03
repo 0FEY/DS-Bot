@@ -34,7 +34,7 @@ const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', te
 const toolResult = (id, callId, text, isError = false) => ({ id, role: 'tool', content: [{ type: 'text', text }], toolCallId: callId, isError, source: { kind: 'tool', callId } })
 
 // An adapter wired to the fake CLIs: every engine route spawns `node fixture`.
-function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor, setTimeout, clearTimeout } = {}) {
+function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor, switchOnResumeLost, setTimeout, clearTimeout } = {}) {
   const files = { acp, codex, claude }
   const spawned = []
   const adapter = new LocalAgentAdapter({
@@ -45,6 +45,7 @@ function makeAdapter({ records = {}, preset = 'workspace-write', review = false,
     secretEnvForSession,
     idleCloseMs,
     activeToolCloseMs,
+    ...(switchOnResumeLost !== undefined ? { switchOnResumeLost } : {}),
     setTimeout,
     clearTimeout,
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }, { id: 'fake2', name: 'Fake ACP 2', command: 'x', args: [] }],
@@ -4556,4 +4557,144 @@ process.stdin.on('data', () => {
   assert.ok(exitEvent)
   assert.equal(oldEngine.noAddDir, true)
   assert.equal(rejectedSession.cliFlagUnsupported, true)
+})
+
+test('acp: mid-turn exit(1) drains and scrubs stderr without replaying confirmed work, while stdout before exit(1) settles cleanly (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-exit-'))
+  const record = join(dir, 'record.jsonl')
+  const adapter = makeAdapter({
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog', '--record', record],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  // Unterminated final stdout JSON-RPC line written right before exit(1) flushes on
+  // stdout end / child close instead of losing the race against child exit.
+  const clean = await collect(adapter.stream(options('s-flush', [user('m1', 'reply-then-exit1')], { provider: 'local-antigravity' })))
+  assert.equal(clean.finish?.kind, 'stop')
+  assert.equal(clean.text, 'completed before exit')
+
+  // Mid-turn exit(1) after emitting thought/activity surfaces scrubbed, VT-stripped
+  // stderr diagnostics and does NOT auto-replay confirmed turn progress.
+  let failed
+  await assert.rejects(
+    async () => {
+      await collect(adapter.stream(options('s-mid', [user('m1', 'crash-stderr:secret')], { provider: 'local-antigravity' })))
+    },
+    (err) => {
+      failed = err
+      return true
+    },
+  )
+  assert.equal(failed.code, 'LOCAL_AGENT_EXIT')
+  assert.match(failed.message, /^Antigravity exited \(1\): Error: gRPC stream reset/)
+  assert.doesNotMatch(failed.message, /spinner 10%/)
+  assert.equal(failed.message.includes('\u001B'), false)
+  assert.doesNotMatch(failed.message, /sk-fake-secret-token-1234567890/)
+
+  const promptCalls = readFileSync(record, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line))
+    .filter(entry => entry.method === 'session/prompt')
+  assert.equal(promptCalls.length, 2, 'mid-turn crash after confirming output must not auto-retry')
+})
+
+test('acp: stderr causes classify Antigravity exit(1) into sign-in, quota, overload, and non-destructive load exit (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-classify-'))
+  const adapter = makeAdapter({
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog'],
+  })
+  const coldRecords = {
+    's-load': { route: 'local-antigravity', cliSessionId: 'acp-saved-1', cwd: dir },
+  }
+  const coldLoadAdapter = makeAdapter({
+    records: coldRecords,
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog', '--crash-load'],
+    switchOnResumeLost: () => true,
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await coldLoadAdapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-auth', [user('m1', 'crash-stderr:unauthenticated')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_SIGNIN' && /OAuth token has expired/.test(err.message) && /Sign in with: agy acp --login\./.test(err.message),
+  )
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-quota', [user('m1', 'crash-stderr:quota')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_QUOTA' && /exhausted your capacity/.test(err.message),
+  )
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-overload', [user('m1', 'crash-stderr:overload')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_BUSY' && err.failure?.status === 503 && /temporarily overloaded/.test(err.message),
+  )
+
+  // A cold process exit during session/load must report LOCAL_AGENT_EXIT rather than
+  // misclassifying the crash as LOCAL_AGENT_SESSION_LOST and wiping the saved session.
+  await assert.rejects(
+    () => collect(coldLoadAdapter.stream(options('s-load', [user('m1', 'hello'), user('m2', 'next turn')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_EXIT' && /database locked while loading session/.test(err.message),
+  )
+  assert.equal(coldRecords['s-load']?.cliSessionId, 'acp-saved-1', 'saved cliSessionId must survive transient session/load crash')
+})
+
+test('acp: warm Antigravity worker exit(1) before turn confirmation or after bridged tool settlement reconnects once (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-warm-retry-'))
+  const secondPromptMarker = join(dir, 'second-prompt-crashed')
+  const afterToolMarker = join(dir, 'after-tool-crashed')
+  const stateFile = join(dir, 'sessions.json')
+  const warnings = []
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => dir,
+    rt: { warn: (...args) => warnings.push(args.join(' ')) },
+    acpArgs: [
+      '--agy-modes',
+      '--agy-catalog',
+      `--state-file=${stateFile}`,
+      `--crash-second-prompt-once=${secondPromptMarker}`,
+      `--crash-after-tool-once=${afterToolMarker}`,
+    ],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  // 1) Warm worker dies immediately on receiving the second prompt before any confirming event.
+  const turn1 = await collect(adapter.stream(options('s-warm', [user('m1', 'first turn')], { provider: 'local-antigravity' })))
+  assert.equal(turn1.finish?.kind, 'stop')
+  const warmCliId = records['s-warm']?.cliSessionId
+  assert.ok(warmCliId)
+
+  const turn2 = await collect(adapter.stream(options('s-warm', [user('m1', 'first turn'), user('m2', 'second turn')], { provider: 'local-antigravity' })))
+  assert.equal(turn2.finish?.kind, 'stop')
+  assert.match(turn2.text, /ok: second turn/)
+  assert.equal(records['s-warm']?.cliSessionId, warmCliId)
+  assert.ok(warnings.some(line => line.includes('reconnecting once')), JSON.stringify(warnings))
+
+  // 2) Warm worker dies right after receiving a settled bridged MCP tool result before confirming continuation.
+  const toolStep1 = await collect(adapter.stream(options('s-tool', [user('t1', 'call-tool-exit-once')], { provider: 'local-antigravity' })))
+  assert.equal(toolStep1.finish?.kind, 'tool-calls')
+  assert.equal(toolStep1.calls.length, 1)
+  const callId = toolStep1.calls[0].id
+
+  const toolStep2 = await collect(adapter.stream(options('s-tool', [
+    user('t1', 'call-tool-exit-once'),
+    { id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'message_bot', arguments: '{}' }] },
+    toolResult('tr1', callId, 'pong from Chief'),
+  ], { provider: 'local-antigravity' })))
+  assert.equal(toolStep2.finish?.kind, 'stop')
+  assert.match(toolStep2.text, /resumed after tool crash: pong from Chief/)
 })

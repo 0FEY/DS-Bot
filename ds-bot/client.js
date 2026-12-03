@@ -57980,6 +57980,8 @@ function groupFailureHint(code) {
     case "EMPTY_RESPONSE":
     case "MALFORMED_RESPONSE":
     case "INTERRUPTED":
+    case "LOCAL_AGENT_EXIT":
+    case "LOCAL_AGENT_ERROR":
       return t("Ask it to go on, or switch its model.");
     case "LOCAL_AGENT_MISSING":
     case "LOCAL_AGENT_SIGNIN":
