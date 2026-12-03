@@ -2303,6 +2303,9 @@ export function install(rt) {
       for (const dispose of held.disposers) {
         try { runSelfToolOp(() => dispose()) } catch (error) { rt.warn('ds-bot: a scoped tool of %s was not removed: %s', id, error) }
       }
+      for (const dispose of held.contextDisposers ?? []) {
+        try { dispose() } catch (error) { rt.warn('ds-bot: a scoped context of %s was not removed: %s', id, error) }
+      }
     })
   }
   const isAgentInactive = (agent) => agent === undefined
@@ -3017,7 +3020,7 @@ export function install(rt) {
           interpolate: false,
           text: '',
         })
-        if (typeof dispose === 'function') held.disposers.push(dispose)
+        if (typeof dispose === 'function') (held.contextDisposers ??= []).push(dispose)
         shadowed.add(name)
       } catch (error) {
         if (/already registered/i.test(String(error?.message ?? error))) {

@@ -806,3 +806,77 @@ test('#3000 real Cordis plugin fork.dispose() and root.fiber.dispose() suppress 
     assert.equal(notifyCalls, 0, `[${mode}] queued reapply microtask must not notify after Cordis disposal starts`)
   }
 })
+
+test('#3000 unscope prompt context cleanup does not consume self-tool budget for re-entrant global tools', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-tools-unscope-ctx-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(makeTeam(2)))
+
+  const root = new Context()
+  t.after(async () => {
+    await root.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await mountAgentLoopTestDependencies(root)
+  class NoopAdapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+    async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  root.llm.registerAdapter(['unscope-ctx-test'], new NoopAdapter())
+  await mountAgentLoopTestHarness(root)
+
+  const base = fakeContext()
+  const wired = Object.create(root, {
+    get: { value: name => root.get(name) ?? base.get(name) },
+    connection: { value: base.connection },
+    workspaceRegistry: {
+      value: {
+        get: id => (id === 'w1' ? { id: 'w1', path: '/team' } : undefined),
+        list: () => [{ id: 'w1', path: '/team' }],
+        resolveByPath: async () => undefined,
+        create: async path => ({ id: 'w1', path }),
+        archiveSession: async () => {},
+      },
+    },
+    sessionController: {
+      value: {
+        create: async () => ({ sessionId: 'extra' }),
+        resolveAgent: async () => ({ agent: undefined }),
+        selectModel: async () => {},
+        page: async () => ({ records: [], hasMore: false }),
+      },
+    },
+    sessionTitle: { value: { rename: async () => {} } },
+    sessions: { value: { flush: async () => {} } },
+  })
+  const rt = createRuntime(wired, { home })
+  await rt.load()
+  rt.connectorOffFor = botId => (botId === 'b1' ? ['notion_'] : [])
+
+  const a0 = await root.agentLoop.create(SessionId('b0'), { provider: 'unscope-ctx-test', model: 'test' })
+  const a1 = await root.agentLoop.create(SessionId('b1'), { provider: 'unscope-ctx-test', model: 'test' })
+  rt.hideBotUnusedTools(a0)
+  rt.hideBotUnusedTools(a1)
+
+  const notifications = []
+  rt.notifyLocalAgentToolsChanged = (sid) => { notifications.push(sid) }
+
+  let injected = false
+  root.on('system-prompt/change', () => {
+    if (injected) return
+    injected = true
+    root.tools.register(makeDummyTool('notion_search'))
+  })
+
+  // Unscoping b0 runs systemPrompt context disposers without granting a self-tool budget,
+  // so the re-entrant global notion_search registration must still mask b1 and broadcast.
+  root.emit('agent/disposed', { agent: a0 })
+  await Promise.resolve()
+
+  assert.equal(injected, true, 'system-prompt/change must fire during unscope')
+  const globalNames = new Set(root.tools.definitions().map(d => d.name))
+  assert.equal(globalNames.has('notion_search'), true, 're-entrant global tool must exist on root')
+  const b1Names = new Set(root.tools.definitions(a1).map(d => d.name))
+  assert.equal(b1Names.has('notion_search'), false, 'Bot B with notion_ off must mask global tool registered during Bot A prompt cleanup')
+  assert.ok(notifications.includes(undefined), 're-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()')
+})
