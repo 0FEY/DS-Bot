@@ -33994,6 +33994,25 @@ function needsIdleSample(computer, settings) {
   return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground");
 }
 
+// src/client/send-request.js
+function newSendRequestId() {
+  return globalThis.crypto?.randomUUID?.() ?? `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+function updateSendRequest(request2, error) {
+  const details = error?.details;
+  if (error?.code !== "bot/unavailable" || typeof details?.requestId !== "string" || details.requestId.trim() === "") return false;
+  request2.requestId = details.requestId;
+  request2.restageAttachments = details.restageAttachments === true;
+  return true;
+}
+async function sendDraft(send, draft, sessionId, text) {
+  const previous = draft.current;
+  const request2 = previous?.sessionId === sessionId && previous.text === text ? previous : { sessionId, text, requestId: newSendRequestId() };
+  draft.current = request2;
+  await send(sessionId, text, { request: request2 });
+  if (draft.current === request2) draft.current = null;
+}
+
 // src/client/team-core/actions.js
 function sectionFoldWrites() {
   const saved = /* @__PURE__ */ new Map();
@@ -34374,13 +34393,36 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     roomTodoCheck: (roomId, id, done) => after(call2("room-todo", { roomId, id, done })),
     roomTodoRemove: (roomId, id) => after(call2("room-todo", { roomId, id, action: "remove" })),
     roomTodoClear: (roomId) => after(call2("room-todo", { roomId, action: "clear" })),
-    send: (sessionId, text, options = {}) => after(call2("send", {
-      sessionId: partFor(sessionId),
-      text,
-      ...options.mode === "steer" || options.mode === "queue" ? { mode: options.mode } : {},
-      ...options.images?.length ? { images: options.images } : {},
-      ...options.files?.length ? { files: options.files } : {}
-    })),
+    send: (sessionId, text, options = {}) => {
+      const request2 = options.request ?? { requestId: options.requestId ?? newSendRequestId() };
+      const payload = {
+        sessionId: partFor(sessionId),
+        text,
+        requestId: request2.requestId,
+        ...options.mode === "steer" || options.mode === "queue" ? { mode: options.mode } : {},
+        ...options.images?.length ? { images: options.images } : {},
+        ...options.files?.length ? { files: options.files } : {}
+      };
+      const dispatch = async (body) => {
+        const result = await call2("send", body);
+        if (result !== true) throw new Error(t("Request failed"));
+        return result;
+      };
+      const send = async () => {
+        try {
+          return await dispatch(payload);
+        } catch (error) {
+          if (!updateSendRequest(request2, error) || options.requestId || request2.restageAttachments) throw error;
+          try {
+            return await dispatch({ ...payload, requestId: request2.requestId });
+          } catch (retryError) {
+            updateSendRequest(request2, retryError);
+            throw retryError;
+          }
+        }
+      };
+      return after(send());
+    },
     stageImage: (mediaType, data, name, signal) => call2("stage-image", { mediaType, data, ...name ? { name } : {} }, signal),
     stageFile: (name, data, mediaType, signal) => call2("stage-file", { name, data, ...mediaType ? { mediaType } : {} }, signal),
     stopChat: (botId) => after(call2("stop-chat", { botId })),
@@ -83933,6 +83975,16 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [draft, setDraft] = (0, import_react101.useState)(mode === "create" ? { name: "", fromList: false, sectionId } : null);
   const inputRef = (0, import_react101.useRef)(null);
   const messageRef = (0, import_react101.useRef)(null);
+  const pendingSend = (0, import_react101.useRef)(null);
+  const pendingRoom = (0, import_react101.useRef)(null);
+  const send = (sessionId, text) => sendDraft(actions.send, pendingSend, sessionId, text);
+  const roomFor = async (members, options2) => {
+    const key = JSON.stringify([members, options2]);
+    if (pendingRoom.current?.key === key) return pendingRoom.current.room;
+    const room2 = await actions.createRoom(members, options2);
+    pendingRoom.current = { key, room: room2 };
+    return room2;
+  };
   const draftText = () => `${message}${pasted?.text ?? ""}`;
   const close = () => actions.closeOverlay();
   useEscape(close);
@@ -83977,7 +84029,7 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (bot.hidden || sectionId && bot.sectionId !== sectionId) {
       await actions.setFlags(bot.id, { ...bot.hidden ? { hidden: false } : {}, ...sectionId ? { sectionId } : {} });
     }
-    if (draftText().trim()) await actions.send(bot.id, draftText().trim());
+    if (draftText().trim()) await send(bot.id, draftText().trim());
     actions.openSession(bot.id);
     close();
   });
@@ -83994,8 +84046,8 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const makeGroup = async () => {
     if (admin === null || picked.length === 0) return;
     const text = draftText().trim();
-    const room2 = await actions.createRoom([admin, ...picked], { admin, ...sectionId ? { sectionId } : {}, ...text ? {} : { greet: true } });
-    if (text) await actions.send(room2.id, text);
+    const room2 = await roomFor([admin, ...picked], { admin, ...sectionId ? { sectionId } : {}, ...text ? {} : { greet: true } });
+    if (text) await send(room2.id, text);
     actions.openSession(room2.id);
     close();
   };
@@ -84009,13 +84061,13 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (text === "" || picked.length === 0) return;
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId });
-      await actions.send(picked[0], text);
+      await send(picked[0], text);
       actions.openSession(picked[0]);
       close();
       return;
     }
-    const room2 = await actions.createRoom(picked, sectionId ? { sectionId } : {});
-    await actions.send(room2.id, text);
+    const room2 = await roomFor(picked, sectionId ? { sectionId } : {});
+    await send(room2.id, text);
     actions.openSession(room2.id);
     close();
   });
@@ -89594,6 +89646,7 @@ function TextSelectionAction({
   const [copied, setCopied] = (0, import_react115.useState)(false);
   const field = (0, import_react115.useRef)(null);
   const pending = (0, import_react115.useRef)(false);
+  const pendingSend = (0, import_react115.useRef)(null);
   const closeTimer = (0, import_react115.useRef)(null);
   const mountedRef = (0, import_react115.useRef)(true);
   (0, import_react115.useEffect)(() => {
@@ -89685,7 +89738,7 @@ function TextSelectionAction({
     pending.current = true;
     setSending(true);
     try {
-      await actions.send(sessionId, annotatedMessage(text, annotation));
+      await sendDraft(actions.send, pendingSend, sessionId, annotatedMessage(text, annotation));
       if (!mountedRef.current) return;
       close();
     } catch (error) {

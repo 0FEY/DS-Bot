@@ -21,6 +21,7 @@ import { PasteCard, foldPastedText, pastedName } from '../../../ds-bot/src/clien
 import { mergeRescuedDraft, readRescuedForChat } from '../../../ds-bot/src/client/question-draft.js'
 import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
+import { newSendRequestId } from '../../../ds-bot/src/client/send-request.js'
 import { matchSideEnter, parseSideLine, submitSide } from '../../../ds-bot/src/client/side-model.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
@@ -112,6 +113,9 @@ const liveWithdrawByChat = new Map()
 // failure never overwrites a newer draft written after switching chats. Values come from
 // one module-level sequence: evicting a chat's slot can never make a later revision reuse 1.
 const draftRevisions = new Map()
+const draftSends = new Map()
+const sameSendDraft = (draft, chatKey, text, files) => draft?.chatKey === chatKey && draft.text === text
+  && draft.files.length === files.length && draft.files.every((item, i) => item.file === files[i].file)
 const MAX_DRAFT_REVISIONS = 256
 let draftRevisionSeq = 0
 const nextDraftRevision = () => ++draftRevisionSeq
@@ -687,6 +691,8 @@ export const Composer = memo(function Composer({
   const [zoomedAttachment, setZoomedAttachment] = useState(null)
   const [failedSends, setFailedSends] = useState(() => pendingFailedByChat.get(chatKey) ?? [])
   const [retryingFailedId, setRetryingFailedId] = useState(null)
+  const [, updateSending] = useState(0)
+  const activeSends = useRef(new Set())
   const [localControls, setLocalControls] = useState(null)
   const hasExternalControls = typeof onExternalControlsChange === 'function'
   const classicControls = hasExternalControls ? (externalControls ?? null) : localControls
@@ -1455,7 +1461,7 @@ export const Composer = memo(function Composer({
     setError(null)
     trackInFlightUrls(entry.items, true)
     try {
-      await onSend(entry.text, entry.items)
+      await onSend(entry.text, entry.items, { request: entry.request, mode: entry.mode })
       trackInFlightUrls(entry.items, false)
       removeFailedSend(entry.id, { revoke: false, targetKey })
     } catch (failure) {
@@ -1537,6 +1543,15 @@ export const Composer = memo(function Composer({
       }
     }
     const targetKey = chatKeyRef.current
+    if (entry.request) {
+      lruSet(draftSends, targetKey, {
+        chatKey: targetKey,
+        text: entry.text,
+        files: incomingItems,
+        request: entry.request,
+        mode: entry.mode,
+      }, MAX_DRAFT_REVISIONS)
+    }
     const nextList = (pendingFailedByChat.get(targetKey) ?? []).filter(item => item.id !== entry.id)
     if (nextList.length > 0) pendingFailedByChat.set(targetKey, nextList)
     else pendingFailedByChat.delete(targetKey)
@@ -1767,13 +1782,15 @@ export const Composer = memo(function Composer({
   const hasUploadingAttachment = attachments.some(item => item.status === 'uploading')
   const hasErrorAttachment = attachments.some(item => item.status === 'error')
   const attachmentSendBlocked = hasUploadingAttachment || hasErrorAttachment
-  const canSend = !disabled && !attachmentSendBlocked && (text.trim() !== '' || quotes.length > 0 || attachments.length > 0)
+  const isSending = (key, value, items) => [...activeSends.current].some(draft => sameSendDraft(draft, key, value, items))
+  const canSend = !disabled && !isSending(chatKey, composeQuotedMessage(quotes, text.trim()), attachments)
+    && !attachmentSendBlocked && (text.trim() !== '' || quotes.length > 0 || attachments.length > 0)
   const submit = async (options = {}) => {
     const rawValue = text.trim()
     const stagedQuotes = (quotesRef.current ?? []).slice()
     const value = composeQuotedMessage(stagedQuotes, rawValue)
     const items = attachments.slice()
-    if ((value === '' && items.length === 0) || disabled) return
+    if ((value === '' && items.length === 0) || disabled || isSending(chatKey, value, items)) return
     if (items.some(item => item.status === 'uploading')) {
       setError(t('Still uploading…'))
       return
@@ -1966,121 +1983,129 @@ export const Composer = memo(function Composer({
         }
       }
     }
-    textRef.current = ''
-    quotesRef.current = []
-    attachmentsRef.current = []
-    setText('')
-    setCaret(0)
-    setQuotes([])
-    setAttachments([])
-    syncSavedQuotes(originChatKey, [])
-    const clearedRev = originDraftId ? writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] }) : null
+    const files = items.map(item => ({
+      kind: item.isImage ? 'image' : 'file',
+      file: item.file,
+      ...(item.pastedText ? { pastedText: item.pastedText } : {}),
+    }))
+    const previous = draftSends.get(originChatKey)
+    const request = sameSendDraft(previous, originChatKey, value, files)
+      ? previous.request
+      : { requestId: newSendRequestId() }
+    const mode = request === previous?.request ? previous.mode : options?.mode
+    const draft = { chatKey: originChatKey, text: value, files, request, mode, items, quotes: stagedQuotes }
+    if (previous) draftSends.delete(originChatKey)
+    activeSends.current.add(draft)
+    updateSending(current => current + 1)
+    const savedRev = originDraftId
+      ? writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
+      : null
+    const editSeq = draftEditSeqRef.current
+    const isLive = () => mountedRef.current && chatKeyRef.current === originChatKey
+    const liveRollover = () => {
+      if (!mountedRef.current || draftEditSeqRef.current !== editSeq || textRef.current !== '') return false
+      const active = rosterRef.current?.byId?.[sessionIdRef.current] ?? rosterRef.current?.roomsById?.[sessionIdRef.current]
+      return active?.parts?.includes(originSessionId) === true
+    }
+    const liveUnchanged = () => isLive() && draftEditSeqRef.current === editSeq && textRef.current === text
+    const savedUnchanged = () => originDraftId && lruGet(draftRevisions, originDraftId) === savedRev
     trackInFlightUrls(items, true)
     try {
       const sendOptions = {
-        ...(options?.mode ? { mode: options.mode } : {}),
+        request,
+        ...(mode ? { mode } : {}),
         pendingUploads: uploadPromisesRef.current,
         limits: attachmentLimitsOf(rosterRef.current),
       }
       await onSend(value, items, sendOptions)
-      trackInFlightUrls(items, false)
+      const clearLive = liveUnchanged()
+      if (clearLive) {
+        textRef.current = ''
+        setText('')
+        setCaret(0)
+      }
+      if (isLive()) removeSentDraftParts(draft)
+      if (clearLive || (!isLive() && savedUnchanged())) {
+        syncSavedQuotes(originChatKey, [])
+        if (originDraftId) writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] })
+      }
       // Hand previewUrl cleanup to Chat's pending-message lifecycle on success.
       for (const item of items) {
         if (item.previewUrl) ownedUrlsRef.current.delete(item.previewUrl)
       }
     } catch (failure) {
-      trackInFlightUrls(items, false)
       const errMsg = failure?.message ?? String(failure)
-      const activeBot = rosterRef.current?.byId?.[sessionIdRef.current]
-      const activeRoom = rosterRef.current?.roomsById?.[sessionIdRef.current]
-      const isSameChat = chatKeyRef.current === originChatKey
-        || (Array.isArray(activeBot?.parts) && activeBot.parts.includes(originSessionId))
-        || (Array.isArray(activeRoom?.parts) && activeRoom.parts.includes(originSessionId))
-      const restored = items.map((item) => {
+      if (liveUnchanged()) {
+        lruSet(draftSends, originChatKey, draft, MAX_DRAFT_REVISIONS)
+        setError(errMsg)
+        return
+      }
+      if (!isLive() && liveRollover() && (quotesRef.current ?? []).length === 0 && (attachmentsRef.current ?? []).length === 0) {
+        for (const item of items) if (item.previewUrl) ownedUrlsRef.current.add(item.previewUrl)
+        textRef.current = text
+        quotesRef.current = stagedQuotes
+        attachmentsRef.current = items
+        setText(text)
+        setCaret(text.length)
+        setQuotes(stagedQuotes)
+        setAttachments(items)
+        const nextChatKey = chatKeyRef.current
+        const nextDraftId = draftScopeIdRef.current
+        if (nextDraftId && savedUnchanged()) {
+          writeDraft({ chatId: nextDraftId, part: sessionIdRef.current, text, quotes: stagedQuotes, files })
+          if (nextDraftId !== originDraftId) {
+            writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] })
+            syncSavedQuotes(originChatKey, [])
+          }
+        }
+        lruSet(draftSends, nextChatKey, { ...draft, chatKey: nextChatKey }, MAX_DRAFT_REVISIONS)
+        setError(errMsg)
+        return
+      }
+      if (!isLive() && savedUnchanged()) {
+        lruSet(draftSends, originChatKey, draft, MAX_DRAFT_REVISIONS)
+        for (const item of items) {
+          if (item.previewUrl) {
+            ownedUrlsRef.current.delete(item.previewUrl)
+            if (!heldFailedUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
+          }
+        }
+        return
+      }
+      const failedItems = items.map((item) => {
         const settled = uploadResultsRef.current.get(item.id)
         if (settled) return { ...item, ...settled }
-        if (item.status === 'uploading' && !uploadPromisesRef.current.has(item.id)) {
+        if (item.status === 'uploading') {
           return { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
         }
         return { ...item }
       })
-      // Snapshots saved to FailedSendBar leave the live composer rail and are rekeyed on
-      // restore, so never persist an orphaned `uploading` status there.
-      const failedItems = restored.map(item => (
-        item.status === 'uploading'
-          ? { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
-          : item
-      ))
-      if (!mountedRef.current || !isSameChat) {
-        if (originDraftId && lruGet(draftRevisions, originDraftId) === clearedRev && !(lruGet(draftQuotesByChat, originChatKey)?.quotes?.length > 0)) {
-          writeDraft({
-            chatId: originDraftId,
-            part: originSessionId,
-            text: rawValue,
-            quotes: stagedQuotes,
-            files: items.map(item => ({
-              kind: item.isImage ? 'image' : 'file',
-              file: item.file,
-              ...(item.pastedText ? { pastedText: item.pastedText } : {}),
-            })),
-          })
-          if (stagedQuotes.length > 0) syncSavedQuotes(originChatKey, stagedQuotes, { forceMemory: !lastDraftPersisted })
-          // `writeDraft` keeps the raw File objects; returning to this chat creates fresh URLs.
-          for (const item of items) {
-            if (item.previewUrl) {
-              ownedUrlsRef.current.delete(item.previewUrl)
-              if (!heldFailedUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
-            }
-          }
-        } else {
-          // A newer draft was written while this send was in flight: preserve the failed
-          // message in the recovery shelf so neither the new draft nor the failed send is lost.
-          pushFailedSend(originChatKey, {
-            id: `fail-${++failedSendSeq}`,
-            text: value,
-            rawText: rawValue,
-            quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
-            items: failedItems,
-            error: errMsg,
-            time: Date.now(),
-          })
-        }
-        return
-      }
-      const userAlreadyTyping = textRef.current !== '' || (quotesRef.current?.length ?? 0) > 0 || (attachmentsRef.current?.length ?? 0) > 0
-      if (userAlreadyTyping) {
-        // User already started typing the next message: keep their active draft untouched
-        // and surface the failed message in the recovery shelf with Retry & Restore actions.
-        pushFailedSend(chatKeyRef.current, {
-          id: `fail-${++failedSendSeq}`,
-          text: value,
-          rawText: rawValue,
-          quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
-          items: failedItems,
-          error: errMsg,
-          time: Date.now(),
-        })
-        return
-      }
-      setText(() => {
-        textRef.current = rawValue
-        return rawValue
+      if (isLive()) removeSentDraftParts(draft)
+      pushFailedSend(originChatKey, {
+        id: `fail-${++failedSendSeq}`,
+        text: value,
+        rawText: rawValue,
+        quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
+        items: failedItems,
+        request,
+        mode,
+        error: errMsg,
+        time: Date.now(),
       })
-      if (stagedQuotes.length > 0) {
-        syncSavedQuotes(chatKeyRef.current, stagedQuotes)
-        setQuotes(() => {
-          quotesRef.current = stagedQuotes
-          return stagedQuotes
-        })
-      }
-      if (restored.length > 0) {
-        setAttachments(() => {
-          attachmentsRef.current = restored
-          return restored
-        })
-      }
-      setError(errMsg)
+    } finally {
+      activeSends.current.delete(draft)
+      trackInFlightUrls(items, false)
+      if (mountedRef.current) updateSending(current => current + 1)
     }
+  }
+
+  const removeSentDraftParts = (submitted) => {
+    const next = (attachmentsRef.current ?? []).filter(item => !submitted.items.some(sent => sent.id === item.id && sent.file === item.file))
+    attachmentsRef.current = next
+    setAttachments(next)
+    const nextQuotes = (quotesRef.current ?? []).filter(quote => !submitted.quotes.includes(quote))
+    quotesRef.current = nextQuotes
+    setQuotes(nextQuotes)
   }
 
   const stop = useCallback(async () => {
@@ -2180,6 +2205,8 @@ export const Composer = memo(function Composer({
       'aria-label': effectivePlaceholder,
       'data-bt-composer-input': '',
       onChange: (event) => {
+        const draft = [...activeSends.current].find(item => sameSendDraft(item, chatKey, composeQuotedMessage(quotes, text.trim()), attachments))
+        if (draft && event.target.value !== text) removeSentDraftParts(draft)
         draftEditSeqRef.current += 1
         setText(event.target.value)
         setReferenceTrigger(null)

@@ -7,6 +7,7 @@ import { sameVersion } from '../dsh-offer.js'
 import { t } from '../i18n.js'
 import { lookOf } from '../mark.js'
 import { needsIdleSample } from '../polling.js'
+import { newSendRequestId, updateSendRequest } from '../send-request.js'
 import { countCards, createSource, heldCardKey } from '../sources.js'
 import { currentPart } from '../text.js'
 
@@ -362,13 +363,36 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomTodoCheck: (roomId, id, done) => after(call('room-todo', { roomId, id, done })),
     roomTodoRemove: (roomId, id) => after(call('room-todo', { roomId, id, action: 'remove' })),
     roomTodoClear: roomId => after(call('room-todo', { roomId, action: 'clear' })),
-    send: (sessionId, text, options = {}) => after(call('send', {
-      sessionId: partFor(sessionId),
-      text,
-      ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
-      ...(options.images?.length ? { images: options.images } : {}),
-      ...(options.files?.length ? { files: options.files } : {}),
-    })),
+    send: (sessionId, text, options = {}) => {
+      const request = options.request ?? { requestId: options.requestId ?? newSendRequestId() }
+      const payload = {
+        sessionId: partFor(sessionId),
+        text,
+        requestId: request.requestId,
+        ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
+        ...(options.images?.length ? { images: options.images } : {}),
+        ...(options.files?.length ? { files: options.files } : {}),
+      }
+      const dispatch = async body => {
+        const result = await call('send', body)
+        if (result !== true) throw new Error(t('Request failed'))
+        return result
+      }
+      const send = async () => {
+        try {
+          return await dispatch(payload)
+        } catch (error) {
+          if (!updateSendRequest(request, error) || options.requestId || request.restageAttachments) throw error
+          try {
+            return await dispatch({ ...payload, requestId: request.requestId })
+          } catch (retryError) {
+            updateSendRequest(request, retryError)
+            throw retryError
+          }
+        }
+      }
+      return after(send())
+    },
     stageImage: (mediaType, data, name, signal) => call('stage-image', { mediaType, data, ...(name ? { name } : {}) }, signal),
     stageFile: (name, data, mediaType, signal) => call('stage-file', { name, data, ...(mediaType ? { mediaType } : {}) }, signal),
     stopChat: botId => after(call('stop-chat', { botId })),

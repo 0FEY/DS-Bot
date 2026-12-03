@@ -2,6 +2,7 @@ import { createElement as h, memo, useCallback, useEffect, useLayoutEffect, useM
 import { createPortal } from 'react-dom'
 import { chatOfSession } from '../../../ds-bot/src/client/draft-keep.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { newSendRequestId, updateSendRequest } from '../../../ds-bot/src/client/send-request.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { TextSelectionAction } from '../../../ds-bot/src/client/text-annotation.js'
 import { writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
@@ -38,8 +39,6 @@ export {
   mergeLatestPage,
   pruneFailedSends,
 }
-
-let pendingSendSeq = 0
 
 const WORKSPACE_FILE_MIME = 'application/x-dsb-workspace-file'
 
@@ -490,6 +489,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const send = useCallback(async (text, items = [], options = {}) => {
     transcriptRef.current?.followBottom?.()
     const myGen = sendGen.current
+    const request = options.request ?? { requestId: newSendRequestId() }
     const sendMode = options?.mode === 'steer' ? 'steer' : (options?.mode === 'queue' ? 'queue' : undefined)
     const pendingAttachments = items.map(item => (item.isImage
       ? { type: 'image', attachment: { name: item.name, previewUrl: item.previewUrl } }
@@ -497,7 +497,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     const imageCount = items.filter(item => item.isImage).length
     const fileCount = items.length - imageCount
     const entry = {
-      requestId: `pending-${++pendingSendSeq}`,
+      requestId: request.requestId,
       queued: runningRef.current && !isRoomRef.current && sendMode !== 'steer',
       kind: 'user',
       text,
@@ -513,32 +513,30 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     setPending(list => [...list, entry])
     const targetId = composerSessionId
     const cancelSent = actions.noteSent(targetId, { requestId: entry.requestId, text: entry.text, time: entry.time })
-    let lastHadPreStaged = false
+    let staged
     const dispatchSend = async (forceReupload) => {
-      const { images: imageIds, files: fileIds, hadPreStaged } = await stageAttachmentItems(items, actions, {
-        forceReupload,
-        pendingUploads: options?.pendingUploads,
-        limits: options?.limits,
-        sessionId: targetId,
-      })
-      if (!forceReupload) lastHadPreStaged = hadPreStaged
+      if (staged === undefined || forceReupload) {
+        staged = await stageAttachmentItems(items, actions, {
+          forceReupload,
+          pendingUploads: options?.pendingUploads,
+          limits: options?.limits,
+          sessionId: targetId,
+        })
+      }
       const sendOpts = {
-        ...(imageIds.length > 0 ? { images: imageIds } : {}),
-        ...(fileIds.length > 0 ? { files: fileIds } : {}),
+        requestId: request.requestId,
+        ...(staged.images.length > 0 ? { images: staged.images } : {}),
+        ...(staged.files.length > 0 ? { files: staged.files } : {}),
         ...(sendMode === 'steer' ? { mode: 'steer' } : {}),
       }
-      if (Object.keys(sendOpts).length > 0) {
-        await actions.send(targetId, text, sendOpts)
-      } else {
-        await actions.send(targetId, text)
-      }
+      await actions.send(targetId, text, sendOpts)
     }
     try {
       try {
-        await dispatchSend(false)
+        await dispatchSend(request.restageAttachments === true)
       } catch (firstError) {
-        if (firstError?.code === 'bot/stale' && lastHadPreStaged) {
-          await dispatchSend(true)
+        if (updateSendRequest(request, firstError) || (firstError?.code === 'bot/stale' && staged?.hadPreStaged)) {
+          await dispatchSend(request.restageAttachments === true || firstError.code === 'bot/stale')
         } else {
           throw firstError
         }
@@ -548,6 +546,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       entry.settled = true
       if (entry.removed) revokeEntryUrls(entry)
     } catch (error) {
+      updateSendRequest(request, error)
       if (typeof cancelSent === 'function') cancelSent()
       if (sendGen.current === myGen) {
         entry.removed = true

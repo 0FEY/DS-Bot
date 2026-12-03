@@ -220,7 +220,7 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Mounts a Bot's chat with `prefs` in the roster, types a draft, and returns the
 // send log plus the rendered tree accessor.
-const view = (prefs, ready = true, question, { ui = {} } = {}) => {
+const view = (prefs, ready = true, question, { ui = {}, waitForSend } = {}) => {
   const listeners = new Set()
   const sent = []
   const answered = []
@@ -228,7 +228,7 @@ const view = (prefs, ready = true, question, { ui = {} } = {}) => {
   const team = {
     actions: {
       noteSent() {},
-      send: async (sessionId, text) => { sent.push([sessionId, text]) },
+      send: async (sessionId, text) => { sent.push([sessionId, text]); await waitForSend?.() },
       speech: () => undefined,
       openVoice() {},
       clearQuote() {},
@@ -266,6 +266,26 @@ test('with Enter sending on, a plain Enter sends the draft and clears it', async
   assert.equal(event.prevented, true)
   assert.deepEqual(plain(sent), [['b1', 'hi']])
   assert.equal(textarea(tree()).props.value, '')
+})
+
+test('the draft remains visible and cannot be submitted twice while awaiting the Web send acknowledgment', async () => {
+  let acknowledge
+  const waitForSend = () => new Promise(resolve => { acknowledge = resolve })
+  const { sent, tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    textarea(tree()).props.onKeyDown(enter())
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(sendButton(tree()).props.disabled, true)
+    textarea(tree()).props.onKeyDown(enter())
+    await tick()
+    assert.deepEqual(plain(sent), [['b1', 'hi']])
+    acknowledge(true)
+    await tick()
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
 })
 
 test('with Enter sending off, a plain Enter is a newline and the send button sends', async () => {
@@ -580,9 +600,11 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
   const stagedImages = []
   const stagedFiles = []
   const sentCalls = []
+  const attemptedSends = []
   const stoppedBots = []
   const stoppedRooms = []
   let failSendOnce = false
+  let restageOnRetry = false
   const statusMap = new Map([['b1', { running: true }]])
   const roster = {
     ready: true,
@@ -608,7 +630,15 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
         return { id: `file-${stagedFiles.length}` }
       },
       send: async (...args) => {
+        attemptedSends.push(args)
         if (failSendOnce) { failSendOnce = false; throw new Error('Network dropped') }
+        if (restageOnRetry) {
+          restageOnRetry = false
+          throw Object.assign(new Error('Not stored yet'), {
+            code: 'bot/unavailable',
+            details: { requestId: 'host-id', restageAttachments: true },
+          })
+        }
         sentCalls.push(args)
       },
       stopChat: async (botId) => { stoppedBots.push(botId) },
@@ -684,6 +714,7 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(revokedUrls.length, 0, 'failed send must not revoke restored preview URL')
 
     // Retry succeeds and reuses/stages image + file before calling actions.send.
+    restageOnRetry = true
     sendButton(tree).props.onClick()
     await tick()
     await tick()
@@ -694,6 +725,12 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(lastSent[1], '')
     assert.equal(lastSent[2]?.images?.length, 1)
     assert.equal(lastSent[2]?.files?.length, 1)
+    const [initial, resend, restaged] = attemptedSends.slice(-3).map(args => args[2])
+    assert.ok(initial.requestId, 'the first attempt has a client request ID')
+    assert.equal(resend.requestId, initial.requestId, 'manual resend keeps the original request ID')
+    assert.equal(restaged.requestId, 'host-id', 'restaging keeps the ID returned by the host')
+    assert.notDeepEqual(restaged.images, resend.images)
+    assert.notDeepEqual(restaged.files, resend.files)
 
     // Removing a staged image revokes its preview URL immediately.
     const img2 = { name: 'two.png', type: 'image/png', size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer }

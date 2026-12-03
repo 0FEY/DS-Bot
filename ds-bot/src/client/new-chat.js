@@ -8,6 +8,7 @@ import { QUICK_EDGES, useFlip, useGlide, useMorph } from './motion.js'
 import { t } from './i18n.js'
 import { sendsOnEnter } from './enter-key.js'
 import { PasteCard, foldPastedText } from './paste-card.js'
+import { sendDraft } from './send-request.js'
 
 export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = useState('')
@@ -25,6 +26,16 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [draft, setDraft] = useState(mode === 'create' ? { name: '', fromList: false, sectionId } : null)
   const inputRef = useRef(null)
   const messageRef = useRef(null)
+  const pendingSend = useRef(null)
+  const pendingRoom = useRef(null)
+  const send = (sessionId, text) => sendDraft(actions.send, pendingSend, sessionId, text)
+  const roomFor = async (members, options) => {
+    const key = JSON.stringify([members, options])
+    if (pendingRoom.current?.key === key) return pendingRoom.current.room
+    const room = await actions.createRoom(members, options)
+    pendingRoom.current = { key, room }
+    return room
+  }
   const draftText = () => `${message}${pasted?.text ?? ''}`
   const close = () => actions.closeOverlay()
   useEscape(close)
@@ -57,7 +68,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (bot.hidden || (sectionId && bot.sectionId !== sectionId)) {
       await actions.setFlags(bot.id, { ...(bot.hidden ? { hidden: false } : {}), ...(sectionId ? { sectionId } : {}) })
     }
-    if (draftText().trim()) await actions.send(bot.id, draftText().trim())
+    if (draftText().trim()) await send(bot.id, draftText().trim())
     actions.openSession(bot.id)
     close()
   })
@@ -78,8 +89,8 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const makeGroup = async () => {
     if (admin === null || picked.length === 0) return
     const text = draftText().trim()
-    const room = await actions.createRoom([admin, ...picked], { admin, ...(sectionId ? { sectionId } : {}), ...(text ? {} : { greet: true }) })
-    if (text) await actions.send(room.id, text)
+    const room = await roomFor([admin, ...picked], { admin, ...(sectionId ? { sectionId } : {}), ...(text ? {} : { greet: true }) })
+    if (text) await send(room.id, text)
     actions.openSession(room.id)
     close()
   }
@@ -90,13 +101,13 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (text === '' || picked.length === 0) return
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId })
-      await actions.send(picked[0], text)
+      await send(picked[0], text)
       actions.openSession(picked[0])
       close()
       return
     }
-    const room = await actions.createRoom(picked, sectionId ? { sectionId } : {})
-    await actions.send(room.id, text)
+    const room = await roomFor(picked, sectionId ? { sectionId } : {})
+    await send(room.id, text)
     actions.openSession(room.id)
     close()
   })
