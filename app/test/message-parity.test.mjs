@@ -1458,6 +1458,8 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     { md: '这是**“重要”**内容', strong: ['“重要”'], em: [], literalStars: false },
     { md: '支持**（可选）**功能与**(括号)**说明', strong: ['（可选）', '(括号)'], em: [], literalStars: false },
     { md: '中文**"引号"**后面', strong: ['"引号"'], em: [], literalStars: false },
+    { md: '运行**`npm test`**验证与中文**`code`**后续', strong: ['npm test', 'code'], em: [], literalStars: false },
+    { md: '中文**[链接](https://example.com)**后续', strong: ['链接'], em: [], literalStars: false },
     { md: 'WWST**「认证」**API 和 2026**（草案）**v2', strong: ['「认证」', '（草案）'], em: [], literalStars: false },
     { md: '**中文**「补充」**更多**', strong: ['中文', '更多'], em: [], literalStars: false },
     { md: '*一**中文**，后面*', strong: ['中文'], em: ['一中文，后面'], literalStars: false },
@@ -1468,6 +1470,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     { md: '中文**%s**后续', strong: [], em: [], literalStars: true },
     { md: '中文**&foo**后续', strong: [], em: [], literalStars: true },
     { md: 'foo**(bar)**baz', strong: [], em: [], literalStars: true },
+    { md: '**foo(bar)**baz', strong: [], em: [], literalStars: true },
   ]
   for (const { md: sample, strong: expectedStrongs, em: expectedEms, literalStars } of bidirectionalSamples) {
     const sampleView = mountDom(React.createElement(MarkdownText, {

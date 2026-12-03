@@ -323,7 +323,7 @@ function walkMarkdownProse(text, onProseChar) {
 }
 
 const CJK_CHARACTER_RE = /\p{Script_Extensions=Han}|\p{Script_Extensions=Hiragana}|\p{Script_Extensions=Katakana}|\p{Script_Extensions=Hangul}|\p{Script_Extensions=Bopomofo}/u
-const OPEN_PUNCT_RE = /[\p{Ps}\p{Pi}"']/u
+const OPEN_PUNCT_RE = /[\p{Ps}\p{Pi}"'`]/u
 const CJK_OPEN_PUNCT_RE = /[「『（【《〈〔｛［“‘〝〖〘〚]/
 const CJK_CLOSE_PUNCT_RE = /[」』）】》〉〕｝］”’〟〗〙〛！？。，、：；]/
 
@@ -377,9 +377,11 @@ function tokenizeCjkFriendlyAttention(effects, ok, nok) {
       || (before === constants.characterGroupPunctuation && Boolean(after))
       || attentionMarkers.includes(previous)
     const markerCount = token.end.offset - token.start.offset
-    // Allow `**` / `***` to open only before explicit opening punctuation (`Ps`/`Pi`/`"`/`'`)
+    // Allow `**` / `***` to open only before explicit opening punctuation (`Ps`/`Pi`/`"`/`'`/`` ` ``)
     // in CJK prose or before CJK opening punctuation, avoiding false positives on `@`/`#`/`/`/`-`
     // and preventing closing/terminal punctuation (`*一**中文**，后面*`) from acting as an opener.
+    // Keep both open and close anchored on at least one CJK char/punctuation so pure ASCII
+    // CommonMark (`foo**(bar)**baz`, `**foo(bar)**baz`) stays untouched.
     const cjkStrongOpen = markerCount >= 2 && (
       (isCjkCharacter(previous) && isOpenPunct(code))
       || (previous !== null && !before && isCjkOpenPunct(code))
