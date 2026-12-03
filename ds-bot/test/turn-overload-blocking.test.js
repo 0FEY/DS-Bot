@@ -255,3 +255,70 @@ test('wakeFailedTurnInbox normalizes raw codes: capacity LOCAL_AGENT_ERROR wakes
   await flush()
   assert.equal(sent.length, 2)
 })
+
+test('rememberFailure tracks consecutive failed turns, avoids double counting one turn, and resets after success', () => {
+  const listeners = new Map()
+  const bot = { id: 'b1', name: 'Helper', appliedModel: 'deepseek-official/deepseek-chat' }
+  const rt = {
+    ctx: {
+      on(name, fn) {
+        const list = listeners.get(name) ?? []
+        list.push(fn)
+        listeners.set(name, list)
+      },
+      get: () => undefined,
+    },
+    state: { bots: { b1: bot }, rooms: {}, questions: {}, views: {}, exchangeTurns: {} },
+    chatOwners: new Map([['b1', 'b1']]),
+    groupOwners: new Map(),
+    isBotSession: id => id === 'b1',
+    roomOf: () => undefined,
+    selfOf: () => 'b1',
+    botOf: id => (id === 'b1' ? bot : undefined),
+    noteFailure: () => {},
+    save: async () => {},
+    warn: () => {},
+    switchJobs: () => [],
+    userAnswered: () => {},
+  }
+  installTurns(rt)
+  const emitEvent = (session, event) => {
+    for (const fn of listeners.get('session/event') ?? []) fn(session, event)
+  }
+  const session = { id: 'b1', requestHeader: () => ({ config: { provider: 'deepseek-official', model: 'deepseek-chat' } }) }
+
+  // First failure on turn 1 -> consecutive = 1.
+  emitEvent(session, { type: 'turn/start', data: { turn: 1 } })
+  emitEvent(session, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: '400 bad request' } } } })
+  assert.equal(bot.failures?.b1?.turn, 1)
+  assert.equal(bot.failures?.b1?.consecutive, 1)
+
+  // Re-emitting error for the same turn 1 does not double count.
+  emitEvent(session, { type: 'turn/start', data: { turn: 1 } })
+  emitEvent(session, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: '400 bad request' } } } })
+  assert.equal(bot.failures?.b1?.turn, 1)
+  assert.equal(bot.failures?.b1?.consecutive, 1)
+
+  // Second consecutive failure on turn 2 -> consecutive = 2.
+  emitEvent(session, { type: 'turn/start', data: { turn: 2 } })
+  emitEvent(session, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER', message: '500 upstream error' } } } })
+  assert.equal(bot.failures?.b1?.turn, 2)
+  assert.equal(bot.failures?.b1?.consecutive, 2)
+
+  // Third consecutive failure on turn 3 -> consecutive = 3.
+  emitEvent(session, { type: 'turn/start', data: { turn: 3 } })
+  emitEvent(session, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'CONTENT_POLICY', message: 'blocked' } } } })
+  assert.equal(bot.failures?.b1?.turn, 3)
+  assert.equal(bot.failures?.b1?.consecutive, 3)
+
+  // Successful turn 4 clears bot.failures via forgetFailure.
+  emitEvent(session, { type: 'turn/start', data: { turn: 4 } })
+  emitEvent(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  assert.equal(bot.failures, undefined)
+
+  // Next failure on turn 5 starts back at consecutive = 1.
+  emitEvent(session, { type: 'turn/start', data: { turn: 5 } })
+  emitEvent(session, { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER', message: '502 bad gateway' } } } })
+  assert.equal(bot.failures?.b1?.turn, 5)
+  assert.equal(bot.failures?.b1?.consecutive, 1)
+})
