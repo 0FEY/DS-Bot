@@ -26840,14 +26840,15 @@ var normalizeDraftQuotes = (quotes) => {
     const quote = typeof item?.quote === "string" ? item.quote.trim() : "";
     if (quote === "") continue;
     const note = typeof item?.note === "string" ? item.note.trim() : "";
-    out.push({ quote, note });
+    const id = typeof item?.id === "string" && item.id !== "" ? item.id : void 0;
+    out.push({ quote, note, ...id ? { id } : {} });
   }
   return out;
 };
 var draftQuotesEqual = (a, b2) => {
   if (a.length !== b2.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
+    if (a[i].id !== b2[i].id || a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
   }
   return true;
 };

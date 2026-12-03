@@ -122,7 +122,7 @@ const MAX_DRAFT_REVISIONS = 256
 let draftRevisionSeq = 0
 const nextDraftRevision = () => ++draftRevisionSeq
 const sameDraftFile = (a, b) => a.file === b.file && a.pastedText === b.pastedText
-const sameDraftQuote = (a, b) => a.quote === b.quote && a.note === b.note
+const sameDraftQuote = (a, b) => a.id === b.id && a.quote === b.quote && a.note.trim() === b.note.trim()
 const sameDraftFiles = (a, b) => a.length === b.length && a.every((item, i) => sameDraftFile(item, b[i]))
 const sameDraftQuotes = (a, b) => a.length === b.length && a.every((item, i) => sameDraftQuote(item, b[i]))
 const draftRevision = id => lruGet(draftRevisions, id)?.revision
@@ -376,8 +376,7 @@ function useInput(field, textRef, setText, setCaret, onEdit) {
 
 const draftQuotesByChat = new Map()
 const MAX_DRAFT_QUOTES = 256
-let quoteSeq = 0
-const nextQuoteId = () => `q-${++quoteSeq}`
+const nextQuoteId = () => `q-${newSendRequestId()}`
 
 function hydrateDraftQuotes(rawList) {
   if (!Array.isArray(rawList) || rawList.length === 0) return []
@@ -386,7 +385,7 @@ function hydrateDraftQuotes(rawList) {
     const quote = typeof item?.quote === 'string' ? item.quote.trim() : ''
     if (quote === '') continue
     const note = typeof item?.note === 'string' ? item.note.trim() : ''
-    out.push({ id: nextQuoteId(), quote, note })
+    out.push({ id: item.id ?? nextQuoteId(), quote, note })
   }
   return out
 }
@@ -826,7 +825,7 @@ export const Composer = memo(function Composer({
     if (list.length > 0) {
       const baseSnapshot = (scopeId && hasLocalDraftStorage()) ? JSON.stringify(readDraftQuotes(scopeId)) : '[]'
       lruSet(draftQuotesByChat, targetKey, {
-        quotes: list.map(item => ({ quote: item.quote, note: item.note ?? '' })),
+        quotes: list.map(item => ({ id: item.id, quote: item.quote, note: item.note ?? '' })),
         baseSnapshot,
       }, MAX_DRAFT_QUOTES)
     } else {
@@ -2162,7 +2161,7 @@ export const Composer = memo(function Composer({
           setText('')
           setCaret(0)
         }
-        quotesRef.current = withoutSentParts(quotesRef.current, draft.quotes, sameView ? (a, b) => a === b : sameDraftQuote)
+        quotesRef.current = withoutSentParts(quotesRef.current, draft.quotes, sameDraftQuote)
         attachmentsRef.current = next
         setQuotes(quotesRef.current)
         setAttachments(next)
