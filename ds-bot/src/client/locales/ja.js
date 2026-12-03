@@ -1767,6 +1767,8 @@ export const JA = {
   "Start a new part": "新しいパートに切り替え",
   "The model service blocked this input.": "モデルサービスがこの入力をブロックしました。",
   "Start a clean part": "新しい空のパートを開始",
+  "Start a clean conversation part; earlier messages stay searchable": "新しい空の会話パートを開始します。以前のメッセージも検索できます",
+  "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "{count} 回連続で失敗しました。新しい空のパートを開始すると、詰まったコンテキストや上流のブロックを解消できる場合があります。",
   "Starting a new part…": "新しいパートに切り替え中…",
   "The model service refused the request": "モデルサービスがリクエストを拒否しました",
   "The model service blocked this input": "モデルサービスがこの入力をブロックしました",

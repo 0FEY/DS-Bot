@@ -109,7 +109,7 @@ function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, la
   const ops = account ? { hooks: { account: { subscribe: () => () => {}, getSnapshot: () => ({ view: account }) } } } : {}
   const actions = {
     resume: async (id) => { calls.push(['resume', id]); if (actions.failResume) throw new Error(actions.failResume) },
-    newPart: async (id, sid) => { calls.push(['newPart', id, sid]); if (actions.failNewPart) throw new Error(actions.failNewPart) },
+    newPart: async (id, sid, options) => { calls.push(options ? ['newPart', id, sid, { ...options }] : ['newPart', id, sid]); if (actions.failNewPart) throw new Error(actions.failNewPart) },
     updateBot: async (id, patch) => { calls.push(['updateBot', id, { ...patch }]); if (actions.failUpdate) throw new Error(actions.failUpdate) },
     signIn: () => calls.push(['signIn']),
     canSignIn: () => signIn,
@@ -662,4 +662,116 @@ test('REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID, and UNKNOWN_MODEL show clear copy
 
   const unknownModel = cell({ code: 'UNKNOWN_MODEL', message: 'model_not_found' })
   assert.deepEqual(labels(unknownModel.buttons(unknownModel.render())), ['Pick another model', 'Retry'])
+})
+
+test('consecutive >= 2 recoverable failures show a clean-part hint and secondary Start a clean part button', async () => {
+  for (const code of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'SERVER']) {
+    const repeated = cell({
+      code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code, consecutive: 2, message: 'upstream error' } } },
+    })
+    const tree = repeated.render()
+    const hints = walk(tree, node => node.props?.className === 'bt-fail-hint')
+    assert.equal(hints.length, 1, code)
+    assert.equal(textOf(hints[0]), 'Failed 2 times in a row. Starting a clean part can clear stuck context or upstream blocks.')
+    const list = repeated.buttons(tree)
+    assert.deepEqual(labels(list), ['Retry', 'Start a clean part'], code)
+    assert.equal(list[0].primary, true, `${code} keeps Retry primary`)
+    assert.equal(list[1].primary, false, `${code} keeps Start a clean part secondary`)
+
+    list[1].node.props.onClick()
+    await tick()
+    assert.deepEqual(repeated.calls, [['newPart', 'chief', 'chief-part', { clean: true }]], code)
+
+    // Single failure (consecutive: 1) does not show the hint or button.
+    const single = cell({
+      code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code, consecutive: 1, message: 'upstream error' } } },
+    })
+    const singleTree = single.render()
+    assert.equal(walk(singleTree, node => node.props?.className === 'bt-fail-hint').length, 0, code)
+    assert.deepEqual(labels(single.buttons(singleTree)), ['Retry'], code)
+  }
+
+  // Non-recoverable codes (credentials, quota, missing model, config, paused, and 401/402/403 auth/billing statuses) never show the hint/button even when consecutive >= 2.
+  for (const entry of [
+    { code: 'MISSING_CREDENTIAL' },
+    { code: 'INVALID_CREDENTIAL' },
+    { code: 'AUTH' },
+    { code: 'HTTP_401', status: 401 },
+    { code: 'HTTP_403', status: 403 },
+    { code: 'INVALID_REQUEST', status: 401 },
+    { code: 'INVALID_REQUEST', status: 402 },
+    { code: 'INVALID_REQUEST', status: 403 },
+    { code: 'ACCOUNT_SIGN_IN_REQUIRED' },
+    { code: 'ACCOUNT_SIGNED_OUT' },
+    { code: 'ACCOUNT_TOKEN_INVALID' },
+    { code: 'QUOTA' },
+    { code: 'ACCOUNT_QUOTA' },
+    { code: 'LOCAL_AGENT_QUOTA' },
+    { code: 'LOCAL_AGENT_SIGNIN' },
+    { code: 'LOCAL_AGENT_MISSING' },
+    { code: 'NO_ADAPTER' },
+    { code: 'UNKNOWN_MODEL' },
+    { code: 'MODEL_UNSUPPORTED' },
+    { code: 'INVALID_CONFIG' },
+    { code: 'CLIENT_UPGRADE_REQUIRED' },
+    { code: 'TURN_PAUSED_LOOP' },
+    { code: 'TURN_PAUSED_SWITCH_LIMIT' },
+  ]) {
+    const nonRec = cell({
+      code: entry.code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code: entry.code, status: entry.status, consecutive: 3 } } },
+    })
+    const tree = nonRec.render()
+    assert.equal(walk(tree, node => node.props?.className === 'bt-fail-hint').length, 0, `${entry.code}:${entry.status ?? ''}`)
+    assert.equal(labels(nonRec.buttons(tree)).includes('Start a clean part'), false, `${entry.code}:${entry.status ?? ''}`)
+  }
+
+  // CONTENT_POLICY with HTTP 403 still shows the consecutive clean-part hint and button.
+  const policy403 = cell({
+    code: 'CONTENT_POLICY',
+    turn: 4,
+    bot: { failures: { 'chief-part': { turn: 4, code: 'CONTENT_POLICY', status: 403, consecutive: 2 } } },
+  })
+  assert.equal(walk(policy403.render(), node => node.props?.className === 'bt-fail-hint').length, 1)
+
+  // Codes that already offer new-part in fixes do not duplicate the button or show the hint.
+  const overflow = cell({
+    code: 'CONTEXT_WINDOW_EXCEEDED',
+    turn: 4,
+    bot: { failures: { 'chief-part': { turn: 4, code: 'CONTEXT_WINDOW_EXCEEDED', consecutive: 3 } } },
+  })
+  const overflowTree = overflow.render()
+  assert.equal(walk(overflowTree, node => node.props?.className === 'bt-fail-hint').length, 0)
+  assert.deepEqual(labels(overflow.buttons(overflowTree)), ['Start a new part', 'Pick another model', 'Retry'])
+
+  // Chinese copy reads cleanly in Chinese.
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    const zhSide = cell({
+      code: 'SERVER',
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code: 'SERVER', consecutive: 3 } } },
+    })
+    const zhTree = zhSide.render()
+    assert.equal(
+      textOf(walk(zhTree, node => node.props?.className === 'bt-fail-hint')[0]),
+      '已连续失败 3 次。换到全新的一段可清除卡住的上下文或上游拦截。',
+    )
+    assert.deepEqual(labels(zhSide.buttons(zhTree)), ['重试', '换到全新的一段'])
+  } finally {
+    off()
+  }
 })

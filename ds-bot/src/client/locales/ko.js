@@ -1795,6 +1795,8 @@ export const KO = {
   'Start a new part': '새 파트로 전환',
   'The model service blocked this input.': '모델 서비스가 이 입력을 차단했습니다.',
   'Start a clean part': '빈 파트 시작',
+  'Start a clean conversation part; earlier messages stay searchable': '빈 대화 파트를 새로 시작합니다. 이전 메시지는 계속 검색할 수 있습니다',
+  'Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.': '연속으로 {count}회 실패했습니다. 빈 파트를 새로 시작하면 막힌 컨텍스트나 업스트림 차단을 해소할 수 있습니다.',
   'Starting a new part…': '새 파트로 전환 중…',
   'The model service refused the request': '모델 서비스가 요청을 거부했습니다',
   'The model service blocked this input': '모델 서비스가 이 입력을 차단했습니다',

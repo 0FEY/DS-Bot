@@ -5,6 +5,8 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters } from 'node:util'
+import { redactSecretsForLog } from '../../shared/secret-mask.js'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, launchOf, probeEnv, runProbeCommand, spawnAgent, terminateChild } from './discover.js'
 import { EFFORT_ORDER, acpMode, isMetaToolCall, sortEfforts } from './engines.js'
@@ -20,6 +22,23 @@ const TIMEOUT_ERROR = /timed out|timeout/i
 const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
 const MODEL_EFFORT_PROBE_BUDGET_MS = 20_000
 const CANCEL_ACK_TIMEOUT_MS = 3_000
+const STDERR_KEEP_CHARS = 4_000
+const STDERR_SUMMARY_LINES = 5
+const STDERR_SUMMARY_CHARS = 600
+const EXIT_DRAIN_GRACE_MS = 250
+
+function summarizeStderr(raw) {
+  if (typeof raw !== 'string' || raw === '') return ''
+  const lines = stripVTControlCharacters(raw)
+    .split(/\r?\n/)
+    .map(line => line.split('\r').at(-1).trim())
+    .filter(Boolean)
+  if (lines.length === 0) return ''
+  const joined = redactSecretsForLog(lines.slice(-STDERR_SUMMARY_LINES).join(' | '))
+  return joined.length > STDERR_SUMMARY_CHARS
+    ? `${joined.slice(0, STDERR_SUMMARY_CHARS - 1).trimEnd()}…`
+    : joined
+}
 
 const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 // Config arrays a session or the catalog applied, stamped with the shared
@@ -204,27 +223,63 @@ export class AcpEngine {
     const child = spawnAgent(bin, args, {
       ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
-      stdio: ['pipe', 'pipe', 'inherit'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
     this.child = child
+    let stderr = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk) => {
+      stderr = `${stderr}${chunk}`.slice(-STDERR_KEEP_CHARS)
+    })
+    const readStderr = () => summarizeStderr(stderr)
+    this.lastStderr = readStderr
+    const exitError = (base) => {
+      const detail = readStderr()
+      return Object.assign(
+        new Error(detail === '' ? base : `${base}: ${detail}`),
+        { code: 'LOCAL_AGENT_EXIT' },
+      )
+    }
     const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
     wireProcess(child, peer)
+    let settledExit = false
+    let exitDrainTimer
     const gone = (error) => {
-      peer.close(error)
+      if (settledExit) return
+      settledExit = true
+      clearTimeout(exitDrainTimer)
       // A process close() let go of must not take the one that replaced it along.
-      if (this.child !== child) return
+      if (this.child !== child) {
+        peer.close(error)
+        return
+      }
       this.child = undefined
       this.peer = undefined
+      const runningWithoutPendingPrompt = []
       for (const session of this.sessions.values()) {
         session.dead = true
+        if (session.running && session.pendingPrompt === undefined) runningWithoutPendingPrompt.push(session)
+      }
+      peer.close(error)
+      for (const session of runningWithoutPendingPrompt) {
         session.push({ type: 'error', error })
       }
     }
-    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    const onProcessEnded = (code, signal) => {
+      gone(exitError(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`))
+    }
+    // Wait for `close` so buffered stdout JSON-RPC replies/errors and stderr lines drain
+    // first; cap the wait after `exit` in case a grandchild keeps a stdio descriptor open.
+    child.on('exit', (code, signal) => {
+      if (settledExit) return
+      exitDrainTimer = setTimeout(() => onProcessEnded(code, signal), EXIT_DRAIN_GRACE_MS)
+      exitDrainTimer.unref?.()
+    })
+    child.on('close', (code, signal) => onProcessEnded(code, signal))
     // A CLI that cannot start at all (a broken install, a missing interpreter)
     // raises 'error', never 'exit'; unheard it takes the host down.
-    child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
+    child.on('error', error => gone(exitError(`${this.engine.name} could not start: ${error.message}`)))
     peer.notificationHandler = (method, params) => this.onNotice(method, params)
     peer.requestHandler = (method, params) => this.onRequest(method, params)
     try {
@@ -638,7 +693,7 @@ export class AcpEngine {
       } catch (error) {
         lastError = error
         const text = String(error?.message ?? error)
-        if (mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
+        if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
       }
     }
     throw lastError
@@ -666,7 +721,7 @@ export class AcpEngine {
           continue
         }
         const text = String(error?.message ?? error)
-        if (AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
+        if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
         if (++index === modes.length) {
           if (resumeOnly) throw Object.assign(new Error('the saved local agent session could not be resumed'), { code: 'LOCAL_AGENT_SESSION_LOST' })
           return { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
@@ -679,6 +734,7 @@ export class AcpEngine {
   async open(dshSessionId, openArgs) {
     if (this.usesWorkers) return this.openInWorker(dshSessionId, openArgs)
     const { cwd, mcp, resumeId, resumeOnly = false, preset, model } = openArgs
+    const hadWarmPeer = this.peer !== undefined || this.starting !== undefined
     // The catalog send-time sequence is minted synchronously, before the first
     // yield point: it orders the evidence this request's reply carries against
     // every other in-flight request and notification, whoever replies first.
@@ -752,6 +808,7 @@ export class AcpEngine {
       let modelReply
       if (modelKey !== '') {
         modelReply = await this.setOption(session, 'model', modelKey).catch((error) => {
+          if (peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
         })
       }
@@ -781,6 +838,9 @@ export class AcpEngine {
       return session
     } catch (error) {
       if (this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      if (hadWarmPeer && this.peer === undefined && !this.retired && openArgs._retriedDeadPeer !== true && error?.code === 'LOCAL_AGENT_EXIT') {
+        return this.open(dshSessionId, { ...openArgs, _retriedDeadPeer: true })
+      }
       throw error
     }
   }
@@ -988,8 +1048,24 @@ export class AcpEngine {
         const usage = usageOf(result?.usage, calls)
         session.push({ type: 'done', reason: result?.stopReason ?? 'end_turn', ...(usage ? { usage } : {}) })
       },
-      error => { if (!turn.cancelled) session.push({ type: 'error', error }) },
+      error => {
+        if (!turn.cancelled) {
+          const rawMsg = String(error?.message ?? error ?? '')
+          const detail = (this.peer !== peer || /^(?:internal error|request failed)$/i.test(rawMsg.trim()))
+            ? (this.lastStderr?.() ?? '')
+            : ''
+          const enriched = detail !== '' && !rawMsg.includes(detail)
+            ? Object.assign(new Error(`${rawMsg}: ${detail}`), {
+                ...(error?.code === undefined ? {} : { code: error.code }),
+                ...(error?.data === undefined ? {} : { data: error.data }),
+                ...(error?.status === undefined ? {} : { status: error.status }),
+              })
+            : error
+          session.push({ type: 'error', error: enriched })
+        }
+      },
     ).finally(() => {
+      if (session.pendingPrompt === reply) session.pendingPrompt = undefined
       if (session.promptTurn === turn) session.running = false
       signal?.removeEventListener('abort', onAbort)
     })

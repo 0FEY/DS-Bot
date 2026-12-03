@@ -1918,6 +1918,8 @@ var init_zh = __esm({
       "Start a new part": "换到新的一段",
       "The model service blocked this input.": "模型服务拦截了这次输入。",
       "Start a clean part": "换到全新的一段",
+      "Start a clean conversation part; earlier messages stay searchable": "开启全新的一段对话，旧消息仍可翻查与搜索",
+      "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "已连续失败 {count} 次。换到全新的一段可清除卡住的上下文或上游拦截。",
       "Starting a new part…": "正在换到新的一段…",
       "The model service refused the request": "模型服务拒绝了请求",
       "The model service blocked this input": "模型服务拦截了这次输入",
@@ -5583,6 +5585,8 @@ var init_ja = __esm({
       "Start a new part": "新しいパートに切り替え",
       "The model service blocked this input.": "モデルサービスがこの入力をブロックしました。",
       "Start a clean part": "新しい空のパートを開始",
+      "Start a clean conversation part; earlier messages stay searchable": "新しい空の会話パートを開始します。以前のメッセージも検索できます",
+      "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "{count} 回連続で失敗しました。新しい空のパートを開始すると、詰まったコンテキストや上流のブロックを解消できる場合があります。",
       "Starting a new part…": "新しいパートに切り替え中…",
       "The model service refused the request": "モデルサービスがリクエストを拒否しました",
       "The model service blocked this input": "モデルサービスがこの入力をブロックしました",
@@ -9845,6 +9849,8 @@ var init_ko = __esm({
       "Start a new part": "새 파트로 전환",
       "The model service blocked this input.": "모델 서비스가 이 입력을 차단했습니다.",
       "Start a clean part": "빈 파트 시작",
+      "Start a clean conversation part; earlier messages stay searchable": "빈 대화 파트를 새로 시작합니다. 이전 메시지는 계속 검색할 수 있습니다",
+      "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "연속으로 {count}회 실패했습니다. 빈 파트를 새로 시작하면 막힌 컨텍스트나 업스트림 차단을 해소할 수 있습니다.",
       "Starting a new part…": "새 파트로 전환 중…",
       "The model service refused the request": "모델 서비스가 요청을 거부했습니다",
       "The model service blocked this input": "모델 서비스가 이 입력을 차단했습니다",
@@ -14113,6 +14119,8 @@ var init_es = __esm({
       "Start a new part": "Iniciar una nueva parte",
       "The model service blocked this input.": "El servicio del modelo bloqueó esta entrada.",
       "Start a clean part": "Iniciar una parte desde cero",
+      "Start a clean conversation part; earlier messages stay searchable": "Inicia una parte nueva desde cero; los mensajes anteriores siguen siendo buscables",
+      "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "Falló {count} veces seguidas. Iniciar una parte desde cero puede despejar contexto atascado o bloqueos del servicio.",
       "Starting a new part…": "Iniciando una nueva parte…",
       "The model service refused the request": "El servicio de modelos rechazó la solicitud",
       "The model service blocked this input": "El servicio de modelos bloqueó esta entrada",
@@ -18342,6 +18350,8 @@ var init_fr = __esm({
       "Start a new part": "Passer à une nouvelle partie",
       "The model service blocked this input.": "Le service du modèle a bloqué cette entrée.",
       "Start a clean part": "Démarrer une partie vierge",
+      "Start a clean conversation part; earlier messages stay searchable": "Démarre une nouvelle partie vierge ; les messages précédents restent recherchables",
+      "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "Échec {count} fois de suite. Démarrer une partie vierge peut débloquer un contexte figé ou un blocage en amont.",
       "Starting a new part…": "Passage à une nouvelle partie…",
       "The model service refused the request": "Le service de modèles a refusé la requête",
       "The model service blocked this input": "Le service de modèles a bloqué cette entrée",
@@ -22604,6 +22614,8 @@ var init_de = __esm({
       "Start a new part": "Neuen Abschnitt starten",
       "The model service blocked this input.": "Der Modelldienst hat diese Eingabe blockiert.",
       "Start a clean part": "Leeren Abschnitt starten",
+      "Start a clean conversation part; earlier messages stay searchable": "Startet einen neuen leeren Abschnitt; frühere Nachrichten bleiben durchsuchbar",
+      "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "{count} Mal hintereinander fehlgeschlagen. Ein leerer Abschnitt kann feststeckenden Kontext oder vorgelagerte Blockierungen lösen.",
       "Starting a new part…": "Neuer Abschnitt wird gestartet…",
       "The model service refused the request": "Der Modelldienst hat die Anfrage abgelehnt",
       "The model service blocked this input": "Der Modelldienst hat diese Eingabe blockiert",
@@ -34282,8 +34294,13 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     removeProvider: (provider) => after(call2("provider-remove", { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
     resume: (botId) => after(call2("resume", { botId })),
-    // Escape hatch when continuous context overflow prevents auto-switching.
-    newPart: (botId, sessionId) => after(call2("new-part", { botId, ...sessionId ? { sessionId } : {} })),
+    // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
+    newPart: (botId, sessionId, options) => after(call2("new-part", {
+      botId,
+      ...sessionId ? { sessionId } : {},
+      ...options?.manual ? { manual: true } : {},
+      ...options?.clean ? { clean: true } : {}
+    })),
     folders: () => call2("folders"),
     folderPick: () => call2("folder-pick"),
     folderList: (path2, options) => call2("folder-list", { path: path2 ?? "", ...options?.includeHidden ? { includeHidden: true } : {} }),
@@ -54389,6 +54406,37 @@ var CONNECTOR_CSS = `
 .dv-q-textarea{field-sizing:content;min-height:66px;max-height:240px;overflow-y:auto;line-height:22px}
 `;
 
+// src/shared/failure-recovery.js
+var NON_CONSECUTIVE_RECOVERY_CODES = /* @__PURE__ */ new Set([
+  "MISSING_CREDENTIAL",
+  "INVALID_CREDENTIAL",
+  "AUTH",
+  "HTTP_401",
+  "HTTP_403",
+  "ACCOUNT_SIGN_IN_REQUIRED",
+  "ACCOUNT_SIGNED_OUT",
+  "ACCOUNT_TOKEN_INVALID",
+  "QUOTA",
+  "ACCOUNT_QUOTA",
+  "LOCAL_AGENT_QUOTA",
+  "LOCAL_AGENT_SIGNIN",
+  "LOCAL_AGENT_MISSING",
+  "NO_ADAPTER",
+  "UNKNOWN_MODEL",
+  "MODEL_UNSUPPORTED",
+  "INVALID_CONFIG",
+  "CLIENT_UPGRADE_REQUIRED",
+  "TURN_PAUSED_LOOP",
+  "TURN_PAUSED_SWITCH_LIMIT"
+]);
+function isConsecutiveRecoverableCode(code, status) {
+  if (typeof code !== "string" || code === "" || NON_CONSECUTIVE_RECOVERY_CODES.has(code)) return false;
+  const numeric2 = status === void 0 || status === null ? NaN : Number(status);
+  if (numeric2 === 401 || numeric2 === 402) return false;
+  if (numeric2 === 403 && code !== "CONTENT_POLICY" && code !== "CONTENT_REFUSED") return false;
+  return true;
+}
+
 // src/client/turn-error.js
 var import_react44 = require("react");
 var OFFICIAL = "deepseek-official";
@@ -54669,10 +54717,11 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
     setJoining({ from: bot.model });
     actions.signIn();
   };
-  const startNewPart = () => {
+  const startNewPart = (options) => {
     setSwitching("busy");
     setError("");
-    void Promise.resolve(actions.newPart(bot.id, sessionId)).then(() => setSwitching("sent"), (failure) => {
+    const request2 = options === void 0 ? actions.newPart(bot.id, sessionId) : actions.newPart(bot.id, sessionId, options);
+    void Promise.resolve(request2).then(() => setSwitching("sent"), (failure) => {
       setSwitching("idle");
       setError(hostText(failure?.message ?? String(failure)));
     });
@@ -54688,6 +54737,8 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
     "model-settings": manageModels(actions)
   };
   const fixes = fixesFor(data.code, { canSignIn, official, topUp: topUp !== void 0, onAccount: provider === ACCOUNT }).filter((fix) => fix === "top-up" || runs[fix] !== void 0);
+  const repeatedCount = Number.isInteger(data.consecutive) ? data.consecutive : 1;
+  const repeatedCleanPart = !fixes.includes("new-part") && repeatedCount >= 2 && isConsecutiveRecoverableCode(data.code, status) && typeof actions.newPart === "function";
   const asked = isHiddenTurn(roster, sessionId, data.turn);
   const retrying = !asked && typeof actions.resume === "function" && retryShown(data.code, blocked);
   const retryFirst = retrying && (fixes.length === 0 || CREDENTIAL_CODES.has(data.code));
@@ -54705,20 +54756,28 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
       return (0, import_react44.createElement)("a", { key: fix, className: `${className} bt-fail-link`, href: data.code === "ACCOUNT_QUOTA" ? topUp : TOP_UP_URL, target: "_blank", rel: "noopener noreferrer" }, FIX_LABELS[fix]());
     }
     if (fix === "new-part") {
-      return (0, import_react44.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: startNewPart }, switching === "idle" ? FIX_LABELS[fix](data.code) : t("Starting a new part…"));
+      return (0, import_react44.createElement)("button", { key: fix, type: "button", className, disabled: switching !== "idle", onClick: () => startNewPart() }, switching === "idle" ? FIX_LABELS[fix](data.code) : t("Starting a new part…"));
     }
     const toggles = keyHere && (fix === "key" || fix === "rekey");
     return (0, import_react44.createElement)("button", { key: fix, type: "button", className, "aria-expanded": toggles ? keying : void 0, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn));
   };
   const paused = PAUSED_CODES.has(data.code);
   const retryButton = (primary) => (0, import_react44.createElement)("button", { key: "retry", type: "button", className: primary ? "bt-send bt-fail-go" : "bt-soft bt-soft-sm", disabled: retry !== "idle", onClick: resume }, retry === "idle" ? paused ? t("Continue") : t("Retry") : paused ? t("Continuing…") : t("Retrying…"));
-  const row = retryFirst ? [retryButton(true), ...fixes.map((fix) => button(fix, false))] : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null];
+  const cleanPartButton = repeatedCleanPart ? (0, import_react44.createElement)("button", {
+    key: "new-part",
+    type: "button",
+    className: "bt-soft bt-soft-sm",
+    disabled: switching !== "idle",
+    onClick: () => startNewPart({ clean: true })
+  }, switching === "idle" ? t("Start a clean part") : t("Starting a new part…")) : null;
+  const row = retryFirst ? [retryButton(true), ...fixes.map((fix) => button(fix, false)), cleanPartButton] : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null, cleanPartButton];
   if (!row.some(Boolean)) return settled();
   return (0, import_react44.createElement)(
     "div",
     { className: "bt-fail", role: "status" },
     (0, import_react44.createElement)("div", { className: "bt-fail-head" }, (0, import_react44.createElement)("span", { className: "bt-fail-dot", "aria-hidden": true }), (0, import_react44.createElement)("span", { className: "bt-fail-text" }, text)),
     reason ? (0, import_react44.createElement)("div", { className: "bt-fail-reason", "data-provider-reason": "" }, reason) : null,
+    repeatedCleanPart ? (0, import_react44.createElement)("div", { className: "bt-fail-hint" }, t("Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.", { count: repeatedCount })) : null,
     (0, import_react44.createElement)("div", { className: "bt-fail-actions" }, row),
     keying && keyHere ? (0, import_react44.createElement)(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
     error ? (0, import_react44.createElement)("div", { className: "bt-fail-error", role: "alert" }, error) : null,
@@ -54734,6 +54793,7 @@ var TURN_ERROR_CSS = `
 .bt-fail-text{min-width:0;overflow-wrap:anywhere}
 .bt-fail-reason{margin-left:15px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
 .bt-fail[data-settled] .bt-fail-reason{background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
+.bt-fail-hint{margin-left:15px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-fail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:15px}
 .bt-fail-actions .bt-fail-go{height:28px;padding:0 12px;font:inherit;font-size:12px}
 .bt-fail-link{display:inline-flex;align-items:center;box-sizing:border-box;text-decoration:none}
@@ -57988,6 +58048,8 @@ function groupFailureHint(code) {
     case "EMPTY_RESPONSE":
     case "MALFORMED_RESPONSE":
     case "INTERRUPTED":
+    case "LOCAL_AGENT_EXIT":
+    case "LOCAL_AGENT_ERROR":
       return t("Ask it to go on, or switch its model.");
     case "LOCAL_AGENT_MISSING":
     case "LOCAL_AGENT_SIGNIN":
@@ -88580,13 +88642,20 @@ registerLocalePack("de", { dict: DE, hostErrors: HOST_ERRORS_DE, dsh: DSH_DE });
 
 // src/client/command-actions.js
 var SCHEDULED_TASK = "scheduled-task";
+var NEW_PART = "new-part";
 function commandEntries({ roster, actions }) {
+  const botEntry = (sessionId) => roster.getSnapshot().byId?.[sessionId];
   const entry = (sessionId) => {
     const snapshot = roster.getSnapshot();
     return snapshot.byId?.[sessionId] ?? snapshot.roomsById?.[sessionId];
   };
   const isRoom = (sessionId) => roster.getSnapshot().roomsById?.[sessionId] !== void 0;
   const isBotSurface = (sessionId) => entry(sessionId) !== void 0;
+  const canStartNewPart = (sessionId) => {
+    if (typeof actions?.newPart !== "function" || isRoom(sessionId)) return false;
+    const bot = botEntry(sessionId);
+    return bot !== void 0 && currentPart(bot) === sessionId;
+  };
   return {
     contributions: [{
       name: SCHEDULED_TASK,
@@ -88599,6 +88668,21 @@ function commandEntries({ roster, actions }) {
         run(session) {
           const target = entry(session?.sessionId);
           if (target !== void 0) actions.openSettings("schedules", `${isRoom(session.sessionId) ? "room" : "bot"}:${target.id}`);
+        }
+      }
+    }, {
+      name: NEW_PART,
+      label: () => t("Start a new part"),
+      description: () => t("Start a clean conversation part; earlier messages stay searchable"),
+      aliases: ["换段", "新的一段", "换到新的一段"],
+      icon: RefreshIcon,
+      available: (session) => canStartNewPart(session?.sessionId),
+      ui: {
+        kind: "action",
+        run(session) {
+          const target = botEntry(session?.sessionId);
+          if (target === void 0 || !canStartNewPart(session?.sessionId)) return void 0;
+          return actions.newPart(target.id, session.sessionId, { manual: true, clean: true });
         }
       }
     }],
@@ -88619,9 +88703,33 @@ function installCommandActions(ctx, { roster, actions }) {
   return ctx.inject(["commandUi"], (scope) => {
     scope.effect(() => {
       const entries2 = commandEntries({ roster, actions });
+      const reportError2 = (name) => {
+        const log = quietly(`command/${name}`);
+        return (error) => {
+          actions.notice?.(hostText(error?.message ?? String(error)));
+          log(error);
+        };
+      };
+      const wrap2 = (entry) => {
+        const { aliases: _desktopAliases, ...dshEntry } = entry;
+        if (dshEntry.ui?.kind !== "action" || typeof dshEntry.ui.run !== "function") return dshEntry;
+        return {
+          ...dshEntry,
+          ui: {
+            ...dshEntry.ui,
+            run(session) {
+              try {
+                void Promise.resolve(dshEntry.ui.run(session)).catch(reportError2(dshEntry.name));
+              } catch (error) {
+                reportError2(dshEntry.name)(error);
+              }
+            }
+          }
+        };
+      };
       const disposers = [
-        ...entries2.contributions.map((contribution) => scope.commandUi.register(contribution)),
-        ...entries2.decorations.map((decoration) => scope.commandUi.decorate(decoration))
+        ...entries2.contributions.map((contribution) => scope.commandUi.register(wrap2(contribution))),
+        ...entries2.decorations.map((decoration) => scope.commandUi.decorate(wrap2(decoration)))
       ];
       return () => {
         for (const dispose of disposers) {

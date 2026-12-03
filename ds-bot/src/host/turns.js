@@ -1264,7 +1264,9 @@ export function install(rt) {
     const provider = session?.requestHeader?.()?.config?.provider
     const message = failure.message ? cleanText(failure.message, { redact: rt.redactSecrets }).slice(0, 500) : ''
     const failures = bot.failures ??= {}
-    failures[id] = { turn, ...failure, message, ...(provider ? { provider } : {}), at: Date.now() }
+    const prev = failures[id]
+    const consecutive = prev !== undefined && prev.turn !== turn ? (prev.consecutive ?? 1) + 1 : (prev?.consecutive ?? 1)
+    failures[id] = { turn, ...failure, message, consecutive, ...(provider ? { provider } : {}), at: Date.now() }
     const keys = Object.keys(failures)
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]

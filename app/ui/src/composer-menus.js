@@ -109,7 +109,7 @@ export function activeComposerTrigger(text, caret, { fileMentions = false } = {}
     const body = before.slice(1)
     if (!/\s/.test(body)) {
       let end = pos
-      const tokenChar = fileMentions ? /[^\s]/ : /[A-Za-z0-9_-]/
+      const tokenChar = fileMentions ? /[^\s]/ : /[\p{L}\p{N}_-]/u
       while (end < text.length && tokenChar.test(text[end])) end += 1
       return { kind: 'command', start: 0, end, query: body }
     }
@@ -435,6 +435,7 @@ export function buildSlashCommands({
     items.push({
       key: `cmd:${contrib.name}`,
       name: `/${contrib.name}`,
+      ...(Array.isArray(contrib.aliases) && contrib.aliases.length > 0 ? { aliases: contrib.aliases } : {}),
       label: typeof contrib.label === 'function' ? contrib.label() : contrib.name,
       description: typeof contrib.description === 'function' ? contrib.description() : '',
       icon: contrib.icon ?? ClockIcon,
@@ -512,7 +513,8 @@ export function buildSlashCommands({
   if (needle === '') return items
   return items.filter(item => item.name.toLowerCase().includes(needle)
     || item.label.toLowerCase().includes(needle)
-    || item.description.toLowerCase().includes(needle))
+    || item.description.toLowerCase().includes(needle)
+    || (Array.isArray(item.aliases) && item.aliases.some(alias => alias.toLowerCase().includes(needle))))
 }
 
 /**

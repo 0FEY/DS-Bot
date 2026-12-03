@@ -1503,7 +1503,19 @@ export const Composer = memo(function Composer({
     textRef.current = nextText
     setText(nextText)
     setCaret(nextCaret)
-    item.run?.()
+    setError(null)
+    const originChatKey = chatKey
+    try {
+      void Promise.resolve(item.run?.()).catch((failure) => {
+        if (mountedRef.current && chatKeyRef.current === originChatKey) {
+          setError(hostText(failure?.message ?? String(failure)))
+        }
+      })
+    } catch (failure) {
+      if (mountedRef.current && chatKeyRef.current === originChatKey) {
+        setError(hostText(failure?.message ?? String(failure)))
+      }
+    }
   }
 
   const runningCommandForRef = useRef(null)
@@ -1579,18 +1591,27 @@ export const Composer = memo(function Composer({
       }
     }
     // In Bot & group chats, submitting a bare local slash command (e.g. `/goal`,
-    // `/scheduled-task`, `/details`, `/shortcuts`) executes its action directly instead of
-    // sending the literal slash text to the Bot.
-    if (!isAgentChat && items.length === 0 && /^\/[a-z][a-z0-9_-]*$/i.test(value)) {
+    // `/new-part`, `/scheduled-task`, `/details`, `/shortcuts`) executes its action directly
+    // instead of sending the literal slash text to the Bot.
+    if (!isAgentChat && items.length === 0 && /^\/[^\s]+$/u.test(value)) {
       const bare = value.toLowerCase()
       const matched = buildSlashCommands({ roster: rosterRef.current, sessionId: originSessionId, actions })
-        .find(cmd => cmd.kind !== 'insert' && cmd.name.toLowerCase() === bare && typeof cmd.run === 'function')
+        .find(cmd => cmd.kind !== 'insert'
+          && typeof cmd.run === 'function'
+          && (cmd.name.toLowerCase() === bare
+            || (Array.isArray(cmd.aliases) && cmd.aliases.some(alias => `/${alias}`.toLowerCase() === bare))))
       if (matched) {
         textRef.current = ''
         setText('')
         setCaret(0)
         if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-        matched.run()
+        try {
+          await matched.run()
+        } catch (failure) {
+          if (mountedRef.current && chatKeyRef.current === originChatKey) {
+            setError(hostText(failure?.message ?? String(failure)))
+          }
+        }
         return
       }
     }
