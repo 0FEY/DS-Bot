@@ -4153,55 +4153,29 @@ export function install(rt) {
     }
     const foregroundRecovery = job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id
     const presetReplacement = presetAtCreation !== undefined ? freshId : undefined
-    if (bot === undefined) {
-      ;(room.parts ??= []).push(segment)
-      room.sessionId = freshId
-      if (job.resumeOrigin !== undefined) rt.peekImOrigin?.(freshId, job.resumeOrigin)
-    } else if (room !== undefined) {
-      room.segments ??= {}
-      ;(room.segments[bot.id] ??= []).push(segment)
-      room.sessions[bot.id] = freshId
-    } else if (!foregroundRecovery) {
-      pushThreadPart(bot, agent.id, freshId, segment)
-      // Read the thread again: a part the user opened meanwhile turned this one into a
-      // background thread, whose successor must be recorded for its own thread.
-      const successor = successorOfMovedPart(bot, freshId)
-      if (successor !== undefined) {
-        job.next = successor
-        // A restart pass must find this thread's new part, not the foreground chat.
-        if (state.switching[agent.id] !== undefined) state.switching[agent.id].next = successor
-      }
-    }
-    if (bot !== undefined && !job.contentBlocked) {
-      // The card's call stays in the old part: the fresh part raises it in the
-      // composer dock (and IM routing for group members) while pending, and closing it
-      // records at the part that asked it.
-      movePendingCards(agent.id, freshId)
-    }
-    // A clear arriving during creation still belongs to the part made with the old pick.
-    if (!foregroundRecovery) finishPresetClear(bot, agent.id, presetReplacement)
     const hasRuntimeLostUnread = job.runtimeLost === true && !job.bare && unreadRequestsForRuntimeLost(session, agent.id, job).length > 0
     const resume = job.resume || (job.overflow && !job.bare) || job.runtimeLost
     const handoffResume = resume && !hasRuntimeLostUnread
-    // Mark handoffPending before flipping the current-part pointer so a crash between
-    // rt.save() and flush #1 lets handOnHeld() reconstruct and deliver the same routable
-    // handoff package (including reply routing & joined requests, without stale rpcId).
-    if (!job.contentBlocked && state.switching[agent.id] !== undefined) {
-      const sanitizedInfo = resume && job.info ? carryOriginSource({}, job.info) : undefined
+    const sanitizedInfo = resume && job.info ? carryOriginSource({}, job.info) : undefined
+    // handoffPending travels in the same transaction as the current-part pointer, so a
+    // restart never sees a fresh current part without the package it still owes it.
+    const writeSwitchingMove = () => {
+      if (job.contentBlocked || state.switching[agent.id] === undefined) return
+      const switching = state.switching[agent.id]
       if (job.toolHistoryRepair === true) {
-        state.switching[agent.id].toolHistoryRepair = true
-        state.switching[agent.id].toolHistoryMinReleaseTurn = handoffResume ? 1 : 2
+        switching.toolHistoryRepair = true
+        switching.toolHistoryMinReleaseTurn = handoffResume ? 1 : 2
       }
       if (hasRuntimeLostUnread) {
-        state.switching[agent.id].runtimeLost = true
-        state.switching[agent.id].runtimeLostContext = {
+        switching.runtimeLost = true
+        switching.runtimeLostContext = {
           ...(sanitizedInfo !== undefined ? { info: sanitizedInfo } : {}),
           ...(Array.isArray(job.joined) && job.joined.length > 0 ? { joined: job.joined } : {}),
           ...(job.resumeOrigin !== undefined ? { resumeOrigin: job.resumeOrigin } : {}),
         }
       }
-      state.switching[agent.id].handoffPending = true
-      state.switching[agent.id].handoffMeta = {
+      switching.handoffPending = true
+      switching.handoffMeta = {
         resume,
         overflow: job.overflow === true,
         cutoff: job.cutoff === true,
@@ -4218,6 +4192,121 @@ export function install(rt) {
         ...(job.resumeOrigin !== undefined ? { resumeOrigin: job.resumeOrigin } : {}),
       }
     }
+    const publishMove = () => {
+      if (bot === undefined) {
+        ;(room.parts ??= []).push(segment)
+        room.sessionId = freshId
+      } else if (room !== undefined) {
+        room.segments ??= {}
+        ;(room.segments[bot.id] ??= []).push(segment)
+        room.sessions[bot.id] = freshId
+      } else if (!foregroundRecovery) {
+        pushThreadPart(bot, agent.id, freshId, segment)
+        // Read the thread again: a part the user opened meanwhile turned this one into a
+        // background thread, whose successor must be recorded for its own thread.
+        const successor = successorOfMovedPart(bot, freshId)
+        if (successor !== undefined) {
+          job.next = successor
+          // A restart pass must find this thread's new part, not the foreground chat.
+          if (state.switching[agent.id] !== undefined) state.switching[agent.id].next = successor
+        }
+      }
+      // A clear arriving during creation still belongs to the part made with the old pick.
+      if (!foregroundRecovery) finishPresetClear(bot, agent.id, presetReplacement)
+      if (bot !== undefined && !job.contentBlocked) {
+        // The card's call stays in the old part: the fresh part raises it in the
+        // composer dock (and IM routing for group members) while pending, and closing it
+        // records at the part that asked it.
+        movePendingCards(agent.id, freshId)
+      }
+      writeSwitchingMove()
+    }
+    const snapshotValue = (object, key, { array = false } = {}) => {
+      const had = Object.hasOwn(object, key)
+      const value = object[key]
+      const copy = array && Array.isArray(value) ? [...value] : undefined
+      return () => {
+        if (!had) {
+          delete object[key]
+          return
+        }
+        object[key] = value
+        if (copy !== undefined) {
+          value.length = 0
+          value.push(...copy)
+        }
+      }
+    }
+    const snapshotMove = () => {
+      const undo = []
+      const snap = (object, key, options) => {
+        if (object != null) undo.push(snapshotValue(object, key, options))
+      }
+      if (bot === undefined) {
+        snap(room, 'parts', { array: true })
+        snap(room, 'sessionId')
+      } else if (room !== undefined) {
+        snap(room.segments, bot.id, { array: true })
+        snap(room, 'segments')
+        snap(room.sessions, bot.id)
+        snap(room, 'sessions')
+      } else if (!foregroundRecovery) {
+        // Re-resolve live thread here: an earlier await may have moved foreground
+        // to a background task or shifted task indexes since `moveOn` started.
+        const liveThread = threadOf(bot, agent.id)
+        if (liveThread?.thread === 'task') {
+          const task = bot.tasks?.[liveThread.index]
+          snap(task, 'segments', { array: true })
+          snap(task, 'sessionId')
+          snap(task, 'updatedAt')
+        } else {
+          snap(bot, 'segments', { array: true })
+          snap(bot, 'sessionId')
+        }
+      }
+      if (!foregroundRecovery && bot !== undefined) snap(bot, 'agentPresetDefaultPending', { array: true })
+      if (bot !== undefined && !job.contentBlocked) {
+        snap(state.questions, agent.id)
+        snap(state.questions, freshId)
+        snap(state, 'questions')
+        snap(state.views, agent.id)
+        snap(state.views, freshId)
+        snap(state, 'views')
+      }
+      const switching = state.switching[agent.id]
+      if (switching !== undefined) {
+        const previous = { ...switching }
+        undo.push(() => {
+          for (const key of Object.keys(switching)) delete switching[key]
+          Object.assign(switching, previous)
+        })
+      }
+      const hadNext = Object.hasOwn(job, 'next')
+      const previousNext = job.next
+      undo.push(() => {
+        if (hadNext) job.next = previousNext
+        else delete job.next
+      })
+      return () => {
+        for (const restore of undo) restore()
+      }
+    }
+    const abortStaleCommit = async () => {
+      // stage()'s snapshot already reached disk before commit() observed the concurrent
+      // state change. Overwrite disk durably with the live non-stale state BEFORE
+      // archiving freshId or deleting segment-notes/<old>.md; if the overwrite fails,
+      // keep both freshId and the note intact and retain state.switching for heldBack()
+      // recovery instead of letting unmoved rollback archive freshId out from under disk.
+      try {
+        await rt.save({ required: true })
+      } catch (overwriteError) {
+        job.moved = true
+        job.kept = true
+        throw overwriteError
+      }
+      await archiveUnusedFresh()
+      if (persistedNote) void rt.deleteSegmentNotes?.([agent.id])
+    }
     if (foregroundRecovery) {
       // New notes still belong to the old part until the replacement is durable.
       const publish = () => {
@@ -4229,41 +4318,106 @@ export function install(rt) {
           finishPresetClear(bot, agent.id, presetReplacement)
         }
       }
-      await rt.save({
-        required: true,
-        stage() {
-          if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
-          const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending']
-          const previous = keys.map(key => bot[key])
-          publish()
-          return () => {
-            for (const [index, key] of keys.entries()) {
-              if (previous[index] === undefined) delete bot[key]
-              else bot[key] = previous[index]
+      let commitCalled = false
+      let staleOnCommit = false
+      const commit = () => {
+        if (commitCalled) return
+        commitCalled = true
+        if (isGoneOrStale()) {
+          staleOnCommit = true
+          return
+        }
+        publish()
+        job.moved = true
+        if (state.switching[agent.id] !== undefined) delete state.switching[agent.id].freshId
+      }
+      try {
+        await rt.save({
+          required: true,
+          stage() {
+            if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
+            const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending']
+            const previous = keys.map(key => bot[key])
+            publish()
+            return () => {
+              for (const [index, key] of keys.entries()) {
+                if (previous[index] === undefined) delete bot[key]
+                else bot[key] = previous[index]
+              }
             }
-          }
-        },
-        commit: publish,
-      })
-      job.moved = true
-      if (state.switching[agent.id] !== undefined) delete state.switching[agent.id].freshId
+          },
+          commit,
+        })
+      } catch (saveError) {
+        if (!commitCalled) {
+          if (persistedNote) void rt.deleteSegmentNotes?.([agent.id])
+        } else if (staleOnCommit) {
+          job.moved = true
+          job.kept = true
+        }
+        throw saveError
+      }
+      if (!commitCalled) commit()
+      if (staleOnCommit) {
+        await abortStaleCommit()
+        return
+      }
       try {
         rt.retireForegroundNotes?.(bot.id, freshId)
       } catch (error) {
         rt.warn('ds-bot: previous notes for %s were not retired: %s', name, error)
       }
     } else {
-      try {
-        await rt.save({ required: true })
-      } catch (saveError) {
-        // The current-part pointer and handoffPending were already mutated in memory;
-        // keep state.switching for heldBack() recovery instead of running unmoved rollback.
+      let commitCalled = false
+      let staleOnCommit = false
+      const commit = () => {
+        if (commitCalled) return
+        commitCalled = true
+        if (isGoneOrStale()) {
+          staleOnCommit = true
+          return
+        }
+        publishMove()
         job.moved = true
-        job.kept = true
+        if (state.switching[agent.id] !== undefined) delete state.switching[agent.id].freshId
+      }
+      try {
+        await rt.save({
+          required: true,
+          stage() {
+            if (isGoneOrStale()) throw new Error('The conversation part changed before switch could be saved')
+            const undo = snapshotMove()
+            try {
+              publishMove()
+            } catch (error) {
+              undo()
+              throw error
+            }
+            return undo
+          },
+          commit,
+        })
+      } catch (saveError) {
+        if (!commitCalled) {
+          if (persistedNote) void rt.deleteSegmentNotes?.([agent.id])
+        } else if (staleOnCommit) {
+          job.moved = true
+          job.kept = true
+        }
         throw saveError
       }
-      job.moved = true
-      if (state.switching[agent.id] !== undefined) delete state.switching[agent.id].freshId
+      if (!commitCalled) commit()
+      if (staleOnCommit) {
+        await abortStaleCommit()
+        return
+      }
+      if (bot === undefined && job.resumeOrigin !== undefined) {
+        try {
+          rt.peekImOrigin?.(freshId, job.resumeOrigin)
+        } catch (error) {
+          rt.warn('ds-bot: IM origin for %s was not carried: %s', name, error)
+        }
+      }
     }
     // A model the user picked until now went to the earlier part, which was still the
     // Bot's; from here on a change goes to the fresh one. A refresh failure must not
