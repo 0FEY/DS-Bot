@@ -13,6 +13,101 @@ import { splitRef } from './text.js'
 const DEFAULT_MAX_LIVE_IMAGES = 4
 const DEFAULT_OFFLOAD_PRESSURE_RATIO = 0.5
 
+// ---------------------------------------------------------------------------
+// Offloaded-image placeholder wording (#2976).
+//
+// DSH routes project an offloaded image block through offloadedImageText(), whose
+// "image omitted to fit request image limits" reads as if the image was never
+// seen at all: on a follow-up turn the model denies having received it and
+// retracts its own accurate earlier description. The replacements below are
+// emitted here instead — before any route's projection — so the block the model
+// reads says what actually happened, and never uses the word "omitted".
+//
+// Prompt-cache contract: the wording for one message is a pure function of the
+// durable block plus whether an assistant message follows that message in the
+// request history. An offload decision is durable, and once a turn completes the
+// assistant reply after the image-bearing message is durable too, so the wording
+// for that position never changes again on later turns. The one mutating case is
+// the in-turn IMAGE_OFFLOAD_REQUIRED retry, where an image offloaded before its
+// turn's reply flips wording once when that reply lands — the honest cost of
+// telling those two situations apart.
+
+const offloadImageExtensions = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+}
+
+function offloadedImageIdentity(attachment) {
+  const id = String(attachment?.attachmentId ?? 'unknown')
+  return attachment?.name !== undefined ? `${JSON.stringify(attachment.name)} (${id})` : id
+}
+
+function offloadedImageMeta(attachment) {
+  const width = Number(attachment?.width)
+  const height = Number(attachment?.height)
+  const mediaType = typeof attachment?.mediaType === 'string' ? attachment.mediaType : undefined
+  if (!Number.isFinite(width) || !Number.isFinite(height) || mediaType === undefined) return { detail: '', mediaType }
+  return { detail: ` (${width}x${height}px, ${mediaType})`, mediaType }
+}
+
+function offloadedImageAccessText(attachment, readonlyPath) {
+  const { detail, mediaType } = offloadedImageMeta(attachment)
+  const copy = mediaType !== undefined && offloadImageExtensions[mediaType] !== undefined
+    ? ` Copy it to a writable path ending in ${offloadImageExtensions[mediaType]} before editing.`
+    : ' Copy it to a writable path before editing.'
+  return ` A normalized copy (read-only; it may have been resized or re-encoded, so its dimensions, format, and byte size may differ from the source) is saved at ${JSON.stringify(readonlyPath)}${detail}.${copy}`
+}
+
+/**
+ * Deterministic replacement text for one offloaded image block. Never says the
+ * image was "omitted": when the conversation already contains a reply to it
+ * (`deliveredEarlier`), the text says it was delivered as an image on its own
+ * turn and was later removed from replays to save context, so earlier
+ * observations stand; otherwise it says only that this request does not include
+ * it. Both forms name the read-only normalized copy and how to inspect it when
+ * a path is available, or say to ask the user for the image again when none is.
+ * @param {object} block - the offloaded image block (never mutated).
+ * @param {{deliveredEarlier: boolean, readonlyPath?: string, inspectTool?: string}} options
+ *   `inspectTool` names how the audience reads images (the read_image tool for
+ *   Bot sessions; local agents read files with their own image tools).
+ * @returns {{type: 'text', text: string}} replacement text block.
+ */
+export function formatOffloadedImageBlock(block, { deliveredEarlier, readonlyPath, inspectTool = 'read_image' } = {}) {
+  const identity = offloadedImageIdentity(block?.attachment)
+  const path = typeof readonlyPath === 'string' && readonlyPath !== '' ? readonlyPath : undefined
+  const access = path === undefined
+    ? ' No readable copy of it is available here, so ask the user to attach the image again if it is needed.'
+    : `${offloadedImageAccessText(block?.attachment, path)} To inspect it again, read that copy with ${inspectTool}.`
+  const text = deliveredEarlier === true
+    ? `[Image ${identity} was delivered to you as an image on its original turn of this conversation — anything you already observed or answered from it was really seen and stays valid. It was later removed from the replayed history to save context, so it is not visible in this request.${access}]`
+    : `[Image ${identity} is not included in this request: it was removed to fit request image limits.${access}]`
+  return { type: 'text', text }
+}
+
+/**
+ * Positions whose messages are followed by at least one assistant message.
+ * Read the result with the message itself: `lookup.get(message) === true` means
+ * the conversation already shows a reply after it, so an offloaded image in it
+ * was part of a turn the model answered. Weak keys keep no extra references.
+ * @param {readonly object[]} messages - request history in model order.
+ * @returns {WeakMap<object, boolean>}
+ */
+export function assistantAnsweredMessages(messages) {
+  const lookup = new WeakMap()
+  let seen = false
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message !== null && typeof message === 'object') lookup.set(message, seen)
+    if (message?.role === 'assistant') seen = true
+  }
+  return lookup
+}
+
+const hasOffloadedImage = message => Array.isArray(message?.content)
+  && message.content.some(block => block?.type === 'image' && block?.offloaded === true)
+
 export function offloadTargets(session, beforeSeq) {
   const targets = []
   for (const seq of session.surface.nodes) {
@@ -303,12 +398,40 @@ export function install(rt) {
       : message))
   }
 
+  // Offloaded image blocks become their deterministic placeholder text before
+  // any route's own projection can label them "omitted". Only Bot sessions are
+  // rewritten: a classic session stays upstream-pure, and its read_image tool
+  // set is not guaranteed. Local-agent routes are skipped here because their
+  // adapter projects the same blocks itself — the CLI has no read_image tool
+  // and reads files with its own tools, so it needs its audience's wording.
+  // The projection never mutates the caller's messages.
+  function withOffloadedImagesAsText(messages) {
+    if (!messages.some(hasOffloadedImage)) return messages
+    const answered = assistantAnsweredMessages(messages)
+    return messages.map(message => (hasOffloadedImage(message)
+      ? {
+          ...message,
+          content: message.content.map(block => (block?.type === 'image' && block.offloaded === true
+            ? formatOffloadedImageBlock(block, {
+              deliveredEarlier: answered.get(message) === true,
+              readonlyPath: imagePath(block.attachment),
+            })
+            : block)),
+        }
+      : message))
+  }
+
   ctx.on('llm/stream', (options, next) => {
     const incoming = options.messages ?? []
-    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options) || !(incoming.some(liveImages) || incoming.some(liveFiles))) return next()
+    const bot = options.sessionId !== undefined
+      && rt.isBotSession?.(options.sessionId) === true
+      && rt.isLocalAgentRef?.(`${options.provider}/${options.model}`) !== true
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options)
+      || !(incoming.some(liveImages) || incoming.some(liveFiles) || (bot && incoming.some(hasOffloadedImage)))) return next()
     return (async function* imagesAsTextOrPass() {
       await rt.load()
-      const hinted = withFileHints(incoming, isTeamSession(options.sessionId))
+      const projected = bot ? withOffloadedImagesAsText(incoming) : incoming
+      const hinted = withFileHints(projected, isTeamSession(options.sessionId))
       // `next` cannot take new messages, so a rewritten request starts over. Its
       // file blocks are already followed by their hints and its converted
       // images are text, so this listener lets that request through untouched.
