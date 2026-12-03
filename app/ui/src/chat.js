@@ -9,15 +9,18 @@ import {
   ComposerArea,
   bytesToBase64,
   clearFailedSends,
+  extractDroppedFiles,
   pruneFailedSends,
   stageAttachmentItems,
   withdrawQueuedText,
 } from './composer-area.js'
+import { formatClassicFileMention } from './composer-menus.js'
 import { revokeUrl } from './failed-send-bar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
 import { createClassicSessionData } from './classic-session-data.js'
 import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
+import { consumeActiveWorkspaceDrag, matchesWorkspaceDragDrop, peekActiveWorkspaceDrag } from './workspace-drag.js'
 
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
@@ -37,11 +40,36 @@ export {
 
 let pendingSendSeq = 0
 
-function hasFileDrag(dataTransfer) {
+const WORKSPACE_FILE_MIME = 'application/x-dsb-workspace-file'
+
+function dragTypesOf(dataTransfer) {
   const types = dataTransfer?.types
-  if (!types) return false
-  if (typeof types.includes === 'function') return types.includes('Files')
-  return Array.from(types).includes('Files')
+  if (!types) return []
+  return typeof types.includes === 'function' ? types : Array.from(types)
+}
+
+function hasWorkspaceFileDrag(dataTransfer) {
+  return dragTypesOf(dataTransfer).includes(WORKSPACE_FILE_MIME) || peekActiveWorkspaceDrag() !== null
+}
+
+function hasFileDrag(dataTransfer) {
+  const types = dragTypesOf(dataTransfer)
+  return types.includes('Files') || types.includes(WORKSPACE_FILE_MIME) || peekActiveWorkspaceDrag() !== null
+}
+
+function parseWorkspaceFilePayload(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return null
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text)
+      if (typeof parsed?.path === 'string' && parsed.path.trim() !== '') {
+        return { path: parsed.path.trim(), kind: parsed.kind === 'directory' || parsed.kind === 'dir' ? 'directory' : 'file' }
+      }
+    } catch { /* fall through to plain string */ }
+  }
+  const isDir = text.endsWith('/') && text !== '/'
+  return { path: text, kind: isDir ? 'directory' : 'file' }
 }
 
 function revokeEntryUrls(entry) {
@@ -227,7 +255,7 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
 // One conversation in the main view, split into `Transcript` (subscribes to the live
 // streaming session log) and `ComposerArea` (composer, docks, and queue, isolated from
 // streaming frames so streaming tokens never re-render the input or docks).
-export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange }) {
+export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange, onSubagentCatalogChange, openSubagentRef }) {
   const { actions, hooks, chat: feed } = team
   const bot = hooks.useRoster(value => value.byId[sessionId])
   const room = hooks.useRoster(value => value.roomsById[sessionId])
@@ -246,13 +274,16 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
 
   const [pending, setPending] = useState([])
   const [dragging, setDragging] = useState(false)
+  const [draggingWorkspaceFile, setDraggingWorkspaceFile] = useState(false)
   const [subagentStack, setSubagentStack] = useState([])
   const [dmWriting, setDmWriting] = useState(false)
+  const [retryableFailure, setRetryableFailure] = useState(null)
   const sendGen = useRef(0)
   const dragDepth = useRef(0)
   const addFilesRef = useRef(undefined)
   const withdrawRef = useRef(undefined)
   const insertQuoteRef = useRef(undefined)
+  const insertTextRef = useRef(undefined)
   const runningRef = useRef(false)
   const transcriptRef = useRef(null)
   const pendingRef = useRef(undefined)
@@ -268,6 +299,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     sendGen.current += 1
     setSubagentStack([])
     setDmWriting(false)
+    setRetryableFailure(null)
     seenQueuedIdsRef.current = new Set()
     setPending((list) => {
       for (const entry of list) {
@@ -322,11 +354,14 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [clearPendingUsers])
 
   const viewingSubagent = !isRoom && subagentStack.length > 0 ? subagentStack.at(-1) : null
+  const subagentContinuable = Boolean(viewingSubagent && viewingSubagent.mode === 'continuable')
+  const subagentReadOnly = Boolean(viewingSubagent && !subagentContinuable)
   useEffect(() => {
     onViewingSubagentChange?.(Boolean(viewingSubagent))
     return () => { onViewingSubagentChange?.(false) }
   }, [Boolean(viewingSubagent), onViewingSubagentChange])
   const viewedSessionId = viewingSubagent ? viewingSubagent.sessionId : activeSessionId
+  const composerSessionId = subagentContinuable ? viewedSessionId : activeSessionId
   const subagentAncestors = useMemo(() => {
     if (!viewingSubagent || subagentStack.length <= 1 || !activeSessionId) return undefined
     return [
@@ -339,6 +374,26 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     transcriptRef.current?.resetFollow?.()
     setSubagentStack(prev => (prev.at(-1)?.sessionId === entry.sessionId ? prev : [...prev, entry]))
   }, [])
+  useEffect(() => {
+    if (!openSubagentRef) return undefined
+    openSubagentRef.current = openSubagent
+    return () => {
+      if (openSubagentRef.current === openSubagent) openSubagentRef.current = null
+    }
+  }, [openSubagentRef, openSubagent])
+  useEffect(() => {
+    if (viewedSessionId === activeSessionId) return
+    sendGen.current += 1
+    setDmWriting(false)
+    seenQueuedIdsRef.current = new Set()
+    setPending((list) => {
+      for (const entry of list) {
+        entry.removed = true
+        revokeEntryUrls(entry)
+      }
+      return []
+    })
+  }, [viewedSessionId, activeSessionId])
   const popSubagent = useCallback(() => {
     transcriptRef.current?.resetFollow?.()
     setSubagentStack(prev => prev.slice(0, -1))
@@ -405,13 +460,15 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       time: Date.now(),
     }
     setPending(list => [...list, entry])
-    const cancelSent = actions.noteSent(activeSessionId, { requestId: entry.requestId, text: entry.text, time: entry.time })
+    const targetId = composerSessionId
+    const cancelSent = actions.noteSent(targetId, { requestId: entry.requestId, text: entry.text, time: entry.time })
     let lastHadPreStaged = false
     const dispatchSend = async (forceReupload) => {
       const { images: imageIds, files: fileIds, hadPreStaged } = await stageAttachmentItems(items, actions, {
         forceReupload,
         pendingUploads: options?.pendingUploads,
         limits: options?.limits,
+        sessionId: targetId,
       })
       if (!forceReupload) lastHadPreStaged = hadPreStaged
       const sendOpts = {
@@ -420,9 +477,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
         ...(sendMode === 'steer' ? { mode: 'steer' } : {}),
       }
       if (Object.keys(sendOpts).length > 0) {
-        await actions.send(activeSessionId, text, sendOpts)
+        await actions.send(targetId, text, sendOpts)
       } else {
-        await actions.send(activeSessionId, text)
+        await actions.send(targetId, text)
       }
     }
     try {
@@ -447,30 +504,39 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       }
       throw error
     }
-  }, [activeSessionId, actions])
+  }, [composerSessionId, actions])
 
   const roomId = room?.id
   const botId = bot?.id
   const onStop = useMemo(() => {
     if (readOnly) return undefined
+    if (subagentContinuable && viewedSessionId) {
+      if (typeof actions.stopSubagent === 'function') {
+        return () => actions.stopSubagent(viewedSessionId, viewingSubagent.parentSessionId)
+      }
+      if (agentId && typeof actions.stopAgent === 'function') {
+        return () => actions.stopAgent(agentId, viewedSessionId)
+      }
+      return undefined
+    }
     if (isRoom) {
       return typeof actions.stopRoomWork === 'function' && roomId ? () => actions.stopRoomWork(roomId) : undefined
     }
     if (botId && typeof actions.stopChat === 'function') return () => actions.stopChat(botId)
     if (agentId && typeof actions.stopAgent === 'function') return () => actions.stopAgent(agentId, activeSessionId)
     return undefined
-  }, [readOnly, isRoom, roomId, botId, agentId, activeSessionId, actions])
+  }, [readOnly, subagentContinuable, viewedSessionId, viewingSubagent?.parentSessionId, isRoom, roomId, botId, agentId, activeSessionId, actions])
 
   // Only lock the composer while waiting for an initial model assignment (no model set yet).
   // Once a Bot has a model (even if kickoff was held after a blocking failure), keep input editable.
-  const waitingForModel = bot?.waiting === true && !bot?.model
+  const waitingForModel = !subagentContinuable && bot?.waiting === true && !bot?.model
   const locked = waitingForModel || readOnly
   const useSessionQueues = hooks.useSessionQueues ?? NO_OBJ_HOOK
 
   // Once an optimistic message lands in the live Queue Dock, drop its faded pending bubble
   // from the transcript so queued messages are never shown twice. Track seen queue item IDs
   // so an already-queued identical message never clears a second in-flight send early.
-  const queuedRows = useSessionQueues(map => map?.[activeSessionId] ?? EMPTY_LIST)
+  const queuedRows = useSessionQueues(map => map?.[composerSessionId] ?? EMPTY_LIST)
   useEffect(() => {
     if (!Array.isArray(queuedRows) || queuedRows.length === 0) return
     const seen = seenQueuedIdsRef.current
@@ -502,6 +568,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     event.preventDefault()
     dragDepth.current += 1
     setDragging(true)
+    setDraggingWorkspaceFile(hasWorkspaceFileDrag(event.dataTransfer))
   }
   const onDragOver = (event) => {
     if (locked || !hasFileDrag(event.dataTransfer)) return
@@ -512,21 +579,66 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     if (dragDepth.current === 0) return
     event.preventDefault()
     dragDepth.current = Math.max(0, dragDepth.current - 1)
-    if (dragDepth.current === 0) setDragging(false)
+    if (dragDepth.current === 0) {
+      setDragging(false)
+      setDraggingWorkspaceFile(false)
+    }
   }
   const onDrop = (event) => {
     dragDepth.current = 0
     setDragging(false)
-    if (locked || !event.dataTransfer?.files?.length) return
+    setDraggingWorkspaceFile(false)
+    if (locked) return
+    const wsRaw = typeof event.dataTransfer?.getData === 'function'
+      ? event.dataTransfer.getData(WORKSPACE_FILE_MIME)
+      : ''
+    const internalWsDrag = consumeActiveWorkspaceDrag()
+    if (wsRaw) {
+      event.preventDefault()
+      const wsPayload = parseWorkspaceFilePayload(wsRaw)
+      if (wsPayload) {
+        const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
+        if (mention && typeof insertTextRef.current === 'function') {
+          insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+        } else if (typeof actions.mentionWorkspaceFile === 'function') {
+          actions.mentionWorkspaceFile(activeSessionId, wsPayload.path)
+        } else if (mention) {
+          feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: wsPayload.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
+        }
+      }
+      return
+    }
+    const { files, skippedDirs } = extractDroppedFiles(event.dataTransfer)
+    if (matchesWorkspaceDragDrop(internalWsDrag, files, skippedDirs)) {
+      event.preventDefault()
+      const wsPayload = { path: internalWsDrag.path, kind: internalWsDrag.kind === 'dir' ? 'directory' : 'file' }
+      const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
+      if (mention && typeof insertTextRef.current === 'function') {
+        insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+      } else if (typeof actions.mentionWorkspaceFile === 'function') {
+        actions.mentionWorkspaceFile(activeSessionId, wsPayload.path)
+      } else if (mention) {
+        feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: wsPayload.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
+      }
+      return
+    }
+    if (files.length === 0 && skippedDirs === 0) return
     event.preventDefault()
-    addFilesRef.current?.(event.dataTransfer.files)
+    addFilesRef.current?.(files, skippedDirs > 0 ? { skippedDirs } : null)
   }
 
-  const activeChatId = hooks.useRoster(r => chatOfSession(r, activeSessionId)?.id ?? null)
-  const activeChatKey = activeChatId ?? activeSessionId
+  const onContinueFailure = useMemo(() => {
+    if (readOnly || isRoom) return null
+    if (botId && typeof actions.resume === 'function') return () => actions.resume(botId)
+    if (isAgent) return () => send(t('Continue'))
+    return null
+  }, [readOnly, isRoom, botId, isAgent, actions, send])
+
+  const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
+  const activeChatKey = activeChatId ?? composerSessionId
   const onWithdraw = useCallback(
-    text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: activeSessionId, text }),
-    [activeChatId, activeChatKey, activeSessionId],
+    text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: composerSessionId, text }),
+    [activeChatId, activeChatKey, composerSessionId],
   )
   const transcriptPending = useMemo(() => pending.filter(entry => !entry.queued), [pending])
   const pendingQueue = useMemo(
@@ -563,17 +675,20 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       onClearPendingUsers: clearPendingUsers,
       onSessionUser,
       onWritingChange,
+      onRetryableFailureChange: setRetryableFailure,
       onOpenSubagent: openSubagent,
       onPopSubagent: popSubagent,
       onSelectSubagentDepth: selectSubagentDepth,
+      onSubagentCatalogChange,
       actions,
       hooks,
       feed,
       registry,
     }))
-  const composer = h(ChatErrorBoundary, { name: 'composer', resetKey: activeSessionId, variant: 'compact', actions },
+  const composer = h(ChatErrorBoundary, { name: 'composer', resetKey: composerSessionId, variant: 'compact', actions },
     h(ComposerArea, {
       activeSessionId,
+      viewedSessionId,
       botId,
       isRoom,
       isClassic,
@@ -588,6 +703,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       addFilesRef,
       withdrawRef,
       insertQuoteRef,
+      insertTextRef,
+      retryableFailure,
+      onContinueFailure,
       runningRef,
       onSend: send,
       onStop,
@@ -609,7 +727,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     onDrop: traceActive ? undefined : onDrop,
   },
   dragging ? h('div', { className: 'dsb-dropzone', 'aria-hidden': true },
-    h('div', { className: 'dsb-dropzone-card' }, t('Drop files to attach'))) : null,
+    h('div', { className: 'dsb-dropzone-card' }, draggingWorkspaceFile ? t('Drop to reference file') : t('Drop files to attach'))) : null,
   classicData ? h(ClassicSessionBar, {
     key: `bar:${classicSessionId}`,
     sessionId: classicSessionId,
@@ -630,8 +748,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     })) : transcript,
   classicData ? null : composer,
   classicData && !viewingSubagent ? h(ClassicStatsFooter, { data: classicData }) : null,
-  !viewingSubagent && !readOnly && !traceActive ? h(TextSelectionOverlay, {
-    sessionId: activeSessionId,
+  !subagentReadOnly && !readOnly && !traceActive ? h(TextSelectionOverlay, {
+    sessionId: composerSessionId,
     containerRef: scroller,
     insertQuoteRef,
     disabled: locked,

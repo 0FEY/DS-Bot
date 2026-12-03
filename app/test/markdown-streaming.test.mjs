@@ -233,7 +233,8 @@ test('the split keeps one flat .md_markdown wrapper: no nested markdown divs, bl
   // Top-level blocks (headings, paragraphs, lists, pre) sit directly in the wrapper,
   // exactly as a single-parse render lays them out.
   const tags = [...root.children].map(node => node.tagName.toLowerCase())
-  assert.deepEqual(tags, ['p', 'h2', 'p', 'ul', 'div', 'h2', 'p', 'table', 'p'])
+  assert.deepEqual(tags, ['p', 'h2', 'p', 'ul', 'div', 'h2', 'p', 'div', 'p'])
+  assert.ok(root.children[7].classList.contains('md-table-wrap') && root.children[7].querySelector('table'), 'table is wrapped in a focusable scroll container')
   view.unmount()
 })
 

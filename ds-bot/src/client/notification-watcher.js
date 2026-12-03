@@ -46,7 +46,11 @@ export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, 
   const lastBadge = useRef(null)
   useEffect(() => {
     const shell = bridge()
-    const off = shell?.onOpenSession?.((sessionId) => { actions.openSession?.(sessionId) })
+    const off = shell?.onOpenSession?.((sessionId) => {
+      actions.closeSettings?.()
+      actions.closeMemory?.()
+      actions.openSession?.(sessionId)
+    })
     return () => { if (typeof off === 'function') off() }
   }, [])
   useEffect(() => {

@@ -27,6 +27,8 @@ export function Dialog({
   className = '',
   maskClassName = '',
   scrimClassName = '',
+  scrimStyle = undefined,
+  onKeyDownCapture = undefined,
   dialogRef: externalRef = null,
   layerRef = null,
   ariaModal = true,
@@ -71,6 +73,7 @@ export function Dialog({
     'data-bt-dialog-mask': '',
     'data-has-scrim': scrimClassName ? '' : undefined,
     'data-leaving': leaving ? '' : undefined,
+    onKeyDownCapture,
     onMouseDown: !scrimClassName ? (event) => {
       if (event.button === 0 && event.target === event.currentTarget) handleBackdrop()
     } : undefined,
@@ -80,7 +83,9 @@ export function Dialog({
   },
   scrimClassName ? h('div', {
     className: scrimClassName,
+    style: scrimStyle,
     'data-bt-dialog-scrim': '',
+    'aria-hidden': true,
     onClick: handleBackdrop,
   }) : null,
   h(as, {

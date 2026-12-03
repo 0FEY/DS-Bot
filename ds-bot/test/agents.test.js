@@ -471,3 +471,37 @@ test('a Bot Session gets the team tools in its own scope; a DSH Agent Session ge
   assert.equal(restricted.length, 0)
   assert.equal(scoped.some(entry => entry.sessionId === agent.sessions[0]), false)
 })
+
+test('session-fork forks a Classic agent session, adopts it into the agent, and agent-session honors explicit workDir', async (t) => {
+  const { call, stop, ctx, created } = start(TEAM)
+  t.after(stop)
+  await call('state', {})
+  const agent = (await call('add-agent')).value
+  const sourceId = agent.sessions[0]
+
+  const forkCalls = []
+  ctx.sessionController.fork = async (opts) => {
+    forkCalls.push(opts)
+    return { sessionId: `forked-${forkCalls.length}` }
+  }
+
+  const forked = await call('session-fork', { sessionId: sourceId, atSeq: 5 })
+  assert.equal(forked.ok, true)
+  assert.equal(forked.value.sessionId, 'forked-1')
+  assert.equal(forked.value.agentId, agent.id)
+  assert.deepEqual(forkCalls[0], { sessionId: sourceId, atSeq: 5 })
+  assert.ok((await call('state', {})).value.agents[0].sessions.includes('forked-1'))
+
+  // Refuses forking a Bot session or unknown session.
+  assert.equal((await call('session-fork', { sessionId: 'm1' })).ok, false)
+  assert.equal((await call('session-fork', { sessionId: 'missing' })).ok, false)
+
+  // Explicit workDir on agent-session registers or reuses a workspace at that folder.
+  const customDir = mkdtempSync(join(tmpdir(), 'dsb-classic-custom-dir-'))
+  t.after(() => rmSync(customDir, { recursive: true, force: true }))
+  const withDir = await call('agent-session', { agentId: agent.id, workDir: customDir })
+  assert.equal(withDir.ok, true)
+  const lastCreated = created.at(-1)
+  const resolvedPath = lastCreated.cwd ?? ctx.workspaceRegistry.get(lastCreated.workspaceId)?.path
+  assert.equal(resolvedPath, customDir)
+})

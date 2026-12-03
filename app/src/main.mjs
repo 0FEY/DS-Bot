@@ -5,7 +5,7 @@
 // the team window hides it; the tray brings it back and its Quit ends the app (shell.mjs). Only
 // what the start window and the tray need is imported up front; the rest loads once the start
 // window is up (docs/plans/2026-10-26-start-window.md §11).
-import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
 import { createChatGPTSignIn } from './chatgpt-signin.mjs'
 import { createChatGPTRelay } from './chatgpt-relay.mjs'
 import { createChatGPTBridge } from './chatgpt-bridge.mjs'
@@ -1588,12 +1588,6 @@ function handleIpc() {
     if (!buf) return { ok: false, error: 'invalid-image' }
     const img = nativeImage.createFromBuffer(buf)
     if (img.isEmpty()) return { ok: false, error: 'unsupported-image' }
-    if (typeof clipboard.write === 'function' && typeof ClipboardItem === 'function') {
-      const png = img.toPNG()
-      const blob = new Blob([png], { type: 'image/png' })
-      await clipboard.write([new ClipboardItem({ 'image/png': blob })])
-      return { ok: true }
-    }
     if (typeof clipboard.writeImage === 'function') {
       clipboard.writeImage(img)
       return { ok: true }
@@ -2149,7 +2143,7 @@ function createWindow() {
     child.webContents.on('will-redirect', away)
   })
   contents.on('will-frame-navigate', (details) => {
-    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin)) return
+    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame)) return
     details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {

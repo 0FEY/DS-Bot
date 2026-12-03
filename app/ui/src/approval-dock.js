@@ -72,7 +72,7 @@ export function matchApprovalShortcut(event, {
  * Selects pending foreground DM or Classic Agent tool approvals (excludes group &
  * background-task approvals, which `HeaderPill` already owns via `ApprovalIslandPod` / `TaskIslandPod`).
  */
-export function foregroundApprovalsOf(approvals, botId, sessionId = null) {
+export function foregroundApprovalsOf(approvals, botId, sessionId = null, subagentSessionId = null) {
   if (!Array.isArray(approvals) || approvals.length === 0) return EMPTY_APPROVALS
   if (botId) {
     return approvals.filter(entry => entry
@@ -81,9 +81,12 @@ export function foregroundApprovalsOf(approvals, botId, sessionId = null) {
       && !entry.roomId
       && entry.answerable !== false)
   }
-  if (sessionId) {
+  if (sessionId || subagentSessionId) {
     return approvals.filter(entry => entry
-      && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
+      && (
+        (sessionId && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId))
+        || (subagentSessionId && (entry.sessionId === subagentSessionId || entry.ownerSessionId === subagentSessionId))
+      )
       && !entry.botId
       && !entry.taskId
       && !entry.roomId
@@ -164,6 +167,7 @@ function ApprovalCard({ entry, actions, readOnly }) {
     wrap: false,
     cardRef,
     className: 'dsb-approval',
+    'data-approval-card': '',
     role: 'region',
     ariaLabel: t('Waiting for approval'),
     tabIndex: readOnly ? undefined : 0,
@@ -191,9 +195,9 @@ function ApprovalCard({ entry, actions, readOnly }) {
 /**
  * Foreground DM tool approval dock rendered above the composer.
  */
-export function ApprovalDock({ botId, sessionId, useWork, actions, readOnly = false }) {
+export function ApprovalDock({ botId, sessionId, subagentSessionId = null, useWork, actions, readOnly = false }) {
   const approvals = useWork?.(work => work?.approvals) ?? EMPTY_APPROVALS
-  const pending = foregroundApprovalsOf(approvals, botId, sessionId)
+  const pending = foregroundApprovalsOf(approvals, botId, sessionId, subagentSessionId)
   if (pending.length === 0) return null
   return h('div', { className: 'dsb-approval-dock', 'data-approval-dock': '' },
     pending.map(entry => h(ApprovalCard, {

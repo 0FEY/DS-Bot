@@ -5,7 +5,7 @@ import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useSta
 import { MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { isImeComposing, sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, CopyIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
 import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { keyLetter, useOptionKeys } from '../../../ds-bot/src/client/questions.js'
 import { ActionCard } from '../../../ds-bot/src/client/ui/card.js'
@@ -71,12 +71,15 @@ function normalizeOptions(question) {
 
 function emptyDraftFor(question) {
   const options = normalizeOptions(question)
-  const recommended = question?.multiSelect === true
-    ? null
-    : options.find(opt => parseRecommendedLabel(opt.label).recommended)
+  const selected = question?.multiSelect === true
+    ? options.filter(opt => parseRecommendedLabel(opt.label).recommended).map(opt => opt.label)
+    : (() => {
+      const first = options.find(opt => parseRecommendedLabel(opt.label).recommended)
+      return first ? [first.label] : []
+    })()
   return {
     id: question?.id,
-    selected: recommended ? [recommended.label] : [],
+    selected,
     custom: '',
     skipped: false,
   }
@@ -149,14 +152,20 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   const [visited, setVisited] = useState(() => initialProgress.visited)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const isTimed = entry.mode === 'blocking' && (entry.timed === true || Number.isFinite(entry.deadlineAt))
+  const [explicitHeld, setExplicitHeld] = useState(() => entry.held === true)
+  const [focused, setFocused] = useState(false)
+  const [edited, setEdited] = useState(false)
   const [remainingMs, setRemainingMs] = useState(() => (
     entry.mode === 'blocking' && Number.isFinite(entry.deadlineAt)
       ? Math.max(0, entry.deadlineAt - Date.now())
-      : null
+      : (entry.mode === 'blocking' && Number.isFinite(entry.remainingMs) ? entry.remainingMs : null)
   ))
+  const formRef = useRef(null)
   const ownRef = useRef(null)
   const titleId = useId()
   const prevKeyRef = useRef(stableKey)
+  const lastHostHeldRef = useRef(entry.held === true)
 
   // Restore saved progress when switching to a genuinely different question (`sessionId:callId`),
   // never when a timed question transitions from blocking `<uuid>` to `continued:<callId>`.
@@ -171,6 +180,10 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     setVisited(restored.visited)
     setBusy(false)
     setError('')
+    setExplicitHeld(entry.held === true)
+    setFocused(false)
+    setEdited(false)
+    lastHostHeldRef.current = entry.held === true
   }, [stableKey])
 
   // Record every visited question index so multi-question cards with every option marked
@@ -187,20 +200,51 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     classicQuestionProgress.set(stableKey, { index, drafts, minimized, visited })
   }, [stableKey, progressKey, index, drafts, minimized, visited])
 
+  // Compute local hold intent without feeding host-acknowledged `entry.held` back in,
+  // so blurring after a temporary focus hold properly resumes the countdown.
+  const countdownPaused = Boolean(explicitHeld || focused || edited)
+
   useEffect(() => {
-    if (entry.mode !== 'blocking' || !Number.isFinite(entry.deadlineAt)) {
+    if (!isTimed || readOnly) return
+    if (lastHostHeldRef.current === countdownPaused) return
+    lastHostHeldRef.current = countdownPaused
+    if (typeof actions?.holdUserQuestion === 'function') {
+      void Promise.resolve(actions.holdUserQuestion(entry.sessionId, entry.id, countdownPaused)).catch(() => {})
+    }
+  }, [isTimed, readOnly, countdownPaused, actions, entry.sessionId, entry.id])
+
+  useEffect(() => {
+    if (!isTimed) {
       setRemainingMs(null)
+      return undefined
+    }
+    if (countdownPaused) {
+      if (Number.isFinite(entry.remainingMs)) setRemainingMs(entry.remainingMs)
+      return undefined
+    }
+    if (!Number.isFinite(entry.deadlineAt)) {
       return undefined
     }
     const update = () => setRemainingMs(Math.max(0, entry.deadlineAt - Date.now()))
     update()
     const timer = setInterval(update, 1000)
     return () => clearInterval(timer)
-  }, [entry.mode, entry.deadlineAt])
+  }, [isTimed, countdownPaused, entry.deadlineAt, entry.remainingMs])
 
   const safeIndex = Math.max(0, Math.min(index, Math.max(0, total - 1)))
   const question = questions[safeIndex]
   const draft = drafts[safeIndex] ?? (question ? emptyDraftFor(question) : null)
+
+  const noteCustomDraft = (q, idx, text) => {
+    if (!stableKey || !entry?.sessionId) return
+    actions?.noteQuestionDraft?.({
+      kind: 'blocking',
+      id: stableKey,
+      subId: q?.id ?? String(idx),
+      sessionId: entry.sessionId,
+      text,
+    })
+  }
 
   const updateDraft = (at, updater) => {
     setDrafts(prev => prev.map((item, idx) => (idx === at ? updater(item) : item)))
@@ -211,10 +255,15 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     if (busy || readOnly) return
     setBusy(true)
     setError('')
+    if (stableKey) actions?.beginQuestionSettle?.('blocking', stableKey, 'answered')
     try {
       await actions.answerUserQuestion(entry.sessionId, entry.id, buildAnswerPayload(nextDrafts))
-      if (stableKey) classicQuestionProgress.delete(stableKey)
+      if (stableKey) {
+        actions?.finishQuestionSettle?.('blocking', stableKey, true)
+        classicQuestionProgress.delete(stableKey)
+      }
     } catch (failure) {
+      if (stableKey) actions?.finishQuestionSettle?.('blocking', stableKey, false)
       setError(failure?.message ?? t('Couldn’t submit answer'))
       setBusy(false)
     }
@@ -228,10 +277,15 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     }
     setBusy(true)
     setError('')
+    if (stableKey) actions?.beginQuestionSettle?.('blocking', stableKey, 'dismissed')
     try {
       await actions.dismissUserQuestion(entry.sessionId, entry.id)
-      if (stableKey) classicQuestionProgress.delete(stableKey)
+      if (stableKey) {
+        actions?.finishQuestionSettle?.('blocking', stableKey, true)
+        classicQuestionProgress.delete(stableKey)
+      }
     } catch (failure) {
+      if (stableKey) actions?.finishQuestionSettle?.('blocking', stableKey, false)
       setError(failure?.message ?? t('Couldn’t dismiss question'))
       setBusy(false)
     }
@@ -242,6 +296,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
 
   const chooseOption = (rawLabel) => {
     if (!question || busy || readOnly) return
+    setEdited(true)
     if (multi) {
       updateDraft(safeIndex, cur => {
         const has = cur.selected.includes(rawLabel)
@@ -254,6 +309,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
       return
     }
     // Single-select: clear custom text and select this option without auto-submitting on click.
+    noteCustomDraft(question, safeIndex, '')
     const nextDrafts = drafts.map((item, idx) => (idx === safeIndex
       ? { ...item, selected: [rawLabel], custom: '', skipped: false }
       : item))
@@ -268,6 +324,8 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
 
   const skipCurrent = () => {
     if (!question || busy || readOnly) return
+    setEdited(true)
+    noteCustomDraft(question, safeIndex, '')
     const nextDrafts = drafts.map((item, idx) => (idx === safeIndex
       ? { id: item.id, selected: [], custom: '', skipped: true }
       : item))
@@ -332,14 +390,38 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
       }, t('Expand'))))
   }
 
+  const takeMyTime = () => {
+    if (busy || readOnly || !isTimed) return
+    setExplicitHeld(true)
+    if (lastHostHeldRef.current !== true) {
+      lastHostHeldRef.current = true
+      if (typeof actions?.holdUserQuestion === 'function') {
+        void Promise.resolve(actions.holdUserQuestion(entry.sessionId, entry.id, true)).catch(() => {})
+      }
+    }
+  }
+
   return h(ActionCard, {
     mode: 'dock',
     wrap: false,
     as: 'form',
+    cardRef: formRef,
     className: 'dsb-cq',
     titleId,
     busy,
-    dataAttrs: { 'data-classic-question': '' },
+    dataAttrs: {
+      'data-classic-question': '',
+      ...(isTimed && countdownPaused ? { 'data-countdown-paused': '' } : {}),
+    },
+    onFocus: () => {
+      if (isTimed && !readOnly) setFocused(true)
+    },
+    onBlur: (event) => {
+      if (!isTimed) return
+      const nextTarget = event?.relatedTarget
+      if (nextTarget && formRef.current?.contains?.(nextTarget)) return
+      setFocused(false)
+    },
     onSubmit: (event) => {
       event.preventDefault()
       handleCustomSubmit()
@@ -369,7 +451,17 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
         question.detail ? h('div', { className: 'bt-q-detail' }, h(MarkdownText, { text: question.detail })) : null,
         multi ? h('div', { className: 'bt-q-detail' }, t('Choose all that apply')) : null),
       h('div', { className: 'dsb-cq-head-acts' },
-        remainingMs !== null ? h('span', { className: 'dsb-cq-timer', 'aria-live': 'off' }, formatCountdown(remainingMs)) : null,
+        isTimed && !explicitHeld && !readOnly
+          ? h('button', {
+            type: 'button',
+            className: 'dsb-cq-hold-btn',
+            disabled: busy,
+            onClick: takeMyTime,
+          }, t('Take my time'))
+          : null,
+        isTimed && explicitHeld
+          ? h('span', { className: 'dsb-cq-timer is-paused', 'aria-live': 'off' }, t('Paused'))
+          : (remainingMs !== null ? h('span', { className: 'dsb-cq-timer', 'aria-live': 'off' }, formatCountdown(remainingMs)) : null),
         h('button', {
           type: 'button',
           className: 'bt-q-x',
@@ -451,6 +543,8 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
         onChange: (event) => {
           if (busy || readOnly) return
           const value = event.target.value
+          setEdited(true)
+          noteCustomDraft(question, safeIndex, value)
           updateDraft(safeIndex, cur => ({
             ...cur,
             skipped: false,
@@ -583,6 +677,17 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
     }
   }
 
+  const canOpenInPanel = Boolean(planMarkdown && typeof actions?.openMarkdownPreview === 'function')
+  const openInPanel = () => {
+    if (!canOpenInPanel) return
+    actions.openMarkdownPreview({
+      id: `plan:${stableKey || entry.id || title}`,
+      title,
+      content: planMarkdown,
+      sessionId: entry.sessionId,
+    })
+  }
+
   return h(ActionCard, {
     mode: 'dock',
     wrap: false,
@@ -596,6 +701,14 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
         h('h3', { id: titleId, className: 'dsb-plan-review-title' }, title),
         h('span', { className: 'dsb-plan-badge', 'data-tone': 'pending' }, t('Pending review'))),
       h('div', { className: 'dsb-plan-review-tools' },
+        canOpenInPanel ? h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'data-plan-open-panel': '',
+          'aria-label': t('Open in panel'),
+          title: t('Open in panel'),
+          onClick: openInPanel,
+        }, h(SidebarIcon)) : null,
         planMarkdown ? h('button', {
           type: 'button',
           className: 'bt-q-x',
