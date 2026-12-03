@@ -63,6 +63,23 @@ test('a theme id does not reach the native theme', () => {
   assert.equal(nativeThemeSource(null), undefined)
 })
 
+test('the Settings scrim dims without backdrop blur over macOS window material (#2619)', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const rule = /html\[data-windows-titlebar\] body\[data-bt-os=macos\]\[data-bt-material=on\] \.bt-settings-layer>\.bt-scrim\{([^}]*)\}/u.exec(css)
+  assert.ok(rule, 'the vibrancy override is scoped to the Settings scrim with window material on')
+  assert.match(rule[1], /(?:^|;)\s*-webkit-backdrop-filter:\s*none;/u)
+  assert.match(rule[1], /(?:^|;)\s*backdrop-filter:\s*none;/u)
+  assert.doesNotMatch(rule[1], /\b(?:background|opacity|animation)\b/u)
+})
+
+test('the frameless sidebar drag strip reserves space outside its bounds for the toggle', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const rule = /html\[data-windows-titlebar\] body \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{([^}]*)\}/u.exec(css)
+  assert.ok(rule)
+  assert.match(rule[1], /(?:^|;)margin-left:calc\(var\(--bt-caption-start,0px\) \+ 34px\)(?:;|$)/u)
+  assert.match(rule[1], /(?:^|;)padding-left:0(?:;|$)/u)
+})
+
 test('modal cards, pickers and app-shell dialogs keep a top drag strip in frameless windows', () => {
   const cardCss = readFileSync(new URL('../src/page-card.css', import.meta.url), 'utf8')
   const cardStrip = /:is\(html\[data-windows-titlebar\],html\[data-frame=band\]\):not\(\[data-fullscreen\]\) \.dsb-card-layer::before\{([^}]*)\}/u.exec(cardCss)

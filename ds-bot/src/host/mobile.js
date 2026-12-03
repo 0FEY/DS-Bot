@@ -411,10 +411,7 @@ export function install(rt) {
     const index = Number.isInteger(cursor?.part) ? cursor.part : parts.length - 1
     if (index < 0 || index >= parts.length) return { roomId: room.id, items: [], cursor: null, running: false, speaking: null }
     const part = parts[index]
-    const agent = await rt.resolveAgent(part.sessionId).catch((error) => {
-      if (index === parts.length - 1) throw error
-      return undefined
-    })
+    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(part.sessionId).catch(() => undefined)
     const running = [...rt.roomProgress.entries()].filter(([, round]) => round.roomId === room.id)
     const speaking = running.map(([, round]) => round.slots?.find(slot => slot.status === 'speaking')?.id ?? round.speaking).find(Boolean) ?? null
     const currentSeq = agent && Number.isInteger(Number(agent.session.seq)) ? Number(agent.session.seq) - 1 : -1
@@ -607,8 +604,12 @@ export function install(rt) {
     const live = ctx.sessions?.get?.(targetId)
     const rawLive = live?.seq
     if (typeof rawLive === 'number' && Number.isSafeInteger(rawLive) && rawLive >= 0) return rawLive - 1
+    if (rt.readSessionSeq !== undefined) {
+      const seq = await rt.readSessionSeq(targetId).catch(() => undefined)
+      return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq - 1 : undefined
+    }
     if (typeof rt.resolveAgent !== 'function') return undefined
-    const agent = await rt.resolveAgent(targetId).catch(() => undefined)
+    const agent = await rt.resolveLiveAgent?.(targetId).catch(() => undefined)
     const rawSeq = agent?.session?.seq
     return typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq >= 0 ? rawSeq - 1 : undefined
   }
@@ -1028,8 +1029,10 @@ export function install(rt) {
       : (sessionId === botId && pastOwner === undefined && !rt.chatOwners.has(sessionId)
         ? rt.chatOf(botId) ?? sessionId
         : sessionId)
-    const agent = await rt.resolveAgent(targetSessionId).catch(() => undefined)
-    const baseDir = rt.sessionFolder?.(agent?.session) ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
+    const baseDir = await (rt.readSessionFolder !== undefined
+      ? rt.readSessionFolder(targetSessionId).catch(() => undefined)
+      : rt.resolveAgent(targetSessionId).then(agent => rt.sessionFolder?.(agent?.session), () => undefined))
+      ?? rt.workDirOf?.({ botId, roomId: room?.id }) ?? rt.teamFolder?.() ?? rt.defaultTeamFolder?.()
     if (!baseDir) throw Object.assign(new Error('Workspace unavailable'), { code: 'bot/not-found' })
     const realBase = await (rt.realBeyond?.(baseDir) ?? rt.real(baseDir))
     const baseOpenPath = await rootedAccessPath(cleanPath, baseDir, realBase)
@@ -1132,8 +1135,9 @@ export function install(rt) {
           ] : []),
         ])
         for (const partSessionId of partIds) {
-          const partAgent = await rt.resolveAgent(partSessionId).catch(() => undefined)
-          const partDir = rt.sessionFolder?.(partAgent?.session)
+          const partDir = await (rt.readSessionFolder !== undefined
+            ? rt.readSessionFolder(partSessionId).catch(() => undefined)
+            : rt.resolveAgent(partSessionId).then(agent => rt.sessionFolder?.(agent?.session), () => undefined))
           if (partDir) {
             const realPartDir = await rt.real(partDir)
             const rooted = await rootedAccessPath(cleanPath, partDir, realPartDir)

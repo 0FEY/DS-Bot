@@ -36,6 +36,12 @@
 - `update_bot`（自改设置）、`update_group`（群管理员管本群）、`list_bot_models`（查看可用模型）对所有 Bot 保持可见，调用时权限校验照旧。
 - 角色在 `turn/start` 同步取快照并在 `turn/end` 清理，确保单轮内工具数组稳定、不因中途升降级破坏前缀缓存。
 
+## 内置 Catalog 技能（#2806 试点）
+
+- DS Bot 自带一组原创技能，只读、只能以 `catalog` 模式挂给 Bot：`prove-it-works`（原则）、`verification-skill`（编写项目自己的验证技能与功能地图）、`bug-fix-goal`（用 `group_goal`、`delegate_work`、`post_to_group` 跑一次修 bug 的群目标）、`test-first`、`blast-radius`、`sharpen-ask`（群目标仍用 `goal-grill`），以及打包它们的 `verified-work`。
+- 内容在 `ds-bot/src/host/skills/catalog/`，由 `src/host/catalog-skills.js` 并入能力库视图，不写进 `state.json`；默认不挂给任何 Bot，不进入提示词，Goal 运行时不变。
+- 挂成 `always`、保存或删除同名内置项会被拒绝；用户自建包可以引用它们。已保存的同名能力优先于内置项，删除后内置项重新出现。撤掉试点只需删除这些文件和视图合并，无需迁移。
+
 ## 不做什么
 
 - 不修改 DSH 的全局技能发现机制（`~/.dsh/skills` 与项目 `.agents/skills` 仍由 DSH 发现）。
@@ -48,4 +54,5 @@
 
 ## 变更
 
+- 2026-12-01：#2806 试点内置 Catalog 技能。
 - 2026-11-22：按 #2019、#2035、#2043 合并后的现行实现收口，移除设计阶段预估表与旧 PR 协调记录。

@@ -14,19 +14,16 @@ export function install(rt) {
   const { ctx, state } = rt
 
   const resolveAgent = async (sessionId) => {
-    if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
-      throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
-    }
-    const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) {
-      if (rt.isCorruptSessionError?.(resolved.error)) {
-        throw await rt.decorateCorruptSessionError(sessionId, resolved.error)
+    try {
+      const agent = await rt.resolveAgent(sessionId)
+      rt.clearCorruptSession?.(sessionId)
+      return agent
+    } catch (error) {
+      if (rt.isCorruptSessionError?.(error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, error)
       }
-      throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+      throw error
     }
-    rt.clearCorruptSession?.(sessionId)
-    rt.hideBotUnusedTools?.(resolved.agent)
-    return resolved.agent
   }
 
   const headerFor = (role, fromName, roomName, audience, note, deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, abandonedReason, asker, workRef } = {}) => {
@@ -311,6 +308,7 @@ export function install(rt) {
     follows,
     batchKey,
     resumedUpstream = false,
+    userOriginated = false,
     fromRoomId,
     fromPart,
     images = [],
@@ -325,6 +323,8 @@ export function install(rt) {
     coordWorkId,
     coordThroughSeq,
     coordExactSeq,
+    coordClaimToken,
+    coordDeliveryKey,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -363,11 +363,14 @@ export function install(rt) {
       ...(follows ? { follows } : {}),
       ...(batchKey ? { batchKey } : {}),
       ...(resumedUpstream ? { resumedUpstream: true } : {}),
+      ...(userOriginated ? { userOriginated: true } : {}),
       ...(fromRoomId ? { senderRoomId: fromRoomId } : {}),
       ...(abandoned ? { abandoned: true } : {}),
       ...(coordWorkId ? { coordWorkId } : {}),
       ...(Number.isInteger(coordThroughSeq) ? { coordThroughSeq } : {}),
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
+      ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
+      ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
     }
     const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined
@@ -415,7 +418,7 @@ export function install(rt) {
 
       if (wake === false) {
         if (typeof rt.dispatchNote === 'function') {
-          await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
+          const noteRes = await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
             idempotencyKey: idemKey,
             dedupKey: idemKey,
             sessionId: targetSessionId,
@@ -423,25 +426,31 @@ export function install(rt) {
             bodyPreview: renderedText.slice(0, 400),
             payload: { renderedText, role, exchangeId },
           })
-          enqueued = true
+          enqueued = noteRes === undefined
+            ? true
+            : (noteRes === true || noteRes?.delivered === true || noteRes?.queuedInDb === true)
         } else {
-          await rt.ensureCapabilities?.(targetSessionId)
-          const agent = await resolveAgent(targetSessionId)
-          if (typeof agent.appendNote === 'function') {
-            agent.appendNote(message, { idempotencyKey: idemKey })
-            await ctx.sessions.flush(agent.session)
-            enqueued = true
-          }
+          await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
+            await rt.ensureCapabilities?.(targetSessionId)
+            const agent = await resolveAgent(targetSessionId)
+            if (typeof agent.appendNote === 'function') {
+              agent.appendNote(message, { idempotencyKey: idemKey })
+              enqueued = true
+              await ctx.sessions.flush(agent.session)
+            }
+          })
         }
       } else {
-        await rt.ensureCapabilities?.(targetSessionId)
-        const agent = await resolveAgent(targetSessionId)
-        if (shouldEnqueue?.() === false) return exchangeId
-        if (steer) agent.steer(message, { idempotencyKey: idemKey })
-        else agent.followup(message, { idempotencyKey: idemKey })
-        enqueued = true
-        rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
-        await ctx.sessions.flush(agent.session)
+        await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
+          await rt.ensureCapabilities?.(targetSessionId)
+          const agent = await resolveAgent(targetSessionId)
+          if (shouldEnqueue?.() === false) return exchangeId
+          if (steer) agent.steer(message, { idempotencyKey: idemKey })
+          else agent.followup(message, { idempotencyKey: idemKey })
+          enqueued = true
+          rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
+          await ctx.sessions.flush(agent.session)
+        })
       }
     } catch (error) {
       if (error !== null && typeof error === 'object' && error.delivered === undefined) {
@@ -450,7 +459,7 @@ export function install(rt) {
       throw error
     }
 
-    if (ledgerMeta !== undefined) {
+    if (enqueued && ledgerMeta !== undefined) {
       await markLedgerDelivered(ledgerMeta, targetSessionId)
     }
     return exchangeId
@@ -538,7 +547,6 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    resolveAgent,
     deliver,
     dropBotLedgers,
     migrateLegacyExchanges,

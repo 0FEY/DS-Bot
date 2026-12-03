@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { openTasksOf } from '../tasks.js'
 import { API_ACTOR } from '../roster.js'
 import { AvatarValidationError, mimeOf } from '../avatar.js'
+import { cleanText } from '../diagnostics.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 
@@ -72,6 +73,68 @@ const monthKey = (ms = Date.now()) => {
 
 export function httpError(status, code, message, details = {}) {
   return Object.assign(new Error(message), { status, code, details })
+}
+
+// External-facing error-message sanitization, shared by the REST gateway, the
+// MCP surface, and the Run coordinator. Domain error codes stay actable, but
+// their messages must never leak host internals: internal I/O failures whose
+// text is written for the local operator (corrupt-session guidance names
+// absolute session-log paths and repair shell commands; read-only diagnostics
+// name the host data path, hostname, and lock-holder PID) map to fixed public
+// messages, and every other message is scrubbed of absolute host filesystem
+// paths, file URIs, and credential-shaped strings by the diagnostics cleaner —
+// the exact same treatment the host's own error log applies before anything is
+// shown.
+const FIXED_PUBLIC_MESSAGES = new Map([
+  ['session/log_unreadable', 'Internal server error'],
+  ['bot/read-only', 'Host is read-only'],
+])
+
+export function sanitizeErrorMessage(code, message) {
+  const fixed = FIXED_PUBLIC_MESSAGES.get(code)
+  if (fixed !== undefined) return fixed
+  const text = typeof message === 'string' && message !== '' ? message : 'Internal server error'
+  return cleanText(text)
+}
+
+// A stored Run error object with its message scrubbed for external readers.
+// Fields like `status` or `requestId` pass through untouched; an error that
+// never carried a string message does not gain one.
+export function sanitizeRunError(error) {
+  if (error === null || typeof error !== 'object') return error ?? null
+  if (typeof error.message !== 'string' || error.message === '') return { ...error }
+  return { ...error, message: sanitizeErrorMessage(error.code, error.message) }
+}
+
+// RFC 6266 Content-Disposition for file downloads, safe for ANY filename.
+// node:http rejects header values containing code points above U+00FF or control
+// characters (ERR_INVALID_CHAR), so a non-ASCII name must never reach writeHead:
+// the ASCII `filename="..."` fallback replaces every non-printable-ASCII byte,
+// while the RFC 5987 `filename*=UTF-8''...` parameter carries the exact name
+// percent-encoded. Control characters are replaced with '_' first so header
+// injection is impossible, and lone UTF-16 surrogates are repaired with
+// toWellFormed() so encodeURIComponent can never throw URIError.
+export function contentDispositionAttachment(name) {
+  const cleaned = String(name ?? 'file')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '_')
+    .toWellFormed()
+  const fallback = cleaned.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  const safeFallback = fallback.trim() === '' ? 'file' : fallback
+  const encoded = encodeURIComponent(cleaned)
+    .replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${safeFallback}"; filename*=UTF-8''${encoded}`
+}
+
+// A mime value travels into the content-type header verbatim, so the same
+// header-validation rule applies: anything that is not printable ASCII (or not
+// a string at all) falls back to a safe binary type instead of crashing the
+// response with ERR_INVALID_CHAR.
+function safeMimeType(mime) {
+  if (typeof mime !== 'string' || mime.trim() === '' || /[^\x20-\x7e]/.test(mime)) {
+    return 'application/octet-stream'
+  }
+  return mime
 }
 
 // Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
@@ -274,9 +337,19 @@ export function sendError(res, error, extraHeaders = {}) {
     : error?.code === 'bot/forbidden' || error?.code === 'bot/refused' ? 403
     : error?.code === 'bot/stale' ? 409
     : 500
-  const code = typeof error?.code === 'string' ? error.code : 'api/internal-error'
-  const message = error?.message ?? 'Internal server error'
-  const details = error?.details && typeof error.details === 'object' ? error.details : {}
+  // Only intentional domain errors may name themselves on the wire. An
+  // unexpected internal failure (a Node runtime error like ERR_INVALID_CHAR,
+  // ENOENT, EACCES, ...) carries no explicit HTTP status and no 'domain/code'
+  // shape, so it must surface as a generic 'api/internal-error' rather than
+  // leaking host internals to API clients. Domain errors keep their code even
+  // when they derive or carry a non-500 status; every 500 uses the generic
+  // message because a domain-shaped code can still wrap a lower-layer OS failure.
+  const code = typeof error?.code === 'string' && (Number.isInteger(error?.status) || error.code.includes('/'))
+    ? error.code
+    : 'api/internal-error'
+  const internal = status === 500
+  const message = internal ? 'Internal server error' : sanitizeErrorMessage(code, error?.message)
+  const details = !internal && error?.details && typeof error.details === 'object' ? error.details : {}
   const headers = { ...extraHeaders }
   if (status === 429 && Number.isFinite(details.retryAfterMs)) {
     headers['retry-after'] = String(Math.max(1, Math.ceil(details.retryAfterMs / 1_000)))
@@ -336,7 +409,7 @@ function normalizeMemoryEntries(view, wantedScope) {
 }
 
 export function createApiRoutes(rt, { auth, runs, sseClients }) {
-  const { ctx, state } = rt
+  const { state } = rt
   const uploadsDir = join(rt.home, 'api-uploads')
   const uploads = new Map() // uploadId -> { id, path, name, mime, size, tokenId, createdAt }
   const pendingUploads = new Map() // uploadId -> { tokenId, size }
@@ -378,9 +451,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   function emitGlobal(event, data) {
     globalSeq += 1
     const id = `ev_${globalSeq}`
-    const targetKind = data?.target?.kind ?? (data?.botId ? 'bot' : data?.roomId ? 'group' : null)
-    const targetId = data?.target?.id ?? data?.botId ?? data?.roomId ?? null
-    const record = { id, event, data, targetKind, targetId }
+    const safeData = data && typeof data === 'object' && data.error !== undefined && data.error !== null
+      ? { ...data, error: sanitizeRunError(data.error) }
+      : data
+    const targetKind = safeData?.target?.kind ?? (safeData?.botId ? 'bot' : safeData?.roomId ? 'group' : null)
+    const targetId = safeData?.target?.id ?? safeData?.botId ?? safeData?.roomId ?? null
+    const record = { id, event, data: safeData, targetKind, targetId }
     globalBuffer.push(record)
     if (globalBuffer.length > GLOBAL_STREAM_BUFFER) globalBuffer.shift()
     for (const sub of globalSubscribers) {
@@ -465,60 +541,36 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
   }
 
-  async function resolveAttachments(principal, rawAttachments, { signal } = {}) {
-    if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return []
-    const resolved = []
+  function resolveAttachments(principal, rawAttachments) {
+    if (!Array.isArray(rawAttachments)) return []
+    const resolved = new Map()
+    let total = 0
     for (const item of rawAttachments) {
-      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-      assertPrincipalCurrent(principal)
       const uploadId = typeof item === 'string' ? item : String(item?.uploadId ?? '')
+      if (resolved.has(uploadId)) continue
       const staged = uploads.get(uploadId)
-      if (staged === undefined || staged.tokenId !== principal.keyId) {
-        throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+      const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+      if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
+      total += staged.size
+      if (total > UPLOAD_BODY_LIMIT) {
+        throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
       }
-      let bytes
-      try {
-        bytes = await readFile(staged.path)
-      } catch (error) {
-        if (error?.code === 'ENOENT') {
+      // Save only metadata until the Run has acquired its slot and is ready to send.
+      const load = async signal => {
+        if (uploads.get(uploadId) !== staged) throw invalid()
+        try {
+          return await readFile(staged.path, { signal })
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
           uploads.delete(uploadId)
-          throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
-        }
-        throw error
-      }
-      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-      await auth?.reloadTokensAsync?.()
-      assertPrincipalCurrent(principal)
-      if (IMAGE_MIMES.has(staged.mime)) {
-        resolved.push({
-          id: uploadId,
-          name: staged.name,
-          block: { type: 'image', mediaType: staged.mime, data: bytes.toString('base64') },
-        })
-      } else {
-        const attachmentSvc = ctx.get?.('attachments')
-        if (attachmentSvc?.saveFile) {
-          if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
-          const saved = await attachmentSvc.saveFile({ data: new Uint8Array(bytes), name: staged.name })
-          if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-          await auth?.reloadTokensAsync?.()
-          assertPrincipalCurrent(principal)
-          resolved.push({
-            id: uploadId,
-            name: staged.name,
-            block: { type: 'file', attachment: saved },
-          })
-        } else {
-          // Fallback: inline text note for small plain-text files when host has no attachment store.
-          resolved.push({
-            id: uploadId,
-            name: staged.name,
-            block: { type: 'text', text: `[Attached file: ${staged.name} (${staged.size} bytes)]` },
-          })
+          throw invalid()
         }
       }
+      resolved.set(uploadId, {
+        id: uploadId, name: staged.name, mime: IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined, load,
+      })
     }
-    return resolved
+    return [...resolved.values()]
   }
 
   function assertBotAccess(principal, id) {
@@ -660,9 +712,11 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     async sendToBot(principal, botId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const bot = findAuthorizedBot(principal, botId)
-      const attachments = await resolveAttachments(principal, body.attachments, { signal })
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      const attachments = resolveAttachments(principal, body.attachments)
       if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
       assertBotAccess(principal, bot.id)
       const mode = body.mode === 'task' ? 'task' : 'chat'
@@ -674,6 +728,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         title: body.title,
         attachments,
         idempotencyKey,
+        signal,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
       if (!replayed && waitSec > 0) {
@@ -689,9 +744,11 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     async sendToGroup(principal, groupId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const room = findAuthorizedGroup(principal, groupId)
-      const attachments = await resolveAttachments(principal, body.attachments, { signal })
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      const attachments = resolveAttachments(principal, body.attachments)
       if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
       assertRoomAccess(principal, room.id)
       const { run, replayed } = await runs.startGroupRun({
@@ -701,6 +758,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         mentions: Array.isArray(body.mentions) ? body.mentions : [],
         attachments,
         idempotencyKey,
+        signal,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
       if (!replayed && waitSec > 0) {
@@ -813,7 +871,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async addMemory(principal, { kind, targetId, text, topic, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       let target
       let resolvedScope
       if (kind === 'bot') {
@@ -838,7 +896,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async editMemory(principal, { kind, targetId, entryId, text, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const { entries } = await service.readMemory(principal, { kind, targetId, scope: scope || 'all' })
       const match = entries.find(entry => entry.id === entryId)
       if (match === undefined) throw httpError(404, 'memory/not-found', 'Memory entry not found')
@@ -856,7 +914,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async deleteMemory(principal, { kind, targetId, entryId, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const { entries } = await service.readMemory(principal, { kind, targetId, scope: scope || 'all' })
       const match = entries.find(entry => entry.id === entryId)
       if (match === undefined) throw httpError(404, 'memory/not-found', 'Memory entry not found')
@@ -871,7 +929,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async ingestEvent(principal, body, { idempotencyKey } = {}) {
       requireScope(principal, 'event:ingest')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       if (!body || typeof body !== 'object') throw httpError(400, 'api/invalid', 'Event body must be a JSON object')
 
       const source = String(body.source ?? body.sourceId ?? `api:${principal.keyId}`).trim().slice(0, 80)
@@ -995,7 +1053,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async createBot(principal, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, 'model')
       await rt.bootstrap()
@@ -1005,7 +1063,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async updateBot(principal, botId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const bot = findAuthorizedBot(principal, botId)
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, rt.engineOfBot(bot) ?? 'model')
@@ -1016,7 +1074,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async createGroup(principal, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const members = Array.isArray(body.members) ? body.members.map(String) : []
       for (const memberId of members) {
         const bot = findAuthorizedBot(principal, memberId)
@@ -1035,7 +1093,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async updateGroup(principal, groupId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const room = findAuthorizedGroup(principal, groupId)
       const patch = safeFields(body, GROUP_FIELDS)
       for (const field of ['members', 'add', 'remove']) {
@@ -1058,7 +1116,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async controlGroupGoal(principal, groupId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const room = findAuthorizedGroup(principal, groupId)
       const fields = body.action === 'draft' ? ['action', 'text'] : ['action', 'goalId', ...(body.action === 'pause' ? ['stopWork'] : [])]
       const patch = safeFields(body, new Set(fields))
@@ -1219,7 +1277,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   async function handleUpload(req, res, principal) {
     requireScope(principal, 'message')
-    if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+    if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     const checkCapacity = (size = 0) => {
       let count = 0
       let total = 0
@@ -1269,7 +1327,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     await auth?.reloadTokensAsync?.()
     assertPrincipalCurrent(principal)
-    if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+    if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     checkCapacity(bytes.length)
     mime = mimeOf(bytes) ?? 'application/octet-stream'
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
@@ -1280,7 +1338,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     // being written or deleted.
     const assertCanStage = () => {
       if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     }
     const op = (async () => {
       let writeAttempted = false
@@ -1360,11 +1418,10 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
     else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
 
-    const safeName = name.replace(/["\r\n]/g, '_')
     res.writeHead(200, {
-      'content-type': mime,
+      'content-type': safeMimeType(mime),
       'content-length': bytes.length,
-      'content-disposition': `attachment; filename="${safeName}"`,
+      'content-disposition': contentDispositionAttachment(name),
       'cache-control': 'no-store',
     })
     res.end(bytes)

@@ -3,13 +3,15 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { AcpEngine, stdioBridgePath } from '../src/host/local-agents/acp.js'
+import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { stdioBridgePath } from '../src/host/local-agents/mcp-bridge.js'
 import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.js'
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
@@ -1166,6 +1168,34 @@ test('codex app-server: failed thread start closes the bridge so the same sessio
   assert.equal(out.finish.kind, 'stop')
 })
 
+test('codex app-server: team tools load with a proxy that rejects loopback MCP (#2891)', async (t) => {
+  const proxyRequests = []
+  const proxy = createServer((request, response) => {
+    proxyRequests.push(request.url)
+    response.writeHead(502).end()
+  })
+  proxy.on('connect', (request, socket) => {
+    proxyRequests.push(request.url)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => { proxy.close(); proxy.closeAllConnections() })
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const mcp = new LoopbackMcp(() => [{ name: 'delegate_work', description: 'Delegate work' }])
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex CLI', command: process.execPath, args: [FIXTURES.codex, '--cache-mcp-tools'],
+    env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: 'existing.example' },
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const thread = await engine.open('proxy-test', { cwd: process.cwd(), mcp })
+  const { tools } = await engine.peer.request('mcpServerStatus/list', { threadId: thread.threadId })
+  assert.deepEqual(tools, ['delegate_work'])
+  assert.deepEqual(proxyRequests, [])
+})
+
 test('codex app-server: idle resume reconnects team tools without disturbing another conversation', async (t) => {
   const records = {}
   const adapter = makeAdapter({ records })
@@ -1607,8 +1637,9 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
       assert.equal(params.cwd, records.s1.cwd, `${preset} ${phase}: cwd`)
       assert.equal(params.model, 'gpt-5.1-codex', `${preset} ${phase}: model`)
       const server = params.config?.mcp_servers?.dsbot
-      assert.match(server?.url ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
-      assert.match(server?.http_headers?.Authorization ?? '', /^Bearer \S+$/, `${preset} ${phase}: MCP auth`)
+      assert.equal(server?.command, process.execPath, `${preset} ${phase}: MCP command`)
+      assert.match(server?.env?.DSBOT_MCP_URL ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
+      assert.match(server?.env?.DSBOT_MCP_TOKEN ?? '', /^\S+$/, `${preset} ${phase}: MCP auth`)
       for (const wrong of ['sandbox_mode', 'approval_policy', 'developer_instructions', 'mcp_servers']) {
         assert.equal(wrong in params, false, `${preset} ${phase}: ${wrong} must not be sent`)
       }
@@ -1628,8 +1659,9 @@ test('codex: a thread opens with the permission preset, instructions and tool se
   assert.equal(params.approvalPolicy, 'on-request')
   assert.match(params.developerInstructions, /be brief/)
   const server = params.config.mcp_servers.dsbot
-  assert.match(server.url, /^http:\/\/127\.0\.0\.1:/)
-  assert.match(server.http_headers.Authorization, /^Bearer /)
+  assert.equal(server.command, process.execPath)
+  assert.match(server.env.DSBOT_MCP_URL, /^http:\/\/127\.0\.0\.1:/)
+  assert.match(server.env.DSBOT_MCP_TOKEN, /^\S+$/)
 })
 
 // The level goes on the request that starts the turn, so a Bot's choice travels
@@ -4446,4 +4478,82 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
   assert.equal(start.params.developerInstructions, sysText, 'Codex developerInstructions carry the team words verbatim')
   const turnInput = codexCalls.find(call => call.method === 'turn/start').params.input.map(block => block.text ?? '').join('\n')
   assert.doesNotMatch(turnInput, /## Working inside DS Bot/, 'no bridge rules in the Codex replay prompt either')
+})
+
+test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls back when --add-dir is unsupported', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-claude-adddir-'))
+  const engines = []
+  t.after(async () => {
+    await Promise.allSettled(engines.map(e => e.close()))
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const mainDir = join(base, 'main')
+  const projA = join(base, 'proj-a')
+  const projB = join(base, 'proj-b')
+  mkdirSync(mainDir)
+  mkdirSync(projA)
+  mkdirSync(projB)
+
+  const echoArgsScript = join(base, 'fake-claude-args.mjs')
+  writeFileSync(echoArgsScript, `
+const args = process.argv.slice(2)
+if (process.env.REJECT_ADD_DIR === '1' && args.includes('--add-dir')) {
+  process.stderr.write("error: unknown option '--add-dir'\\n")
+  process.exit(1)
+}
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-adddir' }) + '\\n')
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', () => {
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: JSON.stringify(args) }] } }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'sid-adddir', result: JSON.stringify(args) }) + '\\n')
+})
+`)
+
+  const engine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+  }, { findExecutable: path => path })
+  engines.push(engine)
+
+  const session = await engine.open('s-add', {
+    cwd: mainDir,
+    extraDirs: [mainDir, projA, projB, projA],
+  })
+  const received = []
+  await engine.prompt(session, [{ type: 'text', text: 'check' }])
+  for (;;) {
+    const event = await session.next()
+    received.push(event)
+    if (event.type === 'done' || event.type === 'error') break
+  }
+  const textEvent = received.find(e => e.type === 'text')
+  assert.ok(textEvent, 'received args text')
+  const passedArgs = JSON.parse(textEvent.text)
+  const addDirValues = []
+  for (let i = 0; i < passedArgs.length; i += 1) {
+    if (passedArgs[i] === '--add-dir') addDirValues.push(passedArgs[i + 1])
+  }
+  assert.deepEqual(addDirValues, [projA, projB])
+
+  // Older Claude builds that reject `--add-dir` set `noAddDir` and `cliFlagUnsupported`.
+  const oldEngine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+    env: { REJECT_ADD_DIR: '1' },
+  }, { findExecutable: path => path })
+  engines.push(oldEngine)
+
+  const rejectedSession = await oldEngine.open('s-old', { cwd: mainDir, extraDirs: [projA] })
+  let exitEvent
+  for (;;) {
+    const event = await rejectedSession.next()
+    if (event.type === 'error') { exitEvent = event; break }
+  }
+  assert.ok(exitEvent)
+  assert.equal(oldEngine.noAddDir, true)
+  assert.equal(rejectedSession.cliFlagUnsupported, true)
 })
