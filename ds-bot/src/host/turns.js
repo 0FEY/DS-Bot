@@ -1351,7 +1351,7 @@ export function install(rt) {
   const guardOf = (id) => {
     let guard = runawayGuards.get(id)
     if (guard === undefined) {
-      guard = { consecutiveErrorSteps: 0, stepTotal: 0, stepErrors: 0, recentCalls: [], pendingArgs: new Map(), checkedStepKey: undefined }
+      guard = { consecutiveErrorSteps: 0, stepTotal: 0, stepErrors: 0, recentCalls: [], errorNotes: [], pauseNote: undefined, pendingArgs: new Map(), checkedStepKey: undefined }
       runawayGuards.set(id, guard)
     }
     return guard
@@ -1368,9 +1368,65 @@ export function install(rt) {
       stepTotal: prev.stepTotal,
       stepErrors: prev.stepErrors,
       recentCalls: [...prev.recentCalls],
+      errorNotes: [...prev.errorNotes],
+      pauseNote: prev.pauseNote === undefined ? undefined : { ...prev.pauseNote, tools: [...prev.pauseNote.tools] },
       pendingArgs: new Map(),
       checkedStepKey: undefined,
     })
+  }
+  // Tool-error outcomes that are no tool failure at all, so they must not count toward
+  // the consecutive-error loop pause (#3003): the user themselves rejected the call or
+  // cancelled its approval card, the call died with an abort (user Stop / computer
+  // revoke), or the host self-healed behind the model's back. The repeated-identical-call
+  // guard still sees them: their signatures stay in `recentCalls`.
+  const NON_RUNAWAY_TOOL_ERROR_CODES = new Set([
+    'APPROVAL_REJECTED', // ApprovalError: the user rejected the tool call
+    'APPROVAL_CANCELLED', // ApprovalError: the approval card was cancelled
+    'ABORTED', // the tool body was aborted mid-flight
+    'ABORTED_BEFORE_DISPATCH', // the call never started (cancelled / superseded)
+    'CUA_USER_DENIED', // ComputerUseDenied: the user did not allow the app (computer/index.js)
+    'CUA_SESSION_RESTARTED', // ComputerUseSessionRestarted: host restarted the driver session (computer/index.js)
+  ])
+  const isNonRunawayToolError = (info) => {
+    const code = info?.code
+    return typeof code === 'string' && NON_RUNAWAY_TOOL_ERROR_CODES.has(code)
+  }
+  // One concise line describing why a tool call errored: the durable error info's
+  // message is not persisted, so the content text is the only source. It goes into the
+  // pause's failure message (logs, diagnostics uploads) and the Continue prompt, so it
+  // gets the same credential/path cleaning as turn failure messages.
+  const toolErrorReasonOf = (content) => {
+    const text = (Array.isArray(content) ? content : []).map(part => part?.type === 'text' ? part.text : '').join(' ')
+    const squashed = text.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+    return squashed === '' ? undefined : cleanText(squashed, { redact: rt.redactSecrets, maxLength: 100 })
+  }
+  const noteGuardError = (guard, tool, reason) => {
+    guard.errorNotes.push({ tool, ...(reason === undefined ? {} : { reason }) })
+    if (guard.errorNotes.length > 4) guard.errorNotes.shift()
+  }
+  // What the pause records for the repair card and the Continue prompt: which tools
+  // kept failing and the latest concise reason, so a resume does not repeat them blind.
+  const pauseNoteOf = (kind, count, errorNotes, cycleTool) => {
+    const tools = []
+    for (const note of errorNotes) {
+      if (!tools.includes(note.tool)) tools.push(note.tool)
+    }
+    const reason = errorNotes.findLast(note => note.reason !== undefined)?.reason
+    return {
+      kind,
+      count,
+      // A repeat/cycle pause names the looping call itself, never a stale error's tool.
+      tools: cycleTool !== undefined ? [cycleTool] : tools.slice(0, 3),
+      ...(reason === undefined ? {} : { reason }),
+    }
+  }
+  const pauseNoteDetail = (note) => {
+    if (note.kind === 'errors') {
+      const tools = note.tools.length > 0 ? ` (${note.tools.map(tool => `"${tool}"`).join(', ')})` : ''
+      return `the last ${note.count} steps in a row failed with tool errors${tools}${note.reason === undefined ? '' : `, most recently: ${note.reason}`}`
+    }
+    if (note.kind === 'repeat') return `"${note.tools[0] ?? 'the same tool'}" was called ${note.count} times in a row with identical arguments`
+    return `the same 2-step tool cycle repeated ${note.count} times in a row`
   }
   const callSignatureOf = (name, rawArgs) => {
     const text = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? '')
@@ -1405,23 +1461,35 @@ export function install(rt) {
     if (guard.checkedStepKey === stepKey) return
     guard.checkedStepKey = stepKey
     if (guard.stepTotal > 0) {
+      // The error notes describe the live streak only: a step with any real success
+      // ends it and drops the notes with it.
       if (guard.stepErrors === guard.stepTotal) guard.consecutiveErrorSteps += 1
-      else guard.consecutiveErrorSteps = 0
+      else {
+        guard.consecutiveErrorSteps = 0
+        guard.errorNotes.length = 0
+      }
       guard.stepTotal = 0
       guard.stepErrors = 0
     }
     if (guard.consecutiveErrorSteps >= CONSECUTIVE_TOOL_ERROR_PAUSE) {
       const count = guard.consecutiveErrorSteps
+      guard.pauseNote = pauseNoteOf('errors', count, guard.errorNotes)
       guard.consecutiveErrorSteps = 0
       guard.recentCalls.length = 0
+      guard.errorNotes.length = 0
       guard.pendingArgs.clear()
       rt.warn('ds-bot: pausing %s after %d consecutive tool-error steps', id, count)
-      throw new LlmError(`Paused after ${count} consecutive tool-error steps. Reply with guidance or click Continue to resume.`, 'TURN_PAUSED_LOOP')
+      const note = guard.pauseNote
+      const toolsClause = note.tools.length > 0 ? ` — the failing tools included ${note.tools.map(tool => `"${tool}"`).join(', ')}` : ''
+      const reasonClause = note.reason === undefined ? '' : `, most recently: ${note.reason}`
+      throw new LlmError(`Paused after ${count} consecutive tool-error steps${toolsClause}${reasonClause}. Reply with guidance or click Continue to resume.`, 'TURN_PAUSED_LOOP')
     }
     const repeat = detectRepeatLoop(guard.recentCalls)
     if (repeat !== undefined) {
+      guard.pauseNote = pauseNoteOf(repeat.kind, repeat.count, guard.errorNotes, repeat.tool)
       guard.consecutiveErrorSteps = 0
       guard.recentCalls.length = 0
+      guard.errorNotes.length = 0
       guard.pendingArgs.clear()
       const msg = repeat.kind === 'repeat'
         ? `Paused after calling "${repeat.tool}" ${repeat.count} times in a row with identical arguments. Reply with guidance or click Continue to resume.`
@@ -1436,6 +1504,10 @@ export function install(rt) {
   // a turn under way in the Bot's chat, answers already: a turn on top answers twice.
   async function resumeBot(bot) {
     const currentId = rt.chatOf(bot.id)
+    // A runaway pause keeps a compact note of what kept failing: the Continue below must
+    // carry it to the model or it repeats the same calls and pauses again in a ping-pong
+    // (#3003). Read it before the guard clears, then reset the counters for the retry.
+    const pauseNote = runawayGuards.get(currentId)?.pauseNote
     clearRunawayGuard(currentId)
     rt.clearAutoSwitchChain?.(currentId)
     rt.clearToolHistoryRecovery?.(currentId)
@@ -1443,7 +1515,9 @@ export function install(rt) {
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = bot.blocked?.code ?? bot.failures?.[currentId]?.code
     const text = PAUSED_CODES.has(code)
-      ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'
+      ? (pauseNote === undefined || code !== 'TURN_PAUSED_LOOP'
+          ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'
+          : `Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. The pause was triggered because ${pauseNoteDetail(pauseNote)}. Do not repeat that approach: change the parameters or the tool, try another way toward the goal, or explain to the user what is blocking you instead of calling the same failing tools again.`)
       : `Your last turn failed${code ? ` (${code})` : ''} and the user has fixed it. Answer the user's last unanswered message.`
     await rt.deliver({
       toId: bot.id,
@@ -1591,9 +1665,17 @@ export function install(rt) {
         if (meta !== undefined) {
           guard.pendingArgs.delete(subCallId)
           const isError = event.data?.isError === true || event.data?.ok === false || event.data?.error !== undefined
-          guard.stepTotal += 1
-          if (isError) guard.stepErrors += 1
-          else if (isWorkTool(meta.name)) {
+          // User-driven refusals, aborts and the host's own recovery envelopes are
+          // neutral for the error streak: they neither count as failures nor reset it.
+          const nonRunaway = isError && isNonRunawayToolError(event.data?.error)
+          if (!nonRunaway) {
+            guard.stepTotal += 1
+            if (isError) {
+              guard.stepErrors += 1
+              noteGuardError(guard, meta.name, toolErrorReasonOf(event.data?.content))
+            }
+          }
+          if (!isError && isWorkTool(meta.name)) {
             entry.workToolCount = (entry.workToolCount ?? 0) + 1
             const activeWork = rt.workOf?.(entry.info)
             if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
@@ -1620,21 +1702,31 @@ export function install(rt) {
         if (meta !== undefined) {
           guard.pendingArgs.delete(callId)
           const isError = message?.isError === true || event.data?.isError === true || event.data?.error !== undefined
+          // User-driven refusals, aborts and the host's own recovery envelopes are
+          // neutral for the error streak (#3003): neither failures nor successes.
+          const nonRunaway = isError && isNonRunawayToolError(event.data?.error)
+          const reason = isError && !nonRunaway ? toolErrorReasonOf(message?.content) : undefined
           if (meta.program) {
             // Only failed `run_code` executions (e.g. syntax/sandbox errors with no sub-calls)
             // feed step error counts; successful programs are accounted for by their sub-calls.
             // Always record the top-level `run_code` signature for cross-step repeat detection
             // while avoiding polluting `recentCalls` with legitimate loops inside a single script.
-            if (isError) {
+            if (isError && !nonRunaway) {
               guard.stepTotal += 1
               guard.stepErrors += 1
+              noteGuardError(guard, meta.name, reason)
             }
             guard.recentCalls.push(meta.sig)
             if (guard.recentCalls.length > RECENT_CALL_WINDOW) guard.recentCalls.shift()
           } else {
-            guard.stepTotal += 1
-            if (isError) guard.stepErrors += 1
-            else if (isWorkTool(meta.name)) {
+            if (!nonRunaway) {
+              guard.stepTotal += 1
+              if (isError) {
+                guard.stepErrors += 1
+                noteGuardError(guard, meta.name, reason)
+              }
+            }
+            if (!isError && isWorkTool(meta.name)) {
               entry.workToolCount = (entry.workToolCount ?? 0) + 1
               const activeWork = rt.workOf?.(entry.info)
               if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)

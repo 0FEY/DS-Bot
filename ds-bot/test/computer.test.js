@@ -9,7 +9,7 @@ import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { classify, levelAllows, isComputerTool } from '../src/host/computer/catalog.js'
 import { createLeases } from '../src/host/computer/leases.js'
-import { isProtectedApp } from '../src/host/computer/index.js'
+import { COMPUTER_SESSION_RESTARTED_INFO, COMPUTER_USER_DENIED_INFO, isProtectedApp } from '../src/host/computer/index.js'
 
 const TEAM = {
   version: 1,
@@ -217,7 +217,42 @@ test('cua-driver consent: first call asks, This time lasts the session, Deny ref
   const ask2 = Object.entries(rt.computerLive().asks)[0]
   assert.notEqual(ask2, undefined)
   await rt.computerEndpoint('app-answer', { id: ask2[0], answer: 'deny' })
-  assert.equal((await denied).kind, 'deny')
+  const refusal = await denied
+  assert.equal(refusal.kind, 'deny')
+  // The user decided this refusal: the structured info marks it for the runaway
+  // guard, which excludes it from the consecutive-error streak (#3003).
+  assert.deepEqual(refusal.info, COMPUTER_USER_DENIED_INFO)
+  // A policy refusal the user never decided carries no such info: it still counts
+  // as a failure toward the loop pause.
+  const levelDenied = await call('w1', 'cua', { method: 'activate', params: {} })
+  assert.equal(levelDenied.kind, 'deny')
+  assert.equal(levelDenied.info, undefined)
+  // The cached deny needs no card the second time, and still carries the info.
+  const cached = await call('w1', 'cua_driver_native__type_text', { pid: 43 })
+  assert.equal(cached.kind, 'deny')
+  assert.deepEqual(cached.info, COMPUTER_USER_DENIED_INFO)
+})
+
+test('#3003: a getApp consent refusal returns an error envelope marked CUA_USER_DENIED', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  // The provider itself allows the launch, so consentAfterGetApp asks on the card;
+  // the user's Deny becomes a marked error envelope instead of the handle payload.
+  const pending = track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'get-denied' },
+    async () => ({ isError: false, value: { appHandle: 'h-denied', pid: 42, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }))
+  await new Promise(resolve => setImmediate(resolve))
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.notEqual(ask, undefined)
+  await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+  const envelope = await pending
+  assert.equal(envelope.isError, true)
+  assert.match(envelope.error.message, /did not allow/)
+  assert.deepEqual(envelope.error.info, COMPUTER_USER_DENIED_INFO)
+  assert.match(envelope.content[0].text, /^Error: The user did not allow/)
 })
 
 test('macOS consent answerer: grants allow, the card answers, Always records only stable identities, DSH Always is never returned', async (t) => {
@@ -1144,6 +1179,9 @@ test('cua-driver sessions that ended while idle are started again before the nex
     async () => ({ isError: true, content: [{ type: 'text', text: 'Error: this session has ended; call start_session explicitly to reuse its label' }], error: { message: 'this session has ended; call start_session explicitly to reuse its label' } }))
   assert.equal(ended.isError, true)
   assert.match(ended.content[0].text, /started it again; call the tool again/)
+  // The host restarted the session itself: this envelope must not count as a
+  // runaway tool failure (#3003).
+  assert.deepEqual(ended.error.info, COMPUTER_SESSION_RESTARTED_INFO)
   assert.deepEqual(started, [{}])
   // a window listing for a pid not seen yet needs no consent; reading that app's
   // elements does, and so does the whole-desktop capture. Refused calls start nothing.
@@ -1790,7 +1828,7 @@ test('two different apps with the exact same display name each require separate 
   await rt.computerEndpoint('app-answer', { id: Object.keys(rt.computerLive().asks)[0], answer: 'deny' })
   const refused = await getB
   assert.equal(refused.isError, true)
-  assert.deepEqual(refused.error, { message: 'The user did not allow Writer to use Notes.' })
+  assert.deepEqual(refused.error, { message: 'The user did not allow Writer to use Notes.', info: COMPUTER_USER_DENIED_INFO })
   assert.deepEqual(refused.content, [{ type: 'text', text: 'Error: The user did not allow Writer to use Notes.' }])
   assert.equal((await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-b' } }, agent: { id: 'w1' }, callId: 'cb' }, allow)).kind, 'deny')
   // Denying h-b must not affect h-a.

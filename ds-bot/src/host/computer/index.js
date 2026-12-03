@@ -30,6 +30,12 @@ const ALLOW_LABEL = 'Allow for this session'
 const LEGACY_ALLOW_LABEL = 'Allow for this task'
 const DENY_LABEL = 'Deny'
 const HANDOFF_REASONS = ['login', 'payment', 'captcha', 'confirm', 'other']
+// Structured error info (`{name, code}` on the result envelope, durable in the
+// tool/result event) marking outcomes that are no runaway tool failure (#3003):
+// a refusal the user themselves decided, and the host's own session self-heal.
+// turns.js excludes these codes from its consecutive-tool-error loop counter.
+export const COMPUTER_USER_DENIED_INFO = Object.freeze({ name: 'ComputerUseDenied', code: 'CUA_USER_DENIED' })
+export const COMPUTER_SESSION_RESTARTED_INFO = Object.freeze({ name: 'ComputerUseSessionRestarted', code: 'CUA_SESSION_RESTARTED' })
 const HANDBACK_TEXT = 'The user handed the computer back. Look at the app again before you go on.'
 const IDLE_GATE_MS = 3_000
 const USER_ACTIVE_STALE_MS = 10_000
@@ -727,21 +733,22 @@ export function install(rt) {
       ...(identity.executablePath !== undefined ? { path: identity.executablePath } : {}),
     }
     // The handle record stays, so a retry on it names why it was refused —
-    // protected or denied — instead of looking like a revoke.
-    const refuse = (reason) => ({
+    // protected or denied — instead of looking like a revoke. Structured error info
+    // on the envelope marks user-driven refusals for the runaway guard (#3003).
+    const refuse = (reason, info) => ({
       app: app.name,
       reason,
-      envelope: { isError: true, content: [{ type: 'text', text: `Error: ${reason}` }], error: { message: reason } },
+      envelope: { isError: true, content: [{ type: 'text', text: `Error: ${reason}` }], error: { message: reason, ...(info === undefined ? {} : { info }) } },
     })
     if (isProtectedApp({ name: app.name, id: app.id, path: app.path })) return refuse(`${bot.name} cannot use ${app.name}: that application is protected.`)
     if (identity.name === undefined && stableKey === undefined) return refuse(`${bot.name} cannot use an application without an identity.`)
     const decisions = decisionsOf(bot.id, sessionId)
     const decision = decisions.get(app.key)
-    if (decision === 'deny') return refuse(`The user did not allow ${bot.name} to use ${app.name}.`)
+    if (decision === 'deny') return refuse(`The user did not allow ${bot.name} to use ${app.name}.`, COMPUTER_USER_DENIED_INFO)
     if (flightConsent !== undefined && !exec.signal?.aborted) {
       if (flightConsent.answer === 'deny') {
         decisions.set(app.key, 'deny')
-        return refuse(`The user did not allow ${bot.name} to use ${app.name}.`)
+        return refuse(`The user did not allow ${bot.name} to use ${app.name}.`, COMPUTER_USER_DENIED_INFO)
       }
       const canPersist = flightConsent.legacy
         ? (app.id !== undefined && app.id === nonEmpty(result.bundleId))
@@ -758,7 +765,7 @@ export function install(rt) {
     }
     if (decision === 'once' || grantFor(bot, app) !== undefined) return undefined
     const verdict = await driverConsent(exec, bot, sessionId, app, stableKey !== undefined)
-    if (verdict.allowed !== true) return refuse(verdict.reason)
+    if (verdict.allowed !== true) return refuse(verdict.reason, COMPUTER_USER_DENIED_INFO)
     return verdict.notice !== undefined ? { notice: verdict.notice } : undefined
   }
   // ---- On-screen Bot cursor: where a just-finished action pointed ----
@@ -1131,11 +1138,11 @@ export function install(rt) {
       const decisions = decisionsOf(bot.id, sessionId)
       const decision = decisions.get(app.key)
       if (decision === 'deny') {
-        return { kind: 'deny', reason: `The user did not allow ${bot.name} to use ${app.name}.` }
+        return { kind: 'deny', reason: `The user did not allow ${bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
       }
       if (decision !== 'once' && grantFor(bot, app) === undefined) {
         const verdict = await driverConsent(exec, bot, sessionId, app, hasStableIdentity(app))
-        if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason }
+        if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
         if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
       }
     }
@@ -1156,7 +1163,7 @@ export function install(rt) {
         return { kind: 'deny', reason: `${bot.name} does not know ${app.name}. List the windows or apps first.` }
       } else {
         const verdict = await driverConsent(exec, bot, sessionId, app, hasStableIdentity(app))
-        if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason }
+        if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
         if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
       }
       injectDriverSession(exec, call, bot.id)
@@ -1220,7 +1227,7 @@ export function install(rt) {
       if (call.provider === 'cua-driver' && isSessionEnded(result)) {
         await startDriverSession(exec, driverSessionKey(exec))
         noteStep(botId, { time: started, callId: exec.callId, app: app?.name, action: call.method ?? exec.name, kind: call.kind, ok: false, error: SESSION_RESTARTED })
-        return { ...result, content: [{ type: 'text', text: `Error: ${SESSION_RESTARTED}` }], error: { message: SESSION_RESTARTED } }
+        return { ...result, content: [{ type: 'text', text: `Error: ${SESSION_RESTARTED}` }], error: { message: SESSION_RESTARTED, info: COMPUTER_SESSION_RESTARTED_INFO } }
       }
       // Tool results arrive as an envelope { isError, content, value } — the
       // recorded app identity and screenshot attachment live in `value`.
