@@ -2167,7 +2167,8 @@ export function install(rt) {
       hideBotUnusedTools(held.agent)
     }
   }
-  ctx.effect(() => () => { for (const id of scoped.keys()) unscope(id) }, 'ds-bot: scoped team tools')
+  let toolsDisposed = false
+  ctx.effect(() => () => { toolsDisposed = true; for (const id of scoped.keys()) unscope(id) }, 'ds-bot: scoped team tools')
 
   const retryBotTools = (agent, held) => {
     if (held.retryTimer !== undefined || (held.retries ?? 0) >= 5) return
@@ -2385,10 +2386,10 @@ export function install(rt) {
       }
 
       // 2. Mask inherited global connector tools via `agent.ctx.tools.restrict()`.
-      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       // Taking the served schemas is the expensive part: every schema is walked when the
       // tool scope is taken, and most Bots have no connector off.
       if (prefixes.length === 0 && (held.connectorLifts?.length ?? 0) === 0 && (held.connectorDenied?.size ?? 0) === 0) return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       // Prefix matching enumerates what the Agent serves; a host whose tools service
       // offers no enumeration (DSH 0.2.3 renamed schemas() to getAll(), and a PTC-rooted
       // host may refuse the read) cannot be prefix-masked, but must never crash (#2553).
@@ -2461,7 +2462,8 @@ export function install(rt) {
       const scopedDenied = rules?.scopedDenied ?? new Set()
       const protectedTools = rules?.protectedTools ?? new Set()
 
-      if (held.tools === true && !held.relay && typeof agent.ctx?.tools?.register === 'function') {
+      if ((scopedDenied.size > 0 || (held.pluginHiddenScoped?.size ?? 0) > 0)
+        && held.tools === true && !held.relay && typeof agent.ctx?.tools?.register === 'function') {
         const hiddenScoped = (held.pluginHiddenScoped ??= new Set())
         const hiddenTeam = hiddenTeamToolsFor(agent.session?.id)
         for (const def of rt.teamTools) {
@@ -2489,8 +2491,8 @@ export function install(rt) {
         }
       }
 
-      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       if (prefixes.length === 0 && exact.length === 0 && (held.pluginLifts?.length ?? 0) === 0 && (held.pluginDenied?.size ?? 0) === 0) return
+      if (typeof agent.ctx?.tools?.restrict !== 'function') return
       const schemas = toolSchemasOf(ctx, agent)
       // Exact-name denials fail closed when the host cannot enumerate (#2553):
       // they are applied blind (a name nothing serves fails without effect),
@@ -2553,11 +2555,11 @@ export function install(rt) {
   const maskingTaskGlobals = new WeakSet()
   const maskTaskGlobalTools = (agent, held) => {
     if (maskingTaskGlobals.has(agent)) return
-    if (typeof agent.ctx?.tools?.restrict !== 'function') return
     const id = agent.session?.id
     const s = scopeOf(id)
     const isTask = rt.isBotSession(id) && s.isTask && !s.preserveTaskPrefix
     if (!isTask && (held.taskGlobalLifts?.length ?? 0) === 0 && (held.taskGlobalDenied?.size ?? 0) === 0) return
+    if (typeof agent.ctx?.tools?.restrict !== 'function') return
     maskingTaskGlobals.add(agent)
     try {
       const schemas = toolSchemasOf(ctx, agent)
@@ -2610,8 +2612,8 @@ export function install(rt) {
       for (const held of scoped.values()) {
         if (held.agent === undefined) continue
         try { rt.refreshShellShadows?.(held.agent) } catch (error) { rt.warn('ds-bot: shell shadow refresh failed: %s', error) }
-        if (rt.isBotSession(held.agent.session?.id) && typeof held.agent.ctx?.tools?.restrict === 'function'
-          && (held.hiddenChecked !== true || (held.hiddenPending?.size ?? 0) > 0)) {
+        if ((held.hiddenChecked !== true || (held.hiddenPending?.size ?? 0) > 0)
+          && rt.isBotSession(held.agent.session?.id) && typeof held.agent.ctx?.tools?.restrict === 'function') {
           try {
             const served = held.hiddenChecked !== true
               ? (() => { const schemas = toolSchemasOf(ctx, held.agent); return schemas === undefined ? undefined : new Set(schemas.map(schema => schema.name)) })()
@@ -2742,13 +2744,25 @@ export function install(rt) {
     maskConnectorTools(agent, held)
     maskPluginTools(agent, held)
   }
+  // DSH emits tools/change synchronously on every register/restrict, so scoping
+  // one Bot's tools or mounting an MCP server fires dozens in a row, and each
+  // used to re-mask every Bot (#3000). One pass per synchronous burst, run as a
+  // microtask: before any I/O or timer can start a model step.
+  let maskReapplyQueued = false
   ctx.on('tools/change', () => {
+    if (toolsDisposed) return
     if (reapplyDepth > 0) {
       toolsChangedDuringReapply = true
       return
     }
-    reapplyToolMasks()
-    rt.notifyLocalAgentToolsChanged?.()
+    if (maskReapplyQueued) return
+    maskReapplyQueued = true
+    queueMicrotask(() => {
+      maskReapplyQueued = false
+      if (toolsDisposed) return
+      reapplyToolMasks()
+      rt.notifyLocalAgentToolsChanged?.()
+    })
   })
   ctx.tools.guard((exec) => {
     if (!rt.isBotSession(exec.agent?.id)) return undefined
