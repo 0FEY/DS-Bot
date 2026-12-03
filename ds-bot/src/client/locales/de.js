@@ -603,7 +603,7 @@ export const DE = {
   'More providers': 'Weitere Anbieter',
   'Sponsored': 'Gesponsert',
   'Get API key': 'API-Schlüssel abrufen',
-  'Fetch models or add at least one model': 'Modelle abrufen oder mindestens ein Modell hinzufügen',
+  'Add at least one model, or paste the API key to fetch models': 'Mindestens ein Modell hinzufügen oder den API-Schlüssel einfügen, um Modelle abzurufen',
   Provider: 'Anbieter',
   'Choose a provider': 'Anbieter wählen',
   'Provider ID': 'Anbieter-ID',

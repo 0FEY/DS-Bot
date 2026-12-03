@@ -597,7 +597,7 @@ export const JA = {
   "More providers": "その他のプロバイダー",
   "Sponsored": "スポンサー",
   "Get API key": "API キーを取得",
-  "Fetch models or add at least one model": "モデルを取得するか、少なくとも 1 つのモデルを追加してください",
+  "Add at least one model, or paste the API key to fetch models": "モデルを少なくとも 1 つ追加するか、API キーを貼り付けてモデルを取得してください",
   "Provider": "プロバイダー",
   "Choose a provider": "プロバイダーを選択",
   "Provider ID": "プロバイダー ID",

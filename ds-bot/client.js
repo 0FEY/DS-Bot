@@ -509,7 +509,7 @@ var init_zh = __esm({
       "More providers": "更多服务商",
       "Sponsored": "赞助",
       "Get API key": "获取 API Key",
-      "Fetch models or add at least one model": "请先拉取模型，或至少添加一个模型",
+      "Add at least one model, or paste the API key to fetch models": "请至少添加一个模型，或粘贴 API Key 以拉取模型",
       Provider: "服务商",
       "Choose a provider": "选择服务商",
       "Provider ID": "服务商 ID",
@@ -4420,7 +4420,7 @@ var init_ja = __esm({
       "More providers": "その他のプロバイダー",
       "Sponsored": "スポンサー",
       "Get API key": "API キーを取得",
-      "Fetch models or add at least one model": "モデルを取得するか、少なくとも 1 つのモデルを追加してください",
+      "Add at least one model, or paste the API key to fetch models": "モデルを少なくとも 1 つ追加するか、API キーを貼り付けてモデルを取得してください",
       "Provider": "プロバイダー",
       "Choose a provider": "プロバイダーを選択",
       "Provider ID": "プロバイダー ID",
@@ -8655,7 +8655,7 @@ var init_ko = __esm({
       "More providers": "더 많은 제공자",
       "Sponsored": "스폰서",
       "Get API key": "API 키 발급",
-      "Fetch models or add at least one model": "모델을 가져오거나 최소 1개의 모델을 추가하세요",
+      "Add at least one model, or paste the API key to fetch models": "최소 1개의 모델을 추가하거나 API 키를 붙여 넣어 모델을 가져오세요",
       Provider: "제공자",
       "Choose a provider": "제공자 선택",
       "Provider ID": "제공자 ID",
@@ -12930,7 +12930,7 @@ var init_es = __esm({
       "More providers": "Más proveedores",
       "Sponsored": "Patrocinado",
       "Get API key": "Obtener clave API",
-      "Fetch models or add at least one model": "Obtén los modelos o añade al menos un modelo",
+      "Add at least one model, or paste the API key to fetch models": "Añade al menos un modelo o pega la clave de API para obtenerlos",
       Provider: "Proveedor",
       "Choose a provider": "Elige un proveedor",
       "Provider ID": "ID del proveedor",
@@ -17200,7 +17200,7 @@ var init_fr = __esm({
       "More providers": "Plus de fournisseurs",
       "Sponsored": "Sponsorisé",
       "Get API key": "Obtenir une clé API",
-      "Fetch models or add at least one model": "Récupérez les modèles ou ajoutez au moins un modèle",
+      "Add at least one model, or paste the API key to fetch models": "Ajoutez au moins un modèle ou collez la clé API pour récupérer les modèles",
       "Provider": "Fournisseur",
       "Choose a provider": "Choisir un fournisseur",
       "Provider ID": "ID du fournisseur",
@@ -21435,7 +21435,7 @@ var init_de = __esm({
       "More providers": "Weitere Anbieter",
       "Sponsored": "Gesponsert",
       "Get API key": "API-Schlüssel abrufen",
-      "Fetch models or add at least one model": "Modelle abrufen oder mindestens ein Modell hinzufügen",
+      "Add at least one model, or paste the API key to fetch models": "Mindestens ein Modell hinzufügen oder den API-Schlüssel einfügen, um Modelle abzurufen",
       Provider: "Anbieter",
       "Choose a provider": "Anbieter wählen",
       "Provider ID": "Anbieter-ID",
@@ -73487,9 +73487,9 @@ function ProviderRow({ provider, roster, onOpen }) {
       (0, import_react79.createElement)(
         "span",
         { className: "bt-pv-row-title" },
-        providerLabel(provider.id, provider.name),
+        (0, import_react79.createElement)("span", { className: "bt-pv-row-name" }, providerLabel(provider.id, provider.name)),
         provider.sponsored ? (0, import_react79.createElement)(SponsoredTag) : null,
-        provider.custom && !provider.sponsored && provider.name !== provider.id ? (0, import_react79.createElement)("code", { className: "bt-pv-row-id" }, provider.id) : null
+        provider.custom && !provider.preset && provider.name !== provider.id ? (0, import_react79.createElement)("code", { className: "bt-pv-row-id" }, provider.id) : null
       ),
       hint ? (0, import_react79.createElement)("span", { className: "bt-set-hint", "data-error": provider.error ? "" : void 0 }, hint) : null
     ),
@@ -73537,7 +73537,7 @@ function AddChooser({ actions }) {
     const ra = typeof a.popular === "number" ? a.popular : Infinity;
     const rb = typeof b2.popular === "number" ? b2.popular : Infinity;
     if (ra !== rb) return ra - rb;
-    return a.name.localeCompare(b2.name);
+    return providerLabel(a.id, a.name).localeCompare(providerLabel(b2.id, b2.name));
   };
   const tile = (option) => (0, import_react79.createElement)(
     "button",
@@ -73578,7 +73578,7 @@ function AddChooser({ actions }) {
     );
   }
   const popular = addable.filter((option) => typeof option.popular === "number").sort((a, b2) => a.popular - b2.popular);
-  const rest = addable.filter((option) => typeof option.popular !== "number").sort((a, b2) => a.name.localeCompare(b2.name));
+  const rest = addable.filter((option) => typeof option.popular !== "number").sort((a, b2) => providerLabel(a.id, a.name).localeCompare(providerLabel(b2.id, b2.name)));
   return (0, import_react79.createElement)(
     "div",
     { className: "bt-pv-add-page" },
@@ -73727,8 +73727,8 @@ function ProviderEditor({ kind, id, actions, roster }) {
     if ((draft.models ?? []).length === 0) missing.push(t("At least one model"));
   } else if (isPresetNew) {
     if (draft.baseURL.trim() === "") missing.push(t("Endpoint"));
-    if ((draft.models ?? []).length === 0 && !typedKeyNow) {
-      missing.push(detail.key?.configured ? t("At least one model") : t("API key"));
+    if ((draft.models ?? []).length === 0 && !typedKeyNow && !detail.key?.configured) {
+      missing.push(t("API key"));
     }
   }
   const needsKey2 = api === GEMINI && (kind === "custom" || patch.api === GEMINI) && !typedKeyNow && !(detail.key?.configured && draft.key !== null);
@@ -73844,6 +73844,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
   const fields = detail.fields ?? [];
   const customFields = kind === "custom";
   const showConnection = customFields || detail.key !== null || fields.includes("baseURL") || fields.includes("displayName") || fields.includes("api");
+  const safeKeyUrl = typeof detail.keyUrl === "string" && /^https:\/\//i.test(detail.keyUrl) ? detail.keyUrl : "";
   const keyField = !isChatGPT && (detail.key !== null || customFields) ? (0, import_react79.createElement)(KeyField, {
     key: "key",
     info: detail.key,
@@ -73870,9 +73871,9 @@ function ProviderEditor({ kind, id, actions, roster }) {
         "div",
         { className: "bt-la-sec-head" },
         (0, import_react79.createElement)("h3", null, t("Connection")),
-        detail.keyUrl ? (0, import_react79.createElement)("a", {
+        safeKeyUrl ? (0, import_react79.createElement)("a", {
           className: "bt-pv-link bt-pv-key-url",
-          href: detail.keyUrl,
+          href: safeKeyUrl,
           target: "_blank",
           rel: "noopener noreferrer"
         }, t("Get API key"), (0, import_react79.createElement)(ArrowUpRightIcon)) : null
@@ -73983,9 +73984,11 @@ function ProviderEditor({ kind, id, actions, roster }) {
   );
 }
 function Hero({ detail, draft, kind, roster }) {
-  const name = kind === "custom" ? draft.displayName.trim() || draft.id.trim() || t("Custom API") : providerLabel(detail.id, detail.name);
+  const isPresetNew = kind === "new" && detail.preset === true;
+  const name = kind === "custom" ? draft.displayName.trim() || draft.id.trim() || t("Custom API") : isPresetNew ? draft.displayName.trim() || providerLabel(detail.id, detail.name) : providerLabel(detail.id, detail.name);
   const served = detail.models?.served ?? [];
   const count = kind === "custom" || detail.preset ? (draft.models ?? []).length : modelRows(detail, draft).rows.length;
+  const showCount = !(isPresetNew && count === 0);
   const state = detail.auth === "chatgpt" || kind !== "provider" ? null : keyState(detail.key);
   const bots = kind === "provider" ? usersOf({ models: served }, roster) : [];
   return (0, import_react79.createElement)(
@@ -74000,7 +74003,7 @@ function Hero({ detail, draft, kind, roster }) {
         "div",
         { className: "bt-pv-hero-meta" },
         kind === "custom" ? null : (0, import_react79.createElement)("code", null, detail.id),
-        (0, import_react79.createElement)("span", null, t("{count} models", { count })),
+        showCount ? (0, import_react79.createElement)("span", null, t("{count} models", { count })) : null,
         state ? (0, import_react79.createElement)("span", { className: "bt-pv-state", "data-state": state[0] }, state[1]) : null,
         detail.error ? (0, import_react79.createElement)("span", { "data-error": "" }, detail.error) : null
       )
@@ -74147,7 +74150,8 @@ var PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-row:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-pv-row .bt-set-copy{min-width:0;flex:1}
 .bt-pv-row .bt-set-control{flex:none;display:flex;align-items:center;gap:10px}
-.bt-pv-row-title{display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-pv-row-title{display:flex;align-items:center;gap:8px;min-width:0}
+.bt-pv-row-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-pv-row-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--bt-ink-3)}
 .bt-pv-row .bt-set-hint[data-error]{color:var(--bt-danger)}
 .bt-pv-chevron{display:inline-flex;color:var(--bt-ink-3);transition:translate ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
@@ -74234,8 +74238,8 @@ var PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-tile:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-pv-tile-custom{padding:14px}
 .bt-pv-tile-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
-.bt-pv-tile-head{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
-.bt-pv-tile-name{font-size:13px;line-height:18px;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.bt-pv-tile-head{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px}
+.bt-pv-tile-name{font-size:13px;line-height:18px;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:100%}
 .bt-pv-tile-custom .bt-pv-tile-name{font-size:14px;font-weight:500}
 .bt-pv-tile-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3)}
 .bt-pv-add-group{display:flex;flex-direction:column;gap:8px}

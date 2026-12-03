@@ -603,7 +603,7 @@ export const KO = {
   'More providers': '더 많은 제공자',
   'Sponsored': '스폰서',
   'Get API key': 'API 키 발급',
-  'Fetch models or add at least one model': '모델을 가져오거나 최소 1개의 모델을 추가하세요',
+  'Add at least one model, or paste the API key to fetch models': '최소 1개의 모델을 추가하거나 API 키를 붙여 넣어 모델을 가져오세요',
   Provider: '제공자',
   'Choose a provider': '제공자 선택',
   'Provider ID': '제공자 ID',

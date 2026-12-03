@@ -600,6 +600,7 @@ test('built-in ModelGo preset pre-fills endpoint/protocol, discovers models on a
   assert.equal(after.addable.some(entry => entry.id === 'modelgo'), false)
   const savedRow = row(after, 'modelgo')
   assert.equal(savedRow?.name, 'ModelGo')
+  assert.equal(savedRow?.preset, true)
   assert.equal(savedRow?.sponsored, true)
   assert.equal(savedRow?.key?.configured, true)
   assert.equal(savedRow?.removable, true)
@@ -640,4 +641,41 @@ test('built-in ModelGo preset respects explicit models and refuses failed or emp
   await assert.rejects(empty.rt.addProvider({ provider: 'modelgo', key: 'mgk_empty' }), /lists no models/)
   assert.equal('MODELGO_API_KEY' in empty.store, false)
   assert.equal(empty.writes.length, 0)
+
+  // Non-array models are rejected explicitly instead of falling back to network discovery.
+  const badModels = dsh()
+  await assert.rejects(badModels.rt.addProvider({ provider: 'modelgo', key: 'mgk_x', config: { models: 'claude-sonnet-4-5' } }), /must be a list/)
+  assert.equal(badModels.discovered.length, 0)
+  assert.equal(badModels.writes.length, 0)
+})
+
+test('built-in ModelGo preset handles pre-configured env keys, catalog enrichment, and SETTINGS_CONFLICT cleanly', async () => {
+  // Pre-configured key with public /v1/models succeeds on add without typing a key.
+  const pub = dsh({ keys: { MODELGO_API_KEY: 'mgk_env' }, readOnly: ['MODELGO_API_KEY'] })
+  const pubView = await pub.rt.addProvider({ provider: 'modelgo' })
+  assert.deepEqual(pub.discovered.at(-1), ['llm-pi-ai', { baseURL: 'https://api.modelgo.ai/v1', api: 'openai-completions' }])
+  assert.equal(row(pubView, 'modelgo')?.key?.configured, true)
+  assert.equal(row(pubView, 'modelgo')?.key?.writable, false)
+
+  // Pre-configured key with auth-gated /v1/models surfaces actionable guidance and writes nothing.
+  const gated = dsh({ keys: { MODELGO_API_KEY: 'mgk_env' }, readOnly: ['MODELGO_API_KEY'] })
+  gated.rt.ctx.llm.discoverModels = async () => { throw new Error('401 unauthorized') }
+  await assert.rejects(gated.rt.addProvider({ provider: 'modelgo' }), /Add at least one model, or paste the API key to fetch models/)
+  assert.equal(gated.writes.length, 0)
+
+  // Explicit preset models inherit known catalog contextWindow and input modalities when omitted.
+  const enriched = dsh({ catalog: { 'kimi-coding': ['k3.1-pro'] } })
+  const origList = enriched.rt.ctx.llm.listConfigurableProviders
+  enriched.rt.ctx.llm.listConfigurableProviders = () => origList().map(entry => (entry.provider === 'kimi-coding' ? { ...entry, defaultBaseURL: 'https://api.kimi.com/coding/v1' } : entry))
+  enriched.rt.ctx.llm.discoverModels = async (_ns, req) => (req.provider === 'kimi-coding'
+    ? [{ id: 'k3.1-pro', name: 'Kimi K3.1 Pro', contextWindow: 1048576, inputModalities: ['text', 'image'] }]
+    : [])
+  await enriched.rt.addProvider({ provider: 'modelgo', key: 'mgk_e', config: { models: [{ id: 'moonshotai/k3.1-pro' }] } })
+  assert.deepEqual(enriched.writes[0][1][0].value.models, [{ id: 'moonshotai/k3.1-pro', contextWindow: 1048576, input: ['text', 'image'] }])
+
+  // SETTINGS_CONFLICT maps to bot/stale without storing credentials.
+  const conflict = dsh()
+  conflict.rt.ctx.get('settings').mutate = async () => { throw Object.assign(new Error('conflict'), { code: 'SETTINGS_CONFLICT' }) }
+  await assert.rejects(conflict.rt.addProvider({ provider: 'modelgo', key: 'mgk_c' }), err => err?.code === 'bot/stale')
+  assert.equal('MODELGO_API_KEY' in conflict.store, false)
 })

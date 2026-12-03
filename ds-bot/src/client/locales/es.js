@@ -603,7 +603,7 @@ export const ES = {
   'More providers': 'Más proveedores',
   'Sponsored': 'Patrocinado',
   'Get API key': 'Obtener clave API',
-  'Fetch models or add at least one model': 'Obtén los modelos o añade al menos un modelo',
+  'Add at least one model, or paste the API key to fetch models': 'Añade al menos un modelo o pega la clave de API para obtenerlos',
   Provider: 'Proveedor',
   'Choose a provider': 'Elige un proveedor',
   'Provider ID': 'ID del proveedor',

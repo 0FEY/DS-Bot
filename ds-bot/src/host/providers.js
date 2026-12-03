@@ -443,8 +443,8 @@ export function install(rt) {
       }
       const ref = refOf(profile)
       const models = catalog.filter(model => model.provider === entry.provider).map(model => ({ id: model.id, ref: model.ref, name: model.name }))
-      if (ref === undefined && models.length === 0 && entry.error === undefined) continue
       configuredIds.add(entry.provider)
+      if (ref === undefined && models.length === 0 && entry.error === undefined) continue
       const info = ref === undefined ? undefined : await found.credentials.describe(ref).catch(() => undefined)
       // A route can be refreshed when DSH's pi-ai discovery can list its endpoint and
       // the route has a user layer to write the new model list into. Native and
@@ -469,6 +469,7 @@ export function install(rt) {
         key: ref === undefined ? null : { configured: info?.configured === true, writable: entry.provider !== CHATGPT_PROVIDER && info?.writable !== false },
         removable: entry.provider !== CHATGPT_PROVIDER && entry.settingsNs === PI_AI && profileOf(entry, map, 'user') !== undefined && profileOf(entry, map, 'base') === undefined,
         custom: entry.declared === true,
+        ...(presetOf(entry.provider) !== undefined ? { preset: true } : {}),
         editable: fieldsOf(entry).length > 0,
         ...(meta.sponsored ? { sponsored: true } : {}),
         ...(entry.error ? { error: entry.error } : {}),
@@ -564,11 +565,19 @@ export function install(rt) {
       }
     }
     if (keyed) profile.apiKeyEnv = ref
-    await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
-    if (key !== undefined) await credentials.set(ref, key)
-    rt.dropCatalog()
-    rt.contextRuntime?.clearWindowCache?.()
-    rt.contextRuntime?.clearLearnedCeiling?.(provider)
+    try {
+      await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
+    } catch (error) {
+      if (error?.code === 'SETTINGS_CONFLICT' || error?.code === 'settings/conflict') throw stale()
+      throw error
+    }
+    try {
+      if (key !== undefined) await credentials.set(ref, key)
+    } finally {
+      rt.dropCatalog()
+      rt.contextRuntime?.clearWindowCache?.()
+      rt.contextRuntime?.clearLearnedCeiling?.(provider)
+    }
     return providersView()
   }
 
@@ -590,14 +599,40 @@ export function install(rt) {
       ? preset.api
       : cleanField('api', rawApi, { family: 'pi-ai', declared: true, protocols })
     const rawModels = extra.models !== undefined ? extra.models : body.models
+    if (rawModels !== undefined && rawModels !== null && !Array.isArray(rawModels)) {
+      throw invalid('The model list must be a list')
+    }
     let models
     if (Array.isArray(rawModels) && rawModels.length > 0) {
-      models = cleanModels(rawModels, 'pi-ai', true)
+      const cleaned = cleanModels(rawModels, 'pi-ai', true)
+      const known = await knownCatalogModels()
+      models = cleaned.map((model) => {
+        const match = lookupKnownModel(known, model.id)
+        if (!match) return model
+        const input = model.input ?? (Array.isArray(match.inputModalities) ? MODALITIES.filter(kind => match.inputModalities.includes(kind)) : [])
+        return {
+          ...model,
+          ...(model.contextWindow === undefined && whole(match.contextWindow) ? { contextWindow: match.contextWindow } : {}),
+          ...(model.input === undefined && input.length > 0 ? { input } : {}),
+        }
+      })
     } else {
-      if (key === undefined) {
-        throw invalid(keyConfigured ? 'Fetch models or add at least one model' : 'Enter the API key')
+      if (key === undefined && !keyConfigured) {
+        throw invalid('Enter the API key')
       }
-      const discovered = await ctx.llm.discoverModels(PI_AI, { baseURL, api, apiKey: key })
+      let discovered
+      try {
+        discovered = await ctx.llm.discoverModels(PI_AI, {
+          baseURL,
+          api,
+          ...(key !== undefined ? { apiKey: key } : {}),
+        })
+      } catch (error) {
+        if (key === undefined && keyConfigured) {
+          throw invalid('Add at least one model, or paste the API key to fetch models')
+        }
+        throw error
+      }
       const seen = new Set()
       const unique = (Array.isArray(discovered) ? discovered : []).filter((model) => {
         const id = typeof model?.id === 'string' ? model.id.trim() : ''

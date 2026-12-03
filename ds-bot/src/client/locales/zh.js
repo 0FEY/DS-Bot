@@ -462,7 +462,7 @@ export const ZH = {
   'More providers': '更多服务商',
   'Sponsored': '赞助',
   'Get API key': '获取 API Key',
-  'Fetch models or add at least one model': '请先拉取模型，或至少添加一个模型',
+  'Add at least one model, or paste the API key to fetch models': '请至少添加一个模型，或粘贴 API Key 以拉取模型',
   Provider: '服务商',
   'Choose a provider': '选择服务商',
   'Provider ID': '服务商 ID',

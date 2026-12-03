@@ -597,7 +597,7 @@ export const FR = {
   "More providers": "Plus de fournisseurs",
   "Sponsored": "Sponsorisé",
   "Get API key": "Obtenir une clé API",
-  "Fetch models or add at least one model": "Récupérez les modèles ou ajoutez au moins un modèle",
+  "Add at least one model, or paste the API key to fetch models": "Ajoutez au moins un modèle ou collez la clé API pour récupérer les modèles",
   "Provider": "Fournisseur",
   "Choose a provider": "Choisir un fournisseur",
   "Provider ID": "ID du fournisseur",
