@@ -357,6 +357,45 @@ test('Create Bot shows the inherited preset but only submits an explicit overrid
   })
 })
 
+test('Create Bot shows the host default when the inherited preset is unavailable', async () => {
+  const code = await loadBundle("export { CreateBot } from './src/client/create-bot.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { CreateBot } = mod.exports
+    const standard = { id: 'standard', name: 'Standard' }
+    const saves = []
+    for (const [presets, effective, note] of [
+      [[standard], { ...standard, usable: true }, 'The Bot runs on the default agent preset.'],
+      [[standard, { id: 'research', name: 'Research', broken: 'replaces the Bot prompt' }], { ...standard, usable: true }, 'The Bot runs on the default agent preset.'],
+      [[], { ...standard, usable: false, problem: 'No usable default preset' }, 'No usable default preset'],
+    ]) {
+      const actions = {
+        presets: async () => ({ presets, dsBotDefault: { ...standard, effective } }),
+        createBot: async (draft) => { saves.push(draft); return { id: 'new' } },
+      }
+      const draw = () => harness.render(harness.React.createElement(CreateBot, {
+        roster: { ...baseRoster, prefs: { defaultBotPreset: 'research' } }, actions, onCreated: () => {},
+      }))
+      const presetField = tree => findAll(tree, n => n.props?.className === 'bt-field' && n.children.some(c => c.props?.className === 'bt-field-label' && textOf(c) === 'Agent preset'))[0]
+      assert.match(textOf(presetField(draw())), /Loading…/)
+      await new Promise(resolve => setImmediate(resolve))
+      const tree = draw()
+      const field = presetField(tree)
+      assert.ok(findAll(field, n => n.type === 'button' && n.props['aria-label'] === 'Agent preset: DS Bot default (Standard)').length)
+      const hint = findAll(field, n => n.props?.className?.startsWith('bt-note'))[0]
+      assert.equal(textOf(hint), note)
+      assert.equal(hint.props.role, effective.usable ? undefined : 'alert')
+      findAll(tree, n => n.type === 'button' && textOf(n) === 'Create')[0].props.onClick()
+      assert.equal(Object.hasOwn(saves.at(-1), 'agentPreset'), false)
+      harness.unmount()
+    }
+  })
+})
+
 test('group settings distinguish user mentions from admin assignments', async () => {
   const code = await loadBundle(`
     export { GroupSettingsForm } from './src/client/group-settings.js'

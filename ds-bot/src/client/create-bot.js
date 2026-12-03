@@ -35,8 +35,10 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [effort, setEffort] = useState(undefined)
   const [agentEffort, setAgentEffort] = useState(undefined)
   const [pickedPreset, setPickedPreset] = useState(undefined)
-  const agentPreset = pickedPreset === undefined ? roster.prefs?.defaultBotPreset ?? null : pickedPreset
   const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const inheritedPreset = presetState(roster.prefs?.defaultBotPreset, presets, dsBotDefault)
+  const usableInheritedPreset = !inheritedPreset.pending && !inheritedPreset.missing && inheritedPreset.broken === undefined
+  const agentPreset = pickedPreset === undefined ? (usableInheritedPreset ? inheritedPreset.id : null) : pickedPreset
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef(null)
@@ -82,11 +84,13 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const createPresetError = Boolean(presetError) || (agentPreset === null && defaultInfo.error)
   const createPresetNote = presetError
     ? t('The preset list could not be loaded.')
-    : agentPreset
-      ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
-      : (defaultInfo.fallback || defaultInfo.error)
-        ? defaultInfo.description
-        : t('The Bot runs on the default agent preset.')
+    : pickedPreset === undefined && inheritedPreset.pending
+      ? t('Loading…')
+      : agentPreset
+        ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
+        : (defaultInfo.fallback || defaultInfo.error)
+          ? defaultInfo.description
+          : t('The Bot runs on the default agent preset.')
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   const card = h('div', { className: 'bt-create-card' },
