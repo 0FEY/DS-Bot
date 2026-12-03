@@ -1123,10 +1123,14 @@ export function install(rt) {
         const matches = values.map(value => ({ name, purpose: previous.purpose, ...(value === undefined ? {} : { value }), bots }))
         const mask = redactor(matches, { anonymous: true, metadata: matches })
         const rooms = changedMatch ? rt.roomsMatchingVault?.(mask) ?? [] : []
-        if (changedMatch && rt.roomsMatchingSchedules !== undefined) {
+        if (changedMatch && (rt.roomsMatchingSchedules !== undefined || rt.roomsMatchingPendingInput !== undefined)) {
           groupTombstones = [...priorTombstones, ...matches.map(entry => ({ ...entry, rooms: Object.keys(state.rooms) }))]
-          rooms.push(...await rt.roomsMatchingSchedules(mask))
-          groupTombstones = priorTombstones
+          try {
+            if (rt.roomsMatchingSchedules !== undefined) rooms.push(...await rt.roomsMatchingSchedules(mask))
+            if (rt.roomsMatchingPendingInput !== undefined) rooms.push(...await rt.roomsMatchingPendingInput(mask, new Set(rooms)))
+          } finally {
+            groupTombstones = priorTombstones
+          }
         }
         if (bots.length > 0 || rooms.length > 0) {
           groupTombstones = [...groupTombstones, ...matches.map(entry => rooms.length === 0 ? entry : { ...entry, rooms: [...new Set(rooms)] })]

@@ -251,6 +251,61 @@ test('retained group schedules withhold while locked and mask deleted keys witho
   assert.deepEqual((await current.call('schedule-delete', { id: stored.id, sessionId: 'g1' })).value.tasks.map(task => task.id), [privateTask.id])
 })
 
+test('pending group input is projected in live and retained queue views without changing the inbox', async (t) => {
+  const purpose = 'private "quoted" queue purpose'
+  const secret = { name: 'PENDING_KEY', purpose, value: 'synthetic-pending-value', scope: 'all' }
+  const passphrase = 'synthetic-queue-passphrase'
+  const textMessage = (id, kind, text) => ({ id, role: 'user', source: { kind }, content: [{ type: 'text', text }] })
+  const messages = [
+    textMessage('reminder', 'schedule', `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(purpose)}`),
+    textMessage('change', 'schedule', '[SCHEDULE CHANGE]\nschedule_title_json: "PENDING_KEY"'),
+    textMessage('steer', 'user', `Review ${secret.value}`),
+    textMessage('ordinary', 'user', 'Ordinary input'),
+  ]
+  const inbox = { 'next-turn': messages, 'next-step': [] }
+  const retained = { id: 'g1' }
+  const agent = { id: 'g1', session: retained, inbox: { nextTurn: messages, nextStep: [] } }
+  let live = true
+  const values = { inbox }
+  const services = {
+    agents: { get: id => live && id === 'g1' ? agent : undefined, list: () => live ? [agent] : [] },
+    sessions: { list: () => [retained] },
+    sessionProjections: { snapshot: () => ({ values }) },
+    sessionQuery: { observeSession: async () => ({ header: retained, projections: { values }, [Symbol.dispose]() {} }) },
+  }
+  const first = setup(services)
+  let current = first
+  t.after(async () => { await current.ctx.dispose(); rmSync(first.home, { recursive: true, force: true, maxRetries: 5 }) })
+  assert.equal((await first.call('secret-set', secret)).ok, true)
+  assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+  assert.equal((await first.call('secret-delete', { name: secret.name })).ok, true)
+  await first.ctx.dispose()
+  current = setup(services, TEAM, first.home)
+
+  const hidden = '[hidden until vault unlocks]'
+  const raw = structuredClone(messages)
+  for (const locked of [true, false]) {
+    if (!locked) assert.equal((await current.call('secret-unlock', { passphrase })).ok, true)
+    for (live of [true, false]) {
+      const controls = await current.call('session-controls', { sessionId: 'g1' })
+      assert.equal(controls.ok, true, JSON.stringify(controls.error))
+      const state = await current.call('state', {})
+      assert.equal(state.ok, true, JSON.stringify(state.error))
+      for (const rows of [controls.value.queue, state.value.sessionQueues.g1]) {
+        assert.deepEqual(rows.map(row => row.id), messages.map(row => row.id))
+        const texts = rows.map(row => row.content[0].text)
+        assert.equal(reminderText(texts[0]), locked ? hidden : '[Scheduled task] [secret]')
+        assert.equal(texts[1], locked ? hidden : '[SCHEDULE CHANGE]\nschedule_title_json: "[secret]"')
+        assert.deepEqual(texts.slice(2), locked ? [hidden, hidden] : ['Review [secret]', 'Ordinary input'])
+      }
+    }
+  }
+  assert.deepEqual(messages, raw)
+  messages.length = 0
+  assert.deepEqual((await current.call('session-controls', { sessionId: 'g1' })).value.queue, [])
+  assert.equal((await current.call('state', {})).value.sessionQueues.g1, undefined)
+})
+
 test('group schedule reminders and change notices are projected before the step admits them', async (t) => {
   const schedule = scheduleService()
   const { ctx, home, call, rt } = setup({ schedule })

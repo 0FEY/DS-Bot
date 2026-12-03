@@ -14,7 +14,7 @@
 //   POST api/bot `session-page` { sessionId, parent?, mode?, beforeSeq?, throughSeq?, maxMessages? }
 // Reading never wakes a Session: the follow is passive.
 import { errorCode } from './channel.js'
-import { streamVaultText } from './secrets.js'
+import { redactDeep, streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
 import { ROUTE, VAULT_SHELL_TOOL } from './constants.js'
 import { serviceOf } from './services.js'
@@ -150,10 +150,9 @@ export function install(rt) {
   }
   const projectEvent = (address, event) => {
     if (groupAddress(address)) {
-      if (event?.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)) {
+      if ((event?.type === 'agent/inbox/spliced' || event?.type === 'agent/inbox/note-spliced') && Array.isArray(event.data?.inserted)) {
         const id = ownerSession(address)
-        const inserted = event.data.inserted.map(message => message.source?.kind === 'schedule'
-          ? { ...message, content: rt.projectScheduleContent(id, message.content) } : message)
+        const inserted = event.data.inserted.map(message => projectPendingMessage(id, message))
         return { ...event, data: { ...event.data, inserted } }
       }
       if (event?.type === 'tool/call' || event?.type === 'tool/ptc-dispatch-start') {
@@ -192,9 +191,13 @@ export function install(rt) {
     const botMentions = rt.sessionMentionData?.(sessionId, event.seq)
     return botMentions === undefined ? event : { ...event, botMentions }
   }
-  const projectSource = (id, source) => {
+  const projectSource = (id, source, pending = false) => {
     if (source === null || typeof source !== 'object') return source
     const { kind: _kind, role: _role, senderSessionId: _sender, exchangeId: _exchange, via: _via, presented, ...display } = source
+    if (pending) {
+      delete display.rpcId
+      delete display.callId
+    }
     return { ...source, ...rt.redactGroupVault(id, display),
       ...(Array.isArray(presented) ? { presented: presented.map(file => rt.projectGroupFile(id, file)) } : {}) }
   }
@@ -206,14 +209,57 @@ export function install(rt) {
   }
   const projectContent = (id, content) => Array.isArray(content)
     ? content.map(block => projectBlock(id, block)) : rt.redactGroupVault(id, content)
+  const projectPendingMessage = (id, message) => {
+    if (!message || typeof message !== 'object' || !groupAddress({ kind: 'session', sessionId: id })) return message
+    const { id: _id, role: _role, source, content, ...display } = message
+    return {
+      ...message,
+      ...rt.redactGroupVault(id, display),
+      ...(source === undefined ? {} : { source: projectSource(id, source, true) }),
+      ...(content === undefined ? {} : { content: source?.kind === 'schedule'
+        ? rt.projectScheduleContent(id, content) : projectContent(id, content) }),
+    }
+  }
+  rt.projectPendingMessage = projectPendingMessage
+  rt.roomsMatchingPendingInput = async (mask, knownRooms) => {
+    const matches = new Set()
+    const relays = [...rt.roomOwners, ...[...rt.pastOwners].filter(([, owner]) => owner.roomId !== undefined && owner.botId === undefined)
+      .map(([id, owner]) => [id, owner.roomId])]
+    for (const [id, roomId] of relays) {
+      if (knownRooms.has(roomId) || matches.has(roomId)) continue
+      const inbox = await rt.readSessionInbox(id).catch(() => undefined)
+      if (!inbox?.inboxPresent) {
+        if (serviceOf(ctx, 'sessionQuery') !== undefined) matches.add(roomId)
+        continue
+      }
+      if ([...inbox.nextTurn, ...inbox.nextStep].some(message => {
+        let matched = false
+        const detect = text => {
+          const projected = mask(text)
+          matched ||= projected !== text
+          return projected
+        }
+        if (message?.source?.kind === 'schedule') rt.projectScheduleContent(id, message.content, detect, false)
+        return matched || redactDeep(message, mask) !== message
+      })) matches.add(roomId)
+    }
+    return [...matches]
+  }
   rt.projectGroupSessionEvent = (sessionId, event) => projectEvent({ kind: 'session', sessionId }, event)
+  const projectInbox = (address, inbox) => groupAddress(address) && inbox && typeof inbox === 'object'
+    ? Object.fromEntries(Object.entries(inbox).map(([lane, messages]) => [lane, Array.isArray(messages)
+      ? messages.map(message => projectPendingMessage(ownerSession(address), message)) : messages]))
+    : inbox
   const withMentionRecords = (address, page, projectText) => {
     const baseline = page.assistantStream
     const attempt = baseline?.activeAttempt
     const assistantStream = groupAddress(address) && Array.isArray(attempt?.stream)
       ? { ...baseline, activeAttempt: { ...attempt, stream: projectAttempt(address, attempt.stream, projectText, attempt.attemptId) } } : baseline
+    const projections = page.projections
+    const inbox = projectInbox(address, projections?.values?.inbox)
     return {
       ...page,
+      ...(inbox === projections?.values?.inbox ? {} : { projections: { ...projections, values: { ...projections.values, inbox } } }),
       ...(assistantStream === undefined ? {} : { assistantStream }),
       records: page.records.map(record => {
         const event = projectEvent(address, record.event)

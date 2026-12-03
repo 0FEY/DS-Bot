@@ -325,11 +325,10 @@ export function install(rt) {
     }
   }
 
-  const projectScheduleContent = (sessionId, content) => {
-    const mask = rt.groupVaultMask(sessionId)
+  const projectScheduleContent = (sessionId, content, mask = rt.groupVaultMask(sessionId), locked = rt.groupVaultUnavailable()) => {
     if (mask === undefined || !Array.isArray(content)) return content
     const projectText = (text) => {
-      if (rt.groupVaultUnavailable()) return mask(text)
+      if (locked) return mask(text)
       return text.split('\n').map((line) => {
         const json = /^(\w+_json: )(.*)$/.exec(line)
         if (json !== null) {

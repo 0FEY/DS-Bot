@@ -613,6 +613,41 @@ for (const locked of [false, true]) {
   })
 }
 
+test('group session follow projects pending input in snapshots and live inbox splices', async (t) => {
+  const entry = { name: 'FOLLOW_QUEUE_KEY', purpose: 'private follow queue purpose', value: 'synthetic follow queue value', scope: 'all' }
+  const passphrase = 'synthetic follow queue passphrase'
+  const team = { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } }
+  const queued = { id: 'pending', role: 'user', source: { kind: 'user', rpcId: 'rpc', title: entry.name },
+    content: [{ type: 'text', text: `Remember ${entry.purpose}` },
+      { type: 'file', attachment: { attachmentId: 'attachment', name: `${entry.name}.txt`, bytes: 10 } }] }
+  const snapshot = { type: 'snapshot', cursor: 1, records: [], projections: { asOfSeq: 1, values: {
+    inbox: { 'next-turn': [queued], 'next-step': [] },
+  } } }
+  const event = { type: 'event', event: { type: 'agent/inbox/spliced', seq: 2, data: { target: 'next-step', inserted: [queued] } } }
+  const { call, open, stop } = start({
+    team,
+    vault: encryptSecrets({ version: 1, secrets: [entry] }, passphrase),
+    page: async () => snapshot,
+    follow: (_, signal) => frames([snapshot, event], signal),
+  })
+  t.after(stop)
+  for (const locked of [true, false]) {
+    if (!locked) {
+      assert.equal((await call('secret-unlock', { passphrase })).ok, true)
+      assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+    }
+    const [opening, splice] = await events(await open('id=group-member'))
+    for (const row of [opening.data.projections.values.inbox['next-turn'][0], splice.data.event.data.inserted[0]]) {
+      assert.equal(row.id, queued.id)
+      assert.equal(row.source.rpcId, 'rpc')
+      assert.equal(row.content[1].attachment.attachmentId, 'attachment')
+      assert.equal(row.content[0].text, locked ? '[hidden until vault unlocks]' : 'Remember [secret]')
+      assert.doesNotMatch(JSON.stringify(row), /FOLLOW_QUEUE_KEY|private follow queue purpose/)
+    }
+  }
+  assert.equal(queued.content[0].text, `Remember ${entry.purpose}`)
+})
+
 test('deleted keys stay masked in settled group task pages and snapshots', async (t) => {
   const entry = { name: 'SETTLED_KEY', purpose: 'private settled purpose', value: 'synthetic settled value' }
   const sessionId = 'settled-task'
