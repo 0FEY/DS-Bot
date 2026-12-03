@@ -150,6 +150,12 @@ export function install(rt) {
   }
   const projectEvent = (address, event) => {
     if (groupAddress(address)) {
+      if (event?.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)) {
+        const id = ownerSession(address)
+        const inserted = event.data.inserted.map(message => message.source?.kind === 'schedule'
+          ? { ...message, content: rt.projectScheduleContent(id, message.content) } : message)
+        return { ...event, data: { ...event.data, inserted } }
+      }
       if (event?.type === 'tool/call' || event?.type === 'tool/ptc-dispatch-start') {
         return { ...event, data: projectInputs(address, event.data) }
       }
@@ -163,7 +169,8 @@ export function install(rt) {
         const { content, source, ...fields } = event.data
         const id = ownerSession(address)
         const projectedSource = source === undefined ? {} : { source: projectSource(id, source) }
-        event = { ...event, data: { ...rt.redactGroupVault(id, fields), ...projectedSource, content: projectContent(id, content) } }
+        const projected = source?.kind === 'schedule' ? rt.projectScheduleContent(id, content) : projectContent(id, content)
+        event = { ...event, data: { ...rt.redactGroupVault(id, fields), ...projectedSource, content: projected } }
       }
       if (event?.type === 'deliverables/presented' && Array.isArray(event.data?.files)) {
         const id = ownerSession(address)

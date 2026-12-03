@@ -185,7 +185,9 @@ export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = (
           ...anchor,
         })
       } else if (source?.kind === 'schedule') {
-        items.push({ id: `${seq}`, kind: 'event', event: 'schedule', text: reminderText(textOf(content)), time: event.time ?? null })
+        const text = textOf(content)
+        items.push({ id: `${seq}`, kind: 'event', event: 'schedule',
+          text: text === '[hidden until vault unlocks]' ? text : reminderText(text), time: event.time ?? null })
       } else if (source?.kind === SOURCE_KIND && source.role === 'post') {
         // A post a running round logged shows inside that round; a member's late failure,
         // picked-up work, stopped work or finished work is an event of the round it opens.

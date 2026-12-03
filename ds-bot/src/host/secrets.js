@@ -1121,9 +1121,15 @@ export function install(rt) {
           ? [...new Set([resolvedValueOf(previous), ...[...retiredExternalRedactions].filter(([, key]) => key === name).map(([value]) => value)])]
           : [previous.value]
         const matches = values.map(value => ({ name, purpose: previous.purpose, ...(value === undefined ? {} : { value }), bots }))
-        const rooms = changedMatch ? rt.roomsMatchingVault?.(redactor(matches, { anonymous: true, metadata: matches })) ?? [] : []
+        const mask = redactor(matches, { anonymous: true, metadata: matches })
+        const rooms = changedMatch ? rt.roomsMatchingVault?.(mask) ?? [] : []
+        if (changedMatch && rt.roomsMatchingSchedules !== undefined) {
+          groupTombstones = [...priorTombstones, ...matches.map(entry => ({ ...entry, rooms: Object.keys(state.rooms) }))]
+          rooms.push(...await rt.roomsMatchingSchedules(mask))
+          groupTombstones = priorTombstones
+        }
         if (bots.length > 0 || rooms.length > 0) {
-          groupTombstones = [...groupTombstones, ...matches.map(entry => rooms.length === 0 ? entry : { ...entry, rooms })]
+          groupTombstones = [...groupTombstones, ...matches.map(entry => rooms.length === 0 ? entry : { ...entry, rooms: [...new Set(rooms)] })]
         }
       }
     }
@@ -1749,21 +1755,25 @@ export function install(rt) {
   }
   const nativeJobShells = new Set(['bash', 'pwsh'])
   const nativeAgentLaunches = new Set(['subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code', 'send_message'])
-  const groupVaultMetadata = botId => [
+  const matchedGroupTombstones = (botId, roomId) => groupTombstones.filter(entry =>
+    botId === undefined || entry.bots.includes(botId) || entry.rooms?.includes(roomId))
+  const groupRoomOf = id => rt.roomOwners?.get(id) ?? rt.groupOwners?.get(id)?.roomId
+    ?? rt.taskOwners?.get(id)?.roomId ?? rt.pastOwners?.get(id)?.roomId
+  const groupVaultMetadata = (botId, roomId) => [
     ...[...secrets.values()].filter(secret => botId === undefined || canUse(secret, botId)),
-    ...groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId)),
+    ...matchedGroupTombstones(botId, roomId),
     ...(botId === undefined ? Object.values(state.secretRequests ?? {}).flat() : state.secretRequests?.[botId] ?? []),
   ].map(({ name, purpose }) => ({ name, purpose }))
-  const vaultProjectionMask = (botId, values = redactionEntries, earlier = [], { storage = false } = {}) => {
+  const vaultProjectionMask = (botId, values = redactionEntries, earlier = [], { storage = false, roomId } = {}) => {
     if (store.locked || blocked !== undefined) return storage ? undefined
       : value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
-    const historical = groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId))
-    const metadata = [...earlier, ...groupVaultMetadata(botId)]
+    const historical = matchedGroupTombstones(botId, roomId)
+    const metadata = [...earlier, ...groupVaultMetadata(botId, roomId)]
     return metadata.length === 0 && values === redactionEntries ? redactAnonymous
       : redactor([...values, ...historical], { anonymous: true, metadata })
   }
   const groupVaultMask = (sessionId, values, earlier, options) => isGroupSession(sessionId)
-    ? vaultProjectionMask(rt.selfOf(sessionId), values, earlier, options)
+    ? vaultProjectionMask(rt.selfOf(sessionId), values, earlier, { ...options, roomId: groupRoomOf(sessionId) })
     : undefined
   const redactGroupVault = (sessionId, value, options) => {
     const mask = groupVaultMask(sessionId, undefined, undefined, options)

@@ -606,8 +606,9 @@ export function install(rt) {
     if (id !== undefined && step > 1 && fallbackYieldedSessions.has(id)) {
       return { kind: 'enter', messages: [] }
     }
-    const decision = await next()
-    if (decision?.kind === 'reject' || signal?.aborted || !Array.isArray(decision?.messages)) return decision
+    const proposed = await next()
+    if (proposed?.kind === 'reject' || signal?.aborted || !Array.isArray(proposed?.messages)) return proposed
+    const decision = await (rt.projectScheduledStep?.(id, proposed) ?? proposed)
     if (step !== 1 || id === undefined) return decision
     const gated = gateCoordinationStep(id, step, messages, decision)
     if (gated !== undefined) return gated

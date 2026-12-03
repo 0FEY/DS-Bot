@@ -5282,8 +5282,10 @@ export function install(rt) {
       } else if (source?.kind === SOURCE_KIND && source.handoff !== true && source.deferred !== true && source.silent !== true && ['request', 'reply', 'report', 'stopped', 'ask_back', 'answer'].includes(source.role)) {
         stamp(event, { kind: 'event', role: source.role, botId: source.senderSessionId ?? null, name: source.senderName ?? null, roomId: source.roomId ?? null, time: event.time })
       } else if (source?.kind === 'schedule') {
-        const prompts = reminderPrompts(textOf(event.data.content))
-        stamp(event, { kind: 'event', role: 'schedule', text: prompts.join(' · ').slice(0, 120), time: event.time })
+        const text = textOf(rt.projectScheduleContent(partId, event.data.content))
+        const prompts = reminderPrompts(text)
+        stamp(event, { kind: 'event', role: 'schedule',
+          text: text === '[hidden until vault unlocks]' ? text : prompts.join(' · ').slice(0, 120), time: event.time })
       }
     }
     for (const entry of presented) {
