@@ -55,7 +55,7 @@ export function resolveActiveModal(uiSnap, doc = typeof document === 'undefined'
   if (uiSnap.releaseNotes) return 'dialog'
   if (uiSnap.memory) return 'memory'
   if (uiSnap.settings) return 'settings'
-  if (uiSnap.newChat || uiSnap.exchange || uiSnap.voice || uiSnap.signIn) return 'dialog'
+  if (uiSnap.newChat || uiSnap.exchange || uiSnap.groupActivity || uiSnap.voice || uiSnap.signIn) return 'dialog'
   if (uiSnap.inbox) return 'inbox'
   if (doc && typeof doc.querySelector === 'function' && doc.querySelector('[aria-modal="true"]')) return 'dialog'
   return null
