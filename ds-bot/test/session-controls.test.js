@@ -1158,7 +1158,7 @@ test('session-files scans both primary working folder and extra project folders 
   mkdirSync(join(extraDir, 'api'), { recursive: true })
   writeFileSync(join(primaryDir, 'src', 'index.js'), 'export {}\n')
   writeFileSync(join(extraDir, 'api', 'server.ts'), 'export {}\n')
-  const realExtra = realpathSync(extraDir).split('\\').join('/')
+  const realExtra = realpathSync.native(extraDir).split('\\').join('/')
   t.after(() => {
     rmSync(primaryDir, { recursive: true, force: true })
     rmSync(extraDir, { recursive: true, force: true })

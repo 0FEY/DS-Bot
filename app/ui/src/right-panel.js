@@ -13,6 +13,7 @@ import { ChangesReview } from './changes-review.js'
 import { FilePreview } from './file-preview.js'
 import { defaultSlots, RIGHT_PANE_TAB_SLOT, SlotErrorBoundary, useSlotEntries } from './slots.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
+export { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
 const WorkspaceTerminal = createRetryableLazy(
   createChunkLoader(() => import('./workspace-terminal.js'), /\/workspace-terminal(?:-[^/?#]+)?\.js(?:$|[?#])/i),
   mod => mod.WorkspaceTerminal,
@@ -56,16 +57,6 @@ function resolvePluginTabs(pluginEntries) {
     }))
 }
 
-export function buildWorkspacePluginMenuItems(pluginEntries = [], onOpen = null) {
-  const plugins = resolvePluginTabs(pluginEntries)
-  return plugins.map(plugin => ({
-    key: plugin.id,
-    icon: plugin.icon,
-    label: plugin.label,
-    onPick: () => { onOpen?.(plugin.id) },
-  }))
-}
-
 function isPreviewTabId(id) {
   return id === 'preview' || (typeof id === 'string' && id.startsWith('preview:'))
 }
@@ -102,63 +93,10 @@ function resolveOpenPreviews(panel) {
   return out
 }
 
-function previewBaseName(filePath) {
-  return String(filePath).split(/[\\/]/).filter(Boolean).at(-1) || t('Preview')
-}
-
-function previewDisambiguatedLabel(filePath) {
-  const parts = String(filePath).split(/[\\/]/).filter(Boolean)
-  if (parts.length <= 1) return parts[0] || t('Preview')
-  return parts.slice(-2).join('/')
-}
-
 function openTabIds(panel) {
   if (!panel || typeof panel !== 'object') return []
   if (Array.isArray(panel.tabs)) return panel.tabs.filter(id => typeof id === 'string' && id !== '')
   return typeof panel.tab === 'string' && panel.tab !== '' ? [panel.tab] : []
-}
-
-/**
- * Builds the ordered workspace tab descriptors rendered in unified `BotPanel`'s tab strip.
- * Supports multiple preview tabs (with basename disambiguation) and closable plugin tabs
- * (unopened plugin tabs are omitted from the strip and exposed via the `+` menu instead).
- */
-export function buildWorkspaceTabs(panel, pluginEntries = []) {
-  const plugins = resolvePluginTabs(pluginEntries)
-  const pluginById = new Map(plugins.map(tab => [tab.id, tab]))
-  const previewEntries = resolveOpenPreviews(panel)
-  const previewById = new Map(previewEntries.map(entry => [entry.id, entry]))
-  const nameCounts = new Map()
-  for (const entry of previewEntries) {
-    const base = previewBaseName(entry.path)
-    nameCounts.set(base, (nameCounts.get(base) ?? 0) + 1)
-  }
-  const tabs = []
-  const seen = new Set()
-  for (const id of openTabIds(panel)) {
-    if (seen.has(id)) continue
-    if (id === 'files') {
-      seen.add(id)
-      tabs.push({ id: 'files', label: t('Files'), icon: FolderIcon, closable: true })
-    } else if (previewById.has(id)) {
-      seen.add(id)
-      const entry = previewById.get(id)
-      const base = previewBaseName(entry.path)
-      const label = (nameCounts.get(base) ?? 0) > 1 ? previewDisambiguatedLabel(entry.path) : base
-      tabs.push({ id, label, title: entry.path, icon: FileIcon, closable: true })
-    } else if (id === 'changes' && panel?.changes) {
-      seen.add(id)
-      tabs.push({ id: 'changes', label: t('Changes'), icon: DiffIcon, closable: true })
-    } else if (id === 'terminal') {
-      seen.add(id)
-      tabs.push({ id: 'terminal', label: t('Terminal'), icon: TerminalIcon, closable: true })
-    } else if (pluginById.has(id)) {
-      seen.add(id)
-      const plugin = pluginById.get(id)
-      tabs.push({ id: plugin.id, label: plugin.label, icon: plugin.icon, closable: true })
-    }
-  }
-  return tabs
 }
 
 function TreeBranch({
