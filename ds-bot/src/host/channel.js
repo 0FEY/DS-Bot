@@ -12,6 +12,8 @@ import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
+import { listClassicSubagents, readClassicTrace } from './classic-session.js'
+import { windowError } from './session-follow.js'
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const STAGED_MS = 30 * 60_000
@@ -248,26 +250,77 @@ export function install(rt) {
     }
   }
 
+  const findUserQuestionWaits = ({ kind, cardId, callId, includeClosed = false, exactCardOnly = false }) => {
+    const db = existingCoord()
+    if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
+    const matches = db.findUserQuestionWaitsByCard({
+      cardKind: kind,
+      cardId,
+      callId,
+      includeClosed,
+      exactCardOnly,
+    })
+    return { db, matches }
+  }
+
+  // The card answer is sent as a real user/card reply, not as a coordination relay batch.
+  // Carry the owning work on that reply so the continuation turn can rejoin the delegation
+  // tree; only non-foreground works need lifecycle adoption.
+  const userQuestionReplySource = ({ sessionId, kind, cardId, callId }) => {
+    const found = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    const { db } = found
+    if (!db) return {}
+    let { matches } = found
+    const foregroundSource = () => {
+      const botId = rt.chatOwners?.get?.(sessionId) ?? rt.selfOf?.(sessionId)
+      const work = botId === undefined ? undefined : (db.getForegroundWork?.(botId) ?? rt.ensureForegroundWorkForBot?.(botId))
+      return work === undefined ? {} : { coordWorkId: work.workId }
+    }
+    if (matches.length === 0 && typeof cardId === 'string' && cardId !== '') {
+      // Cancellation closes the wait before the user necessarily closes the card. The wait row
+      // is still the durable card→work binding: use it to route the late answer into the
+      // terminal discard path instead of falling back to the foreground work.
+      matches = findUserQuestionWaits({ kind, cardId, includeClosed: true, exactCardOnly: true }).matches
+        .filter(wait => wait.status !== 'open')
+    }
+    if (matches.length === 0) return foregroundSource()
+    let fallback
+    let terminal
+    for (const wait of matches) {
+      const work = db.getWork(wait.workId)
+      if (!work) continue
+      const base = { coordWorkId: work.workId, coordWaitTarget: wait.targetId }
+      if (work.status === 'done' || work.status === 'failed' || work.status === 'stopped' || wait.status === 'cancelled') {
+        if (work.kind !== 'foreground') {
+          terminal ??= {
+            ...base,
+            coordDirectContinuation: true,
+            coordDiscardContinuation: true,
+            idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+          }
+        }
+        continue
+      }
+      if (work.kind === 'foreground') {
+        fallback ??= base
+        continue
+      }
+      return {
+        ...base,
+        coordDirectContinuation: true,
+        idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+      }
+    }
+    return terminal ?? fallback ?? foregroundSource()
+  }
+
   // Closes any open `waits(kind='user_question')` matching a question or view card when the
   // user submits or dismisses it. Runs only on the writable lock-holding host.
-  const resolveUserQuestionWait = ({ sessionId, kind, cardId, status = 'resolved', resolution }) => {
-    const db = existingCoord()
-    if (!db || db.readonly || db.isClosed?.()) return
+  const resolveUserQuestionWait = ({ sessionId, kind, cardId, callId, status = 'resolved', resolution }) => {
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    if (!db || db.readonly || db.isClosed?.()) return undefined
     try {
-      const candidateTargets = new Set([
-        ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
-        ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
-      ])
-      const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
-      const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
-      const matches = open.filter((w) => {
-        if (candidateTargets.has(w.targetId)) return true
-        if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
-        if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
-        if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
-        return false
-      })
-      if (matches.length === 0) return
+      if (matches.length === 0) return { matches: [], resolvedWorkIds: [] }
       const realWokenWorkIds = []
       db.transaction(() => {
         for (const w of matches) {
@@ -298,8 +351,10 @@ export function install(rt) {
       for (const workId of realWokenWorkIds) {
         void Promise.resolve(rt.kickScheduler?.({ workId })).catch(() => {})
       }
+      return { matches, resolvedWorkIds: matches.map(w => w.workId) }
     } catch (error) {
       rt.warn?.('ds-bot: resolving user_question wait (%s) failed: %s', cardId ?? sessionId, error?.message ?? error)
+      return undefined
     }
   }
 
@@ -347,7 +402,8 @@ export function install(rt) {
     rooms: Object.values(state.rooms).map(({ log, seen, paused, sessions, segments, parts: ownParts, ...room }) => {
       const archived = [...Object.values(segments ?? {}).flat(), ...(ownParts ?? [])]
       const parts = [...Object.values(sessions ?? {}), ...archived.map(segment => segment.sessionId)]
-      const last = (log ?? []).filter(line => line.kind === undefined).at(-1)
+      const raw = (log ?? []).filter(line => line.kind === undefined).at(-1)
+      const last = raw === undefined ? undefined : rt.projectRoomLine(room, raw)
       const lastBody = last ? (last.text || (Array.isArray(last.presented) ? last.presented.map(file => presentedFileName(file.path)).join(', ') : '')) : ''
       return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...cleanPartsView(archived), ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
     }),
@@ -375,7 +431,12 @@ export function install(rt) {
     // How the secrets file is stored and whether this process can read it now.
     secretStore: rt.secretStoreStatus(),
     capabilities: rt.capabilityLibraryView(),
-    secretRequests: state.secretRequests ?? {},
+    secretRequests: Object.fromEntries(Object.entries(state.secretRequests ?? {}).map(([botId, requests]) => [
+      botId, requests.filter(request => request.roomId === undefined
+        || (request.status !== 'pending' && request.answerPending !== true)
+        || rt.isLocalAgentSession?.(rt.groupSecretSession(botId, request)) !== true)
+        .map(request => request.answerPending === true ? { ...request, status: 'pending' } : request),
+    ])),
     connectorRequests: state.connectorRequests ?? {},
     mailRequests: state.mailRequests ?? {},
     colors: [...COLORS, ...EXTRA_COLORS],
@@ -732,7 +793,7 @@ export function install(rt) {
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         rt.refreshCoordDb?.()
-        if (!READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
+        if (!READS.has(endpoint) && endpoint !== 'session-trace' && endpoint !== 'session-subagents') return fail(readOnly, 'bot/read-only')
       }
       switch (endpoint) {
         case 'state': {
@@ -770,7 +831,7 @@ export function install(rt) {
         // one stays listed with its reason, and so does one whose composition would
         // replace the Bot's own prompt, so the picker shows it as unusable.
         case 'presets':
-          return ok({ presets: await rt.agentPresetRows({ fit: true }) })
+          return ok(await rt.agentPresetCatalog())
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
         // A Turn's exact thinking time, from the timed stream in its events; `ms`
@@ -832,12 +893,30 @@ export function install(rt) {
         // A long Bot post's file (attachLong), for the group chat's "Show all".
         case 'file-text': {
           if (typeof body.file?.attachmentId !== 'string') return fail('No file named', 'bot/invalid')
-          const read = await rt.fileText(body.file)
+          await rt.load()
+          await rt.loadSecrets()
+          const read = await rt.fileText(body.file, undefined, rt.roomFileTextMask())
           return read === undefined ? fail('This file cannot be read here', 'bot/unavailable') : ok(read)
         }
         case 'earlier':
           await rt.load()
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-trace':
+        case 'session-subagents': {
+          const deadline = AbortSignal.timeout(30_000)
+          const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+          try {
+            return ok(await (endpoint === 'session-trace'
+              ? readClassicTrace(rt, body, readSignal)
+              : listClassicSubagents(rt, body.sessionId, readSignal)))
+          } catch (error) {
+            if (readSignal.aborted) return fail('The Classic session read was cancelled or timed out', 'bot/unavailable')
+            if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+              return fail('The Classic session journal could not be read', 'bot/unavailable')
+            }
+            throw windowError(error)
+          }
+        }
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
@@ -1877,13 +1956,27 @@ export function install(rt) {
     if (question === undefined || question.id !== questionId) throw Object.assign(new Error('This question is no longer open'), { code: 'bot/stale' })
     const reply = questionReply(question, answer)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'question', cardId: questionId, callId: question.callId })
     // Claim the question before queueing so a second answer is refused.
     delete state.questions[sessionId]
     try {
-      await rt.ensureCapabilities(sessionId)
-      const agent = await rt.resolveAgent(sessionId)
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        await rt.ensureCapabilities(sessionId)
+        const agent = await rt.resolveAgent(sessionId)
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       state.questions[sessionId] ??= question
       throw error
@@ -1892,6 +1985,7 @@ export function install(rt) {
       sessionId,
       kind: 'question',
       cardId: questionId,
+      callId: question.callId,
       status: 'resolved',
       resolution: { answer },
     })
@@ -1907,6 +2001,7 @@ export function install(rt) {
     if (checked.error !== undefined) throw Object.assign(new Error(checked.error), { code: 'bot/invalid' })
     const reply = viewReply(pending, action, values)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'view', cardId: viewId, callId: pending.callId })
     // Claim the view before queueing so a second answer is refused.
     delete state.views[sessionId]
     let consumed = false
@@ -1921,8 +2016,21 @@ export function install(rt) {
         issueReportResult = await rt.settleIssueReport(sessionId, pending.issueDraft)
         reply.text = JSON.stringify({ ...JSON.parse(reply.text), issueReportResult })
       }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       if (!consumed) state.views[sessionId] ??= pending
       throw error
@@ -1931,6 +2039,7 @@ export function install(rt) {
       sessionId,
       kind: 'view',
       cardId: viewId,
+      callId: pending.callId,
       status: 'resolved',
       resolution: { action, ...(values !== undefined ? { values } : {}) },
     })
@@ -1953,8 +2062,11 @@ export function install(rt) {
         try { body = await request.json() } catch { body = {} }
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
-        const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, { requestOrigin })
-        return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
+        const endpoint = String(body?.endpoint ?? '')
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const headers = { 'content-type': 'application/json' }
+        if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
+        return new Response(JSON.stringify(result), { status: 200, headers })
       },
     })
     return () => {

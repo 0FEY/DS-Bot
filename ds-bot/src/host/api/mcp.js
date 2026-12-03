@@ -1,7 +1,7 @@
 // Standard MCP Streamable HTTP endpoint (/mcp) sharing the exact same Bearer auth,
 // scopes, target whitelist, privacy filters, and Run coordinator as /v1/*.
 import { readFileSync } from 'node:fs'
-import { assertPrincipalCurrent, createRequestAbortSignal, httpError, readJsonBody, sendJson } from './routes.js'
+import { assertPrincipalCurrent, createRequestAbortSignal, httpError, readJsonBody, sanitizeErrorMessage, sanitizeRunError, sendJson } from './routes.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -186,10 +186,45 @@ function toolOk(data) {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data }
 }
 
+// Only intentional domain errors may name themselves to the client: the same
+// sanitization the REST gateway's sendError applies to 500s. An unexpected
+// internal failure (a Node runtime error like ENOENT, EACCES, or a raw Error
+// carrying host filesystem paths in its message) surfaces as a generic
+// 'api/internal-error' instead of leaking host internals through the MCP
+// channel. An error proves it is intentional one of two ways: a slash-shaped
+// 'domain/code' (every httpError() in the host uses one, including the 502/503
+// 'bot/read-only', 'api/shutting-down' and 'bot/turn-failed' family), or a
+// client-facing 4xx status — the only statuses whose raw message is written
+// for the caller. A bare integer status of 500 or a non-HTTP number must not
+// promote a raw Error's message and code past this gate.
+// Even a domain error's message is scrubbed before it leaves the process:
+// internal I/O failures (the corrupt-session guidance family) are masked
+// wholesale, and every other message passes the diagnostics cleaner so host
+// filesystem paths, file URIs, and credential-shaped strings never ride a
+// legitimate error code out to the client.
+function publicError(error) {
+  const code = error?.code
+  const domain = typeof code === 'string' && code.length > 0
+    && (code.includes('/') || (Number.isInteger(error?.status) && error.status >= 400 && error.status < 500))
+  if (!domain) return { code: 'api/internal-error', message: 'Internal server error' }
+  return { code, message: sanitizeErrorMessage(code, error?.message) }
+}
+
+// A Run serialized into an MCP tool result must never expose the raw stored
+// error: restart reconciliation and turn failures can persist operator-facing
+// messages carrying absolute session-log paths into `run.error`, and unlike
+// thrown errors those ride inside normal tool results — past publicError. The
+// Run coordinator already sanitizes its public view; this is the MCP boundary's
+// own defense in depth so no service implementation detail can bypass it.
+function sanitizeRun(run) {
+  if (run === null || typeof run !== 'object' || run.error === null || typeof run.error !== 'object') return run
+  return { ...run, error: sanitizeRunError(run.error) }
+}
+
 function toolErr(error) {
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify({ error: { code: error?.code ?? 'api/error', message: error?.message ?? String(error) } }) }],
+    content: [{ type: 'text', text: JSON.stringify({ error: publicError(error) }) }],
   }
 }
 
@@ -329,7 +364,7 @@ export function createMcpHandler({ auth, service }) {
         audit.targetId = run.target.id
         audit.targetName = run.target.name
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_send_to_group': {
         const { run } = await service.sendToGroup(principal, args.group, {
@@ -341,17 +376,17 @@ export function createMcpHandler({ auth, service }) {
         audit.targetId = run.target.id
         audit.targetName = run.target.name
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_get_run': {
         const run = service.getRun(principal, args.runId)
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_cancel_run': {
         const run = await service.cancelRun(principal, args.runId)
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_respond_run': {
         const run = await service.respondRun(principal, args.runId, {
@@ -362,7 +397,7 @@ export function createMcpHandler({ auth, service }) {
           values: args.values,
         })
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_read_history': {
         if (args.kind === 'group') {
@@ -435,14 +470,24 @@ export function createMcpHandler({ auth, service }) {
       }
     }
     if (method === 'resources/list') {
-      return rpcResult(msg.id, { resources: listResources(principal) })
+      // Listing enumerates bots and groups from storage: an unexpected internal
+      // failure here must be sanitized through publicError exactly like
+      // resources/read and tools/call, or a raw Node error (ENOENT, host
+      // filesystem paths) would ride the JSON-RPC error back to the client.
+      try {
+        return rpcResult(msg.id, { resources: listResources(principal) })
+      } catch (error) {
+        const safe = publicError(error)
+        return isNotification ? null : rpcError(msg.id, -32002, safe.message, { code: safe.code })
+      }
     }
     if (method === 'resources/read') {
       try {
         const result = await readResource(principal, params.uri)
         return isNotification ? null : rpcResult(msg.id, result)
       } catch (error) {
-        return isNotification ? null : rpcError(msg.id, -32002, error?.message ?? 'Resource error', { code: error?.code })
+        const safe = publicError(error)
+        return isNotification ? null : rpcError(msg.id, -32002, safe.message, { code: safe.code })
       }
     }
     return isNotification ? null : rpcError(msg.id, -32601, `Method not found: ${method}`)

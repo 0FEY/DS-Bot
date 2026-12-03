@@ -308,6 +308,7 @@ export function install(rt) {
     follows,
     batchKey,
     resumedUpstream = false,
+    userOriginated = false,
     fromRoomId,
     fromPart,
     images = [],
@@ -322,6 +323,8 @@ export function install(rt) {
     coordWorkId,
     coordThroughSeq,
     coordExactSeq,
+    coordClaimToken,
+    coordDeliveryKey,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -360,11 +363,14 @@ export function install(rt) {
       ...(follows ? { follows } : {}),
       ...(batchKey ? { batchKey } : {}),
       ...(resumedUpstream ? { resumedUpstream: true } : {}),
+      ...(userOriginated ? { userOriginated: true } : {}),
       ...(fromRoomId ? { senderRoomId: fromRoomId } : {}),
       ...(abandoned ? { abandoned: true } : {}),
       ...(coordWorkId ? { coordWorkId } : {}),
       ...(Number.isInteger(coordThroughSeq) ? { coordThroughSeq } : {}),
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
+      ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
+      ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
     }
     const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined
@@ -412,7 +418,7 @@ export function install(rt) {
 
       if (wake === false) {
         if (typeof rt.dispatchNote === 'function') {
-          await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
+          const noteRes = await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
             idempotencyKey: idemKey,
             dedupKey: idemKey,
             sessionId: targetSessionId,
@@ -420,15 +426,17 @@ export function install(rt) {
             bodyPreview: renderedText.slice(0, 400),
             payload: { renderedText, role, exchangeId },
           })
-          enqueued = true
+          enqueued = noteRes === undefined
+            ? true
+            : (noteRes === true || noteRes?.delivered === true || noteRes?.queuedInDb === true)
         } else {
           await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
             await rt.ensureCapabilities?.(targetSessionId)
             const agent = await resolveAgent(targetSessionId)
             if (typeof agent.appendNote === 'function') {
               agent.appendNote(message, { idempotencyKey: idemKey })
-              await ctx.sessions.flush(agent.session)
               enqueued = true
+              await ctx.sessions.flush(agent.session)
             }
           })
         }
@@ -451,7 +459,7 @@ export function install(rt) {
       throw error
     }
 
-    if (ledgerMeta !== undefined) {
+    if (enqueued && ledgerMeta !== undefined) {
       await markLedgerDelivered(ledgerMeta, targetSessionId)
     }
     return exchangeId
@@ -489,7 +497,7 @@ export function install(rt) {
     }
   }
 
-  async function fileText(file, maxLength = TEXT_SHOW_MAX) {
+  async function fileText(file, maxLength = TEXT_SHOW_MAX, mask) {
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) return undefined
     const decoder = new TextDecoder()
@@ -497,14 +505,42 @@ export function install(rt) {
     try {
       for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
         text += decoder.decode(chunk, { stream: true })
-        if (text.length > maxLength) return { text: headOf(text, maxLength), whole: false }
+        if (text.length > maxLength) {
+          const prefix = headOf(text, maxLength)
+          const end = mask?.pendingAt?.(prefix) ?? prefix.length
+          return { text: mask === undefined ? prefix : mask(prefix.slice(0, end)), whole: false }
+        }
       }
     } catch (error) {
       rt.warn('ds-bot: file %s not read: %s', file?.name, error)
       return undefined
     }
     text += decoder.decode()
-    return { text, whole: true }
+    text = mask?.(text) ?? text
+    return { text: headOf(text, maxLength), whole: text.length <= maxLength }
+  }
+
+  async function projectRoomOverflow(file, maxBytes = Infinity) {
+    await rt.loadSecrets()
+    const withheld = { name: 'Post.txt', bytes: Buffer.from('[hidden until vault unlocks]'), withheld: true }
+    if (rt.groupVaultUnavailable()) return withheld
+    const attachments = ctx.get?.('attachments')
+    if (attachments === undefined) return undefined
+    const chunks = []
+    let size = 0
+    for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
+      size += chunk.length
+      if (size > maxBytes) return undefined
+      chunks.push(Buffer.from(chunk))
+    }
+    if (rt.groupVaultUnavailable()) return withheld
+    const mask = rt.roomFileTextMask()
+    const raw = Buffer.concat(chunks)
+    const original = raw.toString('utf8')
+    const text = mask(original)
+    const name = mask(file.name ?? 'Post.txt')
+    const changed = text !== original || name !== file.name
+    return { name, bytes: changed ? Buffer.from(text) : raw, changed }
   }
 
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
@@ -544,6 +580,7 @@ export function install(rt) {
     migrateLegacyExchanges,
     exchangeText,
     attachLong,
+    projectRoomOverflow,
     fileText,
     exchangesOf,
     exchangeOf,

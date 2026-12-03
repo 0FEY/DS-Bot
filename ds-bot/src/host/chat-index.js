@@ -12,12 +12,13 @@
 import { statSync } from 'node:fs'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH } from './constants.js'
+import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH, VAULT_SHELL_TOOL } from './constants.js'
 import { formatOwnChatBrief, isReplacementToolResult } from './context-pack.js'
 import { excerpt, textOf } from './text.js'
 
 const INDEX_VERSION = 7
 const ARCHIVE_LOOKUP_TOOL = 'read_own_chat'
+const vaultTool = name => name === VAULT_SHELL_TOOL || name === 'request_secret'
 const TOOL_OUTPUT_RECALL_MAX = 16_000
 const TOOL_SNIPPET_MAX = 240
 const TOOL_ARGS_MAX = 400
@@ -536,14 +537,16 @@ export function install(rt) {
 
   // Unified decoder for direct (`tool/call` + `tool/result`) and programmatic `run_code`
   // (`tool/ptc-dispatch-start` + `tool/ptc-dispatch`, keyed by `subCallId`) tool events.
-  function decodeToolStart(event) {
+  const redactForSession = sessionId => rt.groupVaultMask?.(sessionId) ?? redactText
+
+  function decodeToolStart(event, sessionId) {
     if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
       const callId = event.type === 'tool/ptc-dispatch-start'
         ? (event.data?.subCallId ?? event.data?.callId)
         : event.data?.callId
       const name = event.data?.name
       if (typeof callId !== 'string' || callId === '' || typeof name !== 'string' || name === '') return undefined
-      const meta = extractToolCallMeta(event.data.arguments, redactText)
+      const meta = vaultTool(name) ? { args: '', files: '' } : extractToolCallMeta(event.data.arguments, redactForSession(sessionId))
       return {
         callId,
         name,
@@ -555,7 +558,8 @@ export function install(rt) {
     return undefined
   }
 
-  function decodeToolEnd(event) {
+  function decodeToolEnd(event, sessionId) {
+    const redact = redactForSession(sessionId)
     if (event.type === 'tool/result' && !isReplacementToolResult(event)) {
       const msg = event.data?.message
       const callId = msg?.toolCallId
@@ -564,7 +568,7 @@ export function install(rt) {
         callId,
         fallbackName: msg?.toolName ?? msg?.name,
         ok: msg?.ok === false || msg?.isError === true ? 0 : 1,
-        body: redactText(textOf(msg?.content)),
+        body: redact(textOf(msg?.content)),
       }
     }
     if (event.type === 'tool/ptc-dispatch') {
@@ -580,28 +584,28 @@ export function install(rt) {
       if (rawBody === '' && data?.error != null) {
         rawBody = typeof data.error === 'string' ? data.error : String(data.error?.message ?? stringifyPayload(data.error))
       }
-      const fallbackMeta = data?.arguments != null ? extractToolCallMeta(data.arguments, redactText) : undefined
+      const fallbackMeta = !vaultTool(fallbackName) && data?.arguments != null ? extractToolCallMeta(data.arguments, redact) : undefined
       return {
         callId,
         fallbackName,
         fallbackArgs: fallbackMeta?.args ?? '',
         fallbackFiles: fallbackName === ARCHIVE_LOOKUP_TOOL ? '' : (fallbackMeta?.files ?? ''),
         ok,
-        body: redactText(rawBody),
+        body: redact(rawBody),
       }
     }
     return undefined
   }
 
   function indexToolEvent(index, sessionId, event, callMeta) {
-    const started = decodeToolStart(event)
+    const started = decodeToolStart(event, sessionId)
     if (started !== undefined) {
       const entry = { name: started.name, args: started.args, files: started.files }
       callMeta.set(started.callId, entry)
       index.upsertToolCall(sessionId, started.callId, entry.name, entry.args, entry.files)
       return
     }
-    const ended = decodeToolEnd(event)
+    const ended = decodeToolEnd(event, sessionId)
     if (ended !== undefined) {
       const meta = callMeta.get(ended.callId) ?? index.getToolCall(sessionId, ended.callId)
       const name = String(meta?.name ?? ended.fallbackName ?? 'tool')
@@ -756,18 +760,22 @@ export function install(rt) {
     const part = parts.find(item => item.sessionId === row.session)
     return `${parts.length > 1 ? `part ${part?.number ?? '?'} ` : ''}#${row.seq}`
   }
-  const formatMessageBody = row => (row.who === 'user' ? `User: ${row.text}` : row.who === 'you' ? `You: ${row.text}` : row.text)
+  const formatMessageBody = row => {
+    const text = redactForSession(row.session)(row.text)
+    return row.who === 'user' ? `User: ${text}` : row.who === 'you' ? `You: ${text}` : text
+  }
   const rowLine = (parts, row, terms = [], max = OWN_CHAT_LINE_MAX) => {
     const lower = row.text.toLowerCase()
     const wanted = terms.find(term => lower.includes(term)) ?? ''
     return `[${anchorOf(parts, row)} · ${rt.clock(row.time)}] ${excerpt(formatMessageBody(row), wanted, max)}`
   }
   const toolLine = (parts, row, terms = [], { inline = false } = {}) => {
-    const head = row.args ? `${row.name}(${row.args})` : row.name
+    const args = vaultTool(row.name) ? '' : redactForSession(row.session)(row.args ?? '')
+    const head = args ? `${row.name}(${args})` : row.name
     const status = row.ok === 1 || row.ok === true ? 'ok' : 'error'
     const header = `[${anchorOf(parts, row)} · ${rt.clock(row.time)}] ${inline ? 'Tool: ' : ''}${head} -> ${status} [call_id: ${row.call_id}]`
     if (inline) return header
-    const body = String(row.text ?? '').trim()
+    const body = redactForSession(row.session)(String(row.text ?? '')).trim()
     if (body === '') return header
     const lower = body.toLowerCase()
     const wanted = terms.find(term => lower.includes(term)) ?? ''
@@ -1126,12 +1134,12 @@ export function install(rt) {
         events.reverse()
         const callMeta = new Map()
         for (const event of events) {
-          const started = decodeToolStart(event)
+          const started = decodeToolStart(event, part.sessionId)
           if (started !== undefined) {
             callMeta.set(started.callId, { name: started.name, args: started.args })
             continue
           }
-          const ended = decodeToolEnd(event)
+          const ended = decodeToolEnd(event, part.sessionId)
           if (ended !== undefined) {
             const meta = callMeta.get(ended.callId)
             const name = String(meta?.name ?? ended.fallbackName ?? 'tool')
@@ -1331,12 +1339,12 @@ export function install(rt) {
       events.reverse()
       const callMeta = new Map()
       for (const event of events) {
-        const started = decodeToolStart(event)
+        const started = decodeToolStart(event, part.sessionId)
         if (started !== undefined) {
           callMeta.set(started.callId, { name: started.name, args: started.args, files: started.files })
           continue
         }
-        const ended = decodeToolEnd(event)
+        const ended = decodeToolEnd(event, part.sessionId)
         if (ended !== undefined) {
           const meta = callMeta.get(ended.callId)
           const name = String(meta?.name ?? ended.fallbackName ?? 'tool')
@@ -1505,7 +1513,9 @@ export function install(rt) {
       const part = parts.find(item => item.sessionId === row.session)
       const partNumber = part?.number ?? 1
       const anchor = `part ${partNumber} #${row.seq}`
-      const raw = String(row.text ?? '')
+      const redact = redactForSession(row.session)
+      const raw = redact(String(row.text ?? ''))
+      const args = vaultTool(row.name) ? '' : redact(row.args ?? '')
       if (start >= raw.length && raw.length > 0) {
         return {
           found: true,
@@ -1515,7 +1525,7 @@ export function install(rt) {
           seq: row.seq,
           time: row.time,
           name: row.name,
-          args: row.args ?? '',
+          args,
           ok: row.ok === 1 || row.ok === true,
           text: `(offset ${start} is past the end of the tool output; ${raw.length} characters in all)`,
           totalChars: raw.length,
@@ -1539,7 +1549,7 @@ export function install(rt) {
         seq: row.seq,
         time: row.time,
         name: row.name,
-        args: row.args ?? '',
+        args,
         ok: row.ok === 1 || row.ok === true,
         text,
         totalChars: raw.length,
@@ -1606,12 +1616,12 @@ export function install(rt) {
       try {
         for await (const event of eventsBackwards(part.sessionId, signal, HISTORY_SCAN_PAGES, undefined, part.throughSeq)) {
           if (matchedResult === undefined) {
-            const ended = decodeToolEnd(event)
+            const ended = decodeToolEnd(event, part.sessionId)
             if (ended !== undefined && ended.callId === id && (pinnedSeq === undefined || event.seq === pinnedSeq)) {
               matchedResult = { event, ended }
             }
           } else {
-            const started = decodeToolStart(event)
+            const started = decodeToolStart(event, part.sessionId)
             if (started !== undefined && started.callId === id) {
               matchedName = started.name
               matchedArgs = started.args

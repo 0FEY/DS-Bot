@@ -2,13 +2,12 @@
 // folder when the CLI pins shell commands to its process cwd), ACP over stdio.
 // A process multiplexes sessions: each DS Bot Session maps to one ACP session,
 // created or resumed with our loopback MCP server attached.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, launchOf, probeEnv, runProbeCommand, spawnAgent, terminateChild } from './discover.js'
 import { EFFORT_ORDER, acpMode, isMetaToolCall, sortEfforts } from './engines.js'
+import { stdioBridgePath } from './mcp-bridge.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 // DS Bot's loopback MCP server, which carries the Bot's team tools.
@@ -20,23 +19,6 @@ const TIMEOUT_ERROR = /timed out|timeout/i
 const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
 const MODEL_EFFORT_PROBE_BUDGET_MS = 20_000
 const CANCEL_ACK_TIMEOUT_MS = 3_000
-const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
-
-const extractedBridges = new Map()
-// Electron's ASAR reader does not span external CLI processes spawned by Node:
-// extract the bridge once per process into a private 0700 temp directory.
-export function stdioBridgePath(source = BUNDLED_MCP_STDIO) {
-  if (!/\.asar[\\/]/u.test(source)) return source
-  const cached = extractedBridges.get(source)
-  if (cached !== undefined && existsSync(cached)) return cached
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-mcp-'))
-  try { chmodSync(dir, 0o700) } catch {}
-  const target = join(dir, 'mcp-stdio.mjs')
-  writeFileSync(target, readFileSync(source), { flag: 'wx', mode: 0o600 })
-  extractedBridges.set(source, target)
-  process.once('exit', () => { try { rmSync(dir, { recursive: true, force: true }) } catch {} })
-  return target
-}
 
 const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 // Config arrays a session or the catalog applied, stamped with the shared

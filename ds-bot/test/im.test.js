@@ -2131,6 +2131,31 @@ test('numbered group answers keep the mention gate and resume the asking member'
   assert.equal(s.rt.roomHasImOrigin('r1'), true)
 })
 
+test('group question and view cards omit vault inputs before room and IM delivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { b: 'member-b' }
+  s.rt.groupOwners.set('member-b', { botId: 'b', roomId: 'r1' })
+  await s.rt.save()
+  await s.rt.secretEndpoint('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })
+  await s.rt.secretEndpoint('secret-set', { name: 'SECOND_KEY', value: 'second synthetic value', purpose: 'options' })
+  await gm(s, 'u1', 'ask')
+  s.imTurn('r1')
+  const execute = (name, args) => s.rt.teamTools.find(tool => tool.name === name).execute(args, { agent: { id: 'member-b' }, concludeTurn() {} })
+  await execute('show_view', { title: 'View PRIVATE_KEY', view: { type: 'metric', label: 'Status', value: 'private vault purpose' } })
+  await execute('ask_user', { question: 'Choose PRIVATE_KEY', options: [{ label: 'private vault purpose' }, { label: 'Other' }] })
+  await s.flush()
+  assert.equal(s.rt.state.questions['member-b']?.options.length, 2)
+  for (const surface of [room.log, s.fake.sent, s.rt.state.questions['member-b']]) {
+    const projection = JSON.stringify(surface)
+    assert.match(projection, /\[secret\]/)
+    assert.doesNotMatch(projection, /PRIVATE_KEY|private vault purpose/)
+  }
+})
+
 for (const result of ['calculated total: 431', '', undefined]) {
   test(`reply origin: #2033 a real background job settled within its IM turn keeps the reply (${result === undefined ? 'failed' : result === '' ? 'empty' : 'output'})`, async (t) => {
     const jobsCtx = new Context()
@@ -5430,6 +5455,41 @@ test('IM dispatch return or task-report coalesced into a non-IM Web/Bot turn nev
   s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [['dm-u1', '纯净的 IM 回报汇总']])
+})
+
+test('memory recall or time context before an IM dispatch return keeps the saved IM origin (#2928)', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats['dm-u1'] = { kind: 'direct', title: 'U1', at: 1 }
+  await s.rt.save()
+  const origin = { connId: one.id, chatKey: 'dm-u1', senderId: 'u1', binding: 'bot:a' }
+  const recall = { kind: 'ds-bot-memory-recall', form: 'snapshot', epoch: 1, ids: ['m1'], sections: [] }
+  const clock = { kind: 'ds-bot-time-context', form: 'snapshot', sections: [] }
+  const reply = replyTo => ({ kind: 'bot', form: 'relay', role: 'reply', replyTo })
+  const turn = async (n, sources, text) => {
+    s.emitEvent('a', 'turn/start', { turn: n })
+    for (const source of sources) s.emitEvent('a', 'user/message', { source, content: [{ type: 'text', text: 'context' }] })
+    s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text } ] } })
+    s.emitEvent('a', 'turn/end', { turn: n, reason: { kind: 'completed' } })
+    await s.flush()
+  }
+  for (const id of ['rep-recall', 'rep-clock', 'rep-after', 'rep-web']) s.rt.rememberImReplyOrigin(id, origin)
+  s.fake.sent.length = 0
+
+  await turn(1, [recall, reply('rep-recall')], 'after recall')
+  await turn(2, [clock, reply('rep-clock')], 'after clock')
+  await turn(3, [reply('rep-after'), recall], 'recall after')
+  assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [
+    ['dm-u1', 'after recall'],
+    ['dm-u1', 'after clock'],
+    ['dm-u1', 'recall after'],
+  ])
+
+  // Context prefixes must not hide a Web turn's non-IM start from a later IM return.
+  s.fake.sent.length = 0
+  await turn(4, [recall, { kind: 'user' }, reply('rep-web')], 'web turn')
+  assert.deepEqual(s.fake.sent, [])
 })
 
 test('group IM dispatch return blocks live late Web work, keeps multi-user IM group alive, and respects member non-IM turns (#1836, #1894)', async (t) => {

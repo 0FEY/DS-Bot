@@ -1495,6 +1495,124 @@ const fileOf = (store, post) => {
 const orderOf = message => text(message).match(/Members answer this message one at a time: .+\./)?.[0]
 const togetherOf = message => text(message).match(/Called together with you: [^.]+\./)?.[0]
 
+test('a long group post masks the full text for Show all and the member relay', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const entry = { name: 'POST_KEY', purpose: 'private post purpose', value: 'synthetic post value' }
+  assert.equal((await host.call('secret-set', entry)).ok, true)
+  const raw = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const padding = filler(MESSAGE_INLINE_MAX)
+  await host.tool('post_to_group', { group: 'Ops', message: `@Writer ${raw}\n${padding}\n${raw}` }, 'a')
+  const post = host.takePost()
+  assert.doesNotMatch(postBody(post), /POST_KEY|private post purpose|synthetic post value/)
+  const { file } = fileOf(store, post)
+  const expanded = await host.call('file-text', { file })
+  host.ctx.sessionController.page = async () => ({
+    records: [{ event: { type: 'user/message', seq: 1, data: post } }],
+    hasMore: false,
+  })
+  const download = await host.call('file-download', { sessionId: 'r1', attachmentId: file.attachmentId })
+  const round = host.round('vault-post', post)
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const relayed = fileOf(store, host.begin('gb'))
+  host.finish('gb', 'Read it.')
+  await settle(() => round() !== undefined)
+  assert.equal(expanded.ok, true)
+  const expected = `@Writer [secret]: [secret]: [secret]\n${padding}\n[secret]: [secret]: [secret]`
+  assert.equal(expanded.value.text, expected)
+  assert.equal(download.ok, true)
+  assert.equal(Buffer.from(download.value.bytes, 'base64').toString('utf8'), expected)
+  assert.equal(relayed.whole, expected)
+  assert.equal((await host.call('file-text', { file: { ...file, attachmentId: 'missing' } })).ok, false)
+})
+
+test('legacy group overflow masks deleted vault details only in the linked file', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const entry = { name: 'LEGACY_POST_KEY', purpose: 'private legacy post purpose', value: 'synthetic legacy post value' }
+  const opening = `First paragraph: ${filler(MESSAGE_INLINE_MAX)}`
+  const whole = `${opening}\n${entry.name}: ${entry.purpose}: ${entry.value}`
+  // Use the same raw attachment writer and source fields as the pre-fix post tool.
+  const legacy = await rt.attachLong(whole, `Post from ${entry.name}.txt`)
+  const [file] = legacy.files
+  const post = {
+    content: [{ type: 'text', text: `[Group post from Chief]\n${legacy.text}` }, { type: 'file', attachment: file }],
+    source: { kind: SOURCE_KIND, role: 'post', form: 'relay', externalPost: true, senderSessionId: 'a', senderName: 'Chief', length: legacy.length, fullText: whole },
+  }
+  const uploaded = await store.saveFile({ data: Buffer.from(whole), name: 'Post from Chief.txt' })
+  const upload = { content: [{ type: 'text', text: legacy.text }, { type: 'file', attachment: uploaded }], source: { kind: 'user' } }
+  host.ctx.sessionController.page = async () => ({
+    records: [post, upload].map((data, i) => ({ event: { type: 'user/message', seq: i + 1, data } })),
+    hasMore: false,
+  })
+  const room = rt.roomOf('r1')
+  const record = { seq: 1, time: Date.now(), who: 'Chief', botId: 'a', text: legacy.text, files: [file] }
+  rt.ledger.append('group-r1', record)
+  await rt.ledger.written('group-r1')
+  room.log = [record]
+  room.seq = record.seq
+  assert.equal((await host.call('secret-set', entry)).ok, true)
+  assert.equal((await host.call('secret-delete', { name: entry.name })).ok, true)
+
+  const request = { sessionId: 'r1', attachmentId: file.attachmentId }
+  const expected = `${opening}\n[secret]: [secret]: [secret]`
+  const check = response => {
+    assert.equal(response.ok, true)
+    assert.equal(response.value.name, 'Post from [secret].txt')
+    assert.equal(Buffer.from(response.value.bytes, 'base64').toString(), expected)
+  }
+  await t.test('mobile download, whole and chunked', async () => {
+    check(await host.call('file-download', request))
+    check(await host.call('file-download', { ...request, offset: 0 }))
+    const other = await host.call('file-download', { ...request, attachmentId: uploaded.attachmentId })
+    assert.equal(other.value.name, uploaded.name)
+    assert.equal(Buffer.from(other.value.bytes, 'base64').toString(), whole)
+  })
+  await t.test('HTTP API download of the Show all file', async () => {
+    const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await rt.apiEndpoint('api-token-create', { name: 'History reader', scopes: ['read'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}` }
+    const history = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, { headers })
+    assert.equal(history.status, 200)
+    const ref = (await history.json()).items.find(item => item.whole)?.whole.fileRef
+    assert.equal(typeof ref, 'string')
+    const download = await fetch(`${view.baseUrl}/v1/files/${ref}`, { headers })
+    assert.equal(download.status, 200)
+    assert.match(download.headers.get('content-disposition'), /Post from (?:\[secret\]|%5Bsecret%5D)\.txt/)
+    assert.equal(await download.text(), expected)
+  })
+  await t.test('member relay', async () => {
+    const masked = { ...record, text: '[secret]\nFirst paragraph: ' + filler(MESSAGE_INLINE_MAX) }
+    room.log = [masked]
+    const round = host.round('legacy-overflow', host.say('@Writer Please read the earlier post.'))
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    const relayed = fileOf(store, host.begin('gb'))
+    host.finish('gb', 'Read it.')
+    await settle(() => round() !== undefined)
+    assert.equal(relayed.file?.name, 'Post from [secret].txt')
+    assert.equal(relayed.whole, expected)
+    assert.equal(fileOf(store, post).whole, whole)
+  })
+  await t.test('locked vault withholds linked bytes and name', async () => {
+    const unavailable = rt.groupVaultUnavailable
+    rt.groupVaultUnavailable = () => true
+    try {
+      const hidden = await host.call('file-download', request)
+      assert.equal(hidden.value.name, 'Post.txt')
+      assert.equal(Buffer.from(hidden.value.bytes, 'base64').toString(), '[hidden until vault unlocks]')
+      room.seen.b = 0
+      const round = host.round('legacy-overflow-locked', host.say('@Writer Please look again.'))
+      await settle(() => host.agentOf('gb').calls.length === 2)
+      const turn = host.begin('gb')
+      host.finish('gb', 'Noted.')
+      await settle(() => round() !== undefined)
+      assert.equal(fileOf(store, turn).file, undefined)
+    } finally {
+      rt.groupVaultUnavailable = unavailable
+    }
+  })
+})
+
 test('a long post calls a member named past the preview, and the preview stays the opening', async (t) => {
   const store = fakeAttachments()
   const host = await start(t, {}, { attachments: store })
@@ -2061,7 +2179,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   for (const callId of ['k1', 'k2', 'k3', 'k4']) host.emit('gb', 'tool/result', { callId })
   host.finish('gb', '...')
   await settle(() => result() !== undefined)
-  assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice\n\n...'])
+  assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice', '...'])
 
   const second = host.round('c2', host.say('@Writer 再看一眼'))
   await settle(() => host.agentOf('gb').calls.length === 2)
@@ -2070,7 +2188,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   host.emit('gb', 'tool/result', { callId: 'k5' })
   host.finish('gb', '好了。')
   await settle(() => second() !== undefined)
-  assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 2)
+  assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 3)
 
   const third = host.round('c3', host.say('@Tester 看一下'))
   await settle(() => host.agentOf('gc').calls.length === 1)
@@ -2204,7 +2322,7 @@ test('a final that repeats an older flushed line is kept while a newer line is s
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', 'Tests passed')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change\n\nTests passed'])
+  assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change', 'Tests passed'])
 })
 
 test('a final that repeats the line still held is stored once', async (t) => {
@@ -2334,7 +2452,7 @@ test('Codex group turns show progress during a single CLI step and do not repeat
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => result() !== undefined)
   assert.deepEqual(firstProgress ?? [], ['Starting step 1.'])
-  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.\n\nAll steps completed.'])
+  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.', 'All steps completed.'])
 })
 
 test('a Codex group turn retries a promise that was already shown before reasoning', async (t) => {
@@ -2506,7 +2624,7 @@ test('a Codex written-call retry preserves buffered group progress', async (t) =
   assert.match(text(retry), /wrote a tool call as plain text/)
   host.finish('gb', 'The logs show a port conflict.')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
+  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.', 'The logs show a port conflict.'])
 })
 
 test('a Codex group turn keeps a repeated conclusion after a correction without retrying', async (t) => {
@@ -2705,7 +2823,13 @@ test('after the round went on, lines a member writes close together reach the gr
   await settle(() => host.agentOf('r1').calls.length === 1)
   const done = host.takePost()
   assert.deepEqual([done.source.late, done.source.done, done.source.askedBy], [true, true, 'a'])
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '索引也改完了。\n\n整理好了，在 docs/ 下。'))
+  // No settle-loop here: the held-step flush is awaited ahead of the final reply and
+  // both draw synchronously before the wake relay can be enqueued, so the in-memory
+  // room log is already final once the relay exists.
+  const batch = rt.roomOf('r1').log.filter(line => line.botId === 'b')
+  assert.equal(batch.at(-1).text, '整理好了，在 docs/ 下。', 'the final bubble carries only the final answer')
+  assert.equal(batch.find(line => line.text === '索引也改完了。') !== undefined, true, 'the held step line went out as its own post')
+  assert.ok(batch.find(line => line.text === '索引也改完了。')?.seq < batch.at(-1).seq, 'the held step line lands before the final answer')
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
   await settle(() => true)
   assert.deepEqual(host.agentOf('r1').calls, [])
