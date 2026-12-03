@@ -1076,7 +1076,6 @@ export function install(rt) {
     if (hadHolder) {
       claimLock()
       if (holder === undefined) {
-        warn('ds-bot: the other dsh has closed; this one now saves the Bot team')
         warnedReadOnly = false
         const { foldedOpenParts } = adopt(readFileState())
         notifyStoreSync()
@@ -1084,6 +1083,10 @@ export function install(rt) {
         void retireParts()
         if ((foldedOpenParts || storageMigrated) && !(state.retiredParts?.length > 0) && stuck === undefined && !stopped) {
           void save().catch(error => warn('ds-bot: saving the migrated Bot team failed: %s', error))
+        }
+        if (teamWriteAccess() === 'locked') {
+          warn('ds-bot: the other dsh has closed; this one now saves the Bot team')
+          rt.publishLocalFeed?.('team-lock-takeover', {})
         }
         if (!stopped && stuck === undefined) {
           void rt.adoptLiveWork?.({ lazy: true }).catch(error => warn('ds-bot: adopting work after lock takeover failed: %s', error))

@@ -3080,6 +3080,7 @@ export const JA = {
   "Job not found": "ジョブが見つかりません",
   "A job id is needed": "ジョブ ID が必要です",
   "This window is read-only. Close the other DS Bot window to make changes here.": "このウィンドウは読み取り専用です。変更するには他の DS Bot ウィンドウを閉じてください。",
+  "This window now saves changes to the team.": "今後はこのウィンドウでチームの変更を保存します。",
   "Contact sheet": "コンタクトシート",
   "Allow agents to choose models for subagents": "エージェントがサブエージェントのモデルを選択することを許可",
   "Automatic": "自動",

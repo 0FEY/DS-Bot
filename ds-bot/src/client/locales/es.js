@@ -3114,6 +3114,7 @@ export const ES = {
   "Job not found": "Tarea no encontrada",
   "A job id is needed": "Se necesita un ID de tarea",
   "This window is read-only. Close the other DS Bot window to make changes here.": "Esta ventana es de solo lectura. Cierra la otra ventana de DS Bot para hacer cambios aquí.",
+  "This window now saves changes to the team.": "Esta ventana ahora guarda los cambios del equipo.",
   "Contact sheet": "Hoja de contactos",
   "Allow agents to choose models for subagents": "Permitir que los agentes elijan modelos para subagentes",
   "Automatic": "Automático",

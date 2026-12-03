@@ -508,12 +508,15 @@ test('a read error keeps the existing state read-only', async (t) => {
 
 test('refresh adopts a fixed state file and clears read-only mode', async (t) => {
   const { rt, statePath } = runtime(t, { version: 999, revision: 77 })
+  const notices = []
+  rt.publishLocalFeed = event => notices.push(event)
   await rt.load()
   assert.match(rt.readOnly(), /could not be read/)
   const fixed = { version: 1, revision: 78, recoveryMarker: 'fixed file' }
   fs.writeFileSync(statePath, JSON.stringify(fixed))
   await rt.refresh()
   assert.equal(rt.readOnly(), undefined)
+  assert.deepEqual(notices, [])
   assert.equal(rt.state.recoveryMarker, 'fixed file')
   rt.state.prefs.marker = 'saved after repair'
   await rt.save()
@@ -775,20 +778,48 @@ test('a changed file is adopted when another host left its lock behind', async (
 
 test('a reading host takes over the team once the dsh that held it is gone', async (t) => {
   const { rt, home, statePath, warnings } = runtime(t, { version: 1, revision: 4, prefs: { marker: 'first write' } })
+  const notices = []
+  rt.publishLocalFeed = event => notices.push(event)
   fs.writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-host', since: Date.now() }))
   await rt.load()
   assert.match(rt.readOnly(), /another dsh/)
+  await rt.refresh()
+  assert.deepEqual(notices, [])
   // The other dsh wrote its last state and closed, releasing the lock.
   fs.writeFileSync(statePath, JSON.stringify({ version: 1, revision: 5, prefs: { marker: 'handed over' } }))
   fs.rmSync(join(home, 'state.lock'))
   await rt.refresh()
   assert.equal(rt.readOnly(), undefined)
   assert.equal(rt.state.prefs.marker, 'handed over')
-  // A normal hand-over adopts silently: no copy of this host's state, no diagnostic.
+  await rt.refresh()
+  assert.deepEqual(notices, ['team-lock-takeover'])
+  // No recovery backup or diagnostic is needed for a normal hand-over.
   assert.deepEqual(fs.readdirSync(home).filter(name => name.startsWith('state.json.replaced-')), [])
   assert.ok(!warnings.some(args => /adopted/.test(String(args))))
   await rt.save()
   assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).prefs.marker, 'handed over')
+})
+
+test('a failed lock claim does not announce a takeover', async t => {
+  const { rt, home } = runtime(t)
+  const lockPath = join(home, 'state.lock')
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'holder' }))
+  const notices = []
+  rt.publishLocalFeed = event => notices.push(event)
+  await rt.load()
+  assert.match(rt.readOnly(), /another dsh/)
+  fs.rmSync(lockPath)
+  const restore = patchSync('writeFileSync', original => (path, ...args) => {
+    if (path === lockPath) throw Object.assign(new Error('synthetic lock failure'), { code: 'EACCES' })
+    return original(path, ...args)
+  })
+  try {
+    await rt.refresh()
+    assert.equal(rt.teamWriteAccess(), 'unlocked')
+    assert.deepEqual(notices, [])
+  } finally {
+    restore()
+  }
 })
 
 test('an unusable state lock warns and keeps the team saving', async (t) => {
