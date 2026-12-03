@@ -1101,6 +1101,7 @@ test('plain-paragraph fast path rejects CommonMark/GFM edge cases (indented code
   }
   assert.match(renderHtml('    const x = 1'), /<pre><code>/, '4-space indented code must render as <pre><code>')
   assert.match(renderHtml('\tconst y = 2'), /<pre><code>/, 'tab-indented code must render as <pre><code>')
+  assert.match(renderHtml('  \tconst z = 3'), /<pre><code>/, 'space+tab indented code must render as <pre><code>')
   assert.match(renderHtml('Visit HTTPS://example.com today'), /<a\b[^>]*href="https:\/\/example\.com"/i, 'uppercase HTTPS autolink must render as <a>')
   assert.match(renderHtml('Visit WWW.EXAMPLE.COM today'), /<a\b[^>]*href="http:\/\/WWW\.EXAMPLE\.COM"/i, 'uppercase WWW autolink must render as <a>')
   assert.match(renderHtml('1.'), /<ol>/, 'bare ordered-list marker must render as <ol>')

@@ -1,5 +1,6 @@
 // Desktop-only lazy wrapper for image-lightbox.js (~7.5 KB): only downloads when zoomed.
-import { createElement as h, Suspense } from 'react'
+// Stays mounted after first open so `open: false` runs focus restoration cleanly.
+import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
@@ -10,6 +11,8 @@ const loadMod = createChunkLoader(
 const LazyImageLightbox = createRetryableLazy(loadMod, m => m.ImageLightbox)
 
 export function ImageLightbox(props) {
-  if (!props?.open) return null
+  const everOpenRef = useRef(false)
+  if (props?.open) everOpenRef.current = true
+  if (!everOpenRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyImageLightbox, props))
 }

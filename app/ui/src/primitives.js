@@ -82,7 +82,7 @@ const MAYBE_MATH_RE = /[$]|\\[\(\[]/
 const MAYBE_FILE_REF_RE = /[./\\:]/
 const PLAIN_SINGLE_PARAGRAPH_RE = /^[^*_`~#[\]()<>|$\\!\n\r&+-]+$/
 const PLAIN_URL_RE = /(?:https?:|www\.)/i
-const PLAIN_INDENT_OR_LIST_RE = /^(?: {4}|\t|\s*\d+[.)](?:\s|$))/
+const PLAIN_INDENT_OR_LIST_RE = /^(?: {4}| {0,3}\t|\s*\d+[.)](?:\s|$))/
 
 // Pre-frozen singleton unified() processors + bounded HAST LRU cache.
 // `react-markdown` rebuilds unified().use(remarkParse)...use(remarkRehype) on every single
