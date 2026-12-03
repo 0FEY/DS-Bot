@@ -525,3 +525,28 @@ test('chunkMarkdown measures the halfway separator in the unit the platform coun
   assert.ok(chunks[1].startsWith(link), 'the link is not cut in half')
   for (const chunk of chunks) assert.ok(chunk.length <= 2000, `chunk of ${chunk.length} units exceeds the limit`)
 })
+
+test('chunkMarkdown never posts a message that holds only blanks', () => {
+  // Blank lines written with a full-width space do not match `[ \t]`, so they stayed at
+  // the start of the next chunk and were cut again as a chunk of their own: a transport
+  // that posts every chunk sends an empty message, and Discord rejects it. A cut that
+  // leaves nothing but spaces behind reached the same place.
+  const intro = 'x'.repeat(1990)
+  const full = chunkMarkdown(`${intro}${'\u3000\n'.repeat(1011)}next`, 2000)
+  assert.deepEqual(full, [`${intro}\u3000`, 'next'])
+  const spaces = chunkMarkdown(`${'x'.repeat(1996)}${' '.repeat(10)}`, 2000)
+  assert.equal(spaces.length, 1)
+  assert.ok(spaces[0].trim().length > 0, 'a chunk must carry content')
+  for (const chunk of [...full, ...spaces]) assert.ok(chunk.trim().length > 0)
+})
+
+test('chunkMarkdown drops a very long blank run line by line', () => {
+  // The strip is a backward walk over whole lines rather than `(?:...)+$`: the expression
+  // had to reconsider every split of the run, and a chunk that is nothing but blanks and
+  // spaces made that quadratic in the length of the run.
+  const body = `${'x'.repeat(2990)}${'\r\n'.repeat(30000)}next`
+  assert.deepEqual(chunkMarkdown(body, 3000), ['x'.repeat(2990), 'next'])
+  const blanks = chunkMarkdown(`${'x'.repeat(2990)}${'\n'.repeat(30000)}${' '.repeat(40)}next`, 3000)
+  // The 40 spaces sit on the same line as the content, so they are that line's indent.
+  assert.deepEqual(blanks, ['x'.repeat(2990), `${' '.repeat(40)}next`])
+})
