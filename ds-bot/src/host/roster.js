@@ -849,7 +849,12 @@ export function install(rt) {
     })
   }
 
-  async function updateBot(id, patch, actorId, fromSessionId, assertApiAccess) {
+  function pendingChatModel(sessionId) {
+    const pending = liveBot(rt.chatOwners?.get(sessionId))?.chatModelPending
+    return pending?.sessionId === sessionId ? pending : undefined
+  }
+
+  async function updateBot(id, patch, actorId, fromSessionId, assertApiAccess, { chatSessionId } = {}) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
     const checkAccess = () => {
@@ -918,6 +923,9 @@ export function install(rt) {
     if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
     const engineChanged = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
     if (engineChanged && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
+    if (engineChanged && chatSessionId !== undefined && patch.changeEngine !== true) {
+      throw Object.assign(new Error(`Confirm changing what ${bot.name} runs on.`), { code: 'bot/confirm-engine' })
+    }
     if (engineChanged && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
     const avatar = cleanAvatar(patch.avatar, {
       previousImage: bot.avatar?.image,
@@ -999,6 +1007,23 @@ export function install(rt) {
       else delete bot.avatar
     }
     if (patch.model !== undefined) {
+      if (chatSessionId !== undefined) {
+        if (rt.chatOf(id) !== chatSessionId || rt.isSwitchingPart?.(chatSessionId)) {
+          throw Object.assign(new Error('The current part changed. Refresh the model choices and try again.'), { code: 'bot/stale' })
+        }
+        if (bot.sessionMissing === chatSessionId) {
+          throw Object.assign(new Error('Recover the missing part before choosing a model.'), { code: 'bot/stale' })
+        }
+        if (modelRef === bot.model) return bot
+        const recorded = state.sessionModelSelections?.[chatSessionId]
+        const route = recorded?.resolved ?? recorded
+        bot.chatModelPending = pendingChatModel(chatSessionId) ?? {
+          sessionId: chatSessionId,
+          previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
+          previousEffort: route?.reasoningEffort ?? bot.appliedEffort,
+          turn: rt.live?.get(chatSessionId)?.turn,
+        }
+      }
       // A failure that blocked the Bot was its old model's (turns.js).
       if ((modelRef ?? undefined) !== bot.model) delete bot.blocked
       if (modelRef === null) delete bot.model
@@ -1049,6 +1074,7 @@ export function install(rt) {
     }
     const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
     await rt.save()
+    if (chatSessionId !== undefined) void rt.followChatModel?.(bot)
     if (permissionRestarts !== undefined) await permissionRestarts
     for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
@@ -1754,7 +1780,7 @@ export function install(rt) {
     agentPresetCatalog,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
-    ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
+    ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, pendingChatModel, setFlags,
     agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
     saveSection, reorderSections, deleteSection,
     roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,

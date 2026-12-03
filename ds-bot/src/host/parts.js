@@ -3663,7 +3663,7 @@ export function install(rt) {
     if (typeof id === 'string' && id !== '') autoSwitchChains.delete(id)
   }
 
-  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
+  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, chatModel = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
@@ -3675,7 +3675,7 @@ export function install(rt) {
       }
     }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, chatModel, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -3952,6 +3952,7 @@ export function install(rt) {
   // this rule, an earlier part opened again and a fresh part whose route did not apply.
   const engineOfRoute = route => (route?.provider && route?.model ? rt.engineOf?.(`${route.provider}/${route.model}`) : undefined)
   function offEngine(agent, place, selection) {
+    if (rt.pendingChatModel?.(agent.id) !== undefined) return false
     const wanted = place?.botId === undefined ? undefined : rt.engineOfBot?.(rt.botOf(place.botId))
     if (wanted === undefined) return false
     return [agent.session.requestHeader?.()?.config, selection].some(route => engineOfRoute(route) !== undefined && engineOfRoute(route) !== wanted)
@@ -4006,6 +4007,10 @@ export function install(rt) {
     // A background part's thread has its own current part and its own earlier parts.
     const thread = bot === undefined || room !== undefined ? undefined : threadOf(bot, agent.id)
     if (bot !== undefined && room === undefined && thread === undefined) return
+    const pendingModel = rt.pendingChatModel?.(agent.id)
+    const routeBot = pendingModel !== undefined && !job.chatModel
+      ? { ...bot, model: pendingModel.previousRef ?? undefined, appliedModel: pendingModel.previousRef ?? undefined, effort: pendingModel.previousEffort }
+      : bot
     // A switch for another reason that lands on a moved part makes no request either.
     job.engine ||= engineMoved(agent, job)
     const name = bot?.name ?? room?.name ?? agent.id
@@ -4029,7 +4034,7 @@ export function install(rt) {
     // reserve trim or drop any message, a summary note is still required.
     let fittedForWhole
     if (job.folder && carried !== undefined) {
-      const previewWindow = await targetWindowTokensOf(bot, session, lines?.window)
+      const previewWindow = await targetWindowTokensOf(routeBot, session, lines?.window)
       const previewWholeSegment = { fallback: 'whole', ...(earlierNote.note !== undefined ? { note: earlierNote.note, noteFrom: earlierNote.noteFrom } : {}) }
       const previewHeld = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
       fittedForWhole = applyHandoffBudget(carried, {
@@ -4092,7 +4097,7 @@ export function install(rt) {
       : rt.workDirOf(effectiveRoom !== undefined && job.roomId === undefined ? { ...job, roomId: effectiveRoom.id } : job)
     const intended = dir !== undefined && await rt.isFolder(dir) ? dir : rt.teamFolder()
     const presetAtCreation = bot?.agentPreset
-    const freshId = await rt.createSession(effectiveRoom === undefined ? name : bot === undefined ? effectiveRoom.name : `${name} · ${effectiveRoom.name}`, { dir, bot })
+    const freshId = await rt.createSession(effectiveRoom === undefined ? name : bot === undefined ? effectiveRoom.name : `${name} · ${effectiveRoom.name}`, { dir, bot: routeBot })
     if (state.switching[agent.id] !== undefined) {
       state.switching[agent.id].freshId = freshId
       await rt.save()
@@ -4100,8 +4105,10 @@ export function install(rt) {
     // The group's own Session never asks the model, so selectRoomSession picks an
     // image-capable route when available; the earlier part's route may no longer be served (#1310).
     if (bot === undefined) await rt.selectRoomSession(freshId, room)
-    const picked = bot === undefined ? undefined : await freshRoute(bot, session, freshId, intended)
-    if (picked !== undefined && !await selectRoute({ name }, freshId, picked) && job.engine) engineRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
+    const picked = routeBot === undefined ? undefined : await freshRoute(routeBot, session, freshId, intended)
+    const selected = picked !== undefined && await selectRoute({ name }, freshId, picked)
+    if (job.chatModel && !selected) throw new Error('The chosen model could not be applied to the new part')
+    if (!selected && job.engine) engineRetry.set(freshId, Date.now() + FOLDER_RETRY_MS)
     if (bot !== undefined) await rt.applyPermission(bot, freshId, effectiveRoom)
       .catch(error => rt.warn('ds-bot: permission for the fresh part of %s not applied: %s', name, error))
     // The fresh part took several awaits: a Bot or group deleted meanwhile, a member that
@@ -4203,6 +4210,7 @@ export function install(rt) {
         room.sessions[bot.id] = freshId
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
+        publishChatModel()
         // Read the thread again: a part the user opened meanwhile turned this one into a
         // background thread, whose successor must be recorded for its own thread.
         const successor = successorOfMovedPart(bot, freshId)
@@ -4221,6 +4229,11 @@ export function install(rt) {
         movePendingCards(agent.id, freshId)
       }
       writeSwitchingMove()
+    }
+    const publishChatModel = () => {
+      if (pendingModel === undefined || bot.chatModelPending !== pendingModel) return
+      if (job.chatModel) delete bot.chatModelPending
+      else bot.chatModelPending = { ...pendingModel, sessionId: freshId, turn: undefined }
     }
     const snapshotValue = (object, key, { array = false } = {}) => {
       const had = Object.hasOwn(object, key)
@@ -4266,6 +4279,7 @@ export function install(rt) {
         }
       }
       if (!foregroundRecovery && bot !== undefined) snap(bot, 'agentPresetDefaultPending', { array: true })
+      if (pendingModel !== undefined) snap(bot, 'chatModelPending')
       if (bot !== undefined && !job.contentBlocked) {
         snap(state.questions, agent.id)
         snap(state.questions, freshId)
@@ -4313,6 +4327,7 @@ export function install(rt) {
       const publish = () => {
         bot.segments = [...(bot.segments ?? []), segment]
         bot.sessionId = freshId
+        publishChatModel()
         bot.foregroundNoteGeneration = freshId
         if (bot.agentPresetDefaultPending?.includes(agent.id)) {
           bot.agentPresetDefaultPending = [...bot.agentPresetDefaultPending]
@@ -4474,7 +4489,7 @@ export function install(rt) {
       }
       if (!job.manualClean) {
         const engine = job.engine ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
-        const targetWindow = await targetWindowTokensOf(bot, session, lines?.window)
+        const targetWindow = await targetWindowTokensOf(routeBot, session, lines?.window)
         // When runtime-lost recovery will forward unread requests verbatim (with
         // full text and attachments), reserve budget for those originals instead of
         // pinning a second clipped transcript copy in the handoff body.
@@ -4651,9 +4666,12 @@ export function install(rt) {
     if (payload.step === 1 && rt.consumeEmptyTaskWake?.(agent.id) && (payload.messages?.length ?? 0) === 0) {
       return { kind: 'reject' }
     }
-    const local = rt.localAgentOf?.(rt.botOf(rt.selfOf(agent.id)))
+    const pendingModel = rt.pendingChatModel?.(agent.id)
+    const nextChatTurn = pendingModel !== undefined && payload.step === 1 && rt.liveOf(agent.id)?.carried !== true
+      && (pendingModel.turn === undefined || pendingModel.turn !== payload.turn)
+    const local = pendingModel === undefined ? rt.localAgentOf?.(rt.botOf(rt.selfOf(agent.id))) : pendingModel.previousRef
     const route = splitRef(local)?.provider
-    if (route !== undefined && rt.isLocalAgentAvailable?.(route) === false) {
+    if (!nextChatTurn && route !== undefined && rt.isLocalAgentRef?.(local) && rt.isLocalAgentAvailable?.(route) === false) {
       throw new LlmError(`Local agent ${route} is unavailable: its route is owned by another adapter`, 'LOCAL_AGENT_MISSING')
     }
     const past = rt.pastOwners.get(agent.id)
@@ -4686,6 +4704,10 @@ export function install(rt) {
     adoptCompaction(agent)
     const job = switches.get(agent.id)
     if (job !== undefined) return joinSwitch(agent, job, payload)
+    if (!readOnly() && nextChatTurn) {
+      if (Date.now() < (engineRetry.get(agent.id) ?? 0)) return holdStep(agent, payload)
+      return switchBeforeStep(agent, payload, { engine: true, chatModel: true })
+    }
     const fresh = freshParts.get(agent.id)
     if (fresh !== undefined) {
       freshParts.delete(agent.id)
@@ -4967,6 +4989,17 @@ export function install(rt) {
       } catch (error) {
         rt.warn('ds-bot: %s did not follow its run mode in %s: %s', rt.botOf(botId)?.name ?? botId, sessionId, error)
       }
+    }
+  }
+
+  async function followChatModel(bot) {
+    const id = rt.chatOf(bot.id)
+    if (rt.pendingChatModel?.(id) === undefined || readOnly()) return
+    try {
+      const agent = await rt.resolveAgent(id)
+      if (rt.pendingChatModel?.(id) !== undefined) startSwitch(agent, { idle: true, engine: true, chatModel: true })
+    } catch (error) {
+      rt.warn('ds-bot: %s could not move on to the picked model: %s', bot.name, error)
     }
   }
 
@@ -5370,6 +5403,8 @@ export function install(rt) {
       releaseRescued(agent)
       const end = lastTurnEnd(agent)
       releaseToolHistoryRecovery(agent, end)
+      if (rt.pendingChatModel?.(agent.id) !== undefined && Date.now() >= (engineRetry.get(agent.id) ?? 0)
+        && startSwitch(agent, { idle: true, engine: true, chatModel: true }) !== false) return
       if (end?.data?.reason?.kind === 'error') {
         // Let the old driver finish and replay any wake already latched on it.
         void Promise.resolve().then(() => wakeFailedTurnInbox(agent, end))
@@ -6516,5 +6551,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, followChatModel, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }

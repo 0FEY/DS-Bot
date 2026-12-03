@@ -501,6 +501,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return ref !== undefined && isLocalAgentRef(ref) ? ref : undefined
   }
   const isLocalAgentSession = (sessionId) => {
+    const pending = rt.pendingChatModel?.(sessionId)
+    if (pending !== undefined) return isLocalAgentRef(pending.previousRef)
     const bot = rt.botOf(rt.selfOf(sessionId))
     return bot !== undefined && localAgentOf(bot) !== undefined
   }
@@ -952,6 +954,15 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
     localAgentCapability,
     localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels, localAgentWorkspaceModels,
+    localAgentModelCapabilities(route, model) {
+      const spec = adapter.specOf(route)
+      const native = spec?.kind === 'codex' || spec?.kind === 'claude'
+      return {
+        vision: native ? true : (adapter.engines.get(route)?.supportsImages?.() ?? null),
+        tools: native ? true : null,
+        contextWindow: spec?.contextWindow ?? adapter.windowOf(route, model) ?? null,
+      }
+    },
     localAgentSessionCwd: (sessionId, route) => adapter.sessionCwd(sessionId, route),
     withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
     isLocalAgentAvailable: route => registeredRoutes.has(route),

@@ -482,6 +482,24 @@ export function install(rt) {
     try { return (await describe(credentials))?.configured !== false } catch { return true }
   }
 
+  async function chatModelChoices() {
+    const choices = await Promise.all((await catalog()).map(async ({ ref, provider, providerName, id, name, input, needsKey }) => {
+      const local = rt.isLocalAgentRef?.(ref) === true
+      const info = local ? undefined : await llm()?.resolveModelInfo?.(provider, id).catch(() => undefined)
+      const modalities = info?.inputModalities ?? input
+      const capabilities = local ? rt.localAgentModelCapabilities(provider, id) : {
+        vision: modalities === undefined ? null : modalities.includes('image'),
+        tools: info?.toolUpdate === undefined ? null : true,
+        contextWindow: info?.context?.contextWindow ?? null,
+      }
+      return { ref, provider, providerName, name, needsKey: needsKey === true, ...capabilities }
+    }))
+    return {
+      models: choices.filter(choice => !rt.isLocalAgentRef?.(choice.ref)),
+      localAgents: choices.filter(choice => rt.isLocalAgentRef?.(choice.ref)),
+    }
+  }
+
   function workspaceModels(ref, scope) {
     if (scope === undefined || rt.localAgentWorkspaceModels === undefined) return undefined
     const route = splitRef(ref)
@@ -880,7 +898,7 @@ export function install(rt) {
   function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false, modelScope } = {}) {
     if (readOnly()) return Promise.resolve()
     const run = selecting.then(async () => {
-      if (llm() === undefined || readOnly()) return
+      if (llm() === undefined || readOnly() || rt.pendingChatModel?.(sessionId) !== undefined) return
       const route = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
       if (!force) {
         const witnessed = state.sessionModelSelections?.[sessionId]
@@ -1047,6 +1065,7 @@ export function install(rt) {
       }
     }
     for (const sessionId of own) {
+      if (rt.pendingChatModel?.(sessionId) !== undefined) continue
       // A Session the library no longer holds cannot take a model, and retrying it
       // would repeat the same not-found on every sync. The Bot keeps the marker so the
       // client can offer a new Session, and a fresh part that replaces the lost one
@@ -1481,6 +1500,6 @@ export function install(rt) {
     hostClosing: () => llm() === undefined,
     catalog, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
-    sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel, noteProviderStreamDispatch,
+    sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel, noteProviderStreamDispatch, chatModelChoices,
   })
 }
