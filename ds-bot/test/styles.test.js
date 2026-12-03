@@ -466,3 +466,12 @@ test('plugin mode reserves the Windows DSH caption-menu band above the sidebar t
   assert.equal(mac.document.querySelector('.bt-leftcol').matches(colSel), false)
   assert.equal(mac.document.querySelector('.bt-side-top').matches(topSel), false)
 })
+
+test('command and group search palettes use light/dark calibrated backdrop and opaque elevated card surface', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  assert.match(css, /\.bt-backdrop\{[^}]*background:rgba\(0,0,0,\.18\)/)
+  assert.match(css, /body\[data-ds-dark-theme\] \.bt-backdrop\{background:rgba\(0,0,0,\.38\)\}/)
+  assert.match(css, /\.bt-palette\{[^}]*background:var\(--bt-card\)[^}]*box-shadow:var\(--bt-dialog-shadow\)/)
+  assert.doesNotMatch(css, /\.bt-palette\{[^}]*background:var\(--bt-glass-bg\)/)
+  assert.match(css, /body\[data-ds-dark-theme\] \.bt-palette\{background:color-mix\(in srgb,var\(--bt-card\) 96%,var\(--bt-ink\) 4%\);border-color:var\(--bt-line-2\)\}/)
+})
