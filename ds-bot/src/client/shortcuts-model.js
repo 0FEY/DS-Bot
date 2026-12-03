@@ -37,12 +37,14 @@ const BOTH_HOSTS = Object.freeze(['desktop', 'plugin'])
 
 // Single canonical shortcut table shared by DS Bot Desktop and DSH Plugin mode.
 // - `hosts`: which hosts expose this shortcut (`desktop`, `plugin`, or both).
-// - `defaultBinding`: canonical desktop binding across both hosts (resolves the former
+// - `defaultBinding`: canonical standalone DS Bot Desktop binding (resolves the former
 //   Cmd+B vs Cmd+Shift+B conflict on `browser` by standardizing on Mod+Shift+B so
-//   neither host collides with DSH's Mod+B left-sidebar toggle).
-// - `plugin`: DSH ShortcutRegistry metadata (`id`, `aliases`, `webModifiers`) for commands
-//   registered in plugin mode. Desktop-plugin profile modifiers derive directly from
-//   `defaultBinding` via `pluginShortcutDefaults`.
+//   standalone DS Bot Desktop never collides with DSH's Mod+B left-sidebar toggle).
+// - `plugin`: DSH ShortcutRegistry metadata (`id`, `aliases`, `desktopModifiers`, `webModifiers`)
+//   for commands registered in plugin mode. Desktop-plugin profile modifiers derive from
+//   `defaultBinding` via `pluginShortcutDefaults` unless `plugin.desktopModifiers` overrides
+//   them to avoid colliding with a host-owned desktop shortcut (e.g. DSH Desktop's
+//   `botharness.panel.<browser>` on Mod+Shift+B).
 export const SHORTCUT_DEFS = [
   // Navigation
   { id: 'palette', group: 'navigation', hosts: DESKTOP_ONLY, label: 'Search', defaultBinding: b('KeyK', { mod: true }), allowInModal: ['palette'] },
@@ -79,7 +81,15 @@ export const SHORTCUT_DEFS = [
     classicLabel: 'Toggle browser',
     defaultBinding: b('KeyB', { mod: true, shift: true }),
     requiresBrowser: true,
-    plugin: { id: 'ds-bot.open-browser', aliases: ['browser', 'web'], webModifiers: ['primary', 'alt', 'shift'] },
+    // In DSH Desktop plugin mode, DSH reserves Mod+Shift+B for its built-in
+    // `botharness.panel.<browser>` panel shortcut (#2876); align desktop plugin
+    // defaults with web's Mod+Alt+Shift+B while keeping standalone DS Bot on Mod+Shift+B.
+    plugin: {
+      id: 'ds-bot.open-browser',
+      aliases: ['browser', 'web'],
+      desktopModifiers: ['primary', 'alt', 'shift'],
+      webModifiers: ['primary', 'alt', 'shift'],
+    },
   },
   { id: 'terminal', group: 'panels', hosts: DESKTOP_ONLY, label: 'Open terminal', defaultBinding: b('Backquote', { ctrl: true }), allowInTerminal: true },
   { id: 'details', group: 'panels', hosts: DESKTOP_ONLY, label: 'Toggle details', defaultBinding: b('KeyD', { mod: true, shift: true }), requiresDetails: true },
@@ -141,13 +151,14 @@ export function bindingToDshModifiers(binding) {
 
 /**
  * Builds DSH ShortcutRegistry per-profile defaults from a unified shortcut definition.
- * Desktop profiles derive straight from `def.defaultBinding` so both hosts never drift;
- * `web:linux` is omitted to match DSH's web-profile validation rules.
+ * Desktop profiles derive from `def.defaultBinding` unless `def.plugin.desktopModifiers`
+ * overrides them to avoid host shortcut collisions; `web:linux` is omitted to match DSH's
+ * web-profile validation rules.
  */
 export function pluginShortcutDefaults(def) {
   const code = def?.defaultBinding?.code
   if (!code) return {}
-  const desktopModifiers = bindingToDshModifiers(def.defaultBinding)
+  const desktopModifiers = def?.plugin?.desktopModifiers ?? bindingToDshModifiers(def.defaultBinding)
   const webModifiers = def?.plugin?.webModifiers
   return {
     'desktop:macos': { code, modifiers: desktopModifiers },

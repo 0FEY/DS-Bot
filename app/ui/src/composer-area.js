@@ -6,6 +6,7 @@ import { ComposerPlus, ComposerVoice } from '../../../ds-bot/src/client/composer
 import { AppAccessDock, ComputerHandoffDock } from '../../../ds-bot/src/client/computer.js'
 import { ConnectorDock, MailDock } from '../../../ds-bot/src/client/connectors.js'
 import { chatOfSession, keepDraft, keepDraftText, readDraftText, takeDraft } from '../../../ds-bot/src/client/draft-keep.js'
+import { lruGet, lruSet } from '../../../ds-bot/src/client/lru.js'
 import { fileExtension, fileSizeText } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { isImeComposing, runningEnterMode, sendsOnEnter, submitModeForKey } from '../../../ds-bot/src/client/enter-key.js'
 import { HandoffDock } from '../../../ds-bot/src/client/handoff-card.js'
@@ -106,12 +107,16 @@ export { clearFailedSends, pruneFailedSends }
 
 let failedSendSeq = 0
 const liveWithdrawByChat = new Map()
-// Per-chat monotonic revision tracking ownership of the saved draft slot so a late
-// unmounted send failure never overwrites a newer draft written after switching chats.
+// Per-chat revision tracking ownership of the saved draft slot so a late unmounted send
+// failure never overwrites a newer draft written after switching chats. Values come from
+// one module-level sequence: evicting a chat's slot can never make a later revision reuse 1.
 const draftRevisions = new Map()
+const MAX_DRAFT_REVISIONS = 256
+let draftRevisionSeq = 0
+const nextDraftRevision = () => ++draftRevisionSeq
 const writeDraft = (entry) => {
-  const next = (draftRevisions.get(entry.chatId) ?? 0) + 1
-  draftRevisions.set(entry.chatId, next)
+  const next = nextDraftRevision()
+  lruSet(draftRevisions, entry.chatId, next, MAX_DRAFT_REVISIONS)
   keepDraft(entry)
   return next
 }
@@ -130,7 +135,7 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
   }
   if (!chatId) return
   const merged = mergeRescuedDraft(readSavedDraftText(chatId), incoming)
-  draftRevisions.set(chatId, (draftRevisions.get(chatId) ?? 0) + 1)
+  lruSet(draftRevisions, chatId, nextDraftRevision(), MAX_DRAFT_REVISIONS)
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
 
@@ -1638,7 +1643,7 @@ export const Composer = memo(function Composer({
           let fellThrough = false
           try {
             const submitEditSeq = draftEditSeqRef.current
-            const startDraftRev = originChatId ? (draftRevisions.get(originChatId) ?? 0) : null
+            const startDraftRev = originChatId ? (lruGet(draftRevisions, originChatId) ?? 0) : null
             const commands = commandsLoadedForRef.current === originSessionId
               ? classicCommandsRef.current
               : await ensureClassicCommands()
@@ -1679,7 +1684,7 @@ export const Composer = memo(function Composer({
                   setCaret(0)
                   setAttachments([])
                   if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-                } else if (originChatId && (draftRevisions.get(originChatId) ?? 0) === startDraftRev) {
+                } else if (originChatId && (lruGet(draftRevisions, originChatId) ?? 0) === startDraftRev) {
                   writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
                 }
               }
@@ -1739,7 +1744,7 @@ export const Composer = memo(function Composer({
           : item
       ))
       if (!mountedRef.current || !isSameChat) {
-        if (originChatId && draftRevisions.get(originChatId) === clearedRev) {
+        if (originChatId && lruGet(draftRevisions, originChatId) === clearedRev) {
           writeDraft({
             chatId: originChatId,
             part: originSessionId,
