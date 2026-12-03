@@ -1532,7 +1532,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (sentInstructions) nextPromptHash = promptHash
       promptBlocks = []
       if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
-      await this.startTurn(live, blocks, options.signal, options.reasoningEffort)
+      await this.startTurn(live, blocks, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: live.readOnlyContinued === true })
     } else if (settledText !== '') {
       // The turn still looks alive; keep any staged context in `live.pendingContext`
       // until either the fallback continuation actually starts in drain() or a later
@@ -1711,7 +1711,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   // Codex resolves on acceptance; ACP resolves only when the entire turn ends.
-  startTurn(live, input, signal, effort) {
+  startTurn(live, input, signal, effort, { preserveReadOnlyRetry = false } = {}) {
     if (live.dead) return Promise.resolve()
     if (live.stopped) {
       this.discardTurnOutput(live)
@@ -1720,6 +1720,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     live.state = 'running'
     live.turnConfirmed = false
+    if (!preserveReadOnlyRetry) {
+      live.autoRefused = []
+      live.textAfterAutoRefusal = false
+      live.readOnlyContinued = false
+    }
     live.scheduleIdle()
     // The turn an engine names is the one this stream reads: a finished turn's late
     // events carry another id and are dropped instead of answering this one (#1513).
@@ -1877,6 +1882,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         .catch(error => ({ type: 'abort', error }))
         .finally(() => next.drop())
       if (event.type === 'abort') {
+        live.autoRefused = []
+        live.textAfterAutoRefusal = false
+        live.readOnlyContinued = false
         this.stopTurn(live, 'the turn was stopped')
         yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
         return
@@ -1886,6 +1894,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       switch (event.type) {
         case 'text': {
           report(event)
+          if (event.text.trim() !== '' && live.autoRefused?.length > 0) live.textAfterAutoRefusal = true
           if (textIndex === -1) {
             if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
             yield { type: 'block-start', index: index++, blockType: 'text' }
@@ -1974,7 +1983,31 @@ export class LocalAgentAdapter extends LlmAdapter {
           // matching mode of its own: full access allows, read-only refuses a change.
           const preset = this.deps.presetFor(live.sessionId)
           const answer = this.deps.reviewFor?.(live.sessionId) && preset !== 'read-only' ? undefined : presetAnswer(preset, event)
-          if (answer !== undefined) { event.reply(answer); break }
+          if (answer !== undefined) {
+            if (preset === 'read-only' && event.changes === true) {
+              const action = String(event.action || event.detail || 'action').trim()
+              const note = `▸ Blocked in read-only mode: ${action}`
+              report({ type: 'activity', text: note, failed: true })
+              const line = `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${note}\n`
+              if (thinkIndex === -1) {
+                if (textIndex !== -1) {
+                  report({ type: 'text-block', index: textIndex, text: textBuf, cwd: live.cwd })
+                  yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }
+                  textIndex = -1
+                  textBuf = ''
+                }
+                yield { type: 'block-start', index: index++, blockType: 'reasoning' }
+                thinkIndex = index - 1
+              }
+              thinkBuf += line
+              yield { type: 'reasoning-delta', index: thinkIndex, text: line }
+              live.autoRefused ??= []
+              if (!live.autoRefused.includes(action)) live.autoRefused.push(action)
+              live.textAfterAutoRefusal = false
+            }
+            event.reply(answer)
+            break
+          }
           // Without a single-use grant, Allow once would be reported to the user but
           // cancelled at the CLI. Fail closed instead of converting it to a saved grant.
           if (!event.options?.some(option => option.kind === 'allow_once')) {
@@ -2013,10 +2046,50 @@ export class LocalAgentAdapter extends LlmAdapter {
             const body = stagedText !== '' ? `${stagedText}\n\n${continuation}` : continuation
             if (staged.length > 0) live.flushedContext = staged
             this.discardTurnOutput(live)
-            await this.startTurn(live, body, options.signal, options.reasoningEffort)
+            await this.startTurn(live, body, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: live.readOnlyContinued === true })
             break
           }
           live.continuation = undefined
+          const refused = live.autoRefused ?? []
+          const silentAfterRefusal = refused.length > 0 && !live.textAfterAutoRefusal
+          if (silentAfterRefusal && !live.readOnlyContinued && live.queue.length === 0 && !live.dead && !options.signal?.aborted) {
+            yield* closeBlocks()
+            if (event.usage !== undefined) yield addUsage(event.usage)
+            this.flushContext(live)
+            const staged = live.pendingContext.splice(0)
+            const stagedText = staged.map(entry => entry.text).join('\n')
+            const actions = refused.slice(0, 3).join('; ')
+            const more = refused.length > 3 ? ` (+${refused.length - 3} more)` : ''
+            const continuation = `Read-only mode blocked these actions: ${actions}${more}. Do not run commands or modify files. Continue the user's request using information already read or read-only tools within the working directory, and give a direct answer explaining any limitations.`
+            const body = stagedText !== '' ? `${stagedText}\n\n${continuation}` : continuation
+            if (staged.length > 0) live.flushedContext = staged
+            this.discardTurnOutput(live)
+            live.readOnlyContinued = true
+            live.textAfterAutoRefusal = false
+            await this.startTurn(live, body, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: true })
+            break
+          }
+          live.autoRefused = []
+          live.textAfterAutoRefusal = false
+          live.readOnlyContinued = false
+          if (silentAfterRefusal && live.queue.length === 0) {
+            const shown = refused.slice(0, 3).join('; ')
+            const more = refused.length > 3 ? ` (+${refused.length - 3} more)` : ''
+            const fallback = `Blocked in read-only mode (${shown}${more}); the local agent ended the turn without replying.`
+            if (thinkIndex !== -1) {
+              yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }
+              thinkIndex = -1
+              thinkBuf = ''
+            }
+            if (textIndex === -1) {
+              yield { type: 'block-start', index: index++, blockType: 'text' }
+              textIndex = index - 1
+            }
+            textBuf += fallback
+            yield { type: 'text-delta', index: textIndex, text: fallback }
+            report({ type: 'text', text: fallback })
+            report({ type: 'text-block', index: textIndex, text: textBuf, cwd: live.cwd })
+          }
           yield* closeBlocks()
           if (event.usage !== undefined) yield addUsage(event.usage)
           live.state = 'idle'
@@ -2038,6 +2111,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         case 'error': {
           live.state = 'idle'
+          live.autoRefused = []
+          live.textAfterAutoRefusal = false
+          live.readOnlyContinued = false
           throw toLlmError(event.error, live)
         }
         default: break

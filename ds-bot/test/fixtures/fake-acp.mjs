@@ -240,6 +240,21 @@ async function runPrompt(session, prompt, requestId) {
   }
   const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n')
   const sessionId = session.id
+  if (text.includes('Read-only mode blocked these actions:') && session.readOnlyRetry !== undefined) {
+    const retry = session.readOnlyRetry
+    delete session.readOnlyRetry
+    if (retry === 'again') return runPrompt(session, [{ type: 'text', text: 'ask-permission silent-on-deny' }], requestId)
+    if (retry === 'team') {
+      const result = await mcpCall(session.mcp, 'message_bot', { to: 'River', message: 'ping' })
+      const answer = (result.content ?? []).map(block => block.text ?? '').join('')
+      update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `Team result: ${answer}` } })
+    }
+    if (retry === 'success') {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Read-only continuation succeeded.' } })
+    }
+    reply(requestId, { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 4 } })
+    return
+  }
   const finish = (textOut) => {
     update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: textOut } })
     if (!reportsUsage) { reply(requestId, { stopReason: 'end_turn' }); return }
@@ -341,6 +356,9 @@ async function runPrompt(session, prompt, requestId) {
     return runPrompt(session, [{ type: 'text', text: 'ask-permission' }], requestId)
   }
   if (text.includes('ask-permission')) {
+    if (text.includes('preamble')) {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking files now.' } })
+    }
     // Like Devin: the call's kind and input arrive with its tool_call update;
     // the permission request names it only by id.
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'perm-call', kind: 'execute', status: 'pending', rawInput: { command: 'rm -rf /tmp/x' } })
@@ -360,7 +378,19 @@ async function runPrompt(session, prompt, requestId) {
     if (process.argv.includes('--compact-after-permission')) {
       send({ jsonrpc: '2.0', method: '_cognition.ai/compaction', params: { status: 'completed', sessionId } })
     }
-    finish(outcome?.outcome === 'selected' && !outcome.optionId.startsWith('reject') ? `allowed via ${outcome.optionId}` : 'denied')
+    const denied = outcome?.outcome !== 'selected' || outcome.optionId.startsWith('reject')
+    if (denied && text.includes('silent-on-deny')) {
+      session.readOnlyRetry = text.includes('retry-success') ? 'success' : text.includes('retry-again') ? 'again' : text.includes('retry-team') ? 'team' : 'silent'
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'perm-call', status: 'failed' })
+      if (text.includes('then-team-call')) {
+        const result = await mcpCall(session.mcp, 'message_bot', { to: 'River', message: 'ping' })
+        const answer = (result.content ?? []).map(block => block.text ?? '').join('')
+        update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `Team result: ${answer}` } })
+      }
+      reply(requestId, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 3 } })
+      return
+    }
+    finish(denied ? 'denied' : `allowed via ${outcome.optionId}`)
     return
   }
   if (text.includes('devin-team') || text.includes('devin-other')) {
