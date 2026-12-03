@@ -907,6 +907,10 @@ test('room-chat adapter renders distinct group members and round events in ChatR
         id: 'f2', kind: 'event', event: 'failed', botId: 'b1', name: 'Alpha', color: 'blue',
         code: 'AUTH', status: 401, text: 'Bearer sk-should-never-appear', time: 1700,
       },
+      {
+        id: 'f3', kind: 'event', event: 'failed', botId: 'b2', name: 'Beta', color: 'green',
+        code: 'LOCAL_AGENT_EXIT', text: 'Antigravity exited (1): stream reset by peer', time: 1800,
+      },
     ])
     let detailTree = harness.render(harness.React.createElement(ChatRows, {
       items: detailedItems,
@@ -917,13 +921,17 @@ test('room-chat adapter renders distinct group members and round events in ChatR
     }))
     const hasClass = (node, name) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes(name)
     const failRows = findAll(detailTree, n => hasClass(n, 'bt-fail-row'))
-    assert.equal(failRows.length, 2)
+    assert.equal(failRows.length, 3)
     assert.match(textOf(failRows[0]), /The model service refused the request \(400\)/)
     const inlineReason = findAll(failRows[0], n => n.props?.['data-provider-reason'] !== undefined)
     assert.equal(inlineReason.length, 1)
     assert.equal(textOf(inlineReason[0]), 'messages.3: invalid parameter temperature')
     assert.match(textOf(failRows[1]), /The API key was rejected \(401\)\. Check its model API key in Settings\./)
     assert.doesNotMatch(textOf(failRows[1]), /sk-should-never-appear/)
+    assert.match(textOf(failRows[2]), /The local agent closed unexpectedly\. Ask it to go on, or switch its model\./)
+    const exitReason = findAll(failRows[2], n => n.props?.['data-provider-reason'] !== undefined)
+    assert.equal(exitReason.length, 1)
+    assert.equal(textOf(exitReason[0]), 'Antigravity exited (1): stream reset by peer')
 
     const [detailsBtn] = findAll(failRows[0], n => n.type === 'button' && hasClass(n, 'bt-fail-row-toggle'))
     assert.ok(detailsBtn, 'group failure row must offer a Details toggle')
