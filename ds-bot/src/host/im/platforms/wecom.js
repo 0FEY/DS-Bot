@@ -22,11 +22,17 @@ const TEXT_LIMIT = 4000
 const LAST_REQ_ID_MAX = 1000
 // A callback req_id dies with the socket session that issued it, and the passive
 // reply window itself is short-lived. Past it, aibot_respond_msg goes nowhere —
-// the chat falls back to an active aibot_send_msg instead.
+// the chat falls back to an active aibot_send_msg instead. A send near the edge
+// would still expire in transit, so the local copy ends one margin early.
 const PASSIVE_REPLY_TTL_MS = 5 * 60_000
+const PASSIVE_REPLY_MARGIN_MS = 30_000
 // Known permanent WeCom credential/config errcodes (invalid secret/corpid/token/agentid/bot or disabled API).
 // Transient errors (-1, 45009/45011 rate limits, session conflicts, unknown codes) retry with backoff.
 const FATAL_SUBSCRIBE_ERRCODES = new Set([40001, 40013, 40014, 40056, 41002, 41004, 48002, 60111])
+// Errcodes on an aibot_send_msg receipt that mean nothing about the message
+// itself: the system is busy or the bot is being rate limited, so the core
+// retries instead of parking the reply in failed sends.
+const TRANSIENT_SEND_ERRCODES = new Set([-1, 45009, 45011])
 
 // Retried multi-chunk sends must not repeat the chunks already out: the core
 // retries the same message object, so what it already delivered is tracked here
@@ -94,6 +100,9 @@ export default {
     let fatalAuth = false
     let pingTimer
     let reqCounter = 0
+    // True only between the current socket's aibot_subscribe receipt and its
+    // replacement: the open frame alone does not mean the gateway routes sends.
+    let subscribed = false
     // A refusal is kept on the status while the adapter retries.
     let lastError
     const fail = (message) => {
@@ -107,13 +116,17 @@ export default {
     const rememberReqId = (key, reqId) => {
       if (typeof reqId !== 'string' || reqId.trim() === '') return
       lastReqId.delete(key)
-      lastReqId.set(key, { reqId, expiresAt: Date.now() + PASSIVE_REPLY_TTL_MS })
+      const at = Date.now()
+      lastReqId.set(key, { reqId, at, expiresAt: at + PASSIVE_REPLY_TTL_MS - PASSIVE_REPLY_MARGIN_MS })
       while (lastReqId.size > LAST_REQ_ID_MAX) lastReqId.delete(lastReqId.keys().next().value)
     }
     const passiveReqId = (key) => {
       const held = lastReqId.get(key)
       if (held === undefined) return undefined
-      if (held.expiresAt <= Date.now()) {
+      // A clock that ran backwards makes the entry look fresh forever: distrust
+      // it the same way as an expired one.
+      const now = Date.now()
+      if (now < held.at || held.expiresAt <= now) {
         lastReqId.delete(key)
         return undefined
       }
@@ -139,10 +152,13 @@ export default {
       }
     }
     // Outbound user traffic is the opposite: a message that cannot leave must
-    // reject, so the core retries it instead of silently losing the reply.
+    // reject, so the core retries it instead of silently losing the reply. The
+    // gateway routes nothing before the subscription lands, so an open but
+    // unsubscribed socket counts as not connected — a send then would be refused
+    // by the gateway instead of retried here.
     const transmit = (packet) => {
       if (stopped || stopping.signal.aborted) throw stoppedError()
-      if (socket?.readyState !== 1) throw new Error('WeCom socket is not connected')
+      if (socket?.readyState !== 1 || !subscribed) throw new Error('WeCom socket is not connected')
       socket.send(JSON.stringify(packet))
     }
     const request = (cmd, body, reqId) => {
@@ -152,7 +168,11 @@ export default {
       transmit({ cmd, headers: { req_id }, body })
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
-          if (pending.delete(req_id)) reject(new Error('WeCom did not answer the send'))
+          // The frame is on the wire but the receipt never came: whether the
+          // gateway delivered it is unknown, so the core drops rather than
+          // retries and risks the chat reading the answer twice — the same
+          // trade-off the REST adapters take on a written-but-unanswered send.
+          if (pending.delete(req_id)) reject(Object.assign(new Error('WeCom did not answer the send'), { unknown: true }))
         }, 15_000)
         timer.unref?.()
         pending.set(req_id, {
@@ -237,6 +257,7 @@ export default {
       pingTimer = undefined
       const previous = socket
       socket = undefined
+      subscribed = false
       // The session behind the old socket is gone: its callback req_ids no longer
       // answer, and a send waiting on it is retried rather than stalled 15s.
       lastReqId.clear()
@@ -268,13 +289,20 @@ export default {
         try { packet = JSON.parse(String(data)) } catch { return }
         if (packet.errcode !== undefined) {
           if (packet.errcode !== 0) {
-            fail(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`))
             const held = pending.get(packet.headers?.req_id)
             if (held !== undefined) {
               pending.delete(packet.headers?.req_id)
-              held.reject(Object.assign(new Error(String(packet.errmsg ?? 'WeCom refused')), { permanent: true }))
+              const refusal = new Error(String(packet.errmsg ?? 'WeCom refused'))
+              // A busy gateway or a rate limit heals on its own, so only those
+              // receipts stay retryable; anything else names a message or a
+              // configuration the gateway cannot ever accept.
+              if (!TRANSIENT_SEND_ERRCODES.has(Number(packet.errcode))) refusal.permanent = true
+              held.reject(refusal)
             }
+            // A refused send is a failed job, not a broken connection: only a
+            // subscribe refusal puts the connection itself into error.
             if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) {
+              fail(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`))
               if (FATAL_SUBSCRIBE_ERRCODES.has(Number(packet.errcode))) fatalAuth = true
               clearInterval(pingTimer)
               pingTimer = undefined
@@ -289,6 +317,7 @@ export default {
           }
           reconnectAttempt = 0
           lastError = undefined
+          if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) subscribed = true
           handlers.onStatus({ state: 'ready', account: { id: botId, name: botId } })
           return
         }
@@ -300,6 +329,8 @@ export default {
       })
       next.on('close', () => {
         if (socket === next) {
+          socket = undefined
+          subscribed = false
           clearInterval(pingTimer)
           pingTimer = undefined
           lastReqId.clear()
@@ -345,15 +376,23 @@ export default {
               button_selection: { question_key: 'choice', option_list: buttons.slice(0, 10).map(b => ({ id: b.data, text: b.label.slice(0, 30) })) },
             }
           }
+          // One callback req_id answers the whole turn: the protocol streams a
+          // reply across several frames on the same req_id, so the id is reused
+          // for every chunk rather than spent once — but only within its window,
+          // inside the socket session that issued it.
           const reqId = passiveReqId(chat.key)
           if (reqId !== undefined) {
-            // The passive answer is fire-and-forget: aibot_respond_msg has no
-            // acknowledgement of its own, so the frame is verified on the wire
-            // and that is all there is to wait for.
+            // The passive answer is fire-and-forget: aibot_respond_msg receipts
+            // echo the callback's own req_id, which several parallel chunks can
+            // share, so no receipt could ever be tied back to one send — the
+            // frame is verified on the wire and that is all there is to wait for.
             transmit({ cmd: 'aibot_respond_msg', headers: { req_id: reqId }, body })
             messageId = undefined
           } else {
-            const result = await request('aibot_send_msg', { ...body, chatid: chat.kind === 'group' ? chat.key : undefined, userid: chat.kind === 'direct' ? chat.key : undefined })
+            // aibot_send_msg takes the conversation id in `chatid` for group and
+            // direct chats alike: a direct chat is addressed by the user's id
+            // there, and the gateway refuses a frame that carries userid instead.
+            const result = await request('aibot_send_msg', { ...body, chatid: chat.key })
             messageId = String(result?.msgid ?? messageId ?? '')
           }
           count += 1
@@ -370,7 +409,13 @@ export default {
         clearInterval(pingTimer)
         pingTimer = undefined
         lastReqId.clear()
-        rejectPending(stoppedError())
+        // An interrupted send is indistinguishable from a socket close: its frame
+        // may or may not have left. The rejection stays retryable — without the
+        // stopped marker the core hands it to the replacement runner on a
+        // settings save or keeps it for Try again — and the delivered-chunk
+        // ledger means only the one unacknowledged chunk can ever repeat.
+        rejectPending(new Error('WeCom connection stopped before the send was acknowledged'))
+        subscribed = false
         const previous = socket
         socket = undefined
         try { previous?.close(1000, 'stop') } catch { /* not open */ }
