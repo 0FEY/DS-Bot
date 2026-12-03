@@ -26071,17 +26071,18 @@ function isSentAdmitted(watch2, { chat, pendingSubmissions, queue: queue2, nextS
   return false;
 }
 var sentTexts = /* @__PURE__ */ new Map();
+var MAX_SENT_DRAFTS = 256;
 var sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ""}`;
 function keepSentDraft({ chatId, sessionId, text, baseline }) {
   const key = sentKey(chatId, sessionId);
   if (text === "") sentTexts.delete(key);
-  else sentTexts.set(key, { text, baseline, admitted: false });
+  else lruSet(sentTexts, key, { text, baseline, admitted: false }, MAX_SENT_DRAFTS);
 }
 function peekSentDraft({ chatId, sessionId }) {
-  return sentTexts.get(sentKey(chatId, sessionId));
+  return lruGet(sentTexts, sentKey(chatId, sessionId));
 }
 function markSentAdmitted({ chatId, sessionId }) {
-  const entry = sentTexts.get(sentKey(chatId, sessionId));
+  const entry = lruGet(sentTexts, sentKey(chatId, sessionId));
   if (entry !== void 0) entry.admitted = true;
 }
 function takeSentDraft({ chatId, sessionId }) {
@@ -35010,8 +35011,12 @@ function userCss(appearance, safe2 = false, doc = globalThis.document) {
   mountUserStylesheet(doc, safe2 ? "" : css ?? "");
   return "";
 }
+function effectiveBackground(appearance, background, safe2 = false) {
+  if (safe2) return void 0;
+  return readAppearance({ background }).background ?? readAppearance(appearance).background;
+}
 function painted({ appearance, background, pictureUrl: pictureUrl2 = () => void 0, safe: safe2 = false }) {
-  const shown = safe2 ? void 0 : readAppearance({ background }).background ?? readAppearance(appearance).background;
+  const shown = effectiveBackground(appearance, background, safe2);
   return { shown, paint: shown === void 0 ? void 0 : backgroundPaint(shown, pictureUrl2) };
 }
 var backgroundShown = (options) => painted(options).paint !== void 0;
@@ -35042,41 +35047,129 @@ function dataUrlToBlob(url, fallbackMime = "") {
   }
 }
 var pictures = /* @__PURE__ */ new Map();
+var failedPictures = /* @__PURE__ */ new Map();
+var pinnedByOwner = /* @__PURE__ */ new Map();
+var pinCounts = /* @__PURE__ */ new Map();
+var MAX_PICTURES = 16;
+var MAX_LOADING_PICTURES = 16;
+var MAX_FAILED_PICTURES = 32;
 var RETRY_MS = 6e4;
+var revokePicture = (url) => {
+  if (typeof URL?.revokeObjectURL !== "function") return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+  }
+};
+var retirePicture = (id) => {
+  const entry = pictures.get(id);
+  if (entry === void 0) return;
+  pictures.delete(id);
+  if (entry.state === "ready") revokePicture(entry.url);
+};
+var evictPictures = () => {
+  let loading = 0;
+  let ready = 0;
+  for (const entry of pictures.values()) {
+    if (entry.state === "loading") loading += 1;
+    if (entry.state === "ready") ready += 1;
+  }
+  while (loading > MAX_LOADING_PICTURES) {
+    let victim;
+    for (const [id, entry] of pictures) {
+      if (entry.state === "loading" && !pinCounts.has(id)) {
+        victim = id;
+        break;
+      }
+    }
+    if (victim === void 0) break;
+    retirePicture(victim);
+    loading -= 1;
+  }
+  while (ready > MAX_PICTURES) {
+    let victim;
+    for (const [id, entry] of pictures) {
+      if (entry.state === "ready" && !pinCounts.has(id)) {
+        victim = id;
+        break;
+      }
+    }
+    if (victim === void 0) return;
+    retirePicture(victim);
+    ready -= 1;
+  }
+};
+function setPinnedPicture(owner, id) {
+  const next = typeof id === "string" && id !== "" ? id : void 0;
+  const previous = pinnedByOwner.get(owner);
+  if (previous === next) return;
+  if (next !== void 0) {
+    pinCounts.set(next, (pinCounts.get(next) ?? 0) + 1);
+    pinnedByOwner.set(owner, next);
+  } else {
+    pinnedByOwner.delete(owner);
+  }
+  if (previous !== void 0) {
+    const count = (pinCounts.get(previous) ?? 0) - 1;
+    if (count > 0) pinCounts.set(previous, count);
+    else pinCounts.delete(previous);
+  }
+  evictPictures();
+}
+function disposePictureCache() {
+  for (const id of pictures.keys()) retirePicture(id);
+  pinnedByOwner.clear();
+  pinCounts.clear();
+  failedPictures.clear();
+}
 function pictureUrl(id, call2, loaded) {
-  const known = pictures.get(id);
-  if (typeof known === "string") return known;
-  if (known instanceof Set) {
-    if (typeof loaded === "function") known.add(loaded);
+  const known = lruGet(pictures, id);
+  if (known?.state === "ready") return known.url;
+  if (known?.state === "loading") {
+    if (typeof loaded === "function") known.waiters.add(loaded);
     return void 0;
   }
-  if (known === void 0 || typeof known === "number" && Date.now() - known > RETRY_MS) {
-    const waiters = /* @__PURE__ */ new Set();
-    if (typeof loaded === "function") waiters.add(loaded);
-    pictures.set(id, waiters);
-    const failed = () => pictures.set(id, Date.now());
-    void call2("background-picture", { id }).then((picture) => {
-      const blob = dataUrlToBlob(picture?.image, picture?.mime);
-      if (blob === null) {
-        failed();
-        return;
-      }
-      let objectUrl;
+  const failedAt = lruGet(failedPictures, id);
+  if (failedAt !== void 0 && Date.now() - failedAt <= RETRY_MS) return void 0;
+  if (failedAt !== void 0) failedPictures.delete(id);
+  const entry = { state: "loading", waiters: /* @__PURE__ */ new Set() };
+  if (typeof loaded === "function") entry.waiters.add(loaded);
+  pictures.delete(id);
+  pictures.set(id, entry);
+  evictPictures();
+  const failed = () => {
+    if (pictures.get(id) !== entry) return;
+    pictures.delete(id);
+    lruSet(failedPictures, id, Date.now(), MAX_FAILED_PICTURES);
+  };
+  void call2("background-picture", { id }).then((picture) => {
+    if (pictures.get(id) !== entry) return;
+    const blob = dataUrlToBlob(picture?.image, picture?.mime);
+    if (blob === null) {
+      failed();
+      return;
+    }
+    let objectUrl;
+    try {
+      objectUrl = URL.createObjectURL(blob);
+    } catch {
+      failed();
+      return;
+    }
+    if (pictures.get(id) !== entry) {
+      revokePicture(objectUrl);
+      return;
+    }
+    pictures.delete(id);
+    pictures.set(id, { state: "ready", url: objectUrl });
+    evictPictures();
+    for (const notify of entry.waiters) {
       try {
-        objectUrl = URL.createObjectURL(blob);
+        notify();
       } catch {
-        failed();
-        return;
       }
-      pictures.set(id, objectUrl);
-      for (const notify of waiters) {
-        try {
-          notify();
-        } catch {
-        }
-      }
-    }, failed);
-  }
+    }
+  }, failed);
   return void 0;
 }
 var SAFE_KEY = "ds-bot.safe-appearance";
@@ -35339,15 +35432,41 @@ function highlightMessage(row, onClear) {
   const timer2 = setTimeout(clear, HIGHLIGHT_MS);
   highlights.set(row, clear);
 }
+var jumps = /* @__PURE__ */ new WeakMap();
+function cancelJumpToMountedMessage(root) {
+  jumps.get(root)?.();
+}
 function jumpToMountedMessage(root, target, currentSession, isCurrent) {
+  if (root !== null && typeof root === "object") cancelJumpToMountedMessage(root);
   const started = Date.now();
-  const find = () => {
-    if (!isCurrent() || Date.now() - started >= 2e3) return;
-    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
-    if (row) highlightMessage(row);
-    else setTimeout(find, 50);
+  let timer2 = 0;
+  let cancelled = false;
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(timer2);
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
   };
-  setTimeout(find, 0);
+  const finish = () => {
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
+  };
+  const find = () => {
+    if (cancelled) return;
+    if (!isCurrent() || Date.now() - started >= 2e3) {
+      finish();
+      return;
+    }
+    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
+    if (row) {
+      highlightMessage(row);
+      finish();
+      return;
+    }
+    if (!cancelled) timer2 = setTimeout(find, 50);
+  };
+  if (root !== null && typeof root === "object") jumps.set(root, cancel);
+  timer2 = setTimeout(find, 0);
+  return cancel;
 }
 function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
   if (row) return "found";
@@ -49582,6 +49701,12 @@ function ColorInput({ label, value, save, hint, scope, disabled = false }) {
 }
 function LookPreview({ roster, prefs, background }) {
   const [, setLoaded] = (0, import_react33.useState)(0);
+  const owner = (0, import_react33.useId)();
+  const pinnedPicture = background?.kind === "image" ? background.image : void 0;
+  (0, import_react33.useLayoutEffect)(() => {
+    setPinnedPicture(owner, pinnedPicture);
+    return () => setPinnedPicture(owner, void 0);
+  }, [owner, pinnedPicture]);
   const paint = background === void 0 ? void 0 : backgroundPaint(background, (id) => pictureUrl(id, call, () => setLoaded((count) => count + 1)));
   const bots = roster.bots ?? [];
   const main = roster.byId?.[roster.mainBotIds?.[0]] ?? bots[0];
@@ -71055,6 +71180,7 @@ function AddChooser({ actions }) {
   );
 }
 var drafts = /* @__PURE__ */ new Map();
+var MAX_PROVIDER_DRAFTS = 64;
 function initialDraft(detail, kind) {
   return {
     id: "",
@@ -71122,7 +71248,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
   }, [notice]);
   const adopt2 = (next, keepDraft2) => {
     const start = initialDraft(next, kind);
-    const remembered = drafts.get(memoryKey);
+    const remembered = lruGet(drafts, memoryKey);
     setDetail(next);
     setBase(start);
     if (keepDraft2 && remembered && remembered.base === JSON.stringify(start)) setDraftState({ ...remembered.draft, key: "" });
@@ -71155,7 +71281,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models);
       if (detail) {
         const { key: _key, ...kept } = next;
-        drafts.set(memoryKey, { base: JSON.stringify(base), draft: kept });
+        lruSet(drafts, memoryKey, { base: JSON.stringify(base), draft: kept }, MAX_PROVIDER_DRAFTS);
       }
       return next;
     });
@@ -80967,6 +81093,7 @@ function proposalCards({ proposals = [], settled = [], failures = {} }) {
 // src/client/learning-card.js
 var import_react95 = require("react");
 var failedAnswers = /* @__PURE__ */ new Map();
+var MAX_FAILED_ANSWERS = 128;
 function PendingLearning({ sessionId, useRoster, actions }) {
   const roster = useRoster((value) => value);
   const bot = roster.byId?.[sessionId];
@@ -80992,7 +81119,7 @@ function PendingLearning({ sessionId, useRoster, actions }) {
   }, [open]);
   if (proposals.length === 0) return null;
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) });
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS);
     else failedAnswers.delete(proposal.id);
   };
   const onResolved = (id) => {
@@ -81021,7 +81148,7 @@ function PendingLearningPanel({ proposals, actions, onFailure, onResolved, close
     proposals.map((proposal) => (0, import_react95.createElement)(ProposalCard, {
       key: proposal.id,
       proposal,
-      initialError: failedAnswers.get(proposal.id)?.error,
+      initialError: lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions
@@ -81182,7 +81309,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
   });
   if (cards.length === 0) return null;
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) });
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS);
     else failedAnswers.delete(proposal.id);
     setFailed((current2) => answerFailure(current2, proposal, failure));
   };
@@ -81195,7 +81322,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
     { className: "bt-q-inline", key: proposal.id },
     (0, import_react95.createElement)(ProposalCard, {
       proposal,
-      initialError: failed[proposal.id]?.error ?? failedAnswers.get(proposal.id)?.error,
+      initialError: failed[proposal.id]?.error ?? lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions
@@ -87122,6 +87249,7 @@ ${rules.join("\n")}` : rules.join("\n");
     let key = "";
     let releaseTokens = null;
     let activeTheme = null;
+    const pictureOwner = {};
     let ownBackground = false;
     const skin = writeSkinSurfaceVars(document, () => activeTheme === null || ownBackground ? {} : readSkinSurfaceVars(document, activeTheme));
     let skinRaf = 0;
@@ -87161,6 +87289,8 @@ ${rules.join("\n")}` : rules.join("\n");
       const open = shownSessionId();
       const chat = open === void 0 ? void 0 : snapshot.byId?.[open] ?? snapshot.roomsById?.[open];
       const safe2 = safeAppearance();
+      const shownBackground = effectiveBackground(prefs.appearance, chat?.background, safe2);
+      setPinnedPicture(pictureOwner, shownBackground?.kind === "image" ? shownBackground.image : void 0);
       const lookCss = [
         appearanceCss({ appearance: prefs.appearance, theme: themes[id], background: chat?.background, pictureUrl: (picture) => pictureUrl(picture, call, render), safe: safe2, user: false }),
         dshAppearanceCss({ appearance: prefs.appearance, fonts: false })
@@ -87209,6 +87339,8 @@ ${rules.join("\n")}` : rules.join("\n");
       offShown();
       offSafe();
       stopSafe();
+      setPinnedPicture(pictureOwner, void 0);
+      disposePictureCache();
       look.remove();
       userSheet.remove();
       offTheme();
@@ -87256,23 +87388,40 @@ ${rules.join("\n")}` : rules.join("\n");
       openReview = void 0;
     }, "ds-bot: change review opener");
   });
+  let cancelMessageJump = null;
+  ctx.effect(() => () => {
+    cancelMessageJump?.();
+    cancelMessageJump = null;
+  }, "ds-bot: message jump");
+  let changesReviewTimer = 0;
+  const cancelChangesReview = () => {
+    if (changesReviewTimer !== 0) clearInterval(changesReviewTimer);
+    changesReviewTimer = 0;
+  };
+  ctx.effect(() => cancelChangesReview, "ds-bot: changes review");
   const openChangesReview = (changes, tries = 60) => {
+    cancelChangesReview();
     actions.openSession(changes.sessionId);
     let left = tries;
+    const finish = (timer3) => {
+      if (changesReviewTimer === timer3) changesReviewTimer = 0;
+      clearInterval(timer3);
+    };
     const timer2 = setInterval(() => {
       if (mainView() === changes.sessionId) {
         try {
           openReview(changes);
-          clearInterval(timer2);
+          finish(timer2);
           return;
         } catch {
         }
       }
       if ((left -= 1) <= 0) {
-        clearInterval(timer2);
+        finish(timer2);
         actions.notice(t("This window cannot open the change review"));
       }
     }, 100);
+    changesReviewTimer = timer2;
   };
   const after = (promise) => promise.then(async (value) => {
     await pull().catch(() => {
@@ -87401,12 +87550,15 @@ ${rules.join("\n")}` : rules.join("\n");
       show2(target);
       const jump = messageJumpTarget(id, message);
       const seq = nav.actions.navSeq();
-      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq());
+      cancelMessageJump?.();
+      cancelMessageJump = jump && target === id ? jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq()) : null;
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
     openAgentSession: (sessionId) => {
       nav.bumpNavSeq();
+      cancelMessageJump?.();
+      cancelMessageJump = null;
       const fromInbox = ui.getSnapshot().inbox === true;
       ui.set((state) => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: "details", renaming: false, tab: null, task: null, taskDeck: null }));
       setPlain(true);
@@ -87670,7 +87822,14 @@ ${rules.join("\n")}` : rules.join("\n");
   ctx.inject(["sidebarRight"], (scope) => {
     scope.effect(() => {
       let open = rightColumnOpen(document);
-      const switchWindow = createSwitchWindow((done) => setTimeout(done, 400));
+      let switchTimer = 0;
+      const switchWindow = createSwitchWindow((done) => {
+        clearTimeout(switchTimer);
+        switchTimer = setTimeout(() => {
+          switchTimer = 0;
+          done();
+        }, 400);
+      });
       const collapseColumn = () => {
         try {
           if (callServiceMethod(scope, "sidebarRight", "isExpanded")) callServiceMethod(scope, "sidebarRight", "toggleExpanded");
@@ -87716,6 +87875,7 @@ ${rules.join("\n")}` : rules.join("\n");
         drawer = next;
       });
       return () => {
+        clearTimeout(switchTimer);
         observer2.disconnect();
         releaseDirectMounted();
         mountedFiber.dispose();
