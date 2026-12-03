@@ -453,6 +453,29 @@ test('a composer engine choice saves now but hands off only after the running tu
   assert.equal((await env.call('chat-model-choices', { sessionId: fresh })).value.pendingRef, null)
 })
 
+test('a running local turn keeps its approval tool after a composer switch', async (t) => {
+  const saved = team()
+  Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })
+  const env = await start(t, { saved })
+  const agent = env.agentOf('b')
+  const names = new Set()
+  agent.ctx = { tools: { register({ name }) {
+    names.add(name)
+    return () => names.delete(name)
+  } } }
+  env.lastRoute.set('b', { provider: 'local-acp-fake', model: 'default' })
+  agent.status = 'running'
+  env.rt.liveOf('b').turn = 1
+  await env.rt.resolveAgent('b')
+  assert.ok(names.has('approve_agent_action'))
+
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: DS, confirm: true })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  await env.rt.resolveAgent('b')
+  assert.ok(names.has('approve_agent_action'))
+  assert.equal(env.created.length, 0)
+})
+
 test('a composer model choice rolls an idle chat, even within the same engine', async (t) => {
   const env = await start(t)
   const choices = (await env.call('chat-model-choices', { sessionId: 'b' })).value
