@@ -80,7 +80,7 @@ function hostSchedule() {
       const id = `schedule-${next++}`
       const [selector] = Object.keys(timing).filter(key => key !== 'kind')
       tasks.set(id, { record: { id, kind: timing.kind, title, prompt, scheduledAt: timing.at ?? '2030-01-01T01:00:00.000Z' }, timing: timing[selector], target, status: 'active', updatedAt: stamp() })
-      return { id }
+      return { ...tasks.get(id).record, ...(timing.kind === 'rrule' ? { rrule: timing.rrule } : {}), target, status: 'active' }
     },
     async catalog() {
       return [...tasks.values()].map(task => ({ ...task.record, target: task.target, status: task.status, ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }) }))
@@ -203,6 +203,72 @@ test('a group chat task lives on the group Session and lists under the group', a
   assert.equal([...schedule.tasks.values()][0].sessionId, 'g1')
   assert.deepEqual(made.value.tasks.map(task => [task.title, task.roomId, task.botId]), [['Standup', 'g1', undefined]])
   assert.match((await call('schedule-create', { target: 'nobody', title: 'x', prompt: 'y', when: { kind: 'every', minutes: 5 } })).error.message, /No such Bot or group chat/)
+})
+
+test('group_schedule_create only posts to the group bound to the calling member session', async (t) => {
+  const schedule = hostSchedule()
+  const launch = { ...TEAM.rooms.g1, sessionId: 'launch-current', sessions: { w1: 'launch-writer' } }
+  const other = { ...TEAM.rooms.g1, id: 'g2', name: 'Another group', sessions: { w1: 'other-writer' } }
+  const { ctx, home, rt, call } = setup({ schedule }, { ...TEAM, rooms: { g1: launch, g2: other } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const name = 'group_schedule_create'
+  const tool = rt.teamTools.find(def => def.name === name)
+  assert.ok(tool, 'a group member needs a tool that can schedule delivery to its current group')
+  const rrule = 'DTSTART;TZID=Asia/Shanghai:20300101T090000\nRRULE:FREQ=DAILY'
+  const args = { title: 'Standup', prompt: 'Share this group’s todos', rrule }
+  const exec = (id, extras) => ({ agent: { id, ...extras } })
+
+  assert.equal(rt.hiddenTeamToolsFor('launch-writer').has(name), false)
+  assert.deepEqual(await tool.execute(args, exec('launch-writer')), {
+    groupName: 'Launch',
+    id: 'schedule-1',
+    scheduledAt: '2030-01-01T01:00:00.000Z',
+    scheduledAtLocal: '2030-01-01T09:00:00+08:00',
+  })
+  const created = schedule.tasks.get('schedule-1')
+  assert.deepEqual(created.target, { kind: 'session', sessionId: 'launch-current' })
+  assert.equal(created.timing, rrule)
+  assert.equal(created.record.prompt, args.prompt)
+  assert.deepEqual((await call('schedules', {})).value.tasks.map(task => [task.id, task.roomId]), [['schedule-1', 'g1']])
+
+  rt.taskOwners.set('task-writer', { botId: 'w1', roomId: 'g1', preservePrefix: true })
+  rt.groupOwners.set('task-writer', { botId: 'w1', roomId: 'g1' })
+  rt.groupOwners.set('missing-bot', { botId: 'missing', roomId: 'g1' })
+  rt.roomOf('g1').members.push('missing')
+  rt.groupOwners.set('missing-room', { botId: 'w1', roomId: 'gone' })
+  rt.pastOwners.set('old-part', { botId: 'w1', roomId: 'g1' })
+  for (const id of ['w2', 'plain', 'launch-current', 'task-writer', 'missing-bot', 'missing-room', 'old-part']) {
+    if (rt.isBotSession(id)) assert.equal(rt.hiddenTeamToolsFor(id).has(name), true, id)
+    await assert.rejects(tool.execute(args, exec(id)), /current group/i, id)
+  }
+  for (const extras of [{ session: { header: { delegationDepth: 1 } } }, { options: { subagentDepth: 1 } }]) {
+    await assert.rejects(tool.execute(args, exec('launch-writer', extras)), /current group/i)
+  }
+  for (const [field, value] of [['target', 'g2'], ['groupId', 'g2'], ['roomId', 'g2'], ['sessionId', 'other-writer']]) {
+    await assert.rejects(tool.execute({ ...args, [field]: value }, exec('launch-writer')), new RegExp(field))
+  }
+  await assert.rejects(tool.execute({ ...args, title: ' ' }, exec('launch-writer')), /name/)
+
+  rt.roomOf('g1').members = ['m1']
+  assert.equal(rt.hiddenTeamToolsFor('launch-writer').has(name), true)
+  await assert.rejects(tool.execute(args, exec('launch-writer')), /current group/i)
+  assert.equal(schedule.tasks.size, 1)
+})
+
+test('group_schedule_create requires the host-wide scheduling service', async (t) => {
+  const legacy = scheduleService()
+  const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
+  for (const services of [{}, { schedule: legacy }]) {
+    const { ctx, home, rt } = setup(services, team)
+    t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+    const tool = rt.teamTools.find(def => def.name === 'group_schedule_create')
+    assert.ok(tool)
+    await assert.rejects(tool.execute({
+      title: 'Standup', prompt: 'Share todos', rrule: 'DTSTART:20300101T090000Z\nRRULE:FREQ=DAILY',
+    }, { agent: { id: 'launch-writer' } }), /Automation tasks/)
+  }
+  assert.equal(legacy.tasks.size, 0)
 })
 
 test('a due reminder reaches a group as its prompts', () => {

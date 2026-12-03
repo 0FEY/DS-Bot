@@ -74,6 +74,7 @@ const DEFAULT_CORE_TOOLS = [
   'ask_user',
   'read_own_chat',
   'group_goal',
+  'group_schedule_create',
   'schedule_create',
   'schedule_list',
 ]

@@ -399,6 +399,8 @@ test('a Bot schedules only into its own chat', async (t) => {
     assert.match(guard('schedule_edit', 'room-writer', { id: 's1', action: 'update', target }), /this_session/)
     assert.equal(guard('schedule_create', 'plain', { target }), undefined)
   }
+  assert.match(guard('schedule_create', 'room-writer', { target: 'new' }), /group_schedule_create/)
+  assert.doesNotMatch(guard('schedule_create', 'writer', { target: 'new' }), /group_schedule_create/)
   assert.equal(guard('schedule_create', 'writer', { target: 'this_session' }), undefined)
   assert.equal(guard('schedule_edit', 'writer', { id: 's1', action: 'delete' }), undefined)
 })
