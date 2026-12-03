@@ -1765,6 +1765,10 @@ export function install(rt) {
       const owner = ownerWork.botId
       const targetWork = wait.targetWorkId ? db.getWork(wait.targetWorkId) : undefined
       if (targetWork === undefined || TERMINAL_STATUSES.has(targetWork.status)) continue
+      if (wait.kind === 'call' && typeof wait.targetId === 'string' && wait.targetId !== '') {
+        const callRow = db.getCall?.(wait.targetId)
+        if (callRow !== undefined && TERMINAL_STATUSES.has(callRow.status)) continue
+      }
       const since = wait.createdAt ?? targetWork.createdAt
       const entry = view[owner] ??= { bots: [], rooms: [], for: [], waits: [] }
       if (targetWork.roomId) {
@@ -1923,7 +1927,14 @@ export function install(rt) {
         }
         const openWaits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
         const askWaits = openWaits.filter(w => w.kind === 'ask')
-        const callWaits = openWaits.filter(w => w.kind === 'call')
+        const callWaits = openWaits.filter((w) => {
+          if (w.kind !== 'call') return false
+          if (typeof w.targetId === 'string' && w.targetId !== '') {
+            const callRow = db.getCall?.(w.targetId)
+            if (callRow !== undefined && TERMINAL_STATUSES.has(callRow.status)) return false
+          }
+          return true
+        })
         if (askWaits.length > 0) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
