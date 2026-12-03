@@ -976,6 +976,114 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(adopted2.woken, false)
     assert.equal(adopted2.reconciled?.action, 'stale_snapshot')
     assert.equal(workerAgent.followups.length, 1, 'superseded parked delivery must never be sent')
+
+    // Third scenario (R3 P1 #2): part switch rebinds work to a new session while adoptActiveDelivery awaits hydration.
+    const delegated3 = env.rt.createCall({
+      workId: 'w-adopt-rebound',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Adopt rebound',
+      initialMessage: { text: 'Old part prompt', payload: { role: 'request', text: 'Old part prompt' } },
+    })
+    const claimed3 = env.rt.coordDb.claimReady({ workId: delegated3.childWork.workId })
+    env.rt.coordDb.beginDeliveryAttempt({
+      workId: delegated3.childWork.workId,
+      claimToken: claimed3.claimToken,
+      throughSeq: claimed3.claimedInboxSeq,
+      idempotencyKey: 'dk-adopt-old-part',
+      sessionId: 'sess-worker',
+    })
+    workerAgent.inbox.nextTurn.push({
+      id: 'parked-old-part',
+      content: [{ type: 'text', text: 'Old part prompt' }],
+      source: { kind: 'bot', idempotencyKey: 'dk-adopt-old-part', coordWorkId: delegated3.childWork.workId },
+    })
+    const workSnap3 = env.rt.coordDb.getWork(delegated3.childWork.workId)
+    const capGate3 = Promise.withResolvers()
+    env.rt.ensureCapabilities = async (sid) => {
+      if (sid === 'sess-worker') await capGate3.promise
+      return origEnsure?.(sid)
+    }
+    const adoptPromise3 = env.rt.adoptActiveDelivery(workSnap3, 'sess-worker', { status: 'queued' })
+    await Promise.resolve()
+    // Rebind work to the new part session while hydration of the old session is in flight.
+    env.rt.coordDb.rebindSession(delegated3.childWork.workId, 'sess-worker-part2')
+    capGate3.resolve()
+    const adopted3 = await adoptPromise3
+    assert.equal(adopted3.adopted, false)
+    assert.equal(adopted3.woken, false)
+    assert.equal(adopted3.reconciled?.action, 'stale_snapshot')
+    assert.equal(workerAgent.followups.length, 1, 'old session must never be woken after session rebind')
+  })
+
+  it('review R3 P1 #1: page-only fallback passes AbortSignal and refuses to requeue when 20-page history is truncated', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    // Remove snapshotEvents so queryDeliveryStatus must use sessionController.page fallback (cold session / rc.5).
+    workerAgent.session = { id: 'sess-worker' }
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('page-only-fallback', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-page-abort',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Page fallback aborted',
+      initialMessage: { text: 'Page fallback aborted', payload: { role: 'request', text: 'Page fallback aborted' } },
+    })
+    await env.rt.kickScheduler({ workId: delegated.childWork.workId })
+    const key1 = env.rt.coordDb.getWork(delegated.childWork.workId).activeDeliveryKey
+    assert.ok(key1)
+
+    // Case 1: strict DSH rc.5 page() requiring an AbortSignal returns aborted / consumed: false.
+    let signalCount = 0
+    env.ctx.sessionController.page = async (_req, signal) => {
+      assert.ok(signal instanceof AbortSignal, 'page() must receive a real AbortSignal')
+      signalCount += 1
+      const msg = { id: 'm-page-1', source: { kind: 'bot', idempotencyKey: key1 } }
+      return {
+        records: [
+          { event: { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [msg] } } },
+          { event: { seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'cancelled' } } },
+        ],
+        hasMore: false,
+      }
+    }
+    const res1 = await env.rt.recoverStrandedRunningWorkAsync(delegated.childWork.workId, { reason: 'test_page_abort' })
+    assert.equal(signalCount, 1)
+    assert.equal(res1.requeued, true)
+
+    // Case 2: re-dispatch, then simulate >20 pages of newer events where delivery is older than page 20.
+    await env.rt.kickScheduler({ workId: delegated.childWork.workId })
+    const key2 = env.rt.coordDb.getWork(delegated.childWork.workId).activeDeliveryKey
+    assert.ok(key2 && key2 !== key1)
+    let pageCalls = 0
+    env.ctx.sessionController.page = async ({ beforeSeq }, signal) => {
+      assert.ok(signal instanceof AbortSignal, 'page() must receive a real AbortSignal')
+      pageCalls += 1
+      const top = beforeSeq !== undefined ? beforeSeq - 1 : 5000
+      return {
+        records: [{ event: { seq: top, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: `older-${top}` }] } } } }],
+        hasMore: true,
+      }
+    }
+    const res2 = await env.rt.recoverStrandedRunningWorkAsync(delegated.childWork.workId, { reason: 'test_page_truncated' })
+    assert.equal(pageCalls, 20)
+    assert.equal(res2.requeued, false)
+    assert.equal(res2.reason, 'delivery_history_truncated')
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'running')
+    assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), true)
   })
 
   it('review P1 #4 & P2: cross-session answer_work preserves parent failure notice, and transient EIO reports queued retry instead of throwing', async () => {

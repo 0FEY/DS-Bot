@@ -906,23 +906,33 @@ export function install(rt) {
     if (typeof ctx.sessionController?.page === 'function') {
       const pages = []
       let beforeSeq
+      let truncated = false
+      const effectiveSignal = signal ?? new AbortController().signal
       try {
         for (let i = 0; i < 20; i += 1) {
           const page = await ctx.sessionController.page({
             address: { kind: 'session', sessionId },
             ...(beforeSeq !== undefined ? { beforeSeq } : {}),
             maxMessages: 200,
-          }, signal)
+          }, effectiveSignal)
           const events = (page.records ?? []).map(r => r.event).filter(Boolean)
           if (events.length > 0) pages.push(events)
           if (!page.hasMore || events.length === 0) break
+          if (i === 19 || events[0].seq === undefined || events[0].seq === beforeSeq) {
+            truncated = true
+            break
+          }
           beforeSeq = events[0].seq
         }
       } catch (error) {
         if (isNotFoundSessionError(error)) return handleNotFoundSessionError(sessionId, error)
         throw error
       }
-      return inspectDeliveryStatusFromEvents(pages.reverse().flat(), query, { liveStatus: effectiveLiveStatus })
+      const inspected = inspectDeliveryStatusFromEvents(pages.reverse().flat(), query, {
+        liveStatus: effectiveLiveStatus,
+        ...(liveAgent?.inbox !== undefined ? { liveInbox: liveAgent.inbox } : {}),
+      })
+      return truncated ? { ...inspected, truncated: true } : inspected
     }
     return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
   }
@@ -1890,9 +1900,14 @@ export function install(rt) {
       if (anyCandidateSessionActive(currentSids)) {
         return { requeued: false, reason: 'session_active' }
       }
-      const deadAndUnconsumed = status?.status === 'not_found'
+      const deadAndUnconsumed = (status?.status === 'not_found' && status?.truncated !== true)
         || ((status?.status === 'aborted' || status?.status === 'failed') && status?.consumed === false)
-      if (!deadAndUnconsumed) return { requeued: false, reason: `delivery_${status?.status ?? 'unknown'}` }
+      if (!deadAndUnconsumed) {
+        const reasonTag = status?.truncated === true && status?.status === 'not_found'
+          ? 'delivery_history_truncated'
+          : `delivery_${status?.status ?? 'unknown'}`
+        return { requeued: false, reason: reasonTag }
+      }
 
       const rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
       if (rec?.requeued === true) {
@@ -3136,10 +3151,22 @@ export function install(rt) {
     const key = work.activeDeliveryKey
     const snapshotStillMatches = () => {
       const current = coordDb.getWork(work.workId)
-      return current !== undefined
-        && current.status === 'running'
-        && current.claimToken === work.claimToken
-        && current.activeDeliveryKey === key
+      if (current === undefined
+        || current.status !== 'running'
+        || current.claimToken !== work.claimToken
+        || current.activeDeliveryKey !== key) {
+        return false
+      }
+      if (typeof current.sessionId === 'string' && current.sessionId !== '' && current.sessionId !== sessionId) {
+        return false
+      }
+      if (!current.sessionId && current.logicalAddress) {
+        const resolvedSid = rt.resolveLogicalSession?.(current.logicalAddress)
+        if (typeof resolvedSid === 'string' && resolvedSid !== '' && resolvedSid !== sessionId) {
+          return false
+        }
+      }
+      return true
     }
 
     const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
