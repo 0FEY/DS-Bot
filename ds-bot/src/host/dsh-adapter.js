@@ -2451,6 +2451,7 @@ export function install(rt) {
             logicalAddress: dbWork.logicalAddress,
             forceSettle: true,
             forceSettleStatus: dbWork.status,
+            forceSettlePauseCount: Number.isInteger(dbWork.meta?.pauseCount) ? dbWork.meta.pauseCount : 0,
             ...(matchesRequeuedClaim && requeuedClaim !== undefined
               ? { requeuedClaimSnapshot: { claimToken: requeuedClaim.claimToken, deliveryKey: requeuedClaim.deliveryKey } }
               : {}),
@@ -2723,17 +2724,17 @@ export function install(rt) {
             if (active.forceSettle) {
               const latest = rt.coordDb.getWork(active.workId)
               if (!latest || ['done', 'failed', 'stopped', 'paused', 'needs_verification'].includes(latest.status)) return
+              const latestPauseCount = Number.isInteger(latest.meta?.pauseCount) ? latest.meta.pauseCount : 0
+              if (latest.status !== active.forceSettleStatus
+                || latest.claimToken !== active.claimToken
+                || latest.activeDeliveryKey !== active.deliveryKey
+                || latestPauseCount !== active.forceSettlePauseCount) {
+                return
+              }
               if (active.requeuedClaimSnapshot !== undefined) {
                 const liveRequeued = latest.meta?.requeuedClaim
-                if (latest.status !== 'queued'
-                  || liveRequeued?.claimToken !== active.requeuedClaimSnapshot.claimToken
+                if (liveRequeued?.claimToken !== active.requeuedClaimSnapshot.claimToken
                   || liveRequeued?.deliveryKey !== active.requeuedClaimSnapshot.deliveryKey) {
-                  return
-                }
-              } else if (active.forceSettleStatus === 'running') {
-                if (latest.status !== 'running'
-                  || latest.claimToken !== active.claimToken
-                  || latest.activeDeliveryKey !== active.deliveryKey) {
                   return
                 }
               }

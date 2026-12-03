@@ -3137,8 +3137,10 @@ export function openCoordinationDb({
         WHERE work_id = ?
       `)
       for (const target of targets) {
-        const nextMetaJson = withoutRequeuedClaimMeta(target.meta_json)
-        updateStmt.run(status, toSql(reason), toJson(detail), nextMetaJson, ts, target.work_id)
+        const meta = fromJson(target.meta_json) ?? {}
+        const nextMeta = { ...meta, pauseCount: (Number.isInteger(meta.pauseCount) ? meta.pauseCount : 0) + 1 }
+        delete nextMeta.requeuedClaim
+        updateStmt.run(status, toSql(reason), toJson(detail), toJson(nextMeta), ts, target.work_id)
         stmt.deleteReady.run(target.work_id)
         pausedWorkIds.push(target.work_id)
       }

@@ -3115,6 +3115,55 @@ describe('PR #2951 concurrency review regressions', () => {
       attachHold.resolve()
       hostLong.rt.attachLong = origAttachLong
     }
+
+    // Deferred coordWorkId-only delivery (no coordClaimToken/coordDeliveryKey, no requeuedClaim)
+    // uploading a long answer: if paused+resumed (and optionally re-claimed) while attachLong is
+    // in flight, finalizeDone must NEVER settle the resumed/re-claimed work as done.
+    const hostDeferred = await bootTurnsRetryHost('deferred-only-workid-long-attach')
+    const workDeferred = hostDeferred.rt.coordDb.createWork({
+      workId: 'w-deferred-long-attach',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    hostDeferred.rt.coordDb.receiveMessage({ workId: workDeferred.workId, kind: 'request', bodyPreview: 'deferred task', wake: true })
+    const defAttachHold = Promise.withResolvers()
+    let defAttachStarted = false
+    const origDefAttach = hostDeferred.rt.attachLong
+    hostDeferred.rt.attachLong = async (text) => {
+      defAttachStarted = true
+      await defAttachHold.promise
+      return { text: text.slice(0, 100), files: [], length: text.length }
+    }
+    try {
+      hostDeferred.run(sessionId, 12, {
+        content: [{ type: 'text', text: 'deferred handback' }],
+        source: { kind: SOURCE_KIND, form: 'relay', role: 'request', exchangeId: 'ex-def-1', coordWorkId: workDeferred.workId },
+      })
+      hostDeferred.emit(sessionId, 'assistant/message', {
+        message: { content: [{ type: 'text', text: 'D'.repeat(20_500) }] },
+      })
+      hostDeferred.emit(sessionId, 'turn/end', { turn: 12, reason: { kind: 'completed' } })
+      await waitUntil(() => defAttachStarted, 2_000)
+
+      // Pause, resume, and re-claim while attachLong is in flight.
+      hostDeferred.rt.coordDb.pauseWork(workDeferred.workId, { reason: 'manual_pause' })
+      hostDeferred.rt.coordDb.resumeWork(workDeferred.workId, { resumeChain: false })
+      const reClaim = hostDeferred.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: workDeferred.workId })
+      assert.ok(reClaim?.claimToken)
+      defAttachHold.resolve()
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      const afterDef = hostDeferred.rt.coordDb.getWork(workDeferred.workId)
+      assert.equal(afterDef.status, 'running', 'stale coordWorkId-only finalizeDone must never settle a re-claimed work as done')
+      assert.equal(afterDef.claimToken, reClaim.claimToken)
+    } finally {
+      defAttachHold.resolve()
+      hostDeferred.rt.attachLong = origDefAttach
+    }
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
