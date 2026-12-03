@@ -2,8 +2,6 @@ import { createElement as h, memo, useCallback, useEffect, useLayoutEffect, useM
 import { createPortal } from 'react-dom'
 import { chatOfSession } from '../../../ds-bot/src/client/draft-keep.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CopyIcon, PencilIcon, QuoteIcon } from '../../../ds-bot/src/client/icons.js'
-import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { TextSelectionAction } from '../../../ds-bot/src/client/text-annotation.js'
 import { writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
@@ -80,79 +78,17 @@ async function copySelectedText(text) {
   }
 }
 
-const SelectionContextMenu = memo(function SelectionContextMenu({
-  menu,
-  canQuote,
-  canAnnotate,
-  onCopy,
-  onQuote,
-  onAnnotate,
-  onClose,
-}) {
-  const ref = useRef(null)
-  const [place, setPlace] = useState({ left: menu.x, top: menu.y })
-  useEscape(onClose, true, { priority: ESCAPE_PRIORITY.MENU })
-
-  useLayoutEffect(() => {
-    const box = ref.current?.getBoundingClientRect?.()
-    if (!box || typeof window === 'undefined') return
-    const pad = 8
-    const vw = window.innerWidth || 1280
-    const vh = window.innerHeight || 800
-    setPlace({
-      left: Math.max(pad, Math.min(menu.x, vw - box.width - pad)),
-      top: Math.max(pad, Math.min(menu.y, vh - box.height - pad)),
-    })
-  }, [menu.x, menu.y])
-
-  const shortcut = isMacPlatform() ? '⌘C' : 'Ctrl+C'
-  return createPortal(
-    h('div', {
-      ref,
-      className: 'bt-menu dsb-selection-menu',
-      role: 'menu',
-      'aria-label': t('Copy'),
-      style: place,
-      onPointerDown: event => event.stopPropagation(),
-      onContextMenu: event => event.preventDefault(),
-    },
-    h('button', {
-      type: 'button',
-      role: 'menuitem',
-      onPointerDown: event => event.preventDefault(),
-      onClick: () => { void onCopy() },
-    }, h(CopyIcon), h('span', { className: 'bt-menu-label' }, t('Copy')), h('span', { className: 'dsb-menu-key', 'aria-hidden': true }, shortcut)),
-    canQuote ? h('button', {
-      type: 'button',
-      role: 'menuitem',
-      onPointerDown: event => event.preventDefault(),
-      onClick: onQuote,
-    }, h(QuoteIcon), h('span', { className: 'bt-menu-label' }, t('Quote'))) : null,
-    canAnnotate ? h('button', {
-      type: 'button',
-      role: 'menuitem',
-      onPointerDown: event => event.preventDefault(),
-      onClick: onAnnotate,
-    }, h(PencilIcon), h('span', { className: 'bt-menu-label' }, t('Annotate'))) : null),
-    document.body,
-  )
-})
-
 export const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, containerRef, insertQuoteRef, canQuote = true, actions, useRoster }) {
   const [selection, setSelection] = useState(null)
   const [box, setBox] = useState(null)
-  const [ctxMenu, setCtxMenu] = useState(null)
   const hostRef = useRef(null)
   const seqRef = useRef(0)
-  const isTeam = useRoster(state => state.byId[sessionId] !== undefined || state.roomsById[sessionId] !== undefined)
-
   const interactingRef = useRef(false)
 
   const dismiss = useCallback(() => {
     interactingRef.current = false
     setSelection(null)
     setBox(null)
-    setCtxMenu(null)
   }, [])
 
   const clearSelection = useCallback(() => {
@@ -162,8 +98,8 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
   const readText = useCallback(() => {
     const raw = window.getSelection?.()?.toString?.() ?? ''
     if (raw.trim() !== '') return raw.trim()
-    return selection?.text ?? ctxMenu?.text ?? null
-  }, [selection, ctxMenu])
+    return selection?.text ?? null
+  }, [selection])
 
   const inputActions = useMemo(() => {
     const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
@@ -184,7 +120,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     return { left, top }
   }, [])
 
-  const hasSelection = selection !== null || ctxMenu !== null
+  const hasSelection = selection !== null
 
   useEffect(() => {
     interactingRef.current = false
@@ -223,32 +159,21 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
         dismiss()
         return
       }
-      setCtxMenu(null)
       setSelection((prev) => {
-        if (prev && !prev.initialEditing && prev.text === found.text && prev.quotable === found.quotable && Math.abs(prev.rect.top - found.rect.top) < 2 && Math.abs(prev.rect.left - found.rect.left) < 2) {
+        if (prev && prev.text === found.text && prev.quotable === found.quotable && Math.abs(prev.rect.top - found.rect.top) < 2 && Math.abs(prev.rect.left - found.rect.left) < 2) {
           return prev
         }
         seqRef.current += 1
-        return { key: seqRef.current, text: found.text, rect: found.rect, quotable: found.quotable, initialEditing: false }
+        return { key: seqRef.current, text: found.text, rect: found.rect, quotable: found.quotable }
       })
     }
+    // Never preventDefault on contextmenu so the OS/browser native right-click menu
+    // opens with full system actions (Look Up, Copy, Speech, Services, etc.). Hide
+    // the floating pill bar so it does not overlap the native menu.
     const onContextMenu = (event) => {
-      const container = containerRef.current
-      if (!container || !event.target || !container.contains(event.target)) return
-      if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return
-      const found = readContainerSelection()
-      if (!found) return
-      event.preventDefault()
-      interactingRef.current = false
-      setSelection(null)
-      setBox(null)
-      setCtxMenu({
-        x: event.clientX,
-        y: event.clientY,
-        text: found.text,
-        rect: found.rect,
-        quotable: found.quotable,
-      })
+      if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
+      setSelection(prev => (prev ? null : prev))
+      setBox(prev => (prev ? null : prev))
     }
     document.addEventListener('mouseup', capture)
     document.addEventListener('keyup', capture)
@@ -266,19 +191,16 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
       return undefined
     }
     const isInHost = (node) => Boolean(hostRef.current && node && hostRef.current.contains(node))
-    const isInMenu = (node) => Boolean(node instanceof Element && node.closest('.dsb-selection-menu'))
     const onPointerDown = (event) => {
       if (isInHost(event.target)) {
         interactingRef.current = true
         return
       }
-      if (isInMenu(event.target)) return
-      // Keep selection intact on right-click so `contextmenu` can read it.
+      // Keep selection intact on right-click so the native OS context menu receives it.
       if (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform())) return
       interactingRef.current = false
       setSelection(prev => (prev ? null : prev))
       setBox(prev => (prev ? null : prev))
-      setCtxMenu(prev => (prev ? null : prev))
     }
     const onFocusIn = (event) => {
       if (isInHost(event.target)) interactingRef.current = true
@@ -313,36 +235,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     return () => window.removeEventListener('resize', reposition)
   }, [selection, place])
 
-  if (typeof document === 'undefined' || !document.body) return null
-  if (ctxMenu) {
-    const allowQuoteHere = Boolean(canQuote && ctxMenu.quotable)
-    const allowAnnotateHere = Boolean(allowQuoteHere && isTeam)
-    return h(SelectionContextMenu, {
-      menu: ctxMenu,
-      canQuote: allowQuoteHere,
-      canAnnotate: allowAnnotateHere,
-      onCopy: async () => {
-        await copySelectedText(ctxMenu.text)
-        dismiss()
-      },
-      onQuote: () => {
-        if (inputActions.insertQuote(ctxMenu.text)) {
-          clearSelection()
-          dismiss()
-        }
-      },
-      onAnnotate: () => {
-        const nextRect = ctxMenu.rect
-        const nextText = ctxMenu.text
-        interactingRef.current = true
-        setCtxMenu(null)
-        seqRef.current += 1
-        setSelection({ key: seqRef.current, text: nextText, rect: nextRect, quotable: true, initialEditing: true })
-      },
-      onClose: () => setCtxMenu(null),
-    })
-  }
-  if (!selection) return null
+  if (!selection || typeof document === 'undefined' || !document.body) return null
   const style = box ? { left: `${box.left}px`, top: `${box.top}px` } : { left: `${Math.max(12, Math.round(selection.rect.left))}px`, top: `${Math.max(12, Math.round(selection.rect.top - 44))}px`, visibility: 'hidden' }
   return createPortal(
     h('div', { ref: hostRef, className: 'dsb-selection-host', style },
@@ -358,7 +251,6 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
         actions,
         t: selectionHostT,
         onCopy: copySelectedText,
-        initialEditing: selection.initialEditing === true,
         canQuote: Boolean(canQuote && selection.quotable !== false),
       })),
     document.body,

@@ -1022,10 +1022,8 @@ button.dsb-plug-row:hover .dsb-plug-chev{color:var(--bt-ink-2)}
 .dsb-preset-modal-acts{display:inline-flex;align-items:center;gap:6px;flex:none}
 .dsb-preset-code{margin:0;padding:14px 18px;overflow:auto;flex:1 1 auto;background:var(--bt-sidebar);color:var(--bt-ink);font-family:var(--bt-mono);font-size:12.5px;line-height:19px;white-space:pre;tab-size:2}
 
-/* Text-selection Quote / Annotate popover host & right-click menu (`TextSelectionOverlay`). */
+/* Text-selection Quote / Annotate popover host (`TextSelectionOverlay`). */
 .dsb-selection-host{position:fixed;z-index:60;pointer-events:auto}
-.dsb-selection-menu{z-index:62;min-width:156px}
-.dsb-menu-key{margin-left:auto;padding-left:14px;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 
 /* DeepSeek account sign-in dialog (`DesktopDeepSeekSignInModal`). */
 .dsb-signin-mask{position:fixed;inset:0;z-index:68;display:grid;place-items:center;padding:24px;background:var(--bt-palette-scrim);box-sizing:border-box;transition:opacity .16s ease-in}

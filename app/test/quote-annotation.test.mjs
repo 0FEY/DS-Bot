@@ -286,7 +286,7 @@ test('Composer stages AGY-style quote/annotation chips without dumping raw > int
   }
 })
 
-test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and supports right-click context menu', async () => {
+test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves native right-click menu', async () => {
   copiedValues.length = 0
   const inserted = []
   const container = document.createElement('div')
@@ -331,41 +331,37 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and supports r
     assert.equal(toolbarBtns.length, 3, 'floating bar exposes Copy, Quote, and Annotate')
     assert.deepEqual(plain(toolbarBtns.map(b => b.getAttribute('aria-label'))), ['Copy', 'Quote', 'Annotate'])
 
-    // 2. Right-clicking selected text opens DS Bot context menu with Copy, Quote, Annotate.
+    // 2. Clicking Copy writes selected text to clipboard.
+    await React.act(async () => { clickEl(toolbarBtns[0]) })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(plain(copiedValues), ['日系大眼高光'])
+
+    // 3. Re-select and right-click: never prevents native OS context menu, keeps selection intact,
+    //    and hides the floating pill bar so it does not overlap the native menu.
+    selected = '日系大眼高光'
+    await React.act(async () => {
+      document.dispatchEvent(makeEvent('mouseup', { button: 0 }))
+    })
+    assert.equal(document.body.querySelectorAll('.bt-selection-action').length, 3)
+
+    await React.act(async () => {
+      document.dispatchEvent(makeEvent('pointerdown', { button: 2 }))
+    })
+    assert.equal(selected, '日系大眼高光', 'right-click pointerdown does not clear selection')
+
     const ctxEvent = makeEvent('contextmenu', { clientX: 160, clientY: 190 })
     await React.act(async () => {
       bubble.dispatchEvent(ctxEvent)
     })
-    assert.equal(ctxEvent.defaultPrevented, true, 'contextmenu prevents native menu when text is selected')
-    const menuEl = document.body.querySelector('.dsb-selection-menu')
-    assert.ok(menuEl, 'renders selection context menu')
-    const menuItems = Array.from(menuEl.querySelectorAll('button'))
-    assert.equal(menuItems.length, 3)
+    assert.equal(ctxEvent.defaultPrevented, false, 'contextmenu leaves OS/browser native menu unblocked')
+    assert.equal(document.body.querySelector('.bt-selection-actions'), null, 'floating bar yields cleanly to native context menu')
 
-    // Clicking Copy in context menu writes to clipboard and dismisses menu.
-    await React.act(async () => { clickEl(menuItems[0]) })
-    await new Promise(resolve => setImmediate(resolve))
-    assert.deepEqual(plain(copiedValues), ['日系大眼高光'])
-    assert.equal(document.body.querySelector('.dsb-selection-menu'), null)
-
-    // Re-select and open right-click menu -> Annotate opens inline annotation editor directly.
-    selected = '日系大眼高光'
+    // 4. Re-select and click Quote stages into composer.
     await React.act(async () => {
-      bubble.dispatchEvent(makeEvent('contextmenu', { clientX: 160, clientY: 190 }))
+      document.dispatchEvent(makeEvent('mouseup', { button: 0 }))
     })
-    const menu2 = document.body.querySelector('.dsb-selection-menu')
-    const menuItems2 = Array.from(menu2.querySelectorAll('button'))
-    await React.act(async () => { clickEl(menuItems2[2]) })
-    const annotCard = document.body.querySelector('.bt-annotation')
-    assert.ok(annotCard?.querySelector('textarea'), 'clicking Annotate in context menu opens annotation editor')
-
-    // Re-select and open right-click menu -> Quote stages into composer.
-    await React.act(async () => {
-      bubble.dispatchEvent(makeEvent('contextmenu', { clientX: 160, clientY: 190 }))
-    })
-    const menu3 = document.body.querySelector('.dsb-selection-menu')
-    const menuItems3 = Array.from(menu3.querySelectorAll('button'))
-    await React.act(async () => { clickEl(menuItems3[1]) })
+    const quoteBtn = document.body.querySelector('.bt-selection-quote')
+    await React.act(async () => { clickEl(quoteBtn) })
     assert.deepEqual(plain(inserted), [['日系大眼高光', '']])
   } finally {
     view.unmount()
