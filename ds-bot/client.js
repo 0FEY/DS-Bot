@@ -30148,8 +30148,27 @@ function motionSettings() {
 function now() {
   return performance.now();
 }
+function hasVisibleFollower() {
+  if (followers <= 0) return false;
+  for (const mark2 of marks) if (mark2.follow && mark2.visible) return true;
+  return false;
+}
+function hasVisibleMark() {
+  for (const mark2 of marks) if (mark2.visible) return true;
+  return false;
+}
+function pauseLoop() {
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  if (timer) {
+    clearTimeout(timer);
+    timer = 0;
+  }
+}
 function kick() {
-  if (frame || looping || marks.size === 0) return;
+  if (frame || looping || marks.size === 0 || document.hidden === true || !hasVisibleMark()) return;
   if (timer) {
     clearTimeout(timer);
     timer = 0;
@@ -30170,7 +30189,10 @@ function loop(time) {
   } finally {
     looping = false;
   }
-  if (hidden || marks.size === 0) return;
+  if (hidden || marks.size === 0 || !hasVisibleMark()) {
+    pauseLoop();
+    return;
+  }
   if (soonest <= 0.03) frame = requestAnimationFrame(loop);
   else if (Number.isFinite(soonest)) timer = setTimeout(() => {
     timer = 0;
@@ -30182,12 +30204,29 @@ function onPointer(event) {
   if (pointer && pointer.x === event.clientX && pointer.y === event.clientY) return;
   pointer = { x: event.clientX, y: event.clientY };
   aimed = false;
-  if (followers > 0) kick();
+  if (hasVisibleFollower()) kick();
 }
 function onPointerLeave() {
   pointer = null;
   aimed = false;
-  if (followers > 0) kick();
+  if (hasVisibleFollower()) kick();
+}
+function onResize() {
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  let changed = false;
+  for (const mark2 of marks) {
+    if (!mark2.canvas) continue;
+    const px = Math.round(mark2.size * (1 + MARGIN * 2) * dpr);
+    if (mark2.canvas.width !== px) {
+      mark2.resize();
+      changed = true;
+    }
+  }
+  if (pointer && hasVisibleFollower()) {
+    aimed = false;
+    changed = true;
+  }
+  if (changed) kick();
 }
 function aim() {
   aimed = true;
@@ -30220,19 +30259,40 @@ function checkRest() {
   const idle = now() - lastInput;
   if (!resting && idle >= REST_MS) {
     resting = true;
-    for (const mark2 of marks) mark2.engine.rest(true);
+    let woke = false;
+    for (const mark2 of marks) {
+      const wasPetting = !!mark2.engine.petting;
+      mark2.engine.rest(true);
+      if (wasPetting) {
+        mark2.dirty = true;
+        woke = true;
+      }
+    }
+    if (woke) kick();
   }
   if (!dozing && idle >= DOZE_MS) {
     dozing = true;
-    for (const mark2 of marks) if (mark2.engine.live && mark2.engine.tier === "lively") mark2.engine.doze(true);
-    kick();
+    let woke = false;
+    for (const mark2 of marks) {
+      if (mark2.engine.live && mark2.engine.tier === "lively") {
+        const before = mark2.engine.state;
+        mark2.engine.doze(true);
+        if (mark2.engine.state !== before) {
+          mark2.dirty = true;
+          woke = true;
+        }
+      }
+    }
+    if (woke) kick();
   }
 }
 function onVisibility() {
-  if (!document.hidden) {
-    for (const mark2 of marks) mark2.sync();
-    kick();
+  if (document.hidden === true) {
+    pauseLoop();
+    return;
   }
+  for (const mark2 of marks) mark2.sync();
+  kick();
 }
 function onSettings() {
   const settings = motionSettings();
@@ -30260,12 +30320,14 @@ function watch() {
   shownSettings = `${settings.tier}|${settings.effects}`;
   shownDark = document.body?.hasAttribute("data-ds-dark-theme") === true;
   window.addEventListener("pointermove", onPointer, { passive: true, capture: true });
+  window.addEventListener("resize", onResize, { passive: true });
   for (const type of INPUTS2) window.addEventListener(type, onInput, { passive: true, capture: true });
   document.documentElement.addEventListener("pointerleave", onPointerLeave);
   document.addEventListener("visibilitychange", onVisibility);
   restTimer = setInterval(checkRest, 5e3);
   if (typeof IntersectionObserver === "function") {
     observer = new IntersectionObserver((records) => {
+      let becameVisible = false;
       for (const record of records) {
         const mark2 = record.target.__btLive;
         if (!mark2) continue;
@@ -30273,9 +30335,11 @@ function watch() {
         if (mark2.visible) {
           mark2.sync();
           aimed = false;
-          kick();
+          becameVisible = true;
         }
       }
+      if (becameVisible) kick();
+      else if (!hasVisibleMark()) pauseLoop();
     });
   }
   if (typeof MutationObserver === "function" && document.body) {
@@ -30290,6 +30354,7 @@ function unwatch() {
   if (!watching || marks.size > 0) return;
   watching = false;
   window.removeEventListener("pointermove", onPointer, { capture: true });
+  window.removeEventListener("resize", onResize);
   for (const type of INPUTS2) window.removeEventListener(type, onInput, { capture: true });
   document.documentElement.removeEventListener("pointerleave", onPointerLeave);
   document.removeEventListener("visibilitychange", onVisibility);
@@ -30301,10 +30366,7 @@ function unwatch() {
   settingsObserver = null;
   reduceQuery?.removeEventListener?.("change", onSettings);
   reduceQuery = null;
-  if (frame) cancelAnimationFrame(frame);
-  if (timer) clearTimeout(timer);
-  frame = 0;
-  timer = 0;
+  pauseLoop();
   stopBuilding();
 }
 var queue = [];
@@ -30353,6 +30415,10 @@ function buildSoon(mark2) {
         queue.splice(queue.indexOf(waiting), 1);
         if (marks.has(waiting)) waiting.attachRig();
       }
+    }
+    if (queue.length === 0) {
+      stopBuilding();
+      return;
     }
     idleSoon(work);
   };
@@ -30443,6 +30509,7 @@ var LiveMark = class {
     this.canvas.style.top = `${-this.size * MARGIN}px`;
     this.scale = px / ((1 + MARGIN * 2) * 100);
     this.dirty = true;
+    kick();
   }
   setFollow(on) {
     if (on === this.follow) return;
@@ -30451,32 +30518,52 @@ var LiveMark = class {
     if (on) aimed = false;
     else this.engine.gaze(null);
     this.dirty = true;
+    kick();
   }
   update({ look, def, size, live, state, follow }) {
+    let changed = false;
     if (look && (look.shape !== this.look.shape || def !== this.def)) {
       this.detachRig();
       this.look = look;
       this.def = def;
       this.inkEpoch = -1;
       if (!this.wantsCanvas) this.attachRig();
+      changed = true;
     } else if (look && look.color !== this.look.color) {
       this.look = look;
       this.inkEpoch = -1;
+      changed = true;
     }
     if (size !== void 0 && size !== this.size) {
       this.size = size;
       this.engine.setOptions({ size });
       this.resize();
+      changed = true;
     }
-    if (live !== void 0) this.engine.setOptions({ live });
-    if (state !== void 0) this.engine.setState(state);
-    if (follow !== void 0) this.setFollow(follow);
+    if (live !== void 0 && live !== this.engine.live) {
+      this.engine.setOptions({ live });
+      changed = true;
+    }
+    if (state !== void 0) {
+      const before = this.engine.state;
+      this.engine.setState(state);
+      if (this.engine.state !== before) changed = true;
+    }
+    if (follow !== void 0 && follow !== this.follow) {
+      this.setFollow(follow);
+      changed = true;
+    }
+    if (!changed) return;
     this.dirty = true;
     kick();
   }
   // Called by the clock: moves on and draws. Returns seconds until it needs a frame.
   step(time) {
-    const elapsed = this.tickedAt ? (time - this.tickedAt) / 1e3 : 1 / 60;
+    const elapsed = this.tickedAt ? Math.max(0, (time - this.tickedAt) / 1e3) : 1 / 60;
+    if (this.engine.settled && !this.dirty && this.tickedAt) {
+      const wait = this.engine.wakeIn();
+      if (wait > elapsed) return wait - elapsed;
+    }
     if ((this.engine.lod === "chip" || this.engine.resting) && elapsed < 1 / 31 && !this.dirty) return 1 / 30 - elapsed;
     if (this.rig === void 0 && !(this.engine.atRest && this.engine.wakeIn() > elapsed)) {
       if (!rigReady(this.look.shape, this.def)) {
@@ -30538,12 +30625,16 @@ var LiveMark = class {
     kick();
   }
   destroy() {
-    this.setFollow(false);
+    if (this.follow) {
+      this.follow = false;
+      followers -= 1;
+    }
     this.detachRig();
     marks.delete(this);
     observer?.unobserve(this.host);
     delete this.host.__btLive;
-    unwatch();
+    if (marks.size === 0) unwatch();
+    else if (!hasVisibleMark()) pauseLoop();
   }
 };
 
@@ -43304,7 +43395,7 @@ function SelectMenu({
   }, isOpen, { priority: ESCAPE_PRIORITY.SELECT_MENU });
   (0, import_react20.useEffect)(() => {
     if (!isOpen || typeof window === "undefined") return void 0;
-    const onResize = () => setResizeTick((count) => count + 1);
+    const onResize2 = () => setResizeTick((count) => count + 1);
     const onDown = (event) => {
       if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return;
       const wrappingLabel = event.target?.closest?.("label");
@@ -43361,12 +43452,12 @@ function SelectMenu({
         }
       }
     };
-    window.addEventListener("resize", onResize);
+    window.addEventListener("resize", onResize2);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("resize", onResize);
+      window.removeEventListener("resize", onResize2);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKey, true);
@@ -49893,7 +49984,7 @@ function FontField({ label, value, kind = "ui", save, fonts = [], load, disabled
   };
   (0, import_react33.useEffect)(() => {
     if (!isOpen || typeof window === "undefined") return void 0;
-    const onResize = () => setResizeTick((count) => count + 1);
+    const onResize2 = () => setResizeTick((count) => count + 1);
     const onDown = (event) => {
       if (menu.current?.contains?.(event.target) || button.current?.contains?.(event.target)) return;
       close();
@@ -49907,16 +49998,16 @@ function FontField({ label, value, kind = "ui", save, fonts = [], load, disabled
       }
     };
     const viewport = window.visualViewport;
-    window.addEventListener("resize", onResize);
-    viewport?.addEventListener("resize", onResize);
-    viewport?.addEventListener("scroll", onResize);
+    window.addEventListener("resize", onResize2);
+    viewport?.addEventListener("resize", onResize2);
+    viewport?.addEventListener("scroll", onResize2);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("resize", onResize);
-      viewport?.removeEventListener("resize", onResize);
-      viewport?.removeEventListener("scroll", onResize);
+      window.removeEventListener("resize", onResize2);
+      viewport?.removeEventListener("resize", onResize2);
+      viewport?.removeEventListener("scroll", onResize2);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKey, true);
@@ -57435,11 +57526,11 @@ function TeamSidebar(props) {
   (0, import_react47.useEffect)(() => () => clearTimeout(requestLapse.current), []);
   const resizedAt = (0, import_react47.useRef)(0);
   (0, import_react47.useEffect)(() => {
-    const onResize = () => {
+    const onResize2 = () => {
       resizedAt.current = performance.now();
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    window.addEventListener("resize", onResize2);
+    return () => window.removeEventListener("resize", onResize2);
   }, []);
   const quiet = (on) => {
     if (on) document.documentElement.setAttribute("data-bt-collapsing", "");
@@ -59236,7 +59327,15 @@ var SHORTCUT_DEFS = [
     classicLabel: "Toggle browser",
     defaultBinding: b("KeyB", { mod: true, shift: true }),
     requiresBrowser: true,
-    plugin: { id: "ds-bot.open-browser", aliases: ["browser", "web"], webModifiers: ["primary", "alt", "shift"] }
+    // In DSH Desktop plugin mode, DSH reserves Mod+Shift+B for its built-in
+    // `botharness.panel.<browser>` panel shortcut (#2876); align desktop plugin
+    // defaults with web's Mod+Alt+Shift+B while keeping standalone DS Bot on Mod+Shift+B.
+    plugin: {
+      id: "ds-bot.open-browser",
+      aliases: ["browser", "web"],
+      desktopModifiers: ["primary", "alt", "shift"],
+      webModifiers: ["primary", "alt", "shift"]
+    }
   },
   { id: "terminal", group: "panels", hosts: DESKTOP_ONLY, label: "Open terminal", defaultBinding: b("Backquote", { ctrl: true }), allowInTerminal: true },
   { id: "details", group: "panels", hosts: DESKTOP_ONLY, label: "Toggle details", defaultBinding: b("KeyD", { mod: true, shift: true }), requiresDetails: true },
@@ -59286,7 +59385,7 @@ function bindingToDshModifiers(binding) {
 function pluginShortcutDefaults(def) {
   const code = def?.defaultBinding?.code;
   if (!code) return {};
-  const desktopModifiers = bindingToDshModifiers(def.defaultBinding);
+  const desktopModifiers = def?.plugin?.desktopModifiers ?? bindingToDshModifiers(def.defaultBinding);
   const webModifiers = def?.plugin?.webModifiers;
   return {
     "desktop:macos": { code, modifiers: desktopModifiers },
@@ -79823,28 +79922,77 @@ function headerNavigation(entries2, face) {
     }
   };
 }
-function installHeaderNavigation(slots, face, component, priority) {
+var DEFAULT_WINDOW_MS = 1e3;
+var DEFAULT_MAX_REGISTRATIONS = 10;
+function installHeaderNavigation(slots, face, component, priority, {
+  windowMs = DEFAULT_WINDOW_MS,
+  maxRegistrations = DEFAULT_MAX_REGISTRATIONS,
+  now: now2 = () => Date.now(),
+  warn = (message) => console.warn(message)
+} = {}) {
   const name = "conversation.session.header";
   let source;
   let dispose;
+  let disposed = false;
+  let refreshing = false;
+  let pending = false;
+  let tripped = false;
+  const timestamps = [];
   const refresh = () => {
-    const entries2 = slots.entries(name).filter((entry) => entry.component !== component);
-    const next = navigationEntry(entries2);
-    if (dispose && source === next) return;
-    dispose?.();
-    source = next;
-    dispose = slots.register({ name, priority: freePriority(entries2, { priority }), ...headerNavigation(entries2, face) }, component);
+    if (disposed || tripped) return;
+    if (refreshing) {
+      pending = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      for (; ; ) {
+        pending = false;
+        if (disposed || tripped) return;
+        const entries2 = slots.entries(name).filter((entry) => entry.component !== component);
+        const next = navigationEntry(entries2);
+        if (dispose && source === next) return;
+        if (dispose) {
+          const t2 = now2();
+          while (timestamps.length > 0 && t2 - timestamps[0] >= windowMs) timestamps.shift();
+          if (timestamps.length >= maxRegistrations) {
+            tripped = true;
+            warn(`ds-bot: header navigation slot "${name}" exceeded ${maxRegistrations} re-registrations in ${windowMs}ms; circuit breaker tripped`);
+            return;
+          }
+          timestamps.push(t2);
+        }
+        const previous = dispose;
+        dispose = void 0;
+        source = next;
+        previous?.();
+        dispose = slots.register({ name, priority: freePriority(entries2, { priority }), ...headerNavigation(entries2, face) }, component);
+        if (!pending) return;
+      }
+    } finally {
+      refreshing = false;
+      pending = false;
+    }
   };
   const unsubscribe = slots.subscribe(name, refresh);
   try {
     refresh();
   } catch (error) {
+    disposed = true;
     unsubscribe();
     throw error;
   }
   return () => {
+    disposed = true;
+    tripped = false;
+    refreshing = false;
+    pending = false;
+    source = void 0;
+    timestamps.length = 0;
     unsubscribe();
-    dispose?.();
+    const current2 = dispose;
+    dispose = void 0;
+    current2?.();
   };
 }
 
@@ -85604,17 +85752,84 @@ function createSwitchWindow(settle) {
 // src/client/user-text-rule.js
 var BOT_MENTION_ID = "bot-mention";
 var ORDER2 = 5;
-function botMentionRule(bots) {
+var EMPTY_REFERENCES = Object.freeze([]);
+var DEFAULT_MAX_CACHE = 64;
+function sameReferences(a, b2) {
+  if (a === b2) return true;
+  if (a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b2[i]) return false;
+  return true;
+}
+function sameRefs(a, b2) {
+  if (a === b2) return true;
+  if (a === void 0 || b2 === void 0 || a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.start !== b2[i]?.start || a[i]?.end !== b2[i]?.end || a[i]?.botId !== b2[i]?.botId) return false;
+  }
+  return true;
+}
+function findSpanFrom(spans, sorted, from) {
+  if (spans.length === 0) return void 0;
+  if (!sorted) return spans.find((item) => item.start >= from);
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
+    if (spans[mid].start < from) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < spans.length ? spans[lo] : void 0;
+}
+function botMentionRule(bots, { resolve: resolve2 = resolvedMentionSpans, maxCache = DEFAULT_MAX_CACHE } = {}) {
   const named = bots.filter((bot) => bot?.name);
+  const cache = /* @__PURE__ */ new Map();
+  const spansFor = (text, time, references, refs) => {
+    const hit = cache.get(text);
+    if (hit !== void 0 && hit.time === time && sameReferences(hit.references, references) && sameRefs(hit.refs, refs)) {
+      cache.delete(text);
+      cache.set(text, hit);
+      return hit;
+    }
+    const resolved = resolve2(text, named, time, { references, refs });
+    const spans = [];
+    let sorted = true;
+    for (const item of resolved) {
+      if (item.bot === void 0) continue;
+      if (spans.length > 0 && item.start < spans[spans.length - 1].start) sorted = false;
+      spans.push({
+        start: item.start,
+        end: item.end,
+        botId: item.bot.id,
+        label: item.renamed ? item.bot.name : text.slice(item.start + 1, item.end)
+      });
+    }
+    const entry = {
+      time,
+      references: references.length > 0 ? [...references] : EMPTY_REFERENCES,
+      refs: refs === void 0 ? void 0 : refs.map((ref) => ({ start: ref.start, end: ref.end, botId: ref.botId })),
+      spans,
+      sorted
+    };
+    if (maxCache > 0) {
+      if (cache.has(text)) cache.delete(text);
+      else if (cache.size >= maxCache) cache.delete(cache.keys().next().value);
+      cache.set(text, entry);
+    }
+    return entry;
+  };
   return {
     id: BOT_MENTION_ID,
     order: ORDER2,
     match(text, from, context) {
-      if (named.length === 0) return void 0;
-      const references = context.read("sessionLabels") ?? [];
-      const span = resolvedMentionSpans(text, named, context.read("botMentionTime"), { references, refs: context.read("botMentionRefs") }).find((item) => item.bot !== void 0 && item.start >= from);
+      if (named.length === 0 || typeof text !== "string" || from >= text.length || !text.includes("@")) return void 0;
+      const rawTime = context.read("botMentionTime");
+      const time = Number.isFinite(rawTime) ? rawTime : void 0;
+      const references = context.read("sessionLabels") ?? EMPTY_REFERENCES;
+      const refs = context.read("botMentionRefs");
+      const entry = spansFor(text, time, references, refs);
+      const span = findSpanFrom(entry.spans, entry.sorted, from);
       if (span === void 0) return void 0;
-      return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.bot.id, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) } };
+      return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.botId, label: span.label } };
     }
   };
 }
