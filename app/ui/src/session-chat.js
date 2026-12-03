@@ -210,7 +210,7 @@ function reasoningStartFrom(log, existing, now) {
  * Follows one Bot's current Session via `api/bot/session` and pages older records
  * via `session-page`, keeping `SessionLog` in sync across reconnects and read-only updates.
  */
-export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readOnly, readOnlyUpdatedAt, onUserMessage, keep, openFollow = openSessionFollow }) {
+export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readOnly, readOnlyUpdatedAt, onUserMessage, onClassicStats, keep, openFollow = openSessionFollow }) {
   const localCacheRef = useRef(null)
   const cacheKey = enabled && sessionId ? `${sessionId}\0${parent ?? ''}\0${mode ?? ''}` : ''
   const [state, setState] = useState(() => {
@@ -581,6 +581,8 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           pendingFrames.push(data)
           flushFrames()
         }
+      } else if (event === 'classic-stats') {
+        if (!parent) onClassicStats?.(data)
       } else if (event === 'end') {
         clearPending()
       } else if (event === 'error') {
@@ -608,7 +610,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         setState(current => (openedRef.current ? current : { ...current, failed: true, loading: false }))
       }
     }
-    const prefetched = openFollowRef.current === openSessionFollow
+    const prefetched = openFollowRef.current === openSessionFollow && !onClassicStats
       ? claimPrefetchedSessionFollow(sessionId, { parent, mode, onEvent: onFollowEvent, after: afterCursor })
       : null
     const handle = prefetched
@@ -619,6 +621,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         ...(mode ? { mode } : {}),
         max: PAGE_SIZE,
         after: afterCursor,
+        ...(onClassicStats && !parent ? { stats: true } : {}),
       }, onFollowEvent)
     followRef.current = handle
     if (prefetched && prefetched.queued.length > 0) {
@@ -641,9 +644,10 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       if (flushFramesRef.current === flushFrames) flushFramesRef.current = null
       if (reopenFollowRef.current === reopenFollow) reopenFollowRef.current = null
       handle.close()
+      if (!parent) onClassicStats?.(null)
       if (followRef.current === handle) followRef.current = null
     }
-  }, [sessionId, parent, mode, enabled])
+  }, [sessionId, parent, mode, enabled, onClassicStats])
 
   // Read-only windows only receive the opening snapshot from DSH (host/session-follow.js):
   // reopen when the team live feed reports a revision/unresumed reconnect, or when the

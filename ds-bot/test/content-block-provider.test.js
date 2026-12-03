@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as PiAi from '@deepseek-ai/dsh-llm-pi-ai'
+import { isContentModerationFailure } from '../src/host/overload.js'
 import { turnFailure } from '../src/host/turns.js'
 
 test('the pinned OpenAI-compatible adapter exposes a content inspection block, not a generic repairable 400', async t => {
@@ -69,4 +70,55 @@ test('only an explicit provider inspection code identifies a rejected request', 
   assert.equal(codeOf('413 {"code":"data_inspection_failed"}', 413), 'INVALID_REQUEST')
   assert.equal(codeOf('400 {"code":"data_inspection_failed"}', 400, 'CONTENT_REFUSED'), 'CONTENT_REFUSED')
   assert.equal(codeOf('403 content_policy_violation', 403, 'AUTH'), 'CONTENT_POLICY')
+})
+
+test('inputContentBlocked recognizes explicit 400 structured moderation codes including embedded JSON without over-matching plain messages', () => {
+  const codeOf = (message, status, code = 'INVALID_REQUEST') => turnFailure({ message, status, code }).code
+
+  for (const modCode of ['data_inspection_failed', 'content_filter', 'content_policy_violation', 'sensitive_words_detected', 'input_content_blocked']) {
+    assert.equal(codeOf(`400 {"error":{"code":"${modCode}","message":"blocked"}}`), 'INPUT_CONTENT_BLOCKED', modCode)
+    assert.equal(codeOf(`400 Bad Request: {"error":{"type":"${modCode.toUpperCase()}","message":"blocked"}} (req-1)`), 'INPUT_CONTENT_BLOCKED', `${modCode} embedded uppercase`)
+    assert.equal(codeOf(`openai-completions API error (400): {"error":{"code":"${modCode}"}}`, 400), 'INPUT_CONTENT_BLOCKED', `${modCode} api error prefix`)
+  }
+
+  // Ordinary 400 errors that merely mention moderation codes inside message text must stay INVALID_REQUEST.
+  assert.equal(codeOf('400 {"error":{"code":"invalid_request_error","message":"Unsupported parameter content_filter"}}'), 'INVALID_REQUEST')
+  assert.equal(codeOf('400 Bad Request: {"error":{"code":"invalid_request_error","message":"\\"code\\":\\"sensitive_words_detected\\""}}'), 'INVALID_REQUEST')
+  // HTTP 403 keeps CONTENT_POLICY (never rewritten to INPUT_CONTENT_BLOCKED).
+  assert.equal(codeOf('403 {"error":{"code":"content_policy_violation"}}', 403, 'AUTH'), 'CONTENT_POLICY')
+  assert.equal(codeOf('403 {"error":{"code":"content_policy_violation"}}', 403, 'INVALID_REQUEST'), 'INVALID_REQUEST')
+})
+
+test('isContentModerationFailure identifies structured and 400/403 policy rejections while excluding overflows and ordinary errors', () => {
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 400, message: '400 {"error":{"code":"data_inspection_failed"}}' }), true)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 400, message: '400 Bad Request: {"error":{"code":"content_filter"}}' }), true)
+  assert.equal(isContentModerationFailure({ code: 'AUTH', status: 403, message: '403 content_policy_violation' }), true)
+  assert.equal(isContentModerationFailure({ code: 'CONTENT_REFUSED', message: 'model refused' }), true)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 400, message: '请求触发内容安全风险规则' }), true)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 403, message: 'Blocked by content policy' }), true)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', message: '400 内容审计未通过' }), true)
+
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 400, message: '400 {"error":{"code":"invalid_request_error","message":"Unknown parameter"}}' }), false)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 500, message: 'content_policy_violation' }), false)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 413, message: '413 Payload Too Large' }), false)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', message: 'content_policy_violation' }), false)
+  assert.equal(isContentModerationFailure({ code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: 'maximum context length is 128000 tokens' }), false)
+  assert.equal(isContentModerationFailure({ code: 'CONTEXT_WINDOW_EXCEEDED', status: 400, message: '400 content_filter echoed inside overflow error' }), false)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 400, message: '400 {"error":{"code":"invalid_request_error","message":"Unsupported parameter content_filter"}}' }), false)
+  assert.equal(isContentModerationFailure({ code: 'INVALID_REQUEST', status: 400, message: '413 content_policy_violation' }), false)
+  assert.equal(isContentModerationFailure(null), false)
+  assert.equal(isContentModerationFailure(undefined), false)
+})
+
+test('parseEmbeddedJsonObject handles pathological malformed braces in linear time and ignores truncated outer JSON', () => {
+  const codeOf = (message, status = 400) => turnFailure({ message, status, code: 'INVALID_REQUEST' }).code
+  const started = performance.now()
+  assert.equal(codeOf(`400 ${'{'.repeat(100_000)}`), 'INVALID_REQUEST')
+  assert.equal(codeOf(`400 ${'{'.repeat(5_000)}${'}'.repeat(5_000)}`), 'INVALID_REQUEST')
+  const elapsedMs = performance.now() - started
+  assert.ok(elapsedMs < 1000, `malformed brace payloads must scan linearly, took ${elapsedMs.toFixed(1)}ms`)
+
+  // A truncated outer JSON error must not slide into an inner quoted `{"code":"content_filter"}` fragment.
+  const truncated = '400 {"error":{"code":"invalid_request_error","message":"echoed {\\"code\\":\\"content_filter\\"} and {\"code\":\"content_filter\"} ...[truncated'
+  assert.equal(codeOf(truncated), 'INVALID_REQUEST')
 })
