@@ -1736,6 +1736,19 @@ export function install(rt) {
     || rt.taskOwners?.get(id)?.roomId !== undefined || rt.pastOwners?.get(id)?.roomId !== undefined
   const executionIds = exec => [exec?.agent?.id, exec?.agent?.session?.header?.id, exec?.agent?.session?.id]
   const isGroupExecution = exec => executionIds(exec).some(isGroupSession)
+  async function executionGroup(exec) {
+    const direct = executionIds(exec).find(isGroupSession)
+    if (direct !== undefined) return direct
+    let parent = exec.agent?.session?.header?.parentSession
+    const seen = new Set()
+    while (parent !== undefined && !seen.has(parent)) {
+      if (isGroupSession(parent)) return parent
+      seen.add(parent)
+      parent = (await rt.readSessionHeader?.(parent).catch(() => undefined))?.parentSession
+    }
+  }
+  const nativeJobShells = new Set(['bash', 'pwsh'])
+  const nativeAgentLaunches = new Set(['subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code', 'send_message'])
   const groupVaultMetadata = botId => [
     ...[...secrets.values()].filter(secret => botId === undefined || canUse(secret, botId)),
     ...groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId)),
@@ -1953,8 +1966,14 @@ export function install(rt) {
   // re-renders a changed success result from its redacted value.
   ctx.on('tools/execute', async (exec, next) => {
     const shell = SHELL_ENV_TOOLS.has(exec?.name)
-    const groupId = executionIds(exec).find(isGroupSession)
+    const groupId = await executionGroup(exec)
     if (groupId !== undefined) await loadSecrets()
+    if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+      if (nativeJobShells.has(exec.name)) throw new Error(`Use ${VAULT_SHELL_TOOL} to run this command in the foreground while the vault is locked.`)
+      if (nativeAgentLaunches.has(exec.name) || (exec.arguments?.run_in_background === true && (exec.name === 'terminal_send' || exec.name === 'workflow'))) {
+        throw new Error('This tool cannot start asynchronous work in a group while the vault is locked.')
+      }
+    }
     if (hasExternalSecrets && shell && typeof exec?.arguments?.command === 'string') {
       const caseInsensitive = exec?.name === 'pwsh' || process.platform === 'win32'
       const botId = resolveBotId(exec)

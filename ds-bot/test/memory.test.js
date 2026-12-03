@@ -2873,18 +2873,32 @@ test('locked legacy group memory is withheld and reads normally after unlock', a
   assert.equal(textOf(second.requests.at(-1).messages[0]), hidden)
   assert.equal(second.requests.at(-1).messages[0].content[0].type, 'text')
   const execute = second.ctx.listeners.get('tools/execute').find(listener => String(listener).includes('activeShellRedactions'))
+  const readSessionHeader = second.rt.readSessionHeader
+  second.rt.readSessionHeader = async id => id === 'child' ? { parentSession: 'g3' } : readSessionHeader(id)
+  const nestedAgent = { id: 'grandchild', session: { header: { parentSession: 'child' } } }
+  const notLaunched = () => assert.fail('unsafe asynchronous tool was dispatched')
+  for (const [name, args] of [
+    ['bash', {}], ['pwsh', {}], ['terminal_send', { run_in_background: true }],
+    ['workflow', { run_in_background: true }], ['subagent_fork', {}], ['send_message', {}],
+  ]) {
+    await assert.rejects(execute({ name, arguments: args, agent: nestedAgent }, notLaunched), /while the vault is locked/)
+  }
+  const foreground = { isError: false, content: [{ type: 'text', text: original }] }
+  assert.deepEqual(await execute({ name: 'terminal_send', arguments: {}, agent: nestedAgent }, async () => foreground),
+    { isError: true, error: { message: hidden }, content: [{ type: 'text', text: hidden }] })
+  assert.equal(await execute({ name: 'bash', agent: { id: 'outside-group' } }, async () => foreground), foreground)
   const readThroughTool = (name, path) => execute({ name, agent: { id: 'g3' } }, async () => {
     const text = readFileSync(path, 'utf8')
     return { isError: false, value: { text }, content: [{ type: 'text', text }], meta: { text } }
   })
-  const tools = ['Read', 'grep', 'bash', 'pwsh', 'vault_shell']
+  const tools = ['Read', 'grep', 'vault_shell']
   const paths = [join(dir, 'MEMORY.md'), ...['legacy-room.jsonl', 'legacy-overflow.txt'].map(file => join(first.home, file))]
   for (const path of paths) {
     for (const name of tools) assert.deepEqual(await readThroughTool(name, path), { isError: true, error: { message: hidden }, content: [{ type: 'text', text: hidden }] })
   }
   assert.equal((await second.call('secret-unlock', { passphrase })).ok, true)
   for (const path of paths) {
-    for (const name of tools) {
+    for (const name of [...tools, 'bash', 'pwsh']) {
       const result = await readThroughTool(name, path)
       assert.deepEqual(result.content, [{ type: 'text', text: '- Check [secret]\n- Ship on Friday\n' }])
       assert.doesNotMatch(JSON.stringify(result), /private locked memory purpose/)

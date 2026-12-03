@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -798,6 +798,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     },
   })
   const notices = []
+  const records = []
   const inboxNextStep = []
   const inboxNextTurn = []
   const agent = {
@@ -825,7 +826,10 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
       id: 'dm-a',
       header: { id: 'dm-a', cwd: '/team' },
       append(type, data) {
-        ctx.emit('session/event', agent.session, { type, data })
+        const event = { type, data, seq: records.length + 1 }
+        records.push(event)
+        ctx.emit('session/event', agent.session, event)
+        return event
       },
     },
   }
@@ -868,6 +872,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
       home: vaultHome,
       teamTools: [],
       readOnly: () => undefined,
+      save: async () => {},
       selfOf: () => 'a',
       botOf: () => ({ id: 'a' }),
     })
@@ -895,11 +900,12 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
   beforeShadow?.(ctx)
   const disposers = rt.shadowShells(agent)
   if (vaultHome === undefined) assert.equal(disposers?.length, 1, `expected ${toolName} interceptor to attach; warnings: ${JSON.stringify(warnings)}`)
-  const execShellRaw = async (args, { callId = 'c1', signal = AbortSignal.timeout(5000), name = toolName, targetAgent = agent, rawArguments } = {}) => {
+  const execShellRaw = async (args, { callId = 'c1', signal = AbortSignal.timeout(5000), name = toolName, targetAgent = agent, rawArguments, log } = {}) => {
     const batch = await ctx.tools.execute({
       calls: [{ type: 'tool-call', id: callId, name, arguments: rawArguments ?? JSON.stringify(args) }],
       agent: targetAgent,
       signal,
+      ...(log === undefined ? {} : { log }),
     })
     return batch.results[0]?.result
   }
@@ -921,7 +927,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
   assert.ok(ctx.tools.get(toolName, agent) !== undefined, `${toolName} tool should be visible on agent scope`)
   const stop = async () => { parentLink?.dispose?.(); await presetScope?.dispose(); await agentScope.dispose(); await ctx.fiber.dispose() }
   const unloadShell = () => shellFiber.dispose()
-  return { ctx, rt, agent, bash, execShell, execShellRaw, jobOutput, spawned, resolvedSpecs, notices, warnings, disposers, mountJobs, unloadShell, setBehavior: (fn) => { nextBehavior = fn }, stop }
+  return { ctx, rt, agent, bash, execShell, execShellRaw, jobOutput, spawned, resolvedSpecs, notices, records, warnings, disposers, mountJobs, unloadShell, setBehavior: (fn) => { nextBehavior = fn }, stop }
 }
 
 test('real dsh-tool-bash + dsh-tool-jobs contract: native promotion survives STEER_CUT, keeps job_output valid, and delivers one bounded notice', async (t) => {
@@ -1080,6 +1086,49 @@ test('group vault commands stay out of native job completion notices without dis
   assert.equal(env.notices[0].msg.source.kind, 'tool-jobs')
   assert.match(env.notices[0].msg.content[0].text, /ordinary output/)
   assert.equal(env.notices[0].msg.content[0].text.includes(value), false)
+})
+
+test('locked group vault prevents native shell completion notices before job launch', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-locked-jobs-'))
+  const passphrase = 'synthetic job test passphrase'
+  const purpose = 'old private purpose from group memory'
+  const path = join(home, 'MEMORY.md')
+  writeFileSync(path, purpose)
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1, secrets: [{ name: 'JOB_TOKEN', value: 'synthetic-job-token', purpose, scope: 'all' }],
+  }), { mode: 0o600 })
+  const windows = process.platform === 'win32'
+  const options = { vaultHome: home, shellPlugin: windows ? toolPwsh : toolBash, toolName: windows ? 'pwsh' : 'bash' }
+  const first = await startRealBash(options)
+  let stop = first.stop
+  t.after(async () => {
+    await stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await first.rt.secretEndpoint('secret-encrypt', { passphrase })
+  await stop()
+  const env = await startRealBash(options)
+  stop = env.stop
+  assert.equal(env.rt.groupVaultUnavailable(), true)
+  env.setBehavior((proc, spec) => setTimeout(() => proc.finish(0, spec.command === 'cat MEMORY.md' ? readFileSync(path, 'utf8') : 'ordinary output'), 50))
+  const args = { command: 'cat MEMORY.md', description: 'Read memory', timeoutMs: 10 }
+  for (const run_in_background of [true, false]) {
+    const result = await env.execShellRaw({ ...args, run_in_background }, { callId: `locked-${run_in_background}`, log: { turn: 1, step: 1 } })
+    assert.equal(result.isError, true)
+    assert.deepEqual(env.ctx.jobs.list(env.agent.id), [], 'no native job may publish a completion notice')
+    assert.match(result.content[0].text, /vault_shell.*foreground/)
+  }
+  assert.equal(env.spawned.length, 0)
+  assert.equal(env.records.filter(record => record.type === 'tool/result').length, 2)
+  assert.doesNotMatch(JSON.stringify([...env.records, ...env.notices]), /old private purpose/)
+  assert.deepEqual(env.notices, [])
+
+  await env.rt.secretEndpoint('secret-unlock', { passphrase })
+  assert.equal((await env.execShell({ ...args, command: 'echo ordinary', run_in_background: true })).kind, 'background')
+  assert.equal((await env.execShell({ ...args, command: 'echo ordinary' })).kind, 'promoted')
+  for (let i = 0; i < 100 && env.notices.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(env.notices.length, 2)
+  assert.ok(env.notices.every(({ msg }) => msg.source.kind === 'tool-jobs' && msg.content[0].text.includes('ordinary output')))
 })
 
 test('real dsh-tool-bash contract: full job capacity does not tighten timeoutMs into an expiry kill', async (t) => {
