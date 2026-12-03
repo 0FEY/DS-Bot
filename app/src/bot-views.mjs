@@ -170,7 +170,7 @@ export class BotViews {
       fallbackTitle: dormant?.title ?? '',
       sessions: new Map(), sessionMaps: new Map(), downloads: new Map(),
       downloadPath: this.#downloadPaths.get(botId), mainFrameId: undefined,
-      debuggerWired: false, debuggerAttached: false,
+      debuggerWired: false, debuggerAttached: false, pendingNativeDetaches: 0,
       initialLoading: false, rawInitialLoad: Promise.resolve(), initialLoad: Promise.resolve(),
       busy: 0,
       lastUsedAt: Date.now(), lastUsedSeq: ++this.#useSeq,
@@ -436,13 +436,7 @@ export class BotViews {
   }
 
   async forget(botId) {
-    for (const entry of [...this.#views.values()]) if (entry.botId === botId) await this.close(botId, entry.tabId)
-    for (const [tabId, dormant] of [...this.#dormant]) {
-      if (dormant.botId === botId) {
-        this.#dormant.delete(tabId)
-        this.#onChange({ type: 'closed', botId, tabId })
-      }
-    }
+    for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
     const clients = [...(this.#clients.get(botId) ?? [])]
     for (const client of clients) {
       void client.end?.()
@@ -450,7 +444,13 @@ export class BotViews {
       try { client.socket.terminate?.() } catch {}
     }
     this.#clients.delete(botId)
-    for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
+    for (const entry of [...this.#views.values()]) if (entry.botId === botId) await this.close(botId, entry.tabId)
+    for (const [tabId, dormant] of [...this.#dormant]) {
+      if (dormant.botId === botId) {
+        this.#dormant.delete(tabId)
+        this.#onChange({ type: 'closed', botId, tabId })
+      }
+    }
     this.#downloadPaths.delete(botId)
     this.#downloadRoots.delete(botId)
     this.#held.delete(botId)
@@ -584,10 +584,12 @@ export class BotViews {
     this.#held.add(botId)
     for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
     const clients = [...(this.#clients.get(botId) ?? [])]
+    const endings = []
+    for (const client of clients) endings.push(client.end?.({ detachNative: true }))
+    await Promise.all(endings)
     for (const client of clients) {
-      await client.end?.({ detachNative: true })
-      client.socket.close()
-      client.socket.terminate()
+      try { client.socket.close() } catch {}
+      try { client.socket.terminate?.() } catch {}
     }
     return true
   }
@@ -838,6 +840,7 @@ export class BotViews {
       entry.mainFrameId = undefined
       return
     }
+    if (entry.pendingNativeDetaches > 0) return
     const debuggerApi = contents.debugger
     if (entry.debuggerAttached || debuggerApi.isAttached?.() === true) {
       try { debuggerApi.detach?.() } catch {}
@@ -900,7 +903,7 @@ export class BotViews {
         this.#onChange({ type: 'changed', ...this.#state(entry) })
       }
     }
-    const dropEntrySessions = entry => {
+    const dropEntrySessions = (entry, { releaseDebugger = true } = {}) => {
       const had = entry.sessions.delete(socket)
       entry.sessionMaps.delete(socket)
       let removed = had
@@ -910,21 +913,26 @@ export class BotViews {
           removed = true
         }
       }
-      if (removed) this.#releaseDebugger(entry)
+      if (removed && releaseDebugger) this.#releaseDebugger(entry)
       if (had) publishDetached(entry)
     }
-    const detachNativeSessions = routes => Promise.all(routes.map(async route => {
+    const detachNativeRoute = async route => {
+      route.entry.pendingNativeDetaches += 1
       try {
         await route.entry.view.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: route.nativeId })
-      } catch {}
-    })).then(() => {})
-    let releaseCommandQueue
-    const commandQueueClosed = new Promise(resolve => { releaseCommandQueue = resolve })
+      } catch {} finally {
+        route.entry.pendingNativeDetaches = Math.max(0, route.entry.pendingNativeDetaches - 1)
+        this.#releaseDebugger(route.entry)
+      }
+    }
+    const detachNativeSessions = routes => Promise.all(routes.map(route => detachNativeRoute(route))).then(() => {})
+    const pending = []
+    let draining = false
     let ending
     const end = ({ detachNative = false } = {}) => {
       if (ending) return ending
       clientState.closed = true
-      releaseCommandQueue()
+      pending.length = 0
       const nativeRoutes = new Map()
       const affected = new Set()
       for (const route of sessions.values()) {
@@ -934,16 +942,24 @@ export class BotViews {
       for (const entry of this.#views.values()) {
         if (entry.botId === botId && entry.sessions.has(socket)) affected.add(entry)
       }
-      ending = detachNativeSessions([...nativeRoutes.values()])
-      for (const entry of affected) dropEntrySessions(entry)
+      const affectedEntries = [...affected]
+      const deferRelease = detachNative && nativeRoutes.size > 0
+      if (deferRelease) {
+        ending = detachNativeSessions([...nativeRoutes.values()]).finally(() => {
+          for (const entry of affectedEntries) this.#releaseDebugger(entry)
+        })
+      } else {
+        ending = Promise.resolve()
+      }
+      for (const entry of affectedEntries) dropEntrySessions(entry, { releaseDebugger: !deferRelease })
       sessions.clear()
       clients.delete(clientState)
-      if (clients.size === 0) this.#clients.delete(botId)
+      if (clients.size === 0 && this.#clients.get(botId) === clients) this.#clients.delete(botId)
       return ending
     }
     clientState.end = end
     const attach = entry => {
-      if (!isActive()) return undefined
+      if (!isActive() || entry === undefined || this.#views.get(entry.tabId) !== entry || entry.view.webContents.isDestroyed()) return undefined
       const existing = entry.sessions.get(socket)
       if (existing) return existing
       this.#touch(entry)
@@ -961,21 +977,20 @@ export class BotViews {
       return sessionId
     }
     clientState.attach = attach
-    let commandQueue = Promise.resolve()
-    socket.on('message', raw => {
+    const handleMessage = async raw => {
       if (!isActive()) return
-      commandQueue = Promise.race([commandQueue, commandQueueClosed]).then(async () => {
+      let request
+      try { request = JSON.parse(raw.toString()) } catch { return }
+      const { id, method, params = {}, sessionId } = request
+      const reply = result => {
         if (!isActive()) return
-        let request
-        try { request = JSON.parse(raw.toString()) } catch { return }
-        const { id, method, params = {}, sessionId } = request
-        const reply = result => {
-          this.#send(socket, { id, result, ...(sessionId ? { sessionId } : {}) })
-        }
-        const fail = error => {
-          this.#send(socket, { id, error: { code: -32000, message: String(error?.message ?? error) }, ...(sessionId ? { sessionId } : {}) })
-        }
-        try {
+        this.#send(socket, { id, result, ...(sessionId ? { sessionId } : {}) })
+      }
+      const fail = error => {
+        if (!isActive()) return
+        this.#send(socket, { id, error: { code: -32000, message: String(error?.message ?? error) }, ...(sessionId ? { sessionId } : {}) })
+      }
+      try {
         if (method === 'Browser.getVersion') { reply({ protocolVersion: '1.3', product: `Chrome/${process.versions.chrome}`, userAgent: `Electron/${process.versions.electron} Chrome/${process.versions.chrome}`, jsVersion: process.versions.v8 }); return }
         if (method === 'Browser.setDownloadBehavior') {
           const allowsDownloads = params.behavior === 'allow' || params.behavior === 'allowAndName'
@@ -1022,7 +1037,7 @@ export class BotViews {
           const route = sessions.get(params.sessionId)
           if (route) {
             if (route.nativeId) {
-              await route.entry.view.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: route.nativeId }).catch(() => {})
+              await detachNativeRoute(route)
               sessions.delete(params.sessionId)
             } else {
               dropEntrySessions(route.entry)
@@ -1052,8 +1067,23 @@ export class BotViews {
         }
         if (['Browser.getBrowserCommandLine', 'Browser.getWindowForTarget', 'Target.setDiscoverTargets'].includes(method)) { reply({}); return }
         throw new Error(`Unsupported CDP method: ${method}`)
-        } catch (error) { fail(error) }
-      }).catch(() => {})
+      } catch (error) { fail(error) }
+    }
+    const drain = async () => {
+      if (draining) return
+      draining = true
+      try {
+        while (isActive() && pending.length > 0) {
+          try { await handleMessage(pending.shift()) } catch {}
+        }
+      } catch {} finally {
+        draining = false
+      }
+    }
+    socket.on('message', raw => {
+      if (!isActive()) return
+      pending.push(raw)
+      void drain()
     })
     socket.on('close', () => { void end() })
   }
