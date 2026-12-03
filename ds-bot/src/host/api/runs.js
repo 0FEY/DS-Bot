@@ -1612,7 +1612,7 @@ export function createRunCoordinator(rt, auth) {
       targetKind: 'bot',
       targetId: bot.id,
       idempotencyKey,
-      payload: { targetKind: 'bot', targetId: bot.id, mode: cleanMode, text: cleanText, title: title ?? null, attachments: attachments.map(a => a.id ?? a.name) },
+      payload: { targetKind: 'bot', targetId: bot.id, mode: cleanMode, text: cleanText, title: title ?? null, attachments: attachments.map(a => a.fingerprint ?? a.id ?? a.name) },
     })
     if (idemRecord.replay !== undefined) return { run: idemRecord.replay, replayed: true }
 
@@ -1734,7 +1734,7 @@ export function createRunCoordinator(rt, auth) {
       targetKind: 'group',
       targetId: room.id,
       idempotencyKey,
-      payload: { targetKind: 'group', targetId: room.id, text: cleanText, mentions, attachments: attachments.map(a => a.id ?? a.name) },
+      payload: { targetKind: 'group', targetId: room.id, text: cleanText, mentions, attachments: attachments.map(a => a.fingerprint ?? a.id ?? a.name) },
     })
     if (idemRecord.replay !== undefined) return { run: idemRecord.replay, replayed: true }
 

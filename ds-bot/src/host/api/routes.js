@@ -13,6 +13,9 @@ const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta
 
 export const JSON_BODY_LIMIT = 2 * 1024 * 1024 // 2 MiB
 export const UPLOAD_BODY_LIMIT = 32 * 1024 * 1024 // 32 MiB
+// Base64 expands raw bytes by 4/3; allow enough JSON headroom for 32 MiB of
+// decoded attachments plus message metadata while still bounding raw requests.
+export const MULTIMODAL_JSON_BODY_LIMIT = Math.ceil((UPLOAD_BODY_LIMIT * 4) / 3) + JSON_BODY_LIMIT
 const UPLOAD_TTL_MS = 30 * 60_000
 const UPLOADS_PER_TOKEN = 20
 const UPLOAD_BYTES_PER_TOKEN = 128 * 1024 * 1024
@@ -40,7 +43,82 @@ function safeFields(body, allowed) {
   return { ...body }
 }
 
-const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+export const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+export const MAX_ATTACHMENTS_PER_MESSAGE = UPLOADS_PER_TOKEN
+
+const DEFAULT_EXT_FOR_MIME = new Map([
+  ['image/png', 'image.png'],
+  ['image/jpeg', 'image.jpg'],
+  ['image/webp', 'image.webp'],
+  ['image/gif', 'image.gif'],
+])
+
+function cleanAttachmentName(raw, fallback = 'attachment.bin') {
+  if (typeof raw !== 'string') return fallback
+  const cleaned = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim()
+    .replace(/[/\\]/g, '_')
+    .slice(0, 120)
+  if (cleaned === '' || cleaned === '.' || cleaned === '..') return fallback
+  return cleaned
+}
+
+function attachmentFingerprint(name, bytes) {
+  return createHash('sha256')
+    .update(`${Buffer.byteLength(name)}:${name}\0`)
+    .update(bytes)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+// Strict base64 / data-URL decoder shared by /v1/uploads JSON, inline message
+// attachments, MCP tools, and the OpenAI compatibility layer. Never fetches
+// remote URLs (SSRF guard) and checks decoded length before allocating buffers.
+export function decodeBase64Payload(raw, { requireDataUrl = false, maxBytes = UPLOAD_BODY_LIMIT } = {}) {
+  if (typeof raw !== 'string') {
+    throw httpError(400, 'api/invalid-attachment', 'Attachment data must be a base64 string or data URL')
+  }
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    throw httpError(400, 'api/invalid-attachment', 'Attachment data cannot be empty')
+  }
+  let payload = trimmed
+  if (/^data:/i.test(trimmed)) {
+    const comma = trimmed.indexOf(',')
+    if (comma === -1) {
+      throw httpError(400, 'api/invalid-attachment', 'Data URL must include a comma before its base64 payload')
+    }
+    const header = trimmed.slice('data:'.length, comma)
+    const params = header.split(';').slice(1).map(part => part.trim().toLowerCase())
+    if (!params.includes('base64')) {
+      throw httpError(400, 'api/invalid-attachment', 'Data URL must be base64 encoded')
+    }
+    payload = trimmed.slice(comma + 1)
+  } else if (requireDataUrl) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      throw httpError(400, 'api/invalid-attachment', 'Remote image URLs are not fetched by the API; pass a base64 data URL instead')
+    }
+    throw httpError(400, 'api/invalid-attachment', 'Image URL must be a base64 data URL (data:image/...;base64,...)')
+  } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    throw httpError(400, 'api/invalid-attachment', 'Remote URLs are not fetched by the API; upload via POST /v1/uploads or pass base64 data')
+  }
+
+  const clean = payload.replace(/\s+/g, '')
+  if (clean === '' || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    throw httpError(400, 'api/invalid-attachment', 'Attachment data is not valid base64')
+  }
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+  const decodedBytes = (clean.length / 4) * 3 - pad
+  if (decodedBytes <= 0) {
+    throw httpError(400, 'api/invalid-attachment', 'Attachment data cannot be empty')
+  }
+  if (decodedBytes > maxBytes) {
+    throw httpError(413, 'api/payload-too-large', `Attachment exceeds limit of ${maxBytes} bytes`)
+  }
+  return Buffer.from(clean, 'base64')
+}
 
 function validateCursor(cursor) {
   if (cursor === undefined) return cursor
@@ -541,36 +619,88 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
   }
 
-  function resolveAttachments(principal, rawAttachments) {
-    if (!Array.isArray(rawAttachments)) return []
-    const resolved = new Map()
+  function resolveAttachments(principal, rawAttachments, { imagesOnly = false } = {}) {
+    if (rawAttachments === undefined || rawAttachments === null) return []
+    if (!Array.isArray(rawAttachments)) {
+      throw httpError(400, 'api/invalid-attachment', 'attachments must be an array')
+    }
+    if (rawAttachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      throw httpError(400, 'api/invalid-attachment', `A message may include at most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments`)
+    }
+    const resolved = []
+    const seenUploads = new Set()
     let total = 0
     for (const item of rawAttachments) {
-      const uploadId = typeof item === 'string' ? item : String(item?.uploadId ?? '')
-      if (resolved.has(uploadId)) continue
-      const staged = uploads.get(uploadId)
-      const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
-      if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
-      total += staged.size
-      if (total > UPLOAD_BODY_LIMIT) {
-        throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
-      }
-      // Save only metadata until the Run has acquired its slot and is ready to send.
-      const load = async signal => {
-        if (uploads.get(uploadId) !== staged) throw invalid()
-        try {
-          return await readFile(staged.path, { signal })
-        } catch (error) {
-          if (error?.code !== 'ENOENT') throw error
-          uploads.delete(uploadId)
-          throw invalid()
+      if (typeof item === 'string' || (item !== null && typeof item === 'object' && !Array.isArray(item) && item.uploadId !== undefined)) {
+        if (typeof item === 'object' && (item.data !== undefined || item.url !== undefined)) {
+          throw httpError(400, 'api/invalid-attachment', 'Attachment cannot specify both uploadId and inline data')
         }
+        const uploadId = typeof item === 'string' ? item : String(item.uploadId ?? '')
+        if (seenUploads.has(uploadId)) continue
+        const staged = uploads.get(uploadId)
+        const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+        if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
+        const detectedMime = IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined
+        if (imagesOnly && detectedMime === undefined) {
+          throw httpError(400, 'api/invalid-attachment', 'Unsupported image format; expected PNG, JPEG, WebP, or GIF')
+        }
+        total += staged.size
+        if (total > UPLOAD_BODY_LIMIT) {
+          throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
+        }
+        seenUploads.add(uploadId)
+        // Save only metadata until the Run has acquired its slot and is ready to send.
+        const load = async signal => {
+          if (uploads.get(uploadId) !== staged) throw invalid()
+          try {
+            return await readFile(staged.path, { signal })
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw error
+            uploads.delete(uploadId)
+            throw invalid()
+          }
+        }
+        resolved.push({
+          id: uploadId, fingerprint: staged.fingerprint ?? uploadId, name: staged.name, mime: detectedMime, load,
+        })
+        continue
       }
-      resolved.set(uploadId, {
-        id: uploadId, name: staged.name, mime: IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined, load,
-      })
+
+      if (item !== null && typeof item === 'object' && !Array.isArray(item) && (item.data !== undefined || item.url !== undefined)) {
+        if (item.data !== undefined && item.url !== undefined) {
+          throw httpError(400, 'api/invalid-attachment', 'Attachment cannot specify both data and url')
+        }
+        const remaining = UPLOAD_BODY_LIMIT - total
+        if (remaining <= 0) {
+          throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
+        }
+        const bytes = item.url !== undefined
+          ? decodeBase64Payload(item.url, { requireDataUrl: true, maxBytes: remaining })
+          : decodeBase64Payload(item.data, { requireDataUrl: false, maxBytes: remaining })
+        const detectedMime = mimeOf(bytes)
+        if (imagesOnly && detectedMime === undefined) {
+          throw httpError(400, 'api/invalid-attachment', 'Unsupported image format; expected PNG, JPEG, WebP, or GIF')
+        }
+        total += bytes.length
+        if (total > UPLOAD_BODY_LIMIT) {
+          throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
+        }
+        const name = cleanAttachmentName(item.name, DEFAULT_EXT_FOR_MIME.get(detectedMime) ?? 'attachment.bin')
+        const fingerprint = attachmentFingerprint(name, bytes)
+        const id = `inline_${fingerprint}`
+        resolved.push({
+          id,
+          fingerprint,
+          name,
+          mime: detectedMime,
+          load: async () => bytes,
+        })
+        continue
+      }
+
+      throw httpError(400, 'api/invalid-attachment', 'Each attachment must provide an uploadId or inline base64 data')
     }
-    return [...resolved.values()]
+    return resolved
   }
 
   function assertBotAccess(principal, id) {
@@ -709,12 +839,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       }
     },
 
-    async sendToBot(principal, botId, body, { idempotencyKey, signal } = {}) {
+    async sendToBot(principal, botId, body, { idempotencyKey, signal, imagesOnly = false } = {}) {
       requireScope(principal, 'message')
       const bot = findAuthorizedBot(principal, botId)
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
-      const attachments = resolveAttachments(principal, body.attachments)
+      const attachments = resolveAttachments(principal, body.attachments, { imagesOnly })
       if (attachments.length > 0) await auth?.reloadTokensAsync?.()
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
@@ -741,12 +871,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       return { run, replayed }
     },
 
-    async sendToGroup(principal, groupId, body, { idempotencyKey, signal } = {}) {
+    async sendToGroup(principal, groupId, body, { idempotencyKey, signal, imagesOnly = false } = {}) {
       requireScope(principal, 'message')
       const room = findAuthorizedGroup(principal, groupId)
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
-      const attachments = resolveAttachments(principal, body.attachments)
+      const attachments = resolveAttachments(principal, body.attachments, { imagesOnly })
       if (attachments.length > 0) await auth?.reloadTokensAsync?.()
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
@@ -829,12 +959,60 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       const page = await rt.mobileEndpoint('room-chat', { roomId: room.id, cursor: validateCursor(cursor) })
       const cap = Math.max(1, Math.min(200, Number(limit) || 60))
       const items = (page.items ?? []).slice(-cap).map(item => {
+        let out = item
+        const ensureCopy = () => {
+          if (out === item) out = { ...item }
+          return out
+        }
+        const sessionId = item.sessionId ?? room.id
+        if (Array.isArray(item.imageRefs) && item.imageRefs.length > 0) {
+          const images = item.imageRefs
+            .filter(ref => typeof ref?.attachmentId === 'string' && ref.attachmentId !== '')
+            .map(ref => ({
+              fileRef: runs.registerFile({
+                kind: 'image',
+                sessionId,
+                roomId: room.id,
+                attachmentId: ref.attachmentId,
+                name: ref.name || 'image',
+                mime: ref.mime || 'image/png',
+              }),
+              name: ref.name || 'image',
+              mime: ref.mime || 'image/png',
+            }))
+          if (images.length > 0) {
+            const copy = ensureCopy()
+            copy.files = [...(copy.files ?? []), ...images]
+          }
+        }
+        if (Array.isArray(item.fileRefs) && item.fileRefs.length > 0) {
+          const attached = item.fileRefs
+            .filter(ref => typeof ref?.attachmentId === 'string' && ref.attachmentId !== '')
+            .map(ref => ({
+              fileRef: runs.registerFile({
+                kind: 'attachment',
+                sessionId,
+                roomId: room.id,
+                attachmentId: ref.attachmentId,
+                name: ref.name || 'file',
+                mime: ref.mime || 'application/octet-stream',
+              }),
+              name: ref.name || 'file',
+              mime: ref.mime || 'application/octet-stream',
+            }))
+          if (attached.length > 0) {
+            const copy = ensureCopy()
+            copy.files = [...(copy.files ?? []), ...attached]
+          }
+        }
         const file = item.whole?.file
-        if (typeof file?.attachmentId !== 'string') return item
-        const fileRef = runs.registerFile({
-          kind: 'attachment', roomId: room.id, sessionId: room.id, attachmentId: file.attachmentId, mime: 'text/plain',
-        })
-        return { ...item, whole: { ...item.whole, fileRef } }
+        if (typeof file?.attachmentId === 'string') {
+          const fileRef = runs.registerFile({
+            kind: 'attachment', roomId: room.id, sessionId: room.id, attachmentId: file.attachmentId, mime: 'text/plain',
+          })
+          ensureCopy().whole = { ...item.whole, fileRef }
+        }
+        return out
       })
       return {
         groupId: room.id,
@@ -843,6 +1021,56 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         running: page.running === true,
         speaking: page.speaking ?? null,
       }
+    },
+
+    async readFile(principal, fileRef) {
+      requireScope(principal, 'read')
+      assertPrincipalCurrent(principal)
+      const desc = runs.getFileDescriptor(fileRef)
+      if (desc === undefined) throw httpError(404, 'file/not-found', 'File not found')
+      // Enforce authorization against the owning Bot or group before reading bytes.
+      if (desc.botId !== undefined) {
+        assertBotAccess(principal, desc.botId)
+      } else if (desc.roomId !== undefined) {
+        assertRoomAccess(principal, desc.roomId)
+      } else {
+        throw httpError(404, 'file/not-found', 'File not found')
+      }
+
+      let bytes
+      let mime = desc.mime ?? 'application/octet-stream'
+      let name = desc.name ?? 'file'
+      if (desc.kind === 'image') {
+        const img = await rt.mobileEndpoint('image', { sessionId: desc.sessionId, attachmentId: desc.attachmentId })
+        bytes = Buffer.from(img.data, 'base64')
+        mime = img.mime || mime
+      } else if (desc.kind === 'presented') {
+        const dl = await rt.mobileEndpoint('file-download', { sessionId: desc.sessionId, seq: desc.seq, index: desc.index })
+        bytes = Buffer.from(dl.bytes, 'base64')
+        mime = dl.mime || mime
+        name = dl.name || name
+      } else if (desc.kind === 'attachment') {
+        const dl = await rt.mobileEndpoint('file-download', { sessionId: desc.sessionId, attachmentId: desc.attachmentId })
+        bytes = Buffer.from(dl.bytes, 'base64')
+        mime = dl.mime || mime
+        name = dl.name || name
+      } else {
+        throw httpError(404, 'file/not-found', 'File not found')
+      }
+
+      await auth?.reloadTokensAsync?.()
+      assertPrincipalCurrent(principal)
+      if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
+      else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
+
+      const sniffedImageMime = mimeOf(bytes)
+      const declaredBase = typeof mime === 'string' ? mime.split(';')[0].trim().toLowerCase() : ''
+      const resolvedMime = sniffedImageMime !== undefined
+        ? sniffedImageMime
+        : IMAGE_MIMES.has(declaredBase)
+          ? 'application/octet-stream'
+          : safeMimeType(mime)
+      return { bytes, mime: resolvedMime, sniffedImageMime: sniffedImageMime ?? null, name }
     },
 
     async readMemory(principal, { kind, targetId, q, scope }) {
@@ -1310,33 +1538,31 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     checkCapacity()
     const contentType = String(req.headers['content-type'] ?? '').toLowerCase()
     let name = 'upload.bin'
-    let mime = 'application/octet-stream'
     let bytes
 
     if (contentType.includes('application/json')) {
-      const body = await readJsonBody(req, UPLOAD_BODY_LIMIT)
-      if (typeof body.data !== 'string' || body.data === '') {
+      const body = await readJsonBody(req, MULTIMODAL_JSON_BODY_LIMIT)
+      if (typeof body.data !== 'string' || body.data.trim() === '') {
         throw httpError(400, 'api/invalid', 'Base64 data is required')
       }
-      name = String(body.name ?? 'upload.bin').replace(/[/\\]/g, '_').slice(0, 120) || 'upload.bin'
-      mime = String(body.mime ?? body.mediaType ?? 'application/octet-stream').slice(0, 100)
-      bytes = Buffer.from(body.data, 'base64')
-      if (bytes.length > UPLOAD_BODY_LIMIT) {
-        throw httpError(413, 'api/payload-too-large', 'Upload exceeds 32 MiB limit')
-      }
+      name = cleanAttachmentName(body.name, 'upload.bin')
+      bytes = decodeBase64Payload(body.data, { maxBytes: UPLOAD_BODY_LIMIT })
     } else {
       bytes = await readBodyBuffer(req, UPLOAD_BODY_LIMIT)
       if (bytes.length === 0) throw httpError(400, 'api/invalid', 'Empty upload body')
-      const headerName = String(req.headers['x-filename'] ?? 'upload.bin')
-      name = headerName.replace(/[/\\]/g, '_').slice(0, 120) || 'upload.bin'
-      mime = contentType.split(';')[0].trim() || 'application/octet-stream'
+      let headerName = String(req.headers['x-filename'] ?? 'upload.bin')
+      if (typeof req.headers['x-filename-utf8'] === 'string' && req.headers['x-filename-utf8'].trim() !== '') {
+        headerName = decodePath(req.headers['x-filename-utf8'].trim())
+      }
+      name = cleanAttachmentName(headerName, 'upload.bin')
     }
 
     await auth?.reloadTokensAsync?.()
     assertPrincipalCurrent(principal)
     if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     checkCapacity(bytes.length)
-    mime = mimeOf(bytes) ?? 'application/octet-stream'
+    const mime = mimeOf(bytes) ?? 'application/octet-stream'
+    const fingerprint = attachmentFingerprint(name, bytes)
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
     const filePath = join(uploadsDir, uploadId)
     pendingUploads.set(uploadId, { tokenId: principal.keyId, size: bytes.length })
@@ -1366,7 +1592,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
         }
         assertCanStage()
-        uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
+        uploads.set(uploadId, { id: uploadId, fingerprint, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
       } catch (error) {
         // EEXIST means the file was never created by us (flag 'wx'): deleting
         // someone else's file would be wrong, so only clean up our own writes.
@@ -1385,46 +1611,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   }
 
   async function handleFileDownload(res, principal, fileRef) {
-    requireScope(principal, 'read')
-    const desc = runs.getFileDescriptor(fileRef)
-    if (desc === undefined) throw httpError(404, 'file/not-found', 'File not found')
-    // Enforce authorization against the owning Bot or group before reading bytes.
-    if (desc.botId !== undefined) {
-      const access = principal.assertBotAccess(desc.botId)
-      if (!access.ok) throw httpError(access.status, access.code, access.message)
-    } else if (desc.roomId !== undefined) {
-      const access = principal.assertRoomAccess(desc.roomId)
-      if (!access.ok) throw httpError(access.status, access.code, access.message)
-    } else {
-      throw httpError(404, 'file/not-found', 'File not found')
-    }
-
-    let bytes
-    let mime = desc.mime ?? 'application/octet-stream'
-    let name = desc.name ?? 'file'
-    if (desc.kind === 'image') {
-      const img = await rt.mobileEndpoint('image', { sessionId: desc.sessionId, attachmentId: desc.attachmentId })
-      bytes = Buffer.from(img.data, 'base64')
-      mime = img.mime || mime
-    } else if (desc.kind === 'presented') {
-      const dl = await rt.mobileEndpoint('file-download', { sessionId: desc.sessionId, seq: desc.seq, index: desc.index })
-      bytes = Buffer.from(dl.bytes, 'base64')
-      mime = dl.mime || mime
-      name = dl.name || name
-    } else if (desc.kind === 'attachment') {
-      const dl = await rt.mobileEndpoint('file-download', { sessionId: desc.sessionId, attachmentId: desc.attachmentId })
-      bytes = Buffer.from(dl.bytes, 'base64')
-      mime = dl.mime || mime
-      name = dl.name || name
-    } else {
-      throw httpError(404, 'file/not-found', 'File not found')
-    }
-
-    await auth?.reloadTokensAsync?.()
-    assertPrincipalCurrent(principal)
-    if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
-    else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
-
+    const { bytes, mime, name } = await service.readFile(principal, fileRef)
     res.writeHead(200, {
       'content-type': safeMimeType(mime),
       'content-length': bytes.length,
@@ -1580,7 +1767,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           return true
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req)
+          requireScope(principal, 'message')
+          const body = await readJsonBody(req, MULTIMODAL_JSON_BODY_LIMIT)
           const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
           const wantsStream = body.stream === true || String(req.headers.accept ?? '').includes('text/event-stream')
           const abort = createRequestAbortSignal(req, res)
@@ -1679,7 +1867,8 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           return true
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req)
+          requireScope(principal, 'message')
+          const body = await readJsonBody(req, MULTIMODAL_JSON_BODY_LIMIT)
           const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
           const wantsStream = body.stream === true || String(req.headers.accept ?? '').includes('text/event-stream')
           const abort = createRequestAbortSignal(req, res)
