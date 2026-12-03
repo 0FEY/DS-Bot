@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -297,14 +297,21 @@ test('work past the grace lets the round go on, and the member that asked answer
   assert.deepEqual(host.agentOf('gc').calls, [])
 })
 
-// 公开#165: asked in a group to hand out work, Chief sent it with message_bot. Members
-// did it in their own chats, apart from the group (Bots outside the group too), and
-// again when called in the group.
-test('delegate_work from a group to one of its members calls it there, as "@Name" would', async (t) => {
+// #165: delegate_work keeps the assignment in the group and wakes only the named member.
+test('same-room post_to_group points the Bot to delegate_work, which calls the member in the group', async (t) => {
   const host = await start(t)
+  const delegation = rt.teamTools.find(tool => tool.name === 'delegate_work')
+  assert.match(delegation.description, /set the "to" parameter to the exact name of one group member/)
+  assert.match(delegation.description, /Mentions in your group replies are for display only/)
   const first = host.round('c1', host.say('@Chief 安排一下文档'))
   await settle(() => host.agentOf('ga').calls.length === 1)
   host.begin('ga')
+  const refused = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 把文档整理好', intent: 'request' }, 'ga')
+  assert.match(refused, /Write your message as your reply/)
+  assert.match(refused, /Mentions in your reply are for display only/)
+  assert.match(refused, /Use delegate_work to assign work to group members/)
+  assert.equal(host.agentOf('r1').calls.length, 0)
+  assert.equal(host.agentOf('gb').calls.length, 0)
   const sent = await host.tool('delegate_work', { to: 'Writer', goal: '把文档整理好' }, 'ga')
   assert.match(sent, /^Called Writer in "Ops"/)
   host.finish('ga', '@Writer 接手了，安排好了。')
@@ -1012,7 +1019,7 @@ test('read_group_chat reads textless events among messages and keeps seq reads c
   const events = [
     [{ kind: 'notice', reason: 'missed', names: ['Writer'], minutes: 5 }, '[Writer did not answer within 5 minutes, so this round moved on without it. If it is still working, it posts its result later as a late reply; if it is urgent, the user can write here or the admin can follow up.]'],
     [{ kind: 'notice', reason: 'paused', names: ['Writer'], limit: 6 }, '[Paused: Bots waited on the same unresolved step without measurable progress. Waiting for the user to continue or stop.]'],
-    [{ kind: 'notice', reason: 'admin-passed', names: ['Chief'] }, '[Chief did not answer or call anyone; call a member with @Name.]'],
+    [{ kind: 'notice', reason: 'admin-passed', names: ['Chief'] }, '[Chief did not answer or delegate to anyone. The user can address a member with @Name.]'],
     [{ kind: 'lookup' }, '[Writer looked up its own chat]'],
     [{ kind: 'resumed' }, "[Writer's work here was cut off when DeepSeek Harness restarted; it is picking it back up and posts when done]"],
     [{ kind: 'cut' }, "[Writer's work here was cut off by a restart again, so it stopped; ask it to go on if it still matters]"],
@@ -1098,6 +1105,7 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   const host = await start(t)
   await host.tool('delegate_work', { to: 'Chief', goal: '让群里看一下文档' }, 'c')
   host.begin('a')
+  const before = Date.now()
   const posted = await host.tool('post_to_group', { group: 'Ops', message: '@Writer 看一下文档', report_back: true }, 'a')
   assert.match(posted, /your answer goes to Tester once all of it is back\.$/)
   host.finish('a', '已经让 Writer 去看了。')
@@ -1106,6 +1114,8 @@ test('replies a post waits for are work handed on: the answer to the Bot that as
   assert.deepEqual([waiting.work.waiting.a.bots, waiting.work.waiting.a.rooms, waiting.work.waiting.a.for], [[], ['r1'], ['c']])
   // The menu gives up the wait by its group's name.
   assert.deepEqual(waiting.work.waiting.a.waits.map(item => [item.room, item.name, typeof item.id]), [['r1', 'Ops', 'string']])
+  const [{ at }] = waiting.work.waiting.a.waits
+  assert.ok(at >= before && at <= Date.now())
   const done = host.round('c1', host.takePost())
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
@@ -2051,7 +2061,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   for (const callId of ['k1', 'k2', 'k3', 'k4']) host.emit('gb', 'tool/result', { callId })
   host.finish('gb', '...')
   await settle(() => result() !== undefined)
-  assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice\n\n...'])
+  assert.deepEqual(logLines(host).filter(line => line.botId === 'b').map(line => line.text), ['...', ellipsis, 'buy rice', '...'])
 
   const second = host.round('c2', host.say('@Writer 再看一眼'))
   await settle(() => host.agentOf('gb').calls.length === 2)
@@ -2060,7 +2070,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   host.emit('gb', 'tool/result', { callId: 'k5' })
   host.finish('gb', '好了。')
   await settle(() => second() !== undefined)
-  assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 2)
+  assert.equal(logLines(host).filter(line => line.botId === 'b' && line.text === '...').length, 3)
 
   const third = host.round('c3', host.say('@Tester 看一下'))
   await settle(() => host.agentOf('gc').calls.length === 1)
@@ -2194,7 +2204,7 @@ test('a final that repeats an older flushed line is kept while a newer line is s
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', 'Tests passed')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change\n\nTests passed'])
+  assert.deepEqual(writerText(host), ['Tests passed', 'Rechecking after another change', 'Tests passed'])
 })
 
 test('a final that repeats the line still held is stored once', async (t) => {
@@ -2225,7 +2235,7 @@ test('a member whose every message went out while it worked counts as posted, no
 
 const codexProvider = 'local-codex-cli'
 
-function codexGroupAdapter(t) {
+function codexGroupAdapter(t, args = []) {
   const cwd = mkdtempSync(join(tmpdir(), 'ds-bot-codex-group-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const adapter = new LocalAgentAdapter({
@@ -2236,12 +2246,74 @@ function codexGroupAdapter(t) {
     saveRecord: () => {},
     toolsFor: () => [],
     spawnEngine: (_kind, route, spec) => new CodexEngine(route, {
-      ...spec, command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url))],
+      ...spec, command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url)), ...args],
     }, { findExecutable: path => path }),
   })
   t.after(() => adapter.dispose())
   return adapter
 }
+
+test('a cold Codex group delegation still returns its result after 64 seconds of thread startup', { timeout: 20_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const provider = codexProvider
+  const host = await start(t, undefined, undefined, undefined, { b: { model: `${provider}/default` } })
+  const gate = join(host.home, 'release-thread-start')
+  const record = join(host.home, 'codex-rpc.jsonl')
+  const methods = () => existsSync(record)
+    ? readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line).method)
+    : []
+  const adapter = codexGroupAdapter(t, ['--thread-start-gate', gate, '--record', record, '--text-only'])
+  const first = host.round('codex-cold-delegation', host.say('@Chief ask Writer for a report'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'Write the report' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+
+  const [child] = activeCallWorks('r1').filter(work => work.botId === 'b')
+  const [call] = rt.coordDb.listCalls({ childWorkId: child.workId })
+  const snapshot = () => ({
+    parent: rt.coordDb.getWork(call.parentWorkId)?.status,
+    child: rt.coordDb.getWork(child.workId)?.status,
+    call: rt.coordDb.getCall(call.callId)?.status,
+  })
+  const message = host.begin('gb')
+  let report
+  let failure
+  const completed = (async () => {
+    try {
+      for await (const chunk of adapter.stream({ provider, model: 'default', sessionId: 'gb', messages: [{ ...message, role: 'user' }] })) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'text') report = chunk.block.text
+      }
+      host.finish('gb', report)
+    } catch (error) {
+      failure = { code: error.code, message: error.message }
+      host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'error', error: failure } })
+    }
+  })()
+  await settle(() => methods().includes('thread/start'))
+  t.mock.timers.tick(60_000)
+  await loopTurn()
+  const atDeadline = snapshot()
+  t.mock.timers.tick(4_000)
+  writeFileSync(gate, '')
+  await settle(() => failure !== undefined || methods().includes('thread/start:replied'))
+  await completed
+  await settle(() => host.agentOf('ga').calls.length === 2 || first() !== undefined)
+
+  const observed = { atDeadline, settled: snapshot(), methods: methods(), failure, writerTurns: host.agentOf('gb').calls.length }
+  assert.deepEqual(observed.settled, { parent: 'done', child: 'done', call: 'done' }, JSON.stringify(observed))
+  assert.equal(atDeadline.call, 'open')
+  assert.deepEqual(observed.methods, ['thread/start', 'thread/start:replied', 'turn/start'])
+  assert.equal(observed.writerTurns, 1)
+  assert.ok(report && report.startsWith('ok:'))
+  assert.ok(text(host.agentOf('ga').calls[1]).includes(report))
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => first() !== undefined)
+  assert.ok(writerText(host).includes(report))
+})
 
 test('Codex group turns show progress during a single CLI step and do not repeat it at completion', async (t) => {
   const provider = codexProvider
@@ -2262,7 +2334,7 @@ test('Codex group turns show progress during a single CLI step and do not repeat
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await settle(() => result() !== undefined)
   assert.deepEqual(firstProgress ?? [], ['Starting step 1.'])
-  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.\n\nAll steps completed.'])
+  assert.deepEqual(writerText(host), ['Starting step 1.', 'Starting step 2.\n\nStarting step 3.', 'All steps completed.'])
 })
 
 test('a Codex group turn retries a promise that was already shown before reasoning', async (t) => {
@@ -2434,7 +2506,7 @@ test('a Codex written-call retry preserves buffered group progress', async (t) =
   assert.match(text(retry), /wrote a tool call as plain text/)
   host.finish('gb', 'The logs show a port conflict.')
   await settle(() => result() !== undefined)
-  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.\n\nThe logs show a port conflict.'])
+  assert.deepEqual(writerText(host), ['I found the build logs.', 'Reading the log headers.', 'The logs show a port conflict.'])
 })
 
 test('a Codex group turn keeps a repeated conclusion after a correction without retrying', async (t) => {
@@ -2633,7 +2705,13 @@ test('after the round went on, lines a member writes close together reach the gr
   await settle(() => host.agentOf('r1').calls.length === 1)
   const done = host.takePost()
   assert.deepEqual([done.source.late, done.source.done, done.source.askedBy], [true, true, 'a'])
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '索引也改完了。\n\n整理好了，在 docs/ 下。'))
+  // No settle-loop here: the held-step flush is awaited ahead of the final reply and
+  // both draw synchronously before the wake relay can be enqueued, so the in-memory
+  // room log is already final once the relay exists.
+  const batch = rt.roomOf('r1').log.filter(line => line.botId === 'b')
+  assert.equal(batch.at(-1).text, '整理好了，在 docs/ 下。', 'the final bubble carries only the final answer')
+  assert.equal(batch.find(line => line.text === '索引也改完了。') !== undefined, true, 'the held step line went out as its own post')
+  assert.ok(batch.find(line => line.text === '索引也改完了。')?.seq < batch.at(-1).seq, 'the held step line lands before the final answer')
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
   await settle(() => true)
   assert.deepEqual(host.agentOf('r1').calls, [])
@@ -6455,6 +6533,263 @@ test('startup settleRoomBatches recovers completed cold delivery and keeps paren
     host.finish('ga', 'Chief got recovered summary.')
     await settle(() => r() !== undefined)
   }
+})
+
+test('stopMemberWork and stopRoomWork kill running background shell jobs, isolate sessions, tolerate kill errors, suppress stopped job wakeups without dropping queued/joined work, and recover on REPLY_KIND/schedule', async (t) => {
+  const killed = []
+  let jobsByOwner = {
+    gb: [
+      { id: 'bg-job-err', status: 'running' },
+      { id: 'bg-job-1', status: 'running' },
+    ],
+    b: [{ id: 'dm-job-1', status: 'running' }],
+  }
+  const fakeJobs = {
+    list: (sessionId) => jobsByOwner[sessionId] ?? [],
+    kill: (jobId, owner, reason) => {
+      killed.push({ jobId, owner, reason })
+      if (jobId === 'bg-job-err') throw new Error('unknown job bg-job-err')
+      const list = jobsByOwner[owner] ?? []
+      const target = list.find(j => j.id === jobId)
+      if (!target || target.status !== 'running') return 'already-finished'
+      jobsByOwner[owner] = list.map(j => (j.id === jobId ? { ...j, status: 'stopping' } : j))
+      return 'requested'
+    },
+  }
+  let host
+  const liveAgents = new Map()
+  host = await start(t, { mode: 'open' }, {
+    jobs: fakeJobs,
+    agents: { list: () => [...liveAgents.values()], get: id => liveAgents.get(id) },
+  })
+
+  // Register gb as live in memory and mirror real dsh-agent-loop cancel(reason, { keepInbox }) contract:
+  // without `{ keepInbox: true }`, cancel clears inbox.nextStep and inbox.nextTurn!
+  const gbAgent = host.agentOf('gb')
+  const origCancel = gbAgent.cancel.bind(gbAgent)
+  gbAgent.cancelCalls = []
+  gbAgent.cancel = (reason, options) => {
+    gbAgent.cancelCalls.push({ reason, options })
+    if (options?.keepInbox !== true) {
+      gbAgent.inbox.nextStep.length = 0
+      gbAgent.inbox.nextTurn.length = 0
+    }
+    return origCancel(reason)
+  }
+  liveAgents.set('gb', gbAgent)
+
+  // Enqueue pre-existing tool-jobs notices in gb's inbox before stopping.
+  gbAgent.inbox.nextStep.push({ id: 'queued-tj-1', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-1 (bash: sleep) finished [status: killed]' }] })
+  gbAgent.inbox.nextTurn.push({ id: 'queued-tj-2', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-err (bash: sleep) finished [status: killed]' }] })
+
+  const stoppedSingle = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedSingle, true)
+  // Both group jobs attempted despite bg-job-err throwing; DM job untouched.
+  assert.equal(killed.some(k => k.jobId === 'bg-job-err' && k.owner === 'gb'), true)
+  assert.equal(killed.some(k => k.jobId === 'bg-job-1' && k.owner === 'gb' && k.reason === 'stopped in group'), true)
+  assert.equal(killed.some(k => k.owner === 'b'), false)
+  assert.equal(jobsByOwner.b[0].status, 'running')
+  assert.equal(gbAgent.inbox.nextStep.length, 0)
+  assert.equal(gbAgent.inbox.nextTurn.length, 0)
+
+  // Late tool-jobs settlement for killed bg-job-1 arriving via inbox/spliced is removed immediately.
+  const lateMsg = { id: 'late-tj-3', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-1 (bash: sleep) finished [status: killed]' }] }
+  gbAgent.inbox.nextTurn.push(lateMsg)
+  host.emit('gb', 'agent/inbox/spliced', { target: 'next-turn', inserted: [lateMsg] })
+  await settle(() => gbAgent.inbox.nextTurn.length === 0)
+
+  // Late tool-jobs turn that raced into user/message must cancel with `{ keepInbox: true }`
+  // so queued real work survives, AND must redeliver concurrent `entry.joined` room requests on turn/end!
+  const queuedRealWork = { id: 'real-work-1', source: { kind: 'user' }, content: [{ type: 'text', text: 'New real assignment' }] }
+  gbAgent.inbox.nextTurn.push(queuedRealWork)
+  const postsBefore = rt.roomOf('r1').log.length
+  const cancelsBefore = gbAgent.cancelCalls.length
+  const gbCallsBefore = gbAgent.calls.length
+  host.emit('gb', 'turn/start', { turn: 77 })
+  host.emit('gb', 'user/message', { source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-err (bash: sleep) finished [status: killed]' }] })
+  // Simulate a fresh group call steered into this suppressed turn before turn/end.
+  host.emit('gb', 'user/message', {
+    source: { kind: 'bot', role: 'room', roomId: 'r1', exchangeId: 'ex-joined-during-suppressed', senderSessionId: 'r1', askedBy: 'a' },
+    content: [{ type: 'text', text: 'Fresh room task' }],
+  })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: 'Should never post to room' }] } })
+  host.emit('gb', 'turn/end', { turn: 77, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } } })
+  await settle(() => gbAgent.cancelCalls.length > cancelsBefore)
+  assert.equal(gbAgent.cancelCalls.at(-1).options?.keepInbox, true, 'suppressive cancel must pass { keepInbox: true }')
+  assert.equal(gbAgent.inbox.nextTurn.some(m => m.id === 'real-work-1'), true, 'queued real work must not be wiped by suppressive cancel')
+  assert.equal(rt.roomOf('r1').log.length, postsBefore, 'suppressed fake turn must not post lateRoomReply')
+  await settle(() => gbAgent.calls.length > gbCallsBefore)
+  assert.equal(gbAgent.calls.at(-1).source?.exchangeId, 'ex-joined-during-suppressed', 'joined room call must be redelivered on suppressed turn/end')
+
+  // After waking via REPLY_KIND (`user-question-reply`) or `schedule`, a new background job's notice is NOT suppressed!
+  const newJobNotice = { id: 'new-tj-1', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-fresh (bash: build) finished [status: completed]' }] }
+  gbAgent.inbox.nextTurn.length = 0
+  host.emit('gb', 'agent/inbox/spliced', { target: 'next-turn', inserted: [{ id: 'reply-wake', source: { kind: 'user-question-reply' } }] })
+  gbAgent.inbox.nextTurn.push(newJobNotice)
+  host.emit('gb', 'agent/inbox/spliced', { target: 'next-turn', inserted: [newJobNotice] })
+  assert.equal(gbAgent.inbox.nextTurn.some(m => m.id === 'new-tj-1'), true, 'new job notice after REPLY_KIND wake must not be dropped')
+
+  // stopRoomWork also stops newly running group jobs.
+  jobsByOwner.gb = [{ id: 'bg-job-2', status: 'running' }]
+  rt.live.set('gb', { turn: 1 })
+  const stoppedRoom = await host.call('stop-room-work', { roomId: 'r1' })
+  assert.equal(stoppedRoom.ok, true)
+  assert.equal(stoppedRoom.value, true)
+  assert.equal(killed.some(k => k.jobId === 'bg-job-2' && k.owner === 'gb'), true)
+})
+
+test('stopMemberWork cancels pending approvals (including real subagent lineage), stops subagent jobs without reviving disposed children, and does not supersede co-room task reviews', async (t) => {
+  const killed = []
+  let jobsByOwner = {
+    'sub-child-1': [{ id: 'sub-job-1', status: 'running' }],
+  }
+  const subAgent = {
+    id: 'sub-child-1',
+    session: { id: 'sub-child-1', header: { parentSession: 'gb', origin: 'subagent' } },
+    cancelled: [],
+    cancel(reason) { this.cancelled.push(reason) },
+  }
+  const fakeAgents = new Map([['sub-child-1', subAgent]])
+  const fakeJobs = {
+    list: (sessionId) => jobsByOwner[sessionId] ?? [],
+    kill: (jobId, owner, reason) => {
+      killed.push({ jobId, owner, reason })
+      jobsByOwner[owner] = (jobsByOwner[owner] ?? []).map(j => (j.id === jobId ? { ...j, status: 'killed' } : j))
+      return 'requested'
+    },
+  }
+  const resolvedIds = []
+  const host = await start(t, { mode: 'open' }, {
+    jobs: fakeJobs,
+    agents: { list: () => [...fakeAgents.values()], get: id => fakeAgents.get(id) },
+    subagents: {
+      interrupt: async (childId) => { fakeAgents.delete(childId) },
+    },
+  })
+  const origResolve = host.ctx.sessionController.resolveAgent
+  host.ctx.sessionController.resolveAgent = async (sid) => {
+    resolvedIds.push(sid)
+    return origResolve(sid)
+  }
+
+  const cancelledSessions = []
+  const origCancelApprovals = rt.cancelApprovals
+  let reviewCancelCalled = false
+  const origCancelReviews = rt.cancelApprovalReviews
+  rt.cancelApprovals = (sid) => { cancelledSessions.push(sid); origCancelApprovals?.(sid) }
+  rt.cancelApprovalReviews = (...args) => { reviewCancelCalled = true; return origCancelReviews?.(...args) }
+
+  // Parent turn is idle, only descendant subagent + subagent job are active.
+  // Interrupting sub-child-1 removes it from fakeAgents; stopSessionJobs must NOT call resolveAgent('sub-child-1')!
+  const stoppedSub = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedSub, true)
+  assert.equal(killed.some(k => k.jobId === 'sub-job-1' && k.owner === 'sub-child-1'), true)
+  assert.equal(cancelledSessions.includes('sub-child-1'), true)
+  assert.equal(cancelledSessions.includes('gb'), true)
+  assert.equal(resolvedIds.includes('sub-child-1'), false, 'must not revive interrupted subagent via resolveAgent')
+  assert.equal(resolvedIds.includes('gb'), false, 'idle parent session must not be revived by clearQueuedToolJobNotices')
+  assert.equal(reviewCancelCalled, false)
+
+  // Real approvals.js lineageSessionIds check: a pending approval owned by a descendant subagent
+  // must make waitsForApproval('gb') === true and be cancelled by stopMemberWork('r1', 'b') even when parent is idle!
+  rt.cancelApprovals = origCancelApprovals
+  jobsByOwner = {}
+  const subApprovalAgent = { id: 'sub-child-approval', session: { id: 'sub-child-approval', header: { parentSession: 'gb', origin: 'subagent' } } }
+  const approvalHandler = host.ctx.listeners.get('approval/request')?.[0]
+  assert.equal(typeof approvalHandler, 'function')
+  const approvalPromise = approvalHandler({
+    agent: subApprovalAgent,
+    toolName: 'bash',
+    reason: 'subagent approval test',
+  }, () => 'rejected')
+  await settle(() => rt.waitsForApproval('gb') === true)
+  const stoppedApprovalOnly = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedApprovalOnly, true)
+  assert.equal(rt.waitsForApproval('gb'), false)
+  const decision = await approvalPromise
+  assert.equal(decision, 'cancelled')
+})
+
+test('stopMemberWork/stopRoomWork surface resolveAgent failures after running cleanup, keep job suppression if inbox.remove returns false, and preserve ended subagent job lineage across agent/disposed', async (t) => {
+  const killed = []
+  let jobsByOwner = {
+    gb: [{ id: 'bg-job-fail-cleanup', status: 'running' }],
+    'sub-ended-job': [{ id: 'sub-orphan-job', status: 'running' }],
+  }
+  const fakeJobs = {
+    list: (sessionId) => jobsByOwner[sessionId] ?? [],
+    kill: (jobId, owner, reason) => {
+      killed.push({ jobId, owner, reason })
+      jobsByOwner[owner] = (jobsByOwner[owner] ?? []).map(j => (j.id === jobId ? { ...j, status: 'killed' } : j))
+      return 'requested'
+    },
+  }
+  const subEndedAgent = {
+    id: 'sub-ended-job',
+    session: { id: 'sub-ended-job', header: { parentSession: 'gb', origin: 'subagent' } },
+  }
+  const liveAgents = new Map([['sub-ended-job', subEndedAgent]])
+  const host = await start(t, { mode: 'open' }, {
+    jobs: fakeJobs,
+    agents: { list: () => [...liveAgents.values()], get: id => liveAgents.get(id) },
+  })
+
+  // 1) Ended subagent with a still-running background job survives `agent/disposed` -> `forgetSessionTurn`
+  //    so `stopMemberWork` still finds and kills its orphaned job.
+  for (const fn of host.ctx.listeners.get('subagent/start') ?? []) fn({ id: 'sub-ended-job' })
+  for (const fn of host.ctx.listeners.get('subagent/end') ?? []) fn({ id: 'sub-ended-job', stopReason: 'completed' })
+  liveAgents.delete('sub-ended-job')
+  for (const fn of host.ctx.listeners.get('agent/disposed') ?? []) fn({ agent: { id: 'sub-ended-job' } })
+  const stoppedOrphan = await rt.stopMemberWork('r1', 'b')
+  assert.equal(stoppedOrphan, true)
+  assert.equal(killed.some(k => k.jobId === 'sub-orphan-job' && k.owner === 'sub-ended-job'), true, 'ended+disposed subagent running job must still be killed')
+
+  // 2) `agent/inbox/spliced` must NOT consume stopped jobId when `inbox.remove` returns false
+  //    (message already dequeued by the agent loop), so `user/message` still suppresses the fake turn.
+  const gbAgent = host.agentOf('gb')
+  const origCancel = gbAgent.cancel.bind(gbAgent)
+  gbAgent.cancelCalls = []
+  gbAgent.cancel = (reason, options) => {
+    gbAgent.cancelCalls.push({ reason, options })
+    return origCancel(reason)
+  }
+  liveAgents.set('gb', gbAgent)
+  jobsByOwner.gb = [{ id: 'bg-job-raced', status: 'running' }]
+  assert.equal(await rt.stopMemberWork('r1', 'b'), true)
+  // Also verify forgetSessionTurn does not wipe stoppedJobIdsBySession before late settlement arrives.
+  rt.forgetSessionTurn('gb')
+  const racedNotice = { id: 'already-dequeued-msg', source: { kind: 'tool-jobs', form: 'notice' }, content: [{ type: 'text', text: 'background job bg-job-raced (bash: sleep) finished [status: killed]' }] }
+  // Message is NOT in inbox -> inbox.remove returns false!
+  host.emit('gb', 'agent/inbox/spliced', { target: 'next-turn', inserted: [racedNotice] })
+  const cancelsBefore = gbAgent.cancelCalls.length
+  host.emit('gb', 'turn/start', { turn: 88 })
+  host.emit('gb', 'user/message', { source: racedNotice.source, content: racedNotice.content })
+  await settle(() => gbAgent.cancelCalls.length > cancelsBefore)
+  assert.equal(gbAgent.cancelCalls.at(-1).options?.keepInbox, true, 'raced tool-jobs turn must still be suppressed when inbox.remove returned false')
+  host.emit('gb', 'turn/end', { turn: 88, reason: { kind: 'aborted', reason: { kind: 'hook', reason: 'ds-bot/stopped' } } })
+
+  // 3) When `resolveAgent` fails for a running member, `stopRoomWork` still cleans up that member's
+  //    background jobs AND cancels other running members, but reports the failure instead of `{ ok: true, value: true }`.
+  const gcAgent = host.agentOf('gc')
+  const origGcCancel = gcAgent.cancel.bind(gcAgent)
+  let gcCancelled = 0
+  gcAgent.cancel = (reason) => { gcCancelled += 1; return origGcCancel(reason) }
+  jobsByOwner.gb = [{ id: 'bg-job-after-resolve-fail', status: 'running' }]
+  rt.live.set('gb', { turn: 91 })
+  rt.live.set('gc', { turn: 92 })
+  const origResolve = host.ctx.sessionController.resolveAgent
+  host.ctx.sessionController.resolveAgent = async (sid) => {
+    if (sid === 'gb') throw new Error('resolveAgent boom for gb')
+    return origResolve(sid)
+  }
+  const postsBeforeFail = rt.roomOf('r1').log.length
+  const stopRoomRes = await host.call('stop-room-work', { roomId: 'r1' })
+  assert.equal(stopRoomRes.ok, false, 'stop-room-work must report failure when a running member could not be resolved/cancelled')
+  assert.match(String(stopRoomRes.error?.message ?? stopRoomRes.error ?? ''), /resolveAgent boom for gb/)
+  assert.equal(gcCancelled, 1, 'other running member must still be cancelled')
+  assert.equal(killed.some(k => k.jobId === 'bg-job-after-resolve-fail' && k.owner === 'gb'), true, 'cleanup for the failing member must still run')
+  const newStoppedForB = rt.roomOf('r1').log.slice(postsBeforeFail).filter(p => p.botId === 'b' && p.kind === 'stopped')
+  assert.equal(newStoppedForB.length, 0, 'failing member must not falsely post kind=stopped')
 })
 
 test('#2551: post_to_group with @mention of a member already executing the same task privately wakes nobody and merges the input', async (t) => {

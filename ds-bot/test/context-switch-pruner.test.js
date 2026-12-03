@@ -90,7 +90,7 @@ async function bootRealDshBot(t, {
     }
     async *stream(req) {
       const sys = req.system ?? ''
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const lastText = (req.messages?.at(-1)?.content ?? []).map(b => b.text ?? '').join('\n')
         const isSteward = sys.includes('context steward')
         const isNote = !isSteward && /handoff note/i.test(lastText)

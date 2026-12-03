@@ -21,7 +21,7 @@ import { mergeRescuedDraft, readRescuedForChat } from '../../../ds-bot/src/clien
 import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
-import { quoteMarkdown } from '../../../ds-bot/src/client/text-annotation.js'
+import { annotatedMessage } from '../../../ds-bot/src/client/text-annotation.js'
 import { WidgetDock } from '../../../ds-bot/src/client/widget-cell.js'
 import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
 import { ApprovalDock } from './approval-dock.js'
@@ -528,9 +528,8 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   const inputActions = useInput(field, textRef, setText, setCaret, noteDraftEdit)
   useEffect(() => {
     if (!insertQuoteRef) return undefined
-    insertQuoteRef.current = (raw) => {
-      const quoted = quoteMarkdown(String(raw ?? ''))
-      if (quoted === '') return false
+    insertQuoteRef.current = (raw, annotation = '') => {
+      const quoted = annotatedMessage(String(raw ?? ''), annotation)
       const existing = textRef.current ?? ''
       const prefix = existing === '' ? '' : existing.endsWith('\n\n') ? '' : existing.endsWith('\n') ? '\n' : '\n\n'
       return inputActions.insertText(`${prefix}${quoted}\n\n`, { start: existing.length, end: existing.length })
@@ -636,6 +635,10 @@ export const Composer = memo(function Composer({ sessionId, placeholder, disable
   useLayoutEffect(() => {
     const node = field.current
     if (!node) return
+    if (!text) {
+      if (node.style.height !== '') node.style.height = ''
+      return
+    }
     node.style.height = 'auto'
     node.style.height = `${node.scrollHeight}px`
   }, [text])

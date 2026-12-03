@@ -1,9 +1,9 @@
-import { scaleCss } from './css-scale.js'
 import { INKS } from './inks.js'
 import { DEFAULT_MASK } from './characters.js'
 import { MENTION_ORIGIN } from './text.js'
 import { SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, SPRING_STRETCH, SPRING_POP, spring } from './motion.js'
 import { DSH_NARROW } from './frame-layout.js'
+export { installStyles, installLastStyles, installCompiledStyles } from './style-install.js'
 
 // The pill stretches for "Memory updated" on SPRING_STRETCH, and its icon pops on
 // SPRING_POP; it closes on SPRING_SHAPE.
@@ -402,6 +402,7 @@ html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] 
 .bt-dialog{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-dialog .bt-head{height:62px}
 .bt-dialog-log{flex:1;overflow-y:auto;padding:8px 16px 20px;width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;box-sizing:border-box}
+.bt-clean-history .bt-dialog-log{max-height:55vh}
 .bt-dialog-foot{display:flex;justify-content:center;padding:10px 10px 16px}
 .bt-exchange{animation:bt-sheet-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .24s ease-out both}
 .bt-exchange[data-leaving]{animation:bt-sheet-out .22s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
@@ -1018,9 +1019,15 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-ver{flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 .bt-la-path{font-size:12px;line-height:16px;font-family:var(--bt-mono);color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-la-note{margin-top:2px}
-.bt-la-actions{gap:8px}
+.bt-la-actions{gap:8px;flex-wrap:wrap}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
+.bt-la-quota{padding:10px 16px 12px;border-top:.5px solid var(--bt-line)}
+.bt-la-quota-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.bt-la-quota-group{margin-top:10px;overflow-wrap:anywhere}
+.bt-la-quota-label{margin:0;font-size:13px;line-height:18px;font-weight:500}
+.bt-la-quota-windows{list-style:none;margin:4px 0 0;padding:0;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
+.bt-la-quota-windows>li{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;padding:3px 0}
 .bt-set-form{display:flex;flex-direction:column;gap:12px;padding:14px 16px}
 .bt-set-form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .bt-set-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
@@ -1781,7 +1788,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
   .bt-utools[data-open]{opacity:1;visibility:visible}
   .bt-utools button{width:44px;height:44px}
 }
-body[data-bt-room] .bt-voice{display:none!important}
+:is(body[data-bt-room],.dsb-chat[data-bt-room]) .bt-voice{display:none!important}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
@@ -1905,11 +1912,6 @@ body[data-bt-effects=off] :is([data-bt-enter="new"],[data-bt-enter="after-collap
 
 // -------------------------------------------------------------------------
 
-// DSH's ClientModuleSystem claims every <style> without a `data-plugin` for the module
-// it is materializing and deletes a module's styles when it unloads. Ours carry our
-// module id from the start, so another plugin's claim or teardown never takes them.
-const PLUGIN_ID = 'ds-bot'
-
 // The part of a style sheet that only reaches DS Bot's own elements: selectors on a
 // `.bt-` class, the `--bt-*` variables on the page root, and the keyframes they run.
 // Rules that re-skin the shell's own elements (the `[class*=…]` overrides) drop out, so
@@ -1961,161 +1963,6 @@ export function botOwnCss(css) {
     if (own.length > 0) out += `${own.join(',')}{${body}}\n`
   }
   return out
-}
-
-// Corners and text sizes follow the appearance (css-scale.js); the theme and the
-// appearance sheets hold no such sizes, and the user's own stylesheet is kept as written.
-export function installStyles(text, tag) {
-  const style = document.createElement('style')
-  style.dataset.dshBot = tag
-  style.dataset.plugin = PLUGIN_ID
-  style.textContent = scaleCss(text)
-  document.head.appendChild(style)
-  if (lastSheet?.isConnected) document.head.appendChild(lastSheet)
-  return style
-}
-
-// The user's own stylesheet (appearance.js) stays after every DS Bot sheet, so a rule of
-// theirs wins over one of ours with the same specificity, as "loaded last" promises.
-let lastSheet = null
-export function installLastStyles(tag) {
-  const style = document.createElement('style')
-  style.dataset.dshBot = tag
-  style.dataset.plugin = PLUGIN_ID
-  document.head.appendChild(style)
-  lastSheet = style
-  return style
-}
-
-// Shell chrome only exposes hashed CSS-module classes (`hem6sG_footArea`,
-// `_bubble_12mhf_1`), so the overrides above match on name fragments. Substring
-// attribute selectors bypass the style engine's class index, and ~20 of them made
-// every style recalc about ten times slower. Rewrite each one into the exact class
-// names defined by the loaded stylesheets; keep the substring form when none match.
-const FRAGMENT_SELECTOR = /\[class\*="(_[\w-]+)"\]/g
-const CLASS_TOKEN = /\.((?:\\.|[\w-])+)/g
-
-function sheetClassNames(sheet) {
-  const names = []
-  const visit = (rules) => {
-    for (const rule of rules) {
-      if (rule.selectorText) for (const match of rule.selectorText.matchAll(CLASS_TOKEN)) names.push(match[1])
-      if (rule.cssRules) visit(rule.cssRules)
-    }
-  }
-  try { visit(sheet.cssRules) } catch { /* cross-origin sheet */ }
-  return names
-}
-
-function compileFragmentSelectors(text, names) {
-  const compiled = new Map()
-  return text.replace(FRAGMENT_SELECTOR, (whole, fragment) => {
-    if (!compiled.has(fragment)) {
-      const exact = []
-      for (const name of names) if (name.includes(fragment)) exact.push(`.${name}`)
-      compiled.set(fragment, exact.length ? `:is(${exact.join(',')})` : whole)
-    }
-    return compiled.get(fragment)
-  })
-}
-
-const compiledEntries = new Set()
-const sheetCache = new WeakMap()
-let headObserver = null
-let headTimer = 0
-let headLoadAttached = false
-
-function collectSheetNames() {
-  const names = new Set()
-  for (const sheet of document.styleSheets) {
-    if (sheet.ownerNode?.dataset?.dshBot) continue
-    let list = sheetCache.get(sheet)
-    if (!list) { list = sheetClassNames(sheet); sheetCache.set(sheet, list) }
-    for (const name of list) names.add(name)
-  }
-  return names
-}
-
-function flushCompiledStyles(onlyMissing = false) {
-  let names = null
-  for (const entry of compiledEntries) {
-    if (entry.disposed) continue
-    if (!entry.style.isConnected) document.head.appendChild(entry.style)
-    if (onlyMissing || !entry.needsCompile) continue
-    if (names === null) names = collectSheetNames()
-    const next = compileFragmentSelectors(entry.text, names)
-    if (entry.style.textContent !== next) entry.style.textContent = next
-  }
-}
-
-const scheduleCompiledFlush = () => {
-  clearTimeout(headTimer)
-  headTimer = setTimeout(() => flushCompiledStyles(false), 120)
-}
-
-const onStyleLinkLoad = (event) => {
-  if (event.target instanceof HTMLLinkElement) scheduleCompiledFlush()
-}
-
-function syncHeadWatchers() {
-  if (compiledEntries.size === 0) {
-    headObserver?.disconnect()
-    headObserver = null
-    if (headLoadAttached) {
-      document.removeEventListener('load', onStyleLinkLoad, true)
-      headLoadAttached = false
-    }
-    clearTimeout(headTimer)
-    return
-  }
-  if (headObserver === null) {
-    const shell = node => node?.dataset?.dshBot === undefined
-    headObserver = new MutationObserver((records) => {
-      let missing = false
-      let shellChanged = false
-      for (const record of records) {
-        for (const removed of record.removedNodes) {
-          for (const entry of compiledEntries) {
-            if (entry.style === removed) { missing = true; break }
-          }
-          if (shell(removed)) shellChanged = true
-        }
-        for (const added of record.addedNodes) {
-          if (shell(added)) shellChanged = true
-        }
-      }
-      if (missing) flushCompiledStyles(true)
-      if (shellChanged && [...compiledEntries].some(entry => entry.needsCompile)) scheduleCompiledFlush()
-    })
-    headObserver.observe(document.head, { childList: true })
-  }
-  const anyCompile = [...compiledEntries].some(entry => entry.needsCompile)
-  if (anyCompile && !headLoadAttached) {
-    document.addEventListener('load', onStyleLinkLoad, true)
-    headLoadAttached = true
-  } else if (!anyCompile && headLoadAttached) {
-    document.removeEventListener('load', onStyleLinkLoad, true)
-    headLoadAttached = false
-  }
-}
-
-export function installCompiledStyles(source, tag) {
-  const text = scaleCss(source)
-  const needsCompile = /\[class\*="_[\w-]+"\]/.test(text)
-  const style = installStyles(needsCompile ? '' : text, tag)
-  const entry = { style, text, needsCompile, disposed: false }
-  compiledEntries.add(entry)
-  if (needsCompile) {
-    const next = compileFragmentSelectors(text, collectSheetNames())
-    if (style.textContent !== next) style.textContent = next
-  }
-  syncHeadWatchers()
-  return () => {
-    entry.disposed = true
-    compiledEntries.delete(entry)
-    syncHeadWatchers()
-    style.remove()
-  }
 }
 
 // The classic page's return button draws its surface from these. Agent mode withdraws the

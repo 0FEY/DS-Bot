@@ -9,6 +9,7 @@ import { replaceFile } from '../files.js'
 import { viewCardText } from '../parts.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { isSilentTurnText, REPLY_KIND, SOURCE_KIND } from '../constants.js'
+import { isContextOnlySource } from '../context-messages.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
 import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
 import { resolveOutboundFile } from './outbound-files.js'
@@ -112,6 +113,8 @@ export function install(rt) {
         greeting: `Hello, I am ${values.name}.`,
         question: `${values.bot} asks: `,
         approval: `${values.bot} asks for approval: `,
+        privacyApproval: `${values.bot} needs your approval — please review it on your computer or phone.`,
+        privacyApprovalRefused: 'Privacy approvals must be completed on your computer or phone.',
         secretAsk: `${values.bot} needs the key ${values.name} — fill it on the computer or the phone app.`,
         viewShow: `${values.bot} shared a card — answer it on the computer or the phone app.`,
         answered: 'answered',
@@ -136,6 +139,8 @@ export function install(rt) {
         greeting: `你好，我是 ${values.name}。`,
         question: `${values.bot} 问你：`,
         approval: `${values.bot} 请你审批：`,
+        privacyApproval: `${values.bot} 需要你审批，请在电脑或手机 App 上查看。`,
+        privacyApprovalRefused: '隐私审批必须在电脑或手机 App 上完成。',
         secretAsk: `${values.bot} 要密钥 ${values.name}，请在电脑或手机 App 上填。`,
         viewShow: `${values.bot} 发了一个卡片，请在电脑或手机 App 上回复。`,
         answered: '已答',
@@ -160,6 +165,8 @@ export function install(rt) {
         greeting: `你好，我是 ${values.name}。`,
         question: `${values.bot} 問你：`,
         approval: `${values.bot} 請你審批：`,
+        privacyApproval: `${values.bot} 需要你審批，請在電腦或手機 App 上查看。`,
+        privacyApprovalRefused: '隱私審批必須在電腦或手機 App 上完成。',
         secretAsk: `${values.bot} 要金鑰 ${values.name}，請在電腦或手機 App 上填。`,
         viewShow: `${values.bot} 發了一個卡片，請在電腦或手機 App 上回覆。`,
         answered: '已答',
@@ -184,6 +191,8 @@ export function install(rt) {
         greeting: `こんにちは、${values.name} です。`,
         question: `${values.bot} からの質問：`,
         approval: `${values.bot} からの承認リクエスト：`,
+        privacyApproval: `${values.bot} の承認が必要です。PC またはスマホアプリで確認してください。`,
+        privacyApprovalRefused: 'プライバシー承認は PC またはスマホアプリで完了してください。',
         secretAsk: `${values.bot} がシークレット ${values.name} を必要としています。PC またはスマホアプリで入力してください。`,
         viewShow: `${values.bot} がカードを共有しました。PC またはスマホアプリで回答してください。`,
         answered: '回答済み',
@@ -208,6 +217,8 @@ export function install(rt) {
         greeting: `안녕하세요, ${values.name}입니다.`,
         question: `${values.bot}의 질문: `,
         approval: `${values.bot}의 승인 요청: `,
+        privacyApproval: `${values.bot}의 승인이 필요합니다. 컴퓨터나 휴대폰 앱에서 확인해 주세요.`,
+        privacyApprovalRefused: '프라이버시 승인은 컴퓨터나 휴대폰 앱에서 완료해야 합니다.',
         secretAsk: `${values.bot}에서 시크릿 ${values.name}이(가) 필요합니다. 컴퓨터나 휴대폰 앱에서 입력해 주세요.`,
         viewShow: `${values.bot}에서 카드를 보냈습니다. 컴퓨터나 휴대폰 앱에서 응답해 주세요.`,
         answered: '응답함',
@@ -232,6 +243,8 @@ export function install(rt) {
         greeting: `Hola, soy ${values.name}.`,
         question: `${values.bot} pregunta: `,
         approval: `${values.bot} pide aprobación: `,
+        privacyApproval: `${values.bot} necesita tu aprobación — revísala en tu ordenador o teléfono.`,
+        privacyApprovalRefused: 'Las aprobaciones de privacidad deben completarse en tu ordenador o teléfono.',
         secretAsk: `${values.bot} necesita la clave ${values.name} — rellénala en el ordenador o en la app móvil.`,
         viewShow: `${values.bot} compartió una tarjeta — respóndela en el ordenador o en la app móvil.`,
         answered: 'respondido',
@@ -256,6 +269,8 @@ export function install(rt) {
         greeting: `Bonjour, je suis ${values.name}.`,
         question: `${values.bot} demande : `,
         approval: `${values.bot} demande une approbation : `,
+        privacyApproval: `${values.bot} a besoin de votre approbation — veuillez la consulter sur votre ordinateur ou votre téléphone.`,
+        privacyApprovalRefused: 'Les approbations de confidentialité doivent être effectuées sur votre ordinateur ou votre téléphone.',
         secretAsk: `${values.bot} a besoin de la clé ${values.name} — renseignez-la sur l’ordinateur ou l’application mobile.`,
         viewShow: `${values.bot} a partagé une carte — répondez-y sur l’ordinateur ou l’application mobile.`,
         answered: 'répondu',
@@ -280,6 +295,8 @@ export function install(rt) {
         greeting: `Hallo, ich bin ${values.name}.`,
         question: `${values.bot} fragt: `,
         approval: `${values.bot} bittet um Freigabe: `,
+        privacyApproval: `${values.bot} benötigt deine Freigabe — bitte prüfe sie am Computer oder auf dem Smartphone.`,
+        privacyApprovalRefused: 'Datenschutz-Freigaben müssen am Computer oder auf dem Smartphone abgeschlossen werden.',
         secretAsk: `${values.bot} benötigt den Schlüssel ${values.name} — gib ihn am Computer oder in der Smartphone-App ein.`,
         viewShow: `${values.bot} hat eine Karte geteilt — beantworte sie am Computer oder in der Smartphone-App.`,
         answered: 'beantwortet',
@@ -297,6 +314,8 @@ export function install(rt) {
   // ---------------------------------------------------------------- runtime file
   const runtimes = new Map() // id → { data: {runtime, cards, sent}, timer }
   const resendCards = new WeakSet()
+  const inFlightCards = new Set()
+  const inFlightCardKey = (connId, cardKey, chatKey) => `${connId}\0${cardKey}\0${chatKey}`
   const MAX_SEEN_INBOUND_IDS = 1000
   const seenInboundIds = new Set()
   const markInboundSeen = (key) => {
@@ -307,6 +326,7 @@ export function install(rt) {
     }
     return true
   }
+  const isLegacyPrivacyCard = cardKey => cardKey.startsWith('a:') && rt.isPrivacyApproval?.(cardKey.slice(2)) === true
   const runtimeOf = async (id) => {
     let held = runtimes.get(id)
     if (held !== undefined) return held
@@ -321,8 +341,20 @@ export function install(rt) {
       if (!Number.isSafeInteger(number) || number < 1) continue
       viewCodeSeq = Math.max(viewCodeSeq, number)
     }
-    for (const entries of Object.values(cards)) {
+    const hasPrivacyScrub = data?.privacyCardsScrubbed === true
+    let scrubbedLegacyPrivacy = false
+    for (const [cardKey, entries] of Object.entries(cards)) {
       for (const entry of entries) {
+        // One-time migration on upgrade: scrub `entry.text` from ALL pre-existing `a:` cards
+        // (including v0.4.2 SQLite-less cards where the Bot may later have disabled private mode)
+        // so legacy private approval text can never be re-transmitted on settle/edit.
+        // Post-upgrade normal approvals on Private Bots stay intact; only verified privacy
+        // approval IDs under legacy `a:` keys are scrubbed after migration completes.
+        const shouldScrub = (!hasPrivacyScrub && cardKey.startsWith('a:')) || isLegacyPrivacyCard(cardKey)
+        if (shouldScrub && entry.text !== undefined) {
+          entry.text = undefined
+          scrubbedLegacyPrivacy = true
+        }
         const code = /^V([1-9]\d*)$/.exec(entry.code ?? '')
         const number = code === null ? 0 : Number(code[1])
         if (code !== null && Number.isSafeInteger(number)) {
@@ -340,11 +372,12 @@ export function install(rt) {
         sent: data?.sent !== null && typeof data?.sent === 'object' ? data.sent : {},
         viewCodeSeq,
         legacyViewCodeCutoff: hasLegacyCutoff ? data.legacyViewCodeCutoff : viewCodeSeq,
+        privacyCardsScrubbed: true,
       },
       timer: undefined,
     }
     runtimes.set(id, held)
-    if (!hasLegacyCutoff) await writeRuntime(id)
+    if (!hasLegacyCutoff || !hasPrivacyScrub || scrubbedLegacyPrivacy) await writeRuntime(id)
     return held
   }
   const DISPOSE_DRAIN_MS = 2_000
@@ -380,6 +413,7 @@ export function install(rt) {
     const data = Object.keys(sent).length > 0 ? { runtime, cards, sent } : { runtime, cards }
     if (held.data.viewCodeSeq > 0) data.viewCodeSeq = held.data.viewCodeSeq
     data.legacyViewCodeCutoff = held.data.legacyViewCodeCutoff
+    if (held.data.privacyCardsScrubbed === true) data.privacyCardsScrubbed = true
     try {
       await writeFile(temp, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 })
       await chmod(temp, 0o600)
@@ -406,21 +440,38 @@ export function install(rt) {
   // Sent cards: cardKey → [{ chatKey, messageId, answer? }]. Persisted so a restart
   // does not send a card twice; an `answer` marks it settled from this side.
   const markCard = async (id, cardKey, chatKey, messageId, body) => {
-    const data = await dataOf(id)
-    const entries = data.cards[cardKey] ?? []
-    const held = entries.find(entry => entry.chatKey === chatKey)
-    if (held !== undefined) {
-      held.messageId = messageId ?? held.messageId
-      held.text = body ?? held.text
-      held.delivered = true
-    } else {
-      entries.push({ chatKey, messageId, text: body })
+    const flightKey = inFlightCardKey(id, cardKey, chatKey)
+    try {
+      const data = await dataOf(id)
+      const entries = data.cards[cardKey] ?? []
+      const held = entries.find(entry => entry.chatKey === chatKey)
+      const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
+      const safeBody = legacyPrivacy ? undefined : body
+      if (held !== undefined) {
+        held.messageId = messageId ?? held.messageId
+        held.text = legacyPrivacy ? undefined : (safeBody ?? held.text)
+        held.delivered = true
+      } else {
+        entries.push({ chatKey, messageId, text: safeBody, delivered: true })
+      }
+      data.cards[cardKey] = entries
+      scheduleWrite(id)
+      if (held?.code !== undefined) await writeRuntime(id)
+      // If the card was already settled while its platform send was in-flight,
+      // immediately run settledEdits now that `messageId` is recorded so IM does
+      // not keep showing a stale "needs approval" card. Keep `inFlightCards` set
+      // until after settledEdits so concurrent `settleGone()` cannot prune first.
+      const updated = held ?? entries.at(-1)
+      if (updated?.answer !== undefined && updated.edited !== true && updated.messageId !== undefined) {
+        const conn = connections()[id]
+        if (conn !== undefined) await settledEdits(conn)
+      }
+    } finally {
+      inFlightCards.delete(flightKey)
     }
-    data.cards[cardKey] = entries
-    scheduleWrite(id)
-    if (held?.code !== undefined) await writeRuntime(id)
   }
   const unmarkCard = async (id, cardKey, chatKey) => {
+    inFlightCards.delete(inFlightCardKey(id, cardKey, chatKey))
     const data = await dataOf(id)
     const entries = data.cards[cardKey]
     if (entries === undefined) return
@@ -825,6 +876,9 @@ export function install(rt) {
   const requests = new Map()
   const consumedRequests = new Set()
   const withheldOrigins = new Map()
+  // Private `ask_user` cards withheld from IM delivery, keyed by question id (memory-only).
+  const withheldQuestions = new Map()
+  const sentQuestions = new Set()
   // IM origin held across a part switch until the resumed/handoff message opens.
   const resumedOrigins = new Map()
   const jobImageBytes = (job) => {
@@ -962,14 +1016,52 @@ export function install(rt) {
   }
   const warnWithheldOrigin = (sessionId, turn) => {
     const withheld = withheldOrigins.get(sessionId)
-    if (withheld === null) return
+    if (withheld?.warned === true) return
     const origin = origins.get(sessionId)
     if (withheld === undefined && origin === undefined) return
     const reason = withheld?.reason ?? 'IM origin is no longer routable'
     const platform = withheld?.platform ?? platformOfOrigin(origin?.connId)
-    setWithheldOrigin(sessionId, null)
+    setWithheldOrigin(sessionId, { reason, platform, warned: true })
     rt.warn('ds-bot: IM reply withheld: %s (session=%s turn=%s source=%s)', reason, sessionId,
       Number.isInteger(turn) ? turn : 'unknown', imPlatform(platform)?.id ?? 'unknown')
+  }
+  const withheldReasonCode = (reason) => {
+    if (reason === 'unknown IM request') return 'unknown-request'
+    if (reason === 'API turn cannot claim an IM origin') return 'api-turn'
+    if (reason === 'IM origin is no longer routable') return 'unroutable'
+    return 'mixed-origin'
+  }
+  const pruneQuestionImState = () => {
+    const openIds = new Set(Object.values(state.questions ?? {}).map(question => question?.id).filter(Boolean))
+    for (const id of withheldQuestions.keys()) if (!openIds.has(id)) withheldQuestions.delete(id)
+    for (const id of sentQuestions) if (!openIds.has(id)) sentQuestions.delete(id)
+  }
+  const questionImWithheld = (sessionId, question) => {
+    if (question === undefined || typeof question.id !== 'string' || question.id === '') return undefined
+    if (rt.groupOwners.has(sessionId) || sentQuestions.has(question.id)) return undefined
+    const cached = withheldQuestions.get(question.id)
+    if (cached !== undefined) return cached
+    if (cardOrigin(sessionId, question) !== undefined) return undefined
+    const withheld = withheldOrigins.get(sessionId)
+    const liveOrigin = origins.get(sessionId)
+    if (withheld === undefined && liveOrigin === undefined) return undefined
+    const reason = withheld?.reason ?? 'IM origin is no longer routable'
+    const rawPlatform = withheld?.platform ?? platformOfOrigin(liveOrigin?.connId)
+    const platform = imPlatform(rawPlatform)?.id
+    const entry = {
+      reason: withheldReasonCode(reason),
+      ...(platform !== undefined ? { platform } : {}),
+    }
+    withheldQuestions.set(question.id, entry)
+    return entry
+  }
+  const recordWithheldQuestions = () => {
+    pruneQuestionImState()
+    for (const [sessionId, question] of Object.entries(state.questions ?? {})) {
+      if (questionImWithheld(sessionId, question) !== undefined) {
+        warnWithheldOrigin(sessionId, turnWork.get(sessionId)?.turn)
+      }
+    }
   }
   const clearImOrigin = (sessionId) => {
     resetOrigin(sessionId)
@@ -1423,9 +1515,15 @@ export function install(rt) {
     return undefined
   }
 
+  // Privacy approvals must stay on the user's computer or phone: never leak their
+  // private outbound content to third-party IM servers and never allow IM answers.
+  const isPrivacyApprovalId = id => typeof id === 'string' && id !== '' && rt.isPrivacyApproval?.(id) === true
+  const isPrivacyApprovalEntry = entry => entry?.privacy === true || isPrivacyApprovalId(entry?.id)
+
   // One card this chat was sent and has not answered yet. A button names its own
   // card, so it must never fall through to a newer card of the same kind.
   const openCard = (conn, chatKey, cardKey) => {
+    if (cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))) return undefined
     const binding = bindingOf(conn, chatKey)
     if (binding === undefined) return undefined
     const entries = runtimes.get(conn.id)?.data?.cards[cardKey]
@@ -1569,6 +1667,11 @@ export function install(rt) {
     return 'answered'
   }
   const answerApprovalCard = async (conn, chat, cardKey, choice) => {
+    const id = cardKey.slice(2)
+    if (isPrivacyApprovalId(id)) {
+      await sendCardReply(conn, chat, text('privacyApprovalRefused'))
+      return 'refused'
+    }
     const held = openCard(conn, chat.key, cardKey)
     if (held === undefined) return false
     try {
@@ -1593,11 +1696,24 @@ export function install(rt) {
     if (data === undefined) return undefined
     for (const cardKey of Object.keys(data.cards).reverse()) {
       if (!cardKey.startsWith('q:') && !cardKey.startsWith('a:') && !cardKey.startsWith('v:')) continue
+      if (cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))) continue
       const entry = openCard(conn, chatKey, cardKey)?.entry
       if (entry === undefined) continue
       if (entry.numbered ?? !cardKey.startsWith('v:')) return { cardKey, entry }
     }
     return undefined
+  }
+  const hasOpenPrivacyCard = (conn, chatKey) => {
+    const binding = bindingOf(conn, chatKey)
+    const data = runtimes.get(conn.id)?.data
+    if (binding === undefined || data === undefined) return false
+    for (const [cardKey, entries] of Object.entries(data.cards)) {
+      if (!cardKey.startsWith('p:') && !cardKey.startsWith('a:')) continue
+      if (!isPrivacyApprovalId(cardKey.slice(2))) continue
+      if (entries?.some(item => item.chatKey === chatKey && item.answer === undefined
+        && (item.binding ?? legacyCardBinding(cardKey)) === binding)) return true
+    }
+    return false
   }
 
   const onMessage = (conn) => async (msg) => {
@@ -1738,10 +1854,16 @@ export function install(rt) {
       if (NUMBERS.test(body)) {
         const picked = body.trim().split(/\s+/).map(Number)
         const held = newestOpenCard(conn, msg.chat.key)
+        const privacyPending = held === undefined && picked.length === 1 && (picked[0] === 1 || picked[0] === 2) && hasOpenPrivacyCard(conn, msg.chat.key)
         // Before letting a bare numeric message answer an open card, suppress redelivered
         // ordinary messages already admitted into DSH (even if `conn.seenInbound` was lost
         // across restart) so a redelivered "1" never answers a newly opened card (#2077).
-        if (held !== undefined && await checkPriorImAdmission({ allowTargetOnlyFallback: true })) return
+        if ((held !== undefined || privacyPending) && await checkPriorImAdmission({ allowTargetOnlyFallback: true })) return
+        if (privacyPending) {
+          await sendCardReply(conn, msg.chat, text('privacyApprovalRefused'))
+          await persistInboundSeen()
+          return
+        }
         // Anything that does not clearly answer the newest open card — a stale
         // source, an out-of-range pick, several picks on a single choice — is a
         // normal message for the Bot, never swallowed and never 'stale'.
@@ -1765,7 +1887,7 @@ export function install(rt) {
         } else if (held !== undefined && held.cardKey.startsWith('a:')
           && picked.length === 1 && (picked[0] === 1 || picked[0] === 2)) {
           const entry = rt.approvalsView().find(item => `a:${item.id}` === held.cardKey)
-          if (entry !== undefined) {
+          if (entry !== undefined && !isPrivacyApprovalEntry(entry)) {
             const answered = await answerApprovalCard(conn, msg.chat, held.cardKey, picked[0] === 1 ? 'allow' : 'reject')
             if (answered === 'answered' && shouldClaimApprovalChat(conn, msg.chat, entry)) claimChat(conn, msg.chat, msg.sender.id)
             if (answered !== false) { await persistInboundSeen(); return }
@@ -1864,6 +1986,11 @@ export function install(rt) {
         if (answered === 'answered' && shouldClaimApprovalChat(conn, chat, entry)) claimChat(conn, chat, action.sender.id)
         else if (answered === false) await sendCardReply(conn, chat, text('stale'))
       }
+      return
+    }
+    if (data.startsWith('p:') && cut > 2 && (choice === 'allow' || choice === 'reject')) {
+      if (isPrivacyApprovalId(cardKey.slice(2))) await sendCardReply(conn, chat, text('privacyApprovalRefused'))
+      else await sendCardReply(conn, chat, text('stale'))
     }
   }
 
@@ -1874,7 +2001,9 @@ export function install(rt) {
       const hint = question.multiSelect === true ? text('numbersMulti') : text('numbers')
       return `${text('question', { bot })}${question.question}${question.detail ? `\n${question.detail}` : ''}\n${options}\n(${hint})`
     },
-    approval: (bot, entry) => `${text('approval', { bot })}${entry.tool}${entry.reason ? ` — ${entry.reason}` : ''}${entry.detail?.text ? `\n${entry.detail.text}` : ''}${entry.detail?.code ? `\n${entry.detail.code}` : ''}`,
+    approval: (bot, entry) => (isPrivacyApprovalEntry(entry)
+      ? text('privacyApproval', { bot })
+      : `${text('approval', { bot })}${entry.tool}${entry.reason ? ` — ${entry.reason}` : ''}${entry.detail?.text ? `\n${entry.detail.text}` : ''}${entry.detail?.code ? `\n${entry.detail.code}` : ''}`),
   }
   const cardButtons = {
     question: (question) => (question.multiSelect === true ? undefined : (question.options ?? []).map((option, index) => ({ data: `q:${question.id}:${index}`, label: option.label }))),
@@ -1924,6 +2053,7 @@ export function install(rt) {
         }
       }
       const message = entries.find(entry => entry.chatKey === chatKey).text
+      inFlightCards.add(inFlightCardKey(conn.id, cardKey, chatKey))
       enqueueAfterStage(conn, chatKey, {
         chat: { key: chatKey, kind: chat.kind, title: chat.title },
         text: message,
@@ -1950,16 +2080,26 @@ export function install(rt) {
         // A card follows its own turn: only the chat that asked for it gets one.
         const origin = cardOrigin(sessionId, question)
         if (origin === undefined || origin.conn.id !== conn.id) continue
+        sentQuestions.add(question.id)
+        withheldQuestions.delete(question.id)
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.question(question) : undefined
         await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.question(bot.name, question), buttons, true)
       }
       // Approvals: one card per open approval id, resent to chats whose earlier send dropped.
-      for (const entry of rt.approvalsView?.() ?? []) {
-        const cardKey = `a:${entry.id}`
+      // Privacy approvals send a content-free notice (like secret requests), never exposing
+      // private outbound content or answerable IM controls. Snapshot privacy synchronously
+      // before any await in the loop so a fast settlement cannot flip the flag mid-dispatch.
+      const openApprovals = (rt.approvalsView?.() ?? []).map(entry => ({ entry, privacy: isPrivacyApprovalEntry(entry) }))
+      for (const { entry, privacy } of openApprovals) {
         const bot = rt.botOf(entry.botId)
         const origin = approvalOrigin(entry)
         if (origin === undefined || origin.conn.id !== conn.id) continue
         const targets = [{ chatKey: origin.chatKey, chat: origin.chat }]
+        if (privacy || isPrivacyApprovalEntry(entry)) {
+          await sendCard(conn, `p:${entry.id}`, targets, text('privacyApproval', { bot: bot?.name ?? '?' }))
+          continue
+        }
+        const cardKey = `a:${entry.id}`
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.approval(entry.id) : undefined
         await sendCard(conn, cardKey, targets, cardText.approval(bot?.name ?? '?', entry), buttons, true)
       }
@@ -2001,17 +2141,24 @@ export function install(rt) {
     const runner = runners.get(conn.id)
     const data = runtimes.get(conn.id)?.data
     if (runner?.handle.edit === undefined || data === undefined) return
-    for (const entries of Object.values(data.cards)) {
+    for (const [cardKey, entries] of Object.entries(data.cards)) {
       for (const entry of entries) {
+        const legacyPrivacy = isLegacyPrivacyCard(cardKey)
+        if (legacyPrivacy && entry.text !== undefined) {
+          // Scrub any legacy `a:` text on verified privacy approvals before any edit or save
+          // so private outbound content is never re-transmitted to third-party IM APIs.
+          entry.text = undefined
+          scheduleWrite(conn.id)
+        }
         if (entry.answer === undefined || entry.messageId === undefined || entry.edited === true) continue
         const chat = conn.chats?.[entry.chatKey]
         if (chat === undefined) continue
         entry.edited = true
-        const body = entry.text !== undefined ? `${entry.text}\n— ${entry.answer}` : `(${text('answered')})`
+        const body = !legacyPrivacy && entry.text !== undefined ? `${entry.text}\n— ${entry.answer}` : `(${text('answered')})`
         // The platform sent the card as its own final chunk; tell the adapter how much of
         // `body` was already on screen so an edit rewrites that chunk instead of the head
         // of the card.
-        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: entry.text?.length }).catch(() => {})
+        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: legacyPrivacy ? undefined : entry.text?.length }).catch(() => {})
         scheduleWrite(conn.id)
       }
     }
@@ -2025,11 +2172,19 @@ export function install(rt) {
       const openIds = new Set(Object.values(state.questions ?? {}).map(question => `q:${question.id}`))
       const openSecret = new Set(Object.values(state.secretRequests ?? {}).flat().filter(entry => entry.status === 'pending').map(entry => `s:${entry.id}`))
       const openViews = new Set(Object.values(state.views ?? {}).map(view => `v:${view.id}`))
+      const openApprovals = (rt.approvalsView?.() ?? []).map(entry => ({ entry, privacy: isPrivacyApprovalEntry(entry) }))
       const openCard = cardKey => cardKey.startsWith('q:') ? openIds.has(cardKey)
-        : cardKey.startsWith('a:') ? rt.approvalsView().some(entry => `a:${entry.id}` === cardKey)
-          : cardKey.startsWith('s:') ? openSecret.has(cardKey)
-            : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
+        : cardKey.startsWith('a:') ? openApprovals.some(({ entry, privacy }) => `a:${entry.id}` === cardKey && !privacy)
+          : cardKey.startsWith('p:') ? openApprovals.some(({ entry, privacy }) => `p:${entry.id}` === cardKey && privacy)
+            : cardKey.startsWith('s:') ? openSecret.has(cardKey)
+              : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
       for (const [cardKey, entries] of Object.entries(data.cards)) {
+        for (const entry of entries) {
+          if (isLegacyPrivacyCard(cardKey) && entry.text !== undefined) {
+            entry.text = undefined
+            touched = true
+          }
+        }
         if (openCard(cardKey)) continue
         for (const entry of entries) {
           if (entry.answer === undefined) {
@@ -2049,6 +2204,7 @@ export function install(rt) {
       for (const [cardKey, entries] of Object.entries(data.cards)) {
         if (openCard(cardKey)) continue
         const droppable = entries.length === 0 || entries.every(entry => entry.answer !== undefined
+          && !inFlightCards.has(inFlightCardKey(conn.id, cardKey, entry.chatKey))
           && (entry.edited === true || entry.messageId === undefined || !editable || conn.chats?.[entry.chatKey] === undefined))
         const recentCode = entries.some(entry => entry.code !== undefined && Number(entry.code.slice(1)) > data.viewCodeSeq - RECENT_VIEW_CODES_KEEP)
         if (droppable && !recentCode) {
@@ -2606,7 +2762,16 @@ export function install(rt) {
       && (!requireBinding || (ownerBotId !== undefined && saved.binding === `bot:${ownerBotId}`))
     if (!valid || nonImTurn.has(sessionId)) {
       if (!valid && !origins.has(sessionId)) nonImTurn.add(sessionId)
-      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) dropOrigin(sessionId)
+      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) {
+        if (saved !== undefined) {
+          markWithheldOrigin(
+            sessionId,
+            valid || saved.mixed === true ? 'turn origin was dropped or mixed' : 'IM origin is no longer routable',
+            saved.mixed === true ? undefined : platformOfOrigin(saved.connId),
+          )
+        }
+        dropOrigin(sessionId)
+      }
       return
     }
     claimOrigin(sessionId, saved.connId, saved.chatKey, saved.senderId, saved.binding)
@@ -2730,9 +2895,9 @@ export function install(rt) {
       if (typeof source?.rpcId === 'string' && consumedRequests.has(source.rpcId)) return
       const savedRequest = weixinRequestOf(source, session.id)
       if (savedRequest?.entry.consumedOn !== undefined) return
-      // Pure context notices (foreground handoff, silent Bot notes/cancellations/stops)
-      // never touch pendingReset or drop/mix the IM origin for this turn.
-      if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped')) {
+      // Host-injected context (memory recall, time context, silent Bot notes/cancellations/
+      // stops) and foreground handoffs never touch pendingReset or drop/mix the IM origin.
+      if (isContextOnlySource(source) || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')) {
         // intentionally ignored
       } else {
         const imOrigin = source?.imOrigin
@@ -2866,6 +3031,7 @@ export function install(rt) {
       // working and post later; only a Bot's turn ending ends the chat's claim. A
       // pending reset means the turn never got a message to classify, so apply it now.
       if (rt.roomOf(session.id) === undefined) {
+        recordWithheldQuestions()
         resetOrigin(session.id)
         detachHeldOrigin(session.id)
       } else if (pendingReset.delete(session.id)) {
@@ -2961,10 +3127,17 @@ export function install(rt) {
   rt.onApproval((kind, data) => {
     if (kind === 'open') {
       if (stopped || data.botId === undefined) return
+      // Snapshot privacy synchronously while the approval is live in `pending` so a fast
+      // settlement cannot flip `isPrivacyApproval` before the async send task runs.
+      const privacy = isPrivacyApprovalEntry(data)
       void trackOutbound((async () => {
         const origin = approvalOrigin(data)
         if (origin === undefined) return
         const bot = rt.botOf(data.botId)
+        if (privacy || isPrivacyApprovalEntry(data)) {
+          await sendCard(origin.conn, `p:${data.id}`, [{ chatKey: origin.chatKey, chat: origin.chat }], text('privacyApproval', { bot: bot?.name ?? '?' }))
+          return
+        }
         const buttons = imPlatform(origin.conn.platform)?.buttons === true ? cardButtons.approval(data.id) : undefined
         await sendCard(origin.conn, `a:${data.id}`, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.approval(bot?.name ?? '?', data), buttons, true)
       })().catch(error => rt.warn('ds-bot: im approval card failed: %s', error)))
@@ -2974,6 +3147,7 @@ export function install(rt) {
     void trackOutbound((async () => {
       for (const conn of Object.values(connections())) {
         await settleCard(conn.id, `a:${data.id}`, data.outcome === 'allowed-once' ? text('allow') : data.outcome === 'rejected' ? text('reject') : text('answered'))
+        await settleCard(conn.id, `p:${data.id}`, text('answered'))
         await settledEdits(conn)
       }
     })().catch(() => {}))
@@ -2991,6 +3165,7 @@ export function install(rt) {
         launchOrigins.delete(key)
       }
     }
+    recordWithheldQuestions()
     void trackOutbound(diffCards().then(settleGone).catch(() => {}))
     void trackOutbound(sync().catch(() => {}))
   })
@@ -3023,6 +3198,8 @@ export function install(rt) {
       resumedOrigins.clear()
       launchOrigins.clear()
       taintedCoordWorks.clear()
+      withheldQuestions.clear()
+      sentQuestions.clear()
       return Promise.all([...runners.keys()].map(stop)).then(async () => {
         await drainOutboundBounded()
         runtimeWritesClosed = true
@@ -3052,7 +3229,7 @@ export function install(rt) {
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
-  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
+  Object.assign(rt, { imView, imStatusView, imViaView, questionImWithheld, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
     taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
   })
 }

@@ -736,5 +736,22 @@ export function install(rt) {
     }
   })
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending })
+  async function blockedScheduleSessionIds() {
+    const blocked = new Set()
+    const schedule = service
+    if (schedule !== null) {
+      for (const entry of await schedule.catalog()) {
+        if (entry.status === 'active' || entry.executionActive === true) {
+          const id = sessionOf(entry)
+          if (id !== undefined) blocked.add(id)
+        }
+        if (entry.executionActive === true) {
+          for (const id of entry.involvedSessionIds ?? []) blocked.add(id)
+        }
+      }
+    }
+    return blocked
+  }
+
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending, blockedScheduleSessionIds })
 }
