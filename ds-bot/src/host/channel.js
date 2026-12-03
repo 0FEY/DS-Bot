@@ -1478,33 +1478,44 @@ export function install(rt) {
           const fileIds = Array.isArray(body.files) ? body.files.map(String) : []
           if ((text === '' && ids.length === 0 && fileIds.length === 0) || typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           if (new Set(ids).size !== ids.length || new Set(fileIds).size !== fileIds.length) return fail('Duplicate attachment reference', 'bot/invalid')
+          const callerRequestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
+          const requestId = callerRequestId ?? randomUUID()
+          const mode = body.mode === 'steer' ? 'steer' : 'queue'
           sweepStaged(Date.now())
           const images = ids.map(id => staged.get(id))
-          if (images.some(entry => entry === undefined)) return fail('A photo did not arrive. Send it again.', 'bot/stale')
+          const missingImage = images.some(entry => entry === undefined)
           const files = fileIds.map(id => stagedFiles.get(id))
-          if (files.some(entry => entry === undefined)) return fail('A file did not arrive. Send it again.', 'bot/stale')
+          const missingFile = files.some(entry => entry === undefined)
+          if (missingImage || missingFile) {
+            if (callerRequestId !== undefined) {
+              await rt.load()
+              const targetSessionId = resolveSendTarget(body.sessionId)
+              const admittedBefore = await rt.findAdmittedForSend?.({
+                ref: body.sessionId,
+                sessionId: targetSessionId,
+                requestId: callerRequestId,
+                callerSupplied: true,
+              })
+              if (admittedBefore?.admitted === true) {
+                const confirmed = await confirmSendDurable(
+                  { sessionId: admittedBefore.sessionId, requestId: callerRequestId, durable: admittedBefore.durable === true },
+                  callerRequestId,
+                )
+                return confirmed.durable
+                  ? ok(true)
+                  : fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+              }
+            }
+            return missingImage
+              ? fail('A photo did not arrive. Send it again.', 'bot/stale')
+              : fail('A file did not arrive. Send it again.', 'bot/stale')
+          }
           // Claim entries before awaiting so concurrent duplicate sends cannot replay them.
           const claimedImages = ids.map((id, i) => [id, images[i]])
           const claimedFiles = fileIds.map((id, i) => [id, files[i]])
           for (const id of ids) staged.delete(id)
           for (const id of fileIds) stagedFiles.delete(id)
-          const requestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
-          const mode = body.mode === 'steer' ? 'steer' : 'queue'
-          try {
-            await rt.load()
-            await rt.sendUser({
-              sessionId: body.sessionId,
-              ...(requestId !== undefined ? { requestId } : {}),
-              ownerComposer: meta?.ownerComposer === true,
-              mode,
-              content: [
-                ...(text === '' ? [] : [{ type: 'text', text }]),
-                ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
-              ],
-              ...(files.length > 0 ? { files } : {}),
-            })
-            return ok(true)
-          } catch (error) {
+          const restoreClaimed = () => {
             const now = Date.now()
             for (const [id, entry] of claimedImages) {
               if (entry.at >= now - STAGED_MS && !staged.has(id)) {
@@ -1518,8 +1529,40 @@ export function install(rt) {
                 stagedFiles.set(id, entry)
               }
             }
+          }
+          let delivered
+          try {
+            await rt.load()
+            delivered = await rt.sendUser({
+              sessionId: body.sessionId,
+              requestId,
+              callerSupplied: callerRequestId !== undefined,
+              ownerComposer: meta?.ownerComposer === true,
+              mode,
+              content: [
+                ...(text === '' ? [] : [{ type: 'text', text }]),
+                ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
+              ],
+              ...(files.length > 0 ? { files } : {}),
+            })
+          } catch (error) {
+            restoreClaimed()
             throw error
           }
+          // Once DSH accepts the prompt, the attachments belong to that admitted message and
+          // must not be restored to staging even if durability confirmation subsequently fails.
+          // Restore only when the prompt was already admitted earlier or deferred before prompt.
+          if (delivered?.alreadyAdmitted === true || delivered?.deferred === true) {
+            restoreClaimed()
+          }
+          if (delivered?.deferred === true) {
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
+          }
+          const confirmed = await confirmSendDurable(delivered, requestId)
+          if (!confirmed.durable) {
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+          }
+          return ok(true)
         }
         case 'btw-delete': {
           if (typeof body.sessionId !== 'string' || body.sessionId === '' || typeof body.cardId !== 'string' || body.cardId === '') return fail('Nothing to delete', 'bot/invalid')
@@ -1910,19 +1953,39 @@ export function install(rt) {
     return undefined
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
-    const callerSupplied = providedRequestId !== undefined
+  function resolveSendTarget(ref) {
+    const past = rt.pastOwners.get(ref)
+    const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+    return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+  }
+
+  async function confirmSendDurable(delivered, fallbackRequestId) {
+    const confirmedRequestId = typeof delivered?.requestId === 'string' && delivered.requestId !== ''
+      ? delivered.requestId
+      : fallbackRequestId
+    if (delivered?.durable === true) return { durable: true, requestId: confirmedRequestId }
+    const deliveredSid = typeof delivered?.sessionId === 'string' && delivered.sessionId !== ''
+      ? delivered.sessionId
+      : undefined
+    if (deliveredSid === undefined || typeof rt.confirmSessionFlushed !== 'function') {
+      return { durable: false, requestId: confirmedRequestId }
+    }
+    try {
+      const flushed = await rt.confirmSessionFlushed(deliveredSid, confirmedRequestId)
+      return { durable: flushed === true, requestId: confirmedRequestId }
+    } catch {
+      return { durable: false, requestId: confirmedRequestId }
+    }
+  }
+
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const requestId = providedRequestId ?? randomUUID()
     const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
-    const resolveTarget = () => {
-      const past = rt.pastOwners.get(ref)
-      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
-      return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
-    }
+    const resolveTarget = () => resolveSendTarget(ref)
     const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
-      return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
+      return { sessionId: admittedBefore.sessionId, requestId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
     }
     let blocks = content
     const hasFiles = Array.isArray(files) && files.length > 0
@@ -2004,15 +2067,15 @@ export function install(rt) {
         }
       }
       try {
-        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
+        if (!await sendPrompt(promptMode)) return { sessionId, requestId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
+        if (!await sendPrompt('queue')) return { sessionId, requestId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
-      return { sessionId, alreadyAdmitted: false, durable: false }
+      return { sessionId, requestId, alreadyAdmitted: false, durable: false }
     } finally {
       if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, requestId)
     }

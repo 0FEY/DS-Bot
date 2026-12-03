@@ -1,0 +1,595 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionController from '@deepseek-ai/dsh-api-session-controller'
+import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite'
+import SessionTitleService from '@deepseek-ai/dsh-session-title'
+import Storage from '@deepseek-ai/dsh-storage'
+import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
+import * as StorageJson from '@deepseek-ai/dsh-storage-json'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
+import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import { createRuntime } from '../index.js'
+
+const SessionPersistence = typeof Jsonl.apply === 'function' ? Jsonl : Jsonl.default
+
+const tempDirs = []
+after(() => {
+  for (const dir of tempDirs) {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) } catch {}
+  }
+})
+
+const textOf = message => (message?.content ?? []).map(block => block.text ?? '').join('\n')
+
+const settle = async (check, ms = 5000, label = 'condition not reached') => {
+  const until = Date.now() + ms
+  while (!check() && Date.now() < until) await delay(15)
+  assert.ok(check(), typeof label === 'function' ? label() : label)
+}
+
+async function createRealDshWebHost(t, {
+  baseDir: existingBaseDir,
+  holdStreamFor,
+  onStream,
+} = {}) {
+  const baseDir = existingBaseDir ?? mkdtempSync(join(tmpdir(), 'ds-bot-3035-'))
+  if (!existingBaseDir) tempDirs.push(baseDir)
+  const home = join(baseDir, 'bot-home')
+  const dshDir = join(baseDir, 'dsh')
+  const teamDir = join(baseDir, 'team')
+  mkdirSync(home, { recursive: true })
+  mkdirSync(teamDir, { recursive: true })
+
+  const root = new Context()
+  await mountAgentLoopTestDependencies(root)
+  await root.plugin(Storage)
+  await root.plugin(StorageJson, { root: join(dshDir, 'storage') })
+  await root.plugin(StorageDomain, { backend: 'json' })
+  await root.plugin(SessionPersistence, { root: join(dshDir, 'sessions') })
+  await root.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' })
+  await root.plugin(SessionTitleService, { fallbackMaxWords: 8, fallbackMaxBytes: 120, maxTitleBytes: 120 })
+  await root.plugin(WorkspaceRegistry)
+
+  const holdGate = Promise.withResolvers()
+  const holdStarted = Promise.withResolvers()
+  let heldOnce = false
+
+  class DurabilityTestAdapter extends LlmAdapter {
+    async listModels(provider) {
+      return [{ provider, id: 'm1', name: 'm1', inputModalities: ['text', 'image'], context: { contextWindow: 128_000 } }]
+    }
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text', 'image'], context: { contextWindow: 128_000 } }
+    }
+    async *stream(options) {
+      onStream?.(options)
+      const userTexts = options.messages.filter(m => m.role === 'user').map(textOf)
+      const lastText = userTexts.at(-1) ?? ''
+      if (holdStreamFor && !heldOnce && userTexts.some(t => t.includes(holdStreamFor))) {
+        heldOnce = true
+        holdStarted.resolve(options.sessionId)
+        await new Promise((resolve) => {
+          if (options.signal?.aborted) { resolve(); return }
+          const onAbort = () => resolve()
+          options.signal?.addEventListener('abort', onAbort, { once: true })
+          holdGate.promise.then(() => {
+            options.signal?.removeEventListener('abort', onAbort)
+            resolve()
+          })
+        })
+        if (options.signal?.aborted) {
+          yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } }
+          return
+        }
+      }
+      const reply = `Ack: ${lastText.slice(0, 64)}`
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: reply }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  root.llm.registerAdapter(['durability-test'], new DurabilityTestAdapter())
+  await mountAgentLoopTestHarness(root)
+
+  const defaultSelection = { provider: 'durability-test', model: 'm1' }
+  root.provide('agentDefaultModel', {
+    currentSelection: () => ({ ...defaultSelection }),
+    saveSelection: async (next) => { Object.assign(defaultSelection, next) },
+  })
+
+  const routes = new Map()
+  root.provide('connection', {
+    fetch: {
+      register: (route) => {
+        routes.set(route.path, route)
+        return () => { if (routes.get(route.path) === route) routes.delete(route.path) }
+      },
+    },
+    listen: () => () => {},
+  })
+
+  await root.plugin(TypertRegistry)
+  root.provide('typertGateway', {})
+  root.provide('remoteAccess', { allows: () => true })
+  root.provide('attachments', {
+    imageLimits: {
+      maxImageBytes: 5_000_000,
+      maxImagesPerMessage: 4,
+      maxMessageImageBytes: 20_000_000,
+      maxImagePixels: 16_000_000,
+      maxImageDimension: 4096,
+      mediaTypes: ['image/png', 'image/jpeg'],
+    },
+    admitPromptContent: async content => content,
+  })
+
+  const uploadedFiles = new Map()
+  const boundReceipts = new Set()
+  root.provide('fileUploads', {
+    registerAgentResolver: () => () => {},
+    uploadStream: async ({ sessionId, name, data }) => {
+      const chunks = []
+      for await (const chunk of data) chunks.push(Buffer.from(chunk))
+      const receiptId = `rcpt-${randomUUID()}`
+      uploadedFiles.set(receiptId, { sessionId, name, bytes: Buffer.concat(chunks) })
+      return { receiptId }
+    },
+    resolve: (agent, receiptId) => {
+      const entry = uploadedFiles.get(receiptId)
+      if (!entry || entry.sessionId !== agent.id || boundReceipts.has(receiptId)) return undefined
+      return { type: 'file', attachment: { attachmentId: `att-${receiptId}`, name: entry.name, bytes: entry.bytes.length } }
+    },
+    bindPrompt: (_agent, receiptIds) => {
+      let committed = false
+      return {
+        commit() {
+          committed = true
+          for (const id of receiptIds) boundReceipts.add(id)
+        },
+        [Symbol.dispose]() {
+          if (!committed) return
+        },
+      }
+    },
+  })
+  root.provide('skills', { register: () => () => {} })
+  root.provide('fs', {
+    processPathFromHostPath: p => p,
+    processPath: p => p,
+    resolve: async p => p,
+  })
+  await root.plugin(SessionController, { nativeOpen: false })
+
+  await (root.workspaceRegistry.resolveByPath(teamDir) ?? root.workspaceRegistry.create(teamDir, 'DS Bot'))
+
+  let rt
+  const plugin = {
+    name: 'ds-bot-durability-test',
+    inject: ['llm', 'tools', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection'],
+    apply(ctx) {
+      rt = createRuntime(ctx, { home, memory: false })
+    },
+  }
+  const fiber = root.plugin(plugin)
+  await settle(() => rt !== undefined && routes.has('/api/bot'), 5000, 'ds-bot /api/bot route did not mount')
+
+  const postBot = async (endpoint, payload) => {
+    const route = routes.get('/api/bot')
+    const response = await route.fetch(new Request('http://127.0.0.1/api/bot', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, payload }),
+    }))
+    return { status: response.status, body: await response.json() }
+  }
+
+  const uploadBinary = async ({ sessionId, name, bytes }) => {
+    const route = routes.get('/api/bot/upload')
+    const response = await route.fetch(new Request('http://127.0.0.1/api/bot/upload', {
+      method: 'POST',
+      headers: {
+        'x-upload-kind': 'file',
+        'x-file-name': encodeURIComponent(name),
+        'x-session-id': sessionId,
+        'content-type': 'application/octet-stream',
+      },
+      body: bytes,
+    }))
+    return { status: response.status, body: await response.json() }
+  }
+
+  // Copies on-disk state immediately without running graceful host shutdown/flush,
+  // faithfully simulating an immediate SIGKILL right after HTTP 200.
+  const snapshotCrashDisk = () => {
+    const crashDir = mkdtempSync(join(tmpdir(), 'ds-bot-3035-crash-'))
+    tempDirs.push(crashDir)
+    cpSync(baseDir, crashDir, { recursive: true })
+    rmSync(join(crashDir, 'bot-home', 'state.lock'), { force: true })
+    return crashDir
+  }
+
+  t.after(async () => {
+    holdGate.resolve()
+    try { await fiber?.dispose?.() } catch {}
+    try { await root.stop() } catch {}
+  })
+
+  return {
+    root,
+    rt,
+    baseDir,
+    home,
+    dshDir,
+    postBot,
+    uploadBinary,
+    snapshotCrashDisk,
+    holdGate,
+    holdStarted,
+    uploadedFiles,
+  }
+}
+
+async function readAllHistoryEvents(host, sessionId) {
+  const events = []
+  let beforeSeq
+  for (;;) {
+    const page = await host.root.sessionController.page({
+      address: { kind: 'session', sessionId },
+      ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+      maxMessages: 50,
+    }, AbortSignal.timeout(5000))
+    const batch = (page.records ?? []).map(r => r.event)
+    events.unshift(...batch)
+    if (!page.hasMore || batch.length === 0) break
+    beforeSeq = batch[0].seq
+  }
+  return events
+}
+
+test('Issue #3035: confirmed normal Web DM send survives immediate crash right after HTTP 200 and deduplicates retry', async (t) => {
+  const uniqueBody = `NORMAL-DM-${randomUUID()}-` + 'x'.repeat(1830)
+  assert.ok(Buffer.byteLength(uniqueBody, 'utf8') >= 1875)
+
+  const host1 = await createRealDshWebHost(t, { holdStreamFor: uniqueBody.slice(0, 24) })
+  const state1 = await host1.postBot('state', {})
+  assert.equal(state1.status, 200)
+  assert.equal(state1.body.ok, true)
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+
+  const requestId = `web-dm-normal-${randomUUID()}`
+  const sent = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId,
+    text: uniqueBody,
+  })
+  assert.equal(sent.status, 200)
+  assert.deepEqual(sent.body, { ok: true, value: true })
+
+  // Capture disk IMMEDIATELY after HTTP 200 while host1 is still mid-turn (before dispose/shutdown).
+  const crashDir = host1.snapshotCrashDisk()
+
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const state2 = await host2.postBot('state', {})
+  assert.equal(state2.body.ok, true)
+  const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
+  assert.equal(chief2.sessionId, chief.sessionId)
+
+  const eventsAfterRestart = await readAllHistoryEvents(host2, chief2.sessionId)
+  const matches = eventsAfterRestart.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === uniqueBody)
+  assert.equal(matches.length, 1, 'confirmed Web DM message must already be persisted on disk when HTTP 200 returns')
+  assert.equal(matches[0].data?.source?.rpcId, requestId)
+
+  // Re-sending with the same requestId after restart must succeed idempotently with zero duplication.
+  const retry = await host2.postBot('send', {
+    sessionId: chief2.id,
+    requestId,
+    text: uniqueBody,
+  })
+  assert.equal(retry.status, 200)
+  assert.deepEqual(retry.body, { ok: true, value: true })
+  const eventsAfterRetry = await readAllHistoryEvents(host2, chief2.sessionId)
+  const matchesAfterRetry = eventsAfterRetry.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === uniqueBody)
+  assert.equal(matchesAfterRetry.length, 1, 'retrying with the same requestId must not duplicate the message')
+})
+
+test('Issue #3035: confirmed queued Web DM send while Bot is busy survives immediate crash right after HTTP 200', async (t) => {
+  const firstPrompt = `HOLD-BUSY-${randomUUID()}`
+  const queuedPrompt = `QUEUED-DM-${randomUUID()}-` + 'q'.repeat(1830)
+
+  const host1 = await createRealDshWebHost(t, { holdStreamFor: firstPrompt })
+  const state1 = await host1.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+
+  // Start Turn 1 and wait until the model stream is actively held open (Bot is busy).
+  const firstRes = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId: `req-busy-1-${randomUUID()}`,
+    text: firstPrompt,
+  })
+  assert.deepEqual(firstRes.body, { ok: true, value: true })
+  await host1.holdStarted.promise
+
+  // Send a queued message while Turn 1 is still running.
+  const queuedRequestId = `req-busy-queued-${randomUUID()}`
+  const queuedRes = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId: queuedRequestId,
+    mode: 'queue',
+    text: queuedPrompt,
+  })
+  assert.equal(queuedRes.status, 200)
+  assert.deepEqual(queuedRes.body, { ok: true, value: true })
+
+  // Capture disk IMMEDIATELY while Turn 1 is still blocked in flight (no graceful drain).
+  const crashDir = host1.snapshotCrashDisk()
+
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const state2 = await host2.postBot('state', {})
+  const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
+  assert.equal(chief2.sessionId, chief.sessionId)
+
+  // Verify the queued message landed durably on disk in the session event log (inbox splice)
+  // and is restored into the live Agent inbox / session history when the restarted Host opens it.
+  const evidence = await host2.rt.readSessionEvidence(chief2.sessionId)
+  assert.equal(evidence.status, 'ok')
+  const queuedInInbox = evidence.events.filter(
+    ev => ev?.type === 'agent/inbox/spliced'
+      && Array.isArray(ev.data?.inserted)
+      && ev.data.inserted.some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt),
+  )
+  assert.equal(queuedInInbox.length, 1, 'queued Web DM message must be durably flushed into session inbox before HTTP 200')
+  const coldInbox = await host2.rt.readSessionInbox(chief2.sessionId)
+  assert.ok(
+    (coldInbox?.nextTurn ?? []).some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt),
+    `restarted Host cold inbox must contain the durably queued message, got ${JSON.stringify(coldInbox)}`,
+  )
+  const { agent: recoveredAgent } = await host2.root.sessionController.resolveAgent(chief2.sessionId)
+  await settle(() => (recoveredAgent.inbox?.nextTurn ?? []).some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt)
+    || (recoveredAgent.session?.snapshotEvents?.() ?? []).some(
+      ev => ev?.type === 'user/message' && ev.data?.source?.rpcId === queuedRequestId && textOf(ev.data) === queuedPrompt,
+    ), 5000, 'restarted Host must keep or deliver the durably queued message')
+
+  // Retrying with the same requestId after restart must deduplicate cleanly without inserting a second copy.
+  const retry = await host2.postBot('send', {
+    sessionId: chief2.id,
+    requestId: queuedRequestId,
+    mode: 'queue',
+    text: queuedPrompt,
+  })
+  assert.deepEqual(retry.body, { ok: true, value: true })
+  const evidenceAfterRetry = await host2.rt.readSessionEvidence(chief2.sessionId)
+  const inboxInsertsAfterRetry = evidenceAfterRetry.events.filter(
+    ev => ev?.type === 'agent/inbox/spliced'
+      && Array.isArray(ev.data?.inserted)
+      && ev.data.inserted.some(msg => msg?.source?.rpcId === queuedRequestId && textOf(msg) === queuedPrompt),
+  )
+  const userMessagesAfterRetry = evidenceAfterRetry.events.filter(
+    ev => ev?.type === 'user/message' && ev.data?.source?.rpcId === queuedRequestId && textOf(ev.data) === queuedPrompt,
+  )
+  assert.equal(inboxInsertsAfterRetry.length, 1, 'retrying a durably queued requestId must not insert a second inbox entry')
+  assert.equal(userMessagesAfterRetry.length, 1, 'restarted Host must deliver the recovered queued message exactly once')
+})
+
+test('Issue #3035: unconfirmed persistence returns bot/unavailable with client or server-generated requestId and retries idempotently', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const state = await host.postBot('state', {})
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  assert.ok(chief)
+
+  const origFlush = host.root.sessions.flush.bind(host.root.sessions)
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  let promptCalls = 0
+  host.root.sessionController.prompt = async (req, sig) => {
+    promptCalls += 1
+    return origPrompt(req, sig)
+  }
+
+  // Case 1: client-supplied requestId, first flush fails -> returns bot/unavailable carrying requestId.
+  let failFlush = true
+  host.root.sessions.flush = async (session) => {
+    if (failFlush) return false
+    return origFlush(session)
+  }
+
+  const clientReqId = `client-req-${randomUUID()}`
+  const msg1 = `RETRY-CLIENT-${randomUUID()}`
+  const attempt1 = await host.postBot('send', { sessionId: chief.id, requestId: clientReqId, text: msg1 })
+  assert.equal(attempt1.status, 200)
+  assert.equal(attempt1.body.ok, false)
+  assert.equal(attempt1.body.error.code, 'bot/unavailable')
+  assert.equal(attempt1.body.error.details.requestId, clientReqId)
+  assert.equal(promptCalls, 1)
+
+  // Flush recovers -> retry with same requestId confirms persistence without re-prompting DSH.
+  failFlush = false
+  const attempt2 = await host.postBot('send', { sessionId: chief.id, requestId: clientReqId, text: msg1 })
+  assert.deepEqual(attempt2.body, { ok: true, value: true })
+  assert.equal(promptCalls, 1, 'idempotent retry must not submit a duplicate prompt to DSH')
+
+  // Case 2: server-generated requestId (caller omits requestId) -> failure returns generated requestId for safe retry.
+  failFlush = true
+  const msg2 = `RETRY-SERVER-${randomUUID()}`
+  const genAttempt1 = await host.postBot('send', { sessionId: chief.id, text: msg2 })
+  assert.equal(genAttempt1.status, 200)
+  assert.equal(genAttempt1.body.ok, false)
+  assert.equal(genAttempt1.body.error.code, 'bot/unavailable')
+  const serverRequestId = genAttempt1.body.error.details.requestId
+  assert.equal(typeof serverRequestId, 'string')
+  assert.ok(serverRequestId.length > 0, 'unconfirmed send must return server-generated requestId')
+  assert.equal(promptCalls, 2)
+
+  failFlush = false
+  const genAttempt2 = await host.postBot('send', { sessionId: chief.id, requestId: serverRequestId, text: msg2 })
+  assert.deepEqual(genAttempt2.body, { ok: true, value: true })
+  assert.equal(promptCalls, 2, 'retry using returned server-generated requestId must not duplicate prompt')
+
+  const crashDir = host.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const events = await readAllHistoryEvents(host2, chief.sessionId)
+  assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === msg1).length, 1)
+  assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === msg2).length, 1)
+})
+
+test('Issue #3035: durability confirmation checks exact receiving session even if Bot foreground rolls over mid-send', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const state = await host.postBot('state', {})
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  const receivingSessionId = chief.sessionId
+
+  const origFlush = host.root.sessions.flush.bind(host.root.sessions)
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  const flushedIds = []
+
+  // Create a second live session S2 to represent a rolled-over foreground.
+  const { sessionId: movedSessionId } = await host.root.sessionController.create({ workspaceId: state.body.value.workspaceId })
+  await host.root.sessionController.resolveAgent(movedSessionId)
+
+  host.root.sessionController.prompt = async (req, sig) => {
+    const res = await origPrompt(req, sig)
+    if (req.sessionId === receivingSessionId) {
+      host.rt.botOf(chief.id).sessionId = movedSessionId
+      host.rt.chatOwners.set(movedSessionId, chief.id)
+    }
+    return res
+  }
+  host.root.sessions.flush = async (session) => {
+    flushedIds.push(session.id)
+    if (session.id === receivingSessionId) return false
+    return origFlush(session)
+  }
+
+  const reqId = `rollover-req-${randomUUID()}`
+  const res = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: 'message on S1 before rollover' })
+  assert.equal(res.body.ok, false)
+  assert.equal(res.body.error.code, 'bot/unavailable')
+  assert.equal(res.body.error.details.requestId, reqId)
+  assert.ok(flushedIds.length > 0 && flushedIds.every(id => id === receivingSessionId),
+    `expected flush only on receiving session ${receivingSessionId}, got ${JSON.stringify(flushedIds)}`)
+})
+
+test('Issue #3035: attachment ownership stays safe across pre-prompt failure, post-prompt unconfirmed flush, and retry', async (t) => {
+  const host = await createRealDshWebHost(t)
+  const state = await host.postBot('state', {})
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  assert.ok(chief)
+
+  const pngBase64 = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f80f00000101000518d84e0000000049454e44ae426082', 'hex').toString('base64')
+  const fileBase64 = Buffer.from('attachment payload\n', 'utf8').toString('base64')
+
+  // 1) Pre-prompt failure restores staged image + file so retry can still send them.
+  const imgPre = (await host.postBot('stage-image', { mediaType: 'image/png', data: pngBase64, name: 'a.png' })).body.value.id
+  const filePre = (await host.postBot('stage-file', { name: 'a.txt', data: fileBase64 })).body.value.id
+  const origPrompt = host.root.sessionController.prompt.bind(host.root.sessionController)
+  let failPromptOnce = true
+  host.root.sessionController.prompt = async (req, sig) => {
+    if (failPromptOnce) {
+      failPromptOnce = false
+      throw new Error('pre-prompt transient failure')
+    }
+    return origPrompt(req, sig)
+  }
+  const preFailed = await host.postBot('send', { sessionId: chief.id, text: 'try 1', images: [imgPre], files: [filePre] })
+  assert.equal(preFailed.body.ok, false)
+
+  const preRetried = await host.postBot('send', { sessionId: chief.id, text: 'try 2', images: [imgPre], files: [filePre] })
+  assert.deepEqual(preRetried.body, { ok: true, value: true })
+  // Once confirmed, staged ids are consumed and cannot be replayed.
+  assert.equal((await host.postBot('send', { sessionId: chief.id, text: '', images: [imgPre] })).body.error.code, 'bot/stale')
+  assert.equal((await host.postBot('send', { sessionId: chief.id, text: '', files: [filePre] })).body.error.code, 'bot/stale')
+
+  // 2) Post-prompt unconfirmed flush keeps accepted attachments owned by the admitted requestId:
+  //    unrelated sends cannot steal them, while retrying with the returned requestId succeeds once flush recovers.
+  const imgPost = (await host.postBot('stage-image', { mediaType: 'image/png', data: pngBase64, name: 'b.png' })).body.value.id
+  const binUpload = await host.uploadBinary({ sessionId: chief.id, name: 'b.txt', bytes: Buffer.from('binary upload body') })
+  assert.equal(binUpload.body.ok, true)
+  const filePost = binUpload.body.value.id
+
+  const origFlush = host.root.sessions.flush.bind(host.root.sessions)
+  let failFlush = true
+  let promptCalls = 0
+  host.root.sessionController.prompt = async (req, sig) => {
+    promptCalls += 1
+    return origPrompt(req, sig)
+  }
+  host.root.sessions.flush = async (session) => {
+    if (failFlush) return false
+    return origFlush(session)
+  }
+
+  // Send photo + binary-uploaded file with NO text and NO caller requestId.
+  const unconfirmed = await host.postBot('send', { sessionId: chief.id, text: '', images: [imgPost], files: [filePost] })
+  assert.equal(unconfirmed.body.ok, false)
+  assert.equal(unconfirmed.body.error.code, 'bot/unavailable')
+  const serverRequestId = unconfirmed.body.error.details.requestId
+  assert.ok(typeof serverRequestId === 'string' && serverRequestId.length > 0)
+  assert.equal(promptCalls, 1)
+
+  // Unrelated sends (no requestId or different requestId) must NOT steal the accepted attachments.
+  const stealImgNoReq = await host.postBot('send', { sessionId: chief.id, text: 'steal img', images: [imgPost] })
+  assert.equal(stealImgNoReq.body.ok, false)
+  assert.equal(stealImgNoReq.body.error.code, 'bot/stale')
+  const stealFileDiffReq = await host.postBot('send', { sessionId: chief.id, requestId: `other-${randomUUID()}`, text: 'steal file', files: [filePost] })
+  assert.equal(stealFileDiffReq.body.ok, false)
+  assert.equal(stealFileDiffReq.body.error.code, 'bot/stale')
+  assert.equal(promptCalls, 1)
+
+  // Flush recovers -> retrying with the SAME returned requestId and the same attachment refs succeeds idempotently.
+  failFlush = false
+  const confirmedRetry = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: serverRequestId,
+    text: '',
+    images: [imgPost],
+    files: [filePost],
+  })
+  assert.deepEqual(confirmedRetry.body, { ok: true, value: true })
+  assert.equal(promptCalls, 1, 'retrying accepted attachment send with returned requestId must not re-prompt DSH')
+
+  // 3) Retrying an already-admitted requestId with a freshly staged attachment does not consume the unused attachment.
+  const unusedImg = (await host.postBot('stage-image', { mediaType: 'image/png', data: pngBase64, name: 'unused.png' })).body.value.id
+  const duplicateWithFreshImg = await host.postBot('send', {
+    sessionId: chief.id,
+    requestId: serverRequestId,
+    text: 'dup',
+    images: [unusedImg],
+  })
+  assert.deepEqual(duplicateWithFreshImg.body, { ok: true, value: true })
+  assert.equal(promptCalls, 1)
+  const freshSendWithUnused = await host.postBot('send', {
+    sessionId: chief.id,
+    text: 'uses restored attachment',
+    images: [unusedImg],
+  })
+  assert.deepEqual(freshSendWithUnused.body, { ok: true, value: true })
+  assert.equal(promptCalls, 2)
+
+  // 4) If confirmSessionFlushed throws unexpectedly, send still returns bot/unavailable with requestId
+  //    and keeps accepted attachments consumed.
+  const imgThrow = (await host.postBot('stage-image', { mediaType: 'image/png', data: pngBase64, name: 'throw.png' })).body.value.id
+  const origConfirm = host.rt.confirmSessionFlushed
+  host.rt.confirmSessionFlushed = async () => { throw new Error('disk io exploded') }
+  const threwRes = await host.postBot('send', { sessionId: chief.id, text: 'throw flush', images: [imgThrow] })
+  host.rt.confirmSessionFlushed = origConfirm
+  assert.equal(threwRes.body.ok, false)
+  assert.equal(threwRes.body.error.code, 'bot/unavailable')
+  const threwReqId = threwRes.body.error.details.requestId
+  assert.ok(typeof threwReqId === 'string' && threwReqId.length > 0)
+  assert.equal((await host.postBot('send', { sessionId: chief.id, text: 'steal after throw', images: [imgThrow] })).body.error.code, 'bot/stale')
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: chief.id, requestId: threwReqId, text: 'throw flush', images: [imgThrow] })).body,
+    { ok: true, value: true },
+  )
+  assert.equal(promptCalls, 3)
+})
