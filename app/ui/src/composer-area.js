@@ -121,9 +121,25 @@ const sameSendDraft = (draft, chatKey, text, files) => draft?.chatKey === chatKe
 const MAX_DRAFT_REVISIONS = 256
 let draftRevisionSeq = 0
 const nextDraftRevision = () => ++draftRevisionSeq
-const sameDraftFiles = (a, b) => a.length === b.length && a.every((item, i) => item.file === b[i].file && item.pastedText === b[i].pastedText)
-const sameDraftQuotes = (a, b) => a.length === b.length && a.every((item, i) => item.quote === b[i].quote && item.note === b[i].note)
+const sameDraftFile = (a, b) => a.file === b.file && a.pastedText === b.pastedText
+const sameDraftQuote = (a, b) => a.quote === b.quote && a.note === b.note
+const sameDraftFiles = (a, b) => a.length === b.length && a.every((item, i) => sameDraftFile(item, b[i]))
+const sameDraftQuotes = (a, b) => a.length === b.length && a.every((item, i) => sameDraftQuote(item, b[i]))
 const draftRevision = id => lruGet(draftRevisions, id)?.revision
+const draftFilesOf = items => items.map(item => ({
+  kind: item.isImage ? 'image' : 'file',
+  file: item.file,
+  ...(item.pastedText ? { pastedText: item.pastedText } : {}),
+}))
+function withoutSentParts(current, sent, matches) {
+  const remaining = sent.slice()
+  return current.filter(item => {
+    const index = remaining.findIndex(part => matches(item, part))
+    if (index < 0) return true
+    remaining.splice(index, 1)
+    return false
+  })
+}
 let lastDraftPersisted = true
 const writeDraft = (entry) => {
   if (entry.text.trim() === '' && !entry.quotes?.length && entry.files.length === 0) {
@@ -152,7 +168,7 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
   }
   if (!chatId) return
   const merged = mergeRescuedDraft(readSavedDraftText(chatId), incoming)
-  lruSet(draftRevisions, chatId, { revision: nextDraftRevision() }, MAX_DRAFT_REVISIONS)
+  lruSet(draftRevisions, chatId, { ...draftRevisions.get(chatId), revision: nextDraftRevision() }, MAX_DRAFT_REVISIONS)
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
 
@@ -739,7 +755,6 @@ export const Composer = memo(function Composer({
   const seqRef = useRef(0)
   const fileQuerySeq = useRef(0)
   const draftEditSeqRef = useRef(0)
-  const textEditSeqRef = useRef(0)
   const steeringRef = useRef(false)
   const submittingSideRef = useRef(false)
   const uploadPromisesRef = useRef(undefined)
@@ -771,6 +786,7 @@ export const Composer = memo(function Composer({
   const skillsLoadedForRef = useRef(null)
   const skillsPromiseRef = useRef(null)
   const hydratedChatRef = useRef(null)
+  const draftViewRef = useRef({})
   const skipNextSaveRef = useRef(false)
   const ownedUrlsRef = useRef(undefined)
   if (ownedUrlsRef.current === undefined) ownedUrlsRef.current = new Set()
@@ -795,7 +811,9 @@ export const Composer = memo(function Composer({
   textRef.current = text
   const noteTextEdit = useCallback(() => {
     draftEditSeqRef.current += 1
-    textEditSeqRef.current += 1
+    for (const draft of activeSends) {
+      if (draft.chatKey === chatKeyRef.current) draft.textEdited = true
+    }
   }, [])
   const inputActions = useInput(field, textRef, setText, setCaret, noteTextEdit)
   const syncSavedQuotes = useCallback((targetKey, list, { forceMemory = false } = {}) => {
@@ -1189,6 +1207,7 @@ export const Composer = memo(function Composer({
     const savedText = readSavedDraftText(draftScopeId)
     const savedQuotes = readSavedDraftQuotes(draftScopeId, chatKeyRef.current)
     if (switching) {
+      draftViewRef.current = {}
       abortAllUploads()
       for (const item of attachmentsRef.current ?? []) {
         if (item.previewUrl) {
@@ -1999,17 +2018,13 @@ export const Composer = memo(function Composer({
         }
       }
     }
-    const files = items.map(item => ({
-      kind: item.isImage ? 'image' : 'file',
-      file: item.file,
-      ...(item.pastedText ? { pastedText: item.pastedText } : {}),
-    }))
+    const files = draftFilesOf(items)
     const previous = draftSends.get(originChatKey)
     const request = sameSendDraft(previous, originChatKey, value, files)
       ? previous.request
       : { requestId: newSendRequestId() }
     const mode = request === previous?.request ? previous.mode : options?.mode
-    const draft = { chatKey: originChatKey, text: value, files, request, mode, items, quotes: stagedQuotes }
+    const draft = { chatKey: originChatKey, view: draftViewRef.current, text: value, rawText: text, textEdited: false, files, request, mode, items, quotes: stagedQuotes }
     if (previous) draftSends.delete(originChatKey)
     activeSends.add(draft)
     updateSending(current => current + 1)
@@ -2017,7 +2032,6 @@ export const Composer = memo(function Composer({
       ? writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
       : null
     const editSeq = draftEditSeqRef.current
-    const textEditSeq = textEditSeqRef.current
     const isLive = () => mountedRef.current && chatKeyRef.current === originChatKey
     const liveRollover = () => {
       if (!mountedRef.current || draftEditSeqRef.current !== editSeq || textRef.current !== '') return false
@@ -2035,17 +2049,19 @@ export const Composer = memo(function Composer({
         limits: attachmentLimitsOf(rosterRef.current),
       }
       await onSend(value, items, sendOptions)
-      const clearLive = liveUnchanged()
-      if (isLive() && textEditSeqRef.current === textEditSeq && textRef.current === text) {
-        textRef.current = ''
-        setText('')
-        setCaret(0)
-      }
-      if (isLive()) removeSentDraftParts(draft)
-      if (clearLive || (!isLive() && savedUnchanged())) {
-        if (!isLive()) liveDraftsByChat.get(originChatKey)?.clear()
-        syncSavedQuotes(originChatKey, [])
-        if (originDraftId) writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] })
+      const live = liveDraftsByChat.get(originChatKey)
+      if (live) {
+        live.acknowledge(draft)
+      } else if (originDraftId) {
+        const saved = lruGet(draftRevisions, originDraftId)
+        if (saved?.files) {
+          const currentText = readSavedDraftText(originDraftId)
+          const nextText = !draft.textEdited && saved.text === text && currentText === text ? '' : currentText
+          const nextQuotes = withoutSentParts(readSavedDraftQuotes(originDraftId, originChatKey), draft.quotes, sameDraftQuote)
+          const nextFiles = withoutSentParts(saved.files, files, sameDraftFile)
+          writeDraft({ chatId: originDraftId, part: saved.part, text: nextText, quotes: nextQuotes, files: nextFiles })
+          syncSavedQuotes(originChatKey, nextQuotes, { forceMemory: !lastDraftPersisted })
+        }
       }
       // Hand previewUrl cleanup to Chat's pending-message lifecycle on success.
       for (const item of items) {
@@ -2129,21 +2145,32 @@ export const Composer = memo(function Composer({
 
   useEffect(() => {
     const live = {
-      clear() {
-        for (const item of attachmentsRef.current ?? []) {
+      acknowledge(draft) {
+        const sameView = draft.view === draftViewRef.current
+        const current = attachmentsRef.current
+        const next = withoutSentParts(current, draft.items, sameView ? (a, b) => a.id === b.id && a.file === b.file : sameDraftFile)
+        for (const item of current) {
+          if (next.includes(item)) continue
           abortUpload(item.id)
-          if (item.previewUrl) {
+          if (!sameView && item.previewUrl && !draft.items.some(sent => sent.previewUrl === item.previewUrl)) {
             ownedUrlsRef.current.delete(item.previewUrl)
             revokeUrl(item.previewUrl)
           }
         }
-        textRef.current = ''
-        quotesRef.current = []
-        attachmentsRef.current = []
-        setText('')
-        setCaret(0)
-        setQuotes([])
-        setAttachments([])
+        if (!draft.textEdited && textRef.current === draft.rawText) {
+          textRef.current = ''
+          setText('')
+          setCaret(0)
+        }
+        quotesRef.current = withoutSentParts(quotesRef.current, draft.quotes, sameView ? (a, b) => a === b : sameDraftQuote)
+        attachmentsRef.current = next
+        setQuotes(quotesRef.current)
+        setAttachments(next)
+        const scopeId = draftScopeIdRef.current
+        if (scopeId) {
+          writeDraft({ chatId: scopeId, part: sessionIdRef.current, text: textRef.current, quotes: quotesRef.current, files: draftFilesOf(next) })
+        }
+        syncSavedQuotes(chatKey, quotesRef.current, { forceMemory: !scopeId || !lastDraftPersisted })
       },
       refresh: () => updateSending(current => current + 1),
     }
@@ -2151,7 +2178,7 @@ export const Composer = memo(function Composer({
     return () => {
       if (liveDraftsByChat.get(chatKey) === live) liveDraftsByChat.delete(chatKey)
     }
-  }, [chatKey, abortUpload])
+  }, [chatKey, abortUpload, syncSavedQuotes])
 
   const stop = useCallback(async () => {
     if (!running || stopping || typeof onStop !== 'function') return
