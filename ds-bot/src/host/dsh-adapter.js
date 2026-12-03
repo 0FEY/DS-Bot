@@ -2453,7 +2453,18 @@ export function install(rt) {
             forceSettleStatus: dbWork.status,
             forceSettlePauseCount: Number.isInteger(dbWork.meta?.pauseCount) ? dbWork.meta.pauseCount : 0,
             ...(matchesRequeuedClaim && requeuedClaim !== undefined
-              ? { requeuedClaimSnapshot: { claimToken: requeuedClaim.claimToken, deliveryKey: requeuedClaim.deliveryKey } }
+              ? {
+                  requeuedClaimSnapshot: {
+                    claimToken: requeuedClaim.claimToken,
+                    deliveryKey: requeuedClaim.deliveryKey,
+                    claimedRevision: Number.isInteger(requeuedClaim.claimedRevision)
+                      ? requeuedClaim.claimedRevision
+                      : (dbWork.claimedRevision ?? dbWork.revision),
+                    claimedInboxSeq: Number.isInteger(requeuedClaim.claimedInboxSeq)
+                      ? requeuedClaim.claimedInboxSeq
+                      : (dbWork.claimedInboxSeq ?? dbWork.lastDeliveredSeq ?? 0),
+                  },
+                }
               : {}),
           }
         }
@@ -2721,45 +2732,58 @@ export function install(rt) {
           const origLength = fullText.length > TEXT_KEPT ? fullText.length : undefined
           const finalizeDone = (long) => {
             if (isStopped(rt.coordDb)) return
-            if (active.forceSettle) {
+            const forceSettleSnapshotValid = () => {
               const latest = rt.coordDb.getWork(active.workId)
-              if (!latest || ['done', 'failed', 'stopped', 'paused', 'needs_verification'].includes(latest.status)) return
+              if (!latest || ['done', 'failed', 'stopped', 'paused', 'needs_verification'].includes(latest.status)) return false
               const latestPauseCount = Number.isInteger(latest.meta?.pauseCount) ? latest.meta.pauseCount : 0
               if (latest.status !== active.forceSettleStatus
                 || latest.claimToken !== active.claimToken
                 || latest.activeDeliveryKey !== active.deliveryKey
                 || latestPauseCount !== active.forceSettlePauseCount) {
-                return
+                return false
               }
               if (active.requeuedClaimSnapshot !== undefined) {
                 const liveRequeued = latest.meta?.requeuedClaim
                 if (liveRequeued?.claimToken !== active.requeuedClaimSnapshot.claimToken
                   || liveRequeued?.deliveryKey !== active.requeuedClaimSnapshot.deliveryKey) {
-                  return
+                  return false
                 }
               }
-            } else if (!activeClaimOwnsWork(rt.coordDb, active)) {
+              return true
+            }
+            if (active.forceSettle ? !forceSettleSnapshotValid() : !activeClaimOwnsWork(rt.coordDb, active)) {
               return
             }
             const resultRef = needsResultFile ? rt.keepResultFile?.(active.workId, fullText) : undefined
-            if (origLength !== undefined) {
-              try { rt.coordDb.updateApiMeta?.(active.workId, { resultLength: origLength }) } catch {}
-            }
-            const res = rt.coordDb.settleWork({
-              workId: active.workId,
-              outcome: 'done',
-              ...(active.forceSettle ? { force: true } : {
-                claimToken: active.claimToken,
-                expectedRevision: active.claimedRevision,
-                expectedInboxSeq: active.claimedInboxSeq,
-              }),
-              ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
-              summary: headOf(fullText, TEXT_KEPT),
-              ...(resultRef ? { resultRef } : {}),
-              resultMeta: {
-                ...buildResultMeta('done', fullText, undefined, long),
-                ...(origLength !== undefined ? { resultLength: origLength } : {}),
-              },
+            const res = rt.coordDb.transaction(() => {
+              if (active.forceSettle ? !forceSettleSnapshotValid() : !activeClaimOwnsWork(rt.coordDb, active)) {
+                return { settled: false }
+              }
+              const settled = rt.coordDb.settleWork({
+                workId: active.workId,
+                outcome: 'done',
+                ...(active.requeuedClaimSnapshot !== undefined
+                  ? {
+                      expectedRevision: active.requeuedClaimSnapshot.claimedRevision,
+                      expectedInboxSeq: active.requeuedClaimSnapshot.claimedInboxSeq,
+                    }
+                  : (active.forceSettle ? { force: true } : {
+                      claimToken: active.claimToken,
+                      expectedRevision: active.claimedRevision,
+                      expectedInboxSeq: active.claimedInboxSeq,
+                    })),
+                ...(deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
+                summary: headOf(fullText, TEXT_KEPT),
+                ...(resultRef ? { resultRef } : {}),
+                resultMeta: {
+                  ...buildResultMeta('done', fullText, undefined, long),
+                  ...(origLength !== undefined ? { resultLength: origLength } : {}),
+                },
+              })
+              if (settled.settled && origLength !== undefined) {
+                try { rt.coordDb.updateApiMeta?.(active.workId, { resultLength: origLength }) } catch {}
+              }
+              return settled
             })
             if (res.settled) emitWorkSettled({ outcome: 'done', ...res })
             queueMicrotask(() => void kickScheduler())

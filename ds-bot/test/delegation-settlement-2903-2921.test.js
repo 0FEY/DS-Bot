@@ -3164,6 +3164,43 @@ describe('PR #2951 concurrency review regressions', () => {
       defAttachHold.resolve()
       hostDeferred.rt.attachLong = origDefAttach
     }
+
+    // Requeued original turn must NOT discard a newer revision / unread waking update.
+    const hostUpdated = await bootTurnsRetryHost('requeued-orig-respects-newer-update')
+    const workUpdated = hostUpdated.rt.coordDb.createWork({
+      workId: 'w-requeued-newer-update',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    hostUpdated.rt.coordDb.receiveMessage({ workId: workUpdated.workId, kind: 'request', bodyPreview: 'use prod config', wake: true })
+    await hostUpdated.rt.kickScheduler({ workId: workUpdated.workId })
+    const origForUpdate = hostUpdated.agentOf(sessionId).calls.at(-1)
+    hostUpdated.rt.coordDb.reconcileDeliveryStatus({ workId: workUpdated.workId, deliveryStatus: { status: 'not_found' } })
+    assert.equal(hostUpdated.rt.hasActiveSessionClaim(sessionId), false)
+
+    // Caller posts a newer waking update (revise) after recovery requeued the work.
+    const updateMsg = hostUpdated.rt.coordDb.receiveMessage({
+      workId: workUpdated.workId,
+      kind: 'revise',
+      bodyPreview: 'actually use the staging configuration',
+      wake: true,
+    }).message
+    hostUpdated.run(sessionId, 13, origForUpdate)
+    hostUpdated.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Done with prod config' }] },
+    })
+    hostUpdated.emit(sessionId, 'turn/end', { turn: 13, reason: { kind: 'completed' } })
+
+    const afterUpdateTurn = hostUpdated.rt.coordDb.getWork(workUpdated.workId)
+    assert.equal(afterUpdateTurn.status, 'queued', 'requeued original turn must not discard newer revision/update by settling done')
+    assert.equal(
+      hostUpdated.rt.coordDb.listInbox(workUpdated.workId, { unreadOnly: true, includeNotes: false }).some(m => m.seq === updateMsg.seq),
+      true,
+      'newer waking update must remain unread in inbox for the next turn',
+    )
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {

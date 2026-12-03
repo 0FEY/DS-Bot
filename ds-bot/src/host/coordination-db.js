@@ -1856,6 +1856,8 @@ export function openCoordinationDb({
           deliveryKey: typeof workRow.active_delivery_key === 'string' && workRow.active_delivery_key !== ''
             ? workRow.active_delivery_key
             : null,
+          claimedRevision: workRow.claimed_revision ?? workRow.revision,
+          claimedInboxSeq: workRow.claimed_inbox_seq ?? workRow.last_consumed_seq ?? 0,
         },
       })
     }
