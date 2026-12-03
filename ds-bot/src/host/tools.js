@@ -1116,10 +1116,39 @@ export function install(rt) {
         work: resolved.id,
         delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
-      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
-        await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
-      }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
+      const roomWoken = await rt.wakeRoomClarification?.(resolved.id, 'answer')
+      if (!roomWoken) {
+        if (outcome?.workWoken !== true && outcome?.work?.status === 'running') {
+          rt.recoverStrandedRunningWork?.(resolved.id, { reason: 'answer_work_stranded_running' })
+        }
+        if (typeof rt.kickScheduler === 'function') {
+          try {
+            await rt.kickScheduler({ botId: worker.id, workId: resolved.id, throwOnError: true })
+          } catch (error) {
+            if (error?.delivered !== true) {
+              const latest = rt.existingCoordDb?.()?.getWork(resolved.id)
+              if (latest?.status === 'failed' || latest?.status === 'stopped') {
+                refuse(`Recorded your answer for ${worker.name} on work ${ref}, but resuming failed: ${error?.message ?? latest.error?.message ?? 'unknown error'}.`)
+              }
+              if (latest?.status === 'paused' || latest?.status === 'needs_verification') {
+                refuse(`Recorded your answer for ${worker.name} on work ${ref}, but the work paused (${latest.pauseReason ?? latest.status}): ${error?.message ?? 'verification needed'}.`)
+              }
+              refuse(`Recorded your answer for ${worker.name} on work ${ref}, but could not wake ${worker.name}: ${error?.message ?? error}.`)
+            }
+          }
+        }
+        const latest = rt.existingCoordDb?.()?.getWork(resolved.id)
+        if (latest?.status === 'failed' || latest?.status === 'stopped') {
+          refuse(`Recorded your answer for ${worker.name} on work ${ref}, but the work ended (${latest.status}${latest.error?.message ? `: ${latest.error.message}` : ''}) instead of resuming.`)
+        }
+        if (latest?.status === 'paused' || latest?.status === 'needs_verification') {
+          return `Answered ${worker.name} on work ${ref}, but the work is paused (${latest.pauseReason ?? latest.status}) and waiting for the user to continue or cancel.`
+        }
+        if (latest?.status === 'queued') {
+          return `Answered ${worker.name} on work ${ref}; it is queued and will resume once ${worker.name} is free. Reply [PASS] if nothing needs to be told to the user.`
+        }
+      }
       return `Answered ${worker.name} on work ${ref}; it will resume and return the result when done. Reply [PASS] if nothing needs to be told to the user.`
     },
   }))
