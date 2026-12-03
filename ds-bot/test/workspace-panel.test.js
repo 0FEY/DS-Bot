@@ -2314,6 +2314,26 @@ test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEA
   const afterAbort = await reader.read()
   assert.equal(afterAbort.done, true)
 
+  // Full 200 GET stream stays bounded to the declared Content-Length even if the file grows mid-stream.
+  const growingFile = join(workDir, 'growing.mp4')
+  const initialLarge = Buffer.alloc(100 * 1024, 0x42)
+  writeFileSync(growingFile, initialLarge)
+  const growingVideo = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'growing.mp4' })
+  const growingRes = await mediaReq(growingVideo.mediaUrl)
+  assert.equal(growingRes.status, 200)
+  assert.equal(growingRes.headers.get('content-length'), String(initialLarge.length))
+  const gReader = growingRes.body.getReader()
+  const gFirst = await gReader.read()
+  assert.equal(gFirst.done, false)
+  writeFileSync(growingFile, Buffer.concat([initialLarge, Buffer.alloc(4096, 0x43)]))
+  let totalRead = gFirst.value.byteLength
+  while (true) {
+    const next = await gReader.read()
+    if (next.done) break
+    totalRead += next.value.byteLength
+  }
+  assert.equal(totalRead, initialLarge.length, 'full 200 GET stream must never emit past declared Content-Length')
+
   // Unsatisfiable range -> 416; unknown token -> 404; POST -> 405.
   const badRange = await mediaReq(video.mediaUrl, { headers: { range: 'bytes=9999-' } })
   assert.equal(badRange.status, 416)

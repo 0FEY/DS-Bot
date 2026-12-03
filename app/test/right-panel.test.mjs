@@ -4821,6 +4821,41 @@ test('VideoPreview switches cleanly from errored clip without stale fallback fla
     vp.unmount()
   }
 
+  // 1b. Media error with onReload recovers once from an expired token, and falls back with Retry on genuine codec errors.
+  let reloadCount = 0
+  let currentClip = { kind: 'video', name: 'expired.mp4', path: 'expired.mp4', ext: '.mp4', size: 200, mediaUrl: 'api/bot/workspace-media?token=old' }
+  const recoverVp = mount(FilePreview, {
+    file: currentClip,
+    loading: false,
+    error: '',
+    onOpenInDefaultApp: () => {},
+    onReload: async () => {
+      reloadCount += 1
+      if (reloadCount === 1) {
+        currentClip = { ...currentClip, mediaUrl: 'api/bot/workspace-media?token=fresh' }
+        recoverVp.render({ file: currentClip, loading: false, error: '', onOpenInDefaultApp: () => {}, onReload: recoverVp.props.onReload })
+      }
+    },
+  })
+  try {
+    let tree = recoverVp.render()
+    all(tree, n => n.type === 'video')[0].props.onError()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 1)
+    assert.equal(all(tree, n => n.type === 'video')[0].props.src, 'api/bot/workspace-media?token=fresh')
+
+    // Genuine codec failure on fresh token: onReload keeps same src -> shows MediaFallback with Retry button.
+    all(tree, n => n.type === 'video')[0].props.onError()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 2)
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+    assert.ok(all(tree, n => n.type === 'button' && /Retry/.test(textOf(n))).length >= 1)
+  } finally {
+    recoverVp.unmount()
+  }
+
   // 2. Two different members in a room without room.workDir opening relative `README.md` get distinct tabs,
   //    and workspace-watch / Electron openInApp forward `botId`.
   const watchCalls = []

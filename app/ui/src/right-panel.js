@@ -2061,7 +2061,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     }
     const expectedRoot = !retry && entry.root ? entry.root : undefined
     const requestedRoot = entry.root || undefined
-    void call('workspace-read', {
+    return call('workspace-read', {
       sessionId: effectiveSessionId,
       path: entry.path,
       ...(entry.botId ? { botId: entry.botId } : {}),

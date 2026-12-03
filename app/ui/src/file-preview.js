@@ -1351,25 +1351,67 @@ function ImagePreview({ file }) {
     })))
 }
 
-function MediaFallback({ file, canOpenApp, onOpen, onRevealInFolder }) {
+function MediaFallback({ file, canOpenApp, onOpen, onRevealInFolder, onRetry = null }) {
   return h('div', { className: 'dsb-pv-fallback' },
     h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(file.kind === 'audio' ? AudioIcon : FileIcon)),
     h('strong', null, file.name),
     h('span', { className: 'dsb-pv-note' }, t('Media format cannot be played in preview')),
-    (canOpenApp || typeof onRevealInFolder === 'function')
+    (typeof onRetry === 'function' || canOpenApp || typeof onRevealInFolder === 'function')
       ? h('div', { className: 'dsb-pv-fallback-actions' },
+        typeof onRetry === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRetry }, t('Retry')) : null,
         canOpenApp ? h('button', { type: 'button', className: 'bt-soft', onClick: onOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
         typeof onRevealInFolder === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null)
       : null)
 }
 
-function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
-  const [meta, setMeta] = useState({ src: '', w: 0, h: 0, duration: '' })
+function useMediaErrorRecovery(src, onReload) {
   const [failedSrc, setFailedSrc] = useState('')
-  const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const latestSrcRef = useRef(src)
+  latestSrcRef.current = src
+  const retriedForSrcRef = useRef('')
+  const recoveringRef = useRef(false)
 
-  if (!src || failedSrc === src) {
-    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder })
+  const onLoaded = () => {
+    retriedForSrcRef.current = ''
+  }
+
+  const onError = () => {
+    if (!src) return
+    if (typeof onReload !== 'function' || retriedForSrcRef.current === src || recoveringRef.current) {
+      setFailedSrc(src)
+      return
+    }
+    retriedForSrcRef.current = src
+    recoveringRef.current = true
+    Promise.resolve()
+      .then(() => onReload())
+      .catch(() => {})
+      .finally(() => {
+        recoveringRef.current = false
+        if (latestSrcRef.current === src) {
+          setFailedSrc(src)
+        }
+      })
+  }
+
+  const onRetry = typeof onReload === 'function'
+    ? () => {
+        retriedForSrcRef.current = ''
+        setFailedSrc('')
+        onReload()
+      }
+    : null
+
+  return { failed: failedSrc === src, onLoaded, onError, onRetry }
+}
+
+function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = null }) {
+  const [meta, setMeta] = useState({ src: '', w: 0, h: 0, duration: '' })
+  const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const { failed, onLoaded, onError, onRetry } = useMediaErrorRecovery(src, onReload)
+
+  if (!src || failed) {
+    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder, onRetry })
   }
 
   const activeMeta = meta.src === src ? meta : { w: 0, h: 0, duration: '' }
@@ -1392,6 +1434,7 @@ function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
         preload: 'metadata',
         'aria-label': file.name,
         onLoadedMetadata: (event) => {
+          onLoaded()
           const el = event.currentTarget
           setMeta({
             src,
@@ -1400,17 +1443,17 @@ function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
             duration: formatMediaDuration(el?.duration),
           })
         },
-        onError: () => { setFailedSrc(src) },
+        onError,
       })))
 }
 
-function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
+function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = null }) {
   const [durationState, setDurationState] = useState({ src: '', duration: '' })
-  const [failedSrc, setFailedSrc] = useState('')
   const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const { failed, onLoaded, onError, onRetry } = useMediaErrorRecovery(src, onReload)
 
-  if (!src || failedSrc === src) {
-    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder })
+  if (!src || failed) {
+    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder, onRetry })
   }
 
   const duration = durationState.src === src ? durationState.duration : ''
@@ -1434,9 +1477,10 @@ function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
         preload: 'metadata',
         'aria-label': file.name,
         onLoadedMetadata: (event) => {
+          onLoaded()
           setDurationState({ src, duration: formatMediaDuration(event.currentTarget?.duration) })
         },
-        onError: () => { setFailedSrc(src) },
+        onError,
       }),
       h('div', { className: 'dsb-pv-audio-actions' },
         h('a', { className: 'bt-soft bt-soft-sm bt-with-icon', href: src, download: file.name || 'audio' }, h(DownloadIcon), t('Save')))))
@@ -1754,9 +1798,9 @@ export function FilePreview({
               : file.kind === 'image'
                 ? h(ImagePreview, { file })
                 : file.kind === 'video'
-                  ? h(VideoPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder })
+                  ? h(VideoPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
                   : file.kind === 'audio'
-                    ? h(AudioPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder })
+                    ? h(AudioPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
                     : file.kind === 'pdf'
                       ? h(PdfPreview, { file })
                   : file.kind === 'code' || file.kind === 'text'

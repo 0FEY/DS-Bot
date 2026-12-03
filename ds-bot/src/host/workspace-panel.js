@@ -1590,7 +1590,7 @@ export function install(rt) {
         await fh.close().catch(() => {})
         return new Response(null, { status: 200, headers })
       }
-      const body = createFileBodyStream(fh, {}, request?.signal)
+      const body = createFileBodyStream(fh, { start: 0, end: size - 1 }, request?.signal)
       fh = null
       return new Response(body, { status: 200, headers })
     } catch {
