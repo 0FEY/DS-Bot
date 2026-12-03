@@ -273,10 +273,10 @@ export async function ensureTrayBotIcon(look, { dark = false } = {}) {
   const isPhoto = typeof look?.image === 'string' && look.image !== ''
   const src = isPhoto
     ? look.image
-    : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botAvatarSvg(look?.shape, look?.color, { dark }))}`
+    : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botAvatarSvg(look?.shape, look?.color, { dark, size: 36 }))}`
 
   const promise = loadImage(src).then((img) => {
-    let png = rasterizeToPng(img, { circular: isPhoto, side: 32, inset: isPhoto ? 1.5 : 2 })
+    let png = rasterizeToPng(img, { circular: isPhoto, side: 36, inset: 1 })
     if (typeof png === 'string' && png.length > ICON_PNG_MAX) {
       png = rasterizeToPng(img, { circular: isPhoto, side: 24, inset: 1 })
     }
@@ -299,6 +299,7 @@ export function trayLabels() {
     recentBots: t('Recent Bots'),
     working: t('Working'),
     waiting: t('Waiting for you'),
+    unread: t('Unread activity'),
     open: t('Open DS Bot'),
     settings: t('Settings…'),
     quit: t('Quit DS Bot'),

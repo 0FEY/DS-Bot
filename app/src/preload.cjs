@@ -234,7 +234,7 @@ if (startPage !== undefined) {
     const labels = {}
     const rawLabels = !Array.isArray(value) && value.labels !== null && typeof value.labels === 'object' ? value.labels : null
     if (rawLabels !== null) {
-      for (const key of ['recentBots', 'working', 'waiting', 'open', 'settings', 'quit', 'stopAll']) {
+      for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'settings', 'quit', 'stopAll']) {
         if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
           labels[key] = rawLabels[key].trim().slice(0, 40)
         }

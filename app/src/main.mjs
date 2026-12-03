@@ -2277,11 +2277,13 @@ function trayBotIcon(dataUrl) {
   if (decoded.isEmpty()) return undefined
   const size = decoded.getSize()
   if (size.width <= 0 || size.height <= 0) return undefined
+  const dip = process.platform === 'darwin' ? 18 : 16
   const icon = nativeImage.createEmpty()
-  const lo = size.width === 16 && size.height === 16 ? decoded : decoded.resize({ width: 16, height: 16 })
-  icon.addRepresentation({ scaleFactor: 1, width: 16, height: 16, buffer: lo.toPNG() })
-  if (size.width >= 24 && size.height >= 24) {
-    icon.addRepresentation({ scaleFactor: 2, width: size.width, height: size.height, buffer: decoded.toPNG() })
+  const lo = size.width === dip && size.height === dip ? decoded : decoded.resize({ width: dip, height: dip })
+  icon.addRepresentation({ scaleFactor: 1, width: dip, height: dip, buffer: lo.toPNG() })
+  if (size.width >= dip * 2 && size.height >= dip * 2) {
+    const hi = size.width === dip * 2 && size.height === dip * 2 ? decoded : decoded.resize({ width: dip * 2, height: dip * 2 })
+    icon.addRepresentation({ scaleFactor: 2, width: dip * 2, height: dip * 2, buffer: hi.toPNG() })
   }
   return icon
 }

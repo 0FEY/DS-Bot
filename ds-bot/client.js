@@ -76954,9 +76954,9 @@ async function ensureTrayBotIcon(look, { dark = false } = {}) {
   const pending = iconInflight.get(key);
   if (pending) return pending;
   const isPhoto = typeof look?.image === "string" && look.image !== "";
-  const src = isPhoto ? look.image : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botAvatarSvg(look?.shape, look?.color, { dark }))}`;
+  const src = isPhoto ? look.image : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(botAvatarSvg(look?.shape, look?.color, { dark, size: 36 }))}`;
   const promise = loadImage(src).then((img) => {
-    let png = rasterizeToPng(img, { circular: isPhoto, side: 32, inset: isPhoto ? 1.5 : 2 });
+    let png = rasterizeToPng(img, { circular: isPhoto, side: 36, inset: 1 });
     if (typeof png === "string" && png.length > ICON_PNG_MAX) {
       png = rasterizeToPng(img, { circular: isPhoto, side: 24, inset: 1 });
     }
@@ -76976,6 +76976,7 @@ function trayLabels() {
     recentBots: t("Recent Bots"),
     working: t("Working"),
     waiting: t("Waiting for you"),
+    unread: t("Unread activity"),
     open: t("Open DS Bot"),
     settings: t("Settings…"),
     quit: t("Quit DS Bot"),
@@ -77119,7 +77120,7 @@ function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork
       recencyRank
     });
     const labels2 = trayLabels();
-    const labelsSig = `${labels2.recentBots}\0${labels2.working}\0${labels2.waiting}\0${labels2.open}\0${labels2.settings}\0${labels2.quit}\0${labels2.stopAll}`;
+    const labelsSig = `${labels2.recentBots}\0${labels2.working}\0${labels2.waiting}\0${labels2.unread}\0${labels2.open}\0${labels2.settings}\0${labels2.quit}\0${labels2.stopAll}`;
     const iconKeys = selected.map((entry) => trayIconKey(entry.look, { dark: systemDark }));
     const send = (icons) => {
       const sigParts = [labelsSig];

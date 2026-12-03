@@ -85,7 +85,7 @@ describe('the tray', () => {
     assert.equal(app.menus.length, 3, 'changed entries rebuild menu')
   })
 
-  test('setBots renders recent Bots with status, icons, localized copy, and Settings entry', () => {
+  test('setBots renders macOS native sublabels, icons, localized copy, and Settings entry', () => {
     const app = harness({ platform: 'darwin', withBots: true, withSettings: true })
     const png = 'data:image/png;base64,iVBORw0KGgo='
     app.tray.setBots({
@@ -99,6 +99,7 @@ describe('the tray', () => {
         recentBots: '最近的 Bot',
         waiting: '等你处理',
         working: '进行中',
+        unread: '有未读',
         open: '打开 DS Bot',
         settings: '设置…',
         quit: '退出 DS Bot',
@@ -107,9 +108,9 @@ describe('the tray', () => {
     const menu = app.menus.at(-1)
     assert.deepEqual(menu.map(item => item.label ?? 'separator'), [
       '最近的 Bot',
-      '● Rate · Ops · 等你处理',
-      '● Lark · 进行中',
-      '● Helm · Design',
+      'Rate · Ops',
+      'Lark',
+      'Helm · Design',
       'Cicada · Business',
       'separator',
       '打开 DS Bot',
@@ -117,6 +118,7 @@ describe('the tray', () => {
       'separator',
       '退出 DS Bot',
     ])
+    assert.deepEqual(menu.slice(1, 5).map(item => item.sublabel), ['等你处理', '进行中', '有未读', undefined])
     assert.equal(menu[0].enabled, false)
     assert.deepEqual(menu[1].icon, { dataUrl: png })
     assert.deepEqual(menu[2].icon, { dataUrl: png })
@@ -142,12 +144,33 @@ describe('the tray', () => {
         recentBots: '最近的 Bot',
         waiting: '等你处理',
         working: '进行中',
+        unread: '有未读',
         open: '打开 DS Bot',
         settings: '设置…',
         quit: '退出 DS Bot',
       },
     })
     assert.equal(app.menus.length, countBefore, 'identical setBots payload skips menu rebuild')
+  })
+
+  test('setBots uses compact single-line labels on non-macOS platforms', () => {
+    const app = harness({ platform: 'win32', withBots: true })
+    app.tray.setBots({
+      bots: [
+        { id: 'b1', name: 'Rate', role: 'Ops', state: 'waiting' },
+        { id: 'b2', name: 'Lark', role: '', state: 'working' },
+        { id: 'b3', name: 'Helm', role: 'Design', state: 'unread' },
+        { id: 'b4', name: 'Cicada', role: 'Business', state: 'idle' },
+      ],
+    })
+    const menu = app.menus.at(-1)
+    assert.deepEqual(menu.slice(1, 5).map(item => item.label), [
+      '• Rate · Ops · Waiting for you',
+      '• Lark · Working',
+      '• Helm · Design',
+      'Cicada · Business',
+    ])
+    assert.deepEqual(menu.slice(1, 5).map(item => item.sublabel), [undefined, undefined, undefined, undefined])
   })
 
   test('setBadge updates macOS menu bar title and skips non-macOS platforms', () => {

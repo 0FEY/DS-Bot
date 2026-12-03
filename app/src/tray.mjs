@@ -28,20 +28,28 @@ function botsSignature(bots, labels) {
   return `${rowPart}\u001f${JSON.stringify(labels)}`
 }
 
-function formatBotLabel(entry, statusLabelOf) {
+function formatBotBase(entry) {
   const name = sanitizeLine(entry.name, 24) || 'Bot'
   const role = sanitizeLine(entry.role, 16)
-  const base = role ? `${name} · ${role}` : name
+  return role ? `${name} · ${role}` : name
+}
+
+function formatBotMenuItem(entry, statusLabelOf, platform) {
+  const base = formatBotBase(entry)
+  if (platform === 'darwin') {
+    const sublabel = entry.state === 'idle' ? '' : sanitizeLine(statusLabelOf(entry.state), 24)
+    return sublabel ? { label: base, sublabel } : { label: base }
+  }
   if (entry.state === 'waiting') {
     const tag = sanitizeLine(statusLabelOf('waiting'), 20)
-    return tag ? `● ${base} · ${tag}` : `● ${base}`
+    return { label: tag ? `• ${base} · ${tag}` : `• ${base}` }
   }
   if (entry.state === 'working') {
     const tag = sanitizeLine(statusLabelOf('working'), 20)
-    return tag ? `● ${base} · ${tag}` : `● ${base}`
+    return { label: tag ? `• ${base} · ${tag}` : `• ${base}` }
   }
-  if (entry.state === 'unread') return `● ${base}`
-  return base
+  if (entry.state === 'unread') return { label: `• ${base}` }
+  return { label: base }
 }
 
 function normalizeBots(input) {
@@ -63,7 +71,7 @@ function normalizeBots(input) {
   const rawLabels = !Array.isArray(input) && input?.labels && typeof input.labels === 'object' ? input.labels : null
   const labels = {}
   if (rawLabels) {
-    for (const key of ['recentBots', 'working', 'waiting', 'open', 'settings', 'quit', 'stopAll']) {
+    for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'settings', 'quit', 'stopAll']) {
       if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
         labels[key] = sanitizeLine(rawLabels[key], 40)
       }
@@ -132,6 +140,7 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, setting
   const statusLabelOf = (state) => {
     if (state === 'waiting') return labelOverrides.waiting ?? bots?.statusLabel?.('waiting') ?? 'Waiting'
     if (state === 'working') return labelOverrides.working ?? bots?.statusLabel?.('working') ?? 'Working'
+    if (state === 'unread') return labelOverrides.unread ?? bots?.statusLabel?.('unread') ?? 'Unread'
     return ''
   }
 
@@ -160,7 +169,7 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, setting
           ...botRows.map((entry) => {
             const icon = iconOf(entry.icon)
             const item = {
-              label: formatBotLabel(entry, statusLabelOf),
+              ...formatBotMenuItem(entry, statusLabelOf, platform),
               click: () => { bots.onOpen(entry.id) },
             }
             if (icon !== undefined) item.icon = icon
