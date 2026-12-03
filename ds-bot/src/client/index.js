@@ -88,7 +88,7 @@ import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
-import { QueueDock, QUEUE_CSS } from './queue-dock.js'
+import { SessionQueueDock, QUEUE_CSS } from './queue-dock.js'
 import { PASTE_CSS } from './paste-card.js'
 import { DSH_PASTE_CSS, PasteDock, PasteGuard } from './paste-card-dsh.js'
 import { OPENING_CSS, bindOpeningWait } from './opening.js'
@@ -186,10 +186,12 @@ export function apply(ctx) {
   ctx.effect(() => store.attachWindowListeners(window), 'ds-bot: follow other windows and visits')
   const refreshed = new Set()
   const foldWrites = sectionFoldWrites()
+  const sessionQueues = createSource(undefined)
   const { pull, reset: resetPull } = createTeamPull({
     call,
     store,
     foldWrites,
+    onLiveValue: value => sessionQueues.set(value.sessionQueues),
     onChatsRemoved: (gone) => { pruneRemovedChatDrafts(gone, questionDrafts) },
     onHydrated: (indexed) => {
       try {
@@ -237,6 +239,10 @@ export function apply(ctx) {
         ui.set(state => (state.bootFailed ? { ...state, bootFailed: false } : state))
       } catch (error) {
         if (!stopped) {
+          if (sessionQueues.getSnapshot() !== undefined) {
+            sessionQueues.set(undefined)
+            resetPull()
+          }
           console.warn('[ds-bot] state', error)
           // Only a missing Bot API counts toward a failed start: while the
           // host plugin stays unmounted the route answers 404. A network miss
@@ -316,17 +322,32 @@ export function apply(ctx) {
       })) return
       lastReg = reg
       lastSig = bots.map(b => [b.id, b.name, b.color, b.avatar?.shape, b.avatar?.color, b.avatar?.image])
-      const next = bots.map((bot) => {
+      const maskVars = new Map()
+      const maskRef = (uri) => {
+        let name = maskVars.get(uri)
+        if (!name) {
+          name = `--bt-mm-${maskVars.size}`
+          maskVars.set(uri, name)
+        }
+        return `var(${name})`
+      }
+      const defaultMaskRef = maskRef(DEFAULT_MASK)
+      const rules = bots.map((bot) => {
         const anchor = `.bt-bubble a[href="${MENTION_ORIGIN}${bot.id}"]`
         const chip = /\s/.test(bot.name) ? '' : `:is([class*="_userRow"],.bt-uhost) [data-ref-chip="file"][title="@${bot.name.replace(/["\\]/g, '\\$&')}" i]`
         const look = lookOf(bot)
         const marks = chip ? `${anchor}::before,${chip}::before` : `${anchor}::before`
         const mark = look.image
           ? `${marks}{background:center/cover url("${look.image}");-webkit-mask:none;mask:none;border-radius:50%}`
-          : `${marks}{background:${paintCss(look.color)};-webkit-mask-image:${maskOf(look.shape)};mask-image:${maskOf(look.shape)}}`
-        const chipBase = chip ? `${chip}{color:inherit;font-weight:600}${chip}>svg{display:none}${chip}::before{content:"";display:inline-block;flex:none;width:16px;height:16px;margin-right:3px;vertical-align:-3px;-webkit-mask:${DEFAULT_MASK} center/contain no-repeat;mask:${DEFAULT_MASK} center/contain no-repeat}` : ''
+          : (() => {
+            const ref = maskRef(maskOf(look.shape))
+            return `${marks}{background:${paintCss(look.color)};-webkit-mask-image:${ref};mask-image:${ref}}`
+          })()
+        const chipBase = chip ? `${chip}{color:inherit;font-weight:600}${chip}>svg{display:none}${chip}::before{content:"";display:inline-block;flex:none;width:16px;height:16px;margin-right:3px;vertical-align:-3px;-webkit-mask:${defaultMaskRef} center/contain no-repeat;mask:${defaultMaskRef} center/contain no-repeat}` : ''
         return `${anchor}{color:${inkText(look.color)}}${chipBase}${mark}`
-      }).join('\n')
+      })
+      const maskDecl = [...maskVars.entries()].map(([uri, name]) => `${name}:${uri}`).join(';')
+      const next = maskVars.size > 0 ? `:root{${maskDecl}}\n${rules.join('\n')}` : rules.join('\n')
       if (next !== last) style.textContent = last = next
     }
     render()
@@ -791,6 +812,7 @@ export function apply(ctx) {
   // injects them (the session facade and the conversation service).
   const queueFace = (sessionId) => ({
     ...face(),
+    hooks: { roster, sessionQueues },
     updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
@@ -1201,7 +1223,7 @@ export function apply(ctx) {
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).
-    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, QueueDock),
+    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock),
   ]
   // The return button belongs to neither group: it renders only in Agent mode.
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, 'return'), 'ds-bot: return styles')
