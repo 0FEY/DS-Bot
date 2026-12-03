@@ -1544,6 +1544,26 @@ test('a preset for new Bots that broke since is skipped with a warning', async (
   assert.equal(editor.agentPreset, 'research')
 })
 
+test('a preset for new Bots that breaks while the create runs is skipped too', async (t) => {
+  const presets = ROSTER.map(row => ({ ...row }))
+  const host = start({ presets })
+  t.after(host.stop)
+  await host.call('state')
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: 'research' })).ok, true)
+  // The first catalog read of the create still finds it usable; it breaks right after.
+  const list = host.presetService.list
+  let reads = 0
+  host.presetService.list = async () => {
+    if (++reads === 2) presets[1].broken = 'missing mcp'
+    return list()
+  }
+  const writer = await host.call('create-bot', { name: 'Writer' })
+  assert.equal(writer.ok, true, JSON.stringify(writer))
+  assert.equal(writer.value.agentPreset, undefined)
+  assert.equal(host.headers.get(writer.value.id), 'standard')
+  assert.ok(host.warnings.some(line => line.includes('default agent preset for new Bots "research"') && line.includes('missing mcp')))
+})
+
 test('a corrupt saved defaultBotPreset is dropped on load', async (t) => {
   const team = JSON.parse(JSON.stringify(TEAM))
   team.prefs = { defaultBotPreset: '   ' }
