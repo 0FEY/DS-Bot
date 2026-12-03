@@ -2318,6 +2318,40 @@ test('stopping pinned activity preserves both inbox queues', async (t) => {
   assert.deepEqual(agent.inbox.nextTurn, [message])
 })
 
+test('stopping pinned activity kills only the parent jobs launched by that turn', async (t) => {
+  const running = new Set()
+  const killed = []
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [...running].map(id => ({ id, status: 'running' })) : [],
+      kill: (id, owner) => { killed.push([id, owner]); running.delete(id); return 'requested' },
+    },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  const register = (turn, jobId) => {
+    const callId = `call-${turn}`
+    host.emit('gb', 'turn/start', { turn })
+    host.emit('gb', 'tool/call', { turn, name: 'bash', callId })
+    running.add(jobId)
+    host.emit('gb', 'job/registered', { owner: 'gb', jobId, toolCall: { callId, rootCallId: callId } })
+    host.emit('gb', 'tool/result', { turn, callId })
+  }
+  register(1, 'older-job')
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  register(2, 'selected-job')
+  host.ctx.sessionController.events = async () => ({
+    records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 2 } } }],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const agent = host.agentOf('gb')
+  const notice = jobId => ({ id: jobId, source: { kind: 'tool-jobs', jobId } })
+  agent.inbox.nextTurn.push(notice('selected-job'), notice('older-job'))
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(killed, [['selected-job', 'gb']])
+  assert.deepEqual([...running], ['older-job'])
+  assert.deepEqual(agent.inbox.nextTurn, [notice('older-job')])
+})
+
 test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {
   const host = await start(t)
   const scope = { roomId: 'r1', botId: 'b' }

@@ -454,13 +454,13 @@ export function install(rt) {
     const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
     const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
     const approvalIds = rt.live.get(sessionId)?.turn === turn ? rt.groupTurnApprovalIds?.(sessionId, turn) ?? [] : []
-    const helperRunning = rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn
-    const helperStoppedAt = rt.stoppedRoomSubagentAt?.(sessionId, turn)
+    const backgroundRunning = rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn || rt.hasRoomActivityJobs?.(sessionId, turn)
+    const backgroundStoppedAt = rt.stoppedRoomBackgroundAt?.(sessionId, turn)
     const status = approvalIds.length > 0 ? 'approval'
       : workStatus === 'paused' || workStatus === 'needs_verification' ? 'blocked'
         : current && (rt.state.questions[sessionId] || rt.state.views[sessionId]) ? 'input'
-          : live?.turn === turn || helperRunning ? 'running'
-            : helperStoppedAt !== undefined ? 'stopped'
+          : live?.turn === turn || backgroundRunning ? 'running'
+            : backgroundStoppedAt !== undefined ? 'stopped'
               : workStatus === 'waiting' ? 'waiting'
                 : trace.reason === 'completed' ? 'done' : trace.reason === 'aborted' ? 'stopped'
                   : trace.reason || workStatus === 'failed' ? 'failed' : 'ended'
@@ -470,8 +470,8 @@ export function install(rt) {
     if (activityHandles.size > ACTIVITY_HANDLES) activityHandles.delete(activityHandles.keys().next().value)
     return {
       ...trace, status, handle, approvalIds, canStop: rt.canStopRoomActivity?.(sessionId, turn) === true,
-      finishedAt: helperRunning ? undefined
-        : helperStoppedAt === undefined ? trace.finishedAt : Math.max(helperStoppedAt, trace.finishedAt ?? 0),
+      finishedAt: backgroundRunning ? undefined
+        : backgroundStoppedAt === undefined ? trace.finishedAt : Math.max(backgroundStoppedAt, trace.finishedAt ?? 0),
       startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
       trigger: preview(trigger), goal: preview(redact(goal)),
       truncated: trace.truncated || (trace.startedAt === undefined && older.hasMore === true),
