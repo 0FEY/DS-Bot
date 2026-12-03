@@ -3440,6 +3440,56 @@ describe('PR #2951 concurrency review regressions', () => {
     const unreadAfterVerify = hostVerify.rt.coordDb.listInbox(workVerify.workId, { unreadOnly: true, includeNotes: false })
     assert.equal(unreadAfterVerify.some(m => m.seq === initMsg.seq), false, 'committed request batch should be acked')
     assert.equal(unreadAfterVerify.some(m => m.seq === childResultMsg.seq), true, 'newer unread child result must stay unread for resume after verification')
+
+    // Same after-tool transient failure on attempt #3 (after 2 prior zero-tool timeouts):
+    // must STILL enter needs_verification instead of falling through to failure-conflict requeue.
+    const hostVerify3 = await bootTurnsRetryHost('running-fallback-after-tool-third-attempt-verify')
+    const workVerify3 = hostVerify3.rt.coordDb.createWork({
+      workId: 'w-running-after-tool-verify-3',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+      apiMeta: { transientRetryCount: 2 },
+    }).work
+    hostVerify3.rt.coordDb.receiveMessage({ workId: workVerify3.workId, kind: 'request', bodyPreview: 'create issue attempt 3', wake: true })
+    const claimedVerify3 = hostVerify3.rt.coordDb.claimReady({ owner: 'test', sessionId, botId: 'worker' })
+    const dkVerify3 = hostVerify3.rt.coordDb.beginDeliveryAttempt({
+      workId: workVerify3.workId,
+      claimToken: claimedVerify3.claimToken,
+      throughSeq: claimedVerify3.claimedInboxSeq,
+      sessionId,
+    }).deliveryKey
+    const childResultMsg3 = hostVerify3.rt.coordDb.receiveMessage({
+      workId: workVerify3.workId,
+      kind: 'result',
+      bodyPreview: 'helper completed attempt 3',
+      wake: true,
+    }).message
+    hostVerify3.run(sessionId, 32, {
+      content: [{ type: 'text', text: 'create issue attempt 3' }],
+      source: {
+        kind: 'bot',
+        form: 'relay',
+        role: 'request',
+        idempotencyKey: dkVerify3,
+        coordWorkId: workVerify3.workId,
+        coordClaimToken: claimedVerify3.claimToken,
+        coordDeliveryKey: dkVerify3,
+        coordThroughSeq: claimedVerify3.claimedInboxSeq,
+      },
+    })
+    hostVerify3.emit(sessionId, 'tool/call', { callId: 'call-3', name: 'bash', arguments: '{"command":"gh issue create"}' })
+    hostVerify3.emit(sessionId, 'turn/end', { turn: 32, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'third timeout after tool' } } })
+
+    assert.equal(hostVerify3.rt.coordDb.getWork(workVerify3.workId).status, 'needs_verification', '3rd-attempt transient failure after a tool call must still enter needs_verification even with unread child result')
+    assert.equal(hostVerify3.rt.coordDb.peekReady().some(r => r.workId === workVerify3.workId), false, '3rd-attempt needs_verification work must stay off ready queue')
+    assert.equal(
+      hostVerify3.rt.coordDb.listInbox(workVerify3.workId, { unreadOnly: true, includeNotes: false }).some(m => m.seq === childResultMsg3.seq),
+      true,
+      '3rd-attempt unread child result must stay unread for resume after verification',
+    )
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {

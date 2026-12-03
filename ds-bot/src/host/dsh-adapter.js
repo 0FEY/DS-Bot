@@ -2631,10 +2631,11 @@ export function install(rt) {
         const retryCount = transientRetryCountOf(work) + 1
         const toolCalls = Number.isFinite(event.toolCount) ? Math.max(0, Math.trunc(event.toolCount)) : undefined
         let transientHandled = false
-        if (transient && retryCount < TRANSIENT_RETRY_MAX_ATTEMPTS) {
+        if (transient) {
           if (toolCalls !== 0) {
             // A transient failure after a tool call has an unknown side-effect boundary. Never
-            // blindly re-enter with `(continue work)`: pause for explicit verification instead.
+            // blindly re-enter or fall through to conflict-requeuing failure settlement, even
+            // after earlier zero-tool retries: always pause for explicit verification instead.
             if (activeAuth) {
               const yielded = coordDb.yieldWork({
                 workId: active.workId,
@@ -2655,7 +2656,7 @@ export function install(rt) {
               })
               transientHandled = yielded.yielded === true || yielded.requeued === true
             }
-          } else {
+          } else if (retryCount < TRANSIENT_RETRY_MAX_ATTEMPTS) {
             const openWaits = coordDb.listWaits({ workId: active.workId, status: 'open' })
             const hasDurableWake = openWaits.some(wait => wait.required === true || wait.kind === 'approval' || wait.kind === 'subagent')
             if (hasDurableWake) {
