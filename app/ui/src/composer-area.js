@@ -740,6 +740,7 @@ export const Composer = memo(function Composer({
   const seqRef = useRef(0)
   const fileQuerySeq = useRef(0)
   const draftEditSeqRef = useRef(0)
+  const textEditSeqRef = useRef(0)
   const steeringRef = useRef(false)
   const submittingSideRef = useRef(false)
   const uploadPromisesRef = useRef(undefined)
@@ -793,8 +794,11 @@ export const Composer = memo(function Composer({
   quotesRef.current = quotes
   const textRef = useRef(text)
   textRef.current = text
-  const noteDraftEdit = useCallback(() => { draftEditSeqRef.current += 1 }, [])
-  const inputActions = useInput(field, textRef, setText, setCaret, noteDraftEdit)
+  const noteTextEdit = useCallback(() => {
+    draftEditSeqRef.current += 1
+    textEditSeqRef.current += 1
+  }, [])
+  const inputActions = useInput(field, textRef, setText, setCaret, noteTextEdit)
   const syncSavedQuotes = useCallback((targetKey, list, { forceMemory = false } = {}) => {
     if (!targetKey) return
     const scopeId = draftScopeIdRef.current
@@ -1239,6 +1243,7 @@ export const Composer = memo(function Composer({
     const base = textRef.current
     const merged = mergeRescuedDraft(base, rescued)
     if (merged !== base) {
+      noteTextEdit()
       textRef.current = merged
       skipNextSaveRef.current = true
       writeDraft({
@@ -1256,7 +1261,7 @@ export const Composer = memo(function Composer({
       setCaret(merged.length)
     }
     actions?.consumeRescuedDraft?.(chatId, sessionId, rescued)
-  }, [chatId, sessionId, rescued, disabled, actions])
+  }, [chatId, sessionId, rescued, disabled, actions, noteTextEdit])
 
   // Keep unsent draft text & quotes (localStorage) and files (in-memory) synced across chat switches and rollovers.
   useEffect(() => {
@@ -1412,7 +1417,7 @@ export const Composer = memo(function Composer({
   const withdrawIntoComposer = useCallback((withdrawnText) => {
     const incoming = String(withdrawnText ?? '').trim()
     if (incoming === '') return
-    draftEditSeqRef.current += 1
+    noteTextEdit()
     const merged = mergeRescuedDraft(textRef.current ?? '', incoming)
     textRef.current = merged
     setText(merged)
@@ -1423,7 +1428,7 @@ export const Composer = memo(function Composer({
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
     else focusEnd()
-  }, [])
+  }, [noteTextEdit])
 
   const withdrawFnRef = useRef(withdrawIntoComposer)
   withdrawFnRef.current = withdrawIntoComposer
@@ -1510,12 +1515,13 @@ export const Composer = memo(function Composer({
         return
       }
     }
-    draftEditSeqRef.current += 1
     // Restore structured quote chips when the composer body is empty; if the user already
     // typed body text, append the serialized failed message intact so quote+body stay ordered.
     const hasStructuredQuotes = Array.isArray(entry.quotes) && entry.quotes.length > 0 && (textRef.current ?? '').trim() === ''
     const restoreBody = hasStructuredQuotes ? (entry.rawText ?? '') : (entry.text ?? '')
     const nextText = restoreBody ? mergeRescuedDraft(textRef.current ?? '', restoreBody) : (textRef.current ?? '')
+    if (nextText !== textRef.current) noteTextEdit()
+    else draftEditSeqRef.current += 1
     textRef.current = nextText
     setText(nextText)
     setCaret(nextText.length)
@@ -1574,7 +1580,7 @@ export const Composer = memo(function Composer({
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
     else focusEnd()
-  }, [startAttachmentUpload, persistCurrentQuotes])
+  }, [startAttachmentUpload, persistCurrentQuotes, noteTextEdit])
 
   const runClassicCommand = useCallback(async (line, items = []) => {
     if (!isAgentChat || disabled || typeof actions?.runSessionCommand !== 'function') return false
@@ -1746,7 +1752,7 @@ export const Composer = memo(function Composer({
 
   const selectMenuItem = (item, { via = 'click' } = {}) => {
     if (!item || !trigger) return
-    draftEditSeqRef.current += 1
+    noteTextEdit()
     setReferenceTrigger(null)
     setDismissedKey(null)
     if (item.kind === 'insert') {
@@ -2012,6 +2018,7 @@ export const Composer = memo(function Composer({
       ? writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
       : null
     const editSeq = draftEditSeqRef.current
+    const textEditSeq = textEditSeqRef.current
     const isLive = () => mountedRef.current && chatKeyRef.current === originChatKey
     const liveRollover = () => {
       if (!mountedRef.current || draftEditSeqRef.current !== editSeq || textRef.current !== '') return false
@@ -2030,7 +2037,7 @@ export const Composer = memo(function Composer({
       }
       await onSend(value, items, sendOptions)
       const clearLive = liveUnchanged()
-      if (clearLive) {
+      if (isLive() && textEditSeqRef.current === textEditSeq && textRef.current === text) {
         textRef.current = ''
         setText('')
         setCaret(0)
@@ -2247,7 +2254,7 @@ export const Composer = memo(function Composer({
         const draft = [...activeSends].find(item => sameSendDraft(item, chatKey, composeQuotedMessage(quotes, text.trim()), attachments))
         if (draft && event.target.value !== text) removeSentDraftParts(draft)
         if (event.target.value.trim() !== textRef.current.trim()) draftSends.delete(chatKey)
-        draftEditSeqRef.current += 1
+        noteTextEdit()
         textRef.current = event.target.value
         setText(textRef.current)
         setReferenceTrigger(null)

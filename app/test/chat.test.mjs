@@ -228,6 +228,7 @@ const view = (prefs, ready = true, question, { ui = {}, waitForSend } = {}) => {
   const team = {
     actions: {
       noteSent() {},
+      stageFile: async () => ({ id: 'staged-follow-up' }),
       send: async (sessionId, text, options) => { sent.push([sessionId, text]); await waitForSend?.(options) },
       speech: () => undefined,
       openVoice() {},
@@ -311,6 +312,30 @@ test('clearing an unconfirmed draft and typing the same message starts a new sen
     assert.equal(ids.length, 3)
     assert.notEqual(ids[2], ids[0])
     assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
+test('acknowledging sent text leaves a follow-up attachment without the sent text', async () => {
+  let acknowledge
+  const waitForSend = () => new Promise(resolve => { acknowledge = resolve })
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    const file = { name: 'follow-up.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
+    const picker = all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    picker.props.onChange({ target: { files: [file], value: '' } })
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    acknowledge(true)
+    await tick()
+    assert.equal(textarea(tree()).props.value, '')
+    assert.equal(all(tree(), n => n.props?.className === 'dsb-attach-chip').length, 1)
+    const remove = all(tree(), n => n.props?.className === 'dsb-attach-x')[0]
+    remove.props.onClick()
+    tree()
   } finally {
     unmount()
   }
