@@ -228,7 +228,7 @@ const view = (prefs, ready = true, question, { ui = {}, waitForSend } = {}) => {
   const team = {
     actions: {
       noteSent() {},
-      send: async (sessionId, text) => { sent.push([sessionId, text]); await waitForSend?.() },
+      send: async (sessionId, text, options) => { sent.push([sessionId, text]); await waitForSend?.(options) },
       speech: () => undefined,
       openVoice() {},
       clearQuote() {},
@@ -282,6 +282,34 @@ test('the draft remains visible and cannot be submitted twice while awaiting the
     assert.deepEqual(plain(sent), [['b1', 'hi']])
     acknowledge(true)
     await tick()
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
+test('clearing an unconfirmed draft and typing the same message starts a new send', async () => {
+  const ids = []
+  const waitForSend = ({ requestId }) => {
+    ids.push(requestId)
+    if (ids.length <= 2) {
+      throw Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable', details: { requestId } })
+    }
+    return true
+  }
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0])
+    textarea(tree()).props.onChange({ target: { value: '' } })
+    textarea(tree()).props.onChange({ target: { value: 'hi' } })
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 3)
+    assert.notEqual(ids[2], ids[0])
     assert.equal(textarea(tree()).props.value, '')
   } finally {
     unmount()
