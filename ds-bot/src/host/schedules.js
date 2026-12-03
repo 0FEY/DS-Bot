@@ -307,6 +307,19 @@ export function install(rt) {
   }
   rt.canScheduleInGroup = sessionId => hasGroupScheduleService() && groupScheduleRoomFor(sessionId) !== undefined
 
+  const createdGroupSchedules = new WeakMap()
+  rt.discardGroupSchedule = async (exec) => {
+    const created = createdGroupSchedules.get(exec)
+    if (created === undefined) return
+    createdGroupSchedules.delete(exec)
+    const { schedule, id } = created
+    try {
+      const result = await schedule.edit({ id, action: 'delete' })
+      if (result?.deleted === true || result?.code === 'schedule_not_found') return
+    } catch { /* The service may have gone away while the call was pending. */ }
+    throw new Error(`The vault locked and scheduled task ${id} could not be removed. Remove it in Settings → Scheduled tasks before retrying.`)
+  }
+
   rt.teamTools.push(defineTool({
     name: 'group_schedule_create',
     description: 'At the user’s explicit request, schedule a message to be delivered as a user message in your current group chat. Returns the group name, task ID and next occurrence in UTC and in the recurrence’s time zone. After downtime only the latest missed occurrence is delivered; delivery can repeat after a crash.',
@@ -346,11 +359,13 @@ export function install(rt) {
       if (title === '') throw invalid('Give the task a name')
       if (title.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
       if (prompt === '') throw invalid('Say what the Bot should do')
-      const task = await service.create({
+      const schedule = service
+      const task = await schedule.create({
         title, prompt,
         timing: { kind: 'rrule', rrule: args.rrule },
         target: { kind: 'session', sessionId: rt.sessionOfRoom(room) },
       }, undefined, exec.signal)
+      createdGroupSchedules.set(exec, { schedule, id: task.id })
       const { formatScheduleLocalTime } = await scheduleFormatters()
       return {
         groupName: room.name,

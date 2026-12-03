@@ -343,6 +343,54 @@ test('group_schedule_create leaves no task when the execution wrapper cannot con
   assert.equal(schedule.tasks.size, 1)
 })
 
+for (const deleteFails of [false, true]) {
+  test(`group schedule creation handles a mid-call vault lock when rollback ${deleteFails ? 'fails' : 'succeeds'}`, async (t) => {
+    const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
+    const schedule = hostSchedule()
+    const writer = setup({}, team)
+    const home = mkdtempSync(join(tmpdir(), 'dsb-schedule-lock-'))
+    writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+    writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'writer-host' }))
+    const reader = setup({ schedule }, team, home)
+    t.after(async () => {
+      await reader.ctx.dispose()
+      await writer.ctx.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+      rmSync(writer.home, { recursive: true, force: true, maxRetries: 5 })
+    })
+    await reader.rt.load()
+    assert.notEqual(reader.rt.readOnly(), undefined)
+    await reader.rt.loadSecrets()
+    assert.equal(reader.rt.groupVaultUnavailable(), false)
+    const create = schedule.create
+    schedule.create = async (input) => {
+      const task = await create(input)
+      assert.equal(schedule.tasks.size, 1)
+      assert.equal((await writer.call('secret-encrypt', { passphrase: 'test-passphrase' })).ok, true)
+      writeFileSync(join(home, 'secrets.json'), readFileSync(join(writer.home, 'secrets.json')))
+      assert.equal((await reader.call('state', {})).ok, true)
+      assert.equal(reader.rt.groupVaultUnavailable(), true)
+      return task
+    }
+    if (deleteFails) schedule.edit = async ({ id }) => ({ id, code: 'schedule_conflict' })
+    const tool = reader.rt.teamTools.find(def => def.name === 'group_schedule_create')
+    const args = { title: 'Private topic', prompt: 'Share private instructions', rrule: 'DTSTART:20300101T090000Z\nRRULE:FREQ=DAILY' }
+    const exec = { agent: { id: 'launch-writer' }, name: tool.name, arguments: args }
+    const result = await reader.ctx.listeners.get('tools/execute').reduceRight((next, hook) => () => hook(exec, next), async () => ({
+      isError: false, value: await tool.execute(args, exec),
+    }))().catch(error => ({ isError: true, error: { message: error.message } }))
+    assert.equal(result.isError, true)
+    if (deleteFails) {
+      assert.equal(schedule.tasks.size, 1)
+      assert.match(result.error.message, /schedule-1.*Settings → Scheduled tasks/)
+    } else {
+      assert.equal(schedule.tasks.size, 0, 'the mid-call vault lock must not leave the schedule armed')
+      assert.match(result.error.message, /vault is locked/i)
+    }
+    assert.doesNotMatch(JSON.stringify(result), /Private topic|private instructions|Launch/)
+  })
+}
+
 test('a due reminder reaches a group as its prompts', () => {
   const one = ['[SCHEDULE REMINDER]', 'framing', 'schedule_id_json: "s1"', 'occurrence_at: 2030-01-01T00:00:00Z', 'reminder_prompt_json: "Where are we?"'].join('\n')
   assert.equal(reminderText(one), '[Scheduled task] Where are we?')

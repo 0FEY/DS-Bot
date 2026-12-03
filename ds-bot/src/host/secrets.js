@@ -304,6 +304,7 @@ export function install(rt) {
     ...(store.locked && store.reason ? { reason: store.reason } : {}),
   })
   const LOCKED = 'The secrets store is locked. Unlock it in Settings → Secrets, or start DS Bot with DS_BOT_SECRETS_PASSPHRASE_FILE set to a file that holds the passphrase.'
+  const GROUP_SCHEDULE_LOCKED = 'The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.'
 
   /** @type {Map<string, {name:string, value?:string, kind?:'external', providerId?:string, reference?:string, purpose:string, scope:'all'|string[], requestedBy:string|null, groupPrivate?:boolean, approvedRequesters?:string[], createdAt:number, updatedAt:number, lastUsedAt?:number}>} */
   const secrets = new Map()
@@ -1983,7 +1984,7 @@ export function install(rt) {
     const groupId = await executionGroup(exec)
     if (groupId !== undefined) await loadSecrets()
     if (groupId !== undefined && (store.locked || blocked !== undefined)) {
-      if (exec.name === 'group_schedule_create') throw new Error('The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.')
+      if (exec.name === 'group_schedule_create') throw new Error(GROUP_SCHEDULE_LOCKED)
       if (nativeJobShells.has(exec.name)) throw new Error(`Use ${VAULT_SHELL_TOOL} to run this command in the foreground while the vault is locked.`)
       if (nativeAgentLaunches.has(exec.name) || (exec.arguments?.run_in_background === true && (exec.name === 'terminal_send' || exec.name === 'workflow'))) {
         throw new Error('This tool cannot start asynchronous work in a group while the vault is locked.')
@@ -2002,6 +2003,10 @@ export function install(rt) {
     try {
       const result = await next()
       if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+        if (exec.name === 'group_schedule_create') {
+          await rt.discardGroupSchedule(exec)
+          throw new Error(GROUP_SCHEDULE_LOCKED)
+        }
         const message = '[hidden until vault unlocks]'
         return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
       }
