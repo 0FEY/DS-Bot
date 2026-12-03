@@ -81222,11 +81222,11 @@ function SideChatView({ subject, chat, roster, actions }) {
   const prevDraftKeyRef = (0, import_react88.useRef)(draftKey);
   const draftKeyRef = (0, import_react88.useRef)(draftKey);
   draftKeyRef.current = draftKey;
-  const mountedRef = (0, import_react88.useRef)(true);
+  const unmountedRef = (0, import_react88.useRef)(false);
   (0, import_react88.useEffect)(() => {
-    mountedRef.current = true;
+    unmountedRef.current = false;
     return () => {
-      mountedRef.current = false;
+      unmountedRef.current = true;
     };
   }, []);
   const entries2 = Array.isArray(chat?.entries) ? chat.entries : [];
@@ -81265,7 +81265,7 @@ function SideChatView({ subject, chat, roster, actions }) {
       if (targetDraftKey && readDraftText(targetDraftKey) === "") {
         keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text });
       }
-      if (!mountedRef.current || draftKeyRef.current !== targetDraftKey) return;
+      if (unmountedRef.current === true || draftKeyRef.current !== targetDraftKey) return;
       setDraft((value) => value === "" ? text : value);
       setFail(hostText(error?.message ?? ""));
     });

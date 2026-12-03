@@ -50,10 +50,10 @@ export function SideChatView({ subject, chat, roster, actions }) {
   const prevDraftKeyRef = useRef(draftKey)
   const draftKeyRef = useRef(draftKey)
   draftKeyRef.current = draftKey
-  const mountedRef = useRef(true)
+  const unmountedRef = useRef(false)
   useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
+    unmountedRef.current = false
+    return () => { unmountedRef.current = true }
   }, [])
   const entries = Array.isArray(chat?.entries) ? chat.entries : []
   const busy = entries.some(entry => entry?.status === 'answering')
@@ -94,7 +94,7 @@ export function SideChatView({ subject, chat, roster, actions }) {
       if (targetDraftKey && readDraftText(targetDraftKey) === '') {
         keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text })
       }
-      if (!mountedRef.current || draftKeyRef.current !== targetDraftKey) return
+      if (unmountedRef.current === true || draftKeyRef.current !== targetDraftKey) return
       setDraft(value => (value === '' ? text : value))
       setFail(hostText(error?.message ?? ''))
     })
