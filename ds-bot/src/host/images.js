@@ -10,6 +10,9 @@ import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
 
+const DEFAULT_MAX_LIVE_IMAGES = 4
+const DEFAULT_OFFLOAD_PRESSURE_RATIO = 0.5
+
 export function offloadTargets(session, beforeSeq) {
   const targets = []
   for (const seq of session.surface.nodes) {
@@ -29,11 +32,33 @@ export function offloadTargets(session, beforeSeq) {
   return targets
 }
 
+const liveImageCount = targets => targets.reduce((count, target) => count + target.imageIndexes.length, 0)
+
+function oldestOffloadTargets(targets, count) {
+  const selected = []
+  let remaining = count
+  for (const target of targets) {
+    if (remaining <= 0) break
+    const imageIndexes = target.imageIndexes.slice(0, remaining)
+    if (imageIndexes.length > 0) selected.push({ seq: target.seq, imageIndexes })
+    remaining -= imageIndexes.length
+  }
+  return selected
+}
+
 export function install(rt) {
   const { ctx, config, home } = rt
 
   // `textOnlyModels` names models whose provider claims image input but rejects it.
   const textOnlyModels = new Set(config.textOnlyModels ?? [])
+  const maxLiveImages = Number.isInteger(config.imageOffloadMaxLive) && config.imageOffloadMaxLive >= 0
+    ? config.imageOffloadMaxLive
+    : DEFAULT_MAX_LIVE_IMAGES
+  const pressureRatio = typeof config.imageOffloadPressureRatio === 'number'
+    && config.imageOffloadPressureRatio > 0
+    && config.imageOffloadPressureRatio <= 1
+    ? config.imageOffloadPressureRatio
+    : DEFAULT_OFFLOAD_PRESSURE_RATIO
   const ocrPath = join(home, 'ocr.json')
   let ocrCache = null
   let ocrWriting = Promise.resolve()
@@ -311,28 +336,164 @@ export function install(rt) {
     sessionsWithImages.delete(id)
   })
 
+  const lastTurnEnd = (session) => {
+    if (typeof session?.eventAt !== 'function') return undefined
+    const latest = (session.seq ?? 0) - 1
+    if (!Number.isInteger(latest) || latest < 0) return undefined
+    const floor = Math.max(0, latest - 199)
+    for (let seq = latest; seq >= floor; seq -= 1) {
+      const event = session.eventAt(seq)
+      if (event?.type === 'turn/end') return event
+    }
+    return undefined
+  }
+
+  const isFailedOrAbortedTurn = (session) => {
+    const kind = lastTurnEnd(session)?.data?.reason?.kind
+    return kind === 'error' || kind === 'aborted'
+  }
+
+  const pressureTriggered = async (session) => {
+    if (maxLiveImages === 0) return true
+    if (typeof rt.contextRuntime?.linesForSession !== 'function') return false
+    try {
+      const route = session.requestHeader?.()?.config
+      const routeOpt = route?.provider && route?.model ? { route } : undefined
+      // Prefer workingTokens so self-compacted local CLI sessions are not judged by
+      // cumulative DSH log size; fall back to sessionTokens for lightweight harnesses.
+      const tokens = typeof rt.contextRuntime.measure === 'function'
+        ? rt.contextRuntime.measure(session, routeOpt)?.workingTokens
+        : rt.sessionTokens?.(session)
+      if (!Number.isFinite(tokens)) return false
+      const lines = await rt.contextRuntime.linesForSession(session, {
+        ...(routeOpt ?? {}),
+        checkRatio: config.checkRatio,
+        checkTokens: config.checkTokens,
+      })
+      return Number.isFinite(lines?.check) && lines.check > 0 && tokens >= lines.check * pressureRatio
+    } catch {
+      return false
+    }
+  }
+
+  const offloadSelection = (candidates, highPressure) => {
+    const liveCount = liveImageCount(candidates)
+    if (liveCount === 0) return { liveCount, targets: [], keepsLive: false }
+    if (highPressure) return { liveCount, targets: candidates, keepsLive: false }
+    if (liveCount <= maxLiveImages) return { liveCount, targets: [], keepsLive: true }
+    return {
+      liveCount,
+      targets: oldestOffloadTargets(candidates, liveCount - maxLiveImages),
+      keepsLive: maxLiveImages > 0,
+    }
+  }
+
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !agent?.session || !rt.isBotSession(agent.id) || rt.readOnly() !== undefined) return
     const session = agent.session
     const sessionId = session.id ?? agent.id
     if (checkedSessions.has(session) && !sessionsWithImages.has(sessionId)) return
+    const isLiveSession = () => (
+      !closed
+      && rt.readOnly() === undefined
+      && rt.isBotSession(agent.id)
+      && agent.session === session
+    )
+    const blockedBeforeLock = () => (
+      rt.isSwitchingPart?.(sessionId) === true
+      || rt.isCheckingContext?.(sessionId) === true
+      || rt.isCompactingPart?.(sessionId) === true
+      || (agent.status !== undefined && agent.status !== 'idle')
+      || isFailedOrAbortedTurn(session)
+    )
+    if (blockedBeforeLock()) {
+      sessionsWithImages.add(sessionId)
+      return
+    }
     const beforeSeq = session.seq
     sessionsWithImages.delete(sessionId)
     setImmediate(() => {
       void (async () => {
-        try {
-          if (closed) return
-          if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return
-          const targets = offloadTargets(session, beforeSeq)
-          if (targets.length === 0) {
+        let entered = false
+        let maintenanceSignal
+        const runOffload = async (signal) => {
+          entered = true
+          maintenanceSignal = signal
+          if (!isLiveSession()) return
+          const blockedInsideLock = () => (
+            signal?.aborted
+            || rt.isSwitchingPart?.(sessionId) === true
+            || rt.isCheckingContext?.(sessionId) === true
+            || rt.isCompactingPart?.(sessionId) === true
+            || isFailedOrAbortedTurn(session)
+          )
+          if (blockedInsideLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          const initialCandidates = offloadTargets(session, beforeSeq)
+          if (liveImageCount(initialCandidates) === 0) {
             checkedSessions.add(session)
             return
           }
-          session.append('image/offload', { targets })
+          const highPressure = await pressureTriggered(session)
+          if (!isLiveSession()) return
+          if (blockedInsideLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          const selection = offloadSelection(offloadTargets(session, beforeSeq), highPressure)
+          if (selection.liveCount === 0) {
+            checkedSessions.add(session)
+            return
+          }
+          if (selection.targets.length === 0) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          session.append('image/offload', { targets: selection.targets })
           await ctx.sessions.flush(session)
-          checkedSessions.add(session)
+          if (selection.keepsLive) sessionsWithImages.add(sessionId)
+          else checkedSessions.add(session)
+        }
+        try {
+          if (!isLiveSession()) return
+          if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return
+          if (blockedBeforeLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          // Pre-check read-only before acquiring `runMaintenance` so text-only or
+          // already-offloaded sessions never contend with idle context checks.
+          const candidates = offloadTargets(session, beforeSeq)
+          if (liveImageCount(candidates) === 0) {
+            checkedSessions.add(session)
+            return
+          }
+          const highPressure = await pressureTriggered(session)
+          if (!isLiveSession()) return
+          if (blockedBeforeLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          const selection = offloadSelection(candidates, highPressure)
+          if (selection.targets.length === 0) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          if (typeof agent.runMaintenance === 'function') {
+            await agent.runMaintenance(runOffload)
+          } else {
+            await runOffload(undefined)
+          }
         } catch (error) {
-          if (!closed) sessionsWithImages.add(sessionId)
+          if (isLiveSession()) sessionsWithImages.add(sessionId)
+          if (
+            typeof agent.runMaintenance === 'function'
+            && (!entered || maintenanceSignal?.aborted || error?.code === 'busy' || error?.code === 'cancelled' || error?.name === 'AbortError')
+          ) {
+            return
+          }
           rt.warn('ds-bot: old images for %s not offloaded: %s', agent.id, error)
         }
       })()

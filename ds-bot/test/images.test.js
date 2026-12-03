@@ -332,3 +332,341 @@ test('a file block without a usable attachment id passes through unhinted', asyn
   assert.equal(on.streamCalls.length, 0)
 })
 
+function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle', config = { imageOffloadMaxLive: 0 }, tokens, lines } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-img-offload-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const listeners = new Map()
+  const warnings = []
+  const appended = []
+  let flushed = 0
+  let switching = false
+  let checking = false
+  let compacting = false
+  const events = [
+    { seq: 0, type: 'user/message', data: { content: [{ type: 'image', attachment: { attachmentId: 'sha256:img-live' } }] } },
+  ]
+  const session = {
+    id: 's1',
+    get seq() { return events.length },
+    surface: {
+      get nodes() { return events.map((_, idx) => idx) },
+    },
+    eventAt: seq => events[seq],
+    deriveEventMessage: (event) => {
+      if (event?.type !== 'user/message') return undefined
+      const offloadedIndexes = new Set()
+      for (const entry of appended) {
+        if (entry.type !== 'image/offload') continue
+        for (const target of entry.data.targets) {
+          if (target.seq !== event.seq) continue
+          for (const index of target.imageIndexes) offloadedIndexes.add(index)
+        }
+      }
+      let imageIndex = 0
+      return {
+        content: event.data.content.map((block) => {
+          if (block.type !== 'image') return block
+          const offloaded = offloadedIndexes.has(imageIndex)
+          imageIndex += 1
+          return offloaded ? { ...block, offloaded: true } : block
+        }),
+      }
+    },
+    append: (type, data) => {
+      const seq = events.length
+      const record = { seq, type, data }
+      events.push(record)
+      appended.push(record)
+    },
+  }
+  let maintenanceCalls = 0
+  let maintenanceBehavior = null
+  const agent = {
+    id: 's1',
+    session,
+    ...(initialStatus === undefined ? {} : { status: initialStatus }),
+    ...(withMaintenance
+      ? {
+          runMaintenance: async (job) => {
+            maintenanceCalls += 1
+            if (maintenanceBehavior) return maintenanceBehavior(job)
+            const prevStatus = agent.status
+            agent.status = 'maintenance'
+            try {
+              return await job(new AbortController().signal)
+            } finally {
+              agent.status = prevStatus
+            }
+          },
+        }
+      : {}),
+  }
+  const ctx = {
+    on: (name, fn) => {
+      const list = listeners.get(name) ?? []
+      list.push(fn)
+      listeners.set(name, list)
+      return () => {}
+    },
+    effect: f => f(),
+    sessions: {
+      messageProjections: [{ type: 'image/offload' }],
+      flush: async () => {
+        if (bench.flushError) throw bench.flushError
+        flushed += 1
+      },
+    },
+  }
+  const rt = {
+    ctx,
+    config,
+    home,
+    warn: (...args) => warnings.push(args),
+    readOnly: () => undefined,
+    isBotSession: id => id === 's1',
+    isSwitchingPart: () => switching,
+    isCheckingContext: () => checking,
+    isCompactingPart: () => compacting,
+    ...(tokens === undefined ? {} : { sessionTokens: () => tokens }),
+    ...(lines === undefined ? {} : { contextRuntime: { linesForSession: async () => lines } }),
+  }
+  imagesInstall(rt)
+  const emitIdle = async () => {
+    for (const fn of listeners.get('agent/status') ?? []) fn({ agent, status: 'idle' })
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const addImage = (id = `sha256:img-${events.length}`) => {
+    const event = { seq: events.length, type: 'user/message', data: { content: [{ type: 'image', attachment: { attachmentId: id } }] } }
+    events.push(event)
+    for (const fn of listeners.get('session/event') ?? []) fn(session, event)
+    return event.seq
+  }
+  const bench = {
+    rt,
+    events,
+    session,
+    agent,
+    appended,
+    warnings,
+    addImage,
+    flushError: null,
+    get flushed() { return flushed },
+    get maintenanceCalls() { return maintenanceCalls },
+    setSwitching: v => { switching = v },
+    setChecking: v => { checking = v },
+    setCompacting: v => { compacting = v },
+    setMaintenanceBehavior: fn => { maintenanceBehavior = fn },
+    emitIdle,
+  }
+  return bench
+}
+
+test('idle image offload skips failed or aborted turns and offloads after a subsequent stop turn', async (t) => {
+  const bench = idleOffloadBench(t)
+
+  // Failed turn (e.g. 429/503): image must stay live for Retry.
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'error', failure: { code: 'RATE_LIMIT' } } } })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.maintenanceCalls, 0)
+
+  // Aborted turn: image must also stay live.
+  bench.events.push({ seq: 2, type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.maintenanceCalls, 0)
+
+  // Subsequent successful turn completes -> retained sessionsWithImages allows offload inside runMaintenance.
+  bench.events.push({ seq: 3, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1)
+  assert.equal(bench.appended.length, 1)
+  assert.deepEqual(bench.appended[0].data.targets, [{ seq: 0, imageIndexes: [0] }])
+  assert.equal(bench.flushed, 1)
+  assert.equal(bench.warnings.length, 0)
+})
+
+test('idle image offload skips while switching, compacting, or non-idle, and serializes inside runMaintenance with inner re-check', async (t) => {
+  const bench = idleOffloadBench(t)
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  bench.setSwitching(true)
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  bench.setSwitching(false)
+
+  bench.setCompacting(true)
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  bench.setCompacting(false)
+
+  bench.agent.status = 'running'
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  bench.agent.status = 'idle'
+
+  // Even if compaction begins right as runMaintenance acquires the lock, inner re-check defers cleanly.
+  bench.setMaintenanceBehavior(async (job) => {
+    bench.setCompacting(true)
+    try {
+      return await job(new AbortController().signal)
+    } finally {
+      bench.setCompacting(false)
+    }
+  })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1)
+  assert.equal(bench.appended.length, 0)
+
+  // Next idle with clear guards succeeds.
+  bench.setMaintenanceBehavior(null)
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 2)
+  assert.equal(bench.appended.length, 1)
+  assert.equal(bench.flushed, 1)
+  assert.equal(bench.warnings.length, 0)
+})
+
+test('idle image offload silently re-arms on busy/cancelled runMaintenance and stays compatible with mocks lacking runMaintenance', async (t) => {
+  const bench = idleOffloadBench(t)
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  // Busy before entering callback (matches real DSH runMaintenance synchronous throw).
+  bench.setMaintenanceBehavior(() => {
+    throw new Error('agent "s1" already has active work')
+  })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.warnings.length, 0, 'busy runMaintenance must not spam warnings')
+
+  // Aborted maintenance signal inside callback also stays silent and re-arms.
+  bench.setMaintenanceBehavior(async (job) => {
+    const ctrl = new AbortController()
+    ctrl.abort()
+    return job(ctrl.signal)
+  })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.warnings.length, 0, 'aborted runMaintenance must not spam warnings')
+
+  // Unexpected flush failure DOES warn and re-arms for a later retry.
+  bench.setMaintenanceBehavior(null)
+  bench.flushError = new Error('disk full')
+  await bench.emitIdle()
+  assert.equal(bench.warnings.length, 1)
+  bench.flushError = null
+
+  // Lightweight mock without runMaintenance or agent.status still works.
+  const light = idleOffloadBench(t, { withMaintenance: false, initialStatus: undefined })
+  await light.emitIdle()
+  assert.equal(light.appended.length, 1)
+  assert.equal(light.flushed, 1)
+  assert.equal(light.warnings.length, 0)
+})
+
+test('idle image offload skips runMaintenance when no live images exist and defers while context check is active', async (t) => {
+  // Text-only session must never acquire runMaintenance on idle.
+  const textOnly = idleOffloadBench(t)
+  textOnly.events.length = 0
+  textOnly.events.push({ seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: 'hello' }] } })
+  textOnly.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await textOnly.emitIdle()
+  assert.equal(textOnly.maintenanceCalls, 0, 'text-only session must not contend for runMaintenance')
+  assert.equal(textOnly.appended.length, 0)
+
+  // Live image present, but checkContext is currently active (isCheckingContext=true): defer without acquiring lock.
+  const busy = idleOffloadBench(t)
+  busy.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  busy.setChecking(true)
+  await busy.emitIdle()
+  assert.equal(busy.maintenanceCalls, 0, 'must not acquire runMaintenance while checkContext is running')
+  assert.equal(busy.appended.length, 0)
+
+  // Once checkContext finishes, next idle offloads cleanly.
+  busy.setChecking(false)
+  await busy.emitIdle()
+  assert.equal(busy.maintenanceCalls, 1)
+  assert.equal(busy.appended.length, 1)
+})
+
+test('idle image offload keeps up to four live images without taking runMaintenance', async (t) => {
+  const bench = idleOffloadBench(t, { config: {} })
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 0, 'one live image must stay hot below the count and pressure lines')
+  assert.equal(bench.appended.length, 0)
+
+  bench.addImage()
+  bench.addImage()
+  bench.addImage()
+  bench.events.push({ seq: bench.events.length, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 0, 'four live images must still stay hot')
+  assert.equal(bench.appended.length, 0)
+
+  bench.addImage()
+  bench.events.push({ seq: bench.events.length, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1, 'the fifth live image offloads only the oldest one')
+  assert.deepEqual(bench.appended[0].data.targets, [{ seq: 0, imageIndexes: [0] }])
+
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1, 'the four images left live must not be offloaded on the next idle')
+  assert.equal(bench.appended.length, 1)
+})
+
+test('idle image offload with six live images unloads only the oldest two', async (t) => {
+  const bench = idleOffloadBench(t, { config: {} })
+  for (let index = 0; index < 5; index += 1) bench.addImage()
+  bench.events.push({ seq: bench.events.length, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1)
+  assert.deepEqual(bench.appended[0].data.targets, [
+    { seq: 0, imageIndexes: [0] },
+    { seq: 1, imageIndexes: [0] },
+  ])
+})
+
+test('idle image offload unloads even one old image at the context pressure line', async (t) => {
+  const low = idleOffloadBench(t, { config: {}, tokens: 499, lines: { check: 1000 } })
+  low.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await low.emitIdle()
+  assert.equal(low.maintenanceCalls, 0)
+  assert.equal(low.appended.length, 0)
+
+  const high = idleOffloadBench(t, { config: {}, tokens: 500, lines: { check: 1000 } })
+  high.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await high.emitIdle()
+  assert.equal(high.maintenanceCalls, 1)
+  assert.deepEqual(high.appended[0].data.targets, [{ seq: 0, imageIndexes: [0] }])
+})
+
+test('pressure check prefers workingTokens over cumulative log tokens and re-checks guards after async lookup', async (t) => {
+  // 1. Self-compacted CLI has high cumulative sessionTokens (900) but low workingTokens (100): must stay live.
+  const cli = idleOffloadBench(t, { config: {}, tokens: 900, lines: { check: 1000 } })
+  cli.rt.contextRuntime.measure = () => ({ workingTokens: 100, logTokens: 900 })
+  cli.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await cli.emitIdle()
+  assert.equal(cli.maintenanceCalls, 0, 'low workingTokens must not trigger pressure offload even if cumulative log tokens are high')
+  assert.equal(cli.appended.length, 0)
+
+  // 2. If checkContext becomes active while async linesForSession is pending, do not contend for runMaintenance.
+  const raced = idleOffloadBench(t, { config: {}, tokens: 800, lines: { check: 1000 } })
+  let releaseLines
+  raced.rt.contextRuntime.linesForSession = () => new Promise((resolve) => {
+    releaseLines = () => resolve({ check: 1000 })
+  })
+  raced.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  const pendingIdle = raced.emitIdle()
+  await new Promise(resolve => setImmediate(resolve))
+  raced.setChecking(true)
+  releaseLines?.()
+  await pendingIdle
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(raced.maintenanceCalls, 0, 'must re-check guards after async linesForSession before taking runMaintenance')
+  assert.equal(raced.appended.length, 0)
+})
+

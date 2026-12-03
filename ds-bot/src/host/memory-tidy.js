@@ -212,7 +212,11 @@ export function installTidy(rt, memory) {
         : job.scope.kind === 'team'
           ? 'mem-tidy:team'
           : `mem-tidy:${job.keeper.id}`
-      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), omitted, language: languageNow() }), { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
+      const request = tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), omitted, language: languageNow() })
+      if (job.scope.kind === 'group') await rt.loadSecrets?.()
+      if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
+      const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
+      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
       const parsed = parseTidy(reply)
       if (parsed === undefined) rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
       else changes = parsed
@@ -296,7 +300,9 @@ export function installTidy(rt, memory) {
       if (op === 'retire') {
         budget.left -= 1
         take(entry)
-        retire(entry, String(change.why ?? '').slice(0, NOTE_MAX) || 'retired')
+        const reason = String(change.why ?? '')
+        const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
+        retire(entry, (mask?.(reason) ?? reason).slice(0, NOTE_MAX) || 'retired')
         used.add(entry)
         counts.retired += 1
         items.push({ op: 'retired', text: entry.text })

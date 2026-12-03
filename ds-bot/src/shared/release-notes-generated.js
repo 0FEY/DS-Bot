@@ -1,6 +1,38 @@
 // Generated from src/shared/release-notes.json and ../CHANGELOG.md by `npm run build` (scripts/build-client.mjs). Do not edit by hand.
 export const RELEASE_NOTES = [
   {
+    "version": "0.4.6",
+    "date": "2026-12-03",
+    "notes": {
+      "zh": {
+        "items": [
+          "桌面端提速与宿主低内存：全面优化桌面端冷启动、代码分包、渲染与切聊响应速度；宿主自动卸载空闲会话显著降低长驻内存占用",
+          "多项目文件夹支持：单个 Bot 与群聊支持配置多个项目文件夹协同工作",
+          "本地 Agent 配额按需查看：在「设置 → 本地 Agent」支持按需查看与手动刷新配额（首接 Antigravity，带缓存不后台轮询）",
+          "经典会话追踪与归档预览：新增经典会话多标签、提示词追踪、子代理切换与底部统计，归档设置新增不活跃经典会话候选预览",
+          "自动记忆复盘与内置技能目录：支持为自动记忆复盘单独选择模型或关闭，并新增可选启用的内置验证技能目录",
+          "群协作、委派与上下文可靠性加固：群详情新增只读委派状态与等待起始时间；修复 429 限流或同级暂停导致的委派卡住、孤立 tool_use 400 报错、群回复泄漏思考标签与内容拦截后的干净换段恢复",
+          "安全、隐私与桌面运行时加固：全面收紧宿主、外部 API、密钥与符号链接边界，拦截隐私 Bot 经 IM 发起的隐私审批，加固微信 SSRF、本地 MCP 防 DNS 重绑定与桌面代理桥接",
+          "IM、连接器与本地 CLI 体验优化：长 IM 目标菜单支持滚动搜索；新增 Slack 瞬时 5xx/限流自动重试；修复 Telegram 链接参数、IMAP 纯 HTML 邮件正文、Codex 代理绕过与 MCP 重试重复弹提问卡，以及 macOS 设置遮罩与 Windows 插件标题栏细节"
+        ],
+        "intro": "大幅优化桌面端启动、切聊天与宿主内存占用，新增 Bot/群多项目文件夹、本地 Agent 配额按需查看、经典会话追踪与自动记忆复盘设置，并集中加固委派协作、上下文换段与安全隐私边界。"
+      },
+      "en": {
+        "items": [
+          "Faster Desktop & Lower Host Memory: optimized cold startup, bundle splitting, rendering, and chat switching, while automatically unloading idle team sessions in the host pool to cut memory footprint",
+          "Multiple Project Folders: Bots and group chats can now be configured with multiple project folders at once",
+          "On-Demand Local Agent Quotas: inspect and manually refresh local CLI agent quotas under Settings → Local agents (starting with Antigravity) with TTL caching and zero background polling",
+          "Classic Session Trace & Archive Preview: added Classic session tabs, prompt trace inspection, subagent selector, footer stats, and an off-by-default preview of inactive Classic sessions in Archived settings",
+          "Memory Review Controls & Built-in Catalog Skills: configure a dedicated model or disable automatic memory review, and enable optional built-in Catalog skills for verified work",
+          "Delegation, Compaction & Recovery Reliability: added read-only group delegation status and wait start timestamps; fixed delegation stalls under 429/paused siblings, orphan tool_use 400 recovery, reasoning-tag leaks in group replies, and clean-part recovery after content blocks",
+          "Security, Privacy & Desktop Runtime Hardening: tightened host, External API, secret, and symlink guards; blocked Private Bot privacy approvals over IM; hardened Weixin SSRF, loopback MCP DNS-rebinding protection, GIT_CONFIG_* isolation, and desktop proxy-bridge framing",
+          "IM, Connectors & Local CLI Polish: scrollable searchable IM target menus, Slack transient 5xx/rate-limit retries, Telegram link query and IMAP HTML mail fixes, Codex proxy bypass and MCP ask_user deduplication, plus macOS Settings scrim and Windows plugin caption fixes"
+        ],
+        "intro": "Faster desktop startup, rendering, and lower host memory usage, plus multi-project folders for Bots and groups, on-demand local agent quota probing, Classic session trace inspection, automatic memory review controls, and major delegation, compaction, and security hardening."
+      }
+    }
+  },
+  {
     "version": "0.4.5",
     "date": "2026-12-01",
     "notes": {

@@ -968,10 +968,10 @@ export function install(rt) {
   // in `book`, deduplicating by record.id. Returns true only when every incoming record
   // is confirmed on disk (either already present on an existing book file or atomically
   // written); returns false on write failure, read-only transition, or concurrent drop(book).
-  async function mergeRecords(book, incoming) {
+  async function mergeRecords(book, incoming, transform) {
     if (!writes()) return false
     const list = Array.isArray(incoming) ? incoming.filter(record => record !== null && typeof record === 'object') : []
-    if (list.length === 0) return true
+    if (list.length === 0 && transform === undefined) return true
     // Snapshot drop generation and pre-existing in-memory membership synchronously at call time,
     // and track any synchronous `append()` calls queued after this run so they are never written
     // twice on disk and concurrent cold `open()` never duplicates existing disk events in RAM.
@@ -1024,8 +1024,10 @@ export function install(rt) {
             deduped.push(record)
           }
         }
-        if (existingOnDisk && deduped.length === 0) return true
-        const merged = deduped.length > 0 ? [...deduped, ...current] : [...current]
+        if (existingOnDisk && deduped.length === 0 && transform === undefined) return true
+        const combined = deduped.length > 0 ? [...deduped, ...current] : current
+        const merged = transform === undefined ? combined : combined.map(transform)
+        if (existingOnDisk && deduped.length === 0 && merged.every((record, i) => record === current[i])) return true
         if (merged.length === 0) return true
         const snapshot = merged.map(record => `${JSON.stringify(record)}\n`).join('')
         await mkdir(dir, { recursive: true })

@@ -67,9 +67,10 @@ async function drive(session, fixture) {
   const scripted = await session.runScript(`
     await goto(${JSON.stringify(`${fixture.origin}/`)})
     let page = await snapshot()
-    const read = (text) => [...text.matchAll(/\\[#(\\d+)\\] (\\S+) "([^"]*)"/g)]
+    const read = (text) => [...text.matchAll(/- ([a-z][\\w-]*) "([^"]*)"[^\\n]*\\[ref=(?:f\\d+)?e(\\d+)\\]/g)]
+      .map(([, role, name, ref]) => [null, ref, role, name])
     let refs = read(page)
-    const field = refs.find(([, , role, name]) => role === 'input' && /search/i.test(name))
+    const field = refs.find(([, , role, name]) => (role === 'input' || role === 'textbox') && /search/i.test(name))
     const button = refs.find(([, , role, name]) => role.startsWith('button') && /search/i.test(name))
     await fill(Number(field[1]), 'cedar lamp')
     await click(Number(button[1]))
@@ -136,6 +137,7 @@ async function runModelTask(plugin, task, session, fixture) {
       answer: (result.answer || '').slice(0, 800),
       judge: judged?.detail ?? '',
       trace: result.trace.map(step => step.name),
+      toolChars: result.trace.reduce((sum, step) => sum + (step.chars ?? 0), 0),
     }
   } catch (error) {
     return {
