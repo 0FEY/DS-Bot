@@ -2695,6 +2695,21 @@ function codexGroupAdapter(t, args = []) {
   return adapter
 }
 
+function recordedMethods(contents) {
+  // The fixture ends every record with a newline. A poll can see the next append in progress.
+  return contents.split('\n').slice(0, -1).map(line => JSON.parse(line).method)
+}
+
+test('Codex RPC polling reads only complete records', () => {
+  const first = '{"method":"thread/start"}\n'
+  const partial = '{"method":"turn/'
+  assert.deepEqual(recordedMethods(''), [])
+  assert.deepEqual(recordedMethods(partial), [])
+  assert.deepEqual(recordedMethods(first + partial), ['thread/start'])
+  assert.deepEqual(recordedMethods(first + partial + 'start"}\n'), ['thread/start', 'turn/start'])
+  assert.throws(() => recordedMethods(first + partial + '\n'), SyntaxError)
+})
+
 test('a cold Codex group delegation still returns its result after 64 seconds of thread startup', { timeout: 20_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.after(() => t.mock.timers.reset())
@@ -2703,7 +2718,7 @@ test('a cold Codex group delegation still returns its result after 64 seconds of
   const gate = join(host.home, 'release-thread-start')
   const record = join(host.home, 'codex-rpc.jsonl')
   const methods = () => existsSync(record)
-    ? readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line).method)
+    ? recordedMethods(readFileSync(record, 'utf8'))
     : []
   const adapter = codexGroupAdapter(t, ['--thread-start-gate', gate, '--record', record, '--text-only'])
   const first = host.round('codex-cold-delegation', host.say('@Chief ask Writer for a report'))
