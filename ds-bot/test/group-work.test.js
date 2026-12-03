@@ -3584,7 +3584,7 @@ test('a group member with a running DSH subagent stays working and stop-room-wor
     ].map(event => ({ event })),
   })
   const { value: activity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since } })
-  assert.equal(activity.turn, 1)
+  assert.equal(typeof activity.handle, 'string')
   assert.equal(activity.status, 'running')
   assert.equal(activity.finishedAt, undefined)
 
@@ -3594,7 +3594,7 @@ test('a group member with a running DSH subagent stays working and stop-room-wor
   assert.deepEqual([stopped.ok, stopped.value], [true, true])
   assert.deepEqual(interrupted, [{ childId: 'sub-1', opts: { kind: 'user', parentSessionId: 'gb' } }])
   assert.deepEqual((await host.call('state', {})).value.work.rooms.r1, undefined)
-  const { value: stoppedActivity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', sessionId: 'gb', turn: 1, since } })
+  const { value: stoppedActivity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', handle: activity.handle, since } })
   assert.equal(stoppedActivity.status, 'stopped')
   assert.ok(stoppedActivity.finishedAt >= stopRequestedAt && stoppedActivity.finishedAt <= Date.now())
 

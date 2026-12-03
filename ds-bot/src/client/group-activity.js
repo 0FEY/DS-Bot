@@ -28,12 +28,12 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
   useEffect(() => {
     const controller = new AbortController()
     let timer
-    let pinned
+    let handle
     const load = async () => {
       try {
-        const next = await call('session-page', { groupActivity: { roomId, botId, since, ...pinned } }, controller.signal)
+        const next = await call('session-page', { groupActivity: { roomId, botId, since, handle } }, controller.signal)
         if (controller.signal.aborted) return
-        if (next.turn !== undefined) pinned = { sessionId: next.sessionId, turn: next.turn }
+        handle = next.handle
         setSnapshot(next)
         setError(null)
         if (!LIVE.has(next.status)) return
@@ -48,7 +48,7 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
     return () => { controller.abort(); clearTimeout(timer) }
   }, [selection])
   const close = actions.closeGroupActivity
-  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.turn !== undefined && !error && !readOnly
+  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.handle !== undefined && !error && !readOnly
   const approving = snapshot?.status === 'approval' && !error && entry?.state === 'ask'
     ? { ...entry, approvals: entry.approvals.filter(item => item.roomId === roomId && item.taskId === undefined) } : null
   const rows = snapshot?.rows ?? []

@@ -83892,12 +83892,12 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
   (0, import_react100.useEffect)(() => {
     const controller = new AbortController();
     let timer2;
-    let pinned;
+    let handle;
     const load = async () => {
       try {
-        const next = await call("session-page", { groupActivity: { roomId, botId, since, ...pinned } }, controller.signal);
+        const next = await call("session-page", { groupActivity: { roomId, botId, since, handle } }, controller.signal);
         if (controller.signal.aborted) return;
-        if (next.turn !== void 0) pinned = { sessionId: next.sessionId, turn: next.turn };
+        handle = next.handle;
         setSnapshot(next);
         setError(null);
         if (!LIVE.has(next.status)) return;
@@ -83915,7 +83915,7 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
     };
   }, [selection]);
   const close = actions.closeGroupActivity;
-  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.turn !== void 0 && !error && !readOnly;
+  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.handle !== void 0 && !error && !readOnly;
   const approving = snapshot?.status === "approval" && !error && entry?.state === "ask" ? { ...entry, approvals: entry.approvals.filter((item) => item.roomId === roomId && item.taskId === void 0) } : null;
   const rows2 = snapshot?.rows ?? [];
   const started = snapshot?.startedAt;

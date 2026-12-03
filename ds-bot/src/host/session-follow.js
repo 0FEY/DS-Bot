@@ -13,6 +13,7 @@
 //        Server-Sent Events: `frame` (one follow frame), `error` ({ code, message }), `end`
 //   POST api/bot `session-page` { sessionId, parent?, mode?, beforeSeq?, throughSeq?, maxMessages? }
 // Reading never wakes a Session: the follow is passive.
+import { randomUUID } from 'node:crypto'
 import { errorCode } from './channel.js'
 import { redactDeep, streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
@@ -26,6 +27,7 @@ const MAX_QUEUED = 512
 const SUBAGENT_MODES = new Set(['one-shot', 'continuable', 'unknown'])
 const SESSION_ID = /^[\w-]{1,128}$/
 const ACTIVITY_ROWS = 24
+const ACTIVITY_HANDLES = 1000
 const preview = value => typeof value === 'string' ? value.trim().slice(0, 1200) : ''
 const messagePreview = content => preview(typeof content === 'string' ? content : Array.isArray(content)
   ? content.filter(block => block?.type === 'text').map(block => preview(block.text)).join('\n') : '')
@@ -145,6 +147,17 @@ export function install(rt) {
   /** @type {Set<() => void>} */
   const open = new Set()
   const ownerSession = address => address.kind === 'session' ? address.sessionId : address.parentSessionId
+  const hiddenRoomMember = id => {
+    if (rt.groupOwners.has(id)) return true
+    const owner = rt.pastOwners.get(id)
+    return owner?.roomId !== undefined && owner.botId !== undefined
+      && rt.roomOf(owner.roomId)?.segments?.[owner.botId]?.some(part => part.sessionId === id)
+  }
+  const requireGenericRead = address => {
+    if (hiddenRoomMember(ownerSession(address)) || hiddenRoomMember(address.childSessionId)) {
+      throw Object.assign(new Error('Use the group activity view for member work'), { code: 'bot/refused' })
+    }
+  }
   const groupAddress = address => {
     const id = ownerSession(address)
     return rt.groupOwners.has(id) || rt.roomOwners.has(id)
@@ -376,16 +389,23 @@ export function install(rt) {
     }
   }
 
-  async function groupActivity({ roomId, botId, sessionId: pinnedSession, turn: pinnedTurn, since }, signal) {
-    if (!SESSION_ID.test(roomId ?? '') || !SESSION_ID.test(botId ?? '')
-      || (pinnedTurn !== undefined && (!Number.isSafeInteger(pinnedTurn) || pinnedTurn < 0))) throw invalid('A group and member are needed')
+  const activityHandles = new Map()
+  const resolveActivity = ({ roomId, botId, handle }) => {
+    const selection = activityHandles.get(handle)
+    if (selection === undefined || selection.roomId !== roomId || selection.botId !== botId
+      || rt.roomOf(roomId)?.sessions?.[botId] !== selection.sessionId) throw missing('The group activity is no longer available')
+    return selection
+  }
+
+  async function groupActivity({ roomId, botId, handle, since }, signal) {
+    if (!SESSION_ID.test(roomId ?? '') || !SESSION_ID.test(botId ?? '')) throw invalid('A group and member are needed')
     await rt.load()
     const room = rt.roomOf(roomId)
     const bot = rt.botOf(botId)
     if (!room?.members.includes(botId) || bot === undefined || bot.private === true || bot.privacy === true) throw missing('Group member not found')
     const sessionId = room.sessions?.[botId]
     const owner = rt.groupOwners.get(sessionId)
-    if (pinnedSession !== undefined && pinnedSession !== sessionId) throw missing('The group work moved to another session')
+    const pinnedTurn = handle === undefined ? undefined : resolveActivity({ roomId, botId, handle }).turn
     if (sessionId === undefined) return { status: 'starting', rows: [] }
     if (owner?.roomId !== roomId || owner?.botId !== botId) throw missing('Group member session not found')
     const address = { kind: 'session', sessionId }
@@ -393,7 +413,11 @@ export function install(rt) {
     const deadline = AbortSignal.timeout(10_000)
     const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
     const read = params => controller().events({ address, maxMessages: 30, ...params }, readSignal)
-      .catch(error => { throw windowError(error) })
+      .catch(error => {
+        const code = windowError(error).code
+        if (code === 'bot/not-found') throw missing('The group activity is no longer available')
+        throw Object.assign(new Error('Could not read group activity'), { code })
+      })
     const page = await read({})
     if (room.sessions?.[botId] !== sessionId || !room.members.includes(botId)) throw missing('Group member session not found')
     const records = (page.records ?? []).map(record => record.event).filter(Boolean)
@@ -432,8 +456,12 @@ export function install(rt) {
               : workStatus === 'waiting' ? 'waiting'
                 : trace.reason === 'completed' ? 'done' : trace.reason === 'aborted' ? 'stopped'
                   : trace.reason || workStatus === 'failed' ? 'failed' : 'ended'
+    handle ??= randomUUID()
+    activityHandles.delete(handle)
+    activityHandles.set(handle, { roomId, botId, sessionId, turn })
+    if (activityHandles.size > ACTIVITY_HANDLES) activityHandles.delete(activityHandles.keys().next().value)
     return {
-      ...trace, status, sessionId, turn,
+      ...trace, status, handle,
       finishedAt: helperRunning ? undefined
         : helperStoppedAt === undefined ? trace.finishedAt : Math.max(helperStoppedAt, trace.finishedAt ?? 0),
       startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
@@ -445,12 +473,14 @@ export function install(rt) {
   rt.sessionEndpoint = async (name, body, signal) => {
     if (name !== 'page') throw missing(`Unknown endpoint session-${name}`)
     if (body.groupActivity !== undefined) return groupActivity(body.groupActivity ?? {}, signal)
+    await rt.load()
     const request = {
       address: addressOf(body),
       ...(whole(body.beforeSeq, 'beforeSeq') === undefined ? {} : { beforeSeq: whole(body.beforeSeq, 'beforeSeq') }),
       ...(whole(body.throughSeq, 'throughSeq', -1) === undefined ? {} : { throughSeq: whole(body.throughSeq, 'throughSeq', -1) }),
       ...(whole(body.maxMessages, 'maxMessages', 1) === undefined ? {} : { maxMessages: whole(body.maxMessages, 'maxMessages', 1) }),
     }
+    requireGenericRead(request.address)
     if (groupAddress(request.address)) await rt.loadSecrets()
     // `events` is DSH's name for the page read (`page` stays for its own web client).
     const page = await controller().events(request, signal ?? AbortSignal.timeout(30_000)).catch((error) => { throw windowError(error) })
@@ -470,13 +500,14 @@ export function install(rt) {
         const max = whole(query.get('max'), 'max', 1)
         const after = whole(query.get('after'), 'after', 0)
         const address = addressOf({ sessionId: query.get('id'), parent: query.get('parent'), mode: query.get('mode') })
+        requireGenericRead(address)
         if (groupAddress(address)) await rt.loadSecrets()
         follow = {
           request: { address, assistantStream: true, ...(max === undefined ? {} : { maxMessages: max }) },
           after,
         }
       } catch (error) {
-        return Response.json({ ok: false, error: { code: error.code ?? 'bot/invalid', message: error.message, details: {} } }, { status: 400 })
+        return Response.json({ ok: false, error: { code: error.code ?? 'bot/invalid', message: error.message, details: {} } }, { status: error.code === 'bot/refused' ? 403 : 400 })
       }
       if (stats) {
         const { address } = follow.request
