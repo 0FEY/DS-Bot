@@ -3105,7 +3105,39 @@ describe('PR #2951 concurrency review regressions', () => {
       assert.equal(afterRecheck.status, 'running', 'stale adoptActiveDelivery recheck must never settle gen2 done')
       assert.equal(afterRecheck.claimToken, gen2Claim.claimToken)
 
+      // 2b) Delayed adoptActiveDelivery recheck error for gen1 must NOT delete gen2's activeWorkClaims index.
+      host.rt.hasActiveWorkClaim = origHasActive
+      const gen2Live = host.rt.coordDb.getWork(work.workId)
+      await host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'running', turn: 2, consumed: true })
+      assert.equal(host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken), true)
+      const errRecheckHold = Promise.withResolvers()
+      let errRecheckStarted = false
+      const origDeliveryStatus = host.ctx.sessionController.deliveryStatus
+      host.ctx.sessionController.deliveryStatus = async () => {
+        errRecheckStarted = true
+        await errRecheckHold.promise
+        throw new Error('delayed recheck boom')
+      }
+      try {
+        const staleAdoptErrP = host.rt.adoptActiveDelivery(gen1, sessionId, { status: 'queued' })
+        await waitUntil(() => errRecheckStarted, 2_000)
+        // Re-install gen2's live claim while gen1's recheck is in flight (mirroring a newer claim replacing gen1 before gen1 throws).
+        await host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'running', turn: 2, consumed: true })
+        errRecheckHold.resolve()
+        await staleAdoptErrP
+        assert.equal(
+          host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken),
+          true,
+          'stale adoptActiveDelivery catch must never delete the newer claim activeWorkClaims index',
+        )
+        assert.equal(host.rt.coordDb.getWork(work.workId).status, 'running')
+      } finally {
+        errRecheckHold.resolve()
+        host.ctx.sessionController.deliveryStatus = origDeliveryStatus
+      }
+
       // 3) A paused work carrying a stale active_delivery_key still gets its stale key cleaned on adoptLiveWork.
+      host.rt.hasActiveWorkClaim = () => false
       const pausedWork = host.rt.coordDb.createWork({
         workId: 'w-paused-stale-key',
         botId: 'worker',

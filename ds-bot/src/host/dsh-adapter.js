@@ -387,6 +387,15 @@ export function install(rt) {
     typeof deliveryKey === 'string' && deliveryKey !== '' && deliveryEvidenceKeys(source).includes(deliveryKey)
   )
 
+  const releaseClaimRecord = (sessionId, claimRecord) => {
+    if (claimRecord === undefined || activeClaims.get(sessionId) !== claimRecord) return false
+    activeClaims.delete(sessionId)
+    if (activeWorkClaims.get(claimRecord.workId) === sessionId) {
+      activeWorkClaims.delete(claimRecord.workId)
+    }
+    return true
+  }
+
   const matchesActiveRetryDelivery = (source, active) => (
     active !== undefined
     && typeof source?.coordDeliveryKey === 'string' && source.coordDeliveryKey !== ''
@@ -1363,9 +1372,11 @@ export function install(rt) {
       }
     } catch {}
     for (const [sid, claim] of activeClaims.entries()) {
-      if (claim === active || (claim.workId === active.workId && claim.claimToken === active.claimToken)) activeClaims.delete(sid)
+      if (claim === active || (claim.workId === active.workId && claim.claimToken === active.claimToken)) {
+        activeClaims.delete(sid)
+        if (activeWorkClaims.get(active.workId) === sid) activeWorkClaims.delete(active.workId)
+      }
     }
-    if (activeWorkClaims.get(active.workId) !== undefined) activeWorkClaims.delete(active.workId)
   }
 
   const continuationPumps = new Map()
@@ -1409,8 +1420,10 @@ export function install(rt) {
         const agent = await rt.resolveAgent(item.sessionId)
         const latest = coordDb.getWork(workId)
         if (!latest || latest.status !== 'running' || latest.claimToken !== claim.claimToken || latest.activeDeliveryKey !== claim.deliveryKey) {
-          if (activeClaims.get(item.sessionId)?.claimToken === claim.claimToken) activeClaims.delete(item.sessionId)
-          if (activeWorkClaims.get(workId) === item.sessionId) activeWorkClaims.delete(workId)
+          if (activeClaims.get(item.sessionId)?.claimToken === claim.claimToken) {
+            activeClaims.delete(item.sessionId)
+            if (activeWorkClaims.get(workId) === item.sessionId) activeWorkClaims.delete(workId)
+          }
           return { sent: false, held: true, status: latest?.status }
         }
         agent.followup(createUserMessage({
@@ -1908,14 +1921,12 @@ export function install(rt) {
     try {
       await rt.ensureCapabilities?.(sessionId)
       if (isStopped(coordDb)) {
-        if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
-        if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+        releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
       const agent = await rt.resolveAgent(sessionId)
       if (isStopped(coordDb)) {
-        if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
-        if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+        releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
       const caps = dshCapabilities(agent)
@@ -2002,8 +2013,7 @@ export function install(rt) {
         && latestBeforeSend.activeDeliveryKey === deliveryKey
       const stillValid = stillOwnsClaim && latestBeforeSend.sessionId === sessionId
       if (!stillValid) {
-        if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
-        if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+        releaseClaimRecord(sessionId, claimRecord)
         if (stillOwnsClaim && !isStopped(coordDb)) {
           // Session was rebound (e.g. foreground part rollover) while awaiting `resolveAgent`,
           // before anything was sent: release our SQLite claim and requeue for the new session.
@@ -2039,8 +2049,7 @@ export function install(rt) {
         onError?.(work.workId, error)
         return 'dispatched'
       }
-      if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
-      if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+      releaseClaimRecord(sessionId, claimRecord)
       if (isStopped(coordDb) || error?.code === 'coordination/closed' || error?.code === 'plugin/disposed') {
         return 'stopped'
       }
@@ -2311,8 +2320,7 @@ export function install(rt) {
             // and the active delivery is no longer queued in the live inbox: release the claim
             // immediately so it cannot corrupt `recordActiveTurn` or grant false cancellation
             // authority over a newer unrelated turn on this session.
-            if (activeClaims.get(sessionId) === active) activeClaims.delete(sessionId)
-            if (activeWorkClaims.get(active.workId) === sessionId) activeWorkClaims.delete(active.workId)
+            releaseClaimRecord(sessionId, active)
           }
           if (event.type === 'turn/failed' && !turnCommittedAny && !deliveryStillParked && event.verifiedDeliveryKey === undefined) {
             // A pre-commit failure carries no user/message evidence yet. Prove ownership from D2
@@ -2334,8 +2342,7 @@ export function install(rt) {
               const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
               if (isStopped(latestDb)) return
               if (!activeClaimOwnsWork(latestDb, activeSnapshot)) {
-                activeClaims.delete(sessionId)
-                if (activeWorkClaims.get(activeSnapshot.workId) === sessionId) activeWorkClaims.delete(activeSnapshot.workId)
+                releaseClaimRecord(sessionId, activeSnapshot)
                 return
               }
               const ownsTurn = status?.turn === event.turn && status?.status !== 'not_found' && status?.status !== 'queued'
@@ -2852,8 +2859,7 @@ export function install(rt) {
       }
 
       // Message already left the inbox between cold read and hydration: re-query D2 and reconcile.
-      if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
-      if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+      releaseClaimRecord(sessionId, claimRecord)
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
@@ -2911,8 +2917,7 @@ export function install(rt) {
       }
       return { adopted: reconciled.action === 'adopt_live', woken: false, reconciled }
     } catch (error) {
-      if (activeClaims.get(sessionId) === claimRecord) activeClaims.delete(sessionId)
-      if (activeWorkClaims.get(work.workId) === sessionId) activeWorkClaims.delete(work.workId)
+      releaseClaimRecord(sessionId, claimRecord)
       if (isStopped(coordDb) || error?.code === 'coordination/closed' || error?.code === 'plugin/disposed') {
         return { adopted: false, woken: false }
       }
