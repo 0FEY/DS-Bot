@@ -40,19 +40,20 @@ export class ClaudeEngine {
     this.noPromptFile = false
     this.noPartialMessages = false
     this.noHookEvents = false
+    this.noAddDir = false
     this.forkSupported = undefined
     this.sessions = new Map()
   }
 
   // A live process holds its own event queue; the adapter drains it.
-  open(dshSessionId, { cwd, resumeId, forkSession = false, system, mode, mcp, model }) {
+  open(dshSessionId, { cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs }) {
     let session = this.sessions.get(dshSessionId)
     if (session !== undefined && session.dead) session = undefined
     if (session === undefined) {
       session = new ClaudeSession(this, dshSessionId)
       this.sessions.set(dshSessionId, session)
     }
-    return session.start({ cwd, resumeId, forkSession, system, mode, mcp, model })
+    return session.start({ cwd, resumeId, forkSession, system, mode, mcp, model, extraDirs })
   }
 
   prompt(session, blocks) {
@@ -144,7 +145,7 @@ class ClaudeSession {
     try { this.child?.stdin.write(`${JSON.stringify(message)}\n`) } catch { this.dead = true }
   }
 
-  async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model }) {
+  async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs }) {
     if (this.child !== undefined) return this
     const bin = findEngineExecutable(this.engine.engine, name => this.engine.findExecutable(name))
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.engine.name} is not installed`), { code: 'NO_ADAPTER' })
@@ -210,6 +211,18 @@ class ClaudeSession {
     }
     this.resumeId = resumeId
     cwd = resolve(cwd ?? process.cwd())
+    if (!this.engine.noAddDir && Array.isArray(extraDirs) && extraDirs.length > 0) {
+      const seenDirs = new Set([process.platform === 'win32' ? cwd.toLowerCase() : cwd])
+      for (const rawDir of extraDirs) {
+        if (typeof rawDir !== 'string' || rawDir.trim() === '') continue
+        const resolvedDir = resolve(rawDir)
+        const key = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir
+        if (seenDirs.has(key)) continue
+        seenDirs.add(key)
+        args.push('--add-dir', resolvedDir)
+        this.usedAddDir = true
+      }
+    }
     // A resumed conversation may restore a shell directory we cannot observe.
     this.cwd = resumeId === undefined ? cwd : undefined
     let child
@@ -241,6 +254,10 @@ class ClaudeSession {
       }
       if (this.usedHookEvents === true && /unknown option.*include-hook-events|unrecognized option.*include-hook-events/i.test(stderr)) {
         this.engine.noHookEvents = true
+        this.cliFlagUnsupported = true
+      }
+      if (this.usedAddDir === true && /unknown option.*add-dir|unrecognized option.*add-dir/i.test(stderr)) {
+        this.engine.noAddDir = true
         this.cliFlagUnsupported = true
       }
       if (this.usedForkSession === true && /unknown option.*fork-session|unrecognized option.*fork-session/i.test(stderr)) {
