@@ -280,6 +280,23 @@ test('a recognized input-content block is not retried even when the provider opt
   const retry = async () => ({ kind: 'retry' })
   assert.deepEqual(await run({ ...request, failure: { code: 'INVALID_REQUEST', message: '400: ordinary request error' } }, retry), { kind: 'retry' })
   assert.equal(await run({ ...request, failure }, retry), undefined)
+  assert.equal(await run({ ...request, failure: { code: 'BAD_REQUEST', message: '{"error":{"code":"content_policy_violation"}}' } }, retry), undefined)
+
+  // Fatal HTTP-shaped failures normalize before the `always` retry policy gate.
+  const alwaysPolicy = resolveRetryPolicy({ mode: 'always' }, 'mock')
+  const alwaysReq = { ...request, retryPolicy: alwaysPolicy }
+  const fatalHttpFailures = [
+    { code: 'HTTP_401', message: '401 Unauthorized' },
+    { code: 'HTTP_413', message: '413 Payload Too Large' },
+    { code: 'HTTP_400', message: '400 ordinary invalid request' },
+    { code: 'HTTP_400', message: '400 {"error":{"code":"content_policy_violation"}}' },
+    { code: 'BAD_REQUEST', message: '{"error":{"code":"content_policy_violation"}}' },
+    { code: 'HTTP_400', message: '400 messages.2: tool_use ids were found without tool_result blocks' },
+    { code: 'HTTP_400', message: '400 prompt is too long: 210000 tokens > 200000 maximum' },
+  ]
+  for (const fatal of fatalHttpFailures) {
+    assert.equal(await run({ ...alwaysReq, failure: fatal }, async () => undefined), undefined, fatal.code)
+  }
 })
 
 test('group overload retries count toward ALWAYS_RETRY_MAX per step', async () => {

@@ -149,6 +149,8 @@ function replyItem(reply, id, extra = {}) {
     id, kind: 'event', event: reply.kind, ...who,
     ...(typeof reply.text === 'string' && reply.text !== '' ? { text: reply.text } : {}),
     ...(reply.code ? { code: reply.code } : {}),
+    ...(reply.status !== undefined ? { status: reply.status } : {}),
+    ...(reply.requestId ? { requestId: reply.requestId } : {}),
     time, ...extra,
   }
 }
