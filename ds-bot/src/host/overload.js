@@ -12,9 +12,16 @@ export const TOOL_HISTORY_INVALID = 'TOOL_HISTORY_INVALID'
 
 const INPUT_CONTENT_BLOCKED_CODES = new Set([
   'data_inspection_failed',
-  'content_policy_violation',
   'content_filter',
+  'content_policy_violation',
   'moderation_blocked',
+  'sensitive_words_detected',
+  'input_content_blocked',
+])
+const CONTENT_MODERATION_CODES = new Set([
+  INPUT_CONTENT_BLOCKED,
+  'CONTENT_POLICY',
+  'CONTENT_REFUSED',
 ])
 const GENERIC_REQUEST_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'PI_AI_ERROR', 'UNKNOWN'])
 const GENERIC_HTTP_REQUEST_CODE = /^HTTP_(?:400|404|413|422)$/
@@ -45,22 +52,109 @@ export function httpStatusOfError(error, message = typeof error?.message === 'st
   }
   return undefined
 }
+const HTTP_STATUS_IN_HEAD = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|api\s+error\s*\(\s*)(\d{3})(?=$|[\s:),\]])/i
+
+const MAX_JSON_SCAN_STEPS = 65_536
+const MAX_JSON_PARSE_ATTEMPTS = 12
+
+function parseEmbeddedJsonObject(text) {
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {}
+    // If the body begins with an unclosed (truncated) outer JSON object, never slide
+    // into nested `{...}` fragments inside quoted string values.
+    let depth = 0
+    let inString = false
+    let escaped = false
+    const limit = Math.min(trimmed.length, MAX_JSON_SCAN_STEPS)
+    for (let i = 0; i < limit; i += 1) {
+      const ch = trimmed[i]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (ch === '\\') escaped = true
+        else if (ch === '"') inString = false
+        continue
+      }
+      if (ch === '"') inString = true
+      else if (ch === '{') depth += 1
+      else if (ch === '}') {
+        depth -= 1
+        if (depth === 0) break
+      }
+    }
+    if (depth > 0) return undefined
+  }
+  const lastClose = text.lastIndexOf('}')
+  if (lastClose === -1) return undefined
+  let steps = 0
+  let attempts = 0
+  for (let start = text.indexOf('{'); start !== -1 && start < lastClose && steps < MAX_JSON_SCAN_STEPS && attempts < MAX_JSON_PARSE_ATTEMPTS; start = text.indexOf('{', start + 1)) {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let i = start; i <= lastClose && steps < MAX_JSON_SCAN_STEPS; i += 1) {
+      steps += 1
+      const ch = text[i]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+      } else if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
+        depth -= 1
+        if (depth === 0) {
+          attempts += 1
+          try {
+            const parsed = JSON.parse(text.slice(start, i + 1))
+            if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+          } catch {}
+          start = i
+          break
+        }
+      }
+    }
+    if (depth > 0) return undefined
+  }
+  return undefined
+}
+
+function statusFromHead(message) {
+  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
+  if (prefix !== null) return { status: Number(prefix[1]), bodyStart: prefix[0].length }
+  const jsonStart = message.indexOf('{')
+  const head = jsonStart >= 0 ? message.slice(0, jsonStart) : message
+  const match = HTTP_STATUS_IN_HEAD.exec(head)
+  return { status: match === null ? undefined : Number(match[1]), bodyStart: 0 }
+}
 
 // The pinned OpenAI-compatible adapter preserves the provider JSON in the failure message.
 function inputContentBlocked(error, message) {
-  const prefix = /^(\d{3})(?::\s*|\s+)/.exec(message)
-  const status = error?.status ?? (error?.code === 'HTTP_400' || error?.code === 'BAD_REQUEST' ? 400 : Number(prefix?.[1]))
-  if (status !== 400 || (prefix !== null && prefix[1] !== '400')) return false
-  let body
-  try {
-    body = JSON.parse(message.slice(prefix?.[0].length ?? 0))
-  } catch {
-    return false
+  const { status: inferredStatus, bodyStart } = statusFromHead(message)
+  const status = typeof error?.status === 'number'
+    ? error.status
+    : (inferredStatus ?? (error?.code === 'HTTP_400' || error?.code === 'BAD_REQUEST' ? 400 : undefined))
+  if (status !== 400 || (inferredStatus !== undefined && inferredStatus !== 400)) return false
+  const body = parseEmbeddedJsonObject(message.slice(bodyStart))
+    ?? (error?.error !== null && typeof error?.error === 'object' ? error.error : undefined)
+  if (body === undefined) return false
+  const detail = body?.error !== null && typeof body?.error === 'object' ? body.error : body
+  for (const field of [detail?.code, detail?.type]) {
+    if (typeof field === 'string' && INPUT_CONTENT_BLOCKED_CODES.has(field.trim().toLowerCase())) return true
   }
-  const detail = body?.error ?? body
-  const code = typeof detail?.code === 'string' ? detail.code.trim().toLowerCase() : ''
-  const type = typeof detail?.type === 'string' ? detail.type.trim().toLowerCase() : ''
-  return INPUT_CONTENT_BLOCKED_CODES.has(code) || INPUT_CONTENT_BLOCKED_CODES.has(type)
+  return false
 }
 
 const TOOL_HISTORY_PATTERNS = [
@@ -202,6 +296,39 @@ export function normalizeFailureCode(error) {
     if (rawCode === 'HTTP_400' || rawCode === 'HTTP_422' || rawCode === 'BAD_REQUEST') return 'INVALID_REQUEST'
   }
   return rawCode
+}
+
+/**
+ * Whether an error/failure represents an upstream content-moderation rejection
+ * (structured 400 input block, 403 content policy, content refusal, or explicit
+ * HTTP 400/403 with content-policy wording). Used by overflow recovery so
+ * moderation rejections at high context are never misclassified as overflows.
+ */
+export function isContentModerationFailure(error) {
+  if (error == null || typeof error !== 'object') return false
+  if (error.code === 'CONTEXT_WINDOW_EXCEEDED') return false
+  if (CONTENT_MODERATION_CODES.has(normalizeFailureCode(error))) return true
+  const raw = typeof error.message === 'string' ? error.message.trim() : ''
+  if (raw === '') return false
+  const { status: inferred, bodyStart } = statusFromHead(raw)
+  if (inferred !== undefined && inferred !== 400 && inferred !== 403) return false
+  const status = typeof error.status === 'number' ? error.status : inferred
+  if (status !== 400 && status !== 403) return false
+  if (status === 400) {
+    // A structured 400 with an explicit non-moderation error code/type (such as
+    // `invalid_request_error` mentioning a parameter named `content_filter`) is a
+    // regular bad request, not a content-moderation block.
+    const body = parseEmbeddedJsonObject(raw.slice(bodyStart))
+      ?? (error.error !== null && typeof error.error === 'object' ? error.error : undefined)
+    if (body !== undefined) {
+      const detail = body.error !== null && typeof body.error === 'object' ? body.error : body
+      const explicitCodes = [detail?.code, detail?.type].filter(value => typeof value === 'string' && value.trim() !== '')
+      if (explicitCodes.length > 0 && !explicitCodes.some(value => INPUT_CONTENT_BLOCKED_CODES.has(value.trim().toLowerCase()))) {
+        return false
+      }
+    }
+  }
+  return CONTENT_POLICY.test(raw)
 }
 
 const parseRetryAfterHeaderValue = (raw) => {
