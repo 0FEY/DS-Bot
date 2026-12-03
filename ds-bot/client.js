@@ -84983,6 +84983,24 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
     actions
   });
 }
+function isPrivateQueue(roster, sessionId) {
+  if (!roster.ready || !sessionId) return false;
+  if (roster.rooms?.some((room2) => room2.id === sessionId || room2.sessionId === sessionId || room2.ownParts?.includes(sessionId) || room2.parts?.includes(sessionId))) return false;
+  const bot = roster.byId?.[sessionId];
+  if (bot?.tasks?.some((task) => task.roomId != null && (task.sessionId === sessionId || task.parts?.includes(sessionId)))) return false;
+  return bot !== void 0 || roster.agentOf?.[sessionId] !== void 0;
+}
+function SessionQueueDock(props) {
+  const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage, renderFactorySlot, actions } = props;
+  const parent = useSession((s) => s.subagent?.address?.parentSessionId);
+  const privateQueue = useRoster((roster) => isPrivateQueue(roster, parent ?? sessionId));
+  const queue2 = useSessionQueues((queues) => queues?.[sessionId]) ?? EMPTY_QUEUE;
+  const running = useSession((s) => s.running) === true;
+  const queueMutable = useSession((s) => s.subagent == null || s.subagent.address?.mode === "continuable");
+  if (privateQueue) return (0, import_react105.createElement)(QueueDock, props);
+  if (queue2.length === 0) return null;
+  return (0, import_react105.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions });
+}
 var QUEUE_CSS = `
 .bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
 .bt-queue-panel{position:relative;isolation:isolate;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg,14px) var(--dsw-radius-lg,14px) 0 0;overflow:hidden}
@@ -85818,10 +85836,12 @@ function apply(ctx) {
   ctx.effect(() => store.attachWindowListeners(window), "ds-bot: follow other windows and visits");
   const refreshed = /* @__PURE__ */ new Set();
   const foldWrites = sectionFoldWrites();
+  const sessionQueues = createSource(void 0);
   const { pull, reset: resetPull } = createTeamPull({
     call,
     store,
     foldWrites,
+    onLiveValue: (value) => sessionQueues.set(value.sessionQueues),
     onChatsRemoved: (gone) => {
       pruneRemovedChatDrafts(gone, questionDrafts);
     },
@@ -85866,6 +85886,10 @@ function apply(ctx) {
         ui.set((state) => state.bootFailed ? { ...state, bootFailed: false } : state);
       } catch (error) {
         if (!stopped) {
+          if (sessionQueues.getSnapshot() !== void 0) {
+            sessionQueues.set(void 0);
+            resetPull();
+          }
           console.warn("[ds-bot] state", error);
           if (error?.code === "HTTP_404") {
             misses += 1;
@@ -86384,6 +86408,7 @@ function apply(ctx) {
   }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
+    hooks: { roster, sessionQueues },
     updateQueue: async (itemId, action) => await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment)
   });
@@ -86781,7 +86806,7 @@ function apply(ctx) {
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).
-    () => shadow("conversation.input.dock", { id: "queue", order: 20, priority: BOT_PRIORITY, inject: queueFace }, QueueDock)
+    () => shadow("conversation.input.dock", { id: "queue", order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock)
   ];
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, "return"), "ds-bot: return styles");
   ctx.effect(() => installCompiledStyles(COMPUTER_CSS, "computer"), "ds-bot: computer styles");
