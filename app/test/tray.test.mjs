@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { describe, test } from 'node:test'
-import { createTray } from '../src/tray.mjs'
+import { createTray, supportsTraySublabel } from '../src/tray.mjs'
 
-function harness({ platform = 'win32', withBots = false, withSettings = false } = {}) {
+function harness({ platform = 'win32', osRelease, withBots = false, withSettings = false } = {}) {
   const trays = []
   const menus = []
   const titles = []
@@ -19,7 +19,7 @@ function harness({ platform = 'win32', withBots = false, withSettings = false } 
   }
   const calls = { open: 0, settings: 0, quit: 0, openedBots: [] }
   const tray = createTray({
-    Tray, Menu, platform, image: { empty: false }, tooltip: 'DS Bot',
+    Tray, Menu, platform, osRelease, image: { empty: false }, tooltip: 'DS Bot',
     open: { label: 'Open', run: () => { calls.open += 1 } },
     settings: withSettings ? { label: 'Settings…', accelerator: 'CommandOrControl+,', run: () => { calls.settings += 1 } } : undefined,
     quit: { label: 'Quit', run: () => { calls.quit += 1 } },
@@ -153,24 +153,32 @@ describe('the tray', () => {
     assert.equal(app.menus.length, countBefore, 'identical setBots payload skips menu rebuild')
   })
 
-  test('setBots uses compact single-line labels on non-macOS platforms', () => {
-    const app = harness({ platform: 'win32', withBots: true })
-    app.tray.setBots({
-      bots: [
-        { id: 'b1', name: 'Rate', role: 'Ops', state: 'waiting' },
-        { id: 'b2', name: 'Lark', role: '', state: 'working' },
-        { id: 'b3', name: 'Helm', role: 'Design', state: 'unread' },
-        { id: 'b4', name: 'Cicada', role: 'Business', state: 'idle' },
-      ],
-    })
-    const menu = app.menus.at(-1)
-    assert.deepEqual(menu.slice(1, 5).map(item => item.label), [
-      '• Rate · Ops · Waiting for you',
-      '• Lark · Working',
-      '• Helm · Design',
-      'Cicada · Business',
-    ])
-    assert.deepEqual(menu.slice(1, 5).map(item => item.sublabel), [undefined, undefined, undefined, undefined])
+  test('setBots falls back to compact single-line labels on macOS < 14.4 and non-macOS platforms', () => {
+    assert.equal(supportsTraySublabel('darwin', '25.2.0'), true)
+    assert.equal(supportsTraySublabel('darwin', '23.4.0'), true)
+    assert.equal(supportsTraySublabel('darwin', '23.3.0'), false)
+    assert.equal(supportsTraySublabel('darwin', '22.6.0'), false)
+    assert.equal(supportsTraySublabel('win32', '10.0.22631'), false)
+
+    for (const cfg of [{ platform: 'win32' }, { platform: 'darwin', osRelease: '23.3.0' }]) {
+      const app = harness({ ...cfg, withBots: true })
+      app.tray.setBots({
+        bots: [
+          { id: 'b1', name: 'Rate', role: 'Ops', state: 'waiting' },
+          { id: 'b2', name: 'Lark', role: '', state: 'working' },
+          { id: 'b3', name: 'Helm', role: 'Design', state: 'unread' },
+          { id: 'b4', name: 'Cicada', role: 'Business', state: 'idle' },
+        ],
+      })
+      const menu = app.menus.at(-1)
+      assert.deepEqual(menu.slice(1, 5).map(item => item.label), [
+        '• Rate · Ops · Waiting for you',
+        '• Lark · Working',
+        '• Helm · Design',
+        'Cicada · Business',
+      ])
+      assert.deepEqual(menu.slice(1, 5).map(item => item.sublabel), [undefined, undefined, undefined, undefined])
+    }
   })
 
   test('setBadge updates macOS menu bar title and skips non-macOS platforms', () => {

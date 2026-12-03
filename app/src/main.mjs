@@ -280,6 +280,7 @@ const pickers = new Pickers({ ipcMain, getPath: name => app.getPath(name) })
 const shell = createShell({
   electron: { app, Menu, Tray, powerMonitor },
   platform: process.platform,
+  osRelease: release(),
   messages: () => shellText(),
   trayImage: () => trayImage(),
   window: () => mainWindow,

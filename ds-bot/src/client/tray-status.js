@@ -261,7 +261,7 @@ function rasterizeToPng(img, { circular = false, side = 32, inset = 2 } = {}) {
   return canvas.toDataURL('image/png')
 }
 
-/** Rasterize a Bot's look into a 32x32 Retina PNG data URL, cached across updates. */
+/** Rasterize a Bot's look into a 36x36 Retina PNG data URL, cached across updates. */
 export async function ensureTrayBotIcon(look, { dark = false } = {}) {
   const key = trayIconKey(look, { dark })
   const hit = lruGet(iconCache, key)

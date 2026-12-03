@@ -28,15 +28,26 @@ function botsSignature(bots, labels) {
   return `${rowPart}\u001f${JSON.stringify(labels)}`
 }
 
+/** Electron `MenuItem.sublabel` requires macOS 14.4+ (Darwin kernel 23.4+). */
+export function supportsTraySublabel(platform, osRelease) {
+  if (platform !== 'darwin') return false
+  if (typeof osRelease !== 'string' || osRelease.trim() === '') return true
+  const match = /^(\d+)\.(\d+)/u.exec(osRelease.trim())
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major > 23 || (major === 23 && minor >= 4)
+}
+
 function formatBotBase(entry) {
   const name = sanitizeLine(entry.name, 24) || 'Bot'
   const role = sanitizeLine(entry.role, 16)
   return role ? `${name} · ${role}` : name
 }
 
-function formatBotMenuItem(entry, statusLabelOf, platform) {
+function formatBotMenuItem(entry, statusLabelOf, useSublabel) {
   const base = formatBotBase(entry)
-  if (platform === 'darwin') {
+  if (useSublabel) {
     const sublabel = entry.state === 'idle' ? '' : sanitizeLine(statusLabelOf(entry.state), 24)
     return sublabel ? { label: base, sublabel } : { label: base }
   }
@@ -108,8 +119,9 @@ function normalizeBots(input) {
  *   dispose: () => void,
  * }}
  */
-export function createTray({ Tray, Menu, platform, image, tooltip, open, settings, quit, computer, bots, log = console }) {
+export function createTray({ Tray, Menu, platform, osRelease, image, tooltip, open, settings, quit, computer, bots, log = console }) {
   const tray = new Tray(image)
+  const useSublabel = supportsTraySublabel(platform, osRelease)
   let disposed = false
   let entries = []
   let computerKey = '[]'
@@ -169,7 +181,7 @@ export function createTray({ Tray, Menu, platform, image, tooltip, open, setting
           ...botRows.map((entry) => {
             const icon = iconOf(entry.icon)
             const item = {
-              ...formatBotMenuItem(entry, statusLabelOf, platform),
+              ...formatBotMenuItem(entry, statusLabelOf, useSublabel),
               click: () => { bots.onOpen(entry.id) },
             }
             if (icon !== undefined) item.icon = icon

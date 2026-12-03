@@ -231,7 +231,7 @@ export function createShell(options) {
     try {
       const image = options.trayImage()
       tray = createTray({
-        Tray: electron.Tray, Menu: electron.Menu, platform,
+        Tray: electron.Tray, Menu: electron.Menu, platform, osRelease: options.osRelease,
         image, tooltip: text().tooltip,
         open: { label: text().open, run: () => { open() } },
         settings: typeof options.openSettings === 'function'
