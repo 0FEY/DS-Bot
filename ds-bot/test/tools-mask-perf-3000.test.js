@@ -550,3 +550,259 @@ test('#3000 explicit reapplyToolMasks cancels pending microtask, cleans inactive
   assert.equal(shellRefreshCalls, 0, 'disposed context must not run queued reapply microtask')
   assert.equal(notifyCalls, 0, 'disposed context must not emit notifications on queued microtask')
 })
+
+test('#3000 overlapping mask lift keeps tools masked by earlier masks in one pass', async (t) => {
+  const host = createFakeHost(2)
+  const root = new Context()
+  t.after(async () => {
+    await root.fiber.dispose()
+    await host.stop()
+  })
+
+  await host.rt.load()
+  await mountAgentLoopTestDependencies(root)
+  for (const name of ['ask_user_question', 'subagent', 'browser_handoff', 'schedule_create', 'mcp__notion__search', 'acme_ping']) {
+    root.tools.register(makeDummyTool(name))
+  }
+  class NoopAdapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+    async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  root.llm.registerAdapter(['overlap-test'], new NoopAdapter())
+  await mountAgentLoopTestHarness(root)
+  host.ctx.tools = root.tools
+  root.on('tools/change', () => {
+    for (const fn of host.ctx.listeners.get('tools/change') ?? []) fn()
+  })
+
+  const a0 = await root.agentLoop.create(SessionId('b0'), { provider: 'overlap-test', model: 'test' })
+  const visible = () => new Set(root.tools.definitions(a0).map(d => d.name))
+
+  // Case 1: plugin hides mcp__notion__search -> connector turns off mcp__notion__ -> plugin lifts (full clear).
+  host.rt.connectorOffFor = () => []
+  host.rt.pluginDeniedRules = botId => (botId === 'b0'
+    ? { prefixes: ['mcp__notion__'], exact: ['acme_ping'], scopedDenied: new Set(), protectedTools: new Set() }
+    : { prefixes: [], exact: [], scopedDenied: new Set(), protectedTools: new Set() })
+  host.rt.hideBotUnusedTools(a0)
+  assert.equal(visible().has('mcp__notion__search'), false)
+  assert.equal(visible().has('acme_ping'), false)
+
+  // Connector turns off mcp__notion__ while plugin still hides mcp__notion__search.
+  host.rt.connectorOffFor = botId => (botId === 'b0' ? ['mcp__notion__'] : [])
+  host.rt.reapplyToolMasks()
+  assert.equal(visible().has('mcp__notion__search'), false)
+
+  // Partial plugin lift (removes mcp__notion__ prefix, keeps exact acme_ping):
+  // connector mask must immediately pick up mcp__notion__search in the same pass!
+  host.rt.pluginDeniedRules = botId => (botId === 'b0'
+    ? { prefixes: [], exact: ['acme_ping'], scopedDenied: new Set(), protectedTools: new Set() }
+    : { prefixes: [], exact: [], scopedDenied: new Set(), protectedTools: new Set() })
+  host.rt.reapplyToolMasks()
+  assert.equal(visible().has('mcp__notion__search'), false, 'partial plugin lift must not re-expose connector-denied tool')
+  assert.equal(visible().has('acme_ping'), false, 'remaining plugin exact denial stays active')
+
+  // Full plugin clear via hideBotUnusedTools: mcp__notion__search stays masked by connector, acme_ping returns.
+  host.rt.pluginDeniedRules = () => ({ prefixes: [], exact: [], scopedDenied: new Set(), protectedTools: new Set() })
+  host.rt.hideBotUnusedTools(a0)
+  assert.equal(visible().has('mcp__notion__search'), false, 'full plugin clear must keep connector-denied tool masked')
+  assert.equal(visible().has('acme_ping'), true, 'non-connector tool becomes visible after plugin clear')
+
+  // Case 2: connector hides schedule_create -> bot enters task mode -> connector turns back on -> task mask keeps schedule_create hidden.
+  host.rt.connectorOffFor = botId => (botId === 'b0' ? ['schedule_'] : [])
+  host.rt.reapplyToolMasks()
+  assert.equal(visible().has('schedule_create'), false)
+
+  host.rt.taskOwners.set('b0', { botId: 'b0' })
+  host.rt.reapplyToolMasks()
+  assert.equal(visible().has('schedule_create'), false)
+
+  host.rt.connectorOffFor = () => []
+  host.rt.reapplyToolMasks()
+  assert.equal(visible().has('schedule_create'), false, 'lifting connector mask must keep task-hidden global tool masked')
+})
+
+test('#3000 re-entrant external global tools/change during withToolMutation masks other bots and broadcasts notification', async (t) => {
+  for (const listenerOrder of ['before-dsbot', 'after-dsbot']) {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-3000-reentrant-'))
+    writeFileSync(join(home, 'state.json'), JSON.stringify(makeTeam(2)))
+    const root = new Context()
+    t.after(async () => {
+      await root.fiber.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    })
+
+    await mountAgentLoopTestDependencies(root)
+    root.tools.register(makeDummyTool('ask_user_question'))
+    class NoopAdapter extends LlmAdapter {
+      async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+      async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } }
+    }
+    root.llm.registerAdapter(['reentrant-test'], new NoopAdapter())
+    await mountAgentLoopTestHarness(root)
+
+    let armed = false
+    const externalToolName = `mcp__notion__reentrant_${listenerOrder.replaceAll('-', '_')}`
+    const attachExternalListener = () => root.on('tools/change', () => {
+      if (!armed) return
+      armed = false
+      root.tools.register(makeDummyTool(externalToolName))
+    })
+
+    if (listenerOrder === 'before-dsbot') attachExternalListener()
+
+    const ctx = fakeContext()
+    ctx.tools = root.tools
+    ctx.on = (name, listener) => (name === 'tools/change' ? root.on(name, listener) : () => {})
+    const rt = createRuntime(ctx, { home })
+    t.after(async () => { await ctx.dispose() })
+    await rt.load()
+
+    if (listenerOrder === 'after-dsbot') attachExternalListener()
+
+    const notifiedTargets = []
+    rt.notifyLocalAgentToolsChanged = (sessionId) => { notifiedTargets.push(sessionId) }
+    rt.connectorOffFor = botId => (botId === 'b1' ? ['mcp__notion__'] : [])
+
+    const agentA = await root.agentLoop.create(SessionId('b0'), { provider: 'reentrant-test', model: 'test' })
+    const agentB = await root.agentLoop.create(SessionId('b1'), { provider: 'reentrant-test', model: 'test' })
+
+    // Scope Bot B first with mcp__notion__ connector off.
+    rt.hideBotUnusedTools(agentB)
+    notifiedTargets.length = 0
+
+    // Arm the external listener so it synchronously registers a global mcp__notion__* tool
+    // while Bot A's hideBotUnusedTools() is inside withToolMutation('b0', ...).
+    armed = true
+    rt.hideBotUnusedTools(agentA)
+    assert.equal(armed, false, `[${listenerOrder}] external listener must fire synchronously inside Bot A mutation`)
+    await Promise.resolve()
+
+    const b1Visible = new Set(root.tools.definitions(agentB).map(d => d.name))
+    const b0Visible = new Set(root.tools.definitions(agentA).map(d => d.name))
+    assert.equal(b0Visible.has(externalToolName), true, `[${listenerOrder}] Bot A sees newly registered global tool`)
+    assert.equal(b1Visible.has(externalToolName), false, `[${listenerOrder}] Bot B with connector off must mask re-entrant global tool`)
+    assert.equal(notifiedTargets.includes(undefined), true, `[${listenerOrder}] re-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()`)
+  }
+})
+
+test('#3000 re-entrant reapplyToolMasks inside notifyLocalAgentToolsChanged runs without dropping or recursing', async (t) => {
+  const host = createFakeHost(2)
+  t.after(host.stop)
+  await host.rt.load()
+
+  let connectorOff = false
+  host.rt.connectorOffFor = botId => (botId === 'b0' && connectorOff ? ['mcp__notion__'] : [])
+  const a0 = host.agentOf('b0')
+  host.rt.hideBotUnusedTools(a0)
+
+  let refreshCount = 0
+  let activeDepth = 0
+  let maxDepth = 0
+  host.rt.refreshShellShadows = () => {
+    refreshCount += 1
+    activeDepth += 1
+    if (activeDepth > maxDepth) maxDepth = activeDepth
+    activeDepth -= 1
+  }
+
+  let notifyCount = 0
+  let triggered = false
+  host.rt.notifyLocalAgentToolsChanged = () => {
+    notifyCount += 1
+    if (!triggered) {
+      triggered = true
+      connectorOff = true
+      // Multiple synchronous re-entrant requests from inside notify must coalesce and run!
+      host.rt.reapplyToolMasks()
+      host.rt.reapplyToolMasks()
+    }
+  }
+
+  // Register a global tool and explicitly run reapplyToolMasks() so notifyLocalAgentToolsChanged fires.
+  host.ctx.tools.register({ name: 'mcp__notion__from_notify' })
+  host.rt.reapplyToolMasks()
+
+  assert.equal(maxDepth, 1, 're-entrant reapply inside notifyLocalAgentToolsChanged must not recurse synchronously')
+  assert.equal(refreshCount, 2, 'follow-up reapply pass queued inside notifyLocalAgentToolsChanged must execute')
+  assert.equal(notifyCount, 2, 'follow-up pass that applied new masks emits its own notification')
+  assert.equal(
+    host.restricted.some(e => e.sessionId === 'b0' && e.deny.includes('mcp__notion__from_notify')),
+    true,
+    'connector mask toggled inside notifyLocalAgentToolsChanged must be applied before reapplyToolMasks returns',
+  )
+})
+
+test('#3000 real Cordis plugin fork.dispose() and root.fiber.dispose() suppress queued microtask reapply before async disposers run', async (t) => {
+  for (const mode of ['fork-dispose', 'root-dispose']) {
+    const home = mkdtempSync(join(tmpdir(), `dsb-3000-cordis-${mode}-`))
+    writeFileSync(join(home, 'state.json'), JSON.stringify(makeTeam(1)))
+    const root = new Context()
+    t.after(async () => {
+      await root.fiber.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+    })
+
+    await mountAgentLoopTestDependencies(root)
+    class NoopAdapter extends LlmAdapter {
+      async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+      async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } }
+    }
+    root.llm.registerAdapter(['cordis-dispose-test'], new NoopAdapter())
+    await mountAgentLoopTestHarness(root)
+
+    let rt
+    const fork = root.plugin({
+      name: `ds-bot-dispose-${mode}`,
+      inject: ['tools', 'systemPrompt', 'llm'],
+      apply(pluginCtx) {
+        const base = fakeContext()
+        const wired = Object.create(pluginCtx, {
+          get: { value: name => pluginCtx.get(name) ?? base.get(name) },
+          connection: { value: base.connection },
+          workspaceRegistry: {
+            value: {
+              get: id => (id === 'w1' ? { id: 'w1', path: '/team' } : undefined),
+              list: () => [{ id: 'w1', path: '/team' }],
+              resolveByPath: async () => undefined,
+              create: async path => ({ id: 'w1', path }),
+              archiveSession: async () => {},
+            },
+          },
+          sessionController: {
+            value: {
+              create: async () => ({ sessionId: 'extra' }),
+              resolveAgent: async () => ({ agent: undefined }),
+              selectModel: async () => {},
+              page: async () => ({ records: [], hasMore: false }),
+            },
+          },
+          sessionTitle: { value: { rename: async () => {} } },
+          sessions: { value: { flush: async () => {} } },
+        })
+        rt = createRuntime(wired, { home })
+      },
+    })
+    await fork.await()
+    await rt.load()
+
+    const agent = await root.agentLoop.create(SessionId('b0'), { provider: 'cordis-dispose-test', model: 'test' })
+    rt.hideBotUnusedTools(agent)
+
+    let shellRefreshCalls = 0
+    let notifyCalls = 0
+    rt.refreshShellShadows = () => { shellRefreshCalls += 1 }
+    rt.notifyLocalAgentToolsChanged = () => { notifyCalls += 1 }
+
+    // Synchronously register a global tool (queues microtask) and IMMEDIATELY start Cordis disposal
+    // without awaiting — Cordis runs async disposers after Promise.resolve(), AFTER our microtask!
+    root.tools.register(makeDummyTool(`late_tool_${mode.replaceAll('-', '_')}`))
+    const disposing = mode === 'fork-dispose' ? fork.dispose() : root.fiber.dispose()
+
+    // Flush the microtask queue BEFORE disposal completes, then await disposal.
+    await Promise.resolve()
+    await disposing
+
+    assert.equal(shellRefreshCalls, 0, `[${mode}] queued reapply microtask must not run after Cordis disposal starts`)
+    assert.equal(notifyCalls, 0, `[${mode}] queued reapply microtask must not notify after Cordis disposal starts`)
+  }
+})
