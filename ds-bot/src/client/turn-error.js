@@ -5,6 +5,9 @@ import { ModelKeyCard, manageModels } from './model-menu.js'
 import { extractProviderReason, isAuthLikeFailure, knownFailure, shouldShowProviderReason } from './diagnostics.js'
 import { hostText, t } from './i18n.js'
 import { useRosterPick } from './memo.js'
+import { isConsecutiveRecoverableCode } from '../shared/failure-recovery.js'
+
+export { isConsecutiveRecoverableCode }
 
 // -------------------------------------------------------------------------
 // A failed turn in a Bot's chat: what went wrong and what the user can do about it,
@@ -273,10 +276,11 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     setJoining({ from: bot.model })
     actions.signIn()
   }
-  const startNewPart = () => {
+  const startNewPart = (options) => {
     setSwitching('busy')
     setError('')
-    void Promise.resolve(actions.newPart(bot.id, sessionId))
+    const request = options === undefined ? actions.newPart(bot.id, sessionId) : actions.newPart(bot.id, sessionId, options)
+    void Promise.resolve(request)
       .then(() => setSwitching('sent'), (failure) => { setSwitching('idle'); setError(hostText(failure?.message ?? String(failure))) })
   }
   const runs = {
@@ -290,6 +294,11 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     'model-settings': manageModels(actions),
   }
   const fixes = fixesFor(data.code, { canSignIn, official, topUp: topUp !== undefined, onAccount: provider === ACCOUNT }).filter(fix => fix === 'top-up' || runs[fix] !== undefined)
+  const repeatedCount = Number.isInteger(data.consecutive) ? data.consecutive : 1
+  const repeatedCleanPart = !fixes.includes('new-part')
+    && repeatedCount >= 2
+    && isConsecutiveRecoverableCode(data.code, status)
+    && typeof actions.newPart === 'function'
   // A turn another Bot asked for answers that Bot, which was already told it failed.
   // Retry would answer the user's last message instead, so it is not offered.
   const asked = isHiddenTurn(roster, sessionId, data.turn)
@@ -308,21 +317,31 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
       return h('a', { key: fix, className: `${className} bt-fail-link`, href: data.code === 'ACCOUNT_QUOTA' ? topUp : TOP_UP_URL, target: '_blank', rel: 'noopener noreferrer' }, FIX_LABELS[fix]())
     }
     if (fix === 'new-part') {
-      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: startNewPart }, switching === 'idle' ? FIX_LABELS[fix](data.code) : t('Starting a new part…'))
+      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: () => startNewPart() }, switching === 'idle' ? FIX_LABELS[fix](data.code) : t('Starting a new part…'))
     }
     const toggles = keyHere && (fix === 'key' || fix === 'rekey')
     return h('button', { key: fix, type: 'button', className, 'aria-expanded': toggles ? keying : undefined, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn))
   }
   const paused = PAUSED_CODES.has(data.code)
   const retryButton = primary => h('button', { key: 'retry', type: 'button', className: primary ? 'bt-send bt-fail-go' : 'bt-soft bt-soft-sm', disabled: retry !== 'idle', onClick: resume }, retry === 'idle' ? (paused ? t('Continue') : t('Retry')) : (paused ? t('Continuing…') : t('Retrying…')))
+  const cleanPartButton = repeatedCleanPart
+    ? h('button', {
+        key: 'new-part',
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        disabled: switching !== 'idle',
+        onClick: () => startNewPart({ clean: true }),
+      }, switching === 'idle' ? t('Start a clean part') : t('Starting a new part…'))
+    : null
   const row = retryFirst
-    ? [retryButton(true), ...fixes.map(fix => button(fix, false))]
-    : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null]
+    ? [retryButton(true), ...fixes.map(fix => button(fix, false)), cleanPartButton]
+    : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null, cleanPartButton]
   // With nothing to do here the card reads as one a later turn moved past.
   if (!row.some(Boolean)) return settled()
   return h('div', { className: 'bt-fail', role: 'status' },
     h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
     reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
+    repeatedCleanPart ? h('div', { className: 'bt-fail-hint' }, t('Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.', { count: repeatedCount })) : null,
     h('div', { className: 'bt-fail-actions' }, row),
     keying && keyHere ? h(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
     error ? h('div', { className: 'bt-fail-error', role: 'alert' }, error) : null,
@@ -338,6 +357,7 @@ export const TURN_ERROR_CSS = `
 .bt-fail-text{min-width:0;overflow-wrap:anywhere}
 .bt-fail-reason{margin-left:15px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
 .bt-fail[data-settled] .bt-fail-reason{background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
+.bt-fail-hint{margin-left:15px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-fail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:15px}
 .bt-fail-actions .bt-fail-go{height:28px;padding:0 12px;font:inherit;font-size:12px}
 .bt-fail-link{display:inline-flex;align-items:center;box-sizing:border-box;text-decoration:none}

@@ -1767,6 +1767,8 @@ export const FR = {
   "Start a new part": "Passer à une nouvelle partie",
   "The model service blocked this input.": "Le service du modèle a bloqué cette entrée.",
   "Start a clean part": "Démarrer une partie vierge",
+  "Start a clean conversation part; earlier messages stay searchable": "Démarre une nouvelle partie vierge ; les messages précédents restent recherchables",
+  "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "Échec {count} fois de suite. Démarrer une partie vierge peut débloquer un contexte figé ou un blocage en amont.",
   "Starting a new part…": "Passage à une nouvelle partie…",
   "The model service refused the request": "Le service de modèles a refusé la requête",
   "The model service blocked this input": "Le service de modèles a bloqué cette entrée",

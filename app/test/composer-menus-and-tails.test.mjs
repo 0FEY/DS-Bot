@@ -301,6 +301,9 @@ test('activeComposerTrigger and applyTriggerText parse @ mentions and leading / 
   const midCmd = activeComposerTrigger('/shor', 3)
   assert.deepEqual(plain(midCmd), { kind: 'command', start: 0, end: 5, query: 'sh' })
 
+  const midZhCmd = activeComposerTrigger('/换段', 2)
+  assert.deepEqual(plain(midZhCmd), { kind: 'command', start: 0, end: 3, query: '换' })
+
   // Caret immediately before punctuation preserves the punctuation and following words.
   const beforeComma = activeComposerTrigger('Ask @Wr, please', 7)
   assert.deepEqual(plain(beforeComma), { kind: 'mention', start: 4, end: 7, query: 'Wr' })
@@ -327,6 +330,7 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
     composeGoal: id => ran.push(['goal', id]),
     showDetails: id => ran.push(['details', id]),
     openShortcuts: () => ran.push(['shortcuts']),
+    newPart: async (botId, sid, options) => { ran.push(['newPart', botId, sid, options]); return { sessionId: 'b1-next' } },
   }
 
   // DM mentions exclude self.
@@ -366,11 +370,19 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   assert.match(refs[0].insertText, /^@\[Chat with Writer\]\(dsh-session:/)
   assert.match(refs[1].insertText, /^@\[External Chat\]\(dsh-session:/)
 
-  // Slash commands include /goal in group (with admin) and exclude /goal in DM,
-  // and every command carries a 1-line subtitle so rows keep uniform height.
+  // Slash commands include /new-part in DM current part and exclude /new-part in group;
+  // /goal is included in group (with admin) and excluded in DM, and every command carries a 1-line subtitle.
   const dmCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'b1', actions })
-  assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/details', '/shortcuts'])
+  assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/new-part', '/details', '/shortcuts'])
   assert.equal(dmCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
+  const byEnglish = buildComposerMenuItems({ mode: 'command', query: 'new-p', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byEnglish.map(c => c.code)), ['/new-part'])
+  const byChineseAlias = buildComposerMenuItems({ mode: 'command', query: '换段', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byChineseAlias.map(c => c.code)), ['/new-part'])
+  const byChinesePhrase = buildComposerMenuItems({ mode: 'command', query: '新的一段', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byChinesePhrase.map(c => c.code)), ['/new-part'])
+  await dmCmds.find(c => c.code === '/new-part').run()
+
   const roomCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'r1', actions })
   assert.deepEqual(plain(roomCmds.map(c => c.code)), ['/scheduled-task', '/goal', '/details', '/shortcuts'])
   assert.equal(roomCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
@@ -387,7 +399,12 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   roomCmds.find(c => c.code === '/goal').run()
   roomCmds.find(c => c.code === '/scheduled-task').run()
   roomCmds.find(c => c.code === '/shortcuts').run()
-  assert.deepEqual(plain(ran), [['goal', 'r1'], ['settings', 'schedules', 'room:r1'], ['shortcuts']])
+  assert.deepEqual(plain(ran), [
+    ['newPart', 'b1', 'b1', { manual: true, clean: true }],
+    ['goal', 'r1'],
+    ['settings', 'schedules', 'room:r1'],
+    ['shortcuts'],
+  ])
 })
 
 test('ApprovalDock shows only foreground DM approvals and dispatches allow/reject with error handling', async () => {

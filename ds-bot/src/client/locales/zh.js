@@ -1862,6 +1862,8 @@ export const ZH = {
   'Start a new part': '换到新的一段',
   'The model service blocked this input.': '模型服务拦截了这次输入。',
   'Start a clean part': '换到全新的一段',
+  'Start a clean conversation part; earlier messages stay searchable': '开启全新的一段对话，旧消息仍可翻查与搜索',
+  'Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.': '已连续失败 {count} 次。换到全新的一段可清除卡住的上下文或上游拦截。',
   'Starting a new part…': '正在换到新的一段…',
   'The model service refused the request': '模型服务拒绝了请求',
   'The model service blocked this input': '模型服务拦截了这次输入',

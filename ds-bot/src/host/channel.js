@@ -1071,12 +1071,15 @@ export function install(rt) {
           await rt.resumeBot(bot)
           return ok(true)
         }
-        // Recovery after an unrecoverable overflow or recognized input-content block.
+        // Start a fresh part: recovery after overflow/block/repeated failures, or manual `/new-part`.
         case 'new-part': {
           await rt.load()
           const botId = String(body.botId ?? '')
           const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : undefined
-          return ok(await rt.recoverNewPart(botId, sessionId))
+          return ok(await rt.recoverNewPart(botId, sessionId, {
+            manual: body?.manual === true,
+            clean: body?.clean === true,
+          }))
         }
         // Recovery when a Bot's foreground Session is gone from the Session library (#1929).
         case 'recover-session': {

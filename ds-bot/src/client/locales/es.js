@@ -1795,6 +1795,8 @@ export const ES = {
   'Start a new part': 'Iniciar una nueva parte',
   'The model service blocked this input.': 'El servicio del modelo bloqueó esta entrada.',
   'Start a clean part': 'Iniciar una parte desde cero',
+  'Start a clean conversation part; earlier messages stay searchable': 'Inicia una parte nueva desde cero; los mensajes anteriores siguen siendo buscables',
+  'Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.': 'Falló {count} veces seguidas. Iniciar una parte desde cero puede despejar contexto atascado o bloqueos del servicio.',
   'Starting a new part…': 'Iniciando una nueva parte…',
   'The model service refused the request': 'El servicio de modelos rechazó la solicitud',
   'The model service blocked this input': 'El servicio de modelos bloqueó esta entrada',
