@@ -2747,6 +2747,7 @@ export function install(rt) {
   // waits, and engineWakes wakes them for the next try.
   const engineRetry = new Map()
   const engineWakes = new Map()
+  const chatModelWakes = new Map()
 
   const placeOf = (sessionId) => {
     const botId = rt.chatOwners.get(sessionId)
@@ -3667,10 +3668,11 @@ export function install(rt) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
-    if (idle && (!hard || manualClean)) {
+    if (chatModel || (idle && (!hard || manualClean))) {
       const liveSignals = activeWorkSignals(agent)
       if (liveSignals.hasLiveActivity) {
         ctx.logger.info('ds-bot: deferring idle part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
+        if (chatModel) retryChatModel(agent)
         return false
       }
     }
@@ -3717,7 +3719,7 @@ export function install(rt) {
           return
         }
         if (folder) folderRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
-        if (job.engine) engineRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
+        if (job.engine && !job.activityDeferred) engineRetry.set(agent.id, Date.now() + FOLDER_RETRY_MS)
         if (!job.noteFailed) partBase.set(agent.id, sizeOf(agent.session) ?? 0)
         const orphanPending = await retireOrphanFresh(agent.id, state.switching[agent.id])
         const clearSwitching = () => {
@@ -3983,6 +3985,8 @@ export function install(rt) {
   ctx.effect(() => () => {
     for (const timer of engineWakes.values()) clearTimeout(timer)
     engineWakes.clear()
+    for (const timer of chatModelWakes.values()) clearTimeout(timer)
+    chatModelWakes.clear()
   }, 'ds-bot: wake parts that wait for their run mode')
 
   // The card's call stays in the old part: the fresh part raises it in the
@@ -4003,6 +4007,11 @@ export function install(rt) {
 
   async function moveOn(agent, job, signal) {
     job.started = true
+    if (job.chatModel && activeWorkSignals(agent).hasLiveActivity) {
+      job.activityDeferred = true
+      retryChatModel(agent)
+      return
+    }
     const bot = job.botId === undefined ? undefined : rt.botOf(job.botId)
     const room = rt.roomOf(job.roomId)
     if (bot === undefined ? room === undefined
@@ -4708,7 +4717,7 @@ export function install(rt) {
     adoptCompaction(agent)
     const job = switches.get(agent.id)
     if (job !== undefined) return joinSwitch(agent, job, payload)
-    if (!readOnly() && nextChatTurn) {
+    if (!readOnly() && nextChatTurn && !activeWorkSignals(agent).hasLiveActivity) {
       if (Date.now() < (engineRetry.get(agent.id) ?? 0)) return holdStep(agent, payload)
       return switchBeforeStep(agent, payload, { engine: true, chatModel: true })
     }
@@ -4870,7 +4879,8 @@ export function install(rt) {
       }
       return takeOverStep(agent, payload)
     }
-    startSwitch(agent, { resume: midTurn, carry, carriedIds, info: midTurn ? entry.info : undefined, joined: midTurn ? [...(entry.joined ?? [])] : undefined, ...options })
+    const started = startSwitch(agent, { resume: midTurn, carry, carriedIds, info: midTurn ? entry.info : undefined, joined: midTurn ? [...(entry.joined ?? [])] : undefined, ...options })
+    if (!started && options.chatModel && carry.length > 0) restore(agent, carry)
     return takeOverStep(agent, payload)
   }
 
@@ -5005,6 +5015,17 @@ export function install(rt) {
     } catch (error) {
       rt.warn('ds-bot: %s could not move on to the picked model: %s', bot.name, error)
     }
+  }
+  function retryChatModel(agent) {
+    if (chatModelWakes.has(agent.id)) return
+    const timer = setTimeout(() => {
+      chatModelWakes.delete(agent.id)
+      if (rt.pendingChatModel?.(agent.id) !== undefined && Date.now() >= (engineRetry.get(agent.id) ?? 0)) {
+        startSwitch(agent, { idle: true, engine: true, chatModel: true })
+      }
+    }, 1_000)
+    timer.unref?.()
+    chatModelWakes.set(agent.id, timer)
   }
   rt.followChatModel = followChatModel
 
@@ -6328,6 +6349,8 @@ export function install(rt) {
     tails.delete(sessionId)
     clearTimeout(engineWakes.get(sessionId))
     engineWakes.delete(sessionId)
+    clearTimeout(chatModelWakes.get(sessionId))
+    chatModelWakes.delete(sessionId)
     return rt.closeLocalAgentSession?.(sessionId, 'session unloaded')
   }
   const forgetSessionPartsPermanently = (sessionId, { keepLocalAgentBinding = false } = {}) => {
@@ -6362,6 +6385,8 @@ export function install(rt) {
     engineRetry.delete(sessionId)
     clearTimeout(engineWakes.get(sessionId))
     engineWakes.delete(sessionId)
+    clearTimeout(chatModelWakes.get(sessionId))
+    chatModelWakes.delete(sessionId)
     autoSwitchChains.delete(sessionId)
     return cliClose
   }

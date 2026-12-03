@@ -453,6 +453,28 @@ test('a composer engine choice saves now but hands off only after the running tu
   assert.equal((await env.call('chat-model-choices', { sessionId: fresh })).value.pendingRef, null)
 })
 
+test('an idle composer rollover waits for work owned by the current part', async (t) => {
+  const env = await start(t)
+  const agent = env.agentOf('b')
+  const oldRoute = { provider: 'ds', model: 'flash' }
+  env.lastRoute.set('b', oldRoute)
+  let working = true
+  env.rt.runningJobs = id => id === 'b' && working ? [{}] : []
+
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: 'ds/pro' })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  await settle()
+  assert.equal(env.created.length, 0)
+  assert.equal(await env.preStep('b', [], 1, oldRoute, 1), 'next')
+  assert.equal(env.created.length, 0)
+  assert.equal(env.archived.length, 0)
+
+  working = false
+  env.ctx.emit('agent/status', { agent, status: 'idle' })
+  await until(() => env.archived.some(([id]) => id === 'b'), 'a rollover after work finishes')
+  assert.ok(env.selected.some(([id, ref]) => id === env.state().bots.b.sessionId && ref === 'ds/pro'))
+})
+
 test('a running local turn keeps its approval tool after a composer switch', async (t) => {
   const saved = team()
   Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })
