@@ -134,6 +134,8 @@ export function adaptRoomItem(item) {
         color: item.color,
         text: item.text,
         code: item.code,
+        ...(item.status !== undefined ? { status: item.status } : {}),
+        ...(item.requestId ? { requestId: item.requestId } : {}),
         time: item.time,
       },
     }

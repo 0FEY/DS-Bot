@@ -67,9 +67,136 @@ test('only an explicit provider inspection code identifies a rejected request', 
   assert.equal(codeOf('400 Bad Request'), 'INVALID_REQUEST')
   assert.equal(codeOf('400 {"error":{"code":"invalid_request_error","message":"Unknown value data_inspection_failed"}}'), 'INVALID_REQUEST')
   assert.equal(codeOf('400 {"error":{"code":"invalid_request_error","message":"\\"code\\":\\"data_inspection_failed\\""}}'), 'INVALID_REQUEST')
-  assert.equal(codeOf('413 {"code":"data_inspection_failed"}', 413), 'INVALID_REQUEST')
+  assert.equal(codeOf('422 {"code":"data_inspection_failed"}', 422), 'INVALID_REQUEST')
+  assert.equal(codeOf('413 {"code":"data_inspection_failed"}', 413), 'REQUEST_TOO_LARGE')
   assert.equal(codeOf('400 {"code":"data_inspection_failed"}', 400, 'CONTENT_REFUSED'), 'CONTENT_REFUSED')
   assert.equal(codeOf('403 content_policy_violation', 403, 'AUTH'), 'CONTENT_POLICY')
+})
+
+test('turnFailure classifies common 400/413/404 provider errors into specific codes and extracts HTTP status', () => {
+  const toolHistory = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '400 messages.11.1: `tool_use` ids were found without `tool_result` blocks immediately after: call_50fb',
+  })
+  assert.equal(toolHistory.code, 'TOOL_HISTORY_INVALID')
+  assert.equal(toolHistory.status, 400)
+
+  const anthropicOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210432 tokens > 200000 maximum"}}',
+  })
+  assert.equal(anthropicOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(anthropicOverflow.status, 400)
+
+  const geminiOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '400 The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).',
+  })
+  assert.equal(geminiOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(geminiOverflow.status, 400)
+
+  const tooLarge = turnFailure({
+    code: 'INVALID_REQUEST',
+    message: '413 Payload Too Large: request body size exceeds limit',
+  })
+  assert.equal(tooLarge.code, 'REQUEST_TOO_LARGE')
+  assert.equal(tooLarge.status, 413)
+
+  const unsupportedImage = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '{"error":{"message":"This model does not support image inputs."}}',
+  })
+  assert.equal(unsupportedImage.code, 'UNSUPPORTED_CONTENT')
+  assert.equal(unsupportedImage.status, 400)
+
+  const missingModel = turnFailure({
+    code: 'HTTP_404',
+    message: '{"error":{"code":"model_not_found","message":"The model `gpt-nope` does not exist"}}',
+  })
+  assert.equal(missingModel.code, 'UNKNOWN_MODEL')
+  assert.equal(missingModel.status, 404)
+
+  const rateLimitTokens = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'Rate limit exceeded: 10000 tokens per minute',
+  })
+  assert.equal(rateLimitTokens.code, 'INVALID_REQUEST')
+
+  // Output-limit config errors mentioning maximum context length must stay INVALID_REQUEST, not CONTEXT_WINDOW_EXCEEDED.
+  const maxTokensErr = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '400 max_tokens is too large: maximum context length is 128000 tokens',
+  })
+  assert.equal(maxTokensErr.code, 'INVALID_REQUEST')
+  const maxCompletionErr = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '400 max_completion_tokens exceeds maximum context length',
+  })
+  assert.equal(maxCompletionErr.code, 'INVALID_REQUEST')
+  // Real OpenAI overflow mentioning completion tokens in the breakdown and combined input+max_tokens still classify as CONTEXT_WINDOW_EXCEEDED.
+  const realOpenAiOverflow = turnFailure({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens (125000 in the messages, 5000 in the completion).",
+  })
+  assert.equal(realOpenAiOverflow.code, 'CONTEXT_WINDOW_EXCEEDED')
+  for (const wording of [
+    'input length and max_tokens exceed context limit: 200000',
+    'max_tokens and input length exceed context limit: 200000',
+    'input length plus max_tokens exceed context limit: 200000',
+    'input length, combined with max_tokens, exceeds the context limit: 200000',
+  ]) {
+    const combinedOverflow = turnFailure({
+      code: 'INVALID_REQUEST',
+      status: 400,
+      message: wording,
+    })
+    assert.equal(combinedOverflow.code, 'CONTEXT_WINDOW_EXCEEDED', wording)
+  }
+
+  // Auth-shaped HTTP_401 / HTTP_403 / UNKNOWN+401 (including embedded status text) normalize to AUTH and blank provider text (except 403 content policy).
+  const http401 = turnFailure({ code: 'HTTP_401', message: '401 invalid key sk-secret-abc' })
+  assert.equal(http401.code, 'AUTH')
+  assert.equal(http401.status, 401)
+  assert.equal(http401.message, '')
+
+  const unknown403 = turnFailure({ code: 'UNKNOWN', status: 403, message: 'Forbidden for key sk-secret-xyz' })
+  assert.equal(unknown403.code, 'AUTH')
+  assert.equal(unknown403.message, '')
+
+  const embedded401 = turnFailure({ code: 'UNKNOWN', message: 'Request failed with status code 401: invalid key custom-secret-token' })
+  assert.equal(embedded401.code, 'AUTH')
+  assert.equal(embedded401.status, 401)
+  assert.equal(embedded401.message, '')
+
+  const embedded403 = turnFailure({ code: 'UNKNOWN', message: 'Error code: 403 - forbidden custom-secret-token' })
+  assert.equal(embedded403.code, 'AUTH')
+  assert.equal(embedded403.status, 403)
+  assert.equal(embedded403.message, '')
+
+  const http401Prefix = turnFailure({ code: 'UNKNOWN', message: 'HTTP 401 Unauthorized: bad token custom-secret-token' })
+  assert.equal(http401Prefix.code, 'AUTH')
+  assert.equal(http401Prefix.status, 401)
+  assert.equal(http401Prefix.message, '')
+
+  const http403Policy = turnFailure({ code: 'HTTP_403', message: '403 content_policy_violation: blocked' })
+  assert.equal(http403Policy.code, 'CONTENT_POLICY')
+  assert.match(http403Policy.message, /content_policy_violation/)
+
+  const http402 = turnFailure({ code: 'HTTP_402', message: 'Payment required' })
+  assert.equal(http402.code, 'QUOTA')
+  assert.equal(http402.status, 402)
+
+  // Raw HTTP_400 and BAD_REQUEST (prefixed or bare JSON) normalize structured content blocks to INPUT_CONTENT_BLOCKED and generic 400 to INVALID_REQUEST.
+  assert.equal(turnFailure({ code: 'HTTP_400', message: '400 ordinary invalid request' }).code, 'INVALID_REQUEST')
+  assert.equal(turnFailure({ code: 'HTTP_400', message: '400 {"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(turnFailure({ code: 'BAD_REQUEST', message: '400 {"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(turnFailure({ code: 'BAD_REQUEST', message: '{"error":{"code":"content_policy_violation"}}' }).code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(turnFailure({ code: 'BAD_REQUEST', message: '500 {"error":{"code":"content_policy_violation"}}' }).code, 'INVALID_REQUEST')
 })
 
 test('inputContentBlocked recognizes explicit 400 structured moderation codes including embedded JSON without over-matching plain messages', () => {

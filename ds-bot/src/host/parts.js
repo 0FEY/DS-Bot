@@ -20,7 +20,7 @@ import { LlmError, createAssistantMessage, createSystemMessage, createUserMessag
 import { openTurnAt } from './btw.js'
 import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
-import { INPUT_CONTENT_BLOCKED, isContentModerationFailure, normalizeFailureCode } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, isContentModerationFailure, isContextOverflowMessage, isOutputConfigLimitMessage, isRequestTooLargeMessage, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { DEFAULT_BYTES_PER_TOKEN, computeHandoffBudget, countMessageAttachments, fitHandoffHistory, measureMessagesBytes, utf8Bytes } from './handoff-budget.js'
 import { FORWARDED_UNKNOWN_SOURCE_KIND, isContextOnlyMessage, isContextOnlySource, isSilentBotSource } from './context-messages.js'
 import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolArg } from './context-pack.js'
@@ -1217,13 +1217,13 @@ export function install(rt) {
       const code = current?.code ?? current?.failure?.code
       const status = current?.status ?? current?.failure?.status
       const message = String(current?.message ?? current?.failure?.message ?? current ?? '')
-      if (code === OVERFLOW || status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message)) return true
+      if (!isOutputConfigLimitMessage(message) && (code === OVERFLOW || code === REQUEST_TOO_LARGE || status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message) || isContextOverflowMessage(message) || isRequestTooLargeMessage(current, message))) return true
       current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
     }
     return false
   }
 
-  const PREFIX_SHAPE_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'INVALID_REPLAY_STATE'])
+  const PREFIX_SHAPE_CODES = new Set(['INVALID_REQUEST', 'BAD_REQUEST', 'INVALID_REPLAY_STATE', TOOL_HISTORY_INVALID])
   const AMBIGUOUS_400_CODES = new Set(['', 'UNKNOWN', 'PI_AI_ERROR'])
   const isPrefixShapeError = (error) => {
     if (isContentModerationFailure(error)) return false
@@ -4827,9 +4827,12 @@ export function install(rt) {
   // below the line, so the same refusal then keeps its real error there.
   async function overflowed(agent, failure) {
     if (isContentModerationFailure(failure)) return false
-    if (failure?.code === OVERFLOW) return true
-    if (failure?.code !== 'INVALID_REQUEST') return false
-    const message = String(failure.message ?? '')
+    const message = String(failure?.message ?? '')
+    if (isOutputConfigLimitMessage(message)) return false
+    if (failure?.code === OVERFLOW || failure?.code === REQUEST_TOO_LARGE) return true
+    const normalized = failure === undefined || failure === null ? undefined : normalizeFailureCode(failure)
+    if (normalized === OVERFLOW || normalized === REQUEST_TOO_LARGE) return true
+    if (failure?.code !== 'INVALID_REQUEST' || normalized !== 'INVALID_REQUEST') return false
     if (failure.status === 413 || TOO_LARGE.test(message) || isContextWindowExceededError(message)) return true
     if (localPart(agent.session)) return false
     const lines = await contextLines(agent.session).catch(() => undefined)
@@ -4893,7 +4896,9 @@ export function install(rt) {
       if (started !== false) entry.switched = true
       return undefined
     }
-    if (code !== OVERFLOW && code !== 'INVALID_REQUEST') return next()
+    const normalizedCode = payload.failure === undefined || payload.failure === null ? code : normalizeFailureCode(payload.failure)
+    if (code !== OVERFLOW && code !== REQUEST_TOO_LARGE && code !== 'INVALID_REQUEST'
+      && normalizedCode !== OVERFLOW && normalizedCode !== REQUEST_TOO_LARGE) return next()
     await rt.load()
     const { agent } = payload
     if (!rt.isBotSession(agent.id) || switches.has(agent.id) || readOnly() || !await overflowed(agent, payload.failure)) return next()
@@ -5154,7 +5159,7 @@ export function install(rt) {
     // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
     const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
     const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
-    if ((failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === INPUT_CONTENT_BLOCKED)) || isOrphanToolUseError(failError)) return
+    if ((failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === REQUEST_TOO_LARGE || failCode === TOOL_HISTORY_INVALID || failCode === INPUT_CONTENT_BLOCKED)) || isOrphanToolUseError(failError)) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
     const nextTurn = agent.inbox?.nextTurn ?? []
@@ -6176,11 +6181,16 @@ export function install(rt) {
     const reason = end?.data?.reason
     const lastFailure = reason?.kind === 'error' ? reason.error : undefined
     const recorded = bot.failures?.[targetId]
-    const contentBlocked = normalizeFailureCode(lastFailure) === INPUT_CONTENT_BLOCKED
+    const normalizedLast = lastFailure === undefined ? undefined : normalizeFailureCode(lastFailure)
+    const canUseRecorded = end === undefined || reason?.kind === 'error'
+    const contentBlocked = normalizedLast === INPUT_CONTENT_BLOCKED
       || (end === undefined && recorded?.code === INPUT_CONTENT_BLOCKED)
-    const overflow = !contentBlocked && (recorded?.code === OVERFLOW || await overflowed(agent, lastFailure))
+    const overflow = !contentBlocked
+      && ((canUseRecorded && (recorded?.code === OVERFLOW || recorded?.code === REQUEST_TOO_LARGE)) || await overflowed(agent, lastFailure))
     const toolHistoryBroken = !contentBlocked && !overflow && (
-      isOrphanToolUseError(lastFailure)
+      normalizedLast === TOOL_HISTORY_INVALID
+      || (canUseRecorded && recorded?.code === TOOL_HISTORY_INVALID)
+      || isOrphanToolUseError(lastFailure)
       || isOrphanToolUseError(recorded)
       || (!localPart(agent.session) && typeof agent.session?.deriveMessages === 'function' && findMalformedToolHistory(agent.session.deriveMessages()) !== undefined)
     )

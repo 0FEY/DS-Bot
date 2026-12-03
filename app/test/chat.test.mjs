@@ -402,6 +402,7 @@ test('group chat adapts room-chat bot/event items to post/relay and preserves ea
   let latestItems = [
     { id: '3', kind: 'bot', botId: 'b1', name: 'Alpha', color: 'blue', text: 'First', time: 300 },
     { id: '4', kind: 'event', event: 'done', botId: 'b1', name: 'Alpha', color: 'blue', time: 400 },
+    { id: '5', kind: 'event', event: 'failed', botId: 'b2', name: 'Beta', color: 'green', code: 'INVALID_REQUEST', status: 400, requestId: 'req-400', text: '400 {"error":{"message":"Unknown parameter"}}', time: 500 },
   ]
   const earlierItems = [
     { id: '1', kind: 'user', text: 'Older prompt', time: 100 },
@@ -415,29 +416,32 @@ test('group chat adapts room-chat bot/event items to post/relay and preserves ea
   try {
     await tick()
     let { tree, main } = room.rowsOf()
-    assert.deepEqual(plain(main.map(i => [i.id, i.kind])), [['3', 'post'], ['4', 'relay']])
+    assert.deepEqual(plain(main.map(i => [i.id, i.kind])), [['3', 'post'], ['4', 'relay'], ['5', 'relay']])
     assert.equal(main[0].botId, 'b1')
     assert.equal(main[1].reply.kind, 'done')
+    assert.equal(main[2].reply.kind, 'failed')
+    assert.equal(main[2].reply.status, 400)
+    assert.equal(main[2].reply.requestId, 'req-400')
 
-    // User loads earlier page: items become [1, 2, 3, 4] and cursor becomes null.
+    // User loads earlier page: items become [1, 2, 3, 4, 5] and cursor becomes null.
     const loadEarlierBtn = all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft')[0]
     assert.ok(loadEarlierBtn, 'Load earlier button should show while cursor is present')
     loadEarlierBtn.props.onClick()
     await tick()
     ;({ tree, main } = room.rowsOf())
-    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4'])
+    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5'])
     assert.equal(all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft').length, 0, 'cursor is null after loading all history')
 
     // A room SSE event arrives with a new reply on the newest page -> earlier items [1, 2]
     // and cursor (null) MUST be preserved, not overwritten.
     latestItems = [
       ...latestItems,
-      { id: '5', kind: 'bot', botId: 'b2', name: 'Beta', color: 'green', text: 'New reply', time: 500 },
+      { id: '6', kind: 'bot', botId: 'b2', name: 'Beta', color: 'green', text: 'New reply', time: 600 },
     ]
     room.emit('room', { roomId: 'r1' })
     await tick()
     ;({ tree, main } = room.rowsOf())
-    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5'])
+    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5', '6'])
     assert.equal(all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft').length, 0, 'SSE refresh must not rewind cursor')
   } finally {
     room.unmount()
