@@ -43,6 +43,7 @@ const LazyWorkspacePaneBody = createRetryableLazy(
   createChunkLoader(() => import('./right-panel.js'), /\/right-panel(?:-[^/?#]+)?\.js(?:$|[?#])/i),
   mod => mod.WorkspacePaneBody,
 )
+const preloadWorkspacePaneBody = () => LazyWorkspacePaneBody.preload?.()
 
 const NARROW_MEDIA_QUERY = '(max-width: 768px)'
 
@@ -930,6 +931,7 @@ export function App({ initialTeam } = {}) {
     active: rightPanel?.tab ?? null,
     menuItems: workspacePluginMenuItems,
     browserId: inClassicMode && browserEnabled && typeof actions.browserShow === 'function' ? CLASSIC_BROWSER_OWNER : null,
+    preload: preloadWorkspacePaneBody,
     onSelect: tabId => actions.setRightPanelTab(tabId),
     onCloseTab: tabId => actions.closeWorkspaceTab(tabId),
     onCloseOtherTabs: tabId => actions.closeOtherWorkspaceTabs(tabId),
