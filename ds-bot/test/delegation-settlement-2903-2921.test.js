@@ -3035,6 +3035,8 @@ describe('PR #2951 concurrency review regressions', () => {
     assert.equal(retryMsg.source.retried, true)
     assert.equal(retryMsg.source.role, 'ask_back', 'ask_back retry must keep role: ask_back so stopping it runs abortRoomClarification')
     assert.equal(retryMsg.source.askWork, 'w-parent-asking', 'ask_back retry must preserve askWork')
+    assert.equal(retryMsg.source.exchangeId, 'ex-group-clarify-1', 'ask_back retry must keep exchangeId for routing')
+    assert.notEqual(retryMsg.source.idempotencyKey, 'ex-group-clarify-1', 'ask_back retry must carry a fresh idempotencyKey so DSH does not deduplicate it')
     assert.equal(retryMsg.source.coordWorkId, work.workId)
     assert.equal(retryMsg.source.coordClaimToken, undefined)
     assert.equal(host.rt.coordDb.getWork(work.workId).status, 'queued')

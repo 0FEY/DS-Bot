@@ -2410,11 +2410,15 @@ export function install(rt) {
         // only guard weakly-inferred works.
         const verified = typeof event.verifiedWorkId === 'string' && event.verifiedWorkId === infoWorkId
         const rejectedLiveClaim = initialActive !== undefined && dbWork !== undefined && initialActive.workId === dbWork.workId
-        const hasClaimEvidenceOnInfo = (typeof event.info?.coordClaimToken === 'string' && event.info.coordClaimToken !== '')
-          || (typeof event.info?.coordDeliveryKey === 'string' && event.info.coordDeliveryKey !== '')
+        // A delayed auto-retry (`retried: true`) must never force-settle a work whose claim
+        // was cleared (e.g. paused and resumed to `queued` with NULL token/key). Non-retried
+        // original turns still retain restart-hydration fallback when a sweep requeued them.
+        const requiresLiveRunningClaim = event.info?.retried === true
+          && ((typeof event.info?.coordClaimToken === 'string' && event.info.coordClaimToken !== '')
+            || (typeof event.info?.coordDeliveryKey === 'string' && event.info.coordDeliveryKey !== ''))
         const infoMatchesDbWork = dbWork !== undefined
           && infoMatchesClaim(event.info, { workId: dbWork.workId, claimToken: dbWork.claimToken, deliveryKey: dbWork.activeDeliveryKey })
-          && (!hasClaimEvidenceOnInfo || (
+          && (!requiresLiveRunningClaim || (
             dbWork.status === 'running'
             && (typeof event.info?.coordClaimToken !== 'string' || event.info.coordClaimToken === '' || dbWork.claimToken === event.info.coordClaimToken)
             && (typeof event.info?.coordDeliveryKey !== 'string' || event.info.coordDeliveryKey === '' || dbWork.activeDeliveryKey === event.info.coordDeliveryKey)
