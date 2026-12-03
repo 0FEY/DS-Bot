@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
@@ -22,6 +22,26 @@ import { assembleLlmStream, install as installModels } from '../src/host/models.
 import weixinPlatform from '../src/host/im/platforms/weixin.js'
 import { failureText } from '../src/client/turn-error.js'
 import { fakeContext } from './fake-ctx.js'
+
+// Matches the real DSH `@deepseek-ai/dsh-tool-executor-ptc` `tool/ptc-dispatch` event
+// contract: `{ rootCallId, parentCallId, subCallId, name, arguments, isError,
+// error?: info, content }` — `error` is the durable `{name, code}` info of the child
+// call's failure, exactly as `tool/result` carries it.
+function ptcDispatchEvent({ parentCallId, subCallId, name = 'cua', isError = false, text = isError ? 'boom' : 'ok', error, rootCallId = parentCallId } = {}) {
+  return {
+    type: 'tool/ptc-dispatch',
+    data: {
+      rootCallId,
+      parentCallId,
+      subCallId,
+      name,
+      arguments: {},
+      isError,
+      ...(error === undefined ? {} : { error }),
+      content: [{ type: 'text', text }],
+    },
+  }
+}
 
 // Matches real DSH `@deepseek-ai/dsh-tools` `tool/result` event contract:
 // `{ turn, step, message: createToolResultMessage({ callId, content, isError }), error?: info }`.
@@ -790,4 +810,167 @@ test('#3003: release and part-switch handoff discard or carry the pause note cle
   assert.equal(delivered.length, 1)
   assert.match(delivered[0].message.content[0].text, /Re-evaluate your approach before repeating the same tool calls/)
   assert.doesNotMatch(delivered[0].message.content[0].text, /gone failure/)
+})
+
+test('#3003: a run_code CODE_RUN_FAILED echoing child user refusals stays neutral; a real child error still counts', async (t) => {
+  const { rt, call, emit, runPreStep } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+
+  // Real contract (@deepseek-ai/dsh-tool-executor-ptc): a child refusal inside the
+  // script is thrown back into it, so the outer run_code tool/result then fails with
+  // code CODE_RUN_FAILED. The refusal was the user's decision, not the program's
+  // failure: the outer result must stay neutral like its child.
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE + 2; i += 1) {
+    const callId = `ptc-echo-${i}`
+    await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"echo(${i})"}` } })
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `echo-sub-${i}`, name: 'cua', arguments: { method: 'click' } } })
+    await emit(sid, ptcDispatchEvent({
+      parentCallId: callId, subCallId: `echo-sub-${i}`, isError: true,
+      error: { name: 'ComputerUseDenied', code: 'CUA_USER_DENIED' },
+      text: 'Error: The user did not allow Chief to use Notes.',
+    }))
+    await emit(sid, toolResultEvent(callId, {
+      isError: true, turn: 1, step: i,
+      error: { name: 'HarnessError', code: 'CODE_RUN_FAILED' },
+      text: 'Error: code run failed (error): The user did not allow Chief to use Notes. Do not retry or use another tool to bypass this decision.',
+    }))
+    await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+  // Two real errors after the neutral echo steps land on a fresh streak of 2, never
+  // on a streak the echoes would have built: the preStep after them must not pause.
+  for (const i of [1, 2]) {
+    await emit(sid, { type: 'tool/call', data: { callId: `echo-proof-${i}`, name: 'bash', arguments: `{"command":"proof-${i}"}` } })
+    await emit(sid, toolResultEvent(`echo-proof-${i}`, { isError: true, turn: 1, step: 100 + i }))
+    await runPreStep(sid, { turn: 1, step: 101 + i })
+  }
+
+  // A real child failure makes the outer CODE_RUN_FAILED a real error step even when
+  // the last failing child was a neutral refusal: the script genuinely broke. The
+  // completed turn end clears the proof streak so the count below starts fresh.
+  await emit(sid, turnEndEvent(1))
+  await emit(sid, { type: 'turn/start', data: { turn: 2 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    const callId = `ptc-real-${i}`
+    await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"real(${i})"}` } })
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `real-sub-a-${i}`, name: 'bash', arguments: { command: `bad-${i}` } } })
+    await emit(sid, ptcDispatchEvent({ parentCallId: callId, subCallId: `real-sub-a-${i}`, name: 'bash', isError: true, text: 'Error: child exploded' }))
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `real-sub-b-${i}`, name: 'cua', arguments: { method: 'click' } } })
+    await emit(sid, ptcDispatchEvent({
+      parentCallId: callId, subCallId: `real-sub-b-${i}`, isError: true,
+      error: { name: 'ComputerUseDenied', code: 'CUA_USER_DENIED' },
+      text: 'Error: The user did not allow Chief to use Notes.',
+    }))
+    await emit(sid, toolResultEvent(callId, {
+      isError: true, turn: 2, step: i,
+      error: { name: 'HarnessError', code: 'CODE_RUN_FAILED' },
+      text: 'Error: code run failed (error): child exploded',
+    }))
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 2, step: i + 1 })
+  }
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 2, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.match(paused.message, /8 consecutive tool-error steps/)
+  assert.match(paused.message, /"run_code"/, 'the outer run_code failure counts as an error of its own step')
+  assert.match(paused.message, /code run failed/, 'the pause note carries the program failure, not only the child refusal')
+})
+
+test('#3003: a mixed step with any real failure counts; a success mixed with an excluded refusal resets the streak', async (t) => {
+  const { rt, call, emit, runPreStep } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+  const deny = { name: 'ComputerUseDenied', code: 'CUA_USER_DENIED' }
+
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  // Build a streak of 7 pure error steps.
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE - 1; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `streak-${i}`, name: 'bash', arguments: `{"command":"streak-${i}"}` } })
+    await emit(sid, toolResultEvent(`streak-${i}`, { isError: true, turn: 1, step: i }))
+    await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+  // Step 8 holds one real error and one user refusal: still an all-error step,
+  // because the refusal is neutral and never dilutes the count either way.
+  await emit(sid, { type: 'tool/call', data: { callId: 'mixed-err', name: 'bash', arguments: '{"command":"mixed-err"}' } })
+  await emit(sid, toolResultEvent('mixed-err', { isError: true, turn: 1, step: 8 }))
+  await emit(sid, { type: 'tool/call', data: { callId: 'mixed-deny', name: 'cua', arguments: '{"method":"click","x":8}' } })
+  await emit(sid, toolResultEvent('mixed-deny', { isError: true, turn: 1, step: 8, error: deny }))
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 1, step: 9 }))
+  assert.match(paused.message, /8 consecutive tool-error steps/, 'a refusal mixed into an error step must not dilute it')
+
+  // Rebuild a streak of 7, then break it with a step holding one success and one
+  // refusal: the success makes it a real non-error step and the streak resets.
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE - 1; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `rebuild-${i}`, name: 'bash', arguments: `{"command":"rebuild-${i}"}` } })
+    await emit(sid, toolResultEvent(`rebuild-${i}`, { isError: true, turn: 2, step: i }))
+    await runPreStep(sid, { turn: 2, step: i + 1 })
+  }
+  await emit(sid, { type: 'tool/call', data: { callId: 'mixed-ok', name: 'bash', arguments: '{"command":"echo hi"}' } })
+  await emit(sid, toolResultEvent('mixed-ok', { isError: false, turn: 2, step: 8 }))
+  await emit(sid, { type: 'tool/call', data: { callId: 'mixed-ok-deny', name: 'cua', arguments: '{"method":"click","x":9}' } })
+  await emit(sid, toolResultEvent('mixed-ok-deny', { isError: true, turn: 2, step: 8, error: deny }))
+  await runPreStep(sid, { turn: 2, step: 9 })
+  // If the success had not reset the streak, the next preStep would pause at 8.
+  // Instead 6 fresh errors follow without pausing.
+  for (let i = 1; i <= 6; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `after-reset-${i}`, name: 'bash', arguments: `{"command":"after-reset-${i}"}` } })
+    await emit(sid, toolResultEvent(`after-reset-${i}`, { isError: true, turn: 2, step: 10 + i }))
+    await runPreStep(sid, { turn: 2, step: 11 + i })
+  }
+  // Two more reach exactly 8 and pause: proof the mixed success step reset the count.
+  for (const i of [7, 8]) {
+    await emit(sid, { type: 'tool/call', data: { callId: `final-${i}`, name: 'bash', arguments: `{"command":"final-${i}"}` } })
+    await emit(sid, toolResultEvent(`final-${i}`, { isError: true, turn: 2, step: 10 + i }))
+    if (i === 7) await runPreStep(sid, { turn: 2, step: 11 + i })
+  }
+  const repaused = await pauseErrorOf(runPreStep(sid, { turn: 2, step: 19 }))
+  assert.match(repaused.message, /8 consecutive tool-error steps/)
+})
+
+test('#3003: pause note and Continue prompt redact secrets and home paths from tool error text', async (t) => {
+  const { rt, call, emit, runPreStep, delivered } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+  // Split so the clean-archive scan never reads the test fixture as a real credential.
+  const secret = `sk-${'abc123def456'}${'ghi789'}`
+  const homePath = join(homedir(), 'private', 'notes.txt')
+
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `leak-${i}`, name: 'bash', arguments: `{"command":"leak-${i}"}` } })
+    await emit(sid, toolResultEvent(`leak-${i}`, { isError: true, turn: 1, step: i, text: `Error: key ${secret} rejected reading ${homePath}` }))
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 1, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.ok(!paused.message.includes(secret), 'the pause message must not carry the raw credential')
+  assert.ok(!paused.message.includes(homePath), 'the pause message must not carry the raw home path')
+  assert.match(paused.message, /sk-\[hidden\]/)
+
+  const bot = rt.botOf(botId)
+  bot.failures = { [sid]: { turn: 1, code: 'TURN_PAUSED_LOOP', message: 'paused' } }
+  rt.live.get(sid).turn = undefined
+  await rt.resumeBot(bot)
+  assert.equal(delivered.length, 1)
+  const continued = delivered[0].message.content[0].text
+  assert.ok(!continued.includes(secret), 'the Continue prompt must not carry the raw credential')
+  assert.ok(!continued.includes(homePath), 'the Continue prompt must not carry the raw home path')
+  assert.match(continued, /sk-\[hidden\]/, 'the redacted reason survives into the Continue guidance')
+  // The untrusted reason rides as a JSON string literal inside the prompt, so quotes
+  // or imperative wording inside it cannot masquerade as instructions.
+  assert.match(continued, /most recently: "key/)
+})
+
+test('#3003: toolErrorReason strips the Error: prefix even behind leading whitespace', async (t) => {
+  const { rt, call, emit, runPreStep } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `ws-${i}`, name: 'bash', arguments: `{"command":"ws-${i}"}` } })
+    await emit(sid, toolResultEvent(`ws-${i}`, { isError: true, turn: 1, step: i, text: '  Error: the disk is full' }))
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 1, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.match(paused.message, /most recently: the disk is full/)
+  assert.doesNotMatch(paused.message, /most recently: Error:/i, 'the prefix comes off even when whitespace precedes it')
 })

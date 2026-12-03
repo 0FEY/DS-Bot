@@ -1351,7 +1351,7 @@ export function install(rt) {
   const guardOf = (id) => {
     let guard = runawayGuards.get(id)
     if (guard === undefined) {
-      guard = { consecutiveErrorSteps: 0, stepTotal: 0, stepErrors: 0, recentCalls: [], errorNotes: [], pauseNote: undefined, pendingArgs: new Map(), checkedStepKey: undefined }
+      guard = { consecutiveErrorSteps: 0, stepTotal: 0, stepErrors: 0, recentCalls: [], errorNotes: [], pauseNote: undefined, pendingArgs: new Map(), ptcChildren: new Map(), checkedStepKey: undefined }
       runawayGuards.set(id, guard)
     }
     return guard
@@ -1371,6 +1371,9 @@ export function install(rt) {
       errorNotes: [...prev.errorNotes],
       pauseNote: prev.pauseNote === undefined ? undefined : { ...prev.pauseNote, tools: [...prev.pauseNote.tools] },
       pendingArgs: new Map(),
+      // Per-call child bookkeeping belongs to calls of the old part's steps: they settle
+      // there or never, never into the fresh part the carry arms.
+      ptcChildren: new Map(),
       checkedStepKey: undefined,
     })
   }
@@ -1397,7 +1400,7 @@ export function install(rt) {
   // gets the same credential/path cleaning as turn failure messages.
   const toolErrorReasonOf = (content) => {
     const text = (Array.isArray(content) ? content : []).map(part => part?.type === 'text' ? part.text : '').join(' ')
-    const squashed = text.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+    const squashed = text.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
     return squashed === '' ? undefined : cleanText(squashed, { redact: rt.redactSecrets, maxLength: 100 })
   }
   const noteGuardError = (guard, tool, reason) => {
@@ -1423,7 +1426,10 @@ export function install(rt) {
   const pauseNoteDetail = (note) => {
     if (note.kind === 'errors') {
       const tools = note.tools.length > 0 ? ` (${note.tools.map(tool => `"${tool}"`).join(', ')})` : ''
-      return `the last ${note.count} steps in a row failed with tool errors${tools}${note.reason === undefined ? '' : `, most recently: ${note.reason}`}`
+      // The reason is untrusted tool error text headed for the model's prompt: quoting
+      // it as a JSON string keeps it a data literal instead of words that read as
+      // instructions.
+      return `the last ${note.count} steps in a row failed with tool errors${tools}${note.reason === undefined ? '' : `, most recently: ${JSON.stringify(note.reason)}`}`
     }
     if (note.kind === 'repeat') return `"${note.tools[0] ?? 'the same tool'}" was called ${note.count} times in a row with identical arguments`
     return `the same 2-step tool cycle repeated ${note.count} times in a row`
@@ -1478,6 +1484,7 @@ export function install(rt) {
       guard.recentCalls.length = 0
       guard.errorNotes.length = 0
       guard.pendingArgs.clear()
+      guard.ptcChildren.clear()
       rt.warn('ds-bot: pausing %s after %d consecutive tool-error steps', id, count)
       const note = guard.pauseNote
       const toolsClause = note.tools.length > 0 ? ` — the failing tools included ${note.tools.map(tool => `"${tool}"`).join(', ')}` : ''
@@ -1491,6 +1498,7 @@ export function install(rt) {
       guard.recentCalls.length = 0
       guard.errorNotes.length = 0
       guard.pendingArgs.clear()
+      guard.ptcChildren.clear()
       const msg = repeat.kind === 'repeat'
         ? `Paused after calling "${repeat.tool}" ${repeat.count} times in a row with identical arguments. Reply with guidance or click Continue to resume.`
         : `Paused after repeating the same 2-step tool cycle ${repeat.count} times in a row. Reply with guidance or click Continue to resume.`
@@ -1668,6 +1676,17 @@ export function install(rt) {
           // User-driven refusals, aborts and the host's own recovery envelopes are
           // neutral for the error streak: they neither count as failures nor reset it.
           const nonRunaway = isError && isNonRunawayToolError(event.data?.error)
+          // The real dsh-tool-executor-ptc rethrows a child's refusal into the script,
+          // so the parent `run_code` then fails with a generic CODE_RUN_FAILED. Track
+          // per-parent child outcomes so the outer result can tell a failure the user
+          // caused from one the program caused (#3003).
+          const parentCallId = event.data?.parentCallId
+          if (isError && typeof parentCallId === 'string') {
+            let children = guard.ptcChildren.get(parentCallId)
+            if (children === undefined) guard.ptcChildren.set(parentCallId, children = { realError: false, lastFailingNonRunaway: false })
+            if (!nonRunaway) children.realError = true
+            children.lastFailingNonRunaway = nonRunaway
+          }
           if (!nonRunaway) {
             guard.stepTotal += 1
             if (isError) {
@@ -1711,7 +1730,15 @@ export function install(rt) {
             // feed step error counts; successful programs are accounted for by their sub-calls.
             // Always record the top-level `run_code` signature for cross-step repeat detection
             // while avoiding polluting `recentCalls` with legitimate loops inside a single script.
-            if (isError && !nonRunaway) {
+            // A CODE_RUN_FAILED whose children never failed for real and whose last failing
+            // child was a neutral user-driven refusal is the refusal's echo, not a program
+            // failure: it stays neutral too, while real child errors keep it an error step.
+            const children = guard.ptcChildren.get(callId)
+            guard.ptcChildren.delete(callId)
+            const neutralProgramFailure = isError && !nonRunaway
+              && event.data?.error?.code === 'CODE_RUN_FAILED'
+              && children !== undefined && children.realError === false && children.lastFailingNonRunaway === true
+            if (isError && !nonRunaway && !neutralProgramFailure) {
               guard.stepTotal += 1
               guard.stepErrors += 1
               noteGuardError(guard, meta.name, reason)
@@ -1719,6 +1746,7 @@ export function install(rt) {
             guard.recentCalls.push(meta.sig)
             if (guard.recentCalls.length > RECENT_CALL_WINDOW) guard.recentCalls.shift()
           } else {
+            guard.ptcChildren.delete(callId)
             if (!nonRunaway) {
               guard.stepTotal += 1
               if (isError) {
@@ -2270,7 +2298,9 @@ export function install(rt) {
         rt.noteCutOffTurn?.(id, { withoutText: wroteNothing, premature })
         if (cutOff) noteCutOffTurn(id, { session, wroteNothing, ...(premature ? { outputTokens } : {}) })
         if (!suppressed && failure !== undefined) {
-          runawayGuards.get(id)?.pendingArgs.clear()
+          const endedGuard = runawayGuards.get(id)
+          endedGuard?.pendingArgs.clear()
+          endedGuard?.ptcChildren.clear()
           if (watched) rememberFailure(id, turn, failure, session)
           if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })

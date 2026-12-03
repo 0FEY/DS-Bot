@@ -148,6 +148,20 @@ export function install(rt) {
   const sessionApps = new Map()
   /** @type {Map<string, Map<string, 'once'|'deny'>>} `${botId}:${sessionId}` -> appKey -> this-session decision */
   const sessionDecisions = new Map()
+  // Apps the user themselves refused in this Session. dsh-cua caches every Deny it was
+  // answered — including DS Bot's own policy refusals, which never prompt — so the
+  // provider's cache cannot tell them apart. Only this set can: a cached or fresh
+  // APP_ACCESS_DENIED for one of these keys is the user's decision and is marked
+  // CUA_USER_DENIED for the runaway guard (#3003); anything else stays a plain error.
+  /** @type {Map<string, Set<string>>} `${botId}:${sessionId}` -> Set of normalized denial keys */
+  const userDeniedApps = new Map()
+  const userDeniedKey = (botId, sessionId) => `${botId}:${sessionId}`
+  const userDeniedOf = (botId, sessionId) => {
+    const key = userDeniedKey(botId, sessionId)
+    let set = userDeniedApps.get(key)
+    if (set === undefined) userDeniedApps.set(key, set = new Set())
+    return set
+  }
   const shotMimes = new Map()
   const SHOT_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
   const SHOT_MIMES_MAX = 200
@@ -491,6 +505,9 @@ export function install(rt) {
       if (rt.isIdleUnloading?.(id) !== true) {
         for (const key of sessionDecisions.keys()) {
           if (key.endsWith(`:${id}`)) sessionDecisions.delete(key)
+        }
+        for (const key of userDeniedApps.keys()) {
+          if (key.endsWith(`:${id}`)) userDeniedApps.delete(key)
         }
       }
       const prefix = `${id}|`
@@ -1054,10 +1071,24 @@ export function install(rt) {
     if (!legacy && stable) {
       const prior = decisionsOf(bot.id, sessionId).get(app.key)
       if (prior === 'once') return allow()
-      if (prior === 'deny') return deny()
+      // A decision only ever exists because the user answered the card once; reaching
+      // the provider question again with it cached there means their Deny stands.
+      if (prior === 'deny') {
+        if (flight?.sessionId === sessionId) flight.userDenied = true
+        return deny()
+      }
     }
     const call = flight?.sessionId === sessionId ? flight : [...inFlight.values()].find(item => item.sessionId === sessionId)
     const answer = await askAppAccess({ botId: bot.id, sessionId, callId: call?.callId, app, signal: request.signal })
+    if (answer === 'deny') {
+      // The user's own refusal (or the ask dying with its abort): remember it by the
+      // verified display name and this call's selector so a fresh or cached provider
+      // APP_ACCESS_DENIED can be told apart from a policy refusal the user never saw.
+      if (flight?.sessionId === sessionId) flight.userDenied = true
+      const deniedKeys = userDeniedOf(bot.id, sessionId)
+      if (normName(app.name) !== '') deniedKeys.add(`name:${normName(app.name)}`)
+      if (flight?.sessionId === sessionId && typeof flight.appKey === 'string') deniedKeys.add(flight.appKey)
+    }
     if (legacy) {
       flight.consent = { answer, path: app.path, legacy: true }
       return answer === 'deny' ? deny() : allow()
@@ -1221,8 +1252,37 @@ export function install(rt) {
     exec.signal = previous !== undefined ? AbortSignal.any([previous, abort.signal]) : abort.signal
     const started = Date.now()
     const getApp = call.provider === 'cua' && call.method === 'getApp'
+    // The app name a NativeError APP_ACCESS_DENIED envelope carries: the real
+    // provider throws `APP_ACCESS_DENIED: The user denied access to <name>. …` (no
+    // HarnessError, so no durable info reaches tool/result). Returns undefined for a
+    // denial whose victim cannot be named.
+    const accessDeniedAppName = (result) => {
+      const message = typeof result?.error?.message === 'string'
+        ? result.error.message
+        : (result?.content ?? []).map(part => part?.type === 'text' ? part.text : '').join('\n').replace(/^Error:\s*/i, '')
+      if (!message.startsWith('APP_ACCESS_DENIED:') && result?.error?.code !== 'APP_ACCESS_DENIED') return undefined
+      return nonEmpty(message.match(/^APP_ACCESS_DENIED: The user denied access to (.+?)\. Do not retry/)?.[1])
+    }
     try {
       let result = await (getApp ? getAppScope.run(flight, next) : next())
+      // macOS getApp: dsh-cua throws a NativeError APP_ACCESS_DENIED both when the user
+      // just denied in the consent this module answered and when its own session cache
+      // replays that Deny — no HarnessError, so no info marks the envelope. A refusal
+      // this module can prove the user decided is marked CUA_USER_DENIED so the
+      // runaway guard never counts it as a tool failure (#3003); DS Bot's own policy
+      // refusals (protected apps, identity-less questions) stay plain errors.
+      if (getApp && result !== null && typeof result === 'object' && result.isError === true && result.error?.info === undefined) {
+        const victim = accessDeniedAppName(result)
+        if (victim !== undefined) {
+          const remembered = userDeniedApps.get(userDeniedKey(botId, sessionId))
+          const userRefusal = flight.userDenied === true
+            || (typeof flight.appKey === 'string' && remembered?.has(flight.appKey) === true)
+            || (!isProtectedApp({ name: victim }) && remembered?.has(`name:${normName(victim)}`) === true)
+          if (userRefusal) {
+            result = { ...result, error: { ...result.error, info: COMPUTER_USER_DENIED_INFO } }
+          }
+        }
+      }
       // DSH hands a failed tool body back as an error envelope, not an exception.
       if (call.provider === 'cua-driver' && isSessionEnded(result)) {
         await startDriverSession(exec, driverSessionKey(exec))

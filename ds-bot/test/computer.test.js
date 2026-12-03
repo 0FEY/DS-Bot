@@ -2178,3 +2178,94 @@ test('llm/stream normalizes cua params sent as a JSON object string (#2410)', as
   ])
   assert.equal(plainSession.blocks[0].arguments, capRaw)
 })
+
+test('#3003: macOS getApp user Deny and its cached replay carry CUA_USER_DENIED; policy refusals never do', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const agent = { id: 'w1' }
+  // The real contract (@deepseek-ai/dsh-cua): a denied select throws a NativeError
+  // `APP_ACCESS_DENIED: The user denied access to <name>. Do not retry or use another
+  // tool to bypass this decision.` — not a HarnessError, so the tool/result event
+  // carries no durable info and the pipeline's error envelope arrives bare.
+  const deniedMessage = name => `APP_ACCESS_DENIED: The user denied access to ${name}. Do not retry or use another tool to bypass this decision.`
+  const accessDenied = name => ({ isError: true, content: [{ type: 'text', text: `Error: ${deniedMessage(name)}` }], error: { message: deniedMessage(name) } })
+  const consentRequest = caller => ({
+    agent: caller,
+    questions: [{
+      id: 'cua-app-access',
+      question: 'Allow computer use to launch if needed, read, capture, and control Notes?',
+      intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny', subject: { name: 'Notes' } },
+      options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+    }],
+  })
+  // Fake the provider: it asks through user-questions once, caches the Deny for the
+  // Session like dsh-cua does, and answers further selects from the cache without asking.
+  let providerCache = false
+  const getApp = (callId, selector = 'Notes') => track(
+    { name: 'cua', arguments: { method: 'getApp', params: { selector } }, agent, callId },
+    async () => {
+      if (providerCache) return accessDenied('Notes')
+      const answer = await consent(consentRequest(agent), async () => assert.fail('DS Bot did not handle the provider approval'))
+      if (answer.answers[0]?.selected[0] === 'Deny') {
+        providerCache = true
+        return accessDenied('Notes')
+      }
+      return { isError: false, value: { appHandle: 'h-notes', pid: 42, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }
+    },
+  )
+
+  // First time: the user denies on the card. The fresh APP_ACCESS_DENIED is provably
+  // the user's decision and is marked for the runaway guard.
+  const pending = getApp('deny-fresh')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.notEqual(ask, undefined)
+  await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+  const fresh = await pending
+  assert.equal(fresh.isError, true)
+  assert.deepEqual(fresh.error.info, COMPUTER_USER_DENIED_INFO, 'the fresh user Deny is marked')
+  assert.equal(fresh.error.message, deniedMessage('Notes'), 'the provider message survives untouched')
+
+  // Cached replay: the provider answers the retry from its own session cache without
+  // ever asking again. The selector the user refused still proves the refusal.
+  const replayed = await getApp('deny-cached')
+  assert.equal(replayed.isError, true)
+  assert.deepEqual(replayed.error.info, COMPUTER_USER_DENIED_INFO, 'the cached replay of the user Deny is marked')
+  assert.deepEqual(rt.computerLive().asks, {}, 'a cached denial never opens another card')
+
+  // A policy refusal the user never saw is a plain error: the consent answerer denies
+  // a protected app itself, so nothing is recorded as a user decision and the envelope
+  // must stay unmarked even though the provider caches that same Deny.
+  const protectedAsk = name => ({
+    agent,
+    questions: [{
+      id: 'cua-app-access',
+      question: `Allow computer use to launch if needed, read, capture, and control ${name}?`,
+      intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny', subject: { name } },
+      options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+    }],
+  })
+  let protectedCache = false
+  const protectedGetApp = (callId) => track(
+    { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Keychain Access' } }, agent, callId },
+    async () => {
+      if (protectedCache) return accessDenied('Keychain Access')
+      const answer = await consent(protectedAsk('Keychain Access'), async () => assert.fail('DS Bot did not handle the provider approval'))
+      assert.equal(answer.answers[0]?.selected[0], 'Deny')
+      protectedCache = true
+      return accessDenied('Keychain Access')
+    },
+  )
+  const freshPolicy = await protectedGetApp('policy-fresh')
+  assert.equal(freshPolicy.isError, true)
+  assert.equal(freshPolicy.error.info, undefined, 'a protected-app policy refusal never gets CUA_USER_DENIED')
+  assert.deepEqual(rt.computerLive().asks, {}, 'a policy refusal never opens a card')
+  const cachedPolicy = await protectedGetApp('policy-cached')
+  assert.equal(cachedPolicy.isError, true)
+  assert.equal(cachedPolicy.error.info, undefined, 'the cached replay of a policy refusal stays unmarked')
+})
