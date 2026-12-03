@@ -4040,9 +4040,13 @@ export function install(rt) {
     if (bot !== undefined && room === undefined && thread === undefined) return
     const pendingModel = rt.pendingChatModel?.(agent.id)
     if (job.chatModel && room !== undefined && !await groupPickServed(bot.model, job)) return
-    const routeBot = pendingModel !== undefined && !job.chatModel
-      ? { ...bot, model: pendingModel.previousRef ?? undefined, appliedModel: pendingModel.previousRef ?? undefined, effort: pendingModel.previousEffort }
+    const botOnHeldRoute = held => held !== undefined
+      ? { ...bot, model: held.previousRef ?? undefined, appliedModel: held.previousRef ?? undefined, effort: held.previousEffort }
       : bot
+    const groupPick = id => room === undefined ? undefined : bot?.groupModelPending?.[id]
+    const heldAt = id => room === undefined ? pendingModel : groupPick(id)
+    const routeBotForMove = () => job.chatModel ? bot : botOnHeldRoute(heldAt(agent.id))
+    let routeBot = routeBotForMove()
     // A switch for another reason that lands on a moved part makes no request either.
     job.engine ||= engineMoved(agent, job)
     const name = bot?.name ?? room?.name ?? agent.id
@@ -4129,6 +4133,7 @@ export function install(rt) {
       : rt.workDirOf(effectiveRoom !== undefined && job.roomId === undefined ? { ...job, roomId: effectiveRoom.id } : job)
     const intended = await freshPartFolder(dir)
     const presetAtCreation = bot?.agentPreset
+    routeBot = routeBotForMove()
     const freshId = await rt.createSession(effectiveRoom === undefined ? name : bot === undefined ? effectiveRoom.name : `${name} · ${effectiveRoom.name}`, { dir, bot: routeBot })
     if (state.switching[agent.id] !== undefined) {
       state.switching[agent.id].freshId = freshId
@@ -4137,6 +4142,7 @@ export function install(rt) {
     // The group's own Session never asks the model, so selectRoomSession picks an
     // image-capable route when available; the earlier part's route may no longer be served (#1310).
     if (bot === undefined) await rt.selectRoomSession(freshId, room)
+    routeBot = routeBotForMove()
     const picked = routeBot === undefined ? undefined : await freshRoute(routeBot, session, freshId, intended)
     const selected = picked !== undefined && await selectRoute({ name }, freshId, picked)
     if (job.chatModel && !selected) throw new Error('The chosen model could not be applied to the new part')
@@ -4264,15 +4270,17 @@ export function install(rt) {
       writeSwitchingMove()
     }
     const publishChatModel = () => {
-      if (pendingModel === undefined || rt.pendingChatModel?.(agent.id) !== pendingModel) return
       if (room !== undefined) {
+        const held = groupPick(agent.id)
+        if (held === undefined) return
         const groups = { ...bot.groupModelPending }
         delete groups[agent.id]
-        if (!job.chatModel) groups[freshId] = { ...pendingModel, sessionId: freshId, turn: undefined }
+        if (!job.chatModel) groups[freshId] = { ...held, sessionId: freshId, turn: undefined }
         if (Object.keys(groups).length === 0) delete bot.groupModelPending
         else bot.groupModelPending = groups
         return
       }
+      if (pendingModel === undefined || bot.chatModelPending !== pendingModel) return
       if (job.chatModel) delete bot.chatModelPending
       else bot.chatModelPending = { ...pendingModel, sessionId: freshId, turn: undefined }
     }
@@ -4320,7 +4328,8 @@ export function install(rt) {
         }
       }
       if (!foregroundRecovery && bot !== undefined) snap(bot, 'agentPresetDefaultPending', { array: true })
-      if (pendingModel !== undefined) snap(bot, room === undefined ? 'chatModelPending' : 'groupModelPending')
+      if (room !== undefined) snap(bot, 'groupModelPending')
+      else if (pendingModel !== undefined) snap(bot, 'chatModelPending')
       if (bot !== undefined && !job.contentBlocked) {
         snap(state.questions, agent.id)
         snap(state.questions, freshId)
@@ -4480,8 +4489,8 @@ export function install(rt) {
     // Bot's; from here on a change goes to the fresh one. A refresh failure must not
     // abort a committed move or drop handoff delivery.
     try {
-      const refreshBot = pendingModel !== undefined && !job.chatModel ? routeBot : bot
-      const now = refreshBot === undefined ? undefined : await freshRoute(refreshBot, session, freshId, intended)
+      routeBot = job.chatModel ? bot : botOnHeldRoute(heldAt(freshId))
+      const now = routeBot === undefined ? undefined : await freshRoute(routeBot, session, freshId, intended)
       if (now !== undefined && (now.ref !== picked?.ref || now.effort !== picked?.effort)) await selectRoute({ name }, freshId, now)
     } catch (error) {
       rt.warn('ds-bot: route refresh for the fresh part of %s failed: %s', name, error)

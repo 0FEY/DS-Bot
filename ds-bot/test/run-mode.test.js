@@ -524,6 +524,45 @@ test('a group keeps answering when its workspace does not serve the composer pic
   assert.equal(env.state().rooms.r1.sessions.b, 'gb')
 })
 
+test('a composer pick during group recovery waits for the resumed turn to finish', async (t) => {
+  const env = await start(t)
+  const agent = env.agentOf('gb')
+  const oldRoute = { provider: 'ds', model: 'flash' }
+  env.lastRoute.set('gb', oldRoute)
+  agent.status = 'running'
+  env.rt.liveOf('gb').turn = 4
+  const create = env.rt.createSession
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(() => release.resolve())
+  env.rt.createSession = async (title, options) => {
+    if (title.endsWith(' · Ops')) {
+      entered.resolve()
+      await release.promise
+    }
+    return create(title, options)
+  }
+
+  const onError = env.ctx.listeners.get('agent/request-error').reduceRight(
+    (next, hook) => payload => hook(payload, () => next(payload)), async () => undefined)
+  await onError({ agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: AbortSignal.timeout(60_000) })
+  await entered.promise
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: CLI, confirm: true })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  release.resolve()
+
+  await until(() => env.archived.some(([id]) => id === 'gb'), 'the recovered group part')
+  const fresh = env.state().rooms.r1.sessions.b
+  assert.notEqual(fresh, 'gb')
+  assert.deepEqual(env.selected.filter(([id]) => id === fresh).map(([, ref]) => ref), [DS])
+  assert.equal(await env.preStep(fresh, [], 2, oldRoute, 1), 'next')
+
+  env.ctx.emit('agent/status', { agent: env.agentOf(fresh), status: 'idle' })
+  await until(() => env.archived.some(([id]) => id === fresh), 'the post-recovery rollover')
+  const next = env.state().rooms.r1.sessions.b
+  assert.ok(env.selected.some(([id, ref]) => id === next && ref === CLI))
+})
+
 test('an idle composer rollover waits for work owned by the current part', async (t) => {
   const env = await start(t, { saved: { ...team(), rooms: {} } })
   const agent = env.agentOf('b')
