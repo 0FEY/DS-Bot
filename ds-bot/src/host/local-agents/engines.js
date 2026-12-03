@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } fro
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
 import { probeAntigravityQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
+import { isBundledExecutable } from './discover.js'
 
 export const KINDS = ['acp', 'codex', 'claude']
 export const PROFILE_SEPARATOR = '@'
@@ -174,8 +175,11 @@ function quotePowerShellSingle(value) {
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
 export function signInFor(spec, path, { platform = process.platform } = {}) {
-  const base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
-  if (!base) return undefined
+  let base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
+  if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
+  if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
+    base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
+  }
   if (spec?.profile === true && spec.profileEnvKey && spec.profileDir) {
     const key = String(spec.profileEnvKey)
     if (!ENV_KEY_RE.test(key) || hasControlChars(String(spec.profileDir))) return undefined
