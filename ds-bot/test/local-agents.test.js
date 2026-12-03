@@ -1017,16 +1017,119 @@ test('acp: a resumed session that lists no modes keeps the ones its CLI listed',
 })
 
 test('acp: full access allows and read-only refuses a change without a card', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-denied-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const record = join(dir, 'prompts.jsonl')
   const full = makeAdapter({ preset: 'danger-full-access', acpArgs: ['--cursor-modes'] })
-  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
+  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
   t.after(() => Promise.all([full, readOnly].map(adapter => adapter.dispose())))
   // Cursor has no bypass mode: the preset is kept by DS Bot's own answer.
   const allowed = await collect(full.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(allowed.calls.length, 0)
   assert.match(allowed.text, /allowed via allow-once/)
+  assert.doesNotMatch(allowed.thinking, /Blocked in read-only mode/)
   const refused = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(refused.calls.length, 0)
-  assert.match(refused.text, /denied/)
+  assert.equal(refused.text, 'denied')
+  assert.doesNotMatch(refused.text, /ended the turn without replying/)
+  assert.match(refused.thinking, /Blocked in read-only mode/)
+  assert.equal(readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt').length, 1)
+})
+
+test('acp: read-only auto-refusal surfaces a diagnostic when the CLI ends without replying', async (t) => {
+  const reported = []
+  const readOnly = makeAdapter({
+    preset: 'read-only',
+    acpArgs: ['--cursor-modes'],
+    rt: { noteLocalAgentEvent: (_id, event) => reported.push(event) },
+  })
+  t.after(() => readOnly.dispose())
+  const silent = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny')])))
+  assert.equal(silent.calls.length, 0)
+  assert.match(silent.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
+  assert.match(silent.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+  assert.ok(reported.some(event => event.type === 'activity' && event.failed === true && /Blocked in read-only mode/.test(event.text)))
+  // A preamble emitted before the refusal must not suppress the post-refusal diagnostic.
+  const preamble = await collect(readOnly.stream(options('s2', [user('m1', 'ask-permission preamble silent-on-deny')])))
+  assert.equal(preamble.calls.length, 0)
+  assert.match(preamble.text, /Checking files now\./)
+  assert.match(preamble.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+})
+
+test('acp: read-only auto-refusal state survives a bridged team-tool suspension across drains', async (t) => {
+  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
+  t.after(() => readOnly.dispose())
+  const first = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.match(first.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
+  assert.equal(first.calls.length, 1)
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  const done = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call'), toolResult('m2', first.calls[0].id, 'River: pong')])))
+  assert.equal(done.calls.length, 0)
+  assert.equal(done.finish.kind, 'stop')
+  assert.match(done.thinking, /Team result: River: pong/)
+  assert.match(done.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+})
+
+test('acp: a silent read-only refusal continues once and preserves output and usage', async (t) => {
+  for (const preamble of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const record = join(dir, 'prompts.jsonl')
+    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+    t.after(() => adapter.dispose())
+    const chunks = []
+    async function* capture(stream) { for await (const chunk of stream) { chunks.push(chunk); yield chunk } }
+    const input = `ask-permission silent-on-deny retry-success${preamble ? ' preamble' : ''}`
+    const out = await collect(capture(adapter.stream(options('s1', [user('m1', input)]))))
+    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.match(JSON.stringify(prompts[1].params.prompt), /Read-only mode blocked these actions/)
+    assert.equal(out.calls.length, 0)
+    assert.match(out.thinking, /Blocked in read-only mode/)
+    assert.match(out.text, /Read-only continuation succeeded\./)
+    if (preamble) assert.match(out.text, /Checking files now\./)
+    assert.doesNotMatch(out.text, /ended the turn without replying/)
+    assert.equal(out.usage.inputTokens, 30)
+    assert.equal(out.usage.outputTokens, 7)
+    assert.equal(out.usage.calls, 2)
+    const indices = chunks.filter(chunk => chunk.type === 'block-start').map(chunk => chunk.index)
+    assert.deepEqual(indices, indices.map((_, i) => i))
+  }
+})
+
+test('acp: a silent retry stops after one continuation and reports the refusal', async (t) => {
+  for (const variant of ['retry-again', 'retry-silent']) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const record = join(dir, 'prompts.jsonl')
+    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+    t.after(() => adapter.dispose())
+    const out = await collect(adapter.stream(options('s1', [user('m1', `ask-permission silent-on-deny ${variant}`)])))
+    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.equal(out.calls.length, 0)
+    assert.match(out.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+    assert.equal(out.finish.kind, 'stop')
+  }
+})
+
+test('acp: read-only retry stays limited after a bridged call suspends the retry', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const record = join(dir, 'prompts.jsonl')
+  const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+  t.after(() => adapter.dispose())
+  const messages = [user('m1', 'ask-permission silent-on-deny retry-team')]
+  const first = await collect(adapter.stream(options('s1', messages)))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  const done = await collect(adapter.stream(options('s1', [...messages, toolResult('m2', first.calls[0].id, 'River: pong')])))
+  assert.match(done.thinking, /Team result: River: pong/)
+  assert.match(done.text, /Blocked in read-only mode .*ended the turn without replying/)
+  assert.equal(done.finish.kind, 'stop')
+  const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
 })
 
 test('model review preserves read-only denials and suppresses full-access preset grants', async t => {
