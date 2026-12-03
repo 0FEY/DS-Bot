@@ -1026,7 +1026,7 @@ export function install(rt) {
   // model picker can move the Session without telling this plugin. `forceSessions` does
   // the same for the named Sessions only, which is how a retry touches nothing else
   // (#2002 review).
-  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false } = {}) {
+  async function applyModel(bot, { force = false, forceSessions, syncGroups = true, modelScope = { cwd: bot.workDir }, movingFolder = false, skipSession } = {}) {
     if (llm() === undefined || readOnly()) return undefined
     const ref = await desiredModel(bot)
     if (ref === undefined) {
@@ -1082,7 +1082,7 @@ export function install(rt) {
       }
     }
     for (const sessionId of own) {
-      if (rt.pendingChatModel?.(sessionId) !== undefined) continue
+      if (sessionId === skipSession || rt.pendingChatModel?.(sessionId) !== undefined) continue
       if (rt.deferredTaskModel?.(sessionId, bot) !== undefined) {
         sessionRetry.delete(sessionId)
         continue

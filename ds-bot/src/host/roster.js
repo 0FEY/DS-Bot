@@ -1005,6 +1005,7 @@ export function install(rt) {
     if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
     if (patch.instructions !== undefined) bot.instructions = String(patch.instructions).trim()
     let modelChanged = false
+    let canceledChatModel = false
     if (patch.color !== undefined) {
       if (patch.color === null) delete bot.color
       else if (isColor(currentColor(patch.color))) bot.color = currentColor(patch.color)
@@ -1021,14 +1022,19 @@ export function install(rt) {
         if (bot.sessionMissing === chatSessionId) {
           throw Object.assign(new Error('Recover the missing part before choosing a model.'), { code: 'bot/stale' })
         }
-        if (modelRef === bot.model) return bot
-        const recorded = state.sessionModelSelections?.[chatSessionId]
-        const route = recorded?.resolved ?? recorded
-        bot.chatModelPending = pendingChatModel(chatSessionId) ?? {
-          sessionId: chatSessionId,
-          previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
-          previousEffort: route?.reasoningEffort ?? bot.appliedEffort,
-          turn: rt.live?.get(chatSessionId)?.turn,
+        const pending = pendingChatModel(chatSessionId)
+        canceledChatModel = pending !== undefined && modelRef === pending.previousRef
+        if (canceledChatModel) delete bot.chatModelPending
+        else {
+          if (modelRef === bot.model) return bot
+          const recorded = state.sessionModelSelections?.[chatSessionId]
+          const route = recorded?.resolved ?? recorded
+          bot.chatModelPending = pending ?? {
+            sessionId: chatSessionId,
+            previousRef: route?.provider && route?.model ? `${route.provider}/${route.model}` : (bot.appliedModel ?? bot.model ?? null),
+            previousEffort: route?.reasoningEffort ?? bot.appliedEffort,
+            turn: rt.live?.get(chatSessionId)?.turn,
+          }
         }
       }
       for (const task of activeTasksOf(bot)) {
@@ -1115,7 +1121,7 @@ export function install(rt) {
     }
     // A workspace-only model belongs on the new part, not on a Session that
     // cannot run it in its old workspace.
-    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved })
+    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved, skipSession: canceledChatModel ? chatSessionId : undefined })
     if (engineChanged) void rt.followEngine(bot.id)
     if (moved) void rt.followFolder({ botId: bot.id })
     // A new model lifted what blocked the Bot; a new thinking level alone fixes nothing.

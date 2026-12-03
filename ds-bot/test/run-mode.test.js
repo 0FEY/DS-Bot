@@ -496,6 +496,30 @@ test('a composer choice leaves the current background part on its model', async 
   assert.ok(env.selected.some(([id, ref]) => id === task.sessionId && ref === 'ds/pro'))
 })
 
+test('reselecting the active composer model cancels a pending rollover', async (t) => {
+  const env = await start(t)
+  const agent = env.agentOf('b')
+  const oldRoute = { provider: 'ds', model: 'flash' }
+  env.lastRoute.set('b', oldRoute)
+  agent.status = 'running'
+  env.rt.liveOf('b').turn = 4
+
+  assert.equal((await env.call('chat-model-select', { sessionId: 'b', ref: 'ds/pro' })).value.pendingRef, 'ds/pro')
+  const writes = env.selected.length
+  const reverted = await env.call('chat-model-select', { sessionId: 'b', ref: DS })
+  assert.equal(reverted.value.pendingRef, null)
+  assert.equal(reverted.value.contextWarning, null)
+  assert.equal(env.state().bots.b.model, DS)
+  assert.equal(env.state().bots.b.chatModelPending, undefined)
+  assert.ok(!env.selected.slice(writes).some(([id]) => id === 'b'))
+
+  agent.status = 'idle'
+  delete env.rt.liveOf('b').turn
+  env.ctx.emit('agent/status', { agent, status: 'idle' })
+  assert.equal(await env.preStep('b', [], 1, oldRoute, 5), 'next')
+  assert.equal(env.created.length, 0)
+})
+
 test('a running local turn keeps its approval tool after a composer switch', async (t) => {
   const saved = team()
   Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })

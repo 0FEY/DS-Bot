@@ -3667,6 +3667,7 @@ export function install(rt) {
   function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, chatModel = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
+    if (chatModel && rt.pendingChatModel?.(agent.id) === undefined) return false
     if (idle && !isAgentIdle(agent)) return false
     if (chatModel || (idle && (!hard || manualClean))) {
       const liveSignals = activeWorkSignals(agent)
