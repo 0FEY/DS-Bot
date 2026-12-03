@@ -1477,6 +1477,19 @@ test('search names a model by provider when two share a name, and offers no swit
   assert.equal(searchHits('deepseek chat', { roster: { bots: local, rooms: [], models } }).filter(hit => hit.kind === 'action').length, 0)
 })
 
+test('searchHits finds the team Agent preset setting in General', async () => {
+  const code = await loadBundle("export { searchHits } from './src/client/settings-palette.js'")
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => makeStatefulReact().React)
+  const { searchHits } = mod.exports
+  const extra = [{ id: 'agent-presets', label: 'Agent presets' }]
+  for (const query of ['new bot preset', 'agent preset']) {
+    const hit = searchHits(query, { roster: baseRoster, extra })[0]
+    assert.equal(hit?.title, 'Agent preset', query)
+    assert.equal(hit?.page, 'general', query)
+  }
+})
+
 test('searchHits indexes Engine settings subpages when DSH plugins/models sections exist and respects surfaceMode', async () => {
   const code = await loadBundle("export { searchHits } from './src/client/settings-palette.js'")
   const mod = { exports: {} }
