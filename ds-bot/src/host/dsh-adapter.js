@@ -1251,7 +1251,9 @@ export function install(rt) {
   function restoreHeldPartClaim(sessionId, source) {
     if (source?.kind !== SOURCE_KIND || !source.coordWorkId || !source.idempotencyKey
       || activeWorkClaims.has(source.coordWorkId)) return
-    const work = rt.existingCoordDb?.()?.getWork(source.coordWorkId)
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return
+    const work = coordDb.getWork(source.coordWorkId)
     if (work?.status !== 'running' || work.activeDeliveryKey !== source.idempotencyKey
       || work.claimToken !== source.coordClaimToken || work.activeDeliveryKey !== source.coordDeliveryKey
       || pruneStaleActiveClaim(sessionId) !== undefined) return

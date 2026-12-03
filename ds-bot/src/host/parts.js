@@ -3333,7 +3333,12 @@ export function install(rt) {
     if (!work.activeDeliveryKey) return false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
       if (sid === target || owner.missing || owner.contentBlocked || threadTargetOf(sid, owner) !== target) continue
-      const agent = await rt.resolveAgent(sid)
+      let agent
+      try {
+        agent = await rt.resolveAgent(sid)
+      } catch {
+        continue
+      }
       if ([...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(({ source }) =>
         source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
         && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken)) return true
