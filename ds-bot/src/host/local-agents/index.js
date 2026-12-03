@@ -966,6 +966,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     localAgentSessionCwd: (sessionId, route) => adapter.sessionCwd(sessionId, route),
     withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
     isLocalAgentAvailable: route => registeredRoutes.has(route),
+    isLocalAgentConfigured: route => adapter.specOf(route) !== undefined,
     isLocalAgentInstalled(route) {
       const spec = registeredRoutes.has(route) ? adapter.specOf(route) : undefined
       return spec !== undefined && findEngineExecutable(spec, findExecutable) !== undefined

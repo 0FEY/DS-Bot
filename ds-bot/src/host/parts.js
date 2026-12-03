@@ -3957,9 +3957,19 @@ export function install(rt) {
   // cannot take the other side's history. This also catches a part saved from before
   // this rule, an earlier part opened again and a fresh part whose route did not apply.
   const engineOfRoute = route => (route?.provider && route?.model ? rt.engineOf?.(`${route.provider}/${route.model}`) : undefined)
+  function deferredEngineMove(agent, wanted) {
+    const held = rt.deferredTaskModel?.(agent.id)
+    if (held === undefined) return undefined
+    const provider = splitRef(held.previousRef)?.provider
+    return provider !== undefined && rt.isLocalAgentRef?.(held.previousRef) === true
+      && (rt.isLocalAgentAvailable?.(provider) === false || rt.isLocalAgentConfigured?.(provider) === false)
+      && wanted !== undefined && wanted !== rt.engineOf?.(held.previousRef)
+  }
   function offEngine(agent, place, selection) {
-    if (rt.pendingChatModel?.(agent.id) !== undefined || rt.deferredTaskModel?.(agent.id) !== undefined) return false
+    if (rt.pendingChatModel?.(agent.id) !== undefined) return false
     const wanted = place?.botId === undefined ? undefined : rt.engineOfBot?.(rt.botOf(place.botId))
+    const deferred = deferredEngineMove(agent, wanted)
+    if (deferred !== undefined) return deferred
     if (wanted === undefined) return false
     return [agent.session.requestHeader?.()?.config, selection].some(route => engineOfRoute(route) !== undefined && engineOfRoute(route) !== wanted)
   }
@@ -4686,7 +4696,8 @@ export function install(rt) {
     const heldModel = pendingModel ?? rt.deferredTaskModel?.(agent.id)
     const local = heldModel === undefined ? rt.localAgentOf?.(rt.botOf(rt.selfOf(agent.id))) : heldModel.previousRef
     const route = splitRef(local)?.provider
-    if (!nextChatTurn && route !== undefined && rt.isLocalAgentRef?.(local) && rt.isLocalAgentAvailable?.(route) === false) {
+    const recoveringTask = heldModel !== undefined && pendingModel === undefined && offEngine(agent, placeOf(agent.id), payload.modelSelection)
+    if (!nextChatTurn && !recoveringTask && route !== undefined && rt.isLocalAgentRef?.(local) && rt.isLocalAgentAvailable?.(route) === false) {
       throw new LlmError(`Local agent ${route} is unavailable: its route is owned by another adapter`, 'LOCAL_AGENT_MISSING')
     }
     const past = rt.pastOwners.get(agent.id)

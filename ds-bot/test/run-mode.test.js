@@ -9,6 +9,7 @@ import { createRuntime } from '../index.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { probeSignIn } from '../src/host/local-agents/discover.js'
+import { profileRoute } from '../src/host/local-agents/engines.js'
 import { agentAvatar, badgeOf, isLocalRoute, modelsFor } from '../src/client/agent-routes.js'
 import { avatarAfter, createPayload, runModeNotes, startModel } from '../src/client/bot-draft.js'
 import { fakeContext } from './fake-ctx.js'
@@ -494,6 +495,33 @@ test('a composer choice leaves the current background part on its model', async 
   await until(() => env.archived.some(([id]) => id === taskId), 'background rollover')
   assert.notEqual(task.sessionId, taskId)
   assert.ok(env.selected.some(([id, ref]) => id === task.sessionId && ref === 'ds/pro'))
+})
+
+test('a background part moves on when its deferred local profile is removed', async (t) => {
+  const saved = team()
+  const baseRoute = 'local-codex-cli'
+  const profileId = 'work'
+  const provider = profileRoute(baseRoute, profileId)
+  const local = `${provider}/default`
+  saved.localAgents.profiles = [{ baseRoute, id: profileId, name: 'Work' }]
+  Object.assign(saved.bots.b, { model: local, appliedModel: local })
+  const env = await start(t, { saved })
+  const bot = env.rt.botOf('b')
+  const { sessionId: taskId, task } = await env.rt.openTaskPart(bot, 'b', { id: 'work', title: 'Work', status: 'running' }, { fork: false })
+  assert.ok(env.selected.some(([id, ref]) => id === taskId && ref === local))
+  const oldRoute = { provider, model: 'default' }
+  env.lastRoute.set('b', oldRoute)
+  env.lastRoute.set(taskId, oldRoute)
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: DS, confirm: true })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  await until(() => env.archived.some(([id]) => id === 'b'), 'foreground rollover')
+  assert.equal(await env.preStep(taskId, [], 1, oldRoute), 'next')
+
+  const removed = await env.call('local-agent-profile-remove', { baseRoute, id: profileId })
+  assert.equal(removed.ok, true, JSON.stringify(removed))
+  assert.deepEqual(await env.preStep(taskId, [], 1, oldRoute), { kind: 'enter', messages: [] })
+  await until(() => env.archived.some(([id]) => id === taskId), 'replacement of the removed local route')
+  assert.ok(env.selected.some(([id, ref]) => id === task.sessionId && ref === DS))
 })
 
 test('reselecting the active composer model cancels a pending rollover', async (t) => {
