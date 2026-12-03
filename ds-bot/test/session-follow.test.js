@@ -76,6 +76,44 @@ const CLASSIC_TEAM = {
   agents: { a1: { id: 'a1', name: 'Classic', sessions: ['classic-a', 'classic-b'], createdAt: 1 } },
 }
 
+test('group activity is scoped to the selected member and pins only the requested turn', async (t) => {
+  const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
+  const records = [
+    event(1, 'turn/start', 1),
+    event(2, 'step/start', 1, { step: 1 }),
+    event(3, 'user/message', 1, { content: [{ type: 'text', text: 'internal group prompt' }] }),
+    event(4, 'tool/call', 1, { callId: 'x', name: 'read', arguments: '{}', step: 1 }),
+    event(5, 'tool/result', 1, { message: { toolCallId: 'x', isError: true, content: [{ type: 'text', text: 'Read failed' }] } }),
+    event(6, 'assistant/message', 1, { message: { content: [{ type: 'reasoning', text: 'hidden reasoning' }, { type: 'text', text: 'Trying again' }] } }),
+    event(7, 'turn/end', 1, { reason: { kind: 'aborted' } }),
+    event(8, 'turn/start', 2),
+    event(9, 'assistant/message', 2, { message: { content: [{ type: 'text', text: 'New work' }] } }),
+  ]
+  const { call, asked, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async ({ beforeSeq }) => ({ records: beforeSeq === undefined ? records.slice(6) : records.slice(0, 6), hasMore: beforeSeq === undefined }),
+  })
+  t.after(stop)
+  const activity = fields => call('session-page', { groupActivity: { roomId: 'room', botId: 'm1', ...fields } })
+  assert.equal((await activity({ botId: 'not-a-member' })).error.code, 'bot/not-found')
+  assert.equal((await activity({ sessionId: 'm1', turn: 1 })).error.code, 'bot/not-found')
+  assert.deepEqual(asked.page, [])
+  const result = await activity({ sessionId: 'group-member', turn: 1 })
+  assert.equal(result.ok, true)
+  assert.equal(asked.page[0].address.sessionId, 'group-member')
+  assert.equal(asked.page[1].beforeSeq, 7)
+  assert.equal(result.value.status, 'stopped')
+  assert.equal(result.value.startedAt, 101)
+  assert.equal(result.value.finishedAt, 107)
+  assert.equal(result.value.recentError, 'Read failed')
+  assert.deepEqual(result.value.rows, [
+    { seq: 4, kind: 'tool', name: 'read', step: 1, status: 'failed', text: 'Read failed' },
+    { seq: 6, kind: 'output', step: 1, text: 'Trying again' },
+  ])
+  assert.doesNotMatch(JSON.stringify(result), /internal group prompt|hidden reasoning|New work/)
+  assert.equal((await activity()).value.turn, 2)
+})
+
 test('Classic trace pages a fixed journal, reconstructs old and new request surfaces, and excludes Bot chats', async (t) => {
   const session = Session.create('classic-a')
   const add = (type, data, intent) => session.append(type, data, intent)

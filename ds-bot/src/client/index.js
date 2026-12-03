@@ -85,6 +85,7 @@ import { INBOX_CSS } from './inbox.js'
 import { MEMBER_CSS, MemberDock } from './member-status.js'
 import { TASK_CSS } from './task-board.js'
 import { DELEGATIONS_CSS } from './group-delegations.js'
+import { GROUP_ACTIVITY_CSS } from './group-activity.js'
 import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
@@ -644,6 +645,11 @@ export function apply(ctx) {
     ...nav.actions,
     ...updateCtrl.actions,
     ...browserCtrl.actions,
+    openGroupActivity: (roomId, botId, since) => {
+      if (!roster.getSnapshot().roomsById[roomId]?.members.includes(botId)) return
+      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since } }))
+    },
+    closeGroupActivity: () => ui.set(state => (state.groupActivity ? { ...state, groupActivity: null } : state)),
     // The files a group row names open DSH's own review tab for that turn. The tab reads
     // the changes of the Session the shell shows, so that Session is opened first; the same
     // call then retries until its right column is mounted. This jump is the one place a
@@ -668,8 +674,8 @@ export function apply(ctx) {
       nav.bumpNavSeq()
       const target = partFor(id)
       const fromInbox = ui.getSnapshot().inbox === true
-      ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.inbox || state.inboxTarget
-        ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null }
+      ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.inbox || state.inboxTarget
+        ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null }
         : state))
       setPlain(false)
       show(target)
@@ -687,7 +693,7 @@ export function apply(ctx) {
       cancelMessageJump?.()
       cancelMessageJump = null
       const fromInbox = ui.getSnapshot().inbox === true
-      ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
+      ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
       setPlain(true)
       show(sessionId)
     },
@@ -1132,6 +1138,7 @@ export function apply(ctx) {
     [MEMBER_CSS, 'members'],
     [TASK_CSS, 'tasks'],
     [DELEGATIONS_CSS, 'delegations'],
+    [GROUP_ACTIVITY_CSS, 'group-activity'],
     [PASTE_CSS + DSH_PASTE_CSS, 'paste'],
     [OPENING_CSS, 'opening'],
     [IM_CSS, 'im'],

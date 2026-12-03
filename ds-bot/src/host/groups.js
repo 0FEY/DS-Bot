@@ -415,6 +415,17 @@ export function install(rt) {
   const { ctx } = rt
 
   const bookOf = roomId => `group-${roomId}`
+  const activityContexts = new Map()
+  rt.groupActivityContext = (room, sessionId, turn) => {
+    const context = activityContexts.get(`${sessionId}:${turn}`)
+    if (context === undefined || context.roomId !== room.id) return {}
+    const line = rt.ledger.record(bookOf(room.id), context.seq)
+      ?? room.log.find(item => item.seq === context.seq)
+    const trigger = line !== undefined && line.kind === undefined
+      ? projectRoomLine(room, line).text : undefined
+    const work = context.workId ? existingDb()?.getWork(context.workId) : undefined
+    return { trigger, goal: context.goal, workStatus: work?.status }
+  }
   const writes = () => rt.readOnly?.() === undefined
   const db = () => rt.coordDb ?? null
   const existingDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : db())
@@ -3282,6 +3293,10 @@ export function install(rt) {
     slot.exchangeId = exchangeId
     slot.explicitCalls = explicitCalls
     const turn = { botId: member.id, sessionId, exchangeId }
+    const activity = {
+      roomId: room.id, seq: slot.activitySeq ?? round.startSeq, workId: slot.workId,
+      goal: rt.redactGroupVault?.(sessionId, slot.activityGoal ?? ((round.goalNudge || round.goalResume) ? room.goal?.title : undefined), { storage: true }),
+    }
     const { started } = round
     started.push(turn)
     const seenAt = room.seq
@@ -3355,6 +3370,12 @@ export function install(rt) {
         explicitCalls: slot.explicitCalls,
         resolve: finish,
         fail: failure => finish({ failure }),
+        recordActivity: (turnNumber) => {
+          if (Number.isInteger(turnNumber)) {
+            activityContexts.set(`${sessionId}:${turnNumber}`, activity)
+            if (activityContexts.size > 100) activityContexts.delete(activityContexts.keys().next().value)
+          }
+        },
         setTurn: (turnNumber) => {
           if (Number.isInteger(turnNumber)) {
             if (slot.workId !== undefined) {
@@ -3465,6 +3486,7 @@ export function install(rt) {
     existingChildren,
     goalText,
     inviteText,
+    activitySeq,
     invitePosterId,
     dedupExcludeExchangeId,
     userOriginated = false,
@@ -3523,6 +3545,8 @@ export function install(rt) {
       }
       if (moves && waiting !== -1) round.slots.splice(waiting, 1)
       slot.note = note
+      slot.activityGoal = goalText
+      slot.activitySeq = activitySeq
       slot.batch = round.batches
       if (userOriginated === true) slot.userOriginated = true
       if (workId !== undefined) slot.workId = workId
@@ -4592,6 +4616,7 @@ export function install(rt) {
             follows: post.route?.follows,
             returnAddress: post.returnAddress,
             goalText: post.text,
+            activitySeq: afterSeq - 1,
             dedupExcludeExchangeId: post.exchangeId,
           })
           if (relayParentId !== undefined) clearPendingChildRelay(relayParentId, post.exchangeId)
@@ -4610,7 +4635,7 @@ export function install(rt) {
           // own: register the invite's input (text + poster) so private-DM admission dedup
           // sees the execution while it runs — Bot-authored cold-round posts dequeue exactly
           // here, and without registration a repeat private delegation re-ran the task.
-          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered, inviteText: post.fullText ?? post.text ?? '', invitePosterId: poster.id })
+          callIn(round, deduped.speakers, postNote ?? 'new message in the group', undefined, { ordered, inviteText: post.fullText ?? post.text ?? '', invitePosterId: poster.id, activitySeq: afterSeq - 1 })
           if (rt.isAdminOf(room, poster.id)) {
             for (const member of deduped.speakers) rt.goalTaskWorking?.(room.id, member.id)
           }
@@ -4624,6 +4649,7 @@ export function install(rt) {
           callIn(round, speakers, postNote ?? 'new message in the group', undefined, {
             ordered,
             inviteText: post.fullText ?? post.text ?? '',
+            activitySeq: afterSeq - 1,
             ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
             ...(userPost(post) || post.goal === 'draft' || post.goal === 'resume' ? { userOriginated: true } : {}),
           })

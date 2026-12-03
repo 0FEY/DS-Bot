@@ -25,6 +25,49 @@ const KEEPALIVE_MS = 20_000
 const MAX_QUEUED = 512
 const SUBAGENT_MODES = new Set(['one-shot', 'continuable', 'unknown'])
 const SESSION_ID = /^[\w-]{1,128}$/
+const ACTIVITY_ROWS = 24
+const preview = value => typeof value === 'string' ? value.trim().slice(0, 1200) : ''
+const messagePreview = content => preview(typeof content === 'string' ? content : Array.isArray(content)
+  ? content.filter(block => block?.type === 'text').map(block => preview(block.text)).join('\n') : '')
+
+function activityTrace(events, turn, redact) {
+  const rows = []
+  const calls = new Map()
+  let startedAt
+  let finishedAt
+  let reason
+  let step
+  let recentError
+  for (const { type, data, time, seq } of events) {
+    if (data?.turn !== turn) continue
+    if (type === 'turn/start') startedAt = time
+    else if (type === 'turn/end') {
+      finishedAt = time
+      reason = data.reason?.kind
+      recentError = preview(redact(data.reason?.error?.message ?? data.reason?.message)) || recentError
+    } else if (type === 'step/start') step = data.step
+    else if (type === 'tool/call' || type === 'tool/ptc-dispatch-start') {
+      const row = { seq, kind: 'tool', name: preview(data.name ?? data.toolName), step: data.step ?? step, status: 'running' }
+      rows.push(row)
+      calls.set(data.subCallId ?? data.callId, row)
+    } else if (type === 'tool/result' || type === 'tool/ptc-dispatch') {
+      const message = data.message ?? data.result ?? data
+      const id = data.subCallId ?? message.toolCallId ?? message.source?.callId ?? data.callId
+      const row = calls.get(id) ?? { seq, kind: 'tool', name: preview(data.name ?? data.toolName), step: data.step ?? step }
+      if (!calls.has(id)) rows.push(row)
+      row.text = messagePreview(message.content) || preview(redact(message.error?.message ?? data.error?.message))
+      row.status = message.isError || message.error || data.error ? 'failed' : 'done'
+      if (row.status === 'failed' && row.text) recentError = row.text
+    } else if (type === 'assistant/message') {
+      const text = messagePreview(data.message?.content)
+      if (text) rows.push({ seq, kind: 'output', text, step: data.step ?? step })
+    }
+  }
+  if (finishedAt !== undefined) {
+    for (const row of calls.values()) if (row.status === 'running') row.status = 'ended'
+  }
+  return { startedAt, finishedAt, reason, step, recentError, rows: rows.slice(-ACTIVITY_ROWS), truncated: rows.length > ACTIVITY_ROWS }
+}
 
 function followClassicStats(rt, sessionId, write) {
   const pending = new Map()
@@ -333,8 +376,69 @@ export function install(rt) {
     }
   }
 
+  async function groupActivity({ roomId, botId, sessionId: pinnedSession, turn: pinnedTurn, since }, signal) {
+    if (!SESSION_ID.test(roomId ?? '') || !SESSION_ID.test(botId ?? '')
+      || (pinnedTurn !== undefined && (!Number.isSafeInteger(pinnedTurn) || pinnedTurn < 0))) throw invalid('A group and member are needed')
+    await rt.load()
+    const room = rt.roomOf(roomId)
+    const bot = rt.botOf(botId)
+    if (!room?.members.includes(botId) || bot === undefined || bot.private === true || bot.privacy === true) throw missing('Group member not found')
+    const sessionId = room.sessions?.[botId]
+    const owner = rt.groupOwners.get(sessionId)
+    if (pinnedSession !== undefined && pinnedSession !== sessionId) throw missing('The group work moved to another session')
+    if (sessionId === undefined) return { status: 'starting', rows: [] }
+    if (owner?.roomId !== roomId || owner?.botId !== botId) throw missing('Group member session not found')
+    const address = { kind: 'session', sessionId }
+    await rt.loadSecrets()
+    const deadline = AbortSignal.timeout(10_000)
+    const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+    const read = params => controller().events({ address, maxMessages: 30, ...params }, readSignal)
+      .catch(error => { throw windowError(error) })
+    const page = await read({})
+    if (room.sessions?.[botId] !== sessionId || !room.members.includes(botId)) throw missing('Group member session not found')
+    const records = (page.records ?? []).map(record => record.event).filter(Boolean)
+    const live = rt.live.get(sessionId)
+    const lastStart = records.findLast(event => event.type === 'turn/start')
+    const turn = pinnedTurn ?? live?.turn ?? lastStart?.data?.turn
+    if (!Number.isSafeInteger(turn)
+      || (pinnedTurn === undefined && live?.turn === undefined && Number.isFinite(since) && (lastStart?.time ?? 0) < since)) {
+      return { status: 'starting', rows: [] }
+    }
+    let older = page
+    for (let i = 0; i < 2 && older.hasMore && !records.some(event => event.type === 'turn/start' && event.data?.turn === turn); i += 1) {
+      const beforeSeq = records[0]?.seq
+      if (!Number.isSafeInteger(beforeSeq)) break
+      older = await read({ beforeSeq })
+      const earlier = (older.records ?? []).map(record => record.event).filter(event => event?.seq < beforeSeq)
+      if (!earlier.length) break
+      records.unshift(...earlier)
+    }
+    if (room.sessions?.[botId] !== sessionId || !room.members.includes(botId)) throw missing('Group member session not found')
+    const redact = value => rt.redactGroupVault(sessionId, value)
+    const relevant = records.filter(event => event.data?.turn === turn)
+    if (relevant.length === 0 && live?.turn !== turn) throw missing('Group work details are no longer available')
+    const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn, redact)
+    const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
+    const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
+    const approval = current && rt.waitsForApproval?.(sessionId)
+    const status = approval ? 'approval'
+      : workStatus === 'paused' || workStatus === 'needs_verification' ? 'blocked'
+        : current && (rt.state.questions[sessionId] || rt.state.views[sessionId]) ? 'input'
+          : live?.turn === turn ? 'running'
+            : workStatus === 'waiting' ? 'waiting'
+              : trace.reason === 'completed' ? 'done' : trace.reason === 'aborted' ? 'stopped'
+                : trace.reason || workStatus === 'failed' ? 'failed' : 'ended'
+    return {
+      ...trace, status, sessionId, turn,
+      startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
+      trigger: preview(trigger), goal: preview(redact(goal)),
+      truncated: trace.truncated || (trace.startedAt === undefined && older.hasMore === true),
+    }
+  }
+
   rt.sessionEndpoint = async (name, body, signal) => {
     if (name !== 'page') throw missing(`Unknown endpoint session-${name}`)
+    if (body.groupActivity !== undefined) return groupActivity(body.groupActivity ?? {}, signal)
     const request = {
       address: addressOf(body),
       ...(whole(body.beforeSeq, 'beforeSeq') === undefined ? {} : { beforeSeq: whole(body.beforeSeq, 'beforeSeq') }),

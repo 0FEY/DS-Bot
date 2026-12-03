@@ -877,7 +877,7 @@ test('a reply quoting a bracketed ellipsis is not mistaken for a prune marker', 
 })
 
 // #38: a PTC group round's replies vanished once the round ended.
-test('a PTC group relay shows its replies from the sub-call, live and after reload', async () => {
+test('a PTC group relay shows its replies from the sub-call, live and after reload', async (t) => {
   const replies = [{ botId: 'writer', text: 'Hello from Writer.' }, { botId: 'chief', text: 'Hello from Chief.' }]
   const finished = program([call('group_relay', 'call-1-1:ptc:1', { content: { replies } })])
   const reloaded = shown(finished, { sessionId: 'room' })
@@ -887,7 +887,8 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
 
   const progress = [{ callId: 'other', replies: [{ botId: 'chief', text: 'Not this round.' }] }, { callId: 'call-1-1:ptc:1', replies: replies.slice(0, 1), speaking: ['chief'] }]
   const asked = []
-  const actions = { roomProgress: async (id) => { asked.push(id); return progress } }
+  const opened = []
+  const actions = { roomProgress: async (id) => { asked.push(id); return progress }, openGroupActivity: (...args) => opened.push(args) }
   const running = program([call('group_relay', 'call-1-1:ptc:1', { running: true })], { running: true })
   const relay = find(ToolCell(props(running, { sessionId: 'room', actions })), node => node.type?.name === 'GroupReplies')
   effects = []
@@ -899,6 +900,15 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   timers.clear()
   assert.deepEqual(asked, ['room'])
   assert.deepEqual(JSON.parse(JSON.stringify(sets)), [{ replies: replies.slice(0, 1), speaking: ['chief'] }])
+  const live = sets[0]
+  t.mock.method(react, 'useState', initial => [Array.isArray(initial?.speaking) ? live : typeof initial === 'function' ? initial() : initial, () => {}])
+  const { type: GroupReplies } = relay
+  const out = GroupReplies({ ...relay.props, useWork: select => select({ rooms: { room: [{ botId: chief.id, since: 42 }] } }) })
+  effects = []
+  const button = find(out, node => node.type === 'button' && node.props.className?.includes('bt-activity-open'))
+  assert.match(button.props['aria-label'], /Chief is typing.*group activity/)
+  button.props.onClick()
+  assert.deepEqual(opened, [['room', 'chief', 42]])
 })
 
 // #105: the secret and question cards of a PTC program showed nowhere.

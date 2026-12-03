@@ -1114,7 +1114,10 @@ export function install(rt) {
 
   const claimTrigger = (sessionId, entry, info) => {
     entry.info = info
-    if (rt.groupOwners.has(sessionId)) return
+    if (rt.groupOwners.has(sessionId)) {
+      if (info.role === 'room') roomWaiters.get(info.exchangeId)?.recordActivity?.(entry.turn)
+      return
+    }
     const work = rt.workOf?.(info)
     const internalWork = !answersUser(info) && rt.ownsWork?.(rt.selfOf(sessionId), work)
       && rt.workAsker(work)?.senderSessionId !== undefined

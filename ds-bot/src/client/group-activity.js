@@ -1,0 +1,103 @@
+import { createElement as h, useEffect, useState } from 'react'
+import { call } from './api.js'
+import { Elapsed } from './cells.js'
+import { t } from './i18n.js'
+import { BotMark } from './mark.js'
+import { MemberApprovals, StopMemberWork, useMemberWork } from './member-status.js'
+import { dayLabel, elapsedLabel } from './text.js'
+import { Dialog } from './ui/dialog.js'
+
+const STATUS = {
+  starting: 'Starting', running: 'Running', approval: 'Waiting for your approval',
+  input: 'Waiting for your answer', waiting: 'Waiting', blocked: 'Blocked',
+  done: 'Done', stopped: 'Stopped', failed: 'Failed', ended: 'Ended',
+}
+const TOOL_STATUS = { running: 'Running', done: 'Done', failed: 'Failed', ended: 'Ended' }
+const LIVE = new Set(['starting', 'running', 'approval', 'input', 'waiting', 'blocked'])
+
+function ActivitySection({ title, text }) {
+  return text ? h('section', null, h('h3', null, title), h('p', null, text)) : null
+}
+
+export function GroupActivityDialog({ selection, room, bot, actions, useWork, useComputer, readOnly }) {
+  const [snapshot, setSnapshot] = useState(null)
+  const [error, setError] = useState(null)
+  const { entries } = useMemberWork(room, useWork, useComputer)
+  const { roomId, botId, since } = selection
+  const entry = entries.find(item => item.id === botId)
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer
+    let pinned
+    const load = async () => {
+      try {
+        const next = await call('session-page', { groupActivity: { roomId, botId, since, ...pinned } }, controller.signal)
+        if (controller.signal.aborted) return
+        if (next.turn !== undefined) pinned = { sessionId: next.sessionId, turn: next.turn }
+        setSnapshot(next)
+        setError(null)
+        if (!LIVE.has(next.status)) return
+      } catch (failure) {
+        if (controller.signal.aborted) return
+        setError(failure.message)
+        if (failure.code === 'bot/not-found' || failure.code === 'bot/refused') return
+      }
+      timer = setTimeout(load, document.hidden ? 8000 : 1500)
+    }
+    void load()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [selection])
+  const close = actions.closeGroupActivity
+  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.turn !== undefined && !error && !readOnly
+  const approving = snapshot?.status === 'approval' && !error && entry?.state === 'ask'
+    ? { ...entry, approvals: entry.approvals.filter(item => item.roomId === roomId && item.taskId === undefined) } : null
+  const rows = snapshot?.rows ?? []
+  const started = snapshot?.startedAt
+  const finished = snapshot?.finishedAt
+  return h(Dialog, {
+    label: `View ${bot.name}’s group activity`, title: h('span', { className: 'bt-group-activity-title' },
+      h(BotMark, { bot, size: 24 }), `Activity for ${bot.name}`),
+    onClose: close, focusTrap: true, size: 'lg',
+    footer: [
+      canAct ? h(StopMemberWork, { key: 'stop', room, bot, entry, actions }) : null,
+      h('button', { key: 'chat', type: 'button', className: 'bt-soft', onClick: () => { close(); actions.openSession(bot.id) } },
+        t("Open {name}'s chat", { name: bot.name })),
+    ],
+  },
+  h('div', { className: 'bt-group-activity-body' },
+    h('div', { className: 'bt-group-activity-state' },
+      h('span', null, room.name), h('strong', { role: 'status' }, snapshot ? STATUS[snapshot.status] : t('Loading…')),
+      Number.isFinite(started) ? h('time', { dateTime: new Date(started).toISOString() }, dayLabel(started)) : null,
+      Number.isFinite(finished) && Number.isFinite(started) ? h('span', null, elapsedLabel(Math.max(0, finished - started)))
+        : Number.isFinite(started) ? h(Elapsed, { at: started, dot: false }) : null),
+    error ? h('p', { role: 'alert' }, error) : null,
+    h(ActivitySection, { title: 'Group message', text: snapshot?.trigger }),
+    h(ActivitySection, { title: 'Assignment', text: snapshot?.goal }),
+    h(ActivitySection, { title: 'Recent error', text: snapshot?.recentError }),
+    approving && !readOnly ? h(MemberApprovals, { entry: approving, bot, actions }) : null,
+    snapshot ? h('section', null,
+      h('h3', null, Number.isInteger(snapshot.step) ? `Execution · Step ${snapshot.step}` : 'Execution'),
+      snapshot.truncated ? h('p', null, 'Showing recent activity only.') : null,
+      rows.length ? h('ol', { className: 'bt-group-activity-log' }, rows.map(row => h('li', { key: row.seq },
+        h('div', { className: 'bt-group-activity-row' },
+          h('strong', null, row.kind === 'tool' ? (row.name || 'Tool call') : 'Bot output'),
+          row.status ? h('span', null, TOOL_STATUS[row.status]) : null,
+          Number.isInteger(row.step) ? h('span', null, `Step ${row.step}`) : null),
+        row.text ? h('p', null, row.text) : null)))
+        : h('p', null, 'No execution steps recorded yet.')) : null))
+}
+
+export const GROUP_ACTIVITY_CSS = `
+.bt-activity-open{max-width:100%;border:0;background:none;border-radius:8px;padding:3px 6px;font:inherit;text-align:start;cursor:pointer}
+.bt-activity-open:hover{background:var(--bt-hover)}
+.bt-activity-open:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-group-activity-title,.bt-group-activity-state,.bt-group-activity-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bt-group-activity-body{display:grid;gap:16px;overflow:auto;min-height:0;padding:12px 16px 4px;font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.bt-group-activity-state,.bt-group-activity-row>span{color:var(--bt-ink-2)}
+.bt-group-activity-state strong{color:var(--bt-ink)}
+.bt-group-activity-body h3{margin:0 0 4px;font-size:13px;line-height:18px;font-weight:600}
+.bt-group-activity-body p{margin:0;white-space:pre-wrap}
+.bt-group-activity-log{display:grid;gap:6px;list-style:none;margin:0;padding:0}
+.bt-group-activity-log li{padding:8px 12px;border:1px solid var(--bt-line-2);border-radius:12px}
+.bt-group-activity-log li>p{margin-top:4px;max-height:144px;overflow:auto}
+`
