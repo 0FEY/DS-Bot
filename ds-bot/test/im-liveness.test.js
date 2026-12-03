@@ -3,13 +3,14 @@ import { setImmediate as flush } from 'node:timers/promises'
 import { test } from 'node:test'
 import dingtalk from '../src/host/im/platforms/dingtalk.js'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
+import slack from '../src/host/im/platforms/slack.js'
 
 const FIELDS = { appId: 'fixture', appSecret: 'fixture', clientId: 'fixture', clientSecret: 'fixture' }
 const adapters = { feishu, dingtalk }
 const POLICY_DENIAL = 'Access denied due to platform policy. Untrusted gateway response.'
 const POLICY_ERROR = 'Feishu denied long-connection discovery under its platform policy. Contact Feishu support if the problem persists.'
 
-function fixture(t, name, { autoOpen = true, constructFailures = 0, pauseHandshake = false, gatewayRefusals = 0 } = {}) {
+function fixture(t, name, { autoOpen = true, constructFailures = 0, pauseHandshake = false, gatewayRefusals = 0, hang = [] } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 })
   const sockets = []
   const statuses = []
@@ -17,6 +18,18 @@ function fixture(t, name, { autoOpen = true, constructFailures = 0, pauseHandsha
   const calls = []
   let constructors = 0
   let releaseHandshake
+  // A fetch call whose path matches a `hang` prefix never answers on its own,
+  // exactly like a connection the server accepted but never responds to — but it
+  // still honors the abort signal, which a hung server's socket never would need
+  // to. Entry strings can be removed to un-hang the next attempt.
+  const hangOnce = (url, init) => hang.some(prefix => String(url).includes(prefix))
+    ? new Promise((resolve, reject) => {
+      const signal = init?.signal
+      if (signal === undefined || signal === null) return
+      if (signal.aborted) { reject(signal.reason); return }
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    : undefined
   class Socket extends EventTarget {
     readyState = 0
     sent = []
@@ -43,9 +56,11 @@ function fixture(t, name, { autoOpen = true, constructFailures = 0, pauseHandsha
   }
   const environment = {
     WebSocket: Socket, config: {},
-    async fetch(url) {
+    async fetch(url, init) {
       const path = new URL(url).pathname
       calls.push(path)
+      const hung = hangOnce(url, init)
+      if (hung !== undefined) return hung
       if (path.includes('tenant_access_token')) return Response.json({ tenant_access_token: 'fixture-token', expire: 7200 })
       if (path === '/open-apis/bot/v3/info') return Response.json({ bot: { open_id: 'fixture-bot' } })
       if (path === '/gettoken') return Response.json({ errcode: 0, access_token: 'fixture-token', expires_in: 7200 })
@@ -70,11 +85,86 @@ function fixture(t, name, { autoOpen = true, constructFailures = 0, pauseHandsha
   })
   t.after(() => handle.stop())
   return {
-    handle, sockets, statuses, messages, calls,
+    handle, sockets, statuses, messages, calls, hang,
     constructors: () => constructors,
     release: () => releaseHandshake?.(),
     async advance(ms) { t.mock.timers.tick(ms); await flush() },
+    async settle() { await flush(); await flush(); await flush() },
   }
+}
+
+// A Socket Mode fixture for slack.js: the same mocked-timer discipline as the
+// stream fixtures, with the Web API answers `apps.connections.open` and
+// `auth.test` expect. The fixture socket speaks nothing on its own — the
+// platform's `hello` is pushed by the test, or never, which is the point.
+function slackFixture(t, { hang = [] } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 })
+  const sockets = []
+  const statuses = []
+  const calls = []
+  class Socket extends EventTarget {
+    readyState = 0
+    sent = []
+    closed = 0
+    constructor(url) {
+      super()
+      this.url = url
+      sockets.push(this)
+      queueMicrotask(() => this.open())
+    }
+    open() { this.readyState = 1; this.dispatchEvent(new Event('open')) }
+    send(data) {
+      assert.equal(this.readyState, 1)
+      this.sent.push(data)
+    }
+    close() {
+      this.closed += 1
+      this.readyState = 2
+      // A socket dead enough to never say hello need not answer close either.
+    }
+    receive(data) { this.dispatchEvent(new MessageEvent('message', { data })) }
+  }
+  const environment = {
+    WebSocket: Socket, config: {},
+    async fetch(url, init) {
+      const path = new URL(url).pathname
+      calls.push(path)
+      if (hang.some(prefix => String(url).includes(prefix))) {
+        return new Promise((resolve, reject) => {
+          const signal = init?.signal
+          if (signal === undefined || signal === null) return
+          if (signal.aborted) { reject(signal.reason); return }
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }
+      if (path.endsWith('/auth.test')) return Response.json({ ok: true, user_id: 'U81', user: 'fixturebot' })
+      if (path.endsWith('/apps.connections.open')) return Response.json({ ok: true, url: 'wss://fixture.invalid/slack' })
+      return Response.json({ ok: true, ts: '1700.1' })
+    },
+    log: { warn() {} },
+  }
+  const handle = slack.connect({ appToken: 'xapp-fixture', botToken: 'xoxb-fixture' }, environment, {
+    onStatus: status => statuses.push(status),
+    async onMessage() {},
+    onAction() {},
+  })
+  t.after(() => handle.stop())
+  return {
+    handle, sockets, statuses, calls, hang,
+    async advance(ms) { t.mock.timers.tick(ms); await flush() },
+    async settle() { await flush(); await flush(); await flush() },
+  }
+}
+
+// Flushes microtask rounds until `fn` holds. Hung-fetch tests need this before
+// ticking: the abort timer is armed when the fetch is really called, and a tick
+// before that instant can never fire it.
+const flushUntil = async (fn, rounds = 30) => {
+  for (let round = 0; round < rounds; round += 1) {
+    if (fn()) return true
+    await flush()
+  }
+  return fn()
 }
 
 const pong = (interval = 90) => encodeFrame({
@@ -261,6 +351,137 @@ test('Feishu preserves already acknowledged fragments when a message continues a
   fake.sockets[1].receive(part(2))
   await flush()
   assert.equal(fake.messages.length, 1)
+})
+
+test('DingTalk times out a hung send as retryable, while stop still aborts it as stopped', async (t) => {
+  // A hung sessionWebhook POST used to hold the send queue forever: the bare
+  // stopping.signal bypassed the boundedFetch timeout entirely. Now the head
+  // wait is bounded per request: the timeout surfaces as a retryable failure
+  // (never permanent, never dropped), and a real stop still wins instantly.
+  const fake = fixture(t, 'dingtalk', { hang: ['/webhook/'] })
+  await flush()
+  assert.equal(fake.sockets.length, 1)
+  fake.sockets[0].receive(JSON.stringify({
+    type: 'CALLBACK', headers: { messageId: 'fixture-callback' },
+    data: JSON.stringify({
+      conversationType: '1', senderStaffId: 'fixture-user', msgtype: 'text',
+      text: { content: 'hello' }, sessionWebhook: 'https://fixture.invalid/webhook/fixture-session',
+    }),
+  }))
+  await fake.settle()
+  const timedOut = fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'answer' })
+  const outcome = timedOut.then(
+    () => ({ resolved: true }),
+    error => ({ permanent: error?.permanent === true, stopped: error?.stopped === true, name: error?.name }),
+  )
+  assert.equal(await flushUntil(() => fake.calls.some(path => path.includes('/webhook/'))), true, 'the webhook send was attempted')
+  await fake.advance(60_001)
+  await fake.settle()
+  const verdict = await outcome
+  assert.equal(verdict.resolved, undefined)
+  assert.equal(verdict.stopped, false, 'a timeout is not a stop')
+  assert.equal(verdict.permanent, false, 'a timeout is retryable, not permanent')
+  assert.equal(verdict.name, 'TimeoutError')
+
+  // A real stop while the same kind of send hangs still aborts it immediately,
+  // long before the timeout would fire.
+  const hanging = fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'again' })
+  const stoppedOutcome = hanging.then(
+    () => ({ resolved: true }),
+    error => ({ stopped: error?.stopped === true }),
+  )
+  await fake.settle()
+  fake.handle.stop()
+  assert.deepEqual(await stoppedOutcome, { stopped: true })
+})
+
+test('DingTalk times out a hung robot API send as retryable', async (t) => {
+  // The OpenAPI path carried the same bare stopping.signal: a hung batchSend
+  // stalled the queue the same way.
+  const fake = fixture(t, 'dingtalk', { hang: ['/oToMessages/batchSend'] })
+  await flush()
+  assert.equal(fake.sockets.length, 1)
+  const sending = fake.handle.send({ key: 'fixture-user', kind: 'direct' }, { text: 'push without a webhook' })
+  const outcome = sending.then(
+    () => ({ resolved: true }),
+    error => ({ permanent: error?.permanent === true, stopped: error?.stopped === true, name: error?.name }),
+  )
+  assert.equal(await flushUntil(() => fake.calls.some(path => path.includes('/oToMessages/batchSend'))), true, 'the robot send was attempted')
+  await fake.advance(60_001)
+  await fake.settle()
+  assert.deepEqual(await outcome, { permanent: false, stopped: false, name: 'TimeoutError' })
+})
+
+test('Slack times out a hung apps.connections.open and retries it', async (t) => {
+  // The bare stopping.signal bypassed the timeout here too: a hung connection
+  // handshake meant no error, no retry, no reconnect — forever. The retryable
+  // timeout must schedule the normal backoff instead.
+  const fake = slackFixture(t, { hang: ['/apps.connections.open'] })
+  const attempts = () => fake.calls.filter(path => path.endsWith('/apps.connections.open')).length
+  assert.equal(await flushUntil(() => attempts() === 1), true, 'the first handshake was attempted')
+  assert.equal(fake.sockets.length, 0)
+  await fake.advance(60_001)
+  await fake.settle()
+  assert.ok(fake.statuses.some(status => status.state === 'error' && /timed out/i.test(status.error)), 'the hung handshake is reported as a timeout')
+  // The retry is scheduled on the normal backoff (250 ms first) and recovers
+  // once the platform answers again.
+  fake.hang.length = 0
+  await fake.advance(250)
+  assert.equal(await flushUntil(() => attempts() >= 2), true, 'apps.connections.open was retried after the timeout')
+  assert.equal(await flushUntil(() => fake.sockets.length === 1), true, 'the retry opened the socket')
+  fake.sockets[0].receive(JSON.stringify({ type: 'hello' }))
+  await fake.settle()
+  assert.equal(fake.statuses.at(-1).state, 'ready')
+})
+
+test('Slack tears down a socket that never sends hello and reconnects', async (t) => {
+  const fake = slackFixture(t)
+  assert.equal(await flushUntil(() => fake.sockets.length === 1), true, 'the socket connected')
+  const first = fake.sockets[0]
+  await fake.advance(29_999)
+  assert.equal(first.closed, 0, 'the deadline has not fired yet')
+  await fake.advance(2)
+  await fake.settle()
+  assert.equal(first.closed, 1, 'the silent socket is torn down')
+  assert.ok(fake.statuses.some(status => /hello timed out/i.test(status.error ?? '')))
+  // A hello that arrives after the teardown must not resurrect the dead socket.
+  const statuses = fake.statuses.length
+  first.receive(JSON.stringify({ type: 'hello' }))
+  await fake.settle()
+  assert.equal(fake.statuses.length, statuses, 'a late hello is ignored')
+  await fake.advance(250)
+  assert.equal(await flushUntil(() => fake.sockets.length === 2), true, 'the reconnect opens a fresh socket')
+  fake.sockets[1].receive(JSON.stringify({ type: 'hello' }))
+  await fake.settle()
+  assert.equal(fake.statuses.at(-1).state, 'ready')
+})
+
+test('Slack disarms the hello deadline once hello arrives, and stop cancels it', async (t) => {
+  const fake = slackFixture(t)
+  assert.equal(await flushUntil(() => fake.sockets.length === 1), true, 'the socket connected')
+  const first = fake.sockets[0]
+  first.receive(JSON.stringify({ type: 'hello' }))
+  await fake.settle()
+  assert.equal(fake.statuses.at(-1).state, 'ready')
+  // Long past the deadline with a healthy hello: nothing is torn down.
+  await fake.advance(120_000)
+  await fake.settle()
+  assert.equal(first.closed, 0)
+  assert.equal(fake.sockets.length, 1)
+
+  // A second connection whose socket goes silent is still caught; stopping
+  // before the deadline must cancel the teardown and the reconnect.
+  first.dispatchEvent(new Event('close'))
+  await fake.advance(250)
+  assert.equal(await flushUntil(() => fake.sockets.length === 2), true, 'the reconnect opened a fresh socket')
+  const second = fake.sockets[1]
+  await fake.advance(15_000)
+  fake.handle.stop()
+  await fake.advance(120_000)
+  await fake.settle()
+  assert.equal(fake.sockets.length, 2, 'no reconnect opens after stop')
+  assert.equal(fake.statuses.some(status => /hello timed out/i.test(status.error ?? '')), false, 'the cancelled deadline never reports')
+  assert.equal(second.closed, 1, 'stop still closes the silent socket once')
 })
 
 for (const name of Object.keys(adapters)) {

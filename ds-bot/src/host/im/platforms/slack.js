@@ -5,11 +5,15 @@
 // trigger. Buttons are Block Kit actions; block_actions come back as
 // interactive envelopes. Wire details ported from dsh-im (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, timedFetch } from './media.js'
 import { retryDelay } from './retry.js'
 
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
+// How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
+// Without this deadline a server that accepts the connection but never speaks
+// held the adapter open forever: no close event, no reconnect, no status.
+const SOCKET_TIMEOUT = 30_000
 // A section block's `text` is capped at 3000 characters. Slack rejects the whole
 // message with invalid_blocks when one is longer, so the blocks have to be split
 // by that limit even though the message-level `text` field allows more.
@@ -96,12 +100,16 @@ export default {
     let socket
     let generation = 0
     let reconnectTimer
+    let helloTimer
     let reconnectAttempt = 0
     let selfId = ''
 
     const api = (method, params) => call(env, { botToken }, method, params)
     const openUrl = async () => {
-      const response = await env.fetch(`${apiBase(env)}apps.connections.open`, {
+      // timedFetch pairs the stop signal with a head deadline: before this, the
+      // bare stopping.signal bypassed the boundedFetch timeout, so a hung
+      // apps.connections.open stalled every reconnect forever.
+      const response = await timedFetch(env.fetch, `${apiBase(env)}apps.connections.open`, {
         method: 'POST',
         headers: { authorization: `Bearer ${appToken}` },
         signal: stopping.signal,
@@ -165,6 +173,21 @@ export default {
       reconnectTimer.unref?.()
     }
 
+    // A socket that never delivers its `hello` is torn down like a dropped one:
+    // close it (a half-open socket may never answer with a close event, so the
+    // generation moves on here rather than waiting for one) and schedule the
+    // reconnect directly, the same shape retry() uses in the other adapters.
+    const helloTimedOut = (gen, next) => {
+      if (stopped || generation !== gen || socket !== next) return
+      handlers.onStatus({ state: 'error', error: 'Slack socket hello timed out' })
+      generation += 1
+      const previous = socket
+      socket = undefined
+      try { previous?.close(4001) } catch { /* already gone */ }
+      handlers.onStatus({ state: 'connecting' })
+      scheduleReconnect(generation)
+    }
+
     const open = async () => {
       if (stopped) return
       const gen = ++generation
@@ -198,6 +221,8 @@ export default {
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (packet.type === 'hello') {
+          clearTimeout(helloTimer)
+          helloTimer = undefined
           reconnectAttempt = 0
           handlers.onStatus({ state: 'ready' })
           return
@@ -214,11 +239,19 @@ export default {
         }
       })
       next.addEventListener('close', () => {
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         if (stopped || generation !== gen) return
         handlers.onStatus({ state: 'connecting' })
         scheduleReconnect(gen)
       })
       next.addEventListener('error', () => {})
+      // The hello deadline is armed only after the socket exists: constructing
+      // it can throw, and a socket that never opens must not double with the
+      // close its refusal already produces.
+      clearTimeout(helloTimer)
+      helloTimer = setTimeout(() => helloTimedOut(gen, next), SOCKET_TIMEOUT)
+      helloTimer.unref?.()
     }
 
     handlers.onStatus({ state: 'connecting' })
@@ -343,6 +376,8 @@ export default {
         stopping.abort()
         generation += 1
         clearTimeout(reconnectTimer)
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         const previous = socket
         socket = undefined
         try { previous?.close(1000) } catch { /* not open */ }
@@ -352,7 +387,7 @@ export default {
 }
 
 async function call(env, fields, method, params) {
-  const response = await env.fetch(`${apiBase(env)}${method}`, {
+  const response = await timedFetch(env.fetch, `${apiBase(env)}${method}`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${String(fields.botToken ?? fields.appToken ?? '').trim()}`,

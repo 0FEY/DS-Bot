@@ -35,6 +35,33 @@ export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args),
   }
 }
 
+// boundedFetch above leaves every call that already carries a signal — the
+// adapters' `stopping.signal` — with no timeout at all, so a hung send or a
+// hung handshake stalled a chat's queue or a reconnect loop forever. timedFetch
+// is the same head wait bounded on top of any caller signal: the timeout fires
+// on its own clock and a caller abort (the adapter stopping) still lands at
+// once, and the caller tells them apart by its own signal being aborted — a
+// timeout surfaces as a retryable TimeoutError while a stop surfaces as stopped.
+// The timer is a plain setTimeout (not AbortSignal.timeout) so tests with
+// mocked timers can drive it, and it is disarmed as soon as the head arrives.
+export async function timedFetch(fetchImpl, url, init, timeoutMs = FETCH_TIMEOUT_MS) {
+  const parent = init?.signal ?? undefined
+  const controller = new AbortController()
+  const forward = () => controller.abort(parent?.reason)
+  if (parent !== undefined) {
+    if (parent.aborted) forward()
+    else parent.addEventListener('abort', forward, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
+  timer.unref?.()
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+    parent?.removeEventListener?.('abort', forward)
+  }
+}
+
 export function isHttpUrl(raw) {
   try {
     const { protocol } = new URL(String(raw ?? ''))
