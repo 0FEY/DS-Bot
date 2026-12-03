@@ -41994,7 +41994,7 @@ var AGENT_LOGOS = {
   }
 };
 
-// src/client/agent-routes.js
+// src/client/agent-route-ref.js
 var PREFIX = "local-";
 var CUSTOM_PREFIX = `${PREFIX}acp-`;
 var PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -42041,6 +42041,14 @@ var AGENT_BADGES = {
   "junie": ["JN", "green"],
   "iflow": ["IF", "cyan"]
 };
+var routeOf = (ref) => String(ref ?? "").split("/")[0];
+function isLocalRoute(ref) {
+  const route = routeOf(ref);
+  const cli = cliOf(route);
+  return route.startsWith(CUSTOM_PREFIX) || cli !== void 0 && AGENT_BADGES[cli] !== void 0;
+}
+
+// src/client/agent-routes.js
 var CUSTOM = ["AC", "rose"];
 var logoOf = (engine) => cliOf(engine) === void 0 ? void 0 : AGENT_LOGOS[cliOf(engine)];
 var badgeOf = (engine) => {
@@ -42048,8 +42056,6 @@ var badgeOf = (engine) => {
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM;
   return cliOf(engine) === void 0 ? void 0 : AGENT_BADGES[cliOf(engine)];
 };
-var isLocalRoute = (ref) => badgeOf(String(ref ?? "").split("/")[0]) !== void 0;
-var routeOf = (ref) => String(ref ?? "").split("/")[0];
 function modelsFor(models2, ref) {
   const list = models2 ?? [];
   return isLocalRoute(ref) ? list.filter((model) => routeOf(model.ref) === routeOf(ref)) : list.filter((model) => !isLocalRoute(model.ref));
@@ -49017,6 +49023,18 @@ var AGENT_PRESET_CSS = `
 .bt-set-hint[data-error]{color:var(--bt-danger)}
 `;
 
+// src/client/run-mode-notes.js
+function runModeNotes({ bot, roster, target, agent }) {
+  const groups = (roster.rooms ?? []).filter((room2) => room2.members?.includes(bot.id)).length;
+  const notes = [groups === 0 ? t("Its own chat starts a new part with a handoff before the next turn.") : t("Its own chat and {count} group chats each start a new part with a handoff before the next turn.", { count: groups })];
+  notes.push(t("Earlier messages stay readable. Its memory and instructions stay the same."));
+  if (!isLocalRoute(target)) return notes;
+  if ((bot.capabilities ?? []).length > 0) notes.push(t("Its shared MCP servers and skills do not reach a local agent."));
+  if (agent?.signedIn === false) notes.push(t("{agent} is not signed in. Sign in first, or its turns fail.", { agent: agent.name }));
+  if (bot.private === true) notes.push(t("The privacy rules of a private Bot do not cover the tools of a local agent."));
+  return notes;
+}
+
 // src/client/bot-draft.js
 function freshBotName(roster, base = "New Bot") {
   const taken = new Set(roster.bots.map((bot) => bot.name.toLowerCase()));
@@ -49046,16 +49064,6 @@ function avatarAfter(bot, target) {
   const logo = isLocalRoute(target) ? agentAvatar(routeOf(target))?.image : void 0;
   if (logo !== void 0) return { avatar: { ...rest, image: logo } };
   return { avatar: Object.keys(rest).length > 0 ? rest : null };
-}
-function runModeNotes({ bot, roster, target, agent }) {
-  const groups = (roster.rooms ?? []).filter((room2) => room2.members?.includes(bot.id)).length;
-  const notes = [groups === 0 ? t("Its own chat starts a new part with a handoff before the next turn.") : t("Its own chat and {count} group chats each start a new part with a handoff before the next turn.", { count: groups })];
-  notes.push(t("Earlier messages stay readable. Its memory and instructions stay the same."));
-  if (!isLocalRoute(target)) return notes;
-  if ((bot.capabilities ?? []).length > 0) notes.push(t("Its shared MCP servers and skills do not reach a local agent."));
-  if (agent?.signedIn === false) notes.push(t("{agent} is not signed in. Sign in first, or its turns fail.", { agent: agent.name }));
-  if (bot.private === true) notes.push(t("The privacy rules of a private Bot do not cover the tools of a local agent."));
-  return notes;
 }
 
 // src/client/run-mode-confirmation.js

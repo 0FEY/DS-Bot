@@ -1,6 +1,7 @@
 // Plain helpers for the Create Bot form and the Runs on card, kept free of React so tests can load them.
 import { agentAvatar, isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
-import { t } from './i18n.js'
+
+export { runModeNotes } from './run-mode-notes.js'
 
 export function freshBotName(roster, base = 'New Bot') {
   const taken = new Set(roster.bots.map(bot => bot.name.toLowerCase()))
@@ -40,18 +41,4 @@ export function avatarAfter(bot, target) {
   const logo = isLocalRoute(target) ? agentAvatar(routeOf(target))?.image : undefined
   if (logo !== undefined) return { avatar: { ...rest, image: logo } }
   return { avatar: Object.keys(rest).length > 0 ? rest : null }
-}
-
-// What the change does to this Bot, in the words the confirmation shows.
-export function runModeNotes({ bot, roster, target, agent }) {
-  const groups = (roster.rooms ?? []).filter(room => room.members?.includes(bot.id)).length
-  const notes = [groups === 0
-    ? t('Its own chat starts a new part with a handoff before the next turn.')
-    : t('Its own chat and {count} group chats each start a new part with a handoff before the next turn.', { count: groups })]
-  notes.push(t('Earlier messages stay readable. Its memory and instructions stay the same.'))
-  if (!isLocalRoute(target)) return notes
-  if ((bot.capabilities ?? []).length > 0) notes.push(t('Its shared MCP servers and skills do not reach a local agent.'))
-  if (agent?.signedIn === false) notes.push(t('{agent} is not signed in. Sign in first, or its turns fail.', { agent: agent.name }))
-  if (bot.private === true) notes.push(t('The privacy rules of a private Bot do not cover the tools of a local agent.'))
-  return notes
 }

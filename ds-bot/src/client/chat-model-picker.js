@@ -1,6 +1,6 @@
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { ChatModelConfirmation } from './chat-model-confirmation.js'
-import { isLocalRoute, routeOf } from './agent-routes.js'
+import { isLocalRoute, routeOf } from './agent-route-ref.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
 import { useLinger } from './motion.js'

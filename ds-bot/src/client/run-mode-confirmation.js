@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useState } from 'react'
 import { call } from './api.js'
-import { runModeNotes } from './bot-draft.js'
+import { runModeNotes } from './run-mode-notes.js'
 import { t } from './i18n.js'
 
 // The CLIs found on this machine and the custom agents, read when the list is about to show.

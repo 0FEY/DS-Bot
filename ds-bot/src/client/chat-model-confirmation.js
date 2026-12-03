@@ -1,6 +1,6 @@
 import { createElement as h } from 'react'
 import { RunModeConfirmation, useLocalAgents } from './run-mode-confirmation.js'
-import { isLocalRoute } from './agent-routes.js'
+import { isLocalRoute } from './agent-route-ref.js'
 import { t } from './i18n.js'
 import { Dialog } from './ui/dialog.js'
 
