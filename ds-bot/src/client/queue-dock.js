@@ -221,42 +221,18 @@ export function QueueDockPresenter({
 // One item renders directly; several default to a collapsible count header; an
 // empty queue renders nothing. Rows still in flight show a sending state with
 // disabled actions until their queue rows arrive.
-export function QueueDock({ sessionId, useRoster, useSession, useProjection, loadMaskedQueue, updateQueue, loadImage, renderFactorySlot, actions }) {
-  const rosterReady = useRoster?.(roster => roster.ready) ?? true
-  const group = useRoster?.(roster => roster.roomsById?.[sessionId] !== undefined
-    || roster.rooms?.some(room => room.parts?.includes(sessionId)) === true
-    || roster.byId?.[sessionId]?.tasks?.some(task => task.roomId !== undefined
-      && (task.sessionId === sessionId || task.parts?.includes(sessionId))) === true) ?? false
-  const locked = useRoster?.(roster => roster.secretStore?.locked === true) ?? false
-  const nextTurn = useProjection?.('inbox')?.['next-turn']
-  const request = useMemo(() => (rosterReady && group && loadMaskedQueue
-    ? { sessionId, loadMaskedQueue } : null), [rosterReady, group, sessionId, loadMaskedQueue, nextTurn, locked])
-  const [masked, setMasked] = useState(null)
-  useEffect(() => {
-    if (request === null) return undefined
-    let stale = false
-    void Promise.resolve().then(() => request.loadMaskedQueue(request.sessionId)).then(rows => {
-      if (!stale && Array.isArray(rows)) setMasked({ request, rows })
-    }).catch(() => {})
-    return () => { stale = true }
-  }, [request])
-
-  // The raw projection only invalidates the group's host result; neither it nor
-  // the local pending text may be rendered before the host can mask it.
-  const sourceRows = !rosterReady ? EMPTY_QUEUE
-    : group ? (masked !== null && masked.request === request ? masked.rows : EMPTY_QUEUE)
-      : nextTurn ?? EMPTY_QUEUE
+export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+  const inbox = useProjection?.('inbox')
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE
   const queue = useMemo(() => {
-    const rows = sourceRows.filter(row => OWN_QUEUE_KINDS.has(row.source?.kind))
+    const rows = (inbox?.['next-turn'] ?? EMPTY_QUEUE).filter(row => OWN_QUEUE_KINDS.has(row.source?.kind))
     const inChat = new Set(pendingSubmissions.filter(item => item.placement === 'transcript').map(item => item.requestId))
     return inChat.size === 0 ? rows : rows.filter(({ source }) => source === null || typeof source !== 'object' || !('rpcId' in source) || !inChat.has(source.rpcId))
-  }, [sourceRows, pendingSubmissions])
+  }, [inbox, pendingSubmissions])
   const pendingQueue = useMemo(() => {
-    if (!rosterReady || group) return EMPTY_QUEUE
     const admitted = new Set(queue.flatMap(({ source }) => (source !== null && typeof source === 'object' && 'rpcId' in source) ? [source.rpcId] : []))
     return pendingSubmissions.filter(submission => submission.placement === 'queued' && !admitted.has(submission.requestId))
-  }, [rosterReady, group, pendingSubmissions, queue])
+  }, [pendingSubmissions, queue])
   const running = useSession?.((s) => s.running) === true
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === undefined || s.subagent.address?.mode === 'continuable') ?? true
   if (queue.length + pendingQueue.length === 0) return null

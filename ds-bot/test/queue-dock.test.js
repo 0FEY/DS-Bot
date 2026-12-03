@@ -5,7 +5,6 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
-import { makeStatefulReact } from './stateful-react.js'
 
 // jsdom comes from the harness that test/harness-resolve.mjs found, like the dsh packages.
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -89,94 +88,4 @@ test('a user send still in flight shows as sending', () => {
   const { rows, texts } = collect(tree)
   assert.equal(rows.length, 1)
   assert.ok(texts.includes('Sending…'))
-})
-
-const settle = () => new Promise(resolve => setImmediate(resolve))
-
-function statefulDock(t, props) {
-  const harness = makeStatefulReact()
-  const bundle = { exports: {} }
-  runInNewContext(outputFiles[0].text, {
-    module: bundle, exports: bundle.exports,
-    document: dom.window.document,
-    window: { matchMedia: () => ({ matches: false }) },
-    require: name => (name === 'react' ? harness.React : {}),
-  })
-  t.after(() => harness.unmount())
-  return () => harness.render(harness.React.createElement(bundle.exports.QueueDock, props))
-}
-
-function find(node, predicate) {
-  if (Array.isArray(node)) return node.map(child => find(child, predicate)).find(Boolean)
-  if (node === null || typeof node !== 'object') return undefined
-  return predicate(node) ? node : find(node.children, predicate)
-}
-
-test('the group queue shows only current host-masked rows and keeps action IDs', async (t) => {
-  const sessionId = 'room-part'
-  let roster = { ready: false }
-  let nextTurn = [row('raw-1', 'schedule', 'unmasked secret purpose')]
-  const requests = []
-  const actions = []
-  const draw = statefulDock(t, {
-    sessionId,
-    useRoster: select => select(roster),
-    useProjection: () => ({ 'next-turn': nextTurn }),
-    useSession: select => select({ pendingSubmissions: [{ requestId: 'r1', placement: 'queued', text: 'raw pending text', attachments: [] }] }),
-    loadMaskedQueue: id => new Promise((resolve, reject) => requests.push({ id, resolve, reject })),
-    updateQueue: async (id, action) => { actions.push([id, action.kind]); return { ok: true } },
-  })
-  assert.equal(draw(), null)
-  await settle()
-  assert.equal(requests.length, 0)
-
-  roster = { ready: true, roomsById: { [sessionId]: { id: 'room' } }, secretStore: { locked: false } }
-  assert.equal(draw(), null)
-  await settle()
-  assert.equal(requests[0].id, sessionId)
-  requests[0].reject(new Error('connection error'))
-  await settle()
-  assert.equal(draw(), null)
-
-  nextTurn = [row('raw-2', 'schedule', 'another unmasked purpose')]
-  assert.equal(draw(), null)
-  await settle()
-  assert.equal(requests.length, 2)
-  requests[1].resolve([row('raw-2', 'schedule', 'masked task')])
-  await settle()
-  const masked = draw()
-  assert.match(JSON.stringify(masked), /masked task/)
-  assert.doesNotMatch(JSON.stringify(masked), /unmasked purpose|raw pending text/)
-  assert.ok(find(masked, node => node.props?.['data-queue-id'] === 'raw-2'))
-  find(masked, node => node.props?.['aria-label'] === 'Delete queued message').props.onClick()
-  await settle()
-  assert.deepEqual(actions, [['raw-2', 'remove']])
-
-  roster = { ...roster, secretStore: { locked: true } }
-  assert.equal(draw(), null, 'the old unlocked projection is invalidated immediately')
-  await settle()
-  assert.equal(requests.length, 3)
-  roster = { ...roster, secretStore: { locked: false } }
-  assert.equal(draw(), null)
-  await settle()
-  assert.equal(requests.length, 4)
-  requests[2].resolve([row('raw-2', 'schedule', 'stale lock view')])
-  await settle()
-  assert.equal(draw(), null)
-  requests[3].resolve([])
-  await settle()
-  assert.equal(draw(), null)
-})
-
-test('a private session still uses its local queue and never requests the masked queue', async (t) => {
-  let requests = 0
-  const draw = statefulDock(t, {
-    sessionId: 'private',
-    useRoster: select => select({ ready: true, roomsById: { room: { id: 'room' } }, secretStore: { locked: true } }),
-    useProjection: () => ({ 'next-turn': [row('private-1', 'user', 'private draft')] }),
-    loadMaskedQueue: async () => { requests += 1; return [] },
-  })
-  assert.match(JSON.stringify(draw()), /private draft/)
-  await settle()
-  assert.equal(requests, 0)
 })

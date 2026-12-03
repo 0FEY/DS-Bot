@@ -789,11 +789,8 @@ export function apply(ctx) {
   }, 'ds-bot: settings shell')
   // The queue dock's per-session verbs, supplied the way the shell's own dock
   // injects them (the session facade and the conversation service).
-  const loadMaskedQueue = async sessionId => (await call('session-controls', { sessionId }))?.queue
   const queueFace = (sessionId) => ({
     ...face(),
-    sessionId,
-    loadMaskedQueue,
     updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
