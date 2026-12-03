@@ -126,8 +126,7 @@ const sameDraftQuotes = (a, b) => a.length === b.length && a.every((item, i) => 
 const draftRevision = id => lruGet(draftRevisions, id)?.revision
 let lastDraftPersisted = true
 const writeDraft = (entry) => {
-  const retry = draftSends.get(entry.chatId)
-  if (retry && !sameSendDraft(retry, entry.chatId, composeQuotedMessage(entry.quotes ?? [], entry.text.trim()), entry.files)) {
+  if (entry.text.trim() === '' && !entry.quotes?.length && entry.files.length === 0) {
     draftSends.delete(entry.chatId)
   }
   const previous = lruGet(draftRevisions, entry.chatId)
@@ -2253,7 +2252,9 @@ export const Composer = memo(function Composer({
       onChange: (event) => {
         const draft = [...activeSends].find(item => sameSendDraft(item, chatKey, composeQuotedMessage(quotes, text.trim()), attachments))
         if (draft && event.target.value !== text) removeSentDraftParts(draft)
-        if (event.target.value.trim() !== textRef.current.trim()) draftSends.delete(chatKey)
+        if (event.target.value.trim() === '' && quotesRef.current.length === 0 && attachmentsRef.current.length === 0) {
+          draftSends.delete(chatKey)
+        }
         noteTextEdit()
         textRef.current = event.target.value
         setText(textRef.current)

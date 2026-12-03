@@ -317,6 +317,35 @@ test('clearing an unconfirmed draft and typing the same message starts a new sen
   }
 })
 
+test('undoing an attachment addition keeps the unconfirmed send request ID', async () => {
+  const ids = []
+  const waitForSend = ({ requestId }) => {
+    ids.push(requestId)
+    if (ids.length <= 2) {
+      throw Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable', details: { requestId } })
+    }
+    return true
+  }
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(ids.length, 2)
+    const file = { name: 'extra.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
+    const picker = all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    picker.props.onChange({ target: { files: [file], value: '' } })
+    await tick()
+    all(tree(), n => n.props?.className === 'dsb-attach-x')[0].props.onClick()
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.deepEqual(ids, [ids[0], ids[0], ids[0]])
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
 test('acknowledging sent text leaves a follow-up attachment without the sent text', async () => {
   let acknowledge
   const waitForSend = () => new Promise(resolve => { acknowledge = resolve })
