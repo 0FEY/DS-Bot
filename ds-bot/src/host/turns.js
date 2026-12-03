@@ -2130,6 +2130,11 @@ export function install(rt) {
           const onRetryFailed = (label, error) => {
             entry.retrying = false
             rt.warn(label, id, error)
+            if (error?.delivered === true) {
+              // The retry message was already enqueued into the agent before a post-enqueue
+              // flush error; retain the active claim and let the queued retry turn settle it.
+              return
+            }
             if (typeof info?.coordWorkId === 'string' && info.coordWorkId !== '') {
               try {
                 const work = rt.coordDb?.getWork?.(info.coordWorkId)

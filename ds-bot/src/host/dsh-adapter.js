@@ -387,6 +387,14 @@ export function install(rt) {
     typeof deliveryKey === 'string' && deliveryKey !== '' && deliveryEvidenceKeys(source).includes(deliveryKey)
   )
 
+  const matchesActiveRetryDelivery = (source, active) => (
+    active !== undefined
+    && typeof source?.coordDeliveryKey === 'string' && source.coordDeliveryKey !== ''
+    && source.coordWorkId === active.workId
+    && source.coordClaimToken === active.claimToken
+    && source.coordDeliveryKey === active.deliveryKey
+  )
+
   const recordTurnDeliveryEvidence = (sessionId, turn, source) => {
     if (!Number.isInteger(turn)) return
     let observed = turnObservedUserMessages.get(sessionId)
@@ -394,6 +402,15 @@ export function install(rt) {
     observed.add(turn)
     if (observed.size > 80) observed.delete(observed.values().next().value)
     const keys = deliveryEvidenceKeys(source)
+    // Auto-retries of a card continuation get a fresh send idempotencyKey while
+    // carrying the original claim key in `coordDeliveryKey`. Only credit that copied
+    // claim key as turn evidence when workId + claimToken + deliveryKey all match the
+    // live claim on this session, so a superseded retry never gains cancel authority
+    // over a replacement claim.
+    const active = activeClaims.get(sessionId)
+    if (matchesActiveRetryDelivery(source, active) && !keys.includes(source.coordDeliveryKey)) {
+      keys.push(source.coordDeliveryKey)
+    }
     if (keys.length === 0) return
     let byTurn = turnDeliveryEvidence.get(sessionId)
     if (byTurn === undefined) turnDeliveryEvidence.set(sessionId, byTurn = new Map())
@@ -403,13 +420,15 @@ export function install(rt) {
     if (byTurn.size > 80) byTurn.delete(byTurn.keys().next().value)
   }
 
-  const isDeliveryQueuedInLiveInbox = (sessionId, deliveryKey) => {
+  const isDeliveryQueuedInLiveInbox = (sessionId, active) => {
+    const deliveryKey = typeof active === 'string' ? active : active?.deliveryKey
     if (typeof deliveryKey !== 'string' || deliveryKey === '') return false
     const inbox = serviceOf(ctx, 'agents')?.get?.(sessionId)?.inbox
     if (!inbox) return false
+    const claim = typeof active === 'object' ? active : activeClaims.get(sessionId)
     for (const bucket of [inbox.nextStep, inbox.nextTurn]) {
       for (const msg of Array.isArray(bucket) ? bucket : []) {
-        if (matchesIdempotency(msg?.source, deliveryKey)) return true
+        if (matchesIdempotency(msg?.source, deliveryKey) || matchesActiveRetryDelivery(msg?.source, claim)) return true
       }
     }
     return false
@@ -2245,7 +2264,7 @@ export function install(rt) {
           const turnCommittedAny = event.hadUserMessage === true
             || (turnEvidence !== undefined && turnEvidence.size > 0)
             || turnHadObservedUserMessage
-          const deliveryStillParked = isDeliveryQueuedInLiveInbox(sessionId, active.deliveryKey)
+          const deliveryStillParked = isDeliveryQueuedInLiveInbox(sessionId, active)
           if (!turnCommittedAny && !deliveryStillParked) {
             // This turn never committed any user/message, carries zero exact delivery evidence,
             // and the active delivery is no longer queued in the live inbox: release the claim

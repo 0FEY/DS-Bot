@@ -2562,4 +2562,125 @@ describe('PR #2951 concurrency review regressions', () => {
     )
     assert.deepEqual(currentDecision, { kind: 'enter', messages: [currentCopy] }, 'current copy with matching claimToken must still be accepted cleanly')
   })
+
+  it('auto-retry post-enqueue flush error (error.delivered === true) retains the claim instead of settling failed', async () => {
+    const host = await bootTurnsRetryHost('retry-post-enqueue-flush-error')
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-retry-delivered-child',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId: 'sess-worker',
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'run report', wake: true })
+
+    await host.rt.kickScheduler({ workId: work.workId })
+    const agent = host.agentOf('sess-worker')
+    assert.equal(agent.calls.length, 1)
+    const first = agent.calls[0]
+    const activeClaimToken = first.source.coordClaimToken
+    const activeDeliveryKey = first.source.coordDeliveryKey
+    host.run('sess-worker', 1, first)
+
+    // Simulate `deliver()` succeeding at enqueue but failing on the post-enqueue session flush
+    // (`deliver` tags that rejection with `error.delivered = true`).
+    const originalFlush = host.ctx.sessions.flush
+    host.ctx.sessions.flush = async () => {
+      throw Object.assign(new Error('disk flush timeout'), { code: 'EIO' })
+    }
+    try {
+      host.emit('sess-worker', 'assistant/message', {
+        message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+      })
+      host.emit('sess-worker', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+      await waitUntil(() => agent.calls.length === 2, 2_000)
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+    } finally {
+      host.ctx.sessions.flush = originalFlush
+    }
+
+    const afterFlushErr = host.rt.coordDb.getWork(work.workId)
+    assert.equal(afterFlushErr.status, 'running', 'post-enqueue flush failure must not force-fail the work')
+    assert.equal(afterFlushErr.claimToken, activeClaimToken)
+    assert.equal(afterFlushErr.activeDeliveryKey, activeDeliveryKey)
+
+    // The already-queued retry turn still executes and settles the work as done.
+    const retryMsg = agent.calls[1]
+    host.run('sess-worker', 2, retryMsg)
+    host.emit('sess-worker', 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Report complete' }] },
+    })
+    host.emit('sess-worker', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await waitUntil(() => host.rt.coordDb.getWork(work.workId).status === 'done', 2_000)
+  })
+
+  it('cancelling a delegated work aborts a running card-continuation retry turn, while a superseded retry never grants cancel authority', async () => {
+    const host = await bootTurnsRetryHost('card-retry-cancel-authority')
+    const sessionId = 'sess-worker'
+    const agent = host.agentOf(sessionId)
+    const work = addCardWork(host.rt, { workId: 'w-card-retry-cancel', sessionId, cardId: 'card-retry-cancel', callId: 'call-retry-cancel' })
+    let cancelCalls = 0
+    agent.cancel = () => { cancelCalls += 1 }
+
+    // Resolve the question wait and claim via direct continuation (the same path answerQuestion uses).
+    host.rt.coordDb.resolveWait({ waitId: waitOf(host.rt, work.workId).waitId, resolution: { selected: ['Yes'] } })
+    const sent = await host.rt.sendDirectContinuation({
+      sessionId,
+      workId: work.workId,
+      coordWaitTarget: 'question:card-retry-cancel',
+      content: [{ type: 'text', text: 'User chose Yes' }],
+      source: { kind: REPLY_KIND, cardId: 'card-retry-cancel' },
+      idempotencyKey: 'card-answer:card-retry-cancel',
+    })
+    assert.equal(sent.sent, true)
+    assert.equal(agent.calls.length, 1)
+    const cardMsg = agent.calls[0]
+    assert.equal(cardMsg.source.coordDeliveryKey, 'card-answer:card-retry-cancel')
+
+    // Turn 1 writes a tool call as text -> triggers auto-retry with a fresh idempotencyKey
+    // while carrying `coordDeliveryKey` + `coordClaimToken`.
+    host.run(sessionId, 1, cardMsg)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await waitUntil(() => agent.calls.length === 2, 2_000)
+    const retryMsg = agent.calls[1]
+    assert.notEqual(retryMsg.source.idempotencyKey, cardMsg.source.coordDeliveryKey, 'card retry carries a fresh send idempotencyKey')
+    assert.equal(retryMsg.source.coordDeliveryKey, cardMsg.source.coordDeliveryKey)
+    assert.equal(retryMsg.source.coordClaimToken, cardMsg.source.coordClaimToken)
+
+    // Turn 2 (the retry turn) starts and commits its user/message while the agent is actively running.
+    agent.status = 'running'
+    host.run(sessionId, 2, retryMsg)
+
+    // Cancelling the work while Turn 2 is running MUST cancel the live agent turn.
+    await host.rt.abortWorkExecution({ workId: work.workId, sessionId }, { reason: 'user cancelled' })
+    assert.equal(cancelCalls, 1, 'cancelling must abort the running card-continuation retry turn')
+    assert.equal(host.rt.coordDb.getWork(work.workId).status, 'stopped')
+    host.emit(sessionId, 'turn/end', { turn: 2, reason: { kind: 'aborted' } })
+    agent.status = 'idle'
+
+    // Now verify that a superseded retry (stale coordClaimToken) committing on a newer turn
+    // does NOT grant cancellation authority over a replacement claim on the same session.
+    const work2 = host.rt.coordDb.createWork({ workId: 'w-card-retry-replacement', botId: 'worker', kind: 'task', status: 'queued', sessionId }).work
+    host.rt.coordDb.receiveMessage({ workId: work2.workId, kind: 'request', bodyPreview: 'new task', wake: true })
+    await host.rt.kickScheduler({ workId: work2.workId })
+    const replacementMsg = agent.calls.at(-1)
+    assert.equal(replacementMsg.source.coordWorkId, work2.workId)
+
+    agent.status = 'running'
+    host.run(sessionId, 3, {
+      content: 'stale retry',
+      source: {
+        ...retryMsg.source,
+        coordWorkId: work2.workId,
+        coordDeliveryKey: replacementMsg.source.coordDeliveryKey,
+        coordClaimToken: 'stale-claim-token',
+      },
+    })
+    await host.rt.abortWorkExecution({ workId: work2.workId, sessionId }, { reason: 'user cancelled replacement' })
+    assert.equal(cancelCalls, 1, 'superseded retry with mismatched claimToken must not grant cancel authority over the live turn')
+  })
 })
