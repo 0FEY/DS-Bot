@@ -30,6 +30,15 @@ const isNotFoundSessionError = (error) => (
   || error?.name === 'WorkspaceUnknownSessionError'
 )
 
+const WRITE_LEASE_LOSS_CODES = new Set([
+  'ELOCKLOST',
+  'bot/read-only',
+  'coordination/readonly',
+  'coordination/closed',
+  'plugin/disposed',
+])
+const isWriteLeaseLossError = error => WRITE_LEASE_LOSS_CODES.has(error?.code)
+
 const INTERRUPTED_TOOL_ERROR_CODES = new Set(['TOOL_OUTCOME_UNKNOWN', 'TOOL_NOT_STARTED'])
 const TRANSIENT_FAILURE_CODES = new Set(['RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'LOCAL_AGENT_BUSY'])
 const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529])
@@ -1131,7 +1140,13 @@ export function install(rt) {
     const timer = setTimeout(() => {
       transientRetryTimers.delete(workId)
       if (disposed) return
-      const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      let coordDb
+      try {
+        coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return
+        throw error
+      }
       if (isStopped(coordDb)) return
       try {
         const latest = coordDb.getWork(workId)
@@ -1143,7 +1158,7 @@ export function install(rt) {
           queueMicrotask(() => void kickScheduler({ workId }))
         }
       } catch (error) {
-        if (!isStopped(coordDb)) rt.warn?.('ds-bot: transient retry for work %s failed: %s', workId, error?.message ?? error)
+        if (!isStopped(coordDb) && !isWriteLeaseLossError(error)) rt.warn?.('ds-bot: transient retry for work %s failed: %s', workId, error?.message ?? error)
       }
     }, boundedDelay)
     timer.unref?.()
@@ -1201,7 +1216,13 @@ export function install(rt) {
   let transientRetryRestoreNeeded = true
   const restoreTransientRetries = () => {
     if (disposed || !transientRetryRestoreNeeded || rt.readOnly?.() !== undefined) return
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return
+      throw error
+    }
     if (isStopped(coordDb)) return
     transientRetryRestoreNeeded = false
     let paused
@@ -1363,7 +1384,7 @@ export function install(rt) {
         ignoreWaitTargetIds: [typeof source.coordWaitTarget === 'string' ? source.coordWaitTarget : undefined].filter(Boolean),
       })
     } catch (error) {
-      if (!disposed && error?.code !== 'coordination/closed') {
+      if (!disposed && !isWriteLeaseLossError(error)) {
         rt.warn?.('ds-bot: claiming direct continuation for work %s failed: %s', workId, error?.message ?? error)
       }
       return undefined
@@ -1463,7 +1484,7 @@ export function install(rt) {
           preStepAcceptedContinuations.delete(flushKey)
         }
       } catch (error) {
-        if (!disposed && error?.code !== 'coordination/closed' && error?.code !== 'plugin/disposed') {
+        if (!disposed && !isWriteLeaseLossError(error)) {
           rt.warn?.('ds-bot: durable flush for direct continuation %s on %s failed: %s', idempotencyKey, sessionId, error?.message ?? error)
         }
       } finally {
@@ -1568,7 +1589,13 @@ export function install(rt) {
   const scanPendingDirectContinuations = () => {
     if (pendingContinuationScan !== null) return pendingContinuationScan
     pendingContinuationScan = (async () => {
-      const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      let coordDb
+      try {
+        coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return
+        throw error
+      }
       if (isStopped(coordDb)) return
       let works = []
       try { works = coordDb.listWorks({ activeOnly: true, limit: null }) } catch { return }
@@ -1801,7 +1828,14 @@ export function install(rt) {
       clearRetryTimer()
       return
     }
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch (error) {
+      if (!isWriteLeaseLossError(error)) throw error
+      clearRetryTimer()
+      return
+    }
     if (isStopped(coordDb)) {
       clearRetryTimer()
       return
@@ -1907,7 +1941,13 @@ export function install(rt) {
     if (disposed || rt.readOnly?.() !== undefined || typeof workId !== 'string' || workId === '') {
       return { requeued: false, reason: 'stopped' }
     }
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+      throw error
+    }
     if (isStopped(coordDb) || typeof coordDb.requeueStrandedRunningWork !== 'function') {
       return { requeued: false, reason: 'stopped' }
     }
@@ -1926,7 +1966,13 @@ export function install(rt) {
     // If an in-memory claim still points at this work (e.g. a mock agent before its turn
     // flipped status), only requeue synchronously when strictly newer unread waking input
     // arrived after the claimed inbox watermark (such as an `answer_work` reply after `ask_back`).
-    const res = coordDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: hasLiveClaimRecord })
+    let res
+    try {
+      res = coordDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: hasLiveClaimRecord })
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+      throw error
+    }
     if (res?.requeued === true) {
       releaseAllWorkClaims(workId, candidateSids)
     }
@@ -1943,7 +1989,13 @@ export function install(rt) {
     if (syncRes?.requeued === true || syncRes?.reason !== 'no_unread_waking') return syncRes
     const existing = pendingStrandedVerifications.get(workId)
     if (existing !== undefined) return existing
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+      throw error
+    }
     if (isStopped(coordDb)) return { requeued: false, reason: 'stopped' }
     const snapshot = coordDb.getWork(workId)
     if (!snapshot || snapshot.status !== 'running' || typeof snapshot.activeDeliveryKey !== 'string' || snapshot.activeDeliveryKey === '') {
@@ -1961,7 +2013,13 @@ export function install(rt) {
         return { requeued: false, reason: 'delivery_status_error' }
       }
       if (disposed || rt.readOnly?.() !== undefined) return { requeued: false, reason: 'stopped' }
-      const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      let latestDb
+      try {
+        latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+        throw error
+      }
       if (isStopped(latestDb) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
         return { requeued: false, reason: 'stopped' }
       }
@@ -1989,7 +2047,13 @@ export function install(rt) {
         return { requeued: false, reason: reasonTag }
       }
 
-      const rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
+      let rec
+      try {
+        rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
+        throw error
+      }
       if (rec?.requeued === true) {
         releaseAllWorkClaims(workId, currentSids)
         if (kick) void kickScheduler({ workId })
@@ -2011,7 +2075,13 @@ export function install(rt) {
   // still ready (#2808, #2947).
   const reconcileScheduler = ({ reason = 'runtime_reconcile', kick = true } = {}) => {
     if (disposed || rt.readOnly?.() !== undefined) return { swept: 0, kicked: false }
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { swept: 0, kicked: false }
+      throw error
+    }
     if (isStopped(coordDb)) return { swept: 0, kicked: false }
     let recoveredRunning = 0
     if (pumping === null) {
@@ -2036,7 +2106,7 @@ export function install(rt) {
       try {
         healed = coordDb.reconcileRuntimeInvariants({ reason, busySessionIds })
       } catch (error) {
-        if (!disposed && error?.code !== 'coordination/closed') {
+        if (!disposed && !isWriteLeaseLossError(error)) {
           rt.warn?.('ds-bot: runtime coordination reconcile failed: %s', error?.message ?? error)
         }
         return { swept: recoveredRunning, kicked: false }
@@ -2357,7 +2427,7 @@ export function install(rt) {
       }
       if (sendAttempted && error && typeof error === 'object') error.sendAttempted = true
       releaseClaimRecord(sessionId, claimRecord)
-      if (isStopped(coordDb) || error?.code === 'coordination/closed' || error?.code === 'plugin/disposed') {
+      if (isStopped(coordDb) || isWriteLeaseLossError(error)) {
         return 'stopped'
       }
       rt.warn?.('ds-bot: dispatching work %s to %s failed: %s', work.workId, sessionId, error?.message ?? error)
@@ -2385,7 +2455,7 @@ export function install(rt) {
       try {
         status = await queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })
       } catch (statusError) {
-        if (isStopped(coordDb) || statusError?.code === 'coordination/closed') return 'stopped'
+        if (isStopped(coordDb) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)
         coordDb.pauseWork(work.workId, {
           status: 'needs_verification',
@@ -2420,7 +2490,13 @@ export function install(rt) {
 
   function kickScheduler({ botId, workId, throwOnError = false, suppressParentNotify = true } = {}) {
     if (disposed || rt.readOnly?.() !== undefined) return Promise.resolve()
-    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    let coordDb
+    try {
+      coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return Promise.resolve()
+      throw error
+    }
     if (isStopped(coordDb)) return Promise.resolve()
     restoreTransientRetries()
     ensureReconcileTimer()
@@ -2464,8 +2540,8 @@ export function install(rt) {
             }
 
             const claimAndDispatch = async (filter) => {
-              if (rt.readOnly?.() !== undefined || isStopped(rt.coordDb)) return false
               try {
+                if (rt.readOnly?.() !== undefined || isStopped(rt.coordDb)) return false
                 const claim = rt.coordDb.claimReady({
                   ...filter,
                   respectWorkspaceLock: true,
@@ -2491,7 +2567,7 @@ export function install(rt) {
                 dispatched += 1
                 return true
               } catch (error) {
-                if (disposed || error?.code === 'coordination/closed') return false
+                if (disposed || isWriteLeaseLossError(error)) return false
                 throw error
               }
             }
@@ -2514,6 +2590,8 @@ export function install(rt) {
               }
             }
           }
+        } catch (error) {
+          if (!isWriteLeaseLossError(error)) throw error
         } finally {
           pumping = null
           void scanPendingDirectContinuations()
@@ -3254,7 +3332,13 @@ export function install(rt) {
   // queued deliveries (`status: 'queued'`) in DSH without duplicating inbox entries.
   async function adoptActiveDelivery(work, sessionId, deliveryStatus) {
     if (!work || typeof sessionId !== 'string' || sessionId === '') return { adopted: false, woken: false }
-    const coordDb = rt.coordDb
+    let coordDb
+    try {
+      coordDb = rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { adopted: false, woken: false }
+      throw error
+    }
     if (!coordDb || coordDb.readonly || coordDb.isClosed()) return { adopted: false, woken: false }
 
     const key = work.activeDeliveryKey
@@ -3385,7 +3469,7 @@ export function install(rt) {
       return { adopted: reconciled.action === 'adopt_live', woken: false, reconciled }
     } catch (error) {
       releaseClaimRecord(sessionId, claimRecord)
-      if (isStopped(coordDb) || error?.code === 'coordination/closed' || error?.code === 'plugin/disposed') {
+      if (isStopped(coordDb) || isWriteLeaseLossError(error)) {
         return { adopted: false, woken: false }
       }
       rt.warn?.('ds-bot: adopting queued delivery for %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)

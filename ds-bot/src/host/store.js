@@ -389,6 +389,10 @@ export function install(rt) {
   // Bumped each time the in-memory state is replaced from the file, so a queued
   // save cannot write a snapshot taken of the state it replaced.
   let lockEpoch = 0
+  // Bumped each time this host newly claims the state lock. A write lease captured
+  // under one ownership never becomes valid again after the lock is lost and retaken.
+  let lockLeaseSerial = 0
+  let lockOwned = false
   const adoptListeners = new Set()
   const onAdopted = (listener) => {
     adoptListeners.add(listener)
@@ -410,15 +414,31 @@ export function install(rt) {
     }
   }
   const lock = homeLock(join(home, 'state.lock'))
+  const ownsLock = () => {
+    const owned = lock.owns()
+    if (!owned) lockOwned = false
+    return owned
+  }
+  const trackLockClaim = () => {
+    if (holder !== undefined) {
+      lockOwned = false
+      return
+    }
+    if (!ownsLock()) return
+    if (!lockOwned) lockLeaseSerial += 1
+    lockOwned = true
+  }
   const claimLock = () => {
     if (lockBroken) return
     try {
       mkdirSync(home, { recursive: true })
       holder = lock.claim()
+      trackLockClaim()
     } catch (error) {
       // An unusable lock (a read-only or odd file system) must not stop the team; a
       // save that then cannot write still rejects.
       lockBroken = true
+      lockOwned = false
       holder = undefined
       warn('ds-bot: cannot lock %s, so another dsh on the same data could undo changes: %s', home, error)
     }
@@ -1100,7 +1120,7 @@ export function install(rt) {
         }
         return
       }
-    } else if (!lockBroken && !lock.owns()) {
+    } else if (!lockBroken && !ownsLock()) {
       // A cached "writer" is stale once the lock file no longer names this host:
       // another dsh may have taken it over, or the file may just be gone. Re-claim
       // and re-check instead of trusting the flag.
@@ -1149,7 +1169,7 @@ export function install(rt) {
   const writable = () => {
     if (stuck !== undefined) return warnReadOnly()
     if (lockBroken) return true
-    if (holder === undefined && lock.owns()) return true
+    if (holder === undefined && ownsLock()) return true
     // Lost the lock: retake it when nobody else holds it (its file was deleted), else
     // another host took it over and this one stops writing.
     if (holder === undefined) {
@@ -1255,7 +1275,7 @@ export function install(rt) {
         const ensureLock = () => {
           if (lockEpoch !== epoch) throw adoptedSaveError()
           if (lockBroken) return
-          const owned = lock.owns()
+          const owned = ownsLock()
           // An outside edit under this host's lock goes through the adopt step
           // instead of being written over; a removed file is just written again.
           const changed = owned && stamp() !== '' && stamp() !== seen
@@ -1303,13 +1323,53 @@ export function install(rt) {
   const teamWriteAccess = () => {
     if (stopped || readOnly() !== undefined) return undefined
     if (lockBroken) return 'unlocked'
-    return lock.owns() ? 'locked' : undefined
+    return ownsLock() ? 'locked' : undefined
+  }
+
+  const teamWriteLease = () => {
+    const access = teamWriteAccess()
+    if (access === undefined) return undefined
+    return Object.freeze({
+      epoch: lockEpoch,
+      serial: access === 'locked' ? lockLeaseSerial : 0,
+      access,
+    })
+  }
+
+  const leaseLockLostError = () => Object.assign(
+    new Error('ds-bot lost the state lock to another dsh'),
+    { code: 'ELOCKLOST' },
+  )
+
+  // Synchronous lease fence for state-adjacent durable writers such as coordination.sqlite.
+  // The lease is valid only for the exact state epoch and continuous lock ownership it was
+  // captured under; on filesystems where the lock itself is unusable, the state epoch is
+  // still enforced and the existing unlocked fallback remains.
+  const assertTeamWriteLease = (lease) => {
+    if (stopped) {
+      throw Object.assign(new Error('The Bot team cannot be written after this host stopped.'), { code: 'ELOCKLOST' })
+    }
+    const reason = readOnly()
+    if (reason !== undefined) {
+      throw Object.assign(new Error(`This host cannot write the Bot team: ${reason}`), { code: 'bot/read-only' })
+    }
+    if (!lease) throw leaseLockLostError()
+    if (lease.epoch !== lockEpoch) throw adoptedSaveError()
+    if (lease.access === 'unlocked') {
+      if (!lockBroken) throw leaseLockLostError()
+      return
+    }
+    if (lease.access !== 'locked') throw leaseLockLostError()
+    if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) throw leaseLockLostError()
   }
 
   ctx.effect(() => () => {
     stopped = true
     clearTimeout(waitingForSchedules)
-    return Promise.allSettled([writing, retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => lock.release())
+    return Promise.allSettled([writing, retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => {
+      lockOwned = false
+      lock.release()
+    })
   }, 'ds-bot: state lock')
 
   const botOf = id => (id === undefined ? undefined : own(state.bots, id))
@@ -1579,7 +1639,7 @@ export function install(rt) {
   Object.assign(rt, {
     state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, own, onSaved, onAdopted, closeCard,
     readSegmentNote, readSegmentNoteAsync, preloadSegmentNotes, writeSegmentNote, deleteSegmentNotes,
-    teamWriteAccess,
+    teamWriteAccess, teamWriteLease, assertTeamWriteLease,
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession, isTeamSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners,
     cacheAffinityOf, setCacheAffinity, forgetCacheAffinity,
