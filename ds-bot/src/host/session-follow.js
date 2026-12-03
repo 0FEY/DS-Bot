@@ -55,8 +55,9 @@ function activityTrace(events, turn, redact) {
       const id = data.subCallId ?? message.toolCallId ?? message.source?.callId ?? data.callId
       const row = calls.get(id) ?? { seq, kind: 'tool', name: preview(data.name ?? data.toolName), step: data.step ?? step }
       if (!calls.has(id)) rows.push(row)
-      row.text = messagePreview(message.content) || preview(redact(message.error?.message ?? data.error?.message))
-      row.status = message.isError || message.error || data.error ? 'failed' : 'done'
+      const error = message.error ?? data.error
+      row.text = messagePreview(message.content) || preview(redact(typeof error === 'string' ? error : error?.message))
+      row.status = message.isError || data.isError || data.ok === false || error != null ? 'failed' : 'done'
       if (row.status === 'failed' && row.text) recentError = row.text
     } else if (type === 'assistant/message') {
       const text = messagePreview(data.message?.content)

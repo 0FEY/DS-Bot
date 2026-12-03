@@ -114,6 +114,23 @@ test('group activity is scoped to the selected member and pins only the requeste
   assert.equal((await activity()).value.turn, 2)
 })
 
+test('group activity shows a program sub-call string error without output', async (t) => {
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'tool/ptc-dispatch-start', data: { turn: 1, subCallId: 'sub-1', name: 'read' } },
+        { seq: 3, type: 'tool/ptc-dispatch', data: { turn: 1, subCallId: 'sub-1', name: 'read', error: 'Sub-call timed out' } },
+      ].map(event => ({ event })),
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.equal(value.recentError, 'Sub-call timed out')
+  assert.deepEqual(value.rows, [{ seq: 2, kind: 'tool', name: 'read', status: 'failed', text: 'Sub-call timed out' }])
+})
+
 test('Classic trace pages a fixed journal, reconstructs old and new request surfaces, and excludes Bot chats', async (t) => {
   const session = Session.create('classic-a')
   const add = (type, data, intent) => session.append(type, data, intent)
