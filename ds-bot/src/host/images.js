@@ -311,18 +311,59 @@ export function install(rt) {
     sessionsWithImages.delete(id)
   })
 
+  const lastTurnEnd = (session) => {
+    if (typeof session?.eventAt !== 'function') return undefined
+    const latest = (session.seq ?? 0) - 1
+    if (!Number.isInteger(latest) || latest < 0) return undefined
+    const floor = Math.max(0, latest - 199)
+    for (let seq = latest; seq >= floor; seq -= 1) {
+      const event = session.eventAt(seq)
+      if (event?.type === 'turn/end') return event
+    }
+    return undefined
+  }
+
+  const isFailedOrAbortedTurn = (session) => {
+    const kind = lastTurnEnd(session)?.data?.reason?.kind
+    return kind === 'error' || kind === 'aborted'
+  }
+
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !agent?.session || !rt.isBotSession(agent.id) || rt.readOnly() !== undefined) return
     const session = agent.session
     const sessionId = session.id ?? agent.id
     if (checkedSessions.has(session) && !sessionsWithImages.has(sessionId)) return
+    const blockedBeforeLock = () => (
+      rt.isSwitchingPart?.(sessionId) === true
+      || rt.isCheckingContext?.(sessionId) === true
+      || rt.isCompactingPart?.(sessionId) === true
+      || (agent.status !== undefined && agent.status !== 'idle')
+      || isFailedOrAbortedTurn(session)
+    )
+    if (blockedBeforeLock()) {
+      sessionsWithImages.add(sessionId)
+      return
+    }
     const beforeSeq = session.seq
     sessionsWithImages.delete(sessionId)
     setImmediate(() => {
       void (async () => {
-        try {
+        let entered = false
+        let maintenanceSignal
+        const runOffload = async (signal) => {
+          entered = true
+          maintenanceSignal = signal
           if (closed) return
-          if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return
+          if (
+            signal?.aborted
+            || rt.isSwitchingPart?.(sessionId) === true
+            || rt.isCheckingContext?.(sessionId) === true
+            || rt.isCompactingPart?.(sessionId) === true
+            || isFailedOrAbortedTurn(session)
+          ) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
           const targets = offloadTargets(session, beforeSeq)
           if (targets.length === 0) {
             checkedSessions.add(session)
@@ -331,8 +372,33 @@ export function install(rt) {
           session.append('image/offload', { targets })
           await ctx.sessions.flush(session)
           checkedSessions.add(session)
+        }
+        try {
+          if (closed) return
+          if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return
+          if (blockedBeforeLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          // Pre-check read-only before acquiring `runMaintenance` so text-only or
+          // already-offloaded sessions never contend with idle context checks.
+          if (offloadTargets(session, beforeSeq).length === 0) {
+            checkedSessions.add(session)
+            return
+          }
+          if (typeof agent.runMaintenance === 'function') {
+            await agent.runMaintenance(runOffload)
+          } else {
+            await runOffload(undefined)
+          }
         } catch (error) {
           if (!closed) sessionsWithImages.add(sessionId)
+          if (
+            typeof agent.runMaintenance === 'function'
+            && (!entered || maintenanceSignal?.aborted || error?.code === 'busy' || error?.code === 'cancelled' || error?.name === 'AbortError')
+          ) {
+            return
+          }
           rt.warn('ds-bot: old images for %s not offloaded: %s', agent.id, error)
         }
       })()

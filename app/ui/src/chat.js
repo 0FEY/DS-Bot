@@ -229,13 +229,13 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
 // streaming frames so streaming tokens never re-render the input or docks).
 export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange }) {
   const { actions, hooks, chat: feed } = team
-  const roster = hooks.useRoster(value => value)
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
+  const bot = hooks.useRoster(value => value.byId[sessionId])
+  const room = hooks.useRoster(value => value.roomsById[sessionId])
   const isRoom = room !== undefined
   // Always follow the Bot's current segment (parts may roll over mid-conversation).
   const activeSessionId = isRoom ? sessionId : (bot ? currentPart(bot) : sessionId)
-  const agentId = !isRoom && !bot ? (roster.agentOf?.[activeSessionId] ?? roster.agentOf?.[sessionId]) : undefined
+  const agentId = hooks.useRoster(value => (!isRoom && !bot ? (value.agentOf?.[activeSessionId] ?? value.agentOf?.[sessionId]) : undefined))
+  const readOnly = hooks.useRoster(value => Boolean(value.readOnly))
   const isAgent = agentId !== undefined
   const isClassic = Boolean(classic || isAgent)
   const classicSessionId = isAgent ? activeSessionId : null
@@ -353,23 +353,31 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [])
 
   useEffect(() => {
-    document.body?.toggleAttribute?.('data-bt-room', isRoom)
-    return () => { document.body?.removeAttribute?.('data-bt-room') }
-  }, [isRoom])
-
-  useEffect(() => {
     const root = composerRootEl
     const chatEl = chatRef.current
     if (!root || !chatEl) return undefined
-    const writeHeight = () => {
-      const hPx = Math.round(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
-      if (hPx > 0) chatEl.style.setProperty('--bt-composer-h', `${hPx}px`)
+    let lastPx = 0
+    const applyPx = (raw) => {
+      const hPx = Math.round(raw)
+      if (hPx > 0 && hPx !== lastPx) {
+        lastPx = hPx
+        const next = `${hPx}px`
+        if (chatEl.style.getPropertyValue('--bt-composer-h') !== next) {
+          chatEl.style.setProperty('--bt-composer-h', next)
+        }
+      }
     }
-    writeHeight()
-    if (typeof ResizeObserver !== 'function') return undefined
-    const observer = new ResizeObserver(writeHeight)
-    observer.observe(root)
-    return () => observer.disconnect()
+    applyPx(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries?.[0]
+        const boxH = entry?.borderBoxSize?.[0]?.blockSize ?? entry?.contentRect?.height
+        applyPx(boxH ?? root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+      })
+      observer.observe(root)
+      return () => observer.disconnect()
+    }
+    return undefined
   }, [composerRootEl])
 
   // Shown at once: the message can arrive on the follow/feed before the request returns.
@@ -441,7 +449,6 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     }
   }, [activeSessionId, actions])
 
-  const readOnly = Boolean(roster.readOnly)
   const roomId = room?.id
   const botId = bot?.id
   const onStop = useMemo(() => {
@@ -515,7 +522,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     addFilesRef.current?.(event.dataTransfer.files)
   }
 
-  const activeChatId = chatOfSession(roster, activeSessionId)?.id ?? null
+  const activeChatId = hooks.useRoster(r => chatOfSession(r, activeSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? activeSessionId
   const onWithdraw = useCallback(
     text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: activeSessionId, text }),
@@ -594,6 +601,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     ref: chatRef,
     className: isClassic ? 'dsb-chat dsb-classic-chat' : 'dsb-chat',
     'data-classic': isClassic ? '' : undefined,
+    'data-bt-room': isRoom ? '' : undefined,
     'data-dragging': dragging || undefined,
     onDragEnter: traceActive ? undefined : onDragEnter,
     onDragOver: traceActive ? undefined : onDragOver,

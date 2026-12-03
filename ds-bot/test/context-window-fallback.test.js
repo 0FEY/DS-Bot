@@ -1386,3 +1386,82 @@ test('local CLI overflow never learns a DSH-log heuristic ceiling and keeps cli-
   assert.equal(unreportedWin.window, 128_000, 'unreported local CLI session still benefits from explicit learned limit')
   assert.equal(unreportedWin.source, 'learned')
 })
+
+test('isSyntheticPiAiDefaultWindow does not cache empty discovery, normalizes model lookup, and refreshes after catalog TTL', async (t) => {
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+
+  let discoverCalls = 0
+  let discovered = []
+  const settings = {
+    describe: () => [
+      {
+        ns: 'llm-pi-ai',
+        revision: 1,
+        value: { providers: { google: { models: [{ id: 'gemini-2.5-pro' }] } } },
+        user: { providers: { google: { models: [{ id: 'gemini-2.5-pro' }] } } },
+        base: {},
+      },
+    ],
+  }
+  const ctx = fakeContext({ services: { settings } })
+  ctx.llm = {
+    listConfigurableProviders: () => [
+      { provider: 'google', displayName: 'Google', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'google'], declared: false },
+    ],
+    discoverModels: async () => {
+      discoverCalls += 1
+      return discovered
+    },
+    resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 8_192 }),
+  }
+  const rt = { ctx, config: {}, state: {} }
+  const cr = installContextRuntime(rt)
+
+  const resolve = model => cr.resolveWindow({
+    id: `s-${model}`,
+    requestHeader: () => ({ config: { provider: 'google', model } }),
+  })
+
+  // 1) Empty catalog discovery must NOT be cached and must NOT slash a real 1M model to 128k.
+  discovered = []
+  const whileEmpty = await resolve('gemini-2.5-pro')
+  assert.equal(whileEmpty.window, 1_000_000)
+  assert.equal(whileEmpty.source, 'model-declared')
+  assert.equal(discoverCalls, 1)
+
+  // Entries lacking valid contextWindow also yield empty map -> still uncached & safe.
+  discovered = [{ id: 'gemini-2.5-pro' }]
+  const whileInvalid = await resolve('gemini-2.5-pro')
+  assert.equal(whileInvalid.window, 1_000_000)
+  assert.equal(whileInvalid.source, 'model-declared')
+  assert.equal(discoverCalls, 2)
+
+  // 2) Once discovery returns real entries, cache is populated and normalized matching works
+  // (exact, case-insensitive, and provider/ prefix both ways), while unknown custom models fall back to 128k.
+  discovered = [
+    { id: 'gemini-2.5-pro', contextWindow: 1_000_000 },
+    { id: 'google/gemini-2.5-flash', contextWindow: 1_000_000 },
+  ]
+  assert.equal((await resolve('gemini-2.5-pro')).window, 1_000_000)
+  assert.equal(discoverCalls, 3)
+  assert.equal((await resolve('Gemini-2.5-Pro')).window, 1_000_000, 'case-insensitive catalog match preserves 1M')
+  assert.equal((await resolve('google/gemini-2.5-pro')).window, 1_000_000, 'provider/ prefix on model matches bare catalog id')
+  assert.equal((await resolve('gemini-2.5-flash')).window, 1_000_000, 'bare model matches provider/-prefixed catalog id')
+  assert.equal((await resolve('Google/Gemini-2.5-Flash')).window, 1_000_000, 'case + prefix normalization preserves 1M')
+  const unknownCustom = await resolve('my-custom-undeclared')
+  assert.equal(unknownCustom.window, 128_000, 'truly absent custom model still falls back to conservative 128k')
+  assert.equal(unknownCustom.source, 'default')
+  assert.equal(discoverCalls, 3, 'all lookups within TTL hit catalogWindowCache')
+
+  // 3) After 5-minute TTL expires, catalog is re-queried and picks up newly added 1M models.
+  now += 5 * 60_000 + 1
+  discovered = [
+    { id: 'gemini-2.5-pro', contextWindow: 1_000_000 },
+    { id: 'gemini-3-pro', contextWindow: 1_000_000 },
+  ]
+  const newlyAdded = await resolve('gemini-3-pro')
+  assert.equal(newlyAdded.window, 1_000_000, 'expired TTL refreshes catalog and recognizes new 1M model')
+  assert.equal(newlyAdded.source, 'model-declared')
+  assert.equal(discoverCalls, 4)
+})

@@ -1241,6 +1241,9 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.deepEqual(notedSessions, [oldId])
   assert.equal(h.rt.chatOf('b1'), oldId)
   assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean', 'note-during-clean'])
+  // Failed recovery rollback must retire the uncommitted orphan fresh part instead of leaking it.
+  assert.deepEqual(archived, [freshId])
+  archived.length = 0
 
   const moveSchedules = h.rt.moveSchedules
   const schedulesPending = h.rt.schedulesPending
