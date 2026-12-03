@@ -699,10 +699,10 @@ export function apply(ctx) {
     },
     renameAgentSession: (agentId, sessionId, title) => after(call('agent-rename', { agentId, sessionId, title })),
     forkSession: async (sessionId, options = {}) => {
+      const atSeq = Number.isInteger(options?.atSeq) ? options.atSeq : options?.seq
       const res = await after(call('session-fork', {
         sessionId,
-        ...(Number.isInteger(options?.seq) && options.seq > 0 ? { seq: options.seq } : {}),
-        ...(typeof options?.title === 'string' && options.title.trim() !== '' ? { title: options.title.trim() } : {}),
+        ...(Number.isInteger(atSeq) && atSeq > 0 ? { atSeq } : {}),
       }))
       const forkedId = res?.sessionId
       if (typeof forkedId === 'string' && forkedId !== '') actions.openAgentSession(forkedId)

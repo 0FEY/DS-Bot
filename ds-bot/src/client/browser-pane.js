@@ -647,9 +647,9 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
         })),
       h('button', {
         type: 'button', className: 'bt-icon-btn', 'aria-label': t('Open in system browser'), title: t('Open in system browser'),
-        disabled: !pageUrl,
+        disabled: !/^https?:\/\//i.test(pageUrl),
         onClick: () => {
-          if (!pageUrl) return
+          if (!/^https?:\/\//i.test(pageUrl)) return
           if (typeof actions.openExternalUrl === 'function') {
             void Promise.resolve(actions.openExternalUrl(pageUrl)).catch(error => actions.reportError?.(error, 'browser'))
           } else if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {

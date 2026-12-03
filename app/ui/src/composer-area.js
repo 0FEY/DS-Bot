@@ -515,6 +515,7 @@ export const Composer = memo(function Composer({
   onExternalControlsChange,
   actions,
   feed,
+  isSubagent = false,
   useUi,
   useRoster,
   useWork,
@@ -531,8 +532,9 @@ export const Composer = memo(function Composer({
   const isAgentChat = roster.agentOf?.[sessionId] !== undefined || (roster.ready === true && !isTeamChat)
   const chatInfo = chatOfSession(roster, sessionId)
   const chatId = chatInfo?.id ?? null
+  const draftScopeId = chatId ?? (isSubagent && sessionId ? sessionId : null)
   const chatKey = chatId ?? sessionId
-  const [text, setText] = useState(() => readSavedDraftText(chatId))
+  const [text, setText] = useState(() => readSavedDraftText(draftScopeId))
   const [caret, setCaret] = useState(0)
   const [attachments, setAttachments] = useState([])
   const [zoomedAttachment, setZoomedAttachment] = useState(null)
@@ -938,12 +940,12 @@ export const Composer = memo(function Composer({
     return { next, oversizedBytes, overBudgetBytes, overImageCount, overImageBytes }
   }, [])
 
-  // Restore saved draft text and in-memory files once per chat when the roster knows chatId.
+  // Restore saved draft text and in-memory files once per chat/subagent scope.
   useEffect(() => {
-    if (!chatId || hydratedChatRef.current === chatId) return
+    if (!draftScopeId || hydratedChatRef.current === draftScopeId) return
     const switching = hydratedChatRef.current !== null
-    hydratedChatRef.current = chatId
-    const savedText = readSavedDraftText(chatId)
+    hydratedChatRef.current = draftScopeId
+    const savedText = readSavedDraftText(draftScopeId)
     if (switching) {
       abortAllUploads()
       for (const item of attachmentsRef.current ?? []) {
@@ -960,7 +962,7 @@ export const Composer = memo(function Composer({
       setError(null)
       setText(savedText)
       setCaret(savedText.length)
-      const taken = takeDraft({ chatId, part: sessionId, text: savedText, attached: 0 })
+      const taken = takeDraft({ chatId: draftScopeId, part: sessionId, text: savedText, attached: 0 })
       const { next } = taken.files.length > 0 ? buildAttachmentEntries(taken.files) : { next: [] }
       attachmentsRef.current = next
       setAttachments(next)
@@ -973,7 +975,7 @@ export const Composer = memo(function Composer({
       setText(savedText)
       setCaret(savedText.length)
     }
-    const taken = takeDraft({ chatId, part: sessionId, text: textRef.current ?? '', attached: (attachmentsRef.current ?? []).length })
+    const taken = takeDraft({ chatId: draftScopeId, part: sessionId, text: textRef.current ?? '', attached: (attachmentsRef.current ?? []).length })
     if (taken.files.length > 0) {
       const { next } = buildAttachmentEntries(taken.files)
       if (next.length > 0) {
@@ -982,7 +984,7 @@ export const Composer = memo(function Composer({
         for (const item of next) startAttachmentUpload(item)
       }
     }
-  }, [chatId, sessionId, buildAttachmentEntries, abortAllUploads, startAttachmentUpload])
+  }, [draftScopeId, sessionId, buildAttachmentEntries, abortAllUploads, startAttachmentUpload])
 
   // Land rescued unsubmitted text from an externally cancelled/superseded question card into
   // the composer draft and persist it before clearing the rescue queue.
@@ -1011,13 +1013,13 @@ export const Composer = memo(function Composer({
 
   // Keep unsent draft text (localStorage) & files (in-memory) synced across chat switches and rollovers.
   useEffect(() => {
-    if (!chatId || hydratedChatRef.current !== chatId) return
+    if (!draftScopeId || hydratedChatRef.current !== draftScopeId) return
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false
       return
     }
     writeDraft({
-      chatId,
+      chatId: draftScopeId,
       part: sessionId,
       text,
       files: attachments.map(item => ({
@@ -1026,7 +1028,7 @@ export const Composer = memo(function Composer({
         ...(item.pastedText ? { pastedText: item.pastedText } : {}),
       })),
     })
-  }, [chatId, sessionId, text, attachments])
+  }, [draftScopeId, sessionId, text, attachments])
 
   // Open the chat-reference `@` picker when "+ → Reference a chat" is clicked,
   // or insert an `@file` mention when triggered from FileTree context menu / drag-and-drop.
@@ -2272,6 +2274,7 @@ export const ComposerArea = memo(function ComposerArea({
         onExternalControlsChange: setSessionControls,
         actions,
         feed,
+        isSubagent: Boolean(viewingSubagent),
         useUi: hooks.useUi,
         useRoster: hooks.useRoster,
         useWork,

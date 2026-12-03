@@ -13,6 +13,7 @@ import { ChangesReview } from './changes-review.js'
 import { FilePreview, OpenInAppMenu } from './file-preview.js'
 import { defaultSlots, RIGHT_PANE_TAB_SLOT, SlotErrorBoundary, useSlotEntries } from './slots.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
+import { setActiveWorkspaceDrag } from './workspace-drag.js'
 export { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
 const WorkspaceTerminal = createRetryableLazy(
   createChunkLoader(() => import('./workspace-terminal.js'), /\/workspace-terminal(?:-[^/?#]+)?\.js(?:$|[?#])/i),
@@ -215,14 +216,16 @@ function TreeBranch({
   const startDragPath = (event, entry) => {
     if (!canDrag) return
     const relPath = entry.path
+    const payload = {
+      sessionId: sessionId ?? '',
+      path: relPath,
+      root: rootPath,
+      kind: entry.kind,
+    }
+    setActiveWorkspaceDrag(payload)
     if (event.dataTransfer) {
       try {
-        event.dataTransfer.setData('application/x-dsb-workspace-file', JSON.stringify({
-          sessionId: sessionId ?? '',
-          path: relPath,
-          root: rootPath,
-          kind: entry.kind,
-        }))
+        event.dataTransfer.setData('application/x-dsb-workspace-file', JSON.stringify(payload))
         event.dataTransfer.setData('text/plain', formatWorkspaceFileMention(relPath).trim())
         event.dataTransfer.effectAllowed = 'copy'
       } catch { /* ignore synthetic dataTransfer errors */ }
@@ -1578,14 +1581,16 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
         'aria-current': !isDir && selectedPath === entry.path ? 'true' : undefined,
         draggable: canDrag || undefined,
         onDragStart: canDrag ? ((event) => {
+          const payload = {
+            sessionId: sessionId ?? '',
+            path: entry.path,
+            root: rootInfo.root,
+            kind: entry.kind,
+          }
+          setActiveWorkspaceDrag(payload)
           if (event.dataTransfer) {
             try {
-              event.dataTransfer.setData('application/x-dsb-workspace-file', JSON.stringify({
-                sessionId: sessionId ?? '',
-                path: entry.path,
-                root: rootInfo.root,
-                kind: entry.kind,
-              }))
+              event.dataTransfer.setData('application/x-dsb-workspace-file', JSON.stringify(payload))
               event.dataTransfer.setData('text/plain', formatWorkspaceFileMention(entry.path).trim())
               event.dataTransfer.effectAllowed = 'copy'
             } catch { /* ignore synthetic dataTransfer errors */ }

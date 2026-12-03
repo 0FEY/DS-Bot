@@ -379,7 +379,7 @@ export function createTeam() {
         if (!key || !entry || typeof entry !== 'object') continue
         const previews = {}
         for (const [pid, meta] of Object.entries(entry.previews ?? {})) {
-          if (!isPreviewTabId(pid) || !meta || typeof meta.path !== 'string' || meta.path === '') continue
+          if (!isPreviewTabId(pid) || pid.startsWith('preview:doc:') || meta?.virtual === true || !meta || typeof meta.path !== 'string' || meta.path === '') continue
           previews[pid] = {
             id: pid,
             path: meta.path,
@@ -427,9 +427,9 @@ export function createTeam() {
     const normalized = normalizeRightPanel(panel)
     const previews = {}
     for (const id of normalized.tabs) {
-      if (!isPreviewTabId(id)) continue
+      if (!isPreviewTabId(id) || id.startsWith('preview:doc:')) continue
       const entry = normalized.previews?.[id]
-      if (!entry || typeof entry.path !== 'string' || entry.path === '') continue
+      if (!entry || entry.virtual === true || typeof entry.path !== 'string' || entry.path === '') continue
       previews[id] = {
         id,
         path: entry.path,

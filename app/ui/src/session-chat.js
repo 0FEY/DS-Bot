@@ -1070,7 +1070,10 @@ const ModelRetryRow = memo(function ModelRetryRow({ row }) {
   const current = row.current ?? row.attempts?.[row.attempts.length - 1]
   const delayMs = Number.isFinite(current?.delayMs) ? Math.max(0, current.delayMs) : 0
   const active = current?.retryState === 'scheduled'
-  const deadline = useMemo(() => Date.now() + delayMs, [delayMs, current?.seq])
+  const deadline = useMemo(
+    () => (Number.isFinite(current?.nextAt) ? current.nextAt : Date.now() + delayMs),
+    [current?.nextAt, delayMs, current?.seq],
+  )
   const [remainingSeconds, setRemainingSeconds] = useState(() => retrySeconds(deadline - Date.now()))
 
   useEffect(() => {

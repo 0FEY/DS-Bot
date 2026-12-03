@@ -804,20 +804,37 @@ export function install(rt) {
     await rt.load()
     if (typeof childSessionId !== 'string' || childSessionId === '') return false
     const liveAgent = serviceOf(ctx, 'agents')?.get?.(childSessionId)
-    const header = liveAgent?.session?.header
-    const knownParent = subagentParent.get(childSessionId)
-      ?? subagentJobParents.get(childSessionId)
-      ?? (header?.origin === 'subagent' && typeof header.parentSession === 'string' ? header.parentSession : undefined)
-      ?? (typeof parentSessionId === 'string' && parentSessionId !== '' ? parentSessionId : undefined)
-    // Verify the subagent belongs to an owned session before interrupting.
-    const isOwned = (id) => typeof id === 'string' && id !== '' && (
+    // Derive parentage strictly from trusted host state; never trust caller-supplied parentSessionId alone.
+    const parentOf = (id) => {
+      const fromMap = subagentParent.get(id) ?? subagentJobParents.get(id)
+      if (typeof fromMap === 'string' && fromMap !== '') return fromMap
+      const ag = id === childSessionId ? liveAgent : serviceOf(ctx, 'agents')?.get?.(id)
+      const hdr = ag?.session?.header
+      if (hdr?.origin === 'subagent' && typeof hdr.parentSession === 'string' && hdr.parentSession !== '') {
+        return hdr.parentSession
+      }
+      return undefined
+    }
+    const knownParent = parentOf(childSessionId)
+    if (!knownParent) return false
+    const isDirectOwned = (id) => typeof id === 'string' && id !== '' && (
       rt.agentOf?.(id) !== undefined
       || rt.botOf?.(id) !== undefined
       || rt.roomOf?.(id) !== undefined
       || rt.chatOwners?.has?.(id) === true
-      || subagentParent.has(id)
     )
-    if (!knownParent || !isOwned(knownParent)) return false
+    // Walk the trusted ancestor chain to verify both root ownership and optional caller-claimed parentSessionId.
+    const seen = new Set([childSessionId])
+    let cursor = knownParent
+    let ownedRoot = false
+    let matchedClaim = typeof parentSessionId !== 'string' || parentSessionId === ''
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === parentSessionId) matchedClaim = true
+      if (isDirectOwned(cursor)) ownedRoot = true
+      cursor = parentOf(cursor)
+    }
+    if (!ownedRoot || !matchedClaim) return false
     let stopped = false
     try {
       const interrupted = await serviceOf(ctx, 'subagents')?.interrupt?.(childSessionId, { kind: 'user', parentSessionId: knownParent })

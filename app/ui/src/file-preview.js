@@ -1444,18 +1444,9 @@ export function FilePreview({
       return next
     })
   }
-  const openHtmlInBrowser = () => {
-    if (typeof onOpenInDefaultApp === 'function') {
-      onOpenInDefaultApp()
-      return
-    }
-    if (typeof window !== 'undefined' && typeof URL?.createObjectURL === 'function' && typeof file.text === 'string') {
-      const blob = new Blob([file.text], { type: 'text/html;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      window.open?.(url, '_blank', 'noopener,noreferrer')
-      setTimeout(() => { URL.revokeObjectURL?.(url) }, 60_000)
-    }
-  }
+  const openHtmlInBrowser = typeof onOpenInDefaultApp === 'function'
+    ? () => { onOpenInDefaultApp() }
+    : null
 
   const badge = file.convertedFrom ? file.convertedFrom.slice(1).toUpperCase()
     : file.kind === 'spreadsheet' ? (file.ext ? file.ext.slice(1).toUpperCase() : 'XLSX')
@@ -1530,7 +1521,7 @@ export function FilePreview({
         title: interactiveHtml ? t('Disable interactive scripts') : t('Enable interactive scripts'),
         onClick: () => setInteractiveHtml(v => !v),
       }, t('Interactive')) : null,
-      file.kind === 'html' && mode === 'preview' ? h('button', {
+      file.kind === 'html' && mode === 'preview' && openHtmlInBrowser ? h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm dsb-pv-open-browser-btn',
         title: t('Open in browser'),

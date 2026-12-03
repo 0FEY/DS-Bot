@@ -48,6 +48,6 @@ export function ImageLightbox(props) {
 }
 
 export function ImageContextMenu(props) {
-  if (!props?.open) return null
+  if (!props?.menu || !props?.src) return null
   return h(Suspense, { fallback: null }, h(LazyImageContextMenu, props))
 }

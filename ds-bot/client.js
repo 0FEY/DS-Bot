@@ -80956,6 +80956,15 @@ function SideChatView({ subject, chat, roster, actions }) {
   const [draft, setDraft] = (0, import_react88.useState)(() => draftKey ? readDraftText(draftKey) : "");
   const [fail2, setFail] = (0, import_react88.useState)(null);
   const prevDraftKeyRef = (0, import_react88.useRef)(draftKey);
+  const draftKeyRef = (0, import_react88.useRef)(draftKey);
+  draftKeyRef.current = draftKey;
+  const mountedRef = (0, import_react88.useRef)(true);
+  (0, import_react88.useEffect)(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const entries2 = Array.isArray(chat?.entries) ? chat.entries : [];
   const busy = entries2.some((entry) => entry?.status === "answering");
   const last = entries2.at(-1);
@@ -80989,11 +80998,11 @@ function SideChatView({ subject, chat, roster, actions }) {
     updateDraft("");
     setFail(null);
     Promise.resolve(actions.askSide(subject, chat.id, text)).catch((error) => {
-      setDraft((value) => {
-        const restored = value === "" ? text : value;
-        if (targetDraftKey && restored === text) keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text });
-        return restored;
-      });
+      if (targetDraftKey && readDraftText(targetDraftKey) === "") {
+        keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text });
+      }
+      if (!mountedRef.current || draftKeyRef.current !== targetDraftKey) return;
+      setDraft((value) => value === "" ? text : value);
       setFail(hostText(error?.message ?? ""));
     });
   };
@@ -85885,9 +85894,9 @@ function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, useBrowser
         className: "bt-icon-btn",
         "aria-label": t("Open in system browser"),
         title: t("Open in system browser"),
-        disabled: !pageUrl,
+        disabled: !/^https?:\/\//i.test(pageUrl),
         onClick: () => {
-          if (!pageUrl) return;
+          if (!/^https?:\/\//i.test(pageUrl)) return;
           if (typeof actions.openExternalUrl === "function") {
             void Promise.resolve(actions.openExternalUrl(pageUrl)).catch((error) => actions.reportError?.(error, "browser"));
           } else if (typeof window !== "undefined" && typeof window.dsBotApp?.openExternal === "function") {
@@ -88754,10 +88763,10 @@ ${rules.join("\n")}` : rules.join("\n");
     },
     renameAgentSession: (agentId, sessionId, title) => after(call("agent-rename", { agentId, sessionId, title })),
     forkSession: async (sessionId, options = {}) => {
+      const atSeq = Number.isInteger(options?.atSeq) ? options.atSeq : options?.seq;
       const res = await after(call("session-fork", {
         sessionId,
-        ...Number.isInteger(options?.seq) && options.seq > 0 ? { seq: options.seq } : {},
-        ...typeof options?.title === "string" && options.title.trim() !== "" ? { title: options.title.trim() } : {}
+        ...Number.isInteger(atSeq) && atSeq > 0 ? { atSeq } : {}
       }));
       const forkedId = res?.sessionId;
       if (typeof forkedId === "string" && forkedId !== "") actions.openAgentSession(forkedId);

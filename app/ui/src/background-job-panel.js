@@ -251,13 +251,19 @@ export function BackgroundJobPanel({ sessionId, jobId, feed, readOnly = false, i
     ? renderAnsiSpans(expanded || !ansiData.clipped.folded ? ansiData.parsed : ansiData.clipped.shown)
     : (expanded || !clipped.folded ? displayOutput : clipped.shown)
 
+  const copyTimerRef = useRef(0)
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+  }, [])
+
   const copy = () => {
     if (rawOutput === '') return
     const copyText = hasAnsiSequence(rawOutput) ? clipAnsiSpans(parseAnsiSpans(rawOutput), Infinity, Infinity).plain : rawOutput
     void writeClipboard(copyText).then((ok) => {
       if (!ok) return
       setCopied(true)
-      setTimeout(() => setCopied(false), 1000)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => { copyTimerRef.current = 0; setCopied(false) }, 1000)
     })
   }
 

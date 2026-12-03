@@ -128,7 +128,7 @@ function trimIncompleteUtf8Tail(bytes) {
   else if ((lead & 0xf8) === 0xf0) expected = 4
   else return bytes
   const actual = back + 1
-  return actual < expected ? bytes.subarray(0, leadIndex) : bytes
+  return actual < expected && leadIndex > 0 ? bytes.subarray(0, leadIndex) : bytes
 }
 
 function hasNullByte(bytes) {

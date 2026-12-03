@@ -84,6 +84,16 @@ export function ClassicGoalDock(props) {
 export function ContextMeter(props) {
   const windowTokens = props?.pressure?.contextWindow
   if (!Number.isFinite(windowTokens) || windowTokens <= 0) return null
+  if (props?.subtle) {
+    const rawUsed = Number.isFinite(props.pressure?.pressureTokens)
+      ? props.pressure.pressureTokens
+      : (Number.isFinite(props.pressure?.projectedTokens) ? props.pressure.projectedTokens : null)
+    const bd = props.breakdown
+    const breakdownSum = bd ? (bd.systemTokens ?? 0) + (bd.toolsTokens ?? 0) + (bd.messageTokens ?? 0) : 0
+    const used = rawUsed ?? (breakdownSum > 0 ? breakdownSum : 0)
+    const pct = Math.min(100, Math.round(Math.max(0, Math.min(1, used / windowTokens)) * 100))
+    if (pct < 70) return null
+  }
   return h(Suspense, { fallback: null }, h(LazyContextMeter, props))
 }
 export function TodoDock(props) {

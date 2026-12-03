@@ -38,8 +38,6 @@ export const HTML_INTERACTIVE_CSP = [
   "base-uri 'none'",
 ].join('; ')
 
-const INTERACTIVE_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_INTERACTIVE_CSP.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">`
-
 const META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">`
 const DATA_IMAGE = /^data:image\/(?:png|gif|jpe?g|webp|avif)\s*[;,]/i
 const previewCssUrl = content => content.startsWith('#') || DATA_IMAGE.test(content)
@@ -170,35 +168,61 @@ function sanitizeDocument(document) {
   return blocked
 }
 
+function sanitizeInteractiveDocument(document) {
+  for (const element of [...document.querySelectorAll('base, meta')]) {
+    const tag = element.tagName.toLowerCase()
+    if (tag === 'base') {
+      element.remove()
+      continue
+    }
+    const equiv = element.getAttribute('http-equiv')?.trim().toLowerCase()
+    if (equiv === 'content-security-policy' || equiv === 'refresh') {
+      element.remove()
+    }
+  }
+  let head = document.head
+  if (!head) {
+    head = document.createElement('head')
+    document.documentElement.insertBefore(head, document.documentElement.firstChild)
+  }
+  // Remove any leading nodes placed before `<head>` (such as comments or stray text)
+  // so no file-controlled markup precedes the injected CSP policy.
+  while (document.documentElement.firstChild && document.documentElement.firstChild !== head) {
+    document.documentElement.firstChild.remove()
+  }
+  const meta = document.createElement('meta')
+  meta.setAttribute('http-equiv', 'Content-Security-Policy')
+  meta.setAttribute('content', HTML_INTERACTIVE_CSP)
+  head.insertBefore(meta, head.firstChild)
+}
+
 /**
  * Opt-in interactive HTML preview for local documents. Preserves inline scripts and
- * event handlers while injecting `HTML_INTERACTIVE_CSP` and stripping `<base>`/CSP meta
- * overrides so the document runs isolated inside a `sandbox="allow-scripts"` iframe.
+ * event handlers while injecting `HTML_INTERACTIVE_CSP` as the very first element in
+ * `<head>` via real DOM parsing (eliminating regex comment/attribute bypasses) and
+ * stripping `<base>`/CSP/refresh meta overrides inside a `sandbox="allow-scripts"` iframe.
  *
  * @param {string} text
- * @returns {{ html: string, blocked: boolean }}
+ * @returns {{ html: string, blocked: boolean } | null}
  */
 export function prepareInteractiveHtmlPreview(text) {
+  if (typeof DOMParser !== 'function') return null
   const input = String(text ?? '')
-  const stripped = input
-    .replace(/<base\b[^>]*>/gi, '')
-    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?\s*(?:content-security-policy|refresh)\s*["']?[^>]*>/gi, '')
-  if (/<head\b[^>]*>/i.test(stripped)) {
-    return {
-      html: stripped.replace(/<head\b[^>]*>/i, match => `${match}${INTERACTIVE_META}`),
-      blocked: false,
+  let current = input
+  for (let pass = 0; pass < MAX_PASSES; pass += 1) {
+    let document
+    try {
+      document = parseHtml(current)
+    } catch {
+      return plainTextPreview(input)
     }
+    if (!document?.documentElement) return plainTextPreview(input)
+    sanitizeInteractiveDocument(document)
+    const output = `<!doctype html>${document.documentElement.outerHTML}`
+    if (output === current) return { html: output, blocked: false }
+    current = output
   }
-  if (/<html\b[^>]*>/i.test(stripped)) {
-    return {
-      html: stripped.replace(/<html\b[^>]*>/i, match => `${match}<head>${INTERACTIVE_META}</head>`),
-      blocked: false,
-    }
-  }
-  return {
-    html: `<!doctype html><html><head>${INTERACTIVE_META}</head><body>${stripped}</body></html>`,
-    blocked: false,
-  }
+  return plainTextPreview(input)
 }
 
 /**

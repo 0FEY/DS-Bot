@@ -20,6 +20,7 @@ import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
 import { createClassicSessionData } from './classic-session-data.js'
 import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
+import { consumeActiveWorkspaceDrag, peekActiveWorkspaceDrag } from './workspace-drag.js'
 
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
@@ -48,12 +49,12 @@ function dragTypesOf(dataTransfer) {
 }
 
 function hasWorkspaceFileDrag(dataTransfer) {
-  return dragTypesOf(dataTransfer).includes(WORKSPACE_FILE_MIME)
+  return dragTypesOf(dataTransfer).includes(WORKSPACE_FILE_MIME) || peekActiveWorkspaceDrag() !== null
 }
 
 function hasFileDrag(dataTransfer) {
   const types = dragTypesOf(dataTransfer)
-  return types.includes('Files') || types.includes(WORKSPACE_FILE_MIME)
+  return types.includes('Files') || types.includes(WORKSPACE_FILE_MIME) || peekActiveWorkspaceDrag() !== null
 }
 
 function parseWorkspaceFilePayload(raw) {
@@ -63,7 +64,7 @@ function parseWorkspaceFilePayload(raw) {
     try {
       const parsed = JSON.parse(text)
       if (typeof parsed?.path === 'string' && parsed.path.trim() !== '') {
-        return { path: parsed.path.trim(), kind: parsed.kind === 'directory' ? 'directory' : 'file' }
+        return { path: parsed.path.trim(), kind: parsed.kind === 'directory' || parsed.kind === 'dir' ? 'directory' : 'file' }
       }
     } catch { /* fall through to plain string */ }
   }
@@ -467,7 +468,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
         forceReupload,
         pendingUploads: options?.pendingUploads,
         limits: options?.limits,
-        sessionId: activeSessionId,
+        sessionId: targetId,
       })
       if (!forceReupload) lastHadPreStaged = hadPreStaged
       const sendOpts = {
@@ -591,18 +592,19 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     const wsRaw = typeof event.dataTransfer?.getData === 'function'
       ? event.dataTransfer.getData(WORKSPACE_FILE_MIME)
       : ''
-    if (wsRaw) {
+    const internalWsDrag = consumeActiveWorkspaceDrag()
+    const wsPayload = wsRaw
+      ? parseWorkspaceFilePayload(wsRaw)
+      : (internalWsDrag ? { path: internalWsDrag.path, kind: internalWsDrag.kind === 'dir' ? 'directory' : 'file' } : null)
+    if (wsPayload) {
       event.preventDefault()
-      const parsed = parseWorkspaceFilePayload(wsRaw)
-      if (parsed) {
-        const mention = formatClassicFileMention(parsed, false, { closeDirectory: true })
-        if (mention && typeof insertTextRef.current === 'function') {
-          insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
-        } else if (typeof actions.mentionWorkspaceFile === 'function') {
-          actions.mentionWorkspaceFile(activeSessionId, parsed.path)
-        } else if (mention) {
-          feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: parsed.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
-        }
+      const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
+      if (mention && typeof insertTextRef.current === 'function') {
+        insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+      } else if (typeof actions.mentionWorkspaceFile === 'function') {
+        actions.mentionWorkspaceFile(activeSessionId, wsPayload.path)
+      } else if (mention) {
+        feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: wsPayload.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
       }
       return
     }

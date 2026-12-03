@@ -199,7 +199,9 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     classicQuestionProgress.set(stableKey, { index, drafts, minimized, visited })
   }, [stableKey, progressKey, index, drafts, minimized, visited])
 
-  const countdownPaused = Boolean(explicitHeld || focused || edited || entry.held === true)
+  // Compute local hold intent without feeding host-acknowledged `entry.held` back in,
+  // so blurring after a temporary focus hold properly resumes the countdown.
+  const countdownPaused = Boolean(explicitHeld || focused || edited)
 
   useEffect(() => {
     if (!isTimed || readOnly) return
@@ -438,7 +440,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
       question.detail ? h('div', { className: 'bt-q-detail' }, h(MarkdownText, { text: question.detail })) : null,
       multi ? h('div', { className: 'bt-q-detail' }, t('Choose all that apply')) : null),
     h('div', { className: 'dsb-cq-head-acts' },
-      isTimed && !explicitHeld && !entry.held && !readOnly
+      isTimed && !explicitHeld && !readOnly
         ? h('button', {
           type: 'button',
           className: 'dsb-cq-hold-btn',
@@ -446,7 +448,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
           onClick: takeMyTime,
         }, t('Take my time'))
         : null,
-      isTimed && (explicitHeld || entry.held)
+      isTimed && explicitHeld
         ? h('span', { className: 'dsb-cq-timer is-paused', 'aria-live': 'off' }, t('Paused'))
         : (remainingMs !== null ? h('span', { className: 'dsb-cq-timer', 'aria-live': 'off' }, formatCountdown(remainingMs)) : null),
       h('button', {

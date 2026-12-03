@@ -48,6 +48,13 @@ export function SideChatView({ subject, chat, roster, actions }) {
   const [draft, setDraft] = useState(() => (draftKey ? readDraftText(draftKey) : ''))
   const [fail, setFail] = useState(null)
   const prevDraftKeyRef = useRef(draftKey)
+  const draftKeyRef = useRef(draftKey)
+  draftKeyRef.current = draftKey
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const entries = Array.isArray(chat?.entries) ? chat.entries : []
   const busy = entries.some(entry => entry?.status === 'answering')
   const last = entries.at(-1)
@@ -84,11 +91,11 @@ export function SideChatView({ subject, chat, roster, actions }) {
     setFail(null)
     Promise.resolve(actions.askSide(subject, chat.id, text)).catch((error) => {
       // A refused question keeps what was typed unless a new draft replaced it.
-      setDraft((value) => {
-        const restored = value === '' ? text : value
-        if (targetDraftKey && restored === text) keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text })
-        return restored
-      })
+      if (targetDraftKey && readDraftText(targetDraftKey) === '') {
+        keepDraftText({ chatId: targetDraftKey, part: targetDraftKey, text })
+      }
+      if (!mountedRef.current || draftKeyRef.current !== targetDraftKey) return
+      setDraft(value => (value === '' ? text : value))
       setFail(hostText(error?.message ?? ''))
     })
   }

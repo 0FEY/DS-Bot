@@ -1088,7 +1088,7 @@ export function WorkspaceTerminal({
         if (data?.resumed !== true || syncFailedRef.current) void syncRef.current?.()
         return
       }
-      if (event === 'disconnect' || event === 'error' || event === 'reconnecting') {
+      if (event === 'lost' || event === 'disconnect' || event === 'error' || event === 'reconnecting') {
         setDisconnected(true)
         return
       }
