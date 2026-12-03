@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement as h } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { RunModeConfirmation } from '../src/client/agent-cards.js'
+import { RunModeConfirmation } from '../src/client/run-mode-confirmation.js'
 import { chatChoiceDetails, chatChoiceGroups, changesChatEngine, ownChatBot } from '../src/client/chat-model-picker.js'
 
 const bot = { id: 'bot', sessionId: 'current', name: 'Writer' }

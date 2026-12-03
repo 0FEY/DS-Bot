@@ -1,12 +1,11 @@
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
-import { RunModeConfirmation, useLocalAgents } from './agent-cards.js'
+import { ChatModelConfirmation } from './chat-model-confirmation.js'
 import { isLocalRoute, routeOf } from './agent-routes.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
 import { useLinger } from './motion.js'
 import { SelectMenu } from './select-menu.js'
 import { currentPart } from './text.js'
-import { Dialog } from './ui/dialog.js'
 
 export function ownChatBot(roster, sessionId) {
   const bot = roster.byId?.[sessionId]
@@ -58,7 +57,6 @@ export function ChatModelPicker({ bot, roster, sessionId, actions }) {
   const stopReading = useRef(undefined)
   const saving = useRef(false)
   const retired = useRef(false)
-  const { agents, known } = useLocalAgents(isLocalRoute(target?.ref))
   const dismiss = () => setTarget(null)
 
   useEffect(() => {
@@ -160,18 +158,10 @@ export function ChatModelPicker({ bot, roster, sessionId, actions }) {
     error || loadError ? h('span', { className: 'bt-mic-note bt-mic-note-action', style: { whiteSpace: 'normal' }, role: 'alert' },
       error || loadError,
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { setError(''); setLoadError(''); setReload(count => count + 1) } }, t('Refresh'))) : null,
-    shown ? h(Dialog, {
-      label: t('Change what {name} runs on?', { name: bot.name }),
-      portal: true,
+    shown ? h(ChatModelConfirmation, {
+      bot, roster, choice: shown, label: labelOf(shown.ref), busy,
       leaving,
-      focusTrap: true,
-      onClose: busy ? null : dismiss,
-    }, h(RunModeConfirmation, {
-      bot, roster, target: shown.ref,
-      label: labelOf(shown.ref),
-      agent: agents.find(agent => agent.route === shown.provider),
-      disabled: busy || leaving || (isLocalRoute(shown.ref) && !known),
       onConfirm: () => void save(shown, true),
-      onCancel: busy ? null : dismiss,
-    })) : null)
+      onCancel: dismiss,
+    }) : null)
 }
