@@ -2642,7 +2642,6 @@ export function install(rt) {
                 nextStatus: 'needs_verification',
                 expectedRevision: active.claimedRevision,
                 expectedInboxSeq: active.claimedInboxSeq,
-                ...(active.forceSettle ? { respectConflictOnHold: true } : {}),
                 ...(deliveryCommitted && deliveryAckThroughSeq(active) !== undefined ? { ackThroughSeq: deliveryAckThroughSeq(active) } : {}),
                 pauseReason: 'transient_failure_after_tool_execution',
                 pauseDetail: {

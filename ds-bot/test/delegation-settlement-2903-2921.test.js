@@ -3387,6 +3387,59 @@ describe('PR #2951 concurrency review regressions', () => {
     hostLiveAgent.emit(sessionId, 'turn/end', { turn: 30, reason: { kind: 'completed' } })
     hostLiveAgent.agentOf(sessionId).status = 'idle'
     assert.equal(hostLiveAgent.rt.coordDb.getWork(workLiveAgent.workId).status, 'done', 'valid completed answer for requeued work must settle even when agent.status is still running during turn/end')
+
+    // Recovered running turn with nonzero toolCount + unread child result hitting a transient failure
+    // must enter needs_verification (not bypass verification via requeue), stay off ready queue,
+    // ack only the committed batch, and keep the unread child result intact.
+    const hostVerify = await bootTurnsRetryHost('running-fallback-after-tool-needs-verification')
+    const workVerify = hostVerify.rt.coordDb.createWork({
+      workId: 'w-running-after-tool-verify',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    const initMsg = hostVerify.rt.coordDb.receiveMessage({ workId: workVerify.workId, kind: 'request', bodyPreview: 'create issue', wake: true }).message
+    const claimedVerify = hostVerify.rt.coordDb.claimReady({ owner: 'test', sessionId, botId: 'worker' })
+    const dkVerify = hostVerify.rt.coordDb.beginDeliveryAttempt({
+      workId: workVerify.workId,
+      claimToken: claimedVerify.claimToken,
+      throughSeq: claimedVerify.claimedInboxSeq,
+      sessionId,
+    }).deliveryKey
+    const childResultMsg = hostVerify.rt.coordDb.receiveMessage({
+      workId: workVerify.workId,
+      kind: 'result',
+      bodyPreview: 'helper completed',
+      wake: true,
+    }).message
+    hostVerify.run(sessionId, 31, {
+      content: [{ type: 'text', text: 'create issue' }],
+      source: {
+        kind: 'bot',
+        form: 'relay',
+        role: 'request',
+        idempotencyKey: dkVerify,
+        coordWorkId: workVerify.workId,
+        coordClaimToken: claimedVerify.claimToken,
+        coordDeliveryKey: dkVerify,
+        coordThroughSeq: claimedVerify.claimedInboxSeq,
+      },
+    })
+    hostVerify.emit(sessionId, 'tool/call', { callId: 'call-1', name: 'bash', arguments: '{"command":"gh issue create"}' })
+    hostVerify.emit(sessionId, 'turn/end', { turn: 31, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'provider timeout after tool' } } })
+
+    const afterVerify = hostVerify.rt.coordDb.getWork(workVerify.workId)
+    assert.equal(afterVerify.status, 'needs_verification', 'recovered running turn failing transiently after a tool call must enter needs_verification even with unread child result')
+    assert.equal(
+      hostVerify.rt.coordDb.peekReady().some(r => r.workId === workVerify.workId),
+      false,
+      'work held in needs_verification must not remain on ready queue',
+    )
+    const unreadAfterVerify = hostVerify.rt.coordDb.listInbox(workVerify.workId, { unreadOnly: true, includeNotes: false })
+    assert.equal(unreadAfterVerify.some(m => m.seq === initMsg.seq), false, 'committed request batch should be acked')
+    assert.equal(unreadAfterVerify.some(m => m.seq === childResultMsg.seq), true, 'newer unread child result must stay unread for resume after verification')
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
