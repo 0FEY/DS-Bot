@@ -513,10 +513,17 @@ export function install(rt) {
     const senderReturn = rt.returnAddress?.({ sessionId: fromSessionId, fromPart, botId: sender.id, workId: parentWorkId })
       ?? foregroundAddress(sender.id)
 
+    const markUnsent = (err) => {
+      if (err && typeof err === 'object' && err.requestOutcome === undefined) {
+        err.requestOutcome = 'unsent'
+      }
+      return err
+    }
+
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
-        if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
+        if (fgTarget === undefined) throw markUnsent(new Error(`Unknown Bot ${target.name}.`))
         const userPayload = {
           role: 'request',
           audience: 'user',
@@ -536,8 +543,9 @@ export function install(rt) {
           exchangeId,
           pairExchange: { id: exchangeId, from: sender.id, to: target.id },
         }
+        let admittedSeq
         if (typeof rt.admitUserDelegation === 'function') {
-          rt.admitUserDelegation({
+          const admitted = rt.admitUserDelegation({
             callerBotId: sender.id,
             calleeBotId: target.id,
             title: text,
@@ -550,8 +558,9 @@ export function install(rt) {
             payload: userPayload,
             fgWorkId: fgTarget.workId,
           })
+          if (admitted?.deduplicated !== true) admittedSeq = admitted?.seq
         } else {
-          rt.coordDb.receiveMessage({
+          const received = rt.coordDb.receiveMessage({
             workId: fgTarget.workId,
             kind: 'request',
             dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
@@ -562,7 +571,33 @@ export function install(rt) {
             priority: 'foreground',
             wake: true,
           })
+          if (received?.deduplicated !== true) admittedSeq = received?.message?.seq
         }
+
+        let userDispatchError
+        try {
+          await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId, throwOnError: true })
+        } catch (error) {
+          userDispatchError = error
+          const fgNow = rt.coordDb?.getWork?.(fgTarget.workId)
+          const heldOrAdopted = error?.delivered === true
+            || error?.adoptedLive === true
+            || fgNow?.status === 'needs_verification'
+            || fgNow?.status === 'paused'
+          if (error?.code !== 'EIO' && !heldOrAdopted) {
+            if (error?.delivered !== true && admittedSeq !== undefined && fgNow !== undefined && fgNow.status !== 'running' && fgNow.status !== 'needs_verification' && fgNow.activeDeliveryKey === null) {
+              const dropped = rt.coordDb?.dropUnreadInboxSeq?.(fgTarget.workId, admittedSeq)
+              if (dropped === true && error?.sendAttempted !== true) markUnsent(error)
+            }
+            throw error
+          }
+        }
+
+        const finalFg = rt.coordDb?.getWork?.(fgTarget.workId)
+        const finalFgStatus = finalFg?.status
+        const userDeliveredNow = userDispatchError?.delivered === true
+          || (userDispatchError === undefined && admittedSeq !== undefined && finalFgStatus === 'running' && (finalFg?.lastDeliveredSeq ?? 0) >= admittedSeq)
+
         void Promise.resolve(rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,
@@ -574,9 +609,19 @@ export function install(rt) {
           length: long.length,
           files: long.files,
           audience: 'user',
-          delivered: typeof rt.markPairExchangeDelivered !== 'function',
+          delivered: typeof rt.markPairExchangeDelivered !== 'function' || userDeliveredNow,
         })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
-        await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId })
+
+        const transientUserIo = userDispatchError !== undefined && userDispatchError?.delivered !== true
+        const userIoLabel = userDispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
+        if (finalFgStatus === 'needs_verification' || finalFgStatus === 'paused') {
+          return userDispatchError !== undefined
+            ? `Delivery to ${target.name} hit ${userIoLabel} and could not be verified, so its chat is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution), and do not point the user to ${target.name}'s chat as if it already started.`
+            : `Queued for ${target.name}, whose chat is currently paused waiting for verification (the user must continue or cancel it from the paused work card before it runs). Do not re-send it; tell the user to check ${target.name}'s paused card.`
+        }
+        if (transientUserIo && finalFgStatus === 'queued') {
+          return `Delegated to ${target.name} (queued for retry after a transient I/O error; not delivered yet). Once delivered, it will answer the user in its own chat and nothing comes back to you; do not re-send it.`
+        }
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
       }
 
@@ -651,26 +696,64 @@ export function install(rt) {
         })
       } catch (error) {
         rt.dropWork?.(created.workId)
-        throw error
+        throw markUnsent(error)
       }
 
+      let dispatchError
       try {
         await rt.kickScheduler({ botId: target.id, workId: created.workId, throwOnError: true })
       } catch (error) {
-        if (error?.code !== 'EIO') {
-          const w = rt.coordDb?.getWork?.(created.workId)
+        dispatchError = error
+        const w = rt.coordDb?.getWork?.(created.workId)
+        const heldOrAdopted = error?.adoptedLive === true
+          || w?.status === 'needs_verification'
+          || w?.status === 'paused'
+        if (error?.code !== 'EIO' && !heldOrAdopted) {
           if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.status !== 'needs_verification' && w.activeDeliveryKey === null) {
             rt.dropWork?.(created.workId)
+            if (error?.sendAttempted !== true) markUnsent(error)
           }
           throw error
         }
       }
+
+      const finalWork = rt.coordDb?.getWork?.(created.workId)
+      const finalStatus = finalWork?.status
+      if ((finalStatus === 'failed' || finalStatus === 'stopped')
+        && dispatchError?.delivered !== true
+        && (dispatchError !== undefined || (finalWork?.deliveryAttempt ?? 0) === 0)) {
+        const fatalErr = dispatchError ?? new Error(finalWork?.error?.message ?? `Could not deliver work to ${target.name}.`)
+        if (fatalErr?.sendAttempted !== true) markUnsent(fatalErr)
+        throw fatalErr
+      }
+
       const label = created.workRef ? ` work #${created.workRef}` : ''
+      const workNoun = label || ' work'
+      const theWork = label || ' the work'
       const parentResolved = parentWorkId ? rt.resolveWork?.(parentWorkId) : undefined
       const asker = parentResolved !== undefined && rt.ownsWork?.(sender.id, parentWorkId) ? rt.botOf(parentResolved.work.from)?.name : undefined
-      const sent = when === 'queue'
-        ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
-        : `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      const transientIo = dispatchError !== undefined && dispatchError?.delivered !== true
+      const receiptState = (finalStatus === 'needs_verification' || finalStatus === 'paused')
+        ? 'needs_verification'
+        : finalStatus === 'queued'
+          ? 'queued'
+          : 'running'
+      const queuedReason = transientIo
+        ? 'queued for retry after a transient I/O error; not delivered yet'
+        : `queued while ${target.name} is busy`
+      const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
+      const receipts = {
+        needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
+        queued: when === 'queue'
+          ? (transientIo
+            ? `Queued${label} for ${target.name} (kept queued for retry after a transient I/O error; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
+            : `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`)
+          : `Delegated${label} to ${target.name} (${queuedReason}). Its result returns automatically and closes${theWork} ${transientIo ? 'once delivered and done; do not re-send, wait, or poll' : 'when done; do not wait or poll'}.`,
+        running: when === 'queue'
+          ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
+          : `Delegated${label} to ${target.name}. Its result returns automatically and closes${theWork} when done; do not wait or poll.`,
+      }
+      const sent = receipts[receiptState]
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
