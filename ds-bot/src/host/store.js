@@ -1575,6 +1575,12 @@ export function install(rt) {
     cacheAffinityOf, setCacheAffinity, forgetCacheAffinity,
     groupSessionsOf, hasGroupVaultHistory, roomsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
+
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('dsBotRoster', Object.freeze({
+      botOf: id => (typeof id === 'string' && botOf(id) !== undefined ? chatOf(id) : undefined),
+    }))
+  }
 }
 
 // LEGACY: local-agent routes moved under the `local-` prefix (see engines.js).
