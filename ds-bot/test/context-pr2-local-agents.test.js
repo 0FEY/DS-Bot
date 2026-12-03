@@ -680,6 +680,29 @@ test('recoverNewPart allows manual /new-part and consecutive >= 2 recoverable fa
   bgTask.bot.tasks = [{ id: 'task-1', sessionId: 't1', status: 'waiting_work', segments: [] }]
   bgTask.rt.chatOwners.set('t1', 'b1')
   await assert.rejects(bgTask.rt.recoverNewPart('b1', 't1', { manual: true, clean: true }), /does not need a recovery switch/)
+
+  // 8) Running session-owned background jobs defer both /new-part and repeated-failure clean switches
+  //    so archiveSession({ stopActivity: true }) cannot cancel live background work.
+  const bgJob = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER' } } } } })
+  bgJob.bot.failures = { s1: { turn: 2, code: 'SERVER', consecutive: 2 } }
+  bgJob.rt.runningJobs = id => (id === 's1' ? [{ id: 'job-1' }] : [])
+  await assert.rejects(bgJob.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), /Wait for the current turn to finish/)
+  await assert.rejects(bgJob.rt.recoverNewPart('b1', 's1', { clean: true }), /Wait for the current turn to finish/)
+  assert.equal(bgJob.bot.sessionId, 's1', 'background job guard must keep the current part intact')
+
+  // 9) Explicit manual /new-part after INPUT_CONTENT_BLOCKED preserves independent queued follow-ups
+  //    without replaying the rejected turn or injecting a handoff package.
+  const blockedManual = makePartsHarness({
+    local: false,
+    lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INPUT_CONTENT_BLOCKED', message: 'data_inspection_failed' } } } },
+  })
+  blockedManual.bot.failures = { s1: { turn: 2, code: 'INPUT_CONTENT_BLOCKED' } }
+  blockedManual.agent.inbox.nextTurn.push(user('queued-after-block', 'Separate follow-up question'))
+  assert.deepEqual(await blockedManual.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(blockedManual.bot.sessionId, 's2')
+  assert.equal(blockedManual.bot.segments.at(-1)?.cleanPart, true)
+  assert.equal(blockedManual.followed.some(m => m.source?.handoff === true), false, 'manual /new-part after block must not carry rejected context')
+  assert.equal(blockedManual.followed.some(m => m.content?.[0]?.text === 'Separate follow-up question'), true, 'independent queued follow-up must reach the clean part')
 })
 
 test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverNewPart starts a clean bare part', async () => {

@@ -3667,7 +3667,7 @@ export function install(rt) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
-    if (idle && !hard) {
+    if (idle && (!hard || manualClean)) {
       const liveSignals = activeWorkSignals(agent)
       if (liveSignals.hasLiveActivity) {
         ctx.logger.info('ds-bot: deferring idle part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
@@ -6377,15 +6377,18 @@ export function install(rt) {
       throw new Error('This conversation does not need a recovery switch')
     }
     if (!isCurrent()) throw new Error('Unknown conversation part')
-    const manualClean = !contentBlocked && (
-      (manualAllowed && clean === true)
-      || (repeatedFailure && !overflow && !toolHistoryBroken)
-      || (manualAllowed && !overflow && !toolHistoryBroken)
-    )
-    const moved = contentBlocked
-      ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, bare: true, resume: false })
-      : manualClean
-        ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
+    const manualClean = (manualAllowed && clean === true)
+      || (!contentBlocked && (
+        (repeatedFailure && !overflow && !toolHistoryBroken)
+        || (manualAllowed && !overflow && !toolHistoryBroken)
+      ))
+    if (manualClean && activeWorkSignals(agent).hasLiveActivity) {
+      throw new Error('Wait for the current turn to finish before starting a new part')
+    }
+    const moved = manualClean
+      ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
+      : contentBlocked
+        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, bare: true, resume: false })
         : await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, toolHistoryRepair: toolHistoryBroken, bare: !toolHistoryBroken, resume: false })
     if (moved !== true) throw new Error('Could not start a new part right now')
     if (bot.failures?.[targetId] !== undefined) {
