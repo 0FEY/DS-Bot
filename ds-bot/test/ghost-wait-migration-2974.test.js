@@ -181,9 +181,32 @@ describe('#2974 ghost waits and legacy migration terminal-work safety', () => {
     assert.equal(db.getWork('handoff:legacy-ghost').status, 'stopped')
     assert.equal(db.getCall('call:legacy-ghost').status, 'stopped')
 
-    // Bare manual openWork shell stays untouched.
+    // Bare manual openWork shell AND a manual shell holding a read/archived deliverDirect result stay untouched.
+    db.createWork({
+      workId: 'w-manual-direct-child',
+      botId: 'worker',
+      kind: 'task',
+      logicalAddress: 'task:w-manual-direct-child',
+      sessionId: 'sess-worker',
+      parentWorkId: 'w-manual-shell',
+      status: 'idle',
+    })
+    db.createCall({
+      callId: 'call:manual-direct-child',
+      parentWorkId: 'w-manual-shell',
+      childWorkId: 'w-manual-direct-child',
+      callerBotId: 'worker',
+      calleeBotId: 'worker',
+      returnAddress: 'task:w-manual-shell',
+    })
+    db.settleWork({ workId: 'w-manual-direct-child', outcome: 'done', force: true, summary: 'direct ok', notifyParents: false })
+    db.sweepStarvedWaitingWorks({ reason: 'test_upgrade_sweep_after_direct' })
     assert.equal(db.getWork('w-manual-shell').status, 'idle')
     assert.equal(db.getCall('call:manual-shell').status, 'open')
+
+    // Orphaned ask cancellation left a synthetic note so the woken asker knows why nobody answered.
+    const askerInbox = db.listInbox('w-asker')
+    assert.ok(askerInbox.some(m => m.kind === 'note' && m.bodyPreview.includes('ended') && m.bodyPreview.includes('before answering')))
   })
 
   it('reconcileTasksAfterRestart unstarves waiting parents of retired task:* works and waitingView/statusOf ignore terminal calls', async () => {
@@ -271,5 +294,87 @@ describe('#2974 ghost waits and legacy migration terminal-work safety', () => {
 
     assert.equal(rt.waitingView().main, undefined)
     assert.equal(rt.statusOf('main'), 'idle')
+  })
+
+  it('importLegacyState retires newly imported handoffs whose legacy parent is already terminal instead of firing ghost turns', () => {
+    const { dbPath } = makeDbPath('orphan-handoff')
+    const db = openCoordinationDb({ path: dbPath })
+    openDbs.push(db)
+    db.createWork({
+      workId: 'task:dead-parent',
+      botId: 'main',
+      kind: 'task',
+      logicalAddress: 'task:dead-parent',
+      sessionId: 'sess-dead-parent',
+      status: 'stopped',
+    })
+
+    db.importLegacyState({
+      state: {
+        bots: {
+          main: {
+            id: 'main',
+            name: 'Chief',
+            sessionId: 'sess-main',
+            tasks: [{ id: 'dead-parent', sessionId: 'sess-dead-parent', status: 'running', title: 'Dead parent' }],
+          },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+          helper: { id: 'helper', name: 'Helper', sessionId: 'sess-helper' },
+        },
+        works: {
+          'orphan-child': {
+            id: 'orphan-child',
+            from: 'main',
+            to: 'worker',
+            fromPart: 'sess-dead-parent',
+            state: 'open',
+            goal: 'Saved goal that must not spawn a ghost turn',
+            open: ['orphan-grandchild'],
+          },
+          'orphan-grandchild': {
+            id: 'orphan-grandchild',
+            from: 'worker',
+            to: 'helper',
+            parent: 'orphan-child',
+            state: 'open',
+            goal: 'Nested child of orphaned handoff',
+          },
+        },
+      },
+    })
+
+    assert.equal(db.getWork('handoff:orphan-child')?.status, 'stopped')
+    assert.equal(db.getWork('handoff:orphan-grandchild')?.status, 'stopped')
+    assert.equal(db.listCalls({ status: 'open', limit: 20 }).length, 0)
+    assert.equal(db.listWaits({ status: 'open', limit: 20 }).length, 0)
+
+    // Startup sweep must NOT requeue either retired handoff into ready.
+    const swept = db.sweepStarvedWaitingWorks({ reason: 'boot_after_orphan_import' })
+    assert.equal(swept.swept, 0)
+    assert.equal(db.peekReady({ limit: 20 }).length, 0)
+
+    // Terminal room-batch must not spawn orphan queued member shells on re-import.
+    db.createWork({
+      workId: 'room-batch:dead-batch',
+      botId: 'main',
+      kind: 'room_work',
+      logicalAddress: 'room:r1:main',
+      roomId: 'r1',
+      originKind: 'group',
+      status: 'stopped',
+    })
+    db.importLegacyState({
+      state: {
+        bots: {
+          main: { id: 'main', name: 'Chief', sessionId: 'sess-main' },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+        },
+        roomBatches: {
+          'dead-batch': { botId: 'main', roomId: 'r1', pending: ['worker'] },
+        },
+      },
+    })
+    assert.equal(db.getWork('room-batch:dead-batch:member:worker'), undefined)
+    assert.equal(db.peekReady({ limit: 20 }).length, 0)
   })
 })

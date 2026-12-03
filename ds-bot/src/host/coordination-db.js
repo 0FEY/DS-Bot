@@ -900,16 +900,31 @@ export function openCoordinationDb({
       WHERE work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
         AND status = 'open' AND kind = 'call'
         AND (
-          target_work_id IS NULL
-          OR NOT EXISTS (
+          (target_work_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM calls AS c
+            JOIN works AS child ON child.work_id = c.child_work_id
+            WHERE c.call_id = waits.target_id
+              AND c.status = 'open'
+              AND child.status NOT IN ('done', 'failed', 'stopped')
+          ))
+          OR (target_work_id IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM works AS child
             WHERE child.work_id = waits.target_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
-          )
+          ))
           OR EXISTS (
             SELECT 1 FROM calls AS c
             WHERE c.call_id = waits.target_id AND c.status IN ('done', 'failed', 'stopped')
           )
         )
+    `),
+    listActiveWorksStaleAskWaits: db.prepare(`
+      SELECT w.*, target.status AS target_status, target.logical_address AS target_logical_address, target.bot_id AS target_bot_id, target.revision AS target_revision
+      FROM waits w
+      LEFT JOIN works target ON target.work_id = w.target_work_id
+      WHERE w.work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND w.status = 'open' AND w.kind = 'ask'
+        AND w.target_work_id IS NOT NULL
+        AND (target.work_id IS NULL OR target.status IN ('done', 'failed', 'stopped'))
     `),
     cancelActiveWorksStaleAskWaits: db.prepare(`
       UPDATE waits
@@ -3592,6 +3607,31 @@ export function openCoordinationDb({
       : "AND COALESCE(json_extract(w.meta_json, '$.pendingSessionBind'), 0) <> 1"
     return transaction(() => {
       const ts = now()
+      const staleAskWaits = stmt.listActiveWorksStaleAskWaits.all()
+      for (const askWait of staleAskWaits) {
+        const dedupKey = `ask:${askWait.wait_id}:target_terminal`
+        if (stmt.getInboxByDedup.get(askWait.work_id, dedupKey)) continue
+        const outcome = askWait.target_status ?? 'unavailable'
+        const seq = stmt.nextInboxSeq.get(askWait.work_id).next_seq
+        stmt.insertInbox.run(
+          askWait.work_id,
+          seq,
+          dedupKey,
+          'note',
+          askWait.target_logical_address ?? 'system:recovery',
+          askWait.target_bot_id ?? null,
+          null,
+          askWait.wait_id,
+          askWait.target_revision ?? 1,
+          null,
+          `Target work ${askWait.target_work_id} ended (${outcome}) before answering.`,
+          toJson({ targetTerminal: true, targetWorkId: askWait.target_work_id, outcome }),
+          null,
+          0,
+          null,
+          ts,
+        )
+      }
       const cancelledWaits = stmt.cancelActiveWorksStaleRequiredCallWaits.run(ts, ts).changes
         + stmt.cancelActiveWorksOrphanedCallWaits.run(ts, ts).changes
         + stmt.cancelActiveWorksStaleAskWaits.run(ts, ts).changes
@@ -3629,7 +3669,6 @@ export function openCoordinationDb({
           AND (
             w.last_consumed_seq > 0
             OR w.delivery_attempt > 0
-            OR EXISTS (SELECT 1 FROM inbox i WHERE i.work_id = w.work_id)
             ${legacyMigratedIdleClause}
           )
           AND w.active_delivery_key IS NULL
@@ -3875,6 +3914,7 @@ export function openCoordinationDb({
       const hasLegacyInflightTurns = legacyInflight?.turns && typeof legacyInflight.turns === 'object'
         && Object.keys(legacyInflight.turns).length > 0
 
+      const newlyCreatedLegacyHandoffs = new Set()
       for (const [id, lw] of legacyWorkEntries) {
         // Older message_bot delegations have the same shape until a reply is delivered.
         if (lw.from && lw.to && (lw.state ?? 'open') === 'open'
@@ -3922,12 +3962,14 @@ export function openCoordinationDb({
           meta: { migratedFrom: 'state.works', legacyWorkId: id, legacyState: lw.state ?? 'open', ...(Array.isArray(lw.results) && lw.results.length > 0 ? { legacyResults: lw.results } : {}), ...(Array.isArray(lw.open) && lw.open.length > 0 ? { legacyOpenChildren: lw.open.filter(child => typeof child === 'string' && child !== '') } : {}) },
         })
         trackWork(res)
+        if (res.created) newlyCreatedLegacyHandoffs.add(workId)
         if (lw.state === 'paused' && res.created) {
           pauseWork(workId, { reason: lw.paused?.reason ?? 'legacy_paused', detail: lw.paused ?? null })
         }
         legacyWorkToWorkId.set(id, workId)
       }
 
+      const orphanedLegacyHandoffs = new Set()
       for (const [id, lw] of legacyWorkEntries) {
         const childWorkId = legacyWorkToWorkId.get(id)
         const calleeBotId = lw.to ?? lw.from
@@ -3940,6 +3982,9 @@ export function openCoordinationDb({
         if (!parent || !child || parentWorkId === childWorkId) continue
         if (TERMINAL_WORK_STATUSES.has(parent.status) || TERMINAL_WORK_STATUSES.has(child.status)) {
           skipped.calls += 1
+          if (TERMINAL_WORK_STATUSES.has(parent.status) && newlyCreatedLegacyHandoffs.has(childWorkId)) {
+            orphanedLegacyHandoffs.add(childWorkId)
+          }
           continue
         }
 
@@ -3984,6 +4029,17 @@ export function openCoordinationDb({
         }
       }
 
+      // Retire newly imported legacy handoffs whose parent was already terminal (and cascade
+      // to any child handoffs attached to them), so they never sit unowned in `waiting` and
+      // trigger a ghost `(continue work)` turn on startup sweep (#2974).
+      for (const orphanWorkId of orphanedLegacyHandoffs) {
+        const orphan = stmt.getWork.get(orphanWorkId)
+        if (!orphan || TERMINAL_WORK_STATUSES.has(orphan.status)) continue
+        const hasOpenIncoming = db.prepare("SELECT 1 FROM calls WHERE child_work_id = ? AND status = 'open' LIMIT 1").get(orphanWorkId)
+        if (hasOpenIncoming !== undefined) continue
+        stopWork(orphanWorkId, { reason: 'legacy_parent_terminal', cascadeChildren: true, notifyParents: false })
+      }
+
       const roomReports = legacyState?.roomReports && typeof legacyState.roomReports === 'object' ? legacyState.roomReports : {}
       for (const [id, report] of Object.entries(roomReports)) {
         if (!report || typeof report !== 'object' || !report.botId || !report.roomId) continue
@@ -4025,6 +4081,10 @@ export function openCoordinationDb({
           meta: { migratedFrom: 'state.roomBatches', done: batch.done ?? [] },
         })
         trackWork(bRes)
+        if (TERMINAL_WORK_STATUSES.has(bRes.work.status)) {
+          skipped.calls += batch.pending.filter(memberBotId => typeof memberBotId === 'string' && memberBotId !== '').length
+          continue
+        }
         for (const memberBotId of batch.pending) {
           if (typeof memberBotId !== 'string' || memberBotId === '') continue
           const mWorkId = `room-batch:${key}:member:${memberBotId}`
