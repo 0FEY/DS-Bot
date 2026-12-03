@@ -332,7 +332,7 @@ test('a file block without a usable attachment id passes through unhinted', asyn
   assert.equal(on.streamCalls.length, 0)
 })
 
-function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle' } = {}) {
+function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle', config = { imageOffloadMaxLive: 0 }, tokens, lines } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-img-offload-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const listeners = new Map()
@@ -354,9 +354,22 @@ function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle' } 
     eventAt: seq => events[seq],
     deriveEventMessage: (event) => {
       if (event?.type !== 'user/message') return undefined
-      const offloaded = appended.some(entry => entry.type === 'image/offload' && entry.data.targets.some(target => target.seq === event.seq))
+      const offloadedIndexes = new Set()
+      for (const entry of appended) {
+        if (entry.type !== 'image/offload') continue
+        for (const target of entry.data.targets) {
+          if (target.seq !== event.seq) continue
+          for (const index of target.imageIndexes) offloadedIndexes.add(index)
+        }
+      }
+      let imageIndex = 0
       return {
-        content: event.data.content.map(block => (block.type === 'image' && offloaded ? { ...block, offloaded: true } : block)),
+        content: event.data.content.map((block) => {
+          if (block.type !== 'image') return block
+          const offloaded = offloadedIndexes.has(imageIndex)
+          imageIndex += 1
+          return offloaded ? { ...block, offloaded: true } : block
+        }),
       }
     },
     append: (type, data) => {
@@ -406,7 +419,7 @@ function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle' } 
   }
   const rt = {
     ctx,
-    config: {},
+    config,
     home,
     warn: (...args) => warnings.push(args),
     readOnly: () => undefined,
@@ -414,6 +427,8 @@ function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle' } 
     isSwitchingPart: () => switching,
     isCheckingContext: () => checking,
     isCompactingPart: () => compacting,
+    ...(tokens === undefined ? {} : { sessionTokens: () => tokens }),
+    ...(lines === undefined ? {} : { contextRuntime: { linesForSession: async () => lines } }),
   }
   imagesInstall(rt)
   const emitIdle = async () => {
@@ -421,12 +436,20 @@ function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle' } 
     await new Promise(resolve => setImmediate(resolve))
     await new Promise(resolve => setImmediate(resolve))
   }
+  const addImage = (id = `sha256:img-${events.length}`) => {
+    const event = { seq: events.length, type: 'user/message', data: { content: [{ type: 'image', attachment: { attachmentId: id } }] } }
+    events.push(event)
+    for (const fn of listeners.get('session/event') ?? []) fn(session, event)
+    return event.seq
+  }
   const bench = {
+    rt,
     events,
     session,
     agent,
     appended,
     warnings,
+    addImage,
     flushError: null,
     get flushed() { return flushed },
     get maintenanceCalls() { return maintenanceCalls },
@@ -565,5 +588,85 @@ test('idle image offload skips runMaintenance when no live images exist and defe
   await busy.emitIdle()
   assert.equal(busy.maintenanceCalls, 1)
   assert.equal(busy.appended.length, 1)
+})
+
+test('idle image offload keeps up to four live images without taking runMaintenance', async (t) => {
+  const bench = idleOffloadBench(t, { config: {} })
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 0, 'one live image must stay hot below the count and pressure lines')
+  assert.equal(bench.appended.length, 0)
+
+  bench.addImage()
+  bench.addImage()
+  bench.addImage()
+  bench.events.push({ seq: bench.events.length, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 0, 'four live images must still stay hot')
+  assert.equal(bench.appended.length, 0)
+
+  bench.addImage()
+  bench.events.push({ seq: bench.events.length, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1, 'the fifth live image offloads only the oldest one')
+  assert.deepEqual(bench.appended[0].data.targets, [{ seq: 0, imageIndexes: [0] }])
+
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1, 'the four images left live must not be offloaded on the next idle')
+  assert.equal(bench.appended.length, 1)
+})
+
+test('idle image offload with six live images unloads only the oldest two', async (t) => {
+  const bench = idleOffloadBench(t, { config: {} })
+  for (let index = 0; index < 5; index += 1) bench.addImage()
+  bench.events.push({ seq: bench.events.length, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1)
+  assert.deepEqual(bench.appended[0].data.targets, [
+    { seq: 0, imageIndexes: [0] },
+    { seq: 1, imageIndexes: [0] },
+  ])
+})
+
+test('idle image offload unloads even one old image at the context pressure line', async (t) => {
+  const low = idleOffloadBench(t, { config: {}, tokens: 499, lines: { check: 1000 } })
+  low.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await low.emitIdle()
+  assert.equal(low.maintenanceCalls, 0)
+  assert.equal(low.appended.length, 0)
+
+  const high = idleOffloadBench(t, { config: {}, tokens: 500, lines: { check: 1000 } })
+  high.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await high.emitIdle()
+  assert.equal(high.maintenanceCalls, 1)
+  assert.deepEqual(high.appended[0].data.targets, [{ seq: 0, imageIndexes: [0] }])
+})
+
+test('pressure check prefers workingTokens over cumulative log tokens and re-checks guards after async lookup', async (t) => {
+  // 1. Self-compacted CLI has high cumulative sessionTokens (900) but low workingTokens (100): must stay live.
+  const cli = idleOffloadBench(t, { config: {}, tokens: 900, lines: { check: 1000 } })
+  cli.rt.contextRuntime.measure = () => ({ workingTokens: 100, logTokens: 900 })
+  cli.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await cli.emitIdle()
+  assert.equal(cli.maintenanceCalls, 0, 'low workingTokens must not trigger pressure offload even if cumulative log tokens are high')
+  assert.equal(cli.appended.length, 0)
+
+  // 2. If checkContext becomes active while async linesForSession is pending, do not contend for runMaintenance.
+  const raced = idleOffloadBench(t, { config: {}, tokens: 800, lines: { check: 1000 } })
+  let releaseLines
+  raced.rt.contextRuntime.linesForSession = () => new Promise((resolve) => {
+    releaseLines = () => resolve({ check: 1000 })
+  })
+  raced.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  const pendingIdle = raced.emitIdle()
+  await new Promise(resolve => setImmediate(resolve))
+  raced.setChecking(true)
+  releaseLines?.()
+  await pendingIdle
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(raced.maintenanceCalls, 0, 'must re-check guards after async linesForSession before taking runMaintenance')
+  assert.equal(raced.appended.length, 0)
 })
 
