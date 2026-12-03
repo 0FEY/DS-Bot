@@ -2857,32 +2857,48 @@ export function install(rt) {
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
+      const snapshotStillMatches = () => {
+        const current = coordDb.getWork(work.workId)
+        return current !== undefined
+          && current.status === 'running'
+          && current.claimToken === work.claimToken
+          && current.activeDeliveryKey === key
+      }
       // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
       // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
       // and never mint a fresh delivery key while the original parked entry may still replay
       // (duplicate delivery): fail closed to `needs_verification` and unblock waiting parents (#2808).
       if (rechecked?.status === 'queued' && agent.status !== 'running') {
-        const paused = coordDb.pauseWork(work.workId, {
-          status: 'needs_verification',
-          reason: 'parked_delivery_missing_from_inbox',
-          detail: {
-            sessionId,
-            deliveryKey: key,
-            recheckedStatus: rechecked.status,
-            messageId: rechecked.messageId ?? null,
-          },
+        const paused = coordDb.transaction(() => {
+          if (!snapshotStillMatches()) return undefined
+          return coordDb.pauseWork(work.workId, {
+            status: 'needs_verification',
+            reason: 'parked_delivery_missing_from_inbox',
+            detail: {
+              sessionId,
+              deliveryKey: key,
+              recheckedStatus: rechecked.status,
+              messageId: rechecked.messageId ?? null,
+            },
+          })
         })
+        if (paused === undefined) return { adopted: false, woken: false }
         if (paused.wokenParents?.length > 0) void kickScheduler()
         return { adopted: false, woken: false, paused }
-      }
-      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
-        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
       }
       const reconciled = coordDb.reconcileDeliveryStatus({
         workId: work.workId,
         deliveryStatus: rechecked,
         autoSettle: true,
+        expectedClaimToken: work.claimToken,
+        expectedDeliveryKey: key,
       })
+      if (reconciled.action === 'stale_snapshot') {
+        return { adopted: false, woken: false, reconciled }
+      }
+      if (rechecked?.consumed === true || rechecked?.status === 'running' || rechecked?.status === 'completed') {
+        markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
+      }
       if (reconciled.action === 'adopt_live') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
@@ -2901,20 +2917,33 @@ export function install(rt) {
         return { adopted: false, woken: false }
       }
       rt.warn?.('ds-bot: adopting queued delivery for %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
-      if (work.kind !== 'foreground' && isNotFoundSessionError(error)) {
-        const settled = coordDb.settleWork({
-          workId: work.workId,
-          outcome: 'failed',
-          force: true,
-          error: { code: error.code ?? 'session/not-found', message: String(error?.message ?? error) },
-        })
-        if (settled.settled) emitWorkSettled({ outcome: 'failed', ...settled })
-      } else {
+      const outcome = coordDb.transaction(() => {
+        const current = coordDb.getWork(work.workId)
+        if (!current || current.status !== 'running'
+          || current.claimToken !== work.claimToken
+          || current.activeDeliveryKey !== work.activeDeliveryKey) {
+          return undefined
+        }
+        if (work.kind !== 'foreground' && isNotFoundSessionError(error)) {
+          return {
+            kind: 'settled',
+            result: coordDb.settleWork({
+              workId: work.workId,
+              outcome: 'failed',
+              force: true,
+              error: { code: error.code ?? 'session/not-found', message: String(error?.message ?? error) },
+            }),
+          }
+        }
         coordDb.pauseWork(work.workId, {
           status: 'needs_verification',
           reason: 'queued_delivery_adopt_failed',
           detail: { sessionId, deliveryKey: work.activeDeliveryKey, message: String(error?.message ?? error) },
         })
+        return { kind: 'paused' }
+      })
+      if (outcome?.kind === 'settled' && outcome.result.settled) {
+        emitWorkSettled({ outcome: 'failed', ...outcome.result })
       }
       return { adopted: false, woken: false }
     }

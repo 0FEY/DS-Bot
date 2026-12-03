@@ -3010,7 +3010,7 @@ describe('PR #2951 concurrency review regressions', () => {
       sessionId,
     }).work
 
-    // Group direct clarification carries coordWorkId without a scheduler claim (no coordClaimToken/coordDeliveryKey).
+    // Group direct clarification carries coordWorkId + askWork without a scheduler claim (no coordClaimToken/coordDeliveryKey).
     const directGroupAsk = {
       content: [{ type: 'text', text: 'Quick clarification in group' }],
       source: {
@@ -3021,6 +3021,7 @@ describe('PR #2951 concurrency review regressions', () => {
         idempotencyKey: 'ex-group-clarify-1',
         senderSessionId: 'sess-main',
         coordWorkId: work.workId,
+        askWork: 'w-parent-asking',
       },
     }
     host.run(sessionId, 1, directGroupAsk)
@@ -3032,8 +3033,102 @@ describe('PR #2951 concurrency review regressions', () => {
     await waitUntil(() => agent.calls.length === 1, 2_000)
     const retryMsg = agent.calls[0]
     assert.equal(retryMsg.source.retried, true)
+    assert.equal(retryMsg.source.role, 'ask_back', 'ask_back retry must keep role: ask_back so stopping it runs abortRoomClarification')
+    assert.equal(retryMsg.source.askWork, 'w-parent-asking', 'ask_back retry must preserve askWork')
     assert.equal(retryMsg.source.coordWorkId, work.workId)
     assert.equal(retryMsg.source.coordClaimToken, undefined)
     assert.equal(host.rt.coordDb.getWork(work.workId).status, 'queued')
+  })
+
+  it('delayed D2 errors and adoptActiveDelivery rechecks never overwrite a newer claim, while paused stale keys are still cleaned', async () => {
+    const host = await bootTurnsRetryHost('adopt-error-and-recheck-guards')
+    const sessionId = 'sess-worker'
+    const work = host.rt.coordDb.createWork({
+      workId: 'w-adopt-error-guard',
+      botId: 'worker',
+      kind: 'task',
+      status: 'queued',
+      sessionId,
+    }).work
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'turn 1', wake: true })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const gen1 = host.rt.coordDb.getWork(work.workId)
+
+    // 1) Delayed D2 query error in adoptLiveWork must NOT pause a newer gen2 claim into needs_verification.
+    const errHold = Promise.withResolvers()
+    let queryStarted = false
+    const origQuery = host.rt.queryDeliveryStatus
+    const origHasActive = host.rt.hasActiveWorkClaim
+    host.rt.hasActiveWorkClaim = () => false
+    host.rt.queryDeliveryStatus = async () => {
+      queryStarted = true
+      await errHold.promise
+      throw new Error('transient query timeout')
+    }
+    try {
+      const adoptP = host.rt.adoptLiveWork()
+      await waitUntil(() => queryStarted, 2_000)
+      host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+      host.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+      host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'turn 2', wake: true })
+      const gen2Claim = host.rt.coordDb.claimReady({ owner: 'test', sessionId, workId: work.workId })
+      const gen2Attempt = host.rt.coordDb.beginDeliveryAttempt({
+        workId: work.workId,
+        claimToken: gen2Claim.claimToken,
+        throughSeq: gen2Claim.claimedInboxSeq,
+        sessionId,
+      })
+      errHold.resolve()
+      await adoptP
+      const afterErr = host.rt.coordDb.getWork(work.workId)
+      assert.equal(afterErr.status, 'running', 'delayed query error for gen1 must never pause gen2')
+      assert.equal(afterErr.claimToken, gen2Claim.claimToken)
+      assert.equal(afterErr.activeDeliveryKey, gen2Attempt.deliveryKey)
+
+      // 2) Delayed adoptActiveDelivery recheck (message left inbox) for gen1 must NOT settle gen2 done.
+      const origSnapshotEvents = host.agentOf(sessionId).session.snapshotEvents
+      host.agentOf(sessionId).inbox.nextTurn.length = 0
+      host.agentOf(sessionId).session.snapshotEvents = () => [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { content: [{ type: 'text', text: 'turn 1' }], source: { idempotencyKey: gen1.activeDeliveryKey } } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'gen1 late' }] } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ]
+      try {
+        const res = await host.rt.adoptActiveDelivery(gen1, sessionId, { status: 'queued' })
+        assert.equal(res.adopted, false)
+        assert.equal(res.reconciled?.action, 'stale_snapshot')
+      } finally {
+        host.agentOf(sessionId).session.snapshotEvents = origSnapshotEvents
+      }
+      const afterRecheck = host.rt.coordDb.getWork(work.workId)
+      assert.equal(afterRecheck.status, 'running', 'stale adoptActiveDelivery recheck must never settle gen2 done')
+      assert.equal(afterRecheck.claimToken, gen2Claim.claimToken)
+
+      // 3) A paused work carrying a stale active_delivery_key still gets its stale key cleaned on adoptLiveWork.
+      const pausedWork = host.rt.coordDb.createWork({
+        workId: 'w-paused-stale-key',
+        botId: 'worker',
+        kind: 'task',
+        status: 'paused',
+        sessionId,
+      }).work
+      const rawDb = new DatabaseSync(join(host.home, 'coordination.sqlite'))
+      try {
+        rawDb.prepare("UPDATE works SET active_delivery_key = 'stale-key-1', claim_token = 'stale-clm-1' WHERE work_id = ?").run(pausedWork.workId)
+      } finally {
+        rawDb.close()
+      }
+      host.rt.queryDeliveryStatus = async () => ({ status: 'not_found' })
+      await host.rt.adoptLiveWork()
+      const cleaned = host.rt.coordDb.getWork(pausedWork.workId)
+      assert.equal(cleaned.status, 'paused')
+      assert.equal(cleaned.activeDeliveryKey, null, 'paused work must still have its stale activeDeliveryKey cleaned on restart')
+      assert.equal(cleaned.claimToken, null)
+    } finally {
+      errHold.resolve()
+      host.rt.queryDeliveryStatus = origQuery
+      host.rt.hasActiveWorkClaim = origHasActive
+    }
   })
 })

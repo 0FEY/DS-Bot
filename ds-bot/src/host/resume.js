@@ -824,27 +824,35 @@ export function install(rt) {
           if (corrupt === undefined) {
             rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
           }
-          coordDb.pauseWork(work.workId, {
-            status: 'needs_verification',
-            reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
-            detail: {
-              sessionId,
-              ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
-              query,
-              code: error?.code ?? null,
-              message: String(error?.message ?? error),
-            },
+          coordDb.transaction(() => {
+            const current = coordDb.getWork(work.workId)
+            if (!current || current.status !== work.status
+              || current.claimToken !== work.claimToken
+              || current.activeDeliveryKey !== work.activeDeliveryKey) {
+              return
+            }
+            coordDb.pauseWork(work.workId, {
+              status: 'needs_verification',
+              reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
+              detail: {
+                sessionId,
+                ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
+                query,
+                code: error?.code ?? null,
+                message: String(error?.message ?? error),
+              },
+            })
           })
           continue
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         const reconciled = coordDb.transaction(() => {
           // Re-verify inside the write transaction that the work still holds the exact
-          // claimToken + activeDeliveryKey snapshot we queried before `await queryDeliveryStatus`.
+          // status + claimToken + activeDeliveryKey snapshot we queried before `await queryDeliveryStatus`.
           // Otherwise a slow D2 query for an earlier completed turn could overwrite and
           // prematurely settle a newer running claim/turn on the same work.
           const current = coordDb.getWork(work.workId)
-          if (!current || current.status !== 'running'
+          if (!current || current.status !== work.status
             || current.claimToken !== work.claimToken
             || current.activeDeliveryKey !== work.activeDeliveryKey) {
             return { action: 'stale_snapshot', work: current ?? work }
