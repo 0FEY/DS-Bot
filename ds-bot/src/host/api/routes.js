@@ -540,7 +540,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   const uploadCleaner = setInterval(() => {
     const cutoff = Date.now() - UPLOAD_TTL_MS
     for (const [id, entry] of uploads) {
-      if (entry.createdAt < cutoff) {
+      if (entry.createdAt < cutoff && !(entry.inFlight > 0)) {
         uploads.delete(id)
         void rm(entry.path, { force: true }).catch(() => {})
       }
@@ -641,6 +641,11 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
   }
 
+  function releaseAttachments(list) {
+    if (!Array.isArray(list)) return
+    for (const attachment of list) attachment.release?.()
+  }
+
   function resolveAttachments(principal, rawAttachments, { imagesOnly = false } = {}) {
     if (rawAttachments === undefined || rawAttachments === null) return []
     if (!Array.isArray(rawAttachments)) {
@@ -652,84 +657,113 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     const resolved = []
     const seenUploads = new Set()
     let total = 0
-    for (const item of rawAttachments) {
-      if (typeof item === 'string' || (item !== null && typeof item === 'object' && !Array.isArray(item) && item.uploadId !== undefined)) {
-        if (typeof item === 'object' && (item.data !== undefined || item.url !== undefined)) {
-          throw httpError(400, 'api/invalid-attachment', 'Attachment cannot specify both uploadId and inline data')
-        }
-        const uploadId = typeof item === 'string' ? item : String(item.uploadId ?? '')
-        if (seenUploads.has(uploadId)) continue
-        const staged = uploads.get(uploadId)
-        const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
-        if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
-        const detectedMime = IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined
-        if (imagesOnly && detectedMime === undefined) {
-          throw httpError(400, 'api/invalid-attachment', 'Unsupported image format; expected PNG, JPEG, WebP, or GIF')
-        }
-        total += staged.size
-        if (total > UPLOAD_BODY_LIMIT) {
-          throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
-        }
-        seenUploads.add(uploadId)
-        // Save only metadata until the Run has acquired its slot and is ready to send.
-        const load = async signal => {
-          if (uploads.get(uploadId) !== staged) throw invalid()
-          try {
-            return await readFile(staged.path, { signal })
-          } catch (error) {
-            if (error?.code !== 'ENOENT') throw error
-            uploads.delete(uploadId)
-            throw invalid()
+    try {
+      for (const item of rawAttachments) {
+        if (typeof item === 'string' || (item !== null && typeof item === 'object' && !Array.isArray(item) && item.uploadId !== undefined)) {
+          if (typeof item === 'object' && (item.data !== undefined || item.url !== undefined)) {
+            throw httpError(400, 'api/invalid-attachment', 'Attachment cannot specify both uploadId and inline data')
           }
+          const uploadId = typeof item === 'string' ? item : String(item.uploadId ?? '')
+          if (seenUploads.has(uploadId)) continue
+          const staged = uploads.get(uploadId)
+          const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+          if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
+          const detectedMime = IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined
+          if (imagesOnly && detectedMime === undefined) {
+            throw httpError(400, 'api/invalid-attachment', 'Unsupported image format; expected PNG, JPEG, WebP, or GIF')
+          }
+          total += staged.size
+          if (total > UPLOAD_BODY_LIMIT) {
+            throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
+          }
+          seenUploads.add(uploadId)
+          staged.inFlight = (staged.inFlight ?? 0) + 1
+          let released = false
+          const release = () => {
+            if (released) return
+            released = true
+            staged.inFlight = Math.max(0, (staged.inFlight ?? 1) - 1)
+          }
+          // Save only metadata until the Run has acquired its slot and is ready to send.
+          const load = async signal => {
+            if (uploads.get(uploadId) !== staged) throw invalid()
+            try {
+              return await readFile(staged.path, { signal })
+            } catch (error) {
+              if (error?.code !== 'ENOENT') throw error
+              uploads.delete(uploadId)
+              throw invalid()
+            }
+          }
+          resolved.push({
+            id: uploadId,
+            fingerprint: staged.fingerprint ?? uploadId,
+            name: staged.name,
+            mime: detectedMime,
+            load,
+            release,
+            markConsumed: () => {
+              if (uploads.get(uploadId) === staged) staged.consumedAt = Date.now()
+            },
+          })
+          continue
         }
-        resolved.push({
-          id: uploadId,
-          fingerprint: staged.fingerprint ?? uploadId,
-          name: staged.name,
-          mime: detectedMime,
-          load,
-          markConsumed: () => {
-            if (uploads.get(uploadId) === staged) staged.consumedAt = Date.now()
-          },
-        })
-        continue
-      }
 
-      if (item !== null && typeof item === 'object' && !Array.isArray(item) && (item.data !== undefined || item.url !== undefined)) {
-        if (item.data !== undefined && item.url !== undefined) {
-          throw httpError(400, 'api/invalid-attachment', 'Attachment cannot specify both data and url')
+        if (item !== null && typeof item === 'object' && !Array.isArray(item) && (item.data !== undefined || item.url !== undefined)) {
+          if (item.data !== undefined && item.url !== undefined) {
+            throw httpError(400, 'api/invalid-attachment', 'Attachment cannot specify both data and url')
+          }
+          const remaining = UPLOAD_BODY_LIMIT - total
+          if (remaining <= 0) {
+            throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
+          }
+          let bytes = item.url !== undefined
+            ? decodeBase64Payload(item.url, { requireDataUrl: true, maxBytes: remaining })
+            : decodeBase64Payload(item.data, { requireDataUrl: false, maxBytes: remaining })
+          const detectedMime = mimeOf(bytes)
+          if (imagesOnly && detectedMime === undefined) {
+            throw httpError(400, 'api/invalid-attachment', 'Unsupported image format; expected PNG, JPEG, WebP, or GIF')
+          }
+          total += bytes.length
+          if (total > UPLOAD_BODY_LIMIT) {
+            throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
+          }
+          if (inFlightBodyBytes + bytes.length > INFLIGHT_BODY_BYTES_LIMIT) {
+            throw httpError(429, 'api/payload-budget-exceeded', 'Too many large request bodies in flight; retry shortly', { retryAfterMs: 1_000 })
+          }
+          const byteLen = bytes.length
+          inFlightBodyBytes += byteLen
+          let released = false
+          const release = () => {
+            if (released) return
+            released = true
+            bytes = null
+            inFlightBodyBytes = Math.max(0, inFlightBodyBytes - byteLen)
+          }
+          const name = cleanAttachmentName(item.name, DEFAULT_EXT_FOR_MIME.get(detectedMime) ?? 'attachment.bin')
+          const fingerprint = attachmentFingerprint(name, bytes)
+          const id = `inline_${fingerprint}`
+          resolved.push({
+            id,
+            fingerprint,
+            name,
+            mime: detectedMime,
+            load: async () => {
+              if (bytes === null) throw httpError(409, 'api/cancelled', 'Attachment already released')
+              return bytes
+            },
+            release,
+          })
+          continue
         }
-        const remaining = UPLOAD_BODY_LIMIT - total
-        if (remaining <= 0) {
-          throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
-        }
-        const bytes = item.url !== undefined
-          ? decodeBase64Payload(item.url, { requireDataUrl: true, maxBytes: remaining })
-          : decodeBase64Payload(item.data, { requireDataUrl: false, maxBytes: remaining })
-        const detectedMime = mimeOf(bytes)
-        if (imagesOnly && detectedMime === undefined) {
-          throw httpError(400, 'api/invalid-attachment', 'Unsupported image format; expected PNG, JPEG, WebP, or GIF')
-        }
-        total += bytes.length
-        if (total > UPLOAD_BODY_LIMIT) {
-          throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
-        }
-        const name = cleanAttachmentName(item.name, DEFAULT_EXT_FOR_MIME.get(detectedMime) ?? 'attachment.bin')
-        const fingerprint = attachmentFingerprint(name, bytes)
-        const id = `inline_${fingerprint}`
-        resolved.push({
-          id,
-          fingerprint,
-          name,
-          mime: detectedMime,
-          load: async () => bytes,
-        })
-        continue
-      }
 
-      throw httpError(400, 'api/invalid-attachment', 'Each attachment must provide an uploadId or inline base64 data')
+        throw httpError(400, 'api/invalid-attachment', 'Each attachment must provide an uploadId or inline base64 data')
+      }
+      return resolved
+    } catch (error) {
+      releaseAttachments(resolved)
+      throw error
     }
-    return resolved
   }
 
   function assertBotAccess(principal, id) {
@@ -874,21 +908,27 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
       const attachments = resolveAttachments(principal, body.attachments, { imagesOnly })
-      if (attachments.length > 0) await auth?.reloadTokensAsync?.()
-      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-      assertPrincipalCurrent(principal)
-      assertBotAccess(principal, bot.id)
-      const mode = body.mode === 'task' ? 'task' : 'chat'
-      const { run, replayed } = await runs.startBotRun({
-        principal,
-        bot,
-        text: body.text ?? '',
-        mode,
-        title: body.title,
-        attachments,
-        idempotencyKey,
-        signal,
-      })
+      let run
+      let replayed
+      try {
+        if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+        if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+        assertPrincipalCurrent(principal)
+        assertBotAccess(principal, bot.id)
+        const mode = body.mode === 'task' ? 'task' : 'chat'
+        ;({ run, replayed } = await runs.startBotRun({
+          principal,
+          bot,
+          text: body.text ?? '',
+          mode,
+          title: body.title,
+          attachments,
+          idempotencyKey,
+          signal,
+        }))
+      } finally {
+        releaseAttachments(attachments)
+      }
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
       if (!replayed && waitSec > 0) {
         const finalRun = await runs.waitForRun(run.runId, waitSec, { principal, signal })
@@ -906,19 +946,28 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
       assertPrincipalCurrent(principal)
       const attachments = resolveAttachments(principal, body.attachments, { imagesOnly })
-      if (attachments.length > 0) await auth?.reloadTokensAsync?.()
-      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
-      assertPrincipalCurrent(principal)
-      assertRoomAccess(principal, room.id)
-      const { run, replayed } = await runs.startGroupRun({
-        principal,
-        room,
-        text: body.text ?? '',
-        mentions: Array.isArray(body.mentions) ? body.mentions : [],
-        attachments,
-        idempotencyKey,
-        signal,
-      })
+      let handedToRuns = false
+      let run
+      let replayed
+      try {
+        if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+        if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+        assertPrincipalCurrent(principal)
+        assertRoomAccess(principal, room.id)
+        handedToRuns = true
+        ;({ run, replayed } = await runs.startGroupRun({
+          principal,
+          room,
+          text: body.text ?? '',
+          mentions: Array.isArray(body.mentions) ? body.mentions : [],
+          attachments,
+          idempotencyKey,
+          signal,
+        }))
+      } catch (error) {
+        if (!handedToRuns) releaseAttachments(attachments)
+        throw error
+      }
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
       if (!replayed && waitSec > 0) {
         const finalRun = await runs.waitForRun(run.runId, waitSec, { principal, signal })
@@ -1569,13 +1618,13 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       const now = Date.now()
       const consumed = []
       for (const [id, entry] of uploads) {
-        if (now - entry.createdAt >= UPLOAD_TTL_MS) {
+        if (now - entry.createdAt >= UPLOAD_TTL_MS && !(entry.inFlight > 0)) {
           uploads.delete(id)
           void rm(entry.path, { force: true }).catch(() => {})
         } else if (entry.tokenId === principal.keyId) {
           count += 1
           total += entry.size
-          if (entry.consumedAt !== undefined) consumed.push(entry)
+          if (entry.consumedAt !== undefined && !(entry.inFlight > 0)) consumed.push(entry)
         }
       }
       for (const entry of pendingUploads.values()) {

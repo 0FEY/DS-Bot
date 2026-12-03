@@ -683,7 +683,7 @@ test('aggregate in-flight body budget bounds concurrent large requests and relea
   assert.equal((await p3).length, 900)
 })
 
-test('pre-dispatch client abort during attachment staging releases Idempotency-Key for retry, and consumed uploads reclaim staging slots', async (t) => {
+test('pre-dispatch client abort (raw AbortError) releases Idempotency-Key for retry, and in-flight consumed uploads are protected from eviction', async (t) => {
   const h = createHarness()
   t.after(h.stop)
   await h.rt.load()
@@ -696,29 +696,35 @@ test('pre-dispatch client abort during attachment staging releases Idempotency-K
   const view = h.rt.apiView()
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
 
-  // 1. Stall the first file uploadStream so the client can abort before dispatch
+  // 1. Stall uploadStream so abort rejects directly with a real DOMException AbortError (code: 20)
   const origFileUploads = h.ctx.get('fileUploads')
-  let firstUpload = true
-  let releaseStall
-  const stalledStarted = new Promise(resolve => {
-    const origGet = h.ctx.get
-    h.ctx.get = name => {
-      if (name !== 'fileUploads') return origGet(name)
-      return {
-        uploadStream: async (opts) => {
-          if (firstUpload) {
-            firstUpload = false
-            resolve()
-            await new Promise((res, rej) => {
-              releaseStall = res
-              opts.signal?.addEventListener('abort', () => rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true })
-            })
-          }
-          return origFileUploads.uploadStream(opts)
-        },
-      }
+  let stallMode = 'abort'
+  let resolveStallReady
+  let releaseHold
+  let stallReady = new Promise(resolve => { resolveStallReady = resolve })
+  const origGet = h.ctx.get
+  h.ctx.get = name => {
+    if (name !== 'fileUploads') return origGet(name)
+    return {
+      uploadStream: async (opts) => {
+        if (stallMode === 'abort') {
+          stallMode = 'none'
+          resolveStallReady()
+          return await new Promise((_res, rej) => {
+            const fail = () => rej(new DOMException('The operation was aborted', 'AbortError'))
+            if (opts.signal?.aborted) fail()
+            else opts.signal?.addEventListener('abort', fail, { once: true })
+          })
+        }
+        if (stallMode === 'hold') {
+          stallMode = 'none'
+          resolveStallReady()
+          await new Promise(res => { releaseHold = res })
+        }
+        return origFileUploads.uploadStream(opts)
+      },
     }
-  })
+  }
 
   const upl = await fetch(`${view.baseUrl}/v1/uploads`, {
     method: 'POST',
@@ -726,40 +732,57 @@ test('pre-dispatch client abort during attachment staging releases Idempotency-K
     body: Buffer.from('attachment payload'),
   }).then(r => r.json())
 
-  const ac = new AbortController()
-  const abortedReq = fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
-    method: 'POST',
-    headers: { ...headers, 'Idempotency-Key': 'abort-before-dispatch' },
-    body: JSON.stringify({ text: 'Send doc', attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
-    signal: ac.signal,
-  }).catch(err => err)
+  // Test both Bot DM and group chat pre-dispatch raw AbortError recovery
+  for (const [label, path] of [
+    ['abort-bot-dm', '/v1/bots/b1/messages'],
+    ['abort-group', '/v1/groups/r1/messages'],
+  ]) {
+    stallMode = 'abort'
+    stallReady = new Promise(resolve => { resolveStallReady = resolve })
+    const ac = new AbortController()
+    const abortedReq = fetch(`${view.baseUrl}${path}`, {
+      method: 'POST',
+      headers: { ...headers, 'Idempotency-Key': label },
+      body: JSON.stringify({ text: `Send doc ${label}`, attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
+      signal: ac.signal,
+    }).catch(err => err)
 
-  await stalledStarted
-  ac.abort()
-  await abortedReq
-  releaseStall?.()
-  // Let server finish abort cleanup before retrying with the same Idempotency-Key
-  await new Promise(resolve => setTimeout(resolve, 60))
+    await stallReady
+    ac.abort()
+    await abortedReq
+    await new Promise(resolve => setTimeout(resolve, 60))
 
-  const beforeRetryPrompts = h.prompted.length
-  const retryRes = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
+    const beforeRetryPrompts = h.prompted.length
+    const retryRes = await fetch(`${view.baseUrl}${path}`, {
+      method: 'POST',
+      headers: { ...headers, 'Idempotency-Key': label },
+      body: JSON.stringify({ text: `Send doc ${label}`, attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
+    })
+    assert.equal(retryRes.status, 200, `${label} retry should succeed`)
+    const retryRun = await retryRes.json()
+    assert.equal(retryRun.status, 'completed', `${label} retry should complete instead of replaying failed run`)
+    assert.equal(h.prompted.length, beforeRetryPrompts + 1)
+  }
+
+  // 2. Concurrent in-flight send referencing a previously-consumed uploadId cannot have its staged file evicted
+  stallMode = 'hold'
+  stallReady = new Promise(resolve => { resolveStallReady = resolve })
+  const inFlightSend = fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
     method: 'POST',
-    headers: { ...headers, 'Idempotency-Key': 'abort-before-dispatch' },
-    body: JSON.stringify({ text: 'Send doc', attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
+    headers,
+    body: JSON.stringify({ text: 'In-flight reuse', attachments: [{ uploadId: upl.uploadId }], wait: 5 }),
   })
-  assert.equal(retryRes.status, 200)
-  const retryRun = await retryRes.json()
-  assert.equal(retryRun.status, 'completed')
-  assert.equal(h.prompted.length, beforeRetryPrompts + 1)
+  await stallReady
 
-  // 2. Sending 22 sequential uploaded images reclaims consumed upload slots without hitting 429
+  // Fill and churn 22 sequential uploads while `upl.uploadId` is held in-flight:
+  // consumed idle uploads get reclaimed, while `upl.uploadId` stays protected until released.
   for (let i = 0; i < 22; i += 1) {
     const up = await fetch(`${view.baseUrl}/v1/uploads`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/png', 'X-Filename': `img-${i}.png` },
       body: PNG_BYTES,
     })
-    assert.equal(up.status, 201, `upload ${i} should succeed after prior uploads were consumed`)
+    assert.equal(up.status, 201, `upload ${i} should succeed by reclaiming idle consumed uploads`)
     const { uploadId } = await up.json()
     const send = await fetch(`${view.baseUrl}/v1/bots/b1/messages`, {
       method: 'POST',
@@ -768,4 +791,9 @@ test('pre-dispatch client abort during attachment staging releases Idempotency-K
     })
     assert.equal(send.status, 200)
   }
+
+  releaseHold?.()
+  const finishedInFlight = await inFlightSend
+  assert.equal(finishedInFlight.status, 200)
+  assert.equal((await finishedInFlight.json()).status, 'completed')
 })
