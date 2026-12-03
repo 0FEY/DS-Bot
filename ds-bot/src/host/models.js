@@ -482,13 +482,14 @@ export function install(rt) {
     try { return (await describe(credentials))?.configured !== false } catch { return true }
   }
 
-  async function chatModelChoices(bot, sessionId) {
+  async function chatModelChoices(botId) {
     const available = (await catalog()).filter(({ ref, provider }) => !rt.isLocalAgentRef(ref) || rt.isLocalAgentInstalled(provider))
     const scoped = new Map()
+    let folder
     for (const entry of available) {
       if (!rt.isLocalAgentRef(entry.ref) || entry.id !== 'default') continue
-      const scope = await sessionModelScope(sessionId, { cwd: bot.workDir }, entry.ref)
-      const models = workspaceModels(entry.ref, { ...scope, discoverDefault: true })
+      folder ??= await rt.chatModelFolder(botId)
+      const models = workspaceModels(entry.ref, { cwd: folder, discoverDefault: true })
       if (models !== undefined) scoped.set(entry.provider, models)
     }
     const entries = (await Promise.all(available.map(async (entry) => {

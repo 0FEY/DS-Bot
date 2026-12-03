@@ -892,7 +892,7 @@ export function install(rt) {
         case 'chat-model-choices': {
           await rt.load()
           const bot = composerBot(body.sessionId)
-          const choices = await rt.chatModelChoices(bot, body.sessionId)
+          const choices = await rt.chatModelChoices(bot.id)
           return ok({ ...composerModelState(composerBot(body.sessionId), body.sessionId), ...choices })
         }
         case 'chat-model-select': {

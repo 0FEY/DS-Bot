@@ -910,7 +910,9 @@ export function install(rt) {
       }
     }
     const folderScope = { cwd: moving ? workDir ?? rt.teamFolder?.() : bot.workDir }
-    const modelScope = moving ? folderScope
+    const modelScope = chatSessionId !== undefined && rt.isLocalAgentRef?.(patch.model?.trim())
+      ? { cwd: await rt.chatModelFolder(id) }
+      : moving ? folderScope
       : await rt.sessionModelScope?.(rt.chatOf(id), folderScope, patch.model || bot.model || bot.appliedModel) ?? folderScope
     const lookupScope = { ...modelScope, prepareListingCheck: prepareLookupAccess }
     const modelRef = patch.model === undefined ? undefined

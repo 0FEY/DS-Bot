@@ -492,32 +492,47 @@ test('the composer hides and refuses local agents with missing executables', asy
   assert.equal(env.created.length, 0)
 })
 
-test('the composer offers workspace-local models instead of models discovered elsewhere', async (t) => {
-  const env = await start(t)
+test('the composer lists and validates local models in the fresh part folder', async (t) => {
+  const saved = team()
+  Object.assign(saved.bots.b, { model: CLI, appliedModel: CLI })
+  const env = await start(t, { saved })
   const route = 'local-acp-fake'
   const cwd = join(env.root, 'project')
-  mkdirSync(cwd)
+  const subfolder = join(cwd, 'subfolder')
+  mkdirSync(subfolder, { recursive: true })
   env.rt.botOf('b').workDir = cwd
+  env.rt.localAgentSessionCwd = id => id === 'b' ? subfolder : undefined
+  env.lastRoute.set('b', { provider: route, model: 'default' })
+  const create = env.ctx.sessionController.create
+  env.ctx.sessionController.create = async options => {
+    const fresh = await create(options)
+    if (options.cwd !== undefined) env.agentOf(fresh.sessionId).session.header.cwd = options.cwd
+    return fresh
+  }
   const listModels = env.llm.listModels
   env.llm.listModels = async provider => provider === route
-    ? [...await listModels(provider), { id: 'other/model', name: 'Other project model' }]
+    ? [...await listModels(provider), { id: 'subfolder/model', name: 'Subfolder model' }]
     : listModels(provider)
   env.rt.dropCatalog()
   const calls = []
   env.rt.localAgentWorkspaceModels = (provider, model, folder, options) => {
     if (provider !== route) return undefined
     calls.push({ model, folder, discoverDefault: options.discoverDefault })
-    if (folder !== cwd) return Promise.resolve([])
+    if (folder !== cwd) return Promise.resolve([{ id: 'subfolder/model', name: 'Subfolder model' }])
     return Promise.resolve([{ id: 'default' }, { id: 'project/model', name: 'Project model' }])
   }
 
   const choices = await env.call('chat-model-choices', { sessionId: 'b' })
   assert.deepEqual(choices.value.localAgents.filter(choice => choice.provider === route).map(choice => choice.ref), [CLI, `${route}/project/model`])
   assert.ok(calls.some(call => call.model === 'default' && call.folder === cwd && call.discoverDefault))
-  const refused = await env.call('chat-model-select', { sessionId: 'b', ref: `${route}/other/model`, confirm: true })
+  const refused = await env.call('chat-model-select', { sessionId: 'b', ref: `${route}/subfolder/model`, confirm: true })
   assert.equal(refused.error.code, 'bot/refused')
+  assert.equal(env.state().bots.b.model, CLI)
   const picked = await env.call('chat-model-select', { sessionId: 'b', ref: `${route}/project/model`, confirm: true })
   assert.equal(picked.ok, true, JSON.stringify(picked))
+  await until(() => env.archived.some(([id]) => id === 'b'), 'the previous part')
+  assert.equal(env.created[0].cwd, cwd)
+  assert.ok(env.selected.some(([id, ref]) => id === env.state().bots.b.sessionId && ref === `${route}/project/model`))
 })
 
 test('a composer model choice rolls an idle chat, even within the same engine', async (t) => {

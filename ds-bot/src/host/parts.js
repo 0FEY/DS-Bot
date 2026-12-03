@@ -3924,6 +3924,9 @@ export function install(rt) {
     }
   }
 
+  const freshPartFolder = async dir => dir !== undefined && await rt.isFolder(dir) ? dir : rt.teamFolder()
+  rt.chatModelFolder = async botId => await freshPartFolder(rt.workDirOf({ botId })) ?? rt.defaultTeamFolder()
+
   // A fresh part runs on its Bot's model. A Bot without a model of its own keeps the
   // earlier part's route. That route is what its last request used, which misses a model
   // the user picked since. A group's own Session has no Bot: see selectRoomSession.
@@ -4095,7 +4098,7 @@ export function install(rt) {
     const dir = taskEntry?.workDir !== undefined
       ? (taskEntry.workDir ?? undefined)
       : rt.workDirOf(effectiveRoom !== undefined && job.roomId === undefined ? { ...job, roomId: effectiveRoom.id } : job)
-    const intended = dir !== undefined && await rt.isFolder(dir) ? dir : rt.teamFolder()
+    const intended = await freshPartFolder(dir)
     const presetAtCreation = bot?.agentPreset
     const freshId = await rt.createSession(effectiveRoom === undefined ? name : bot === undefined ? effectiveRoom.name : `${name} · ${effectiveRoom.name}`, { dir, bot: routeBot })
     if (state.switching[agent.id] !== undefined) {
