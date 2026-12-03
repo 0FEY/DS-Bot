@@ -562,6 +562,13 @@ export const KO = {
   'Change and start a new part': '변경 후 새 구간 시작',
   // Local agents page
   'Local agents': '로컬 Agent',
+  'API key required': 'API 키 필요',
+  'Vision': '이미지 인식',
+  'No vision': '이미지 인식 미지원',
+  'No tools': '도구 미지원',
+  'Next part: {model}': '다음 파트: {model}',
+  'Next part': '다음 파트',
+  'Chat model: {model}': '채팅 모델: {model}',
   // Add-provider form
   'Still needed: {fields}': '아직 필요: {fields}',
   'At least one model': '모델 하나 이상',

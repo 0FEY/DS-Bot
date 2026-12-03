@@ -109,6 +109,17 @@ export const RunModeSwitch = ({ mode, setMode }) => h(Segmented, { label: t('Eng
 export const ReadingModels = () => h('span', { className: 'bt-loading' },
   h('i', { className: 'bt-loading-spin', 'aria-hidden': true }), t('Reading models…'))
 
+export function RunModeConfirmation({ bot, roster, target, agent, onConfirm, onCancel, label, disabled }) {
+  const title = t('Change what {name} runs on?', { name: bot.name })
+  return h('div', { className: 'bt-runmode-confirm', role: 'group', 'aria-label': title },
+    h('div', { className: 'bt-runmode-title' }, title),
+    label ? h('strong', { className: 'bt-set-hint' }, label) : null,
+    h('ul', { className: 'bt-runmode-notes' }, runModeNotes({ bot, roster, target, agent }).map(note => h('li', { key: note }, note))),
+    h('div', { style: onCancel ? { display: 'flex', gap: 8 } : { display: 'contents' } },
+      onCancel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onCancel }, t('Cancel')) : null,
+      h('button', { type: 'button', className: 'bt-send', disabled, onClick: onConfirm }, t('Change and start a new part'))))
+}
+
 // A Bot's settings: what it runs on now, and the one way to change it.
 export function RunModeCard({ bot, roster, actions, run, Card, disabled = false, children = null }) {
   const [open, setOpen] = useState(false)
@@ -141,10 +152,7 @@ export function RunModeCard({ bot, roster, actions, run, Card, disabled = false,
       mode === 'local'
         ? h(CliList, { agents: others, known, scanning, refresh, selected: routeOf(target), onPick: entry => setTarget(`${entry.route}/default`), actions })
         : h(ModelMenu, { bot: { id: bot.id, name: bot.name, model: target || undefined }, roster, actions, wide: true, withEfforts: false, onPick: setTarget }),
-      changing ? h('div', { className: 'bt-runmode-confirm', role: 'group', 'aria-label': t('Change what {name} runs on?', { name: bot.name }) },
-        h('div', { className: 'bt-runmode-title' }, t('Change what {name} runs on?', { name: bot.name })),
-        h('ul', { className: 'bt-runmode-notes' }, runModeNotes({ bot, roster, target, agent }).map(note => h('li', { key: note }, note))),
-        h('button', { type: 'button', className: 'bt-send', onClick: () => void confirm() }, t('Change and start a new part'))) : null) : children)
+      changing ? h(RunModeConfirmation, { bot, roster, target, agent, onConfirm: () => void confirm() }) : null) : children)
 }
 
 export const AGENT_CARDS_CSS = `

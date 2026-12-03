@@ -556,6 +556,13 @@ export const FR = {
   "The privacy rules of a private Bot do not cover the tools of a local agent.": "Les règles de confidentialité d’un Bot privé ne couvrent pas les outils d’un agent local.",
   "Change and start a new part": "Modifier et démarrer une nouvelle partie",
   "Local agents": "Agents locaux",
+  'API key required': 'Clé API requise',
+  'Vision': 'Vision',
+  'No vision': 'Sans vision',
+  'No tools': 'Sans outils',
+  'Next part: {model}': 'Prochaine partie : {model}',
+  'Next part': 'Prochaine partie',
+  'Chat model: {model}': 'Modèle du chat : {model}',
   // Add-provider form
   "Still needed: {fields}": "Encore nécessaire : {fields}",
   "At least one model": "Au moins un modèle",

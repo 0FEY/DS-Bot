@@ -562,6 +562,13 @@ export const DE = {
   'Change and start a new part': 'Ändern und neuen Abschnitt starten',
   // Local agents page
   'Local agents': 'Lokale Agenten',
+  'API key required': 'API-Schlüssel erforderlich',
+  'Vision': 'Bildverarbeitung',
+  'No vision': 'Keine Bildverarbeitung',
+  'No tools': 'Keine Werkzeuge',
+  'Next part: {model}': 'Nächster Teil: {model}',
+  'Next part': 'Nächster Teil',
+  'Chat model: {model}': 'Chatmodell: {model}',
   // Add-provider form
   'Still needed: {fields}': 'Noch nötig: {fields}',
   'At least one model': 'Mindestens ein Modell',

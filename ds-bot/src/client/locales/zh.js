@@ -421,6 +421,13 @@ export const ZH = {
   'Change and start a new part': '更换并开新的一段',
   // Local agents page
   'Local agents': '本地 Agent',
+  'API key required': '需要 API 密钥',
+  'Vision': '视觉',
+  'No vision': '不支持视觉',
+  'No tools': '不支持工具',
+  'Next part: {model}': '下一段：{model}',
+  'Next part': '下一段',
+  'Chat model: {model}': '聊天模型：{model}',
   // Add-provider form
   'Still needed: {fields}': '还差：{fields}',
   'At least one model': '至少一个模型',

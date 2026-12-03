@@ -7,6 +7,7 @@ import { stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
 import { t } from './i18n.js'
 import { insertComposerNewline, sendsOnEnter } from './enter-key.js'
 import { syncHostAncestors } from './chat-room.js'
+import { ChatModelPicker, ownChatBot } from './chat-model-picker.js'
 import { emptyAccelQueueKey, enterSteers, steerable } from './enter-steer.js'
 import {
   captureAdmissionBaseline, chatOfSession, dropPartDraft, dropSentDraft,
@@ -527,6 +528,7 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, act
       ref: button, type: 'button', className: 'bt-plus', 'aria-label': t('Add'), title: t('Add'),
       'aria-haspopup': 'menu', 'aria-expanded': Boolean(open), onMouseDown: keepComposerFocus, onClick: toggle,
     }, h(PlusIcon)),
+    ownChatBot(roster, sessionId) ? h(ChatModelPicker, { key: sessionId, bot: roster.byId[sessionId], roster, sessionId, actions }) : null,
     shown ? createPortal(h('div', {
       ref: menu, className: 'bt-menu bt-menu-up bt-plus-menu', role: 'menu', 'aria-label': t('Add'),
       style: place ?? {}, 'data-leaving': leaving || undefined,

@@ -562,6 +562,13 @@ export const ES = {
   'Change and start a new part': 'Cambiar e iniciar nueva sección',
   // Local agents page
   'Local agents': 'Agentes locales',
+  'API key required': 'Se requiere una clave de API',
+  'Vision': 'Visión',
+  'No vision': 'Sin visión',
+  'No tools': 'Sin herramientas',
+  'Next part: {model}': 'Siguiente parte: {model}',
+  'Next part': 'Siguiente parte',
+  'Chat model: {model}': 'Modelo del chat: {model}',
   // Add-provider form
   "Still needed: {fields}": "Falta: {fields}",
   "At least one model": "Al menos un modelo",

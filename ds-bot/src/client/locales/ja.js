@@ -556,6 +556,13 @@ export const JA = {
   "The privacy rules of a private Bot do not cover the tools of a local agent.": "プライベート Bot のプライバシー規則は、ローカルエージェント独自のツールには適用されません。",
   "Change and start a new part": "変更して新しいパートを開始",
   "Local agents": "ローカルエージェント",
+  'API key required': 'API キーが必要です',
+  'Vision': '画像認識',
+  'No vision': '画像認識なし',
+  'No tools': 'ツールなし',
+  'Next part: {model}': '次のパート：{model}',
+  'Next part': '次のパート',
+  'Chat model: {model}': 'チャットのモデル：{model}',
   // Add-provider form
   "Still needed: {fields}": "まだ必要: {fields}",
   "At least one model": "モデルを1つ以上",

@@ -203,6 +203,8 @@ export function SelectMenu({
   variant = 'default',
   className = '',
   menuClassName = '',
+  triggerLabel,
+  allowReselect = false,
   id,
   title,
   minMenuWidth,
@@ -228,7 +230,7 @@ export function SelectMenu({
   const selected = flat.find(option => Object.is(option.value, value))
   const isDisabled = disabled || flat.length === 0
   const isPlaceholder = selected === undefined && placeholder !== ''
-  const displayLabel = selected ? selected.label : (placeholder || (value !== undefined && value !== null ? String(value) : ''))
+  const displayLabel = triggerLabel ?? (selected ? selected.label : (placeholder || (value !== undefined && value !== null ? String(value) : '')))
 
   useLayoutEffect(() => registerPopupOwner(button, menu), [])
 
@@ -371,7 +373,7 @@ export function SelectMenu({
     if (option.disabled) return
     close()
     button.current?.focus?.({ preventScroll: true })
-    if (!Object.is(option.value, value)) onChange?.(option.value)
+    if (allowReselect || !Object.is(option.value, value)) onChange?.(option.value)
   }
 
   const renderOption = (option, key) => {
@@ -391,7 +393,8 @@ export function SelectMenu({
         }
       },
     },
-    h('span', { className: 'bt-menu-label' }, option.label),
+    h('span', { className: 'bt-menu-label' }, option.label,
+      option.detail ? h('span', { className: 'bt-set-hint', style: { display: 'block', whiteSpace: 'normal' } }, option.detail) : null),
     h('span', { className: 'bt-sel-tick', 'aria-hidden': true }, isSelected ? h(CheckIcon) : null))
   }
 
