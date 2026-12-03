@@ -2668,10 +2668,12 @@ export function openCoordinationDb({
         : stmt.hasUnreadWakingAfter.get(workId, checkSeq)
 
       // Silent notes never block yield; only revision changes or unread waking messages do.
-      // For recovery fallback claims (`hasRequeuedClaim` or `respectConflictOnHold`), even
-      // pause/needs_verification must not override newer revisions or unread waking messages,
-      // and we never ack on conflict.
-      if ((hasRequeuedClaim || respectConflictOnHold) && (revisionChanged || unreadWaking)) {
+      // For recovery fallback claims (`hasRequeuedClaim` or `respectConflictOnHold`), transient
+      // retry backoff (`paused`) and normal yields must not override newer revisions or unread
+      // waking messages, and we never ack on conflict. After-tool `needs_verification` holds
+      // are NEVER bypassed when the claim still matches, so unknown tool side effects cannot be
+      // re-executed automatically while newer unread inbox rows remain preserved for resume.
+      if ((hasRequeuedClaim || respectConflictOnHold) && (revisionChanged || unreadWaking) && nextStatus !== 'needs_verification') {
         const latestWakingSeq = stmt.maxWakingInboxSeq.get(workId).max_seq
         if (!hasRequeuedClaim && releaseOnConflict && work.status === 'running') {
           db.prepare(`

@@ -3490,6 +3490,38 @@ describe('PR #2951 concurrency review regressions', () => {
       true,
       '3rd-attempt unread child result must stay unread for resume after verification',
     )
+
+    // Startup-requeued claim (`not_found`) whose original turn ran a tool call and hit a
+    // transient failure while an unread child result arrived: must STILL enter needs_verification
+    // (not bypass verification via requeue), stay off ready queue, and keep child result unread.
+    const hostVerifyRequeued = await bootTurnsRetryHost('requeued-after-tool-needs-verification')
+    const workVerifyRequeued = hostVerifyRequeued.rt.coordDb.createWork({
+      workId: 'w-requeued-after-tool-verify',
+      botId: 'worker',
+      kind: 'task',
+      originKind: 'bot',
+      status: 'queued',
+      sessionId,
+    }).work
+    const reqInit = hostVerifyRequeued.rt.coordDb.receiveMessage({ workId: workVerifyRequeued.workId, kind: 'request', bodyPreview: 'run mutating tool', wake: true }).message
+    await hostVerifyRequeued.rt.kickScheduler({ workId: workVerifyRequeued.workId })
+    const origRequeuedCall = hostVerifyRequeued.agentOf(sessionId).calls.at(-1)
+    hostVerifyRequeued.rt.coordDb.reconcileDeliveryStatus({ workId: workVerifyRequeued.workId, deliveryStatus: { status: 'not_found' } })
+    const childResultRequeued = hostVerifyRequeued.rt.coordDb.receiveMessage({
+      workId: workVerifyRequeued.workId,
+      kind: 'result',
+      bodyPreview: 'helper completed while requeued',
+      wake: true,
+    }).message
+    hostVerifyRequeued.run(sessionId, 33, origRequeuedCall)
+    hostVerifyRequeued.emit(sessionId, 'tool/call', { callId: 'call-requeued-1', name: 'bash', arguments: '{"command":"gh issue create"}' })
+    hostVerifyRequeued.emit(sessionId, 'turn/end', { turn: 33, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'timeout after tool on requeued claim' } } })
+
+    assert.equal(hostVerifyRequeued.rt.coordDb.getWork(workVerifyRequeued.workId).status, 'needs_verification', 'requeued original turn failing transiently after tool call must enter needs_verification even with unread child result')
+    assert.equal(hostVerifyRequeued.rt.coordDb.peekReady().some(r => r.workId === workVerifyRequeued.workId), false, 'requeued needs_verification work must leave ready queue')
+    const unreadRequeuedVerify = hostVerifyRequeued.rt.coordDb.listInbox(workVerifyRequeued.workId, { unreadOnly: true, includeNotes: false })
+    assert.equal(unreadRequeuedVerify.some(m => m.seq === reqInit.seq), false, 'committed request batch should be acked')
+    assert.equal(unreadRequeuedVerify.some(m => m.seq === childResultRequeued.seq), true, 'unread child result must remain unread until verified and resumed')
   })
 
   it('unclaimed group ask_back carrying coordWorkId still enqueues auto-retry when work is queued', async () => {
