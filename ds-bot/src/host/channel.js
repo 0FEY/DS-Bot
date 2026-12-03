@@ -602,7 +602,7 @@ export function install(rt) {
   READS.add('chatgpt')
   READS.add('local-agent-quota')
 
-  const modelRequests = { approvalModel: 0, defaultBotModel: 0, defaultBotPreset: 0, memoryReviewModel: 0 }
+  const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
   // A change is all or nothing: one field the host refuses leaves every other field of it
   // unsaved too, so a refused change never shows up later with the next save.
@@ -671,6 +671,7 @@ export function install(rt) {
     if (id === '') return null
     return rt.checkedPreset(id)
   }
+  modelRequests.defaultBotPreset = 0
 
   function applyPrefs(body, model, approvalModel, memoryReviewModel, defaultBotPreset, requests) {
     if (body.theme !== undefined) {
