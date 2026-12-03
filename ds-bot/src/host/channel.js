@@ -1378,6 +1378,7 @@ export function install(rt) {
         case 'schedules':
         case 'schedule-enable':
         case 'schedule-create':
+        case 'schedule-edit':
         case 'schedule-delete':
         case 'schedule-pause':
           await rt.load()

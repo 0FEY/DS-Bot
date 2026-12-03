@@ -2060,6 +2060,18 @@ var init_zh = __esm({
       "How many": "数量",
       Unit: "单位",
       "Create task": "创建任务",
+      "Edit task": "编辑任务",
+      "This task contains protected details and cannot be edited here.": "此任务包含受保护的内容，无法在这里编辑。",
+      "Changes apply to future triggers, not to work already queued in a chat or running.": "更改仅影响后续触发，不影响已在聊天中排队或正在执行的任务。",
+      "Every {count} seconds": "每 {count} 秒",
+      "seconds": "秒",
+      "Cron": "Cron",
+      "Cron expression": "Cron 表达式",
+      "Recurrence rule (iCalendar)": "重复规则（iCalendar）",
+      "Time zone": "时区",
+      "Task editing is not available in this installation.": "当前安装不支持编辑任务。",
+      "This task changed while you were editing. Reopen it and try again.": "此任务在编辑期间已更改。请重新打开后再试。",
+      "Pick a task status": "请选择任务状态",
       "Turn on Automation tasks in DSH": "在 DSH 里打开「自动化任务」",
       "Switch on Automation tasks on the Plugins page in Settings.": "在设置的插件页启用「自动化任务」。",
       "Scheduled tasks are off": "定时任务已关闭",
@@ -5718,6 +5730,18 @@ var init_ja = __esm({
       "How many": "数値",
       "Unit": "単位",
       "Create task": "タスクを作成",
+      "Edit task": "タスクを編集",
+      "This task contains protected details and cannot be edited here.": "このタスクには保護された情報が含まれているため、ここでは編集できません。",
+      "Changes apply to future triggers, not to work already queued in a chat or running.": "変更は今後の実行にのみ適用され、チャットで待機中または実行中の処理には影響しません。",
+      "Every {count} seconds": "{count} 秒ごと",
+      "seconds": "秒",
+      "Cron": "Cron",
+      "Cron expression": "Cron 式",
+      "Recurrence rule (iCalendar)": "繰り返しルール（iCalendar）",
+      "Time zone": "タイムゾーン",
+      "Task editing is not available in this installation.": "このインストール環境ではタスクの編集を利用できません。",
+      "This task changed while you were editing. Reopen it and try again.": "編集中にタスクが変更されました。開き直して再試行してください。",
+      "Pick a task status": "タスクの状態を選択してください",
       "Turn on Automation tasks in DSH": "DSH で「自動化タスク」をオンにしてください",
       "Switch on Automation tasks on the Plugins page in Settings.": "設定のプラグインページで「自動化タスク」を有効にしてください。",
       "Scheduled tasks are off": "定期タスクはオフになっています",
@@ -9985,6 +10009,18 @@ var init_ko = __esm({
       "How many": "간격",
       Unit: "단위",
       "Create task": "작업 만들기",
+      "Edit task": "작업 편집",
+      "This task contains protected details and cannot be edited here.": "이 작업에는 보호된 정보가 있어 여기서 편집할 수 없습니다.",
+      "Changes apply to future triggers, not to work already queued in a chat or running.": "변경 사항은 이후 실행에만 적용되며, 이미 채팅에서 대기 중이거나 실행 중인 작업에는 영향을 주지 않습니다.",
+      "Every {count} seconds": "{count}초마다",
+      "seconds": "초",
+      "Cron": "Cron",
+      "Cron expression": "Cron 표현식",
+      "Recurrence rule (iCalendar)": "반복 규칙(iCalendar)",
+      "Time zone": "시간대",
+      "Task editing is not available in this installation.": "이 설치 환경에서는 작업을 편집할 수 없습니다.",
+      "This task changed while you were editing. Reopen it and try again.": "편집하는 동안 이 작업이 변경되었습니다. 다시 열고 시도하세요.",
+      "Pick a task status": "작업 상태를 선택하세요",
       "Turn on Automation tasks in DSH": 'DSH에서 "자동화 작업" 켜기',
       "Switch on Automation tasks on the Plugins page in Settings.": '설정의 플러그인 페이지에서 "자동화 작업"을 활성화하세요.',
       "Scheduled tasks are off": "예약 작업이 꺼져 있습니다",
@@ -14255,6 +14291,18 @@ var init_es = __esm({
       "How many": "Cuántos",
       Unit: "Unidad",
       "Create task": "Crear tarea",
+      "Edit task": "Editar tarea",
+      "This task contains protected details and cannot be edited here.": "Esta tarea contiene información protegida y no se puede editar aquí.",
+      "Changes apply to future triggers, not to work already queued in a chat or running.": "Los cambios solo afectan a las próximas ejecuciones, no al trabajo que ya está en cola en un chat o en curso.",
+      "Every {count} seconds": "Cada {count} segundos",
+      "seconds": "segundos",
+      "Cron": "Cron",
+      "Cron expression": "Expresión cron",
+      "Recurrence rule (iCalendar)": "Regla de recurrencia (iCalendar)",
+      "Time zone": "Zona horaria",
+      "Task editing is not available in this installation.": "Esta instalación no permite editar tareas.",
+      "This task changed while you were editing. Reopen it and try again.": "La tarea cambió mientras la editabas. Vuelve a abrirla e inténtalo de nuevo.",
+      "Pick a task status": "Elige un estado para la tarea",
       "Turn on Automation tasks in DSH": "Activa las Tareas de automatización en DSH",
       "Switch on Automation tasks on the Plugins page in Settings.": "Activa las Tareas de automatización en la página de Plugins en Ajustes.",
       "Scheduled tasks are off": "Las tareas programadas están desactivadas",
@@ -18483,6 +18531,18 @@ var init_fr = __esm({
       "How many": "Combien",
       "Unit": "Unité",
       "Create task": "Créer la tâche",
+      "Edit task": "Modifier la tâche",
+      "This task contains protected details and cannot be edited here.": "Cette tâche contient des informations protégées et ne peut pas être modifiée ici.",
+      "Changes apply to future triggers, not to work already queued in a chat or running.": "Les modifications s’appliquent aux prochains déclenchements, pas au travail déjà en attente dans un chat ou en cours.",
+      "Every {count} seconds": "Toutes les {count} secondes",
+      "seconds": "secondes",
+      "Cron": "Cron",
+      "Cron expression": "Expression cron",
+      "Recurrence rule (iCalendar)": "Règle de récurrence (iCalendar)",
+      "Time zone": "Fuseau horaire",
+      "Task editing is not available in this installation.": "La modification des tâches n’est pas disponible dans cette installation.",
+      "This task changed while you were editing. Reopen it and try again.": "La tâche a changé pendant la modification. Rouvrez-la et réessayez.",
+      "Pick a task status": "Choisissez un état pour la tâche",
       "Turn on Automation tasks in DSH": "Activer les « Tâches d’automatisation » dans DSH",
       "Switch on Automation tasks on the Plugins page in Settings.": "Activez « Tâches d’automatisation » sur la page Extensions dans les Paramètres.",
       "Scheduled tasks are off": "Les tâches planifiées sont désactivées",
@@ -22750,6 +22810,18 @@ var init_de = __esm({
       "How many": "Intervall",
       Unit: "Einheit",
       "Create task": "Aufgabe erstellen",
+      "Edit task": "Aufgabe bearbeiten",
+      "This task contains protected details and cannot be edited here.": "Diese Aufgabe enthält geschützte Informationen und kann hier nicht bearbeitet werden.",
+      "Changes apply to future triggers, not to work already queued in a chat or running.": "Änderungen gelten nur für künftige Ausführungen, nicht für bereits im Chat eingereihte oder laufende Arbeit.",
+      "Every {count} seconds": "Alle {count} Sekunden",
+      "seconds": "Sekunden",
+      "Cron": "Cron",
+      "Cron expression": "Cron-Ausdruck",
+      "Recurrence rule (iCalendar)": "Wiederholungsregel (iCalendar)",
+      "Time zone": "Zeitzone",
+      "Task editing is not available in this installation.": "Diese Installation unterstützt das Bearbeiten von Aufgaben nicht.",
+      "This task changed while you were editing. Reopen it and try again.": "Die Aufgabe wurde während der Bearbeitung geändert. Öffne sie erneut und versuche es noch einmal.",
+      "Pick a task status": "Wähle einen Aufgabenstatus",
       "Turn on Automation tasks in DSH": "„Automatisierungsaufgaben“ in DSH aktivieren",
       "Switch on Automation tasks on the Plugins page in Settings.": "Aktiviere „Automatisierungsaufgaben“ auf der Seite „Plugins“ in den Einstellungen.",
       "Scheduled tasks are off": "Geplante Aufgaben sind deaktiviert",
@@ -33073,8 +33145,8 @@ ${fence}`;
       if (!body2.includes("```")) body2 = body2.replace(/\n{2,}/g, "\n");
       const marker = ordered ? `${number++}. ` : "- ";
       if (body2 === "") continue;
-      const pad2 = " ".repeat(marker.length);
-      lines.push(body2.split("\n").map((line, index) => (index === 0 ? marker : line ? pad2 : "") + line).join("\n"));
+      const pad = " ".repeat(marker.length);
+      lines.push(body2.split("\n").map((line, index) => (index === 0 ? marker : line ? pad : "") + line).join("\n"));
     }
     return keep(lines.join("\n"));
   };
@@ -34507,6 +34579,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     schedules: () => call2("schedules"),
     scheduleEnable: () => call2("schedule-enable"),
     scheduleCreate: (task) => call2("schedule-create", task),
+    scheduleEdit: (task) => call2("schedule-edit", task),
     scheduleDelete: (sessionId, id) => call2("schedule-delete", { sessionId, id }),
     schedulePause: (sessionId, id, active) => call2("schedule-pause", { sessionId, id, active }),
     exchange: (a, b2) => call2("exchange", { a, b: b2 }).catch(() => []),
@@ -43893,8 +43966,8 @@ function valueAxis(values, zero) {
   const low = Math.min(...finite);
   const high = Math.max(...finite);
   if (zero) return niceTicks(Math.min(0, low), Math.max(0, high));
-  const pad2 = (high - low) * 0.1 || Math.abs(high) * 0.1 || 1;
-  return niceTicks(low - pad2, high + pad2);
+  const pad = (high - low) * 0.1 || Math.abs(high) * 0.1 || 1;
+  return niceTicks(low - pad, high + pad);
 }
 function columns({ categories, series, unit, kind }, width, active, shown) {
   const visible = series.filter((_, index) => shown[index]);
@@ -50128,8 +50201,9 @@ function useSchedules(actions) {
 var localZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 var clock3 = (time) => {
   const text = String(time ?? "");
-  const [, minutes, seconds] = /^(\d\d:\d\d)(?::(\d\d))?/.exec(text) ?? [];
+  const [, minutes, seconds, fraction] = /^(\d\d:\d\d)(?::(\d\d)(\.\d+)?)?/.exec(text) ?? [];
   if (minutes === void 0) return text.slice(0, 5);
+  if (Number(fraction) > 0) return `${minutes}:${seconds}${fraction.replace(/0+$/, "")}`;
   return seconds === void 0 || seconds === "00" ? minutes : `${minutes}:${seconds}`;
 };
 var when2 = (ms, options) => new Intl.DateTimeFormat(dateLocale(), options).format(ms);
@@ -50144,7 +50218,7 @@ function weekdayNames(days) {
 function everyText(seconds) {
   if (seconds % 86400 === 0) return seconds === 86400 ? t("Every day") : t("Every {count} days", { count: seconds / 86400 });
   if (seconds % 3600 === 0) return seconds === 3600 ? t("Every hour") : t("Every {count} hours", { count: seconds / 3600 });
-  return t("Every {count} minutes", { count: Math.round(seconds / 60) });
+  return seconds % 60 === 0 ? t("Every {count} minutes", { count: seconds / 60 }) : t("Every {count} seconds", { count: seconds });
 }
 function timingText(task) {
   const zone = task.timeZone && task.timeZone !== localZone() ? ` (${task.timeZone})` : "";
@@ -50176,7 +50250,7 @@ var nextText = (task) => {
 };
 var lateOnce = (task) => (task.kind === "at" || task.kind === "after") && Date.parse(task.scheduledAt) <= Date.now();
 var canPauseTask = (task) => (task.status === "active" || task.status === "paused") && !lateOnce(task);
-function TaskRow2({ task, actions, onView, showBot, roster, canPause }) {
+function TaskRow2({ task, actions, onView, showBot, roster, canPause, onEdit }) {
   const readOnly = Boolean(roster?.readOnly);
   const [confirming, setConfirming] = (0, import_react35.useState)(false);
   const [expanded, setExpanded] = (0, import_react35.useState)(false);
@@ -50224,9 +50298,18 @@ function TaskRow2({ task, actions, onView, showBot, roster, canPause }) {
         { type: "button", className: "bt-set-copy bt-task-copy", "aria-expanded": expanded || void 0, onClick: () => setExpanded((open) => !open) },
         (0, import_react35.createElement)("span", { className: "bt-task-title" }, task.title),
         (0, import_react35.createElement)("span", { className: "bt-set-hint" }, [timingText(task), room2 ? t("in {name}", { name: room2.name }) : ""].filter(Boolean).join(" · ")),
+        expanded && task.kind === "rrule" ? (0, import_react35.createElement)("span", { className: "bt-task-prompt", "data-open": "" }, task.rrule) : null,
         task.prompt && task.prompt !== task.title ? (0, import_react35.createElement)("span", { className: "bt-task-prompt", "data-open": expanded || void 0 }, task.prompt) : null
       ),
       (0, import_react35.createElement)("span", { className: "bt-task-next", "data-state": task.state === "overdue" ? "overdue" : void 0 }, nextText(task)),
+      onEdit ? (0, import_react35.createElement)("button", {
+        type: "button",
+        className: "bt-mini bt-task-remove",
+        disabled: busy || readOnly || task.editProtected,
+        "aria-label": t("Edit task"),
+        title: task.editProtected ? t("This task contains protected details and cannot be edited here.") : t("Edit task"),
+        onClick: () => onEdit(task)
+      }, (0, import_react35.createElement)(PencilIcon)) : null,
       pausable ? (0, import_react35.createElement)("button", {
         type: "button",
         className: "bt-mini bt-task-remove bt-task-pause",
@@ -50248,24 +50331,34 @@ function TaskRow2({ task, actions, onView, showBot, roster, canPause }) {
     failed ? (0, import_react35.createElement)("div", { className: "bt-set-row bt-task-failed", role: "alert" }, (0, import_react35.createElement)("span", { className: "bt-danger bt-set-hint" }, failed)) : null
   );
 }
-var pad = (number) => String(number).padStart(2, "0");
+function localDateTime(date) {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 6e4).toISOString().slice(0, -1);
+}
 function inAnHour() {
   const date = new Date(Date.now() + 36e5);
   date.setMinutes(0, 0, 0);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:00`;
+  return localDateTime(date).slice(0, 16);
 }
 var KINDS = [["at", "Once"], ["daily", "Every day"], ["weekly", "Every week"], ["every", "Repeat"]];
-var UNITS = [["minutes", 1, "minutes"], ["hours", 60, "hours"], ["days", 1440, "days"]];
-function TaskForm({ roster, actions, start, onDone, onCancel }) {
-  const [target, setTarget] = (0, import_react35.useState)(start ?? roster.bots[0]?.id ?? "");
-  const [title, setTitle] = (0, import_react35.useState)("");
-  const [prompt, setPrompt] = (0, import_react35.useState)("");
-  const [kind, setKind] = (0, import_react35.useState)("daily");
-  const [at2, setAt] = (0, import_react35.useState)(inAnHour);
-  const [time, setTime] = (0, import_react35.useState)("09:00");
-  const [weekdays, setWeekdays] = (0, import_react35.useState)([1, 2, 3, 4, 5]);
-  const [count, setCount] = (0, import_react35.useState)(1);
-  const [unit, setUnit] = (0, import_react35.useState)("hours");
+var EDIT_KINDS = [...KINDS, ["cron", "Cron"], ["rrule", "Custom schedule"]];
+var UNITS = [["minutes", 60, "minutes"], ["hours", 3600, "hours"], ["days", 86400, "days"]];
+var EDIT_UNITS = [["seconds", 1, "seconds"], ...UNITS];
+function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
+  const originalTarget = task?.botId ?? task?.roomId;
+  const [target, setTarget] = (0, import_react35.useState)(originalTarget ?? start ?? roster.bots[0]?.id ?? "");
+  const [title, setTitle] = (0, import_react35.useState)(task?.title ?? "");
+  const [prompt, setPrompt] = (0, import_react35.useState)(task?.prompt ?? "");
+  const [active, setActive] = (0, import_react35.useState)(task?.status === "active");
+  const [timeZone, setTimeZone] = (0, import_react35.useState)(task?.timeZone ?? localZone());
+  const [expression, setExpression] = (0, import_react35.useState)(task?.expression ?? "");
+  const [rrule, setRrule] = (0, import_react35.useState)(task?.rrule ?? "");
+  const [kind, setKind] = (0, import_react35.useState)(task?.kind === "after" ? "at" : task?.kind ?? "daily");
+  const [at2, setAt] = (0, import_react35.useState)(() => task?.kind === "at" || task?.kind === "after" ? localDateTime(new Date(task.scheduledAt)) : inAnHour());
+  const [time, setTime] = (0, import_react35.useState)(task?.time ?? "09:00");
+  const [weekdays, setWeekdays] = (0, import_react35.useState)(task?.weekdays ?? [1, 2, 3, 4, 5]);
+  const initialUnit = task?.kind === "every" ? [...EDIT_UNITS].reverse().find(([, seconds]) => task.everySeconds % seconds === 0) : UNITS[1];
+  const [count, setCount] = (0, import_react35.useState)(task?.kind === "every" ? task.everySeconds / initialUnit[1] : 1);
+  const [unit, setUnit] = (0, import_react35.useState)(initialUnit[0]);
   const [busy, setBusy] = (0, import_react35.useState)(false);
   const [error, setError] = (0, import_react35.useState)("");
   const formRef = (0, import_react35.useRef)(null);
@@ -50274,7 +50367,8 @@ function TaskForm({ roster, actions, start, onDone, onCancel }) {
   }, []);
   const validAt = kind !== "at" || at2 !== "" && Number.isFinite(Date.parse(at2));
   const validDays = kind !== "weekly" || weekdays.length > 0;
-  const validEvery = kind !== "every" || Number.isFinite(Number(count)) && Number(count) >= 1;
+  const validEvery = kind !== "every" || Number.isSafeInteger(Number(count)) && Number(count) >= (unit === "seconds" ? 60 : 1);
+  const validRule = kind === "cron" ? expression.trim() !== "" && timeZone.trim() !== "" : kind === "rrule" ? rrule.trim() !== "" : kind !== "daily" && kind !== "weekly" || time !== "" && timeZone.trim() !== "";
   const timing = () => {
     if (kind === "at") {
       const parsed = new Date(at2);
@@ -50282,16 +50376,38 @@ function TaskForm({ roster, actions, start, onDone, onCancel }) {
       return { kind, at: parsed.toISOString() };
     }
     if (kind === "every") {
-      const minutes = Math.round(Number(count) * UNITS.find(([id]) => id === unit)[1]);
-      if (!Number.isFinite(minutes) || minutes < 1) throw new Error("invalid interval");
-      return { kind, minutes };
+      const seconds = Number(count) * EDIT_UNITS.find(([id]) => id === unit)[1];
+      if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error("invalid interval");
+      return task ? { kind, seconds } : { kind, minutes: seconds / 60 };
     }
+    if (kind === "cron") return { kind, expression: expression.trim(), timeZone: timeZone.trim() };
+    if (kind === "rrule") return { kind, rrule: rrule.trim() };
     if (kind === "weekly" && weekdays.length === 0) throw new Error("pick a day");
-    return { kind, time, timeZone: localZone(), ...kind === "weekly" ? { weekdays } : {} };
+    return { kind, time, timeZone: timeZone.trim(), ...kind === "weekly" ? { weekdays } : {} };
   };
+  const timingChanged = (value) => {
+    if ((task.kind === "after" ? "at" : task.kind) !== value.kind) return true;
+    switch (value.kind) {
+      case "at":
+        return at2 !== localDateTime(new Date(task.scheduledAt));
+      case "every":
+        return value.seconds !== task.everySeconds;
+      case "cron":
+        return value.expression !== task.expression || value.timeZone !== task.timeZone;
+      case "rrule":
+        return value.rrule !== task.rrule;
+      case "weekly":
+        return value.weekdays.join() !== task.weekdays.join() || value.time !== task.time || value.timeZone !== task.timeZone;
+      case "daily":
+        return value.time !== task.time || value.timeZone !== task.timeZone;
+      default:
+        return false;
+    }
+  };
+  const invalidForm = !target || title.trim() === "" || prompt.trim() === "" || !validAt || !validDays || !validEvery || !validRule;
   const submit = (event) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || invalidForm || roster.readOnly) return;
     setBusy(true);
     setError("");
     let when3;
@@ -50302,7 +50418,19 @@ function TaskForm({ roster, actions, start, onDone, onCancel }) {
       setBusy(false);
       return;
     }
-    void actions.scheduleCreate({ target, title, prompt, when: when3 }).then(onDone, (failure) => {
+    const changedTiming = task && timingChanged(when3);
+    const edit = task ? {
+      id: task.id,
+      sessionId: task.sessionId,
+      expectedUpdatedAt: task.updatedAt ?? null,
+      ...target === originalTarget ? {} : { target },
+      ...title.trim() === task.title ? {} : { title },
+      ...prompt.trim() === task.prompt ? {} : { prompt },
+      ...active !== (task.status === "active") || changedTiming && task.status === "ended" ? { active } : {},
+      ...changedTiming ? { when: when3 } : {}
+    } : null;
+    const saving = edit ? actions.scheduleEdit(edit) : actions.scheduleCreate({ target, title, prompt, when: when3 });
+    void saving.then((next) => onDone(next, edit?.target), (failure) => {
       setError(hostText(failure?.message ?? String(failure)));
       setBusy(false);
     });
@@ -50311,6 +50439,12 @@ function TaskForm({ roster, actions, start, onDone, onCancel }) {
   return (0, import_react35.createElement)(
     "form",
     { ref: formRef, className: "bt-set-card bt-task-form", onSubmit: submit },
+    task ? (0, import_react35.createElement)(
+      "div",
+      { className: "bt-set-row bt-bs-row bt-bs-stack" },
+      (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("Edit task")),
+      (0, import_react35.createElement)("span", { className: "bt-set-hint" }, t("Changes apply to future triggers, not to work already queued in a chat or running."))
+    ) : null,
     (0, import_react35.createElement)(
       "div",
       { className: "bt-set-row bt-bs-row" },
@@ -50338,15 +50472,16 @@ function TaskForm({ roster, actions, start, onDone, onCancel }) {
       (0, import_react35.createElement)("span", { className: "bt-set-copy" }, (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("What to do"))),
       (0, import_react35.createElement)("textarea", { className: "bt-bs-input bt-bs-area", value: prompt, rows: 3, placeholder: t("Sum up what changed since yesterday and what needs me today."), onChange: (event) => setPrompt(event.target.value) })
     ),
+    task ? (0, import_react35.createElement)(SwitchRow, { label: t("Enabled"), on: active, onChange: setActive, disabled: busy }) : null,
     (0, import_react35.createElement)(
       "div",
       { className: "bt-set-row bt-bs-row bt-bs-stack" },
       (0, import_react35.createElement)("span", { className: "bt-set-copy" }, (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("When"))),
-      (0, import_react35.createElement)(Segmented, { label: t("When"), value: kind }, KINDS.map(([id, label]) => (0, import_react35.createElement)("button", { key: id, type: "button", "aria-pressed": kind === id, onClick: () => setKind(id) }, t(label)))),
+      (0, import_react35.createElement)(Segmented, { label: t("When"), value: kind }, (task ? EDIT_KINDS : KINDS).map(([id, label]) => (0, import_react35.createElement)("button", { key: id, type: "button", "aria-pressed": kind === id, onClick: () => setKind(id) }, t(label)))),
       (0, import_react35.createElement)(
         "div",
         { key: kind, className: "bt-task-when bt-veil" },
-        kind === "at" ? (0, import_react35.createElement)("input", { className: "bt-input", type: "datetime-local", value: at2, "aria-label": t("Date and time"), onChange: (event) => setAt(event.target.value) }) : null,
+        kind === "at" ? (0, import_react35.createElement)("input", { className: "bt-input", type: "datetime-local", step: task ? "any" : void 0, value: at2, "aria-label": t("Date and time"), onChange: (event) => setAt(event.target.value) }) : null,
         kind === "weekly" ? (0, import_react35.createElement)("div", { className: "bt-task-days", role: "group", "aria-label": t("Days") }, [1, 2, 3, 4, 5, 6, 7].map((day) => (0, import_react35.createElement)("button", {
           key: day,
           type: "button",
@@ -50354,28 +50489,40 @@ function TaskForm({ roster, actions, start, onDone, onCancel }) {
           "aria-pressed": weekdays.includes(day),
           onClick: () => toggleDay(day)
         }, when2(Date.UTC(2024, 0, day), { weekday: "narrow", timeZone: "UTC" })))) : null,
-        kind === "daily" || kind === "weekly" ? (0, import_react35.createElement)("input", { className: "bt-input bt-task-time", type: "time", value: time, "aria-label": t("Time"), onChange: (event) => setTime(event.target.value) }) : null,
+        kind === "daily" || kind === "weekly" ? (0, import_react35.createElement)("input", { className: "bt-input bt-task-time", type: "time", step: task ? "any" : void 0, value: time, "aria-label": t("Time"), onChange: (event) => setTime(event.target.value) }) : null,
+        kind === "cron" ? (0, import_react35.createElement)("input", { className: "bt-input", value: expression, "aria-label": t("Cron expression"), placeholder: t("Cron expression"), onChange: (event) => setExpression(event.target.value) }) : null,
+        kind === "rrule" ? (0, import_react35.createElement)("textarea", { className: "bt-bs-input bt-bs-area", rows: 3, value: rrule, "aria-label": t("Recurrence rule (iCalendar)"), placeholder: t("Recurrence rule (iCalendar)"), onChange: (event) => setRrule(event.target.value) }) : null,
         kind === "every" ? (0, import_react35.createElement)(
           import_react35.Fragment,
           null,
           (0, import_react35.createElement)("span", { className: "bt-task-every" }, t("Every")),
-          (0, import_react35.createElement)("input", { className: "bt-input bt-task-count", type: "number", min: 1, value: count, "aria-label": t("How many"), onChange: (event) => setCount(event.target.value) }),
+          (0, import_react35.createElement)("input", { className: "bt-input bt-task-count", type: "number", min: unit === "seconds" ? 60 : 1, value: count, "aria-label": t("How many"), onChange: (event) => setCount(event.target.value) }),
           (0, import_react35.createElement)(SelectMenu, {
             className: "bt-task-unit",
             "aria-label": t("Unit"),
             value: unit,
-            options: UNITS.map(([id, , label]) => ({ value: id, label: t(label) })),
+            options: (task ? EDIT_UNITS : UNITS).map(([id, , label]) => ({ value: id, label: t(label) })),
             onChange: setUnit
           })
         ) : null
       )
     ),
-    error ? (0, import_react35.createElement)("div", { className: "bt-set-row" }, (0, import_react35.createElement)("span", { className: "bt-danger bt-set-hint" }, error)) : null,
+    task && ["daily", "weekly", "cron"].includes(kind) ? (0, import_react35.createElement)(
+      "label",
+      { className: "bt-set-row bt-bs-row" },
+      (0, import_react35.createElement)("span", { className: "bt-set-copy" }, (0, import_react35.createElement)("span", { className: "bt-bs-label" }, t("Time zone"))),
+      (0, import_react35.createElement)("input", { className: "bt-bs-input", value: timeZone, "aria-label": t("Time zone"), placeholder: "Asia/Taipei", onChange: (event) => setTimeZone(event.target.value) })
+    ) : null,
+    error ? (0, import_react35.createElement)("div", { className: "bt-set-row", role: "alert" }, (0, import_react35.createElement)("span", { className: "bt-danger bt-set-hint" }, error)) : null,
     (0, import_react35.createElement)(
       "div",
       { className: "bt-set-row bt-task-foot" },
-      (0, import_react35.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: onCancel }, t("Cancel")),
-      (0, import_react35.createElement)("button", { type: "submit", className: "bt-send bt-soft-sm", disabled: busy || !target || title.trim() === "" || prompt.trim() === "" || !validAt || !validDays || !validEvery }, busy ? t("Creating…") : t("Create task"))
+      (0, import_react35.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: onCancel }, t("Cancel")),
+      (0, import_react35.createElement)(
+        "button",
+        { type: "submit", className: "bt-send bt-soft-sm", disabled: busy || invalidForm },
+        task ? busy ? t("Saving…") : t("Save changes") : busy ? t("Creating…") : t("Create task")
+      )
     )
   );
 }
@@ -50454,6 +50601,7 @@ function SchedulesPage({ roster, actions, start }) {
   const [owner, setOwner] = (0, import_react35.useState)(() => start?.startsWith("bot:") ? start.slice(4) : start?.startsWith("room:") ? start.slice(5) : null);
   const filter = start?.startsWith("bot:") || start?.startsWith("room:");
   const [adding, setAdding] = (0, import_react35.useState)(Boolean(start) && !filter && !readOnly);
+  const [editing, setEditing] = (0, import_react35.useState)(null);
   if (view === null) {
     if (loadError) {
       return (0, import_react35.createElement)(
@@ -50470,15 +50618,18 @@ function SchedulesPage({ roster, actions, start }) {
     if (view.pending === true) return (0, import_react35.createElement)("div", { className: "bt-set-hint" }, t("Starting scheduled tasks…"));
     return (0, import_react35.createElement)(AutomationOff, { view, actions, readOnly, onEnabled: publish, onRetry: retry });
   }
-  const shown = (next) => {
+  const shown = (next, target) => {
     publish(next);
     setAdding(false);
+    setEditing(null);
+    if (target !== void 0 && owner !== null && owner !== target) setOwner(null);
   };
+  const onEdit = !adding && editing === null && view.canPause === true && typeof actions.scheduleEdit === "function" ? setEditing : void 0;
   const byChat = [
     ...roster.bots.map((bot) => [bot.id, (0, import_react35.createElement)(BotAvatar, { bot, size: 18, badge: false, live: false }), bot.name, view.tasks.filter((task) => task.botId === bot.id)]),
     ...roster.rooms.map((room2) => [room2.id, (0, import_react35.createElement)(RoomAvatar, { room: room2, roster, size: 18 }), room2.name, view.tasks.filter((task) => task.botId === void 0 && task.roomId === room2.id)])
   ].filter(([id, , , tasks]) => tasks.length > 0 && (owner === null || id === owner));
-  const addBar = adding ? null : (0, import_react35.createElement)(
+  const addBar = adding || editing !== null ? null : (0, import_react35.createElement)(
     "div",
     { className: "bt-actions" },
     (0, import_react35.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "data-tour": "new-task", disabled: readOnly, onClick: () => {
@@ -50488,6 +50639,7 @@ function SchedulesPage({ roster, actions, start }) {
   );
   return [
     adding && !readOnly ? (0, import_react35.createElement)(TaskForm, { key: "form", roster, actions, start: owner ?? (filter ? void 0 : start), onDone: shown, onCancel: () => setAdding(false) }) : null,
+    editing && !readOnly ? (0, import_react35.createElement)(TaskForm, { key: editing.id, roster, actions, task: editing, onDone: shown, onCancel: () => setEditing(null) }) : null,
     byChat.length === 0 ? !adding ? (0, import_react35.createElement)(
       "section",
       { key: "none", className: "bt-set-section" },
@@ -50497,7 +50649,7 @@ function SchedulesPage({ roster, actions, start }) {
       "section",
       { key: id, className: "bt-set-section" },
       index === 0 ? (0, import_react35.createElement)("div", { className: "bt-la-sec-head" }, (0, import_react35.createElement)("h3", { className: "bt-task-head" }, avatar, name), addBar) : (0, import_react35.createElement)("h3", { className: "bt-task-head" }, avatar, name),
-      (0, import_react35.createElement)("div", { className: "bt-set-card" }, tasks.map((task) => (0, import_react35.createElement)(TaskRow2, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish })))
+      (0, import_react35.createElement)("div", { className: "bt-set-card" }, tasks.map((task) => (0, import_react35.createElement)(TaskRow2, { key: task.id, task, actions, roster, canPause: view.canPause === true, onView: publish, onEdit })))
     ))
   ];
 }
@@ -86844,12 +86996,12 @@ function PanelMenu({ items, className, "aria-label": label, icon: TriggerIcon = 
     const leftBound = panel ? panel.left : 0;
     const rightBound = panel ? panel.right : typeof window === "undefined" ? rect.right : window.innerWidth;
     const menuWidth = menu.offsetWidth || 184;
-    const pad2 = 8;
-    const minLeft = leftBound + pad2;
-    const maxLeft = Math.max(minLeft, rightBound - pad2 - menuWidth);
+    const pad = 8;
+    const minLeft = leftBound + pad;
+    const maxLeft = Math.max(minLeft, rightBound - pad - menuWidth);
     const spaceLeft = rect.right - leftBound;
     const spaceRight = rightBound - rect.left;
-    const preferredLeft = spaceLeft < menuWidth + pad2 && spaceRight >= menuWidth + pad2 ? rect.left : rect.right - menuWidth;
+    const preferredLeft = spaceLeft < menuWidth + pad && spaceRight >= menuWidth + pad ? rect.left : rect.right - menuWidth;
     const targetLeft = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
     const rightOffset = Math.round(rect.right - (targetLeft + menuWidth));
     menu.style.right = rightOffset === 0 ? "" : `${rightOffset}px`;

@@ -73,8 +73,7 @@ const scheduleChangeTaskId = (message) => {
     return undefined
   }
 }
-// A time input reports HH:mm, or HH:mm:ss when the browser's picker shows seconds.
-const TIME = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/
+const TIME = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(?:\.\d{1,3})?)?$/
 const withSeconds = time => (time.length === 5 ? `${time}:00` : time)
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
@@ -131,6 +130,9 @@ function projectSchedule(task, mask) {
     return [key, redactDeep(value, mask)]
   }))
 }
+const protectedSchedule = (entry, mask) => mask !== undefined
+  && ['title', 'prompt', 'time', 'timeZone', 'expression', 'rrule'].some(key => mask(entry[key]) !== entry[key])
+
 const TIMING_KINDS = { at: 'at', every_seconds: 'every', daily: 'daily', weekly: 'weekly' }
 const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view']
 // DSH 0.2.2's list page: 100 by default, at most 500.
@@ -170,6 +172,13 @@ function selectorOf(when) {
     default:
       throw invalid('Pick when it runs')
   }
+}
+
+function editTiming(when) {
+  if (when?.kind === 'cron') return { kind: 'cron', cron: { expression: when.expression, time_zone: when.timeZone } }
+  if (when?.kind === 'rrule') return { kind: 'rrule', rrule: when.rrule }
+  if (when?.kind === 'every') return { kind: 'every', every_seconds: when.seconds }
+  return timingOf(selectorOf(when))
 }
 
 export function install(rt) {
@@ -434,7 +443,11 @@ export function install(rt) {
         : entry.status === 'paused' ? 'paused' : 'finished'
       const task = { ...entry, sessionId, ...owner, state }
       const mask = rt.groupVaultMask(sessionId)
-      tasks.push(mask === undefined ? task : projectSchedule(task, mask))
+      if (mask === undefined) tasks.push(task)
+      else {
+        const projected = projectSchedule(task, mask)
+        tasks.push(protectedSchedule(entry, mask) ? { ...projected, editProtected: true } : projected)
+      }
     }
     // DSH 0.2.1 keeps tasks by Session and has no pause.
     return { available: true, canPause: hostWide(service), tasks }
@@ -505,6 +518,51 @@ export function install(rt) {
       const selector = selectorOf(body.when)
       if (hostWide(service)) await service.create({ title, prompt, timing: timingOf(selector), target: { kind: 'session', sessionId } })
       else await service.create(sessionId, { title, prompt, ...selector })
+      return schedulesView()
+    },
+    async 'schedule-edit'(body) {
+      if (service === null) throw invalid('Automation tasks are off in DSH')
+      if (!hostWide(service)) throw invalid('Task editing is not available in this installation.')
+      const entry = await teamTask(body.id, body.sessionId)
+      if (entry === undefined) throw invalid('No such task')
+      const version = entry.updatedAt ?? null
+      const conflict = () => invalid('This task changed while you were editing. Reopen it and try again.')
+      if (body.expectedUpdatedAt !== version) throw conflict()
+      await rt.loadSecrets()
+      const sessionId = sessionOf(entry)
+      if (protectedSchedule(entry, rt.groupVaultMask(sessionId))) throw refused('This task contains protected details and cannot be edited here.')
+      const patch = {}
+      if (body.title !== undefined) {
+        const title = String(body.title ?? '').trim()
+        if (title === '') throw invalid('Give the task a name')
+        if (title.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
+        if (title !== entry.title) patch.title = title
+      }
+      if (body.prompt !== undefined) {
+        const prompt = String(body.prompt ?? '').trim()
+        if (prompt === '') throw invalid('Say what the Bot should do')
+        if (prompt !== entry.prompt) patch.prompt = prompt
+      }
+      if (body.active !== undefined) {
+        if (typeof body.active !== 'boolean') throw invalid('Pick a task status')
+        if (entry.status !== (body.active ? 'active' : 'paused')) patch.active = body.active
+      }
+      if (body.when !== undefined) patch.timing = editTiming(body.when)
+      if (body.target !== undefined) {
+        const bot = rt.botOf(body.target)
+        const room = rt.roomOf(body.target)
+        if (bot === undefined && room === undefined) throw invalid('No such Bot or group chat')
+        patch.target = { kind: 'session', sessionId: bot ? rt.chatOf(bot.id) : rt.sessionOfRoom(room) }
+      } else if (patch.timing !== undefined || patch.active === true) {
+        const current = currentSessionOf(ownerOf(sessionId), sessionId)
+        if (current !== undefined && current !== sessionId) patch.target = { kind: 'session', sessionId: current }
+      }
+      if (entry.status === 'active' && patch.active === false && patch.timing === undefined && (entry.kind === 'at' || entry.kind === 'after')
+        && Date.parse(entry.scheduledAt) <= Date.now()) throw invalid('This task is due now and can’t be paused.')
+      if (Object.keys(patch).length === 0) return schedulesView()
+      const result = await service.edit({ id: body.id, action: 'update', patch, expectedUpdatedAt: version })
+      if (result?.code === 'schedule_conflict') throw conflict()
+      if (result?.code === 'schedule_not_found') throw invalid('No such task')
       return schedulesView()
     },
     async 'schedule-delete'(body) {
