@@ -1148,6 +1148,7 @@ test('Chat DM renders real recorded session, show_view via WidgetCell, legacy re
   const turnTimes = []
   const pageCalls = []
   sandbox.__testCall = async (name, body) => {
+    if (name === 'chat-model-choices') return { currentRef: null, pendingRef: null, models: [], localAgents: [] }
     pageCalls.push([name, body])
     return fixture.page
   }
