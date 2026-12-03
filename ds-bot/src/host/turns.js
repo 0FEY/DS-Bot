@@ -227,10 +227,21 @@ export const promisesWork = text => typeof text === 'string' && text.trim().leng
 export function install(rt) {
   const { ctx, state } = rt
 
+  const hasCoordClaimOnInfo = (info) => (
+    typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
+    && typeof info?.coordClaimToken === 'string' && info.coordClaimToken !== ''
+    && typeof info?.coordDeliveryKey === 'string' && info.coordDeliveryKey !== ''
+  )
+
   // The retry goes where the turn's trigger came from: a group round's waiter or a
   // Bot's request keeps its exchange; anything else is a nudge in the Bot's own chat.
-  const retryTurn = (id, info, note, text) => {
-    const keeps = info !== undefined && (info.role === 'room' || info.role === 'reply' || expectsReply(info))
+  const retryTurn = (id, info, note, text, { retryDeliveryKey } = {}) => {
+    const keeps = info !== undefined && (info.role === 'room' || info.role === 'reply' || info.role === 'ask_back' || expectsReply(info))
+    const hasCoordWork = typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
+    const hasCoordClaim = hasCoordClaimOnInfo(info)
+    const nextCoordKey = hasCoordClaim && typeof retryDeliveryKey === 'string' && retryDeliveryKey !== ''
+      ? retryDeliveryKey
+      : undefined
     return rt.deliver({
       ...(keeps && info.senderSessionId ? { fromId: info.senderSessionId } : {}),
       toId: rt.selfOf(id),
@@ -238,7 +249,9 @@ export function install(rt) {
       role: keeps ? info.role : 'retry',
       ...(keeps && info.roomId ? { roomId: info.roomId } : {}),
       ...(keeps && info.exchangeId ? { exchangeId: info.exchangeId } : {}),
+      ...(nextCoordKey !== undefined ? { idempotencyKey: nextCoordKey } : (info?.role === 'ask_back' ? { idempotencyKey: randomUUID() } : {})),
       ...(info?.work ? { work: info.work } : {}),
+      ...(info?.askWork ? { askWork: info.askWork } : {}),
       ...(keeps && info.audience ? { audience: info.audience } : {}),
       ...(keeps && info.askedBy ? { askedBy: info.askedBy } : {}),
       ...(keeps && info.batchKey ? { batchKey: info.batchKey } : {}),
@@ -246,6 +259,27 @@ export function install(rt) {
       ...(info?.resultRef ? { resultRef: info.resultRef } : {}),
       ...(info?.replyTo ? { replyTo: info.replyTo } : {}),
       ...(info?.workRef ? { workRef: info.workRef } : {}),
+      ...(hasCoordWork ? { coordWorkId: info.coordWorkId } : {}),
+      ...(Number.isInteger(info?.coordThroughSeq) ? { coordThroughSeq: info.coordThroughSeq } : {}),
+      ...(Number.isInteger(info?.coordExactSeq) ? { coordExactSeq: info.coordExactSeq } : {}),
+      ...(typeof info?.coordClaimToken === 'string' && info.coordClaimToken !== '' ? { coordClaimToken: info.coordClaimToken } : {}),
+      ...(nextCoordKey !== undefined
+        ? { coordDeliveryKey: nextCoordKey }
+        : (typeof info?.coordDeliveryKey === 'string' && info.coordDeliveryKey !== '' ? { coordDeliveryKey: info.coordDeliveryKey } : {})),
+      ...(nextCoordKey !== undefined
+        ? {
+            shouldEnqueue: () => {
+              if (typeof rt.rotateCoordRetryDelivery !== 'function') return true
+              return rt.rotateCoordRetryDelivery({
+                sessionId: id,
+                workId: info.coordWorkId,
+                claimToken: info.coordClaimToken,
+                expectedDeliveryKey: info.coordDeliveryKey,
+                nextDeliveryKey: nextCoordKey,
+              }) === true
+            },
+          }
+        : {}),
       ...(keeps && info.senderRoomId ? { fromRoomId: info.senderRoomId } : {}),
       ...(keeps && info.senderPart ? { fromPart: info.senderPart } : {}),
       note,
@@ -253,8 +287,8 @@ export function install(rt) {
       text,
     })
   }
-  const retryWrittenCall = (id, info) => retryTurn(id, info, 'your tool call did not run', RETRY_TEXT)
-  const retryPromisedWork = (id, info) => retryTurn(id, info, 'you stopped before calling any tool', RETRY_PROMISE_TEXT)
+  const retryWrittenCall = (id, info, opts) => retryTurn(id, info, 'your tool call did not run', RETRY_TEXT, opts)
+  const retryPromisedWork = (id, info, opts) => retryTurn(id, info, 'you stopped before calling any tool', RETRY_PROMISE_TEXT, opts)
 
   /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean}>} */
   const live = new Map()
@@ -1852,6 +1886,10 @@ export function install(rt) {
             }
           }
         } else if (source?.kind === 'user' || source?.kind === REPLY_KIND) {
+          if (source.kind === REPLY_KIND && source.coordDirectContinuation === true
+            && typeof source.coordWorkId === 'string' && source.coordWorkId !== '' && entry.info === undefined) {
+            entry.info = source
+          }
           if (rt.roomOf(id) && source.kind === 'user') {
             const content = Array.isArray(event.data.content) ? event.data.content : []
             const images = content.filter(block => block?.type === 'image' && !block.offloaded).map(block => block.attachment)
@@ -2118,9 +2156,48 @@ export function install(rt) {
         const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''
         entry.retrying = retry
         if (retry) {
+          const retryDeliveryKey = hasCoordClaimOnInfo(info)
+            ? `coord-retry:${info.coordWorkId}:${randomUUID()}`
+            : undefined
           const onRetryFailed = (label, error) => {
             entry.retrying = false
             rt.warn(label, id, error)
+            if (error?.delivered === true) {
+              // The retry message was already enqueued into the agent before a post-enqueue
+              // flush error; retain the active claim and let the queued retry turn settle it.
+              return
+            }
+            if (typeof info?.coordWorkId === 'string' && info.coordWorkId !== '') {
+              try {
+                const work = rt.coordDb?.getWork?.(info.coordWorkId)
+                const claimEvidenceMatches = typeof info.coordClaimToken !== 'string' || info.coordClaimToken === ''
+                  || work?.claimToken === info.coordClaimToken
+                const deliveryEvidenceMatches = typeof info.coordDeliveryKey !== 'string' || info.coordDeliveryKey === ''
+                  || work?.activeDeliveryKey === info.coordDeliveryKey
+                  || (retryDeliveryKey !== undefined && work?.activeDeliveryKey === retryDeliveryKey)
+                const evidenceMatches = claimEvidenceMatches && deliveryEvidenceMatches
+                if (work?.status === 'running' && evidenceMatches) {
+                  rt.coordDb?.settleWork?.({
+                    workId: info.coordWorkId,
+                    outcome: 'failed',
+                    force: true,
+                    error: { code: error?.code ?? 'coordination/retry_dispatch_failed', message: error?.message ?? String(error) },
+                  })
+                  void rt.kickScheduler?.().catch(() => {})
+                } else if (!evidenceMatches) {
+                  // A superseded retry is not the holder of the work's current claim. Its failure
+                  // must never yield or otherwise mutate the newer delivery generation.
+                  return
+                } else if (work && work.status !== 'done' && work.status !== 'failed' && work.status !== 'stopped' && work.claimToken) {
+                  rt.coordDb?.yieldWork?.({
+                    workId: info.coordWorkId,
+                    claimToken: work.claimToken,
+                    expectedRevision: work.claimedRevision,
+                    expectedInboxSeq: work.claimedInboxSeq,
+                  })
+                }
+              } catch {}
+            }
             if (rt.groupOwners.has(id)) {
               void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
             }
@@ -2130,9 +2207,9 @@ export function install(rt) {
             if ((carryRoomSteps && shown) || opening.length > 0) rememberStopped(promisedOpenings, info.exchangeId)
             if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
             roomWaiters.get(info.exchangeId)?.touch()
-            void retryPromisedWork(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
+            void retryPromisedWork(id, info, { retryDeliveryKey }).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
           } else {
-            void retryWrittenCall(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its written tool call failed: %s', error))
+            void retryWrittenCall(id, info, { retryDeliveryKey }).catch(error => onRetryFailed('ds-bot: asking %s to run its written tool call failed: %s', error))
           }
         }
         const replyText = () => {
