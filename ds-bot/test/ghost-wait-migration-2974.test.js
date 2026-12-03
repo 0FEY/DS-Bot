@@ -475,5 +475,73 @@ describe('#2974 ghost waits and legacy migration terminal-work safety', () => {
     db.sweepStarvedWaitingWorks({ reason: 'boot_stale_fg_ask' })
     assert.equal(db.getWork(fgMain.workId).status, 'queued')
     assert.ok(db.listInbox(fgMain.workId).some(m => m.kind === 'answer' && m.bodyPreview.includes('w-dead-ask-target')))
+
+    // R3 P1: cross-version re-upgrade heals an ALREADY-migrated need_input handoff & call
+    // that an older version erroneously attached to fg:main when fromPart belonged to a retired task.
+    const { dbPath: reupgradeDbPath } = makeDbPath('reupgrade-migrated')
+    const reDb = openCoordinationDb({ path: reupgradeDbPath })
+    openDbs.push(reDb)
+    const reFgMain = reDb.ensureForegroundWork({ botId: 'main', sessionId: 'sess-main' }).work
+    reDb.createWork({
+      workId: 'handoff:pre-migrated-need-input',
+      botId: 'worker',
+      kind: 'task',
+      logicalAddress: 'task:handoff:pre-migrated-need-input',
+      sessionId: 'sess-worker',
+      status: 'waiting',
+      title: 'Old need_input migrated by v0.4.6',
+      meta: { migratedFrom: 'state.works', legacyWorkId: 'pre-migrated-need-input', legacyState: 'need_input' },
+    })
+    reDb.createCall({
+      callId: 'call:pre-migrated-need-input',
+      parentWorkId: reFgMain.workId,
+      childWorkId: 'handoff:pre-migrated-need-input',
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      returnAddress: 'foreground:main',
+      waitId: 'wt_legacy_call_pre-migrated-need-input',
+      meta: { migratedFrom: 'state.works' },
+    })
+    reDb.addWait({
+      waitId: 'wt_legacy_ask_pre-migrated-need-input',
+      workId: 'handoff:pre-migrated-need-input',
+      kind: 'ask',
+      targetId: 'legacy_ask:pre-migrated-need-input',
+      targetWorkId: reFgMain.workId,
+      meta: { question: 'Which option?', migratedFrom: 'state.works' },
+    })
+    reDb.parkWaiting(reFgMain.workId)
+
+    // Re-running importLegacyState after upgrade must clean up the pre-migrated ghost call, ask wait, and handoff.
+    reDb.importLegacyState({
+      state: {
+        bots: {
+          main: {
+            id: 'main',
+            name: 'Chief',
+            sessionId: 'sess-main',
+            retiredTaskSessions: ['sess-retired-v046'],
+          },
+          worker: { id: 'worker', name: 'Builder', sessionId: 'sess-worker' },
+        },
+        works: {
+          'pre-migrated-need-input': {
+            id: 'pre-migrated-need-input',
+            from: 'main',
+            to: 'worker',
+            fromPart: 'sess-retired-v046',
+            state: 'need_input',
+            question: 'Which option?',
+            goal: 'Old need_input migrated by v0.4.6',
+          },
+        },
+      },
+    })
+    reDb.sweepStarvedWaitingWorks({ reason: 'boot_after_reupgrade' })
+    assert.equal(reDb.getWork('handoff:pre-migrated-need-input')?.status, 'stopped')
+    assert.equal(reDb.getCall('call:pre-migrated-need-input')?.status, 'stopped')
+    assert.equal(reDb.getWork(reFgMain.workId)?.status, 'idle')
+    assert.equal(reDb.listWaits({ status: 'open', limit: 20 }).length, 0)
+    assert.equal(reDb.peekReady({ limit: 20 }).length, 0)
   })
 })

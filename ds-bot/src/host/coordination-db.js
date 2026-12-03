@@ -3970,6 +3970,34 @@ export function openCoordinationDb({
       }
 
       const orphanedLegacyHandoffs = new Set()
+      const retireLegacyMigratedCall = (legacyId, childWorkId) => {
+        const legacyCallId = `call:${legacyId}`
+        const existingCall = stmt.getCall.get(legacyCallId)
+        const existingCallMeta = existingCall ? fromJson(existingCall.meta_json) : null
+        if (existingCall && existingCall.status === 'open' && existingCallMeta?.migratedFrom === 'state.works') {
+          const healTs = now()
+          db.prepare("UPDATE calls SET status = 'stopped', delivery_status = 'archived', updated_at = ?, settled_at = COALESCE(settled_at, ?) WHERE call_id = ? AND status = 'open'")
+            .run(healTs, healTs, legacyCallId)
+          db.prepare("UPDATE waits SET status = 'cancelled', resolution_json = json_object('reason', 'legacy_parent_terminal', 'targetId', target_id, 'targetWorkId', target_work_id), updated_at = ?, resolved_at = ? WHERE status = 'open' AND (wait_id = ? OR (kind = 'call' AND target_id = ?))")
+            .run(healTs, healTs, `wt_legacy_call_${legacyId}`, legacyCallId)
+          const callerRow = stmt.getWork.get(existingCall.parent_work_id)
+          if (callerRow && callerRow.status === 'waiting') {
+            unstarveWaitingWorkInternal(callerRow, { reason: 'legacy_parent_terminal', ts: healTs })
+          }
+        }
+        const askWait = stmt.getWait.get(`wt_legacy_ask_${legacyId}`)
+        const askMeta = askWait ? fromJson(askWait.meta_json) : null
+        if (askWait && askWait.status === 'open' && askMeta?.migratedFrom === 'state.works') {
+          const healTs = now()
+          db.prepare("UPDATE waits SET status = 'cancelled', resolution_json = json_object('reason', 'legacy_parent_terminal', 'targetWorkId', target_work_id), updated_at = ?, resolved_at = ? WHERE wait_id = ? AND status = 'open'")
+            .run(healTs, healTs, askWait.wait_id)
+        }
+        const childRow = stmt.getWork.get(childWorkId)
+        const childMeta = childRow ? fromJson(childRow.meta_json) : null
+        if (newlyCreatedLegacyHandoffs.has(childWorkId) || childMeta?.migratedFrom === 'state.works') {
+          orphanedLegacyHandoffs.add(childWorkId)
+        }
+      }
       for (const [id, lw] of legacyWorkEntries) {
         const childWorkId = legacyWorkToWorkId.get(id)
         const calleeBotId = lw.to ?? lw.from
@@ -3978,9 +4006,7 @@ export function openCoordinationDb({
           && !sessionToWorkId.has(lw.fromPart)
           && terminalTaskSessions.has(lw.fromPart)) {
           skipped.calls += 1
-          if (newlyCreatedLegacyHandoffs.has(childWorkId)) {
-            orphanedLegacyHandoffs.add(childWorkId)
-          }
+          retireLegacyMigratedCall(id, childWorkId)
           continue
         }
         const parentWorkId = (lw.parent && legacyWorkToWorkId.get(lw.parent))
@@ -3991,8 +4017,8 @@ export function openCoordinationDb({
         if (!parent || !child || parentWorkId === childWorkId) continue
         if (TERMINAL_WORK_STATUSES.has(parent.status) || TERMINAL_WORK_STATUSES.has(child.status)) {
           skipped.calls += 1
-          if (TERMINAL_WORK_STATUSES.has(parent.status) && newlyCreatedLegacyHandoffs.has(childWorkId)) {
-            orphanedLegacyHandoffs.add(childWorkId)
+          if (TERMINAL_WORK_STATUSES.has(parent.status)) {
+            retireLegacyMigratedCall(id, childWorkId)
           }
           continue
         }
@@ -4038,16 +4064,17 @@ export function openCoordinationDb({
         }
       }
 
-      // Retire newly imported legacy handoffs whose parent was already terminal, walking
-      // descendants safely without stopping any child that still has another live caller
-      // or already existed before this import (#2974).
+      // Retire orphaned legacy handoffs (newly created or previously migrated from `state.works`)
+      // whose parent was already terminal, walking descendants safely without stopping any child
+      // that still has another live caller or was not migrated from `state.works` (#2974).
       const orphanQueue = [...orphanedLegacyHandoffs]
       const orphanTs = now()
       while (orphanQueue.length > 0) {
         const orphanWorkId = orphanQueue.shift()
-        if (!newlyCreatedLegacyHandoffs.has(orphanWorkId)) continue
         const orphan = stmt.getWork.get(orphanWorkId)
         if (!orphan || TERMINAL_WORK_STATUSES.has(orphan.status)) continue
+        const orphanMeta = fromJson(orphan.meta_json)
+        if (!newlyCreatedLegacyHandoffs.has(orphanWorkId) && orphanMeta?.migratedFrom !== 'state.works') continue
         const hasOpenIncoming = db.prepare("SELECT 1 FROM calls WHERE child_work_id = ? AND status = 'open' LIMIT 1").get(orphanWorkId)
         if (hasOpenIncoming !== undefined) continue
         const outgoingChildren = stmt.openCallsForParent.all(orphanWorkId).map(c => c.child_work_id)
@@ -4055,7 +4082,9 @@ export function openCoordinationDb({
         for (const nextChildId of outgoingChildren) {
           db.prepare("UPDATE calls SET status = 'stopped', delivery_status = 'archived', updated_at = ?, settled_at = COALESCE(settled_at, ?) WHERE parent_work_id = ? AND child_work_id = ? AND status = 'open'")
             .run(orphanTs, orphanTs, orphanWorkId, nextChildId)
-          if (newlyCreatedLegacyHandoffs.has(nextChildId)) {
+          const nextChild = stmt.getWork.get(nextChildId)
+          const nextChildMeta = nextChild ? fromJson(nextChild.meta_json) : null
+          if (newlyCreatedLegacyHandoffs.has(nextChildId) || nextChildMeta?.migratedFrom === 'state.works') {
             orphanQueue.push(nextChildId)
           }
         }
