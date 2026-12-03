@@ -109,6 +109,8 @@ export { clearFailedSends, pruneFailedSends }
 
 let failedSendSeq = 0
 const liveWithdrawByChat = new Map()
+const liveDraftsByChat = new Map()
+const activeSends = new Set()
 // Per-chat revision tracking ownership of the saved draft slot so a late unmounted send
 // failure never overwrites a newer draft written after switching chats. Values come from
 // one module-level sequence: evicting a chat's slot can never make a later revision reuse 1.
@@ -119,10 +121,16 @@ const sameSendDraft = (draft, chatKey, text, files) => draft?.chatKey === chatKe
 const MAX_DRAFT_REVISIONS = 256
 let draftRevisionSeq = 0
 const nextDraftRevision = () => ++draftRevisionSeq
+const sameDraftFiles = (a, b) => a.length === b.length && a.every((item, i) => item.file === b[i].file && item.pastedText === b[i].pastedText)
+const sameDraftQuotes = (a, b) => a.length === b.length && a.every((item, i) => item.quote === b[i].quote && item.note === b[i].note)
+const draftRevision = id => lruGet(draftRevisions, id)?.revision
 let lastDraftPersisted = true
 const writeDraft = (entry) => {
-  const next = nextDraftRevision()
-  lruSet(draftRevisions, entry.chatId, next, MAX_DRAFT_REVISIONS)
+  const previous = lruGet(draftRevisions, entry.chatId)
+  const next = previous?.text === entry.text && sameDraftFiles(previous.files, entry.files) && sameDraftQuotes(previous.quotes, entry.quotes ?? [])
+    ? previous.revision
+    : nextDraftRevision()
+  lruSet(draftRevisions, entry.chatId, { ...entry, quotes: entry.quotes ?? [], revision: next }, MAX_DRAFT_REVISIONS)
   lastDraftPersisted = keepDraft(entry) !== false
   return next
 }
@@ -141,7 +149,7 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
   }
   if (!chatId) return
   const merged = mergeRescuedDraft(readSavedDraftText(chatId), incoming)
-  lruSet(draftRevisions, chatId, nextDraftRevision(), MAX_DRAFT_REVISIONS)
+  lruSet(draftRevisions, chatId, { revision: nextDraftRevision() }, MAX_DRAFT_REVISIONS)
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
 
@@ -692,7 +700,6 @@ export const Composer = memo(function Composer({
   const [failedSends, setFailedSends] = useState(() => pendingFailedByChat.get(chatKey) ?? [])
   const [retryingFailedId, setRetryingFailedId] = useState(null)
   const [, updateSending] = useState(0)
-  const activeSends = useRef(new Set())
   const [localControls, setLocalControls] = useState(null)
   const hasExternalControls = typeof onExternalControlsChange === 'function'
   const classicControls = hasExternalControls ? (externalControls ?? null) : localControls
@@ -1782,7 +1789,7 @@ export const Composer = memo(function Composer({
   const hasUploadingAttachment = attachments.some(item => item.status === 'uploading')
   const hasErrorAttachment = attachments.some(item => item.status === 'error')
   const attachmentSendBlocked = hasUploadingAttachment || hasErrorAttachment
-  const isSending = (key, value, items) => [...activeSends.current].some(draft => sameSendDraft(draft, key, value, items))
+  const isSending = (key, value, items) => [...activeSends].some(draft => sameSendDraft(draft, key, value, items))
   const canSend = !disabled && !isSending(chatKey, composeQuotedMessage(quotes, text.trim()), attachments)
     && !attachmentSendBlocked && (text.trim() !== '' || quotes.length > 0 || attachments.length > 0)
   const submit = async (options = {}) => {
@@ -1815,7 +1822,7 @@ export const Composer = memo(function Composer({
         if (submittingSideRef.current) return
         submittingSideRef.current = true
         const submitEditSeq = draftEditSeqRef.current
-        const startDraftRev = originChatId ? (lruGet(draftRevisions, originChatId) ?? 0) : null
+        const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
         try {
           const claim = await matchSideEnter(rosterRef.current, originSessionId, rawValue, { attachments: items.length })
           if (claim !== undefined) {
@@ -1835,7 +1842,7 @@ export const Composer = memo(function Composer({
               setText('')
               setCaret(0)
               if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-            } else if (originChatId && (lruGet(draftRevisions, originChatId) ?? 0) === startDraftRev) {
+            } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
               writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
             }
             return
@@ -1925,7 +1932,7 @@ export const Composer = memo(function Composer({
           let fellThrough = false
           try {
             const submitEditSeq = draftEditSeqRef.current
-            const startDraftRev = originChatId ? (lruGet(draftRevisions, originChatId) ?? 0) : null
+            const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
             const commands = commandsLoadedForRef.current === originSessionId
               ? classicCommandsRef.current
               : await ensureClassicCommands()
@@ -1966,7 +1973,7 @@ export const Composer = memo(function Composer({
                   setCaret(0)
                   setAttachments([])
                   if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-                } else if (originChatId && (lruGet(draftRevisions, originChatId) ?? 0) === startDraftRev) {
+                } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
                   writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
                 }
               }
@@ -1995,7 +2002,7 @@ export const Composer = memo(function Composer({
     const mode = request === previous?.request ? previous.mode : options?.mode
     const draft = { chatKey: originChatKey, text: value, files, request, mode, items, quotes: stagedQuotes }
     if (previous) draftSends.delete(originChatKey)
-    activeSends.current.add(draft)
+    activeSends.add(draft)
     updateSending(current => current + 1)
     const savedRev = originDraftId
       ? writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
@@ -2008,7 +2015,7 @@ export const Composer = memo(function Composer({
       return active?.parts?.includes(originSessionId) === true
     }
     const liveUnchanged = () => isLive() && draftEditSeqRef.current === editSeq && textRef.current === text
-    const savedUnchanged = () => originDraftId && lruGet(draftRevisions, originDraftId) === savedRev
+    const savedUnchanged = () => originDraftId && draftRevision(originDraftId) === savedRev
     trackInFlightUrls(items, true)
     try {
       const sendOptions = {
@@ -2026,6 +2033,7 @@ export const Composer = memo(function Composer({
       }
       if (isLive()) removeSentDraftParts(draft)
       if (clearLive || (!isLive() && savedUnchanged())) {
+        if (!isLive()) liveDraftsByChat.get(originChatKey)?.clear()
         syncSavedQuotes(originChatKey, [])
         if (originDraftId) writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] })
       }
@@ -2093,9 +2101,10 @@ export const Composer = memo(function Composer({
         time: Date.now(),
       })
     } finally {
-      activeSends.current.delete(draft)
+      activeSends.delete(draft)
       trackInFlightUrls(items, false)
       if (mountedRef.current) updateSending(current => current + 1)
+      if (!isLive()) liveDraftsByChat.get(originChatKey)?.refresh()
     }
   }
 
@@ -2107,6 +2116,32 @@ export const Composer = memo(function Composer({
     quotesRef.current = nextQuotes
     setQuotes(nextQuotes)
   }
+
+  useEffect(() => {
+    const live = {
+      clear() {
+        for (const item of attachmentsRef.current ?? []) {
+          abortUpload(item.id)
+          if (item.previewUrl) {
+            ownedUrlsRef.current.delete(item.previewUrl)
+            revokeUrl(item.previewUrl)
+          }
+        }
+        textRef.current = ''
+        quotesRef.current = []
+        attachmentsRef.current = []
+        setText('')
+        setCaret(0)
+        setQuotes([])
+        setAttachments([])
+      },
+      refresh: () => updateSending(current => current + 1),
+    }
+    liveDraftsByChat.set(chatKey, live)
+    return () => {
+      if (liveDraftsByChat.get(chatKey) === live) liveDraftsByChat.delete(chatKey)
+    }
+  }, [chatKey, abortUpload])
 
   const stop = useCallback(async () => {
     if (!running || stopping || typeof onStop !== 'function') return
@@ -2205,7 +2240,7 @@ export const Composer = memo(function Composer({
       'aria-label': effectivePlaceholder,
       'data-bt-composer-input': '',
       onChange: (event) => {
-        const draft = [...activeSends.current].find(item => sameSendDraft(item, chatKey, composeQuotedMessage(quotes, text.trim()), attachments))
+        const draft = [...activeSends].find(item => sameSendDraft(item, chatKey, composeQuotedMessage(quotes, text.trim()), attachments))
         if (draft && event.target.value !== text) removeSentDraftParts(draft)
         draftEditSeqRef.current += 1
         setText(event.target.value)

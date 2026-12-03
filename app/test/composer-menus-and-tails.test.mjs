@@ -871,3 +871,52 @@ test('Composer persists drafts across switches, folds long pastes into PasteCard
     forgetKeptFiles()
   }
 })
+
+test('an acknowledgment clears the same saved draft after the composer remounts', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  let acknowledge
+  let sends = 0
+  const roster = { ready: true, prefs: {}, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {} }
+  const team = {
+    actions: {
+      noteSent() {},
+      canReferenceChat: () => false,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      send: () => {
+        sends += 1
+        return new Promise(resolve => { acknowledge = resolve })
+      },
+    },
+    hooks: {
+      useRoster: select => select(roster),
+      useUi: select => select({}),
+      useSessionStatus: select => select(new Map()),
+    },
+    chat: { on: () => () => {} },
+  }
+  const original = mount(Chat, { sessionId: 'b1', team })
+  const input = tree => all(tree, n => n.type === 'textarea')[0]
+  const button = tree => all(tree, n => n.props?.className === 'dsb-send')[0]
+  input(original.render()).props.onChange({ target: { value: 'send only once', selectionStart: 14 } })
+  button(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    assert.equal(input(returned.render()).props.value, 'send only once')
+    assert.equal(button(returned.render()).props.disabled, true)
+    acknowledge(true)
+    await tick()
+    assert.equal(input(returned.render()).props.value, '')
+    assert.equal(JSON.parse(storageMap.get(STORAGE.drafts) ?? '{}').b1, undefined)
+    assert.equal(sends, 1)
+  } finally {
+    returned.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
