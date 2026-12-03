@@ -179,12 +179,15 @@ export default {
     // reconnect directly, the same shape retry() uses in the other adapters.
     const helloTimedOut = (gen, next) => {
       if (stopped || generation !== gen || socket !== next) return
-      handlers.onStatus({ state: 'error', error: 'Slack socket hello timed out' })
       generation += 1
+      clearTimeout(helloTimer)
+      helloTimer = undefined
       const previous = socket
       socket = undefined
       try { previous?.close(4001) } catch { /* already gone */ }
-      handlers.onStatus({ state: 'connecting' })
+      // One verdict, matching the other retryable Slack failures: overwriting
+      // it with `connecting` in the same tick hid the cause from the status.
+      handlers.onStatus({ state: 'error', error: 'Slack socket hello timed out' })
       scheduleReconnect(generation)
     }
 
@@ -194,6 +197,11 @@ export default {
       const previous = socket
       socket = undefined
       try { previous?.close(1000, 'replaced') } catch { /* not open */ }
+      // The deadline belongs to the socket being replaced: dropping it here
+      // keeps a late close event on that socket from finding a live timer to
+      // clear — the identity check in the close handler is the second guard.
+      clearTimeout(helloTimer)
+      helloTimer = undefined
       let url
       try { url = await openUrl() } catch (error) {
         if (stopped || generation !== gen) return
@@ -239,9 +247,12 @@ export default {
         }
       })
       next.addEventListener('close', () => {
+        // The identity checks come first: a close event on a torn-down socket
+        // can arrive after its replacement already armed a fresh hello deadline,
+        // and clearing that shared timer would leave the live socket unwatched.
+        if (stopped || generation !== gen || socket !== next) return
         clearTimeout(helloTimer)
         helloTimer = undefined
-        if (stopped || generation !== gen) return
         handlers.onStatus({ state: 'connecting' })
         scheduleReconnect(gen)
       })

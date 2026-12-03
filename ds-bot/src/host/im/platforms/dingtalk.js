@@ -108,9 +108,10 @@ export default {
               // may have landed, so it fails retryable instead of retrying
               // through a second path.
               if (Number(body.errcode) === SESSION_WEBHOOK_DEAD_ERRCODE) {
-                // Evict only the entry this send used: a fresher webhook
-                // committed by a newer frame while this request flew stays.
-                if (sessionWebhooks.get(chat.key)?.url === hook.url) sessionWebhooks.delete(chat.key)
+                // Evict only the entry this send used, by identity: a fresher
+                // webhook committed by a newer frame while this request flew
+                // stays — even when the platform reissued the very same URL.
+                if (sessionWebhooks.get(chat.key) === hook) sessionWebhooks.delete(chat.key)
                 env.log?.warn?.('ds-bot im: dingtalk session webhook is dead (%s), falling back to the robot API', String(body.errmsg ?? body.errcode))
               } else {
                 throw Object.assign(new Error(String(body.errmsg ?? 'DingTalk refused the reply')), { permanent: true })

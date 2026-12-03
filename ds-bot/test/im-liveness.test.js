@@ -456,6 +456,43 @@ test('Slack tears down a socket that never sends hello and reconnects', async (t
   assert.equal(fake.statuses.at(-1).state, 'ready')
 })
 
+test('a late close from a torn-down Slack socket cannot disarm its replacement\'s hello deadline', async (t) => {
+  // The hello deadline is one shared timer. The torn-down socket's close event
+  // can arrive after its replacement already armed the next deadline — a close
+  // handler that clears the timer before checking the socket's identity would
+  // leave the live socket unwatched forever, exactly the silent death the
+  // deadline was added for.
+  const fake = slackFixture(t)
+  assert.equal(await flushUntil(() => fake.sockets.length === 1), true, 'the socket connected')
+  const first = fake.sockets[0]
+  // The first socket never says hello and is torn down at the deadline; the
+  // reconnect opens the second socket, which arms a fresh deadline.
+  await fake.advance(30_001)
+  await fake.settle()
+  assert.equal(first.closed, 1, 'the silent socket is torn down')
+  await fake.advance(250)
+  assert.equal(await flushUntil(() => fake.sockets.length === 2), true, 'the reconnect opened a fresh socket')
+  const second = fake.sockets[1]
+  const statuses = fake.statuses.length
+  // Only now does the torn-down socket's close event surface. It must be
+  // ignored entirely: no timer cleared, no status, no extra reconnect.
+  first.dispatchEvent(new Event('close'))
+  await fake.settle()
+  assert.equal(fake.statuses.length, statuses, 'a stale close reports nothing')
+  // The second socket's deadline must still be armed: silence past it tears it
+  // down and the reconnect opens a third socket.
+  await fake.advance(30_001)
+  await fake.settle()
+  assert.equal(second.closed, 1, 'the replacement still times out without a hello')
+  assert.equal(fake.statuses.filter(status => /hello timed out/i.test(status.error ?? '')).length, 2, 'both silent sockets hit the deadline')
+  // No hello ever arrived, so the backoff has grown past the first 250 ms step.
+  await fake.advance(500)
+  assert.equal(await flushUntil(() => fake.sockets.length === 3), true, 'the second timeout reconnects')
+  fake.sockets[2].receive(JSON.stringify({ type: 'hello' }))
+  await fake.settle()
+  assert.equal(fake.statuses.at(-1).state, 'ready')
+})
+
 test('Slack disarms the hello deadline once hello arrives, and stop cancels it', async (t) => {
   const fake = slackFixture(t)
   assert.equal(await flushUntil(() => fake.sockets.length === 1), true, 'the socket connected')
