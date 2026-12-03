@@ -26,22 +26,29 @@ export async function probeAntigravityQuota(path, { signal, timeoutMs = USAGE_TI
   const groups = []
   const groupsByLabel = new Map()
   for (const entry of entries) {
-    const window = textOrNull(entry?.window)
-    if (window === null) return { status: 'error', error: 'invalid-response' }
-    const disabled = entry.disabled === true
-    const fraction = entry.remaining_fraction
-    const remainingFraction = !disabled && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null
-    const label = textOrNull(entry.label) ?? textOrNull(entry.name)
-    const description = textOrNull(entry.description)
-    let group = label === null ? undefined : groupsByLabel.get(label)
+    const nested = entry?.buckets !== undefined
+    const buckets = nested ? entry.buckets : [entry]
+    if (!Array.isArray(buckets)) return { status: 'error', error: 'invalid-response' }
+
+    const label = textOrNull(entry?.label) ?? textOrNull(entry?.name)
+    const description = textOrNull(entry?.description)
+    // Only the flat format uses a shared label to identify windows of the same group.
+    let group = nested ? undefined : groupsByLabel.get(label)
     if (group === undefined) {
       group = { label, description, windows: [] }
       groups.push(group)
-      if (label !== null) groupsByLabel.set(label, group)
+      if (!nested && label !== null) groupsByLabel.set(label, group)
     } else {
       group.description ??= description
     }
-    group.windows.push({ window, remainingFraction, resetAt: resetTime(entry.reset_time), disabled })
+    for (const bucket of buckets) {
+      const window = textOrNull(bucket?.window)
+      if (window === null) return { status: 'error', error: 'invalid-response' }
+      const disabled = bucket.disabled === true
+      const fraction = bucket.remaining_fraction
+      const remainingFraction = !disabled && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? fraction : null
+      group.windows.push({ window, remainingFraction, resetAt: resetTime(bucket.reset_time), disabled })
+    }
   }
   return { status: 'ok', groups }
 }

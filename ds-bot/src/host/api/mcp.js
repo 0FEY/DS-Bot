@@ -1,10 +1,30 @@
 // Standard MCP Streamable HTTP endpoint (/mcp) sharing the exact same Bearer auth,
 // scopes, target whitelist, privacy filters, and Run coordinator as /v1/*.
 import { readFileSync } from 'node:fs'
-import { assertPrincipalCurrent, createRequestAbortSignal, httpError, readJsonBody, sanitizeErrorMessage, sanitizeRunError, sendJson } from './routes.js'
+import { assertPrincipalCurrent, createRequestAbortSignal, httpError, IMAGE_MIMES, JSON_BODY_LIMIT, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sanitizeErrorMessage, sanitizeRunError, sendJson } from './routes.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 const MCP_PROTOCOL_VERSION = '2025-03-26'
+const MCP_MAX_IMAGE_BYTES = 16 * 1024 * 1024 // 16 MiB
+const MCP_MAX_TEXT_BYTES = 256 * 1024 // 256 KiB
+
+const ATTACHMENT_ITEMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    uploadId: { type: 'string', description: 'uploadId returned by POST /v1/uploads' },
+    name: { type: 'string', description: 'Optional filename when passing inline base64 data' },
+    data: { type: 'string', description: 'Base64 string or data:<mime>;base64,... URL (PNG/JPEG/WebP/GIF images or files)' },
+  },
+  additionalProperties: false,
+}
+
+function isTextMime(mime) {
+  const base = String(mime ?? '').split(';')[0].trim().toLowerCase()
+  return base.startsWith('text/')
+    || base === 'application/json'
+    || base === 'application/xml'
+    || base === 'application/javascript'
+}
 
 const TOOL_SPECS = [
   {
@@ -22,34 +42,44 @@ const TOOL_SPECS = [
   {
     name: 'dsbot_send_to_bot',
     scope: 'message',
-    description: 'Send a message to an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
+    description: 'Send a message (with optional image or file attachments) to an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
     inputSchema: {
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Bot ID or exact name' },
-        text: { type: 'string', description: 'Message instructions' },
+        text: { type: 'string', description: 'Message instructions (optional when attachments are provided)' },
+        attachments: {
+          type: 'array',
+          description: 'Optional image or file attachments via uploadId (from POST /v1/uploads) or inline base64 data (32 MiB total limit)',
+          items: ATTACHMENT_ITEMS_SCHEMA,
+        },
         mode: { type: 'string', enum: ['chat'], description: 'chat (default)' },
         waitSeconds: { type: 'number', description: 'Seconds to wait before returning (default 0, max 300)' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key to prevent duplicate execution on retries' },
       },
-      required: ['bot', 'text'],
+      required: ['bot'],
       additionalProperties: false,
     },
   },
   {
     name: 'dsbot_send_to_group',
     scope: 'message',
-    description: 'Post a message to an authorized group chat and track the group collaboration batch as a Run.',
+    description: 'Post a message (with optional image or file attachments) to an authorized group chat and track the group collaboration batch as a Run.',
     inputSchema: {
       type: 'object',
       properties: {
         group: { type: 'string', description: 'Group ID or exact name' },
-        text: { type: 'string', description: 'Message to post' },
+        text: { type: 'string', description: 'Message to post (optional when attachments are provided)' },
+        attachments: {
+          type: 'array',
+          description: 'Optional image or file attachments via uploadId (from POST /v1/uploads) or inline base64 data (32 MiB total limit)',
+          items: ATTACHMENT_ITEMS_SCHEMA,
+        },
         mentions: { type: 'array', items: { type: 'string' }, description: 'Optional member IDs or names to @mention' },
         waitSeconds: { type: 'number', description: 'Seconds to wait for the group batch to settle (default 0, max 300)' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key' },
       },
-      required: ['group', 'text'],
+      required: ['group'],
       additionalProperties: false,
     },
   },
@@ -109,6 +139,19 @@ const TOOL_SPECS = [
         limit: { type: 'number', description: 'Maximum items to return (default 40, max 200)' },
       },
       required: ['kind', 'id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsbot_read_file',
+    scope: 'read',
+    description: 'Read an image or file referenced by a fileRef from run deliverables or conversation history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileRef: { type: 'string', description: 'File reference (file_...) returned by dsbot_get_run or dsbot_read_history' },
+      },
+      required: ['fileRef'],
       additionalProperties: false,
     },
   },
@@ -356,6 +399,7 @@ export function createMcpHandler({ auth, service }) {
       case 'dsbot_send_to_bot': {
         const { run } = await service.sendToBot(principal, args.bot, {
           text: args.text,
+          attachments: args.attachments,
           mode: args.mode,
           title: args.title,
           wait: args.waitSeconds ?? 0,
@@ -369,6 +413,7 @@ export function createMcpHandler({ auth, service }) {
       case 'dsbot_send_to_group': {
         const { run } = await service.sendToGroup(principal, args.group, {
           text: args.text,
+          attachments: args.attachments,
           mentions: args.mentions,
           wait: args.waitSeconds ?? 0,
         }, { idempotencyKey: args.idempotencyKey, signal })
@@ -410,6 +455,38 @@ export function createMcpHandler({ auth, service }) {
         audit.targetKind = 'bot'
         audit.targetId = hist.botId
         return toolOk(hist)
+      }
+      case 'dsbot_read_file': {
+        if (typeof args.fileRef !== 'string' || args.fileRef.trim() === '') {
+          throw httpError(400, 'api/invalid', 'fileRef is required')
+        }
+        const fileRef = args.fileRef.trim()
+        const { bytes, mime, sniffedImageMime, name } = await service.readFile(principal, fileRef)
+        const declaredBase = String(mime ?? '').split(';')[0].trim().toLowerCase()
+        const effectiveMime = sniffedImageMime ?? (IMAGE_MIMES.has(declaredBase) ? 'application/octet-stream' : mime)
+        const meta = { fileRef, name, mime: effectiveMime, size: bytes.length }
+        if (sniffedImageMime !== null && bytes.length <= MCP_MAX_IMAGE_BYTES) {
+          return {
+            content: [
+              { type: 'image', data: bytes.toString('base64'), mimeType: sniffedImageMime },
+              { type: 'text', text: JSON.stringify(meta, null, 2) },
+            ],
+            structuredContent: meta,
+          }
+        }
+        if (isTextMime(effectiveMime) && bytes.length <= MCP_MAX_TEXT_BYTES) {
+          const text = bytes.toString('utf8')
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: { ...meta, text },
+          }
+        }
+        const downloadPath = `/v1/files/${encodeURIComponent(fileRef)}`
+        return toolOk({
+          ...meta,
+          downloadPath,
+          note: 'File is binary or too large to inline in MCP; download it via GET /v1/files/{fileRef}.',
+        })
       }
       case 'dsbot_read_memory': {
         const mem = await service.readMemory(principal, { kind: args.kind, targetId: args.id, q: args.q })
@@ -503,7 +580,10 @@ export function createMcpHandler({ auth, service }) {
     if (req.method !== 'POST') {
       throw httpError(405, 'api/method-not-allowed', 'Use POST for MCP Streamable HTTP')
     }
-    const raw = await readJsonBody(req)
+    const maxBody = principal.hasScope('message') ? MULTIMODAL_JSON_BODY_LIMIT : JSON_BODY_LIMIT
+    const raw = await readJsonBody(req, maxBody)
+    await auth?.reloadTokensAsync?.()
+    assertPrincipalCurrent(principal)
     const abort = createRequestAbortSignal(req, res)
     let response
     try {

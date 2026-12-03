@@ -1,5 +1,6 @@
 // The first-run import: a copy of the Bot team in the user's own DSH home. It only reads there.
 import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { homedir, hostname } from 'node:os'
 import { join, relative, resolve, win32 } from 'node:path'
 import { parseSessionFormatLogFilename } from '@deepseek-ai/dsh-session-format'
@@ -180,18 +181,100 @@ export function psLstart(output) {
   return start
 }
 
+const SYNCHRONIZE = 0x00100000
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+const WIN32_ERROR_ACCESS_DENIED = 5
+const WIN32_ERROR_INVALID_PARAMETER = 87
+const WAIT_OBJECT_0 = 0
+const WAIT_TIMEOUT = 0x00000102
+const STILL_ACTIVE = 259
+export const WIN_NATIVE_UNAVAILABLE = Symbol('win-native-unavailable')
+
+const fileTimeToBigInt = pair => (BigInt(pair[1] >>> 0) << 32n) | BigInt(pair[0] >>> 0)
+
+// Direct Win32 kernel32.dll probe via koffi: reads the same 100ns UTC FILETIME
+// creation timestamp as `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` in
+// sub-millisecond time without cold-starting PowerShell's CLR (#2857).
+// Liveness is checked via WaitForSingleObject(handle, 0) (or GetExitCodeProcess when
+// SYNCHRONIZE is denied) — never via GetProcessTimes' lpExitTime, which Microsoft's
+// Win32 contract leaves undefined for live processes.
+export function createWinProcessTimeProbe(koffi) {
+  const kernel32 = koffi.load('kernel32.dll')
+  const openProcess = kernel32.func('void * __stdcall OpenProcess(uint32 dwDesiredAccess, int32 bInheritHandle, uint32 dwProcessId)')
+  const waitForSingleObject = kernel32.func('uint32 __stdcall WaitForSingleObject(void * hHandle, uint32 dwMilliseconds)')
+  const getExitCodeProcess = kernel32.func('int32 __stdcall GetExitCodeProcess(void * hProcess, _Out_ uint32 * lpExitCode)')
+  const getProcessTimes = kernel32.func('int32 __stdcall GetProcessTimes(void * hProcess, _Out_ uint32 * lpCreationTime, _Out_ uint32 * lpExitTime, _Out_ uint32 * lpKernelTime, _Out_ uint32 * lpUserTime)')
+  const closeHandle = kernel32.func('int32 __stdcall CloseHandle(void * hObject)')
+  const getLastError = kernel32.func('uint32 __stdcall GetLastError()')
+  return (pid) => {
+    let canWait = true
+    let handle = openProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if (!handle) {
+      const err = getLastError()
+      if (err === WIN32_ERROR_INVALID_PARAMETER) return null
+      if (err !== WIN32_ERROR_ACCESS_DENIED) return undefined
+      canWait = false
+      handle = openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+      if (!handle) {
+        const retryErr = getLastError()
+        if (retryErr === WIN32_ERROR_INVALID_PARAMETER || retryErr === WIN32_ERROR_ACCESS_DENIED) return null
+        return undefined
+      }
+    }
+    try {
+      if (canWait) {
+        const wait = waitForSingleObject(handle, 0)
+        if (wait === WAIT_OBJECT_0) return null
+        if (wait !== WAIT_TIMEOUT) return undefined
+      } else {
+        const exitCode = new Uint32Array(1)
+        if (!getExitCodeProcess(handle, exitCode)) {
+          return getLastError() === WIN32_ERROR_ACCESS_DENIED ? null : undefined
+        }
+        if (exitCode[0] !== STILL_ACTIVE) return null
+      }
+      const creation = new Uint32Array(2)
+      const exit = new Uint32Array(2)
+      const kernel = new Uint32Array(2)
+      const user = new Uint32Array(2)
+      if (!getProcessTimes(handle, creation, exit, kernel, user)) {
+        return getLastError() === WIN32_ERROR_ACCESS_DENIED ? null : undefined
+      }
+      const created = fileTimeToBigInt(creation)
+      return created > 0n ? created.toString() : undefined
+    } finally {
+      closeHandle(handle)
+    }
+  }
+}
+
+let winNativeProbe
+function nativeWinFileTime(pid) {
+  if (process.platform !== 'win32') return WIN_NATIVE_UNAVAILABLE
+  if (winNativeProbe === undefined) {
+    try {
+      winNativeProbe = createWinProcessTimeProbe(createRequire(import.meta.url)('koffi'))
+    } catch {
+      winNativeProbe = null
+    }
+  }
+  if (winNativeProbe === null) return WIN_NATIVE_UNAVAILABLE
+  try {
+    return winNativeProbe(pid)
+  } catch {
+    return WIN_NATIVE_UNAVAILABLE
+  }
+}
+
 // `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` is the kernel start time in 100ns ticks
-// since 1601 UTC: timezone- and locale-free, stable for the life of one process. HasExited,
+// since 1601 UTC: timezone- and locale-free, stable for the life of one process. Used only as
+// a fallback when the native Win32 probe (koffi/kernel32) is unavailable. HasExited,
 // ObjectNotFound and Win32 Access Denied (code 5) return null so exited handles and pid reuse
 // by a higher-privilege service never deadlock import, while a timeout (ETIMEDOUT, a killed
 // probe) or any other failure stays undefined: the identity cannot be known, which never
 // means the process exited. Only a missing shell (ENOENT) earns the one fallback from the
-// absolute powershell.exe under SystemRoot to the bare one. -NoLogo and -NoProfile shave the
-// banner and the profile scripts off the start, but the first PowerShell still cold-starts
-// the CLR — seconds under boot load or on a loaded CI runner, far past a heartbeat-sized
-// timeout — and this probe only ever runs for the import check, never on a hot path, so it
-// carries the real cold-start budget. Same as in ds-bot's src/host/home-lock.js.
-const POWERSHELL_PROBE_MS = 10_000
+// absolute powershell.exe under SystemRoot to the bare one. Same as in ds-bot's src/host/home-lock.js.
+const POWERSHELL_PROBE_MS = 20_000
 function powershellFileTime(pid, execFile = execFileSync) {
   const command = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p.HasExited) { 'EXITED' } else { $p.StartTime.ToFileTimeUtc() } } catch { $e = $_.Exception; while ($null -ne $e -and $null -ne $e.InnerException) { $e = $e.InnerException }; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'EXITED' } elseif (($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) -or $e -is [System.UnauthorizedAccessException]) { 'DENIED' } else { throw } }`
   const options = { encoding: 'utf8', timeout: POWERSHELL_PROBE_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
@@ -212,16 +295,17 @@ function powershellFileTime(pid, execFile = execFileSync) {
 }
 
 // The pid must be a positive integer: it ends up in a file path and a shell command line.
-// The `execFile` seam exists for tests; callers pass nothing and get node's execFileSync.
+// The `execFile` and `winNative` seams exist for tests; callers pass nothing and get the
+// native kernel32 probe on Windows (falling back to PowerShell if unavailable).
 // Same as in ds-bot's src/host/home-lock.js.
-export function processStartDefault(platform, pid, { execFile = execFileSync } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+export function processStartDefault(platform, pid, { execFile, winNative } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)
     }
     if (platform === 'darwin') {
-      const output = execFile('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
+      const output = (execFile ?? execFileSync)('ps', ['-o', 'state=,lstart=', '-p', String(pid)], {
         // ps itself starts in milliseconds, but on a runner crawling under load even that
         // can stall past a heartbeat-sized timeout — and this fork never runs hot.
         encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
@@ -233,7 +317,11 @@ export function processStartDefault(platform, pid, { execFile = execFileSync } =
       return psLstart(output)
     }
     if (platform === 'win32') {
-      const start = powershellFileTime(pid, execFile)
+      if (winNative !== undefined || execFile === undefined) {
+        const native = (winNative ?? nativeWinFileTime)(pid)
+        if (native !== WIN_NATIVE_UNAVAILABLE) return typeof native === 'string' ? `win:${native}` : native
+      }
+      const start = powershellFileTime(pid, execFile ?? execFileSync)
       return typeof start === 'string' ? `win:${start}` : start
     }
   } catch {}

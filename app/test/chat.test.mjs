@@ -13,11 +13,11 @@ const assistantStream = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/
 const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))
 const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 const stubs = {
-  'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
+  'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const AgentActivityRow = ({ items, live }) => ({ type: "agent-activity", props: { items, live, children: items ?? [] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
   'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetDock = () => null\nexport const AnsweredReply = () => null\nexport const ViewCard = () => null\n',
   'model-menu.js': 'export const ModelChoiceDock = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
-  'primitives.js': 'export const FishLogo = ({ size, className }) => ({ type: "fish-logo", props: { size, className, children: [] } })\nexport const MarkdownText = ({ text }) => ({ type: "markdown", props: { text, children: [text] } })\nexport const writeClipboard = async () => true\nexport const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ""))?.[1] ?? ""\nexport const fileSizeText = bytes => (Number.isFinite(bytes) ? `${bytes} B` : "")\n',
+  'primitives.js': 'export const FishLogo = ({ size, className }) => ({ type: "fish-logo", props: { size, className, children: [] } })\nexport const MarkdownText = ({ text }) => ({ type: "markdown", props: { text, children: [text] } })\nexport const JsonBlock = ({ value }) => ({ type: "json-block", props: { value, children: [] } })\nexport const writeClipboard = async () => true\nexport const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ""))?.[1] ?? ""\nexport const fileSizeText = bytes => (Number.isFinite(bytes) ? `${bytes} B` : "")\n',
 }
 const { outputFiles } = await build({
   entryPoints: [fileURLToPath(new URL('../ui/src/chat.js', import.meta.url))],
@@ -402,6 +402,7 @@ test('group chat adapts room-chat bot/event items to post/relay and preserves ea
   let latestItems = [
     { id: '3', kind: 'bot', botId: 'b1', name: 'Alpha', color: 'blue', text: 'First', time: 300 },
     { id: '4', kind: 'event', event: 'done', botId: 'b1', name: 'Alpha', color: 'blue', time: 400 },
+    { id: '5', kind: 'event', event: 'failed', botId: 'b2', name: 'Beta', color: 'green', code: 'INVALID_REQUEST', status: 400, requestId: 'req-400', text: '400 {"error":{"message":"Unknown parameter"}}', time: 500 },
   ]
   const earlierItems = [
     { id: '1', kind: 'user', text: 'Older prompt', time: 100 },
@@ -415,29 +416,32 @@ test('group chat adapts room-chat bot/event items to post/relay and preserves ea
   try {
     await tick()
     let { tree, main } = room.rowsOf()
-    assert.deepEqual(plain(main.map(i => [i.id, i.kind])), [['3', 'post'], ['4', 'relay']])
+    assert.deepEqual(plain(main.map(i => [i.id, i.kind])), [['3', 'post'], ['4', 'relay'], ['5', 'relay']])
     assert.equal(main[0].botId, 'b1')
     assert.equal(main[1].reply.kind, 'done')
+    assert.equal(main[2].reply.kind, 'failed')
+    assert.equal(main[2].reply.status, 400)
+    assert.equal(main[2].reply.requestId, 'req-400')
 
-    // User loads earlier page: items become [1, 2, 3, 4] and cursor becomes null.
+    // User loads earlier page: items become [1, 2, 3, 4, 5] and cursor becomes null.
     const loadEarlierBtn = all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft')[0]
     assert.ok(loadEarlierBtn, 'Load earlier button should show while cursor is present')
     loadEarlierBtn.props.onClick()
     await tick()
     ;({ tree, main } = room.rowsOf())
-    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4'])
+    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5'])
     assert.equal(all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft').length, 0, 'cursor is null after loading all history')
 
     // A room SSE event arrives with a new reply on the newest page -> earlier items [1, 2]
     // and cursor (null) MUST be preserved, not overwritten.
     latestItems = [
       ...latestItems,
-      { id: '5', kind: 'bot', botId: 'b2', name: 'Beta', color: 'green', text: 'New reply', time: 500 },
+      { id: '6', kind: 'bot', botId: 'b2', name: 'Beta', color: 'green', text: 'New reply', time: 600 },
     ]
     room.emit('room', { roomId: 'r1' })
     await tick()
     ;({ tree, main } = room.rowsOf())
-    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5'])
+    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5', '6'])
     assert.equal(all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft').length, 0, 'SSE refresh must not rewind cursor')
   } finally {
     room.unmount()
@@ -664,8 +668,12 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-thumb').length, 1)
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-chip').length, 1)
 
-    // Attachment-only send is enabled even with empty text; failure restores both attachments cleanly!
+    // Attachment-only send is gated while uploading, then enabled once staged; failure restores both attachments cleanly!
     failSendOnce = true
+    assert.equal(sendButton(tree).props.disabled, true, 'send is gated while attachments are uploading')
+    await tick()
+    await tick()
+    tree = dm.render()
     assert.equal(sendButton(tree).props.disabled, false)
     sendButton(tree).props.onClick()
     await tick()
@@ -811,6 +819,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
       clipboardData: { items: [{ kind: 'file', getAsFile: () => imageFile }], getData: () => '' },
       preventDefault() {},
     })
+    await tick()
+    await tick()
     tree = inst.render()
     assert.equal(createdUrls.length, 1)
     sendButton(tree).props.onClick()
@@ -854,11 +864,15 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     // Send 1 file-only message and 1 image-only message (both with empty text '').
     let tree = room.rowsOf().tree
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [fileA], value: '' } })
+    await tick()
+    await tick()
     sendButton(room.rowsOf().tree).props.onClick()
     await tick()
     await tick()
     tree = room.rowsOf().tree
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [imgA], value: '' } })
+    await tick()
+    await tick()
     sendButton(room.rowsOf().tree).props.onClick()
     await tick()
     await tick()
@@ -905,6 +919,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     await tick()
     const fastImg = { name: 'fast-sse.png', type: 'image/png', size: 4, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }
     all(fast.render(), n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [fastImg], value: '' } })
+    await tick()
+    await tick()
     sendButton(fast.render()).props.onClick()
     await tick()
     // SSE echoes the image BEFORE fastResolve() and WITHOUT any intermediate fast.render()!

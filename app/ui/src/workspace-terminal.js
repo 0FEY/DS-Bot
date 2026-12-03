@@ -355,6 +355,7 @@ function TerminalPane({
       lineHeight: 1.4,
       fontFamily,
       scrollback: 5000,
+      minimumContrastRatio: 4.5,
       convertEol: !ptyRef.current,
       theme,
     })
@@ -641,6 +642,7 @@ export function WorkspaceTerminal({
   const [state, setState] = useState({ terms: [], activeId: null })
   const [opening, setOpening] = useState(false)
   const [error, setError] = useState('')
+  const [disconnected, setDisconnected] = useState(false)
   const [focusRequest, setFocusRequest] = useState({ nonce: 0, targetId: null })
   const [editingId, setEditingId] = useState(null)
   const [editingTitle, setEditingTitle] = useState('')
@@ -817,8 +819,15 @@ export function WorkspaceTerminal({
     return true
   }, [requestSync, writeOutput])
 
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+  const prevSessionRef = useRef(sessionId)
+
   const applySyncList = useCallback((list, { syncStartEpoch = openEpochRef.current } = {}) => {
-    const items = Array.isArray(list) ? list.filter(item => item && item.id && !closedIdsRef.current.has(item.id)) : []
+    const activeSid = sessionIdRef.current || null
+    const items = Array.isArray(list)
+      ? list.filter(item => item && item.id && !closedIdsRef.current.has(item.id) && (!activeSid || !item.sessionId || item.sessionId === activeSid))
+      : []
     const serverIds = new Set(items.map(item => item.id))
     const exitStates = new Map()
     for (const item of items) {
@@ -868,6 +877,7 @@ export function WorkspaceTerminal({
         const existing = byId.get(item.id)
         const next = {
           id: item.id,
+          sessionId: item.sessionId ?? existing?.sessionId ?? null,
           cwd: item.cwd,
           title: item.title,
           customTitle: item.customTitle === true || (item.customTitle === undefined && existing?.customTitle === true),
@@ -920,14 +930,17 @@ export function WorkspaceTerminal({
           syncAgainRef.current = false
           const syncStartEpoch = openEpochRef.current
           const positions = Object.fromEntries(positionsRef.current)
-          const list = await call('terminal-list', { positions })
+          const activeSid = sessionIdRef.current
+          const list = await call('terminal-list', { positions, ...(activeSid ? { sessionId: activeSid } : {}) })
           if (!mountedRef.current) return count
           count = Math.max(count, applySyncList(list, { syncStartEpoch }))
           ok = true
           syncFailedRef.current = false
+          setDisconnected(false)
         } while (syncAgainRef.current)
       } catch {
         syncFailedRef.current = true
+        if (mountedRef.current) setDisconnected(true)
         // The next feed hello tries again; terminal output itself never replaces what is held.
       } finally {
         syncRunningRef.current = false
@@ -982,6 +995,7 @@ export function WorkspaceTerminal({
       }
       const createdTerm = {
         id: created.id,
+        sessionId: created.sessionId ?? (sessionId || null),
         cwd: created.cwd,
         title: created.title,
         customTitle: created.customTitle === true,
@@ -1024,6 +1038,13 @@ export function WorkspaceTerminal({
     return () => { alive = false }
   }, [readOnly])
 
+  // Re-sync scoped terminals when switching between Bots/sessions.
+  useEffect(() => {
+    if (prevSessionRef.current === sessionId) return
+    prevSessionRef.current = sessionId
+    if (!readOnly) void syncRef.current?.()
+  }, [sessionId, readOnly])
+
   // Triggered explicitly when the user selects "Terminal" from a menu.
   useEffect(() => {
     if (!autoOpenNonce) {
@@ -1063,7 +1084,12 @@ export function WorkspaceTerminal({
     }
     return feed.on((event, data) => {
       if (event === 'hello') {
+        setDisconnected(false)
         if (data?.resumed !== true || syncFailedRef.current) void syncRef.current?.()
+        return
+      }
+      if (event === 'lost' || event === 'disconnect' || event === 'error' || event === 'reconnecting') {
+        setDisconnected(true)
         return
       }
       if (!data?.id || closedIdsRef.current.has(data.id)) return
@@ -1169,7 +1195,14 @@ export function WorkspaceTerminal({
     }
   }, [readOnly])
 
-  const active = terms.find(item => item.id === activeId) ?? terms[0] ?? null
+  const visibleTerms = terms.filter(item => !sessionId || !item.sessionId || item.sessionId === sessionId)
+  const active = visibleTerms.find(item => item.id === activeId) ?? visibleTerms[0] ?? null
+
+  const restartActive = () => {
+    if (!active || opening || readOnly) return
+    const matchedRoot = active.cwd && Array.isArray(roots) && roots.some(r => r.path === active.cwd) ? active.cwd : undefined
+    void openNew({ focus: true, ...(matchedRoot ? { root: matchedRoot } : {}) })
+  }
 
   const clearOutput = () => {
     if (!active) return
@@ -1191,7 +1224,7 @@ export function WorkspaceTerminal({
   return h('div', { ref: rootRef, className: 'dsb-term', 'data-session-id': sessionId || undefined },
     h('div', { className: 'dsb-term-bar' },
       h('div', { ref: tabsRef, className: 'dsb-term-tabs', role: 'tablist' },
-        terms.map((term, idx) => {
+        visibleTerms.map((term, idx) => {
           const isEditing = editingId === term.id
           const labelText = term.customTitle ? term.title : `${term.title} #${idx + 1}`
           return h('div', {
@@ -1284,10 +1317,15 @@ export function WorkspaceTerminal({
             onSelectRoot: (rootPath) => { void openNew({ focus: true, root: rootPath }) },
             onClose: () => setShellMenuOpen(false),
           })) : null)),
-    error ? h('div', { className: 'dsb-rp-error', role: 'alert' }, h('p', null, error)) : null,
+    error ? h('div', { className: 'dsb-rp-error', role: 'alert' },
+      h('p', null, error),
+      disconnected ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm dsb-term-reconnect-btn', onClick: () => { void syncTerminals() } }, t('Reconnect')) : null) : null,
+    !error && disconnected ? h('div', { className: 'dsb-pv-banner dsb-term-disconnect', role: 'status' },
+      h('span', null, t('Terminal connection interrupted')),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm dsb-term-reconnect-btn', onClick: () => { void syncTerminals() } }, t('Reconnect'))) : null,
     readOnly
       ? h('div', { className: 'dsb-rp-empty' }, t('Terminals are disabled in a read-only window'))
-      : terms.length === 0
+      : visibleTerms.length === 0
         ? h('div', { ref: stageRef, className: 'dsb-rp-empty' },
           h('p', null, t('No open terminals')),
           h('button', { type: 'button', className: 'bt-soft', disabled: opening, onClick: () => { void openNew({ focus: true }) } },
@@ -1295,8 +1333,15 @@ export function WorkspaceTerminal({
         : h('div', { ref: stageRef, className: 'dsb-term-stage' },
           active ? h('div', { className: 'dsb-term-cwd-bar' },
             h('span', { className: 'dsb-term-cwd', title: active.cwd }, shortCwd(active.cwd, active.title)),
-            active.exited ? h('span', { className: 'dsb-term-exited-note' }, t('Process exited ({code})', { code: active.exitCode ?? 0 })) : null) : null,
-          terms.map(term => h(TerminalPane, {
+            active.exited ? h('div', { className: 'dsb-term-exited-bar' },
+              h('span', { className: 'dsb-term-exited-note' }, t('Process exited ({code})', { code: active.exitCode ?? 0 })),
+              h('button', {
+                type: 'button',
+                className: 'bt-soft bt-soft-sm dsb-term-restart-btn',
+                disabled: opening || readOnly,
+                onClick: restartActive,
+              }, t('New terminal'))) : null) : null,
+          visibleTerms.map(term => h(TerminalPane, {
             key: term.id,
             term,
             active: term.id === active?.id,
