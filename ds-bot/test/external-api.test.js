@@ -1637,10 +1637,9 @@ async function queuedGroupRun(t) {
   const replies = new Map()
   const h = createHarness(undefined, {
     onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
-      // The real orchestrator consumes every pending room post when it relays
-      // (`group_relay` drains `rt.roomInbox`); model that dequeue here so the
-      // Run coordinator sees the same quiet-room window as production.
-      rt.roomInbox.delete(rt.roomOf(sessionId)?.id)
+      // No artificial `rt.roomInbox` dequeue here: these turns never execute
+      // `group_relay`, so production leaves their user post orphaned in the room
+      // inbox. The Run settlement logic must not hinge on that leftover either way.
       replies.set(text, (reply) => {
         const room = rt.roomOf(sessionId)
         room.log.push({ seq: ++room.seq, botId: 'b1', who: 'Chief', text: reply, time: Date.now() })
@@ -1893,6 +1892,183 @@ test('a group run settles with empty output when the debounced room ping is foll
   const settled = await getRun(first.runId)
   assert.equal(settled.status, 'completed')
   assert.equal(settled.output.text, '')
+})
+
+test('a group run settles and does not wedge follow-up runs when the orchestrator turn ends without group_relay', { timeout: 10_000 }, async (t) => {
+  // Regression for the orphaned room inbox: the user message of a turn that ends
+  // WITHOUT executing `group_relay` (error, abort, or an unavailable relay tool)
+  // stays in `rt.roomInbox` forever — nothing in production ever drains it. Holding
+  // the Run open on that leftover never completed it, and because an unfinished
+  // dispatched Run blocks later launches, every subsequent API Run for the group
+  // wedged in `queued` behind it.
+  let roundOpen = false
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      if (text === 'Silent request') {
+        // The orchestrator turn ends here without ever calling `group_relay`.
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        return
+      }
+      // The happy path: `group_relay` drains `rt.roomInbox` while the orchestrator
+      // turn is still live, and `startRound` registers room progress synchronously
+      // in that same turn.
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      rt.roomInbox.delete(room.id)
+      rt.roomActive = roomId => roomId === 'r1' && roundOpen
+      roundOpen = true
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      // A member speaks and its turn ends while the round is still open.
+      emitSessionEvent('g_b1', { type: 'turn/start', seq: nextSeq(), time: Date.now(), data: { turn: 1 } })
+      rt.logRoom(room, { who: 'Chief', botId: 'b1', text: 'Real reply' })
+      emitSessionEvent('g_b1', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // The silent turn really did leave its user post in the room inbox — the
+  // regression is exercised, not masked.
+  assert.ok((h.rt.roomInbox.get('r1')?.length ?? 0) === 0, 'room inbox starts empty')
+  const first = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Silent request', wait: 5 }),
+  }).then(res => res.json())
+  assert.equal(first.status, 'completed', JSON.stringify(first))
+  assert.equal(first.output.text, '')
+  const orphaned = h.rt.roomInbox.get('r1') ?? []
+  assert.equal(orphaned.length, 1)
+  assert.equal(orphaned[0].text, 'Silent request')
+
+  // A subsequent API Run for the same group launches and completes instead of
+  // wedging in `queued` behind the first one.
+  const secondRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Real request', wait: 0 }),
+  })
+  assert.equal(secondRes.status, 202)
+  const second = await secondRes.json()
+  assert.equal(second.status, 'running', JSON.stringify(second))
+  assert.ok((h.rt.roomInbox.get('r1')?.length ?? 0) === 0, 'the relay drained both posts')
+  // The round closes: `finalizing` clears and the `live` frame fires.
+  roundOpen = false
+  h.rt.publishFeed('live', {})
+  await delay(50)
+  const settled = await fetch(`${view.baseUrl}/v1/runs/${second.runId}`, { headers }).then(res => res.json())
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  assert.equal(settled.output.text, 'Chief: Real reply')
+})
+
+test('a group run settles on the live feed signal when a silent round finishes after the room debounce', { timeout: 10_000 }, async (t) => {
+  // A silent round (a `[PASS]`, or one whose speakers never log a line) writes no
+  // new room lines and fires no member session events. The last settle checks ran
+  // while the round was still active, and the debounced `room` ping fired 150ms
+  // after `user/message` — long before the round finished. The only signal landing
+  // after the room goes quiet is the `live` frame `groups.js` publishes when it
+  // clears `finalizing`, so the Run must settle there.
+  let roundOpen = false
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      rt.roomInbox.delete(room.id)
+      rt.roomActive = roomId => roomId === 'r1' && roundOpen
+      roundOpen = true
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      // Nobody ever speaks: the round runs and closes without a single room line.
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const sendRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Quiet round', wait: 0 }),
+  })
+  assert.equal(sendRes.status, 202)
+  const run = await sendRes.json()
+  assert.equal(run.status, 'running')
+  const getRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+
+  // Well past the mobile.js `room` debounce window with the round still open: the
+  // debounce ping came and went mid-round and settled nothing.
+  await delay(220)
+  assert.equal((await getRun()).status, 'running')
+
+  // The round closes (a silent `[PASS]`); `finalizing` clears and the `live` frame
+  // fires — the Run settles promptly without any room line or member event.
+  roundOpen = false
+  h.rt.publishFeed('live', {})
+  await delay(50)
+  const settled = await getRun()
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  assert.equal(settled.output.text, '')
+})
+
+test('a group run does not settle while the rotated-out room part still has a live turn', { timeout: 10_000 }, async (t) => {
+  // The room rotated parts mid-run: `rt.sessionOfRoom` now names the fresh part
+  // whose turn has not started, while the Run's dispatch session (the prior part)
+  // is still closing its orchestrator turn. Settling in that window completes the
+  // Run before the relay that closing turn still executes.
+  let liveResolve
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      // `group_relay` executes mid-turn and drains `rt.roomInbox` while the turn is
+      // still live. Its (silent) round has already closed, so nothing but the live
+      // turn itself proves work is still ahead while the orchestrator finishes it.
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      rt.roomInbox.delete(room.id)
+      liveResolve = () => {
+        // The prior part's orchestrator turn finally ends.
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      }
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const sendRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Rotate mid-run', wait: 0 }),
+  })
+  assert.equal(sendRes.status, 202)
+  const run = await sendRes.json()
+  const getRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+
+  // Rotate the room into its next part while the prior part's turn is still live.
+  h.rt.roomOf('r1').sessionId = 'r1-part2'
+  assert.equal(h.rt.sessionOfRoom(h.rt.roomOf('r1')), 'r1-part2')
+  assert.equal(run.sessionId, 'r1')
+
+  // A settle check lands in the rotation window: the fresh part has no turn, but
+  // the dispatch session's turn is still live, so the Run stays open.
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await delay(50)
+  assert.equal((await getRun()).status, 'running')
+
+  // The inbox is already drained (the relay consumed it mid-turn), the silent
+  // round is long closed, and the fresh part has no turn: only the dispatch
+  // session's live turn still holds the Run open.
+  assert.ok((h.rt.roomInbox.get('r1')?.length ?? 0) === 0, 'the relay drained the inbox mid-turn')
+
+  // The prior part's orchestrator turn ends: the Run may settle now.
+  liveResolve()
+  await delay(50)
+  const settled = await getRun()
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
 })
 
 test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {
