@@ -98,6 +98,10 @@ function createHarness() {
           const room = rt.roomOf('r1')
           const callId = `c_${++seq}`
           emitEvent(sessionId, { type: 'tool/call', seq: ++seq, time: Date.now(), data: { name: 'group_relay', callId } })
+          // The real `group_relay` execution drains `rt.roomInbox` and the
+          // orchestrator turn ends once the relay is yielded to the round.
+          rt.roomInbox.delete(room.id)
+          emitEvent(sessionId, { type: 'turn/end', seq: ++seq, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
           room.seq = (room.seq ?? 0) + 1
           room.log.push({ seq: room.seq, botId: 'b1', who: 'Chief', text: `Group got ${imageCount} img: ${text}`, time: Date.now() })
           emitEvent(sessionId, { type: 'tool/result', seq: ++seq, time: Date.now(), data: { message: { toolCallId: callId, content: [{ type: 'text', text: '{}' }] } } })

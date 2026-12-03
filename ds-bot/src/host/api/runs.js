@@ -979,6 +979,17 @@ export function createRunCoordinator(rt, auth) {
 
   function isRoomSettled(roomId, priorSecretIds) {
     if (rt.roomActive?.(roomId) === true) return false
+    // The room orchestrator session itself is not a `groupOwners` member, so neither
+    // `rt.roomWorkView` nor `rt.workingInRoom` covers it: while its turn is live (up to
+    // and beyond `group_relay`'s `tool/call`), the round pipeline may not have started
+    // yet, and unconsumed posts waiting in `rt.roomInbox` guarantee more room activity.
+    // Treating either window as settled completed API Runs with empty output before any
+    // reply existed — the same premature-settle shape as the debounced room feed ping.
+    const roomObject = rt.roomOf(roomId)
+    const orchestratorSid = rt.sessionOfRoom?.(roomObject)
+    if (orchestratorSid !== undefined && rt.live?.get(orchestratorSid)?.turn !== undefined) return false
+    if ((rt.roomInbox?.get(roomId)?.length ?? 0) > 0) return false
+    if (roomObject !== undefined && (rt.workingInRoom?.(roomObject)?.length ?? 0) > 0) return false
     const working = rt.roomWorkView?.()[roomId] ?? []
     if (working.length > 0) return false
     if (rt.hasRoomTasks?.(roomId) === true) return false
