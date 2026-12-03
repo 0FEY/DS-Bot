@@ -83,7 +83,7 @@ function hostSchedule() {
       return { id }
     },
     async catalog() {
-      return [...tasks.values()].map(task => ({ ...task.record, target: task.target, status: task.status, ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }) }))
+      return [...tasks.values()].map(task => ({ ...task.record, target: task.target, status: task.status, involvedSessionIds: task.involvedSessionIds ?? [task.target.sessionId], ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }) }))
     },
     async edit(request) {
       edits.push(request)
@@ -107,7 +107,10 @@ function hostSchedule() {
         // updateScheduleRecord recomputes a recurrence from now on every resume.
         if (!once) task.record = { ...task.record, scheduledAt: new Date(Date.now() + 3600_000).toISOString() }
       }
-      if (target !== undefined) task.target = target
+      if (target !== undefined) {
+        task.involvedSessionIds = [...new Set([...(task.involvedSessionIds ?? [task.target.sessionId]), target.sessionId])]
+        task.target = target
+      }
       if (timing?.kind === 'at') task.record = { ...task.record, kind: 'at', scheduledAt: timing.at }
       if (title !== undefined) task.record.title = title
       if (prompt !== undefined) task.record.prompt = prompt
@@ -159,6 +162,27 @@ test('schedule-edit updates a team task atomically, refuses stale edits, and ret
   assert.equal(resumed.ok, true, JSON.stringify(resumed.error))
   assert.equal(resumed.value.tasks[0].status, 'active')
   assert.equal(resumed.value.tasks[0].scheduledAt, at)
+})
+
+test('schedule-edit does not share private titles with historical destinations', async (t) => {
+  const schedule = hostSchedule()
+  const team = { ...TEAM, bots: { ...TEAM.bots, p1: { ...TEAM.bots.m1, id: 'p1', sessionId: 'p1', name: 'Private', private: true } } }
+  const { ctx, home, call } = setup({ schedule }, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const created = await call('schedule-create', { target: 'm1', title: 'Public report', prompt: 'Summarize', when: { kind: 'every', minutes: 5 } })
+  assert.equal(created.ok, true, JSON.stringify(created.error))
+  const [task] = created.value.tasks
+  const edit = extra => ({ id: task.id, sessionId: task.sessionId, expectedUpdatedAt: task.updatedAt, ...extra })
+  const move = await call('schedule-edit', edit({ target: 'p1' }))
+  assert.match(move.error?.message ?? '', /private Bot/)
+  assert.deepEqual(schedule.edits, [])
+
+  await schedule.edit({ id: task.id, action: 'update', patch: { target: { kind: 'session', sessionId: 'p1' } } })
+  const [moved] = await schedule.catalog()
+  assert.deepEqual(moved.involvedSessionIds, [task.sessionId, 'p1'])
+  const renamed = await call('schedule-edit', edit({ sessionId: 'p1', expectedUpdatedAt: moved.updatedAt, title: 'Private report' }))
+  assert.match(renamed.error?.message ?? '', /private Bot/)
+  assert.equal(schedule.edits.length, 1, 'DSH must not receive an edit that would notify the prior public destination')
 })
 
 test('schedule-edit cannot move a group schedule whose details are masked', async (t) => {

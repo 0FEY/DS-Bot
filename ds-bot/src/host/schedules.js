@@ -530,6 +530,7 @@ export function install(rt) {
       if (body.expectedUpdatedAt !== version) throw conflict()
       await rt.loadSecrets()
       const sessionId = sessionOf(entry)
+      const owner = ownerOf(sessionId)
       if (protectedSchedule(entry, rt.groupVaultMask(sessionId))) throw refused('This task contains protected details and cannot be edited here.')
       const patch = {}
       if (body.title !== undefined) {
@@ -548,18 +549,27 @@ export function install(rt) {
         if (entry.status !== (body.active ? 'active' : 'paused')) patch.active = body.active
       }
       if (body.when !== undefined) patch.timing = editTiming(body.when)
+      let destination = owner
       if (body.target !== undefined) {
         const bot = rt.botOf(body.target)
         const room = rt.roomOf(body.target)
         if (bot === undefined && room === undefined) throw invalid('No such Bot or group chat')
+        destination = bot ? { botId: bot.id } : { roomId: room.id }
         patch.target = { kind: 'session', sessionId: bot ? rt.chatOf(bot.id) : rt.sessionOfRoom(room) }
       } else if (patch.timing !== undefined || patch.active === true) {
-        const current = currentSessionOf(ownerOf(sessionId), sessionId)
+        const current = currentSessionOf(owner, sessionId)
         if (current !== undefined && current !== sessionId) patch.target = { kind: 'session', sessionId: current }
       }
       if (entry.status === 'active' && patch.active === false && patch.timing === undefined && (entry.kind === 'at' || entry.kind === 'after')
         && Date.parse(entry.scheduledAt) <= Date.now()) throw invalid('This task is due now and can’t be paused.')
       if (Object.keys(patch).length === 0) return schedulesView()
+      // DSH includes the task title in notices to every past destination.
+      const sourcePrivate = rt.botOf(owner?.botId)?.private === true
+      const destinationPrivate = rt.botOf(destination?.botId)?.private === true
+      if (((sourcePrivate || destinationPrivate) && !sameOwner(owner, destination))
+        || (destinationPrivate && entry.involvedSessionIds?.some(id => !sameOwner(ownerOf(id), destination)))) {
+        throw refused('This task cannot be edited across private Bot chats. Create a separate task in the destination chat.')
+      }
       const result = await service.edit({ id: body.id, action: 'update', patch, expectedUpdatedAt: version })
       if (result?.code === 'schedule_conflict') throw conflict()
       if (result?.code === 'schedule_not_found') throw invalid('No such task')
