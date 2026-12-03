@@ -35606,6 +35606,7 @@ function useGlide(key, { axis = "x", selector = CHOSEN, lead = SPRING_LEAD, trai
       syncKey: void 0,
       axis,
       node: null,
+      observedChosen: null,
       observer: null,
       thumbNode: null,
       lastW: "",
@@ -35654,6 +35655,11 @@ function useGlide(key, { axis = "x", selector = CHOSEN, lead = SPRING_LEAD, trai
     if (!container || !knob) return;
     const currentAxis = own.current.axis;
     const chosen = container.querySelector(selector);
+    if (own.current.observer && own.current.observedChosen !== chosen) {
+      if (own.current.observedChosen) own.current.observer.unobserve(own.current.observedChosen);
+      own.current.observedChosen = chosen;
+      if (chosen) own.current.observer.observe(chosen);
+    }
     if (!chosen) {
       knob.dataset.hidden = "";
       return;
@@ -35720,6 +35726,7 @@ function useGlide(key, { axis = "x", selector = CHOSEN, lead = SPRING_LEAD, trai
     }
     if (node !== state.node) {
       state.observer?.disconnect();
+      state.observedChosen = null;
       if (!node) state.springs.stop();
       state.node = node;
       state.observer = node && typeof ResizeObserver === "function" ? new ResizeObserver(() => place(true)) : null;
@@ -35730,6 +35737,7 @@ function useGlide(key, { axis = "x", selector = CHOSEN, lead = SPRING_LEAD, trai
   (0, import_react2.useEffect)(() => () => {
     own.current.observer?.disconnect();
     own.current.observer = null;
+    own.current.observedChosen = null;
     own.current.node = null;
     own.current.springs.stop();
   }, []);
@@ -59381,7 +59389,8 @@ var SIDEBAR_CSS = `
 @keyframes bt-agent-pulse{0%,100%{opacity:1}50%{opacity:.55}}
 .bt-agent-sub{display:grid;grid-template-rows:0fr;transition:grid-template-rows ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-agent-sub[data-open]{grid-template-rows:1fr}
-.bt-agent-sub-in{overflow:hidden;min-height:0;margin-left:44px}
+.bt-agent-sub-in{overflow:hidden;min-height:0;margin-left:44px;display:flex;flex-direction:column;gap:4px}
+.bt-agent-sub[data-open] .bt-agent-sub-in{padding-top:4px;padding-bottom:2px}
 .bt-agent-sub-row{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:5px 10px 5px 8px;border:0;border-radius:8px;background:none;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer}
 .bt-agent-sub-row:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-agent-sub-row[aria-current=page]{background:var(--bt-hover);color:var(--bt-ink);font-weight:500}
@@ -76048,7 +76057,9 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   const back = bot || creatingBot ? t("Back to Bots") : room2 ? t("Back to group chats") : usageFocus ? t("All usage") : providerRoute ? t("Back to models") : enginePlugins ? t("Back to Plugins") : narrowNav && !atHome ? t("Settings") : null;
   const goBack = () => actions.openSettings(depth > 0 || usageFocus ? shown : "overview");
   const navKey = section ? `dsh:${section.id}` : activeGroup.id;
-  const nav = useGlide(navKey, { axis: "y" });
+  const lookPrefs = roster?.prefs?.appearance;
+  const layoutSyncKey = `${lookPrefs?.fontSize ?? ""}:${lookPrefs?.lineHeight ?? ""}:${lookPrefs?.density ?? ""}:${lookPrefs?.font ?? ""}:${t("Appearance")}`;
+  const nav = useGlide(navKey, { axis: "y", syncKey: layoutSyncKey });
   (0, import_react82.useEffect)(() => {
     nav.box.current?.querySelector("[aria-current=page]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [navKey]);
@@ -76071,7 +76082,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   const partKeys = parts ? parts.map(([key]) => key) : [];
   const [spied, setSpied] = (0, import_react82.useState)(null);
   const activePart = parts ? partKeys.includes(spied) ? spied : shown : null;
-  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-current="location"]' });
+  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-current="location"]', syncKey: layoutSyncKey });
   (0, import_react82.useEffect)(() => {
     anchors.box.current?.querySelector?.("[aria-current=location]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [activePart]);

@@ -700,7 +700,9 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const back = bot || creatingBot ? t('Back to Bots') : room ? t('Back to group chats') : usageFocus ? t('All usage') : providerRoute ? t('Back to models') : enginePlugins ? t('Back to Plugins') : narrowNav && !atHome ? t('Settings') : null
   const goBack = () => actions.openSettings(depth > 0 || usageFocus ? shown : 'overview')
   const navKey = section ? `dsh:${section.id}` : activeGroup.id
-  const nav = useGlide(navKey, { axis: 'y' })
+  const lookPrefs = roster?.prefs?.appearance
+  const layoutSyncKey = `${lookPrefs?.fontSize ?? ''}:${lookPrefs?.lineHeight ?? ''}:${lookPrefs?.density ?? ''}:${lookPrefs?.font ?? ''}:${t('Appearance')}`
+  const nav = useGlide(navKey, { axis: 'y', syncKey: layoutSyncKey })
   useEffect(() => {
     nav.box.current?.querySelector('[aria-current=page]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [navKey])
@@ -728,7 +730,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const partKeys = parts ? parts.map(([key]) => key) : []
   const [spied, setSpied] = useState(null)
   const activePart = parts ? (partKeys.includes(spied) ? spied : shown) : null
-  const anchors = useGlide(activePart ?? '', { axis: 'x', selector: '[aria-current="location"]' })
+  const anchors = useGlide(activePart ?? '', { axis: 'x', selector: '[aria-current="location"]', syncKey: layoutSyncKey })
   // Phone width: the anchor row scrolls sideways, so the current one stays in view.
   useEffect(() => {
     anchors.box.current?.querySelector?.('[aria-current=location]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
