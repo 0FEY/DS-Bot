@@ -13,12 +13,14 @@ If `kiro-cli chat --list-models` shows the expected models only when you set a p
    | --- | --- |
    | Name | Kiro (local proxy) |
    | Command | `/usr/bin/env` |
-   | Arguments | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 kiro-cli acp` |
+   | Arguments | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost,::1 kiro-cli acp` |
 
-3. Save the agent, select **Kiro (local proxy)** for the Bot, and check its model list. Select a model from that list and send a message.
+   `NO_PROXY` lets Kiro reach DS Bot's local team tools directly.
+   If your proxy bypass list already includes other hosts, keep them in the comma-separated list alongside the three loopback addresses.
+   If your environment uses lowercase variables, add `http_proxy=http://127.0.0.1:7890`, `https_proxy=http://127.0.0.1:7890`, and `no_proxy=127.0.0.1,localhost,::1` before `kiro-cli`, matching your port and full bypass list in both cases.
 
-The proxy settings apply to the Kiro process launched by this custom agent.
-If the host already sets lowercase proxy variables to a different address, add `http_proxy=http://127.0.0.1:7890` and `https_proxy=http://127.0.0.1:7890` before `kiro-cli`, using the same port as above.
+3. Save the agent and select **Kiro (local proxy)** for the Bot. The built-in **Kiro CLI** entry uses its own launch settings.
+4. Pick a model from the custom agent's list and send a message to check model access. Then ask the Bot to call `list_bots` and confirm the tool returns the team roster.
 
 ## A Bot session will not open (`tool/result is outside an open turn` or out-of-step orphan `tool/result`)
 

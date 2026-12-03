@@ -13,12 +13,14 @@
    | --- | --- |
    | 名称 | Kiro (local proxy) |
    | 命令 | `/usr/bin/env` |
-   | 参数 | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 kiro-cli acp` |
+   | 参数 | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost,::1 kiro-cli acp` |
 
-3. 保存后，在 Bot 设置中选中 **Kiro (local proxy)**，查看该 Agent 的模型列表，选择一个模型并发送消息。
+   `NO_PROXY` 让 Kiro 直连 DS Bot 的本机团队工具。
+   如果原有的代理例外列表包含其他主机，请保留这些主机，并把上表中的三个回环地址加入同一份列表，用英文逗号分隔。
+   如果环境使用小写变量，在 `kiro-cli` 前也加上 `http_proxy=http://127.0.0.1:7890`、`https_proxy=http://127.0.0.1:7890` 和 `no_proxy=127.0.0.1,localhost,::1`，大小写两套配置都填写实际端口和完整的例外列表。
 
-这组代理设置只应用于通过这个自定义 Agent 启动的 Kiro 进程。
-如果宿主已有小写代理变量且指向其他地址，在 `kiro-cli` 前再加上 `http_proxy=http://127.0.0.1:7890` 和 `https_proxy=http://127.0.0.1:7890`，端口与上表保持一致。
+3. 保存后，在 Bot 设置中选中 **Kiro (local proxy)**。内置的 **Kiro CLI** 使用自己的启动设置。
+4. 从自定义 Agent 的模型列表中选择一个模型，发送消息以验证模型连接。再让 Bot 调用 `list_bots`，确认工具能返回团队成员列表。
 
 ## Bot 会话无法打开（`tool/result is outside an open turn` 或回合外孤儿 `tool/result`）
 
