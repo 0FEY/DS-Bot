@@ -4821,9 +4821,10 @@ test('VideoPreview switches cleanly from errored clip without stale fallback fla
     vp.unmount()
   }
 
-  // 1b. Media error with onReload recovers once from an expired token, and falls back with Retry on genuine codec errors.
+  // 1b. Media error with onReload recovers once per logical file (even when each reload mints a new token),
+  //     and manual Retry performs a single reload without triggering a duplicate automatic reload.
   let reloadCount = 0
-  let currentClip = { kind: 'video', name: 'expired.mp4', path: 'expired.mp4', ext: '.mp4', size: 200, mediaUrl: 'api/bot/workspace-media?token=old' }
+  let currentClip = { kind: 'video', name: 'expired.mp4', path: 'expired.mp4', root: '/work/b1', ext: '.mp4', size: 200, mediaUrl: 'api/bot/workspace-media?token=t0' }
   const recoverVp = mount(FilePreview, {
     file: currentClip,
     loading: false,
@@ -4831,27 +4832,39 @@ test('VideoPreview switches cleanly from errored clip without stale fallback fla
     onOpenInDefaultApp: () => {},
     onReload: async () => {
       reloadCount += 1
-      if (reloadCount === 1) {
-        currentClip = { ...currentClip, mediaUrl: 'api/bot/workspace-media?token=fresh' }
-        recoverVp.render({ file: currentClip, loading: false, error: '', onOpenInDefaultApp: () => {}, onReload: recoverVp.props.onReload })
-      }
+      currentClip = { ...currentClip, mediaUrl: `api/bot/workspace-media?token=t${reloadCount}` }
+      recoverVp.render({ file: currentClip, loading: false, error: '', onOpenInDefaultApp: () => {}, onReload: recoverVp.props.onReload })
     },
   })
   try {
     let tree = recoverVp.render()
+    // First error on t0 triggers one automatic recovery to t1.
     all(tree, n => n.type === 'video')[0].props.onError()
     await tick()
     tree = recoverVp.render()
     assert.equal(reloadCount, 1)
-    assert.equal(all(tree, n => n.type === 'video')[0].props.src, 'api/bot/workspace-media?token=fresh')
+    assert.equal(all(tree, n => n.type === 'video')[0].props.src, 'api/bot/workspace-media?token=t1')
 
-    // Genuine codec failure on fresh token: onReload keeps same src -> shows MediaFallback with Retry button.
+    // Second error on t1 (even though reload would mint t2) stops immediately and shows fallback (no loop).
     all(tree, n => n.type === 'video')[0].props.onError()
     await tick()
     tree = recoverVp.render()
-    assert.equal(reloadCount, 2)
+    assert.equal(reloadCount, 1, 'must not loop automatically even when a growing file mints fresh tokens')
     assert.match(textOf(tree), /Media format cannot be played in preview/)
-    assert.ok(all(tree, n => n.type === 'button' && /Retry/.test(textOf(n))).length >= 1)
+
+    // Explicit user Retry performs one reload (t2); if t2 also fails, returns to fallback with no extra reload.
+    const retryBtn = all(tree, n => n.type === 'button' && /Retry/.test(textOf(n)))[0]
+    assert.ok(retryBtn, 'MediaFallback renders explicit Retry button')
+    retryBtn.props.onClick()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 2)
+    assert.equal(all(tree, n => n.type === 'video')[0].props.src, 'api/bot/workspace-media?token=t2')
+    all(tree, n => n.type === 'video')[0].props.onError()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 2, 'error after manual Retry must not trigger a duplicate automatic reload')
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
   } finally {
     recoverVp.unmount()
   }

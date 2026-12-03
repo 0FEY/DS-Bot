@@ -1364,24 +1364,25 @@ function MediaFallback({ file, canOpenApp, onOpen, onRevealInFolder, onRetry = n
       : null)
 }
 
-function useMediaErrorRecovery(src, onReload) {
+function useMediaErrorRecovery(fileKey, src, onReload) {
   const [failedSrc, setFailedSrc] = useState('')
+  const [retryNonce, setRetryNonce] = useState(0)
   const latestSrcRef = useRef(src)
   latestSrcRef.current = src
-  const retriedForSrcRef = useRef('')
+  const autoRetriedKeyRef = useRef('')
   const recoveringRef = useRef(false)
 
   const onLoaded = () => {
-    retriedForSrcRef.current = ''
+    autoRetriedKeyRef.current = ''
   }
 
   const onError = () => {
     if (!src) return
-    if (typeof onReload !== 'function' || retriedForSrcRef.current === src || recoveringRef.current) {
+    if (typeof onReload !== 'function' || autoRetriedKeyRef.current === fileKey || recoveringRef.current) {
       setFailedSrc(src)
       return
     }
-    retriedForSrcRef.current = src
+    autoRetriedKeyRef.current = fileKey
     recoveringRef.current = true
     Promise.resolve()
       .then(() => onReload())
@@ -1396,19 +1397,21 @@ function useMediaErrorRecovery(src, onReload) {
 
   const onRetry = typeof onReload === 'function'
     ? () => {
-        retriedForSrcRef.current = ''
+        autoRetriedKeyRef.current = fileKey
         setFailedSrc('')
-        onReload()
+        setRetryNonce(n => n + 1)
+        void Promise.resolve().then(() => onReload()).catch(() => {})
       }
     : null
 
-  return { failed: failedSrc === src, onLoaded, onError, onRetry }
+  return { failed: failedSrc === src, mediaKey: `${src}:${retryNonce}`, onLoaded, onError, onRetry }
 }
 
 function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = null }) {
   const [meta, setMeta] = useState({ src: '', w: 0, h: 0, duration: '' })
   const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
-  const { failed, onLoaded, onError, onRetry } = useMediaErrorRecovery(src, onReload)
+  const fileKey = `${file?.root || ''}:${file?.path || file?.name || ''}`
+  const { failed, mediaKey, onLoaded, onError, onRetry } = useMediaErrorRecovery(fileKey, src, onReload)
 
   if (!src || failed) {
     return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder, onRetry })
@@ -1426,7 +1429,7 @@ function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = n
         h('a', { className: 'bt-soft bt-soft-sm bt-with-icon', href: src, download: file.name || 'video' }, h(DownloadIcon), t('Save')))),
     h('div', { className: 'dsb-pv-video-wrap' },
       h('video', {
-        key: src,
+        key: mediaKey,
         className: 'dsb-pv-video',
         src,
         controls: true,
@@ -1450,7 +1453,8 @@ function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = n
 function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = null }) {
   const [durationState, setDurationState] = useState({ src: '', duration: '' })
   const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
-  const { failed, onLoaded, onError, onRetry } = useMediaErrorRecovery(src, onReload)
+  const fileKey = `${file?.root || ''}:${file?.path || file?.name || ''}`
+  const { failed, mediaKey, onLoaded, onError, onRetry } = useMediaErrorRecovery(fileKey, src, onReload)
 
   if (!src || failed) {
     return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder, onRetry })
@@ -1470,7 +1474,7 @@ function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = n
           h('strong', { className: 'dsb-pv-audio-name', title: file.name }, file.name),
           metaParts.length > 0 ? h('span', { className: 'dsb-pv-audio-meta' }, metaParts.join(' · ')) : null)),
       h('audio', {
-        key: src,
+        key: mediaKey,
         className: 'dsb-pv-audio',
         src,
         controls: true,
