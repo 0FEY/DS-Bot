@@ -23,8 +23,9 @@ const INTENTS = 1 << 25
 // or from Try again) resumes after them instead of posting them a second time.
 const delivered = new WeakMap()
 
-// The platform says a token lives for about two hours; getting a new one half a
-// minute before the old one dies covers clock drift and slow outbound requests.
+// QQ hands out the same token until its last minute, so refresh inside that
+// window: half a minute before expiry covers clock drift without receiving the
+// same token again.
 const TOKEN_REFRESH_MARGIN_MS = 30_000
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
@@ -111,7 +112,8 @@ const getToken = async (fields, env) => {
     error.permanent = response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)
     throw error
   }
-  return { token: body.access_token, expiresAt: Date.now() + Math.max(10, Number(body.expires_in ?? 7200) - 300) * 1000 }
+  const ttl = Number(body.expires_in ?? 7200)
+  return { token: body.access_token, expiresAt: Date.now() + (Number.isFinite(ttl) ? ttl : 7200) * 1000 }
 }
 
 export default {
@@ -207,13 +209,13 @@ export default {
         || Date.now() >= expiresAt - TOKEN_REFRESH_MARGIN_MS
         || (force && (failedToken === undefined || token === failedToken))
       if (!stale) return Promise.resolve(token)
-      if (stopped) return Promise.reject(Object.assign(new Error('QQ connection stopped'), { stopped: true }))
+      if (stopped) return Promise.reject(new Error('QQ connection stopped before delivery'))
       if (tokenFlight) return tokenFlight
       const flight = (async () => {
         try {
-          if (stopped) throw Object.assign(new Error('QQ connection stopped'), { stopped: true })
+          if (stopped) throw new Error('QQ connection stopped before delivery')
           const next = await getToken(fields, env)
-          if (stopped) throw Object.assign(new Error('QQ connection stopped'), { stopped: true })
+          if (stopped) throw new Error('QQ connection stopped before delivery')
           token = next.token
           expiresAt = next.expiresAt
           refreshAttempt = 0
@@ -230,7 +232,7 @@ export default {
     refresh = () => {
       if (stopped || terminal) return
       clearTimeout(refreshTimer)
-      const wait = refreshAttempt > 0 ? retryDelay(refreshAttempt) : Math.max(5_000, expiresAt - Date.now() - 60_000)
+      const wait = refreshAttempt > 0 ? retryDelay(refreshAttempt) : Math.max(5_000, expiresAt - Date.now() - TOKEN_REFRESH_MARGIN_MS)
       refreshTimer = setTimeout(async () => {
         if (stopped || terminal) return
         try {
@@ -292,7 +294,7 @@ export default {
 
     const reconnect = async (gen, { resume, forceRefresh = false } = {}) => {
       if (stopped || generation !== gen) return
-      const needsRefresh = forceRefresh || Date.now() >= expiresAt
+      const needsRefresh = forceRefresh || Date.now() >= expiresAt - TOKEN_REFRESH_MARGIN_MS
       if (needsRefresh) {
         try {
           await ensureToken({ force: forceRefresh })
@@ -443,11 +445,13 @@ export default {
     // (same body, same msg_seq) is retried once.
     const authedApi = async (path, opts) => {
       const current = await ensureToken()
+      if (stopped) throw new Error('QQ connection stopped before delivery')
       try {
         return await api(env, current, path, opts)
       } catch (error) {
         if (error?.status !== 401 || stopped) throw error
         const fresh = await ensureToken({ force: true, failedToken: current })
+        if (stopped) throw new Error('QQ connection stopped before delivery')
         return api(env, fresh, path, opts)
       }
     }
@@ -557,13 +561,16 @@ async function api(env, token, path, { method = 'GET', body } = {}) {
     const error = new Error(`${reason}${traceId ? ` (trace_id: ${traceId})` : ''}`)
     error.status = response.status
     error.bizCode = bizCode
-    // A refusal outside the reply window or over quota is permanent; 4xx other
-    // than auth problems too. 5xx and timeouts retry. A 401 is neither: the
-    // caller refreshes the token and retries once (authedApi), and the startup
-    // and refresh loops treat it as transient.
-    error.permanent = response.ok && bizCode !== undefined
-      || response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 429
-      || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
+    // Auth and rate-limit answers are transient regardless of localized reason
+    // text: the caller refreshes a 401 once or backs off a 429. A refusal
+    // outside the reply window or over quota is permanent; other 4xx are too.
+    if (response.status === 401 || response.status === 429) {
+      error.permanent = false
+    } else {
+      error.permanent = response.ok && bizCode !== undefined
+        || response.status >= 400 && response.status < 500
+        || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
+    }
     if (response.status === 429) {
       const retryAfter = parseRetryAfter(response.headers)
       if (retryAfter !== undefined) error.retryAfter = retryAfter

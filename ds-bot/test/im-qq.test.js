@@ -629,24 +629,33 @@ test('a send after OS sleep past the token expiry refreshes proactively before p
   assert.equal(posts[0].params.msg_seq, 1)
 })
 
-test('a token already inside the 30s margin is refreshed before a media upload and send', async (t) => {
+test('a cached token outside the 30s margin is reused, then refreshed once when the margin arrives', async (t) => {
   const fake = await fakeQq()
-  // 320s of life minus the 300s safety margin leaves 20s: inside the 30s
-  // proactive margin from the moment it is issued.
+  // QQ returns the remaining lifetime. 320s is outside the 30s margin, so
+  // both media steps must reuse it; once time enters the margin one refresh
+  // serves both steps.
   rotatingTokens(fake, { firstExpiresIn: 320 })
   const messages = []
   const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
-  t.after(() => { handle.stop(); fake.close() })
+  t.after(() => { mock.timers.reset(); handle.stop(); fake.close() })
   const ws = await until(() => fake.sockets[0])
   await until(() => fake.packets.some(packet => packet.op === 2))
   fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
   await until(() => messages.length === 1)
   fake.replies['/v2/users/u1/files'] = { result: { file_info: 'img-file' } }
   const image = { name: 'a.png', mediaType: 'image/png', data: Buffer.from('89504e470d0a1a0a', 'hex') }
+
   await handle.sendImage({ key: 'u1', kind: 'direct' }, image)
-  const outbound = fake.calls.filter(call => call.path.startsWith('/v2/'))
-  assert.deepEqual(outbound.map(call => call.auth), ['QQBot qqtok-2', 'QQBot qqtok-2'], 'upload and message both used the refreshed token')
-  assert.equal(tokenCalls(fake).length, 2, 'exactly one proactive refresh for both calls')
+  let outbound = fake.calls.filter(call => call.path.startsWith('/v2/'))
+  assert.deepEqual(outbound.map(call => call.auth), ['QQBot qqtok-1', 'QQBot qqtok-1'], 'a token outside the margin is reused for both media steps')
+  assert.equal(tokenCalls(fake).length, 1, 'no redundant token refresh outside the margin')
+
+  mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  mock.timers.tick(290_000)
+  await handle.sendImage({ key: 'u1', kind: 'direct' }, image)
+  outbound = fake.calls.filter(call => call.path.startsWith('/v2/'))
+  assert.deepEqual(outbound.map(call => call.auth), ['QQBot qqtok-1', 'QQBot qqtok-1', 'QQBot qqtok-2', 'QQBot qqtok-2'], 'the refresh inside the margin serves both media steps')
+  assert.equal(tokenCalls(fake).length, 2, 'exactly one proactive refresh inside the margin')
 })
 
 test('a 401 on send force-refreshes the token and retries the same body and msg_seq once', async (t) => {
@@ -769,7 +778,7 @@ test('concurrent 401 sends coalesce into a single token refresh and both succeed
   assert.equal(posts.filter(call => call.auth === 'QQBot qqtok-2').length, 2, 'both retries went out with the fresh token')
 })
 
-test('401 errors are not permanent while other 4xx refusals still are', async (t) => {
+test('401 and 429 errors are not permanent even with localized expiry or frequency text', async (t) => {
   const fake = await fakeQq()
   rotatingTokens(fake)
   const messages = []
@@ -780,8 +789,8 @@ test('401 errors are not permanent while other 4xx refusals still are', async (t
   fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
   await until(() => messages.length === 1)
   // Even the refreshed token is refused: the retry is not looped, the 401
-  // surfaces once, and it is transient so the send layer may try again later.
-  fake.replies['/v2/users/u1/messages'] = { status: 401, error: 11244, message: 'token expired' }
+  // surfaces once, and localized expiry text cannot make it permanent.
+  fake.replies['/v2/users/u1/messages'] = { status: 401, error: 11244, message: 'access_token已过期' }
   await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'x' }), error => {
     assert.equal(error.status, 401)
     assert.equal(error.permanent, false, 'a 401 is transient, not a permanent refusal')
@@ -789,6 +798,17 @@ test('401 errors are not permanent while other 4xx refusals still are', async (t
   })
   assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 2, 'exactly one retry, no loop')
   assert.equal(tokenCalls(fake).length, 2)
+
+  const before429 = fake.calls.filter(call => call.path === '/v2/users/u1/messages').length
+  fake.replies['/v2/users/u1/messages'] = { status: 429, error: 11245, message: '频率超过限制' }
+  await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'x' }), error => {
+    assert.equal(error.status, 429)
+    assert.equal(error.permanent, false, 'a 429 is transient even when its text says the frequency was exceeded')
+    return true
+  })
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, before429 + 1, 'a 429 is not token-refreshed or looped')
+  assert.equal(tokenCalls(fake).length, 2)
+
   for (const status of [400, 403]) {
     fake.replies['/v2/users/u1/messages'] = { status, error: 11245, message: 'refused' }
     await assert.rejects(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'x' }), error => {
@@ -822,6 +842,50 @@ test('a permanent credential refusal during a 401 refresh fails the send without
   assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 1, 'the message is not re-posted without a token')
 })
 
+test('stop during a token refresh before delivery rejects as a retryable cancellation', async (t) => {
+  const fake = await fakeQq()
+  rotatingTokens(fake)
+  const base = env(fake)
+  let releaseRefresh
+  const refreshGate = new Promise(resolve => { releaseRefresh = resolve })
+  let markRefreshStarted
+  const refreshStarted = new Promise(resolve => { markRefreshStarted = resolve })
+  let tokenReqCount = 0
+  const fetch = async (url, ...rest) => {
+    if (String(url).endsWith('/app/getAppAccessToken')) {
+      tokenReqCount += 1
+      if (tokenReqCount === 2) {
+        markRefreshStarted()
+        await refreshGate
+      }
+    }
+    return base.fetch(url, ...rest)
+  }
+  const messages = []
+  const handle = qq.connect(FIELDS, { ...base, fetch }, { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { releaseRefresh?.(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/users/u1/messages'] = (params, call) => (
+    call.auth === 'QQBot qqtok-1'
+      ? { status: 401, error: 11244, message: 'access_token已过期' }
+      : { result: { id: 'must-not-post' } })
+
+  const sending = handle.send({ key: 'u1', kind: 'direct' }, { text: 'hold me' })
+  await refreshStarted
+  handle.stop()
+  releaseRefresh()
+  await assert.rejects(sending, error => {
+    assert.match(error.message, /stopped before delivery/)
+    assert.equal(error.stopped, undefined, 'cancellation before the write is not an unknown in-flight stop')
+    assert.equal(error.permanent, undefined, 'cancellation before the write is retryable, not permanent')
+    return true
+  })
+  assert.equal(fake.calls.filter(call => call.path === '/v2/users/u1/messages').length, 1, 'the stopped adapter never posts with the refreshed token')
+})
+
 test('startup token fetch coalesces with an early outbound send and recovers from a 401 gateway', async (t) => {
   const fake = await fakeQq()
   rotatingTokens(fake)
@@ -846,7 +910,7 @@ test('startup token fetch coalesces with an early outbound send and recovers fro
       gatewayAttempts += 1
       if (gatewayAttempts === 1) {
         await gatewayGate
-        return new Response(JSON.stringify({ message: 'token expired' }), { status: 401, headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({ message: 'access_token已过期' }), { status: 401, headers: { 'content-type': 'application/json' } })
       }
     }
     return base.fetch(url, ...rest)
