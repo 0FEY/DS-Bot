@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { cleanText, install as installDiagnostics, reportMarkdown } from '../src/host/diagnostics.js'
+import { cleanText, entryLine, install as installDiagnostics, reportMarkdown } from '../src/host/diagnostics.js'
 import { BLOCKING_CODES, failureLine, install as installTurns, turnFailure } from '../src/host/turns.js'
 import { errorCode } from '../src/host/channel.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
@@ -1278,4 +1278,15 @@ test('cleanText redacts percent-encoded private names in JSON/prose and encoded 
   const report = await rt.diagnostics.report()
   assert.doesNotMatch(report.markdown, /\[private \[private|custom\/\[hidden\]\/\[hidden\]/)
   await rt.stop()
+})
+
+test('entryLine suppresses persisted auth-like turn provider text while keeping 403 content policy details', () => {
+  const base = { time: Date.UTC(2026, 11, 2, 10, 0, 0), level: 'error', source: 'turn', bot: 'Chief', where: 'own chat' }
+  const http401 = entryLine({ ...base, code: 'HTTP_401', status: 401, text: 'invalid key sk-persisted-secret' })
+  assert.doesNotMatch(http401, /sk-persisted-secret/)
+  assert.match(http401, /the model call failed/)
+  const unknown403 = entryLine({ ...base, code: 'UNKNOWN', status: 403, text: 'forbidden key sk-persisted-403' })
+  assert.doesNotMatch(unknown403, /sk-persisted-403/)
+  const policy403 = entryLine({ ...base, code: 'CONTENT_POLICY', status: 403, text: 'content_policy_violation: blocked' })
+  assert.match(policy403, /content_policy_violation/)
 })
