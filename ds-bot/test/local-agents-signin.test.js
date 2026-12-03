@@ -24,7 +24,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 // React stand-in whose useState survives re-renders (#1083).
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { AgentSignInRow, LocalAgentsPage } from './src/client/local-agents-page.js'\nexport { shortVersion, useLocalAgents } from './src/client/agent-cards.js'\nexport { AgentBadge } from './src/client/agent-badge.js'",
+    contents: "export { AgentSignInRow, LocalAgentsPage } from './src/client/local-agents-page.js'\nexport { shortVersion } from './src/client/agent-cards.js'\nexport { useLocalAgents } from './src/client/run-mode-confirmation.js'\nexport { AgentBadge } from './src/client/agent-badge.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
