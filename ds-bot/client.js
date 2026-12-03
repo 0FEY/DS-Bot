@@ -86659,7 +86659,7 @@ function isPrivateQueue(roster, sessionId) {
   return bot !== void 0 || roster.agentOf?.[sessionId] !== void 0;
 }
 function SessionQueueDock(props) {
-  const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage, renderFactorySlot, actions } = props;
+  const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage: loadImage2, renderFactorySlot, actions } = props;
   const parent = useSession((s) => s.subagent?.address?.parentSessionId);
   const privateQueue = useRoster((roster) => isPrivateQueue(roster, parent ?? sessionId));
   const queue2 = useSessionQueues((queues) => queues?.[sessionId]) ?? EMPTY_QUEUE;
@@ -86667,7 +86667,7 @@ function SessionQueueDock(props) {
   const queueMutable = useSession((s) => s.subagent == null || s.subagent.address?.mode === "continuable");
   if (privateQueue) return (0, import_react107.createElement)(QueueDock, props);
   if (queue2.length === 0) return null;
-  return (0, import_react107.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions });
+  return (0, import_react107.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage: loadImage2, renderFactorySlot, actions });
 }
 var QUEUE_CSS = `
 .bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
