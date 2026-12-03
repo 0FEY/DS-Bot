@@ -1741,16 +1741,17 @@ export function install(rt) {
     ...groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId)),
     ...(botId === undefined ? Object.values(state.secretRequests ?? {}).flat() : state.secretRequests?.[botId] ?? []),
   ].map(({ name, purpose }) => ({ name, purpose }))
-  const groupVaultMask = (sessionId, values = redactionEntries, earlier = [], { storage = false } = {}) => {
-    if (!isGroupSession(sessionId)) return undefined
+  const vaultProjectionMask = (botId, values = redactionEntries, earlier = [], { storage = false } = {}) => {
     if (store.locked || blocked !== undefined) return storage ? undefined
       : value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
-    const botId = rt.selfOf(sessionId)
     const historical = groupTombstones.filter(entry => botId === undefined || entry.bots.includes(botId))
     const metadata = [...earlier, ...groupVaultMetadata(botId)]
     return metadata.length === 0 && values === redactionEntries ? redactAnonymous
       : redactor([...values, ...historical], { anonymous: true, metadata })
   }
+  const groupVaultMask = (sessionId, values, earlier, options) => isGroupSession(sessionId)
+    ? vaultProjectionMask(rt.selfOf(sessionId), values, earlier, options)
+    : undefined
   const redactGroupVault = (sessionId, value, options) => {
     const mask = groupVaultMask(sessionId, undefined, undefined, options)
     return mask === undefined ? value : redactDeep(value, mask)
@@ -2200,10 +2201,7 @@ export function install(rt) {
     redactSecrets: text => redact(text),
     groupVaultMask,
     groupVaultUnavailable: () => store.locked || blocked !== undefined,
-    roomFileTextMask: () => {
-      const room = Object.values(state.rooms)[0]
-      return room === undefined ? undefined : groupVaultMask(rt.sessionOfRoom(room))
-    },
+    roomFileTextMask: () => vaultProjectionMask(undefined),
     projectGroupFile,
     redactGroupVault,
     redactGroupVaultArgument,

@@ -841,6 +841,7 @@ export function install(rt) {
         case 'file-text': {
           if (typeof body.file?.attachmentId !== 'string') return fail('No file named', 'bot/invalid')
           await rt.load()
+          await rt.loadSecrets()
           const read = await rt.fileText(body.file, undefined, rt.roomFileTextMask())
           return read === undefined ? fail('This file cannot be read here', 'bot/unavailable') : ok(read)
         }

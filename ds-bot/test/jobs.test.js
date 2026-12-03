@@ -148,13 +148,18 @@ test('group job output masks split vault matches and does not expose raw spill p
     const job = env.jobs.store.get('job-1')
     job.owner = 'gm1'
     job.label = 'JOB_KEY'
-    job.chunks = [{ text: 'synthetic job ', channel: 'stdout' }, { text: 'value\n', channel: 'stdout' }]
+    job.chunks = [{ at: 0, text: 'synthetic job ', channel: 'stdout' }, { at: 14, text: 'value\n', channel: 'stdout' }]
     const listed = await env.call('job-list', { sessionId: 'gm1' })
     assert.equal(listed.value.jobs[0].label, '[secret]')
     assert.equal(listed.value.jobs[0].output.spillPaths, undefined)
     const read = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1' })
     assert.equal(read.value.text, '[secret]\n')
     assert.equal(read.value.job.output.spillPaths, undefined)
+    const resumed = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 14 })
+    assert.equal(resumed.value.text, '[secret]\n')
+    job.chunks[1].gapBefore = true
+    const lossy = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 14 })
+    assert.equal(lossy.value.text, '[output withheld: earlier text unavailable]')
     assert.equal((await env.call('job-read', { sessionId: 'gm1', jobId: 'missing' })).ok, false)
   } finally {
     await env.stop()

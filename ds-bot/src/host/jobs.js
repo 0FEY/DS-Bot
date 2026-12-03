@@ -110,6 +110,8 @@ export function install(rt) {
   }, 'ds-bot: background jobs')
 
   async function jobEndpoint(name, body = {}) {
+    await rt.load()
+    await rt.loadSecrets()
     attachEvents()
     const jobs = serviceOf(ctx, 'jobs')
     const projectJob = (sessionId, job) => {
@@ -151,10 +153,12 @@ export function install(rt) {
         throw notFound(String(error?.message ?? error))
       }
       if (!current) throw notFound('Job not found')
-      const cursor = from ?? (Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0)
+      const earliest = Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0
+      const cursor = from ?? earliest
+      const mask = rt.groupVaultMask?.(sessionId)
       let read
       try {
-        read = jobs.readAt(jobId, cursor, sessionId)
+        read = jobs.readAt(jobId, mask === undefined ? cursor : earliest, sessionId)
       } catch (error) {
         throw notFound(String(error?.message ?? error))
       }
@@ -162,15 +166,20 @@ export function install(rt) {
       const refreshed = (() => {
         try { return jobs.get(jobId, sessionId) } catch { return current }
       })()
-      const mask = rt.groupVaultMask?.(sessionId)
       const project = mask === undefined ? undefined : streamVaultText(() => mask)
-      const chunks = (Array.isArray(read?.chunks) ? read.chunks : []).map(chunk => project === undefined ? chunk
-        : { ...chunk, text: project({ type: 'text-delta', index: chunk.channel ?? '', text: chunk.text ?? '' }).text })
+      let missing = earliest > 0 || read.lossy === true
+      const chunks = (Array.isArray(read?.chunks) ? read.chunks : []).flatMap(chunk => {
+        if (project === undefined) return [chunk]
+        missing ||= chunk.gapBefore === true
+        const text = missing ? '[output withheld: earlier text unavailable]'
+          : project({ type: 'text-delta', index: 0, text: chunk.text ?? '' }).text
+        return chunk.at + Buffer.byteLength(chunk.text ?? '') <= cursor ? [] : [{ ...chunk, text }]
+      })
       return {
         job: projectJob(sessionId, refreshed),
         from: cursor,
         next: Number.isFinite(read?.next) ? read.next : cursor,
-        lossy: read?.lossy === true,
+        lossy: read.lossy === true || cursor < earliest,
         text: chunksText(chunks),
         chunks: chunks.map(chunk => ({
           at: Number.isFinite(chunk?.at) ? chunk.at : 0,
