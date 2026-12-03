@@ -9,7 +9,8 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, offloadedImageText, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { assistantAnsweredMessages, formatOffloadedImageBlock } from '../images.js'
 import { isClockSource, isContextOnlyMessage, isSnapshotContextSource } from '../context-messages.js'
 import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
@@ -1464,7 +1465,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const canSteer = live.engine.canSteer?.(live.engineSession) !== false
     const willDispatchNow = needsReplay || remaining.length > 0 || (settled.length > 0 && !canSteer)
     const supportsImages = live.spec.kind !== 'acp' || live.engine.supportsImages?.(live.engineSession) !== false
-    const resolveImage = block => this.resolveImageBlock(block, { supportsImages, signal: options.signal })
+    // Whether a reply already follows each message anywhere in this request's
+    // full history decides the offloaded-image wording (#2976); replay and delta
+    // rendering hand the message through so the placeholder matches its position.
+    const repliedMessages = assistantAnsweredMessages(messages)
+    const resolveImage = (block, message) => this.resolveImageBlock(block, { supportsImages, signal: options.signal, deliveredEarlier: repliedMessages.get(message) === true })
     let flushedContext
     let contextText = ''
     if (needsReplay) {
@@ -1751,7 +1756,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  async resolveImageBlock(block, { supportsImages, signal }) {
+  async resolveImageBlock(block, { supportsImages, signal, deliveredEarlier = false }) {
     const ref = block?.attachment
     if (ref === undefined) return { type: 'text', text: '[image unavailable]' }
     const attachments = this.deps.attachments ?? this.deps.rt?.ctx?.get?.('attachments')
@@ -1763,7 +1768,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         access = resolveImageAttachmentAccess(attachments, mapHostPath, ref)
       } catch {}
     }
-    if (block.offloaded === true) return { type: 'text', text: offloadedImageText(ref, access) }
+    // Same wording Bot sessions get (#2976), with the inspection hint a local
+    // agent can act on: its own file/image tools, not the team's read_image.
+    if (block.offloaded === true) {
+      return formatOffloadedImageBlock(block, { deliveredEarlier, readonlyPath: access?.readonlyPath, inspectTool: 'your file or image reading tools' })
+    }
     if (!supportsImages) {
       const base = textOnlyImageText(ref)
       return { type: 'text', text: access?.readonlyPath ? `${base} (file: ${access.readonlyPath})` : base }
@@ -2559,7 +2568,7 @@ async function blocksOfMessage(message, { maxBytes, maxText, resolveImage, inclu
       if (piece !== '') textParts.push(piece)
     } else if (block?.type === 'image') {
       flushText()
-      out.push(await resolveImage(block))
+      out.push(await resolveImage(block, message))
     }
   }
   flushText()

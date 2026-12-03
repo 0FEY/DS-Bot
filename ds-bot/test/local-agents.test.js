@@ -4946,3 +4946,139 @@ test('acp: warm Antigravity worker exit(1) before turn confirmation or after bri
   assert.equal(toolStep2.finish?.kind, 'stop')
   assert.match(toolStep2.text, /resumed after tool crash: pong from Chief/)
 })
+
+// ---------------------------------------------------------------------------
+// #2976: offloaded image placeholders name what happened instead of saying
+// "omitted", so a replayed CLI transcript never talks the agent into denying
+// it saw an image it already described. The fake Codex only echoes 60 chars of
+// a prompt, so these tests read the full turn/start input it records to disk.
+
+function recordBench(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-offload-rec-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'record.jsonl')
+  const readInput = () => {
+    const lines = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const turnStart = lines.filter(entry => entry.method === 'turn/start').at(-1)
+    return (turnStart?.params.input ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('\n')
+  }
+  return { recordPath, readInput }
+}
+
+const neverRead = () => ({ async readImage() { throw new Error('readImage must never run for an offloaded block') } })
+
+test('a replayed offloaded image reads as delivered on its original turn, never as omitted', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-replay-off', mediaType: 'image/png', bytes: 12, width: 2, height: 2, name: 'panel.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/normalized/panel.png' },
+    fs: { processPathFromHostPath: p => `/guest${p.slice('/host'.length)}` },
+  })
+  t.after(() => adapter.dispose())
+
+  // Fresh session: the whole history replays, including the answered position
+  // whose image was offloaded after the reply it produced.
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'what does the panel show?', ref, { offloaded: true }),
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'It shows three tabs.' }], source: { kind: 'assistant' } },
+    user('m2', 'and the leftmost one?'),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const input = bench.readInput()
+  const line = input.match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.notEqual(line, '', 'the replay carries the offloaded placeholder')
+  assert.match(line, /"panel\.png" \(att-replay-off\) was delivered to you as an image on its original turn/)
+  assert.match(line, /really seen and stays valid/)
+  assert.match(line, /"\/guest\/normalized\/panel\.png" \(2x2px, image\/png\)/)
+  assert.match(line, /ending in \.png before editing/)
+  assert.match(line, /read that copy with your file or image reading tools\./)
+  assert.doesNotMatch(line, /omitted/i)
+  assert.doesNotMatch(line, /read_image/)
+})
+
+test('an offloaded image of the unanswered trailing input says it is not in this request', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-fresh-off', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'now.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/now.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'inspect this right now', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(line, /delivered to you as an image/)
+  assert.doesNotMatch(line, /omitted/i)
+})
+
+test('an offloaded image without a resolvable path asks for a re-attach and leaks nothing', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-no-path', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'lost.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => undefined },
+  })
+  t.after(() => adapter.dispose())
+
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'look', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /No readable copy of it is available here/)
+  assert.match(line, /ask the user to attach the image again if it is needed/)
+  assert.doesNotMatch(line, /undefined/)
+})
+
+test('offloaded wording in a live delta turn matches the position of the full history', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-delta-off', mediaType: 'image/png', bytes: 6, width: 2, height: 2, name: 'later.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/later.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  // First turn hands m1 over. The second turn renders only the delta (m2),
+  // whose image was offloaded before its turn was ever answered: the wording
+  // must say it is not in this request, even though it replays nowhere.
+  await collect(adapter.stream(options('s1', [user('m1', 'start')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  const second = await collect(adapter.stream(options('s1', [
+    user('m1', 'start'),
+    imageMsg('m2', 'now this one', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(second.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /is not included in this request/)
+  assert.doesNotMatch(line, /omitted/i)
+})
+
+test('an answered offloaded position in a delta-bearing history keeps the delivered wording through the replay', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-pos-off', mediaType: 'image/png', bytes: 6, width: 2, height: 2, name: 'pos.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/pos.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  // The CLI session is fresh for a second time (record cleared): a full replay
+  // walks both the answered offloaded position and the trailing input.
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'first look', ref, { offloaded: true }),
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'I see the chart.' }], source: { kind: 'assistant' } },
+    user('m2', 'one more detail?'),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const input = bench.readInput()
+  assert.match(input, /was delivered to you as an image on its original turn/, 'the answered position keeps the delivered wording')
+  assert.doesNotMatch(input, /omitted/i)
+})
