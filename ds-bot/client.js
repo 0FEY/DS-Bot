@@ -83975,9 +83975,12 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [draft, setDraft] = (0, import_react101.useState)(mode === "create" ? { name: "", fromList: false, sectionId } : null);
   const inputRef = (0, import_react101.useRef)(null);
   const messageRef = (0, import_react101.useRef)(null);
-  const pendingSend = (0, import_react101.useRef)(null);
+  const pendingSend = (0, import_react101.useRef)({ current: null });
   const pendingRoom = (0, import_react101.useRef)(null);
-  const send = (sessionId, text) => sendDraft(actions.send, pendingSend, sessionId, text);
+  const send = async (sessionId, text, draftSend) => {
+    await sendDraft(actions.send, draftSend, sessionId, text);
+    return pendingSend.current === draftSend;
+  };
   const roomFor = async (members, options2) => {
     const key = JSON.stringify([members, options2]);
     if (pendingRoom.current?.key === key) return pendingRoom.current.room;
@@ -84026,10 +84029,12 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
       pick2(bot);
       return;
     }
+    const draftSend = pendingSend.current;
+    const text = draftText().trim();
     if (bot.hidden || sectionId && bot.sectionId !== sectionId) {
       await actions.setFlags(bot.id, { ...bot.hidden ? { hidden: false } : {}, ...sectionId ? { sectionId } : {} });
     }
-    if (draftText().trim()) await send(bot.id, draftText().trim());
+    if (text && !await send(bot.id, text, draftSend)) return;
     actions.openSession(bot.id);
     close();
   });
@@ -84045,14 +84050,16 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   };
   const makeGroup = async () => {
     if (admin === null || picked.length === 0) return;
+    const draftSend = pendingSend.current;
     const text = draftText().trim();
     const room2 = await roomFor([admin, ...picked], { admin, ...sectionId ? { sectionId } : {}, ...text ? {} : { greet: true } });
-    if (text) await send(room2.id, text);
+    if (text && !await send(room2.id, text, draftSend)) return;
     actions.openSession(room2.id);
     close();
   };
   const createGroup = () => run2(makeGroup);
   const sendMessage = () => run2(async () => {
+    const draftSend = pendingSend.current;
     const text = draftText().trim();
     if (group && admin !== null) {
       await makeGroup();
@@ -84061,13 +84068,13 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (text === "" || picked.length === 0) return;
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId });
-      await send(picked[0], text);
+      if (!await send(picked[0], text, draftSend)) return;
       actions.openSession(picked[0]);
       close();
       return;
     }
     const room2 = await roomFor(picked, sectionId ? { sectionId } : {});
-    await send(room2.id, text);
+    if (!await send(room2.id, text, draftSend)) return;
     actions.openSession(room2.id);
     close();
   });
@@ -84236,7 +84243,10 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
             setPasted(null);
             messageRef.current?.focus();
           },
-          onRemove: () => setPasted(null)
+          onRemove: () => {
+            if (message.trim() === "") pendingSend.current = { current: null };
+            setPasted(null);
+          }
         })),
         (0, import_react101.createElement)(
           "div",
@@ -84248,7 +84258,11 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
             value: message,
             placeholder,
             "aria-label": placeholder,
-            onChange: (event) => setMessage(event.target.value),
+            onChange: (event) => {
+              const next = event.target.value;
+              if (`${next}${pasted?.text ?? ""}`.trim() === "") pendingSend.current = { current: null };
+              setMessage(next);
+            },
             onPaste: (event) => {
               if ((event.clipboardData?.files?.length ?? 0) > 0) return;
               const kept = foldPastedText(event.clipboardData?.getData("text/plain") ?? "");
