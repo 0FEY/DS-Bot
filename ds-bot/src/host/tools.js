@@ -16,6 +16,7 @@ import {
   SOURCE_KIND,
   TASK_HIDDEN_TEAM_TOOLS,
   TEXT_KEPT,
+  VAULT_SHELL_TOOL,
 } from './constants.js'
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
@@ -1679,10 +1680,15 @@ export function install(rt) {
         return 'Nobody would answer: your post only calls the members you name. Write "@Name" for each member who should answer, or post with report_back: false.'
       }
       const reportBack = !notice && !(member && named.length === 0) && args.report_back !== false
-      const mentionBots = text.length > MESSAGE_INLINE_MAX ? Object.values(rt.state.bots) : undefined
-      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(text), mentionBots)
-      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(text, mentionBots)
-      const long = await rt.attachLong(text, `Post from ${sender.name}.txt`)
+      const groupId = rt.sessionOfRoom(room)
+      const overflow = text.length > MESSAGE_INLINE_MAX
+      if (overflow && rt.groupVaultUnavailable?.()) return 'Unlock the vault in Settings → Secrets before sending a long group post.'
+      const publicText = overflow ? rt.redactGroupVault?.(groupId, text) ?? text : text
+      const mentionBots = overflow ? Object.values(rt.state.bots) : undefined
+      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(publicText), mentionBots)
+      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(publicText, mentionBots)
+      const fileName = `Post from ${sender.name}.txt`
+      const long = await rt.attachLong(publicText, rt.redactGroupVault?.(groupId, fileName) ?? fileName)
       if (long === undefined) return tooLong(text)
 
       const taskOwner = rt.taskOwners?.get(exec.agent?.id)
@@ -1717,7 +1723,7 @@ export function install(rt) {
           } : {}),
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
-          ...(long.length ? { length: long.length, fullText: text } : {}),
+          ...(long.length ? { length: long.length, fullText: publicText } : {}),
           ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
           ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)
@@ -1780,6 +1786,7 @@ export function install(rt) {
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'Question cards only work in your own chat. In a group, ask in your message instead.'
       if (owner !== undefined && args.allowCustom === true) return 'Group question cards accept listed choices only. Call ask_user with allowCustom: false, or ask for free text in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use ask_user. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
+      args = rt.redactGroupVault?.(id, args) ?? args
       const options = (Array.isArray(args.options) ? args.options : [])
         .map(option => (typeof option === 'string' ? { label: option } : option ?? {}))
         .map(option => ({
@@ -1852,6 +1859,7 @@ export function install(rt) {
       const owner = rt.groupOwners.get(id)
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'View cards only work in your own chat. In a group, ask in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use show_view. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
+      args = rt.redactGroupVault?.(id, args) ?? args
       const checked = checkShownView(args.title, args.view)
       if (checked.error !== undefined) return checked.error
       const title = checked.title
@@ -1939,14 +1947,16 @@ export function install(rt) {
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}:${groupVaultShell(id) ? 1 : 0}`
   }
 
+  const groupVaultShell = id => rt.groupOwners.has(id) && rt.isLocalAgentSession?.(id) !== true
   const hiddenTeamToolsFor = (id) => {
     const hidden = new Set()
     if (!rt.isBotSession(id)) return hidden
     const s = scopeOf(id)
     hidden.add(RELAY_ONLY_TOOL)
+    if (!groupVaultShell(id)) hidden.add(VAULT_SHELL_TOOL)
     if (!s.main) {
       for (const name of MAIN_ONLY_TOOLS) hidden.add(name)
       if (!s.inRoom) {

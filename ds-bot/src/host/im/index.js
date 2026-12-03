@@ -2109,7 +2109,7 @@ export function install(rt) {
         if (bot === undefined) continue
         for (const request of list) {
           const cardKey = `s:${request.id}`
-          if (request.status !== 'pending') continue
+          if (request.status !== 'pending' || request.roomId !== undefined) continue
           const origin = originOf(chatOfBot(botId))
           if (origin === undefined || origin.conn.id !== conn.id) continue
           await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], text('secretAsk', { bot: bot.name, name: request.name }))

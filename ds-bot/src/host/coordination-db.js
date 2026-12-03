@@ -4008,7 +4008,7 @@ export function openCoordinationDb({
       const secretReqs = legacyState?.secretRequests && typeof legacyState.secretRequests === 'object' ? legacyState.secretRequests : {}
       for (const [botId, list] of Object.entries(secretReqs)) {
         for (const req of Array.isArray(list) ? list : []) {
-          if (!req || req.status !== 'pending') continue
+          if (!req || req.status !== 'pending' || req.roomId !== undefined) continue
           const reqId = String(req.id ?? req.name ?? '')
           if (!reqId) continue
           const wId = (req.sessionId && (sessionToWorkId.get(req.sessionId) ?? stmt.getWorkBySession.get(req.sessionId)?.work_id))

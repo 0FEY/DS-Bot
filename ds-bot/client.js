@@ -26110,17 +26110,18 @@ function isSentAdmitted(watch2, { chat, pendingSubmissions, queue: queue2, nextS
   return false;
 }
 var sentTexts = /* @__PURE__ */ new Map();
+var MAX_SENT_DRAFTS = 256;
 var sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ""}`;
 function keepSentDraft({ chatId, sessionId, text, baseline }) {
   const key = sentKey(chatId, sessionId);
   if (text === "") sentTexts.delete(key);
-  else sentTexts.set(key, { text, baseline, admitted: false });
+  else lruSet(sentTexts, key, { text, baseline, admitted: false }, MAX_SENT_DRAFTS);
 }
 function peekSentDraft({ chatId, sessionId }) {
-  return sentTexts.get(sentKey(chatId, sessionId));
+  return lruGet(sentTexts, sentKey(chatId, sessionId));
 }
 function markSentAdmitted({ chatId, sessionId }) {
-  const entry = sentTexts.get(sentKey(chatId, sessionId));
+  const entry = lruGet(sentTexts, sentKey(chatId, sessionId));
   if (entry !== void 0) entry.admitted = true;
 }
 function takeSentDraft({ chatId, sessionId }) {
@@ -30187,8 +30188,27 @@ function motionSettings() {
 function now() {
   return performance.now();
 }
+function hasVisibleFollower() {
+  if (followers <= 0) return false;
+  for (const mark2 of marks) if (mark2.follow && mark2.visible) return true;
+  return false;
+}
+function hasVisibleMark() {
+  for (const mark2 of marks) if (mark2.visible) return true;
+  return false;
+}
+function pauseLoop() {
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  if (timer) {
+    clearTimeout(timer);
+    timer = 0;
+  }
+}
 function kick() {
-  if (frame || looping || marks.size === 0) return;
+  if (frame || looping || marks.size === 0 || document.hidden === true || !hasVisibleMark()) return;
   if (timer) {
     clearTimeout(timer);
     timer = 0;
@@ -30209,7 +30229,10 @@ function loop(time) {
   } finally {
     looping = false;
   }
-  if (hidden || marks.size === 0) return;
+  if (hidden || marks.size === 0 || !hasVisibleMark()) {
+    pauseLoop();
+    return;
+  }
   if (soonest <= 0.03) frame = requestAnimationFrame(loop);
   else if (Number.isFinite(soonest)) timer = setTimeout(() => {
     timer = 0;
@@ -30221,12 +30244,29 @@ function onPointer(event) {
   if (pointer && pointer.x === event.clientX && pointer.y === event.clientY) return;
   pointer = { x: event.clientX, y: event.clientY };
   aimed = false;
-  if (followers > 0) kick();
+  if (hasVisibleFollower()) kick();
 }
 function onPointerLeave() {
   pointer = null;
   aimed = false;
-  if (followers > 0) kick();
+  if (hasVisibleFollower()) kick();
+}
+function onResize() {
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  let changed = false;
+  for (const mark2 of marks) {
+    if (!mark2.canvas) continue;
+    const px = Math.round(mark2.size * (1 + MARGIN * 2) * dpr);
+    if (mark2.canvas.width !== px) {
+      mark2.resize();
+      changed = true;
+    }
+  }
+  if (pointer && hasVisibleFollower()) {
+    aimed = false;
+    changed = true;
+  }
+  if (changed) kick();
 }
 function aim() {
   aimed = true;
@@ -30259,19 +30299,40 @@ function checkRest() {
   const idle = now() - lastInput;
   if (!resting && idle >= REST_MS) {
     resting = true;
-    for (const mark2 of marks) mark2.engine.rest(true);
+    let woke = false;
+    for (const mark2 of marks) {
+      const wasPetting = !!mark2.engine.petting;
+      mark2.engine.rest(true);
+      if (wasPetting) {
+        mark2.dirty = true;
+        woke = true;
+      }
+    }
+    if (woke) kick();
   }
   if (!dozing && idle >= DOZE_MS) {
     dozing = true;
-    for (const mark2 of marks) if (mark2.engine.live && mark2.engine.tier === "lively") mark2.engine.doze(true);
-    kick();
+    let woke = false;
+    for (const mark2 of marks) {
+      if (mark2.engine.live && mark2.engine.tier === "lively") {
+        const before = mark2.engine.state;
+        mark2.engine.doze(true);
+        if (mark2.engine.state !== before) {
+          mark2.dirty = true;
+          woke = true;
+        }
+      }
+    }
+    if (woke) kick();
   }
 }
 function onVisibility() {
-  if (!document.hidden) {
-    for (const mark2 of marks) mark2.sync();
-    kick();
+  if (document.hidden === true) {
+    pauseLoop();
+    return;
   }
+  for (const mark2 of marks) mark2.sync();
+  kick();
 }
 function onSettings() {
   const settings = motionSettings();
@@ -30299,12 +30360,14 @@ function watch() {
   shownSettings = `${settings.tier}|${settings.effects}`;
   shownDark = document.body?.hasAttribute("data-ds-dark-theme") === true;
   window.addEventListener("pointermove", onPointer, { passive: true, capture: true });
+  window.addEventListener("resize", onResize, { passive: true });
   for (const type of INPUTS2) window.addEventListener(type, onInput, { passive: true, capture: true });
   document.documentElement.addEventListener("pointerleave", onPointerLeave);
   document.addEventListener("visibilitychange", onVisibility);
   restTimer = setInterval(checkRest, 5e3);
   if (typeof IntersectionObserver === "function") {
     observer = new IntersectionObserver((records) => {
+      let becameVisible = false;
       for (const record of records) {
         const mark2 = record.target.__btLive;
         if (!mark2) continue;
@@ -30312,9 +30375,11 @@ function watch() {
         if (mark2.visible) {
           mark2.sync();
           aimed = false;
-          kick();
+          becameVisible = true;
         }
       }
+      if (becameVisible) kick();
+      else if (!hasVisibleMark()) pauseLoop();
     });
   }
   if (typeof MutationObserver === "function" && document.body) {
@@ -30329,6 +30394,7 @@ function unwatch() {
   if (!watching || marks.size > 0) return;
   watching = false;
   window.removeEventListener("pointermove", onPointer, { capture: true });
+  window.removeEventListener("resize", onResize);
   for (const type of INPUTS2) window.removeEventListener(type, onInput, { capture: true });
   document.documentElement.removeEventListener("pointerleave", onPointerLeave);
   document.removeEventListener("visibilitychange", onVisibility);
@@ -30340,10 +30406,7 @@ function unwatch() {
   settingsObserver = null;
   reduceQuery?.removeEventListener?.("change", onSettings);
   reduceQuery = null;
-  if (frame) cancelAnimationFrame(frame);
-  if (timer) clearTimeout(timer);
-  frame = 0;
-  timer = 0;
+  pauseLoop();
   stopBuilding();
 }
 var queue = [];
@@ -30392,6 +30455,10 @@ function buildSoon(mark2) {
         queue.splice(queue.indexOf(waiting), 1);
         if (marks.has(waiting)) waiting.attachRig();
       }
+    }
+    if (queue.length === 0) {
+      stopBuilding();
+      return;
     }
     idleSoon(work);
   };
@@ -30482,6 +30549,7 @@ var LiveMark = class {
     this.canvas.style.top = `${-this.size * MARGIN}px`;
     this.scale = px / ((1 + MARGIN * 2) * 100);
     this.dirty = true;
+    kick();
   }
   setFollow(on) {
     if (on === this.follow) return;
@@ -30490,32 +30558,52 @@ var LiveMark = class {
     if (on) aimed = false;
     else this.engine.gaze(null);
     this.dirty = true;
+    kick();
   }
   update({ look, def, size, live, state, follow }) {
+    let changed = false;
     if (look && (look.shape !== this.look.shape || def !== this.def)) {
       this.detachRig();
       this.look = look;
       this.def = def;
       this.inkEpoch = -1;
       if (!this.wantsCanvas) this.attachRig();
+      changed = true;
     } else if (look && look.color !== this.look.color) {
       this.look = look;
       this.inkEpoch = -1;
+      changed = true;
     }
     if (size !== void 0 && size !== this.size) {
       this.size = size;
       this.engine.setOptions({ size });
       this.resize();
+      changed = true;
     }
-    if (live !== void 0) this.engine.setOptions({ live });
-    if (state !== void 0) this.engine.setState(state);
-    if (follow !== void 0) this.setFollow(follow);
+    if (live !== void 0 && live !== this.engine.live) {
+      this.engine.setOptions({ live });
+      changed = true;
+    }
+    if (state !== void 0) {
+      const before = this.engine.state;
+      this.engine.setState(state);
+      if (this.engine.state !== before) changed = true;
+    }
+    if (follow !== void 0 && follow !== this.follow) {
+      this.setFollow(follow);
+      changed = true;
+    }
+    if (!changed) return;
     this.dirty = true;
     kick();
   }
   // Called by the clock: moves on and draws. Returns seconds until it needs a frame.
   step(time) {
-    const elapsed = this.tickedAt ? (time - this.tickedAt) / 1e3 : 1 / 60;
+    const elapsed = this.tickedAt ? Math.max(0, (time - this.tickedAt) / 1e3) : 1 / 60;
+    if (this.engine.settled && !this.dirty && this.tickedAt) {
+      const wait = this.engine.wakeIn();
+      if (wait > elapsed) return wait - elapsed;
+    }
     if ((this.engine.lod === "chip" || this.engine.resting) && elapsed < 1 / 31 && !this.dirty) return 1 / 30 - elapsed;
     if (this.rig === void 0 && !(this.engine.atRest && this.engine.wakeIn() > elapsed)) {
       if (!rigReady(this.look.shape, this.def)) {
@@ -30577,12 +30665,16 @@ var LiveMark = class {
     kick();
   }
   destroy() {
-    this.setFollow(false);
+    if (this.follow) {
+      this.follow = false;
+      followers -= 1;
+    }
     this.detachRig();
     marks.delete(this);
     observer?.unobserve(this.host);
     delete this.host.__btLive;
-    unwatch();
+    if (marks.size === 0) unwatch();
+    else if (!hasVisibleMark()) pauseLoop();
   }
 };
 
@@ -30633,13 +30725,13 @@ function lastTurnFailed(bot, latestTurn) {
   return !(failure.turn >= 1 && latestTurn > failure.turn);
 }
 var useFalse = () => false;
-var hasPendingRequest = (list) => Array.isArray(list) && list.some((entry) => entry?.status === "pending");
+var hasPendingRequest = (list, matches3 = () => true) => Array.isArray(list) && list.some((entry) => entry?.status === "pending" && matches3(entry));
 function botPendingOf(roster, bot) {
   if (bot === void 0) return { learning: false, cardApproval: false, question: false };
   const id = bot.id;
   const part = currentPart(bot);
   const learning = (roster?.learning?.[id]?.length ?? 0) > 0;
-  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id]) || hasPendingRequest(roster?.connectorRequests?.[id]) || hasPendingRequest(roster?.mailRequests?.[id]);
+  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id], (entry) => entry.roomId === void 0) || hasPendingRequest(roster?.connectorRequests?.[id]) || hasPendingRequest(roster?.mailRequests?.[id]);
   const question = roster?.questions?.[part] !== void 0 || roster?.views?.[part] !== void 0;
   return { learning, cardApproval, question };
 }
@@ -34959,8 +35051,12 @@ function userCss(appearance, safe2 = false, doc = globalThis.document) {
   mountUserStylesheet(doc, safe2 ? "" : css ?? "");
   return "";
 }
+function effectiveBackground(appearance, background, safe2 = false) {
+  if (safe2) return void 0;
+  return readAppearance({ background }).background ?? readAppearance(appearance).background;
+}
 function painted({ appearance, background, pictureUrl: pictureUrl2 = () => void 0, safe: safe2 = false }) {
-  const shown = safe2 ? void 0 : readAppearance({ background }).background ?? readAppearance(appearance).background;
+  const shown = effectiveBackground(appearance, background, safe2);
   return { shown, paint: shown === void 0 ? void 0 : backgroundPaint(shown, pictureUrl2) };
 }
 var backgroundShown = (options) => painted(options).paint !== void 0;
@@ -34991,41 +35087,129 @@ function dataUrlToBlob(url, fallbackMime = "") {
   }
 }
 var pictures = /* @__PURE__ */ new Map();
+var failedPictures = /* @__PURE__ */ new Map();
+var pinnedByOwner = /* @__PURE__ */ new Map();
+var pinCounts = /* @__PURE__ */ new Map();
+var MAX_PICTURES = 16;
+var MAX_LOADING_PICTURES = 16;
+var MAX_FAILED_PICTURES = 32;
 var RETRY_MS = 6e4;
+var revokePicture = (url) => {
+  if (typeof URL?.revokeObjectURL !== "function") return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+  }
+};
+var retirePicture = (id) => {
+  const entry = pictures.get(id);
+  if (entry === void 0) return;
+  pictures.delete(id);
+  if (entry.state === "ready") revokePicture(entry.url);
+};
+var evictPictures = () => {
+  let loading = 0;
+  let ready = 0;
+  for (const entry of pictures.values()) {
+    if (entry.state === "loading") loading += 1;
+    if (entry.state === "ready") ready += 1;
+  }
+  while (loading > MAX_LOADING_PICTURES) {
+    let victim;
+    for (const [id, entry] of pictures) {
+      if (entry.state === "loading" && !pinCounts.has(id)) {
+        victim = id;
+        break;
+      }
+    }
+    if (victim === void 0) break;
+    retirePicture(victim);
+    loading -= 1;
+  }
+  while (ready > MAX_PICTURES) {
+    let victim;
+    for (const [id, entry] of pictures) {
+      if (entry.state === "ready" && !pinCounts.has(id)) {
+        victim = id;
+        break;
+      }
+    }
+    if (victim === void 0) return;
+    retirePicture(victim);
+    ready -= 1;
+  }
+};
+function setPinnedPicture(owner, id) {
+  const next = typeof id === "string" && id !== "" ? id : void 0;
+  const previous = pinnedByOwner.get(owner);
+  if (previous === next) return;
+  if (next !== void 0) {
+    pinCounts.set(next, (pinCounts.get(next) ?? 0) + 1);
+    pinnedByOwner.set(owner, next);
+  } else {
+    pinnedByOwner.delete(owner);
+  }
+  if (previous !== void 0) {
+    const count = (pinCounts.get(previous) ?? 0) - 1;
+    if (count > 0) pinCounts.set(previous, count);
+    else pinCounts.delete(previous);
+  }
+  evictPictures();
+}
+function disposePictureCache() {
+  for (const id of pictures.keys()) retirePicture(id);
+  pinnedByOwner.clear();
+  pinCounts.clear();
+  failedPictures.clear();
+}
 function pictureUrl(id, call2, loaded) {
-  const known = pictures.get(id);
-  if (typeof known === "string") return known;
-  if (known instanceof Set) {
-    if (typeof loaded === "function") known.add(loaded);
+  const known = lruGet(pictures, id);
+  if (known?.state === "ready") return known.url;
+  if (known?.state === "loading") {
+    if (typeof loaded === "function") known.waiters.add(loaded);
     return void 0;
   }
-  if (known === void 0 || typeof known === "number" && Date.now() - known > RETRY_MS) {
-    const waiters = /* @__PURE__ */ new Set();
-    if (typeof loaded === "function") waiters.add(loaded);
-    pictures.set(id, waiters);
-    const failed = () => pictures.set(id, Date.now());
-    void call2("background-picture", { id }).then((picture) => {
-      const blob = dataUrlToBlob(picture?.image, picture?.mime);
-      if (blob === null) {
-        failed();
-        return;
-      }
-      let objectUrl;
+  const failedAt = lruGet(failedPictures, id);
+  if (failedAt !== void 0 && Date.now() - failedAt <= RETRY_MS) return void 0;
+  if (failedAt !== void 0) failedPictures.delete(id);
+  const entry = { state: "loading", waiters: /* @__PURE__ */ new Set() };
+  if (typeof loaded === "function") entry.waiters.add(loaded);
+  pictures.delete(id);
+  pictures.set(id, entry);
+  evictPictures();
+  const failed = () => {
+    if (pictures.get(id) !== entry) return;
+    pictures.delete(id);
+    lruSet(failedPictures, id, Date.now(), MAX_FAILED_PICTURES);
+  };
+  void call2("background-picture", { id }).then((picture) => {
+    if (pictures.get(id) !== entry) return;
+    const blob = dataUrlToBlob(picture?.image, picture?.mime);
+    if (blob === null) {
+      failed();
+      return;
+    }
+    let objectUrl;
+    try {
+      objectUrl = URL.createObjectURL(blob);
+    } catch {
+      failed();
+      return;
+    }
+    if (pictures.get(id) !== entry) {
+      revokePicture(objectUrl);
+      return;
+    }
+    pictures.delete(id);
+    pictures.set(id, { state: "ready", url: objectUrl });
+    evictPictures();
+    for (const notify of entry.waiters) {
       try {
-        objectUrl = URL.createObjectURL(blob);
+        notify();
       } catch {
-        failed();
-        return;
       }
-      pictures.set(id, objectUrl);
-      for (const notify of waiters) {
-        try {
-          notify();
-        } catch {
-        }
-      }
-    }, failed);
-  }
+    }
+  }, failed);
   return void 0;
 }
 var SAFE_KEY = "ds-bot.safe-appearance";
@@ -35288,15 +35472,41 @@ function highlightMessage(row, onClear) {
   const timer2 = setTimeout(clear, HIGHLIGHT_MS);
   highlights.set(row, clear);
 }
+var jumps = /* @__PURE__ */ new WeakMap();
+function cancelJumpToMountedMessage(root) {
+  jumps.get(root)?.();
+}
 function jumpToMountedMessage(root, target, currentSession, isCurrent) {
+  if (root !== null && typeof root === "object") cancelJumpToMountedMessage(root);
   const started = Date.now();
-  const find = () => {
-    if (!isCurrent() || Date.now() - started >= 2e3) return;
-    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
-    if (row) highlightMessage(row);
-    else setTimeout(find, 50);
+  let timer2 = 0;
+  let cancelled = false;
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(timer2);
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
   };
-  setTimeout(find, 0);
+  const finish = () => {
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
+  };
+  const find = () => {
+    if (cancelled) return;
+    if (!isCurrent() || Date.now() - started >= 2e3) {
+      finish();
+      return;
+    }
+    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : void 0;
+    if (row) {
+      highlightMessage(row);
+      finish();
+      return;
+    }
+    if (!cancelled) timer2 = setTimeout(find, 50);
+  };
+  if (root !== null && typeof root === "object") jumps.set(root, cancel);
+  timer2 = setTimeout(find, 0);
+  return cancel;
 }
 function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
   if (row) return "found";
@@ -43344,7 +43554,7 @@ function SelectMenu({
   }, isOpen, { priority: ESCAPE_PRIORITY.SELECT_MENU });
   (0, import_react20.useEffect)(() => {
     if (!isOpen || typeof window === "undefined") return void 0;
-    const onResize = () => setResizeTick((count) => count + 1);
+    const onResize2 = () => setResizeTick((count) => count + 1);
     const onDown = (event) => {
       if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return;
       const wrappingLabel = event.target?.closest?.("label");
@@ -43401,12 +43611,12 @@ function SelectMenu({
         }
       }
     };
-    window.addEventListener("resize", onResize);
+    window.addEventListener("resize", onResize2);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("resize", onResize);
+      window.removeEventListener("resize", onResize2);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKey, true);
@@ -44807,6 +45017,7 @@ function SecretToolCell({ sessionId, callId, name, done, content, roster, action
   const bot = roster.byId[sessionId];
   if (!bot) return (0, import_react24.createElement)(CellEmpty);
   const request2 = (roster.secretRequests?.[bot.id] ?? []).find((entry) => entry.callId === callId && (entry.sessionId ?? sessionId) === sessionId);
+  if (request2?.roomId !== void 0) return (0, import_react24.createElement)(CellEmpty);
   if (request2?.status === "pending" && heldCards[heldCardKey("secret", request2.id)] > 0) return (0, import_react24.createElement)(CellEmpty);
   if (request2) return (0, import_react24.createElement)("div", { className: "bt-q-inline" }, (0, import_react24.createElement)(RequestView, { sessionId, bot, request: request2, roster, actions }));
   if (done && /already saved/.test(contentText(content))) {
@@ -44824,7 +45035,7 @@ function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const bot = roster.byId[sessionId];
   if (!bot || currentPart(bot) !== sessionId) return null;
   const drawn = (entry) => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey("secret", entry.id)] > 0);
-  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.status === "pending" && !drawn(entry));
+  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.roomId === void 0 && entry.status === "pending" && !drawn(entry));
   if (waiting.length === 0) return null;
   return (0, import_react24.createElement)("div", { className: "bt-q-dock bt-secret-dock" }, waiting.map((request2) => (0, import_react24.createElement)(SecretCard, { key: JSON.stringify([sessionId, request2.id, request2.kind]), sessionId, bot, request: request2, roster, actions })));
 }
@@ -49531,6 +49742,12 @@ function ColorInput({ label, value, save, hint, scope, disabled = false }) {
 }
 function LookPreview({ roster, prefs, background }) {
   const [, setLoaded] = (0, import_react33.useState)(0);
+  const owner = (0, import_react33.useId)();
+  const pinnedPicture = background?.kind === "image" ? background.image : void 0;
+  (0, import_react33.useLayoutEffect)(() => {
+    setPinnedPicture(owner, pinnedPicture);
+    return () => setPinnedPicture(owner, void 0);
+  }, [owner, pinnedPicture]);
   const paint = background === void 0 ? void 0 : backgroundPaint(background, (id) => pictureUrl(id, call, () => setLoaded((count) => count + 1)));
   const bots = roster.bots ?? [];
   const main = roster.byId?.[roster.mainBotIds?.[0]] ?? bots[0];
@@ -49933,7 +50150,7 @@ function FontField({ label, value, kind = "ui", save, fonts = [], load, disabled
   };
   (0, import_react33.useEffect)(() => {
     if (!isOpen || typeof window === "undefined") return void 0;
-    const onResize = () => setResizeTick((count) => count + 1);
+    const onResize2 = () => setResizeTick((count) => count + 1);
     const onDown = (event) => {
       if (menu.current?.contains?.(event.target) || button.current?.contains?.(event.target)) return;
       close();
@@ -49947,16 +50164,16 @@ function FontField({ label, value, kind = "ui", save, fonts = [], load, disabled
       }
     };
     const viewport = window.visualViewport;
-    window.addEventListener("resize", onResize);
-    viewport?.addEventListener("resize", onResize);
-    viewport?.addEventListener("scroll", onResize);
+    window.addEventListener("resize", onResize2);
+    viewport?.addEventListener("resize", onResize2);
+    viewport?.addEventListener("scroll", onResize2);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
-      window.removeEventListener("resize", onResize);
-      viewport?.removeEventListener("resize", onResize);
-      viewport?.removeEventListener("scroll", onResize);
+      window.removeEventListener("resize", onResize2);
+      viewport?.removeEventListener("resize", onResize2);
+      viewport?.removeEventListener("scroll", onResize2);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKey, true);
@@ -56434,9 +56651,15 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
 var import_react46 = require("react");
 var NONE3 = Object.freeze([]);
 var inboxItems = (roster) => Array.isArray(roster?.inbox?.items) ? roster.inbox.items : NONE3;
+var secretRequestOf = (roster, item) => (roster.secretRequests?.[item.botId] ?? NONE3).find((request2) => request2.id === item.ref);
+var isInboxOnlySecret = (roster, item) => item.kind === "secret" && secretRequestOf(roster, item)?.roomId !== void 0;
 var blocks = (item) => item.group === "decide" && item.taskId === void 0;
 function waitsOf(roster, { botId, roomId }) {
-  const items = inboxItems(roster).filter((item) => roomId !== void 0 ? item.roomId === roomId : item.roomId === void 0 && item.botId === botId);
+  const items = inboxItems(roster).filter((item) => {
+    if (roomId !== void 0) return item.roomId === roomId;
+    if (item.roomId !== void 0 || item.botId !== botId) return false;
+    return !isInboxOnlySecret(roster, item);
+  });
   return { blocking: items.find(blocks), deferred: items.find((item) => !blocks(item)), any: items.length > 0 };
 }
 var LINES = {
@@ -56512,7 +56735,7 @@ var waitingFor = (roster, waits) => {
   const names = [...(waits?.bots ?? []).map((id) => roster.byId[id]?.name), ...(waits?.rooms ?? []).map((id) => roster.roomsById[id]?.name)].filter(Boolean);
   return names.length === 0 ? "" : t("Waiting for {names}", { names: names.join(t(" and ")) });
 };
-var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.inbox === b2.roster.inbox;
+var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.secretRequests?.[a.bot.id] === b2.roster.secretRequests?.[b2.bot.id] && a.roster.inbox === b2.roster.inbox;
 var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, onDragStart }) {
   const id = bot.id;
   const part = currentPart(bot);
@@ -57475,11 +57698,11 @@ function TeamSidebar(props) {
   (0, import_react47.useEffect)(() => () => clearTimeout(requestLapse.current), []);
   const resizedAt = (0, import_react47.useRef)(0);
   (0, import_react47.useEffect)(() => {
-    const onResize = () => {
+    const onResize2 = () => {
       resizedAt.current = performance.now();
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    window.addEventListener("resize", onResize2);
+    return () => window.removeEventListener("resize", onResize2);
   }, []);
   const quiet = (on) => {
     if (on) document.documentElement.setAttribute("data-bt-collapsing", "");
@@ -59276,7 +59499,15 @@ var SHORTCUT_DEFS = [
     classicLabel: "Toggle browser",
     defaultBinding: b("KeyB", { mod: true, shift: true }),
     requiresBrowser: true,
-    plugin: { id: "ds-bot.open-browser", aliases: ["browser", "web"], webModifiers: ["primary", "alt", "shift"] }
+    // In DSH Desktop plugin mode, DSH reserves Mod+Shift+B for its built-in
+    // `botharness.panel.<browser>` panel shortcut (#2876); align desktop plugin
+    // defaults with web's Mod+Alt+Shift+B while keeping standalone DS Bot on Mod+Shift+B.
+    plugin: {
+      id: "ds-bot.open-browser",
+      aliases: ["browser", "web"],
+      desktopModifiers: ["primary", "alt", "shift"],
+      webModifiers: ["primary", "alt", "shift"]
+    }
   },
   { id: "terminal", group: "panels", hosts: DESKTOP_ONLY, label: "Open terminal", defaultBinding: b("Backquote", { ctrl: true }), allowInTerminal: true },
   { id: "details", group: "panels", hosts: DESKTOP_ONLY, label: "Toggle details", defaultBinding: b("KeyD", { mod: true, shift: true }), requiresDetails: true },
@@ -59326,7 +59557,7 @@ function bindingToDshModifiers(binding) {
 function pluginShortcutDefaults(def) {
   const code = def?.defaultBinding?.code;
   if (!code) return {};
-  const desktopModifiers = bindingToDshModifiers(def.defaultBinding);
+  const desktopModifiers = def?.plugin?.desktopModifiers ?? bindingToDshModifiers(def.defaultBinding);
   const webModifiers = def?.plugin?.webModifiers;
   return {
     "desktop:macos": { code, modifiers: desktopModifiers },
@@ -70996,6 +71227,7 @@ function AddChooser({ actions }) {
   );
 }
 var drafts = /* @__PURE__ */ new Map();
+var MAX_PROVIDER_DRAFTS = 64;
 function initialDraft(detail, kind) {
   return {
     id: "",
@@ -71063,7 +71295,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
   }, [notice]);
   const adopt2 = (next, keepDraft2) => {
     const start = initialDraft(next, kind);
-    const remembered = drafts.get(memoryKey);
+    const remembered = lruGet(drafts, memoryKey);
     setDetail(next);
     setBase(start);
     if (keepDraft2 && remembered && remembered.base === JSON.stringify(start)) setDraftState({ ...remembered.draft, key: "" });
@@ -71096,7 +71328,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       if (patch2.api === GEMINI && current2.api !== GEMINI) next.models = toGemini(next.models);
       if (detail) {
         const { key: _key, ...kept } = next;
-        drafts.set(memoryKey, { base: JSON.stringify(base), draft: kept });
+        lruSet(drafts, memoryKey, { base: JSON.stringify(base), draft: kept }, MAX_PROVIDER_DRAFTS);
       }
       return next;
     });
@@ -75406,6 +75638,38 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
+  {
+    "version": "0.4.6",
+    "date": "2026-12-03",
+    "notes": {
+      "zh": {
+        "items": [
+          "桌面端提速与宿主低内存：全面优化桌面端冷启动、代码分包、渲染与切聊响应速度；宿主自动卸载空闲会话显著降低长驻内存占用",
+          "多项目文件夹支持：单个 Bot 与群聊支持配置多个项目文件夹协同工作",
+          "本地 Agent 配额按需查看：在「设置 → 本地 Agent」支持按需查看与手动刷新配额（首接 Antigravity，带缓存不后台轮询）",
+          "经典会话追踪与归档预览：新增经典会话多标签、提示词追踪、子代理切换与底部统计，归档设置新增不活跃经典会话候选预览",
+          "自动记忆复盘与内置技能目录：支持为自动记忆复盘单独选择模型或关闭，并新增可选启用的内置验证技能目录",
+          "群协作、委派与上下文可靠性加固：群详情新增只读委派状态与等待起始时间；修复 429 限流或同级暂停导致的委派卡住、孤立 tool_use 400 报错、群回复泄漏思考标签与内容拦截后的干净换段恢复",
+          "安全、隐私与桌面运行时加固：全面收紧宿主、外部 API、密钥与符号链接边界，拦截隐私 Bot 经 IM 发起的隐私审批，加固微信 SSRF、本地 MCP 防 DNS 重绑定与桌面代理桥接",
+          "IM、连接器与本地 CLI 体验优化：长 IM 目标菜单支持滚动搜索；新增 Slack 瞬时 5xx/限流自动重试；修复 Telegram 链接参数、IMAP 纯 HTML 邮件正文、Codex 代理绕过与 MCP 重试重复弹提问卡，以及 macOS 设置遮罩与 Windows 插件标题栏细节"
+        ],
+        "intro": "大幅优化桌面端启动、切聊天与宿主内存占用，新增 Bot/群多项目文件夹、本地 Agent 配额按需查看、经典会话追踪与自动记忆复盘设置，并集中加固委派协作、上下文换段与安全隐私边界。"
+      },
+      "en": {
+        "items": [
+          "Faster Desktop & Lower Host Memory: optimized cold startup, bundle splitting, rendering, and chat switching, while automatically unloading idle team sessions in the host pool to cut memory footprint",
+          "Multiple Project Folders: Bots and group chats can now be configured with multiple project folders at once",
+          "On-Demand Local Agent Quotas: inspect and manually refresh local CLI agent quotas under Settings → Local agents (starting with Antigravity) with TTL caching and zero background polling",
+          "Classic Session Trace & Archive Preview: added Classic session tabs, prompt trace inspection, subagent selector, footer stats, and an off-by-default preview of inactive Classic sessions in Archived settings",
+          "Memory Review Controls & Built-in Catalog Skills: configure a dedicated model or disable automatic memory review, and enable optional built-in Catalog skills for verified work",
+          "Delegation, Compaction & Recovery Reliability: added read-only group delegation status and wait start timestamps; fixed delegation stalls under 429/paused siblings, orphan tool_use 400 recovery, reasoning-tag leaks in group replies, and clean-part recovery after content blocks",
+          "Security, Privacy & Desktop Runtime Hardening: tightened host, External API, secret, and symlink guards; blocked Private Bot privacy approvals over IM; hardened Weixin SSRF, loopback MCP DNS-rebinding protection, GIT_CONFIG_* isolation, and desktop proxy-bridge framing",
+          "IM, Connectors & Local CLI Polish: scrollable searchable IM target menus, Slack transient 5xx/rate-limit retries, Telegram link query and IMAP HTML mail fixes, Codex proxy bypass and MCP ask_user deduplication, plus macOS Settings scrim and Windows plugin caption fixes"
+        ],
+        "intro": "Faster desktop startup, rendering, and lower host memory usage, plus multi-project folders for Bots and groups, on-demand local agent quota probing, Classic session trace inspection, automatic memory review controls, and major delegation, compaction, and security hardening."
+      }
+    }
+  },
   {
     "version": "0.4.5",
     "date": "2026-12-01",
@@ -80206,28 +80470,77 @@ function headerNavigation(entries2, face) {
     }
   };
 }
-function installHeaderNavigation(slots, face, component, priority) {
+var DEFAULT_WINDOW_MS = 1e3;
+var DEFAULT_MAX_REGISTRATIONS = 10;
+function installHeaderNavigation(slots, face, component, priority, {
+  windowMs = DEFAULT_WINDOW_MS,
+  maxRegistrations = DEFAULT_MAX_REGISTRATIONS,
+  now: now2 = () => Date.now(),
+  warn = (message) => console.warn(message)
+} = {}) {
   const name = "conversation.session.header";
   let source;
   let dispose;
+  let disposed = false;
+  let refreshing = false;
+  let pending = false;
+  let tripped = false;
+  const timestamps = [];
   const refresh = () => {
-    const entries2 = slots.entries(name).filter((entry) => entry.component !== component);
-    const next = navigationEntry(entries2);
-    if (dispose && source === next) return;
-    dispose?.();
-    source = next;
-    dispose = slots.register({ name, priority: freePriority(entries2, { priority }), ...headerNavigation(entries2, face) }, component);
+    if (disposed || tripped) return;
+    if (refreshing) {
+      pending = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      for (; ; ) {
+        pending = false;
+        if (disposed || tripped) return;
+        const entries2 = slots.entries(name).filter((entry) => entry.component !== component);
+        const next = navigationEntry(entries2);
+        if (dispose && source === next) return;
+        if (dispose) {
+          const t2 = now2();
+          while (timestamps.length > 0 && t2 - timestamps[0] >= windowMs) timestamps.shift();
+          if (timestamps.length >= maxRegistrations) {
+            tripped = true;
+            warn(`ds-bot: header navigation slot "${name}" exceeded ${maxRegistrations} re-registrations in ${windowMs}ms; circuit breaker tripped`);
+            return;
+          }
+          timestamps.push(t2);
+        }
+        const previous = dispose;
+        dispose = void 0;
+        source = next;
+        previous?.();
+        dispose = slots.register({ name, priority: freePriority(entries2, { priority }), ...headerNavigation(entries2, face) }, component);
+        if (!pending) return;
+      }
+    } finally {
+      refreshing = false;
+      pending = false;
+    }
   };
   const unsubscribe = slots.subscribe(name, refresh);
   try {
     refresh();
   } catch (error) {
+    disposed = true;
     unsubscribe();
     throw error;
   }
   return () => {
+    disposed = true;
+    tripped = false;
+    refreshing = false;
+    pending = false;
+    source = void 0;
+    timestamps.length = 0;
     unsubscribe();
-    dispose?.();
+    const current2 = dispose;
+    dispose = void 0;
+    current2?.();
   };
 }
 
@@ -81202,6 +81515,7 @@ function proposalCards({ proposals = [], settled = [], failures = {} }) {
 // src/client/learning-card.js
 var import_react95 = require("react");
 var failedAnswers = /* @__PURE__ */ new Map();
+var MAX_FAILED_ANSWERS = 128;
 function PendingLearning({ sessionId, useRoster, actions }) {
   const roster = useRoster((value) => value);
   const bot = roster.byId?.[sessionId];
@@ -81227,7 +81541,7 @@ function PendingLearning({ sessionId, useRoster, actions }) {
   }, [open]);
   if (proposals.length === 0) return null;
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) });
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS);
     else failedAnswers.delete(proposal.id);
   };
   const onResolved = (id) => {
@@ -81256,7 +81570,7 @@ function PendingLearningPanel({ proposals, actions, onFailure, onResolved, close
     proposals.map((proposal) => (0, import_react95.createElement)(ProposalCard, {
       key: proposal.id,
       proposal,
-      initialError: failedAnswers.get(proposal.id)?.error,
+      initialError: lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions
@@ -81417,7 +81731,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
   });
   if (cards.length === 0) return null;
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) });
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS);
     else failedAnswers.delete(proposal.id);
     setFailed((current2) => answerFailure(current2, proposal, failure));
   };
@@ -81430,7 +81744,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
     { className: "bt-q-inline", key: proposal.id },
     (0, import_react95.createElement)(ProposalCard, {
       proposal,
-      initialError: failed[proposal.id]?.error ?? failedAnswers.get(proposal.id)?.error,
+      initialError: failed[proposal.id]?.error ?? lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions
@@ -81590,7 +81904,7 @@ function hasOwnAction(item, bot, roster, hooks) {
     case "view":
       return Boolean(roster.views?.[item.sessionId]);
     case "secret":
-      return Boolean(bot && (roster.secretRequests?.[item.botId] ?? []).some((entry) => entry.id === item.ref));
+      return Boolean(bot && secretRequestOf(roster, item));
     case "connector":
       return Boolean(bot && (roster.connectorRequests?.[item.botId] ?? []).some((entry) => entry.id === item.ref));
     case "mail":
@@ -81683,7 +81997,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return view ? (0, import_react96.createElement)(PendingView, { sessionId: item.sessionId, view, actions, inline: true }) : compact2("Open in chat", open);
     }
     case "secret": {
-      const request2 = (roster.secretRequests?.[item.botId] ?? []).find((entry) => entry.id === item.ref);
+      const request2 = secretRequestOf(roster, item);
       return request2 && bot ? (0, import_react96.createElement)(SecretCard, { sessionId: request2.sessionId ?? currentPart(bot), bot, request: request2, roster, actions, inline: true }) : compact2("Open in chat", open);
     }
     case "connector": {
@@ -81727,7 +82041,7 @@ function TriageCard({ item, gone, roster, actions, hooks, itemRef }) {
   const room2 = item.roomId === void 0 ? void 0 : roster.roomsById?.[item.roomId];
   const who = [bot?.name, room2?.name].filter(Boolean).join(" · ");
   const summary = inboxSummary(item, t, (id) => roster.byId?.[id]?.name);
-  const showOpenLink = !gone && hasOwnAction(item, bot, roster, hooks);
+  const showOpenLink = !gone && !isInboxOnlySecret(roster, item) && hasOwnAction(item, bot, roster, hooks);
   return (0, import_react96.createElement)(
     "article",
     {
@@ -85987,17 +86301,84 @@ function createSwitchWindow(settle) {
 // src/client/user-text-rule.js
 var BOT_MENTION_ID = "bot-mention";
 var ORDER2 = 5;
-function botMentionRule(bots) {
+var EMPTY_REFERENCES = Object.freeze([]);
+var DEFAULT_MAX_CACHE = 64;
+function sameReferences(a, b2) {
+  if (a === b2) return true;
+  if (a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b2[i]) return false;
+  return true;
+}
+function sameRefs(a, b2) {
+  if (a === b2) return true;
+  if (a === void 0 || b2 === void 0 || a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.start !== b2[i]?.start || a[i]?.end !== b2[i]?.end || a[i]?.botId !== b2[i]?.botId) return false;
+  }
+  return true;
+}
+function findSpanFrom(spans, sorted, from) {
+  if (spans.length === 0) return void 0;
+  if (!sorted) return spans.find((item) => item.start >= from);
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
+    if (spans[mid].start < from) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < spans.length ? spans[lo] : void 0;
+}
+function botMentionRule(bots, { resolve: resolve2 = resolvedMentionSpans, maxCache = DEFAULT_MAX_CACHE } = {}) {
   const named = bots.filter((bot) => bot?.name);
+  const cache = /* @__PURE__ */ new Map();
+  const spansFor = (text, time, references, refs) => {
+    const hit = cache.get(text);
+    if (hit !== void 0 && hit.time === time && sameReferences(hit.references, references) && sameRefs(hit.refs, refs)) {
+      cache.delete(text);
+      cache.set(text, hit);
+      return hit;
+    }
+    const resolved = resolve2(text, named, time, { references, refs });
+    const spans = [];
+    let sorted = true;
+    for (const item of resolved) {
+      if (item.bot === void 0) continue;
+      if (spans.length > 0 && item.start < spans[spans.length - 1].start) sorted = false;
+      spans.push({
+        start: item.start,
+        end: item.end,
+        botId: item.bot.id,
+        label: item.renamed ? item.bot.name : text.slice(item.start + 1, item.end)
+      });
+    }
+    const entry = {
+      time,
+      references: references.length > 0 ? [...references] : EMPTY_REFERENCES,
+      refs: refs === void 0 ? void 0 : refs.map((ref) => ({ start: ref.start, end: ref.end, botId: ref.botId })),
+      spans,
+      sorted
+    };
+    if (maxCache > 0) {
+      if (cache.has(text)) cache.delete(text);
+      else if (cache.size >= maxCache) cache.delete(cache.keys().next().value);
+      cache.set(text, entry);
+    }
+    return entry;
+  };
   return {
     id: BOT_MENTION_ID,
     order: ORDER2,
     match(text, from, context) {
-      if (named.length === 0) return void 0;
-      const references = context.read("sessionLabels") ?? [];
-      const span = resolvedMentionSpans(text, named, context.read("botMentionTime"), { references, refs: context.read("botMentionRefs") }).find((item) => item.bot !== void 0 && item.start >= from);
+      if (named.length === 0 || typeof text !== "string" || from >= text.length || !text.includes("@")) return void 0;
+      const rawTime = context.read("botMentionTime");
+      const time = Number.isFinite(rawTime) ? rawTime : void 0;
+      const references = context.read("sessionLabels") ?? EMPTY_REFERENCES;
+      const refs = context.read("botMentionRefs");
+      const entry = spansFor(text, time, references, refs);
+      const span = findSpanFrom(entry.spans, entry.sorted, from);
       if (span === void 0) return void 0;
-      return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.bot.id, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) } };
+      return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.botId, label: span.label } };
     }
   };
 }
@@ -86269,6 +86650,24 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage: loadImag
     renderFactorySlot,
     actions
   });
+}
+function isPrivateQueue(roster, sessionId) {
+  if (!roster.ready || !sessionId) return false;
+  if (roster.rooms?.some((room2) => room2.id === sessionId || room2.sessionId === sessionId || room2.ownParts?.includes(sessionId) || room2.parts?.includes(sessionId))) return false;
+  const bot = roster.byId?.[sessionId];
+  if (bot?.tasks?.some((task) => task.roomId != null && (task.sessionId === sessionId || task.parts?.includes(sessionId)))) return false;
+  return bot !== void 0 || roster.agentOf?.[sessionId] !== void 0;
+}
+function SessionQueueDock(props) {
+  const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage, renderFactorySlot, actions } = props;
+  const parent = useSession((s) => s.subagent?.address?.parentSessionId);
+  const privateQueue = useRoster((roster) => isPrivateQueue(roster, parent ?? sessionId));
+  const queue2 = useSessionQueues((queues) => queues?.[sessionId]) ?? EMPTY_QUEUE;
+  const running = useSession((s) => s.running) === true;
+  const queueMutable = useSession((s) => s.subagent == null || s.subagent.address?.mode === "continuable");
+  if (privateQueue) return (0, import_react107.createElement)(QueueDock, props);
+  if (queue2.length === 0) return null;
+  return (0, import_react107.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions });
 }
 var QUEUE_CSS = `
 .bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
@@ -87105,10 +87504,12 @@ function apply(ctx) {
   ctx.effect(() => store.attachWindowListeners(window), "ds-bot: follow other windows and visits");
   const refreshed = /* @__PURE__ */ new Set();
   const foldWrites = sectionFoldWrites();
+  const sessionQueues = createSource(void 0);
   const { pull, reset: resetPull } = createTeamPull({
     call,
     store,
     foldWrites,
+    onLiveValue: (value) => sessionQueues.set(value.sessionQueues),
     onChatsRemoved: (gone) => {
       pruneRemovedChatDrafts(gone, questionDrafts);
     },
@@ -87153,6 +87554,10 @@ function apply(ctx) {
         ui.set((state) => state.bootFailed ? { ...state, bootFailed: false } : state);
       } catch (error) {
         if (!stopped) {
+          if (sessionQueues.getSnapshot() !== void 0) {
+            sessionQueues.set(void 0);
+            resetPull();
+          }
           console.warn("[ds-bot] state", error);
           if (error?.code === "HTTP_404") {
             misses += 1;
@@ -87266,6 +87671,7 @@ ${rules.join("\n")}` : rules.join("\n");
     let key = "";
     let releaseTokens = null;
     let activeTheme = null;
+    const pictureOwner = {};
     let ownBackground = false;
     const skin = writeSkinSurfaceVars(document, () => activeTheme === null || ownBackground ? {} : readSkinSurfaceVars(document, activeTheme));
     let skinRaf = 0;
@@ -87305,6 +87711,8 @@ ${rules.join("\n")}` : rules.join("\n");
       const open = shownSessionId();
       const chat = open === void 0 ? void 0 : snapshot.byId?.[open] ?? snapshot.roomsById?.[open];
       const safe2 = safeAppearance();
+      const shownBackground = effectiveBackground(prefs.appearance, chat?.background, safe2);
+      setPinnedPicture(pictureOwner, shownBackground?.kind === "image" ? shownBackground.image : void 0);
       const lookCss = [
         appearanceCss({ appearance: prefs.appearance, theme: themes[id], background: chat?.background, pictureUrl: (picture) => pictureUrl(picture, call, render), safe: safe2, user: false }),
         dshAppearanceCss({ appearance: prefs.appearance, fonts: false })
@@ -87353,6 +87761,8 @@ ${rules.join("\n")}` : rules.join("\n");
       offShown();
       offSafe();
       stopSafe();
+      setPinnedPicture(pictureOwner, void 0);
+      disposePictureCache();
       look.remove();
       userSheet.remove();
       offTheme();
@@ -87400,23 +87810,40 @@ ${rules.join("\n")}` : rules.join("\n");
       openReview = void 0;
     }, "ds-bot: change review opener");
   });
+  let cancelMessageJump = null;
+  ctx.effect(() => () => {
+    cancelMessageJump?.();
+    cancelMessageJump = null;
+  }, "ds-bot: message jump");
+  let changesReviewTimer = 0;
+  const cancelChangesReview = () => {
+    if (changesReviewTimer !== 0) clearInterval(changesReviewTimer);
+    changesReviewTimer = 0;
+  };
+  ctx.effect(() => cancelChangesReview, "ds-bot: changes review");
   const openChangesReview = (changes, tries = 60) => {
+    cancelChangesReview();
     actions.openSession(changes.sessionId);
     let left = tries;
+    const finish = (timer3) => {
+      if (changesReviewTimer === timer3) changesReviewTimer = 0;
+      clearInterval(timer3);
+    };
     const timer2 = setInterval(() => {
       if (mainView() === changes.sessionId) {
         try {
           openReview(changes);
-          clearInterval(timer2);
+          finish(timer2);
           return;
         } catch {
         }
       }
       if ((left -= 1) <= 0) {
-        clearInterval(timer2);
+        finish(timer2);
         actions.notice(t("This window cannot open the change review"));
       }
     }, 100);
+    changesReviewTimer = timer2;
   };
   const after = (promise) => promise.then(async (value) => {
     await pull().catch(() => {
@@ -87545,12 +87972,15 @@ ${rules.join("\n")}` : rules.join("\n");
       show2(target);
       const jump = messageJumpTarget(id, message);
       const seq = nav.actions.navSeq();
-      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq());
+      cancelMessageJump?.();
+      cancelMessageJump = jump && target === id ? jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq()) : null;
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
     openAgentSession: (sessionId) => {
       nav.bumpNavSeq();
+      cancelMessageJump?.();
+      cancelMessageJump = null;
       const fromInbox = ui.getSnapshot().inbox === true;
       ui.set((state) => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: "details", renaming: false, tab: null, task: null, taskDeck: null }));
       setPlain(true);
@@ -87687,6 +88117,7 @@ ${rules.join("\n")}` : rules.join("\n");
   }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
+    hooks: { roster, sessionQueues },
     updateQueue: async (itemId, action) => await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment)
   });
@@ -87813,7 +88244,14 @@ ${rules.join("\n")}` : rules.join("\n");
   ctx.inject(["sidebarRight"], (scope) => {
     scope.effect(() => {
       let open = rightColumnOpen(document);
-      const switchWindow = createSwitchWindow((done) => setTimeout(done, 400));
+      let switchTimer = 0;
+      const switchWindow = createSwitchWindow((done) => {
+        clearTimeout(switchTimer);
+        switchTimer = setTimeout(() => {
+          switchTimer = 0;
+          done();
+        }, 400);
+      });
       const collapseColumn = () => {
         try {
           if (callServiceMethod(scope, "sidebarRight", "isExpanded")) callServiceMethod(scope, "sidebarRight", "toggleExpanded");
@@ -87859,6 +88297,7 @@ ${rules.join("\n")}` : rules.join("\n");
         drawer = next;
       });
       return () => {
+        clearTimeout(switchTimer);
         observer2.disconnect();
         releaseDirectMounted();
         mountedFiber.dispose();
@@ -88084,7 +88523,7 @@ ${rules.join("\n")}` : rules.join("\n");
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).
-    () => shadow("conversation.input.dock", { id: "queue", order: 20, priority: BOT_PRIORITY, inject: queueFace }, QueueDock)
+    () => shadow("conversation.input.dock", { id: "queue", order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock)
   ];
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, "return"), "ds-bot: return styles");
   ctx.effect(() => installCompiledStyles(COMPUTER_CSS, "computer"), "ds-bot: computer styles");

@@ -24,6 +24,7 @@ import {
   HISTORY_PAGE,
   HISTORY_TIMEOUT_MS,
   INSTANT_WORK_TOOLS,
+  MESSAGE_INLINE_MAX,
   ROOM_REPLY_TIMEOUT_MS,
   ROOM_STEP_GAP_MS,
   ROOM_WORK_GRACE_MS,
@@ -49,6 +50,7 @@ import {
   waitsOnMember,
 } from './room-message.js'
 import { createRoomReports } from './room-reports.js'
+import { redactDeep } from './secrets.js'
 import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { GROUP_REF, output } from './tools.js'
 import { failureLine } from './turns.js'
@@ -130,7 +132,7 @@ export const lineText = (line, text = line.text) => {
   const body = [text, ...(line.presented ?? []).map(presentedLine)].filter(Boolean).join('\n')
   return `${speakerOf(line)}: ${body}`
 }
-const transcript = (lines, textOfLine = line => line.text) => lines.map(line => lineText(line, textOfLine(line))).join('\n')
+const transcript = (lines, textOfLine = line => line.text, project = line => line) => lines.map(line => lineText(project(line), textOfLine(line))).join('\n')
 
 // Models often echo the transcript format ("Name: …") despite the instruction.
 export const stripOwnName = (name, text) => text.replace(new RegExp(`^\\s*\\**${escapeRegExp(name)}\\**\\s*[:：]\\s*`), '').trim()
@@ -203,6 +205,13 @@ const roomKickoff = language => `The user just created this group and has not wr
 
 const lostSession = error => error?.code === 'session/not-found' || /\bis corrupt\b|\bcorrupt session log\b/i.test(String(error?.message ?? ''))
 const fileLine = file => `[File "${file.name}" (${file.bytes} bytes) attached]`
+const lineOverflow = line => {
+  if (line?.files?.length !== 1 || typeof line.botId !== 'string' || line.kind !== undefined) return undefined
+  const [file] = line.files
+  if (line.overflow === true || /^\[A long message: \d+ characters\. Its start is below; all of it is in the attached file\. Read the file before you act on it\./.test(line.text)) return file
+  // Legacy Bot posts can lose the preview marker; their linked file still has the overflow writer's name and size.
+  if (file.bytes > MESSAGE_INLINE_MAX && /^Post from .*\.txt$/su.test(file.name)) return file
+}
 const POST_HEADER = /^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/
 const digestOf = text => createHash('sha256').update(String(text ?? '')).digest('hex').slice(0, 16)
 
@@ -296,7 +305,7 @@ export function extractGroupSessionLines(events, botNameOf = () => undefined) {
         const presented = presentedFiles(source.presented)
         const botId = source.senderSessionId
         const who = source.senderName ?? botNameOf(botId) ?? 'Bot'
-        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(source.duration === undefined ? {} : { duration: source.duration }), ...time })
+        lines.push({ who, ...(botId ? { botId } : {}), text, ...(files.length > 0 ? { files } : {}), ...(source.externalPost === true && Number.isInteger(source.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(source.duration === undefined ? {} : { duration: source.duration }), ...time })
       }
       continue
     }
@@ -461,8 +470,9 @@ export function install(rt) {
   }
 
   const memberText = room => (line) => {
-    const whole = line.length === undefined ? line.text : rt.ledger.record(bookOf(room.id), line.seq)?.text
-    if (whole === undefined) return `${line.text}… (cut; ${line.length} characters in all, the rest was not kept)`
+    const source = line.length === undefined ? line : rt.ledger.record(bookOf(room.id), line.seq)
+    const whole = source === undefined ? undefined : projectRoomLine(room, source).text
+    if (whole === undefined) return `${projectRoomLine(room, line).text}… (cut; ${line.length} characters in all, the rest was not kept)`
     const shown = headOf(whole, GROUP_LINE_READ)
     return whole.length > shown.length ? `${shown}… (cut; ${whole.length} characters in all)` : shown
   }
@@ -589,11 +599,33 @@ export function install(rt) {
   // `room.seq` starts at 1 in every room, so a key of the seq alone would collide across rooms.
   // Exported so a test can pin the key space without pretending to drive the whole round.
   const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
+  const maskRoomLine = (line, mask, fileMask = mask) => {
+    let projected = line
+    for (const field of ['text', 'message', 'detail', 'helper', 'path', 'title', 'next', 'changes']) {
+      if (line[field] === undefined) continue
+      const value = mask(line[field])
+      if (value !== line[field]) projected = { ...projected, [field]: value }
+    }
+    for (const field of ['presented', 'files', 'images']) {
+      if (!Array.isArray(line[field])) continue
+      const files = line[field].map(fileMask)
+      if (files.some((file, index) => file !== line[field][index])) projected = { ...projected, [field]: files }
+    }
+    return projected.text === line.text ? projected : { ...projected, mentionRefs: undefined }
+  }
+  const projectRoomLine = (room, line, options) => {
+    const id = rt.sessionOfRoom(room)
+    return maskRoomLine(line, value => rt.redactGroupVault?.(id, value, options) ?? value, file =>
+      rt.projectGroupFile?.(id, file, options) ?? file)
+  }
   // Read-only observation point for tests: it only reads the keys already in the table, never
   // takes part in a write, and scopes itself to one room through the `bookOf` prefix above.
   rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
   const appendLine = (room, line, references) => {
     ensureRoomLog(room)
+    if (lineOverflow(line) !== undefined) line = { ...line, overflow: true }
+    const projected = projectRoomLine(room, line, { storage: true })
+    if (projected !== line) line = { ...projected, eventSeq: undefined }
     room.seq += 1
     const record = { ...line, seq: room.seq, time: line.time ?? Date.now() }
     if (line.kind === undefined && typeof line.text === 'string') {
@@ -623,7 +655,8 @@ export function install(rt) {
     return record
   }
   const drawLine = (room, record) => {
-    rt.roomLineAdded?.(room, record)
+    const projected = projectRoomLine(room, record)
+    rt.roomLineAdded?.(room, projected)
     if (!memberLine(record)) return record
     // Insert in seq order, not plain append: a ledger-gated line draws after its write
     // resolves while an ungated line with a higher seq may already be in the window — the
@@ -632,7 +665,7 @@ export function install(rt) {
     const at = Number.isInteger(line.seq) ? room.log.findIndex(other => Number.isInteger(other.seq) && other.seq > line.seq) : -1
     room.log = (at === -1 ? [...room.log, line] : [...room.log.slice(0, at), line, ...room.log.slice(at)]).slice(-ROOM_LOG_MAX)
     for (const listener of roomLineListeners) {
-      try { listener(room, record) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
+      try { listener(room, projected) } catch (error) { rt.warn('ds-bot: room line listener failed: %s', error) }
     }
     return record
   }
@@ -726,7 +759,7 @@ export function install(rt) {
       // A session row is the group Session's own copy of a line, never a row for the client.
       && line.session !== true
       && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
-    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(rowOf).filter(Boolean)
+    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(line => rowOf(projectRoomLine(room, line))).filter(Boolean)
     return { rows, open: end === undefined }
   }
   const groupRows = (roomId, from, to, anchor) => rowsView(roomId, from, to, anchor).rows
@@ -814,39 +847,64 @@ export function install(rt) {
     const records = anchor === -1 ? book : book.slice(0, anchor)
     if (records.some((record, i) => record.seq !== i + 1)
       || (anchor === -1 ? records.length !== room.seq : book[anchor].from > records.length + 1)) return null
+    const project = rows => rows?.map(line => projectRoomLine(room, line)) ?? null
     if (marker.index === 260 && preview.length - marker.index - marker[0].length === 100) {
-      return restoreRelayWindow(preview, records, marker)
+      return project(restoreRelayWindow(preview, records, marker))
     }
     let replies
     try { replies = JSON.parse(preview)?.replies } catch { /* a cut can break JSON syntax */ }
     if (Array.isArray(replies) && replies.some(reply => typeof reply?.text === 'string' && REPLY_ELISION.test(reply.text))) {
       const restored = restoreTrimmedReplies(replies, records)
-      if (restored !== null) return restored
+      if (restored !== null) return project(restored)
     }
-    return restoreRelayWindow(preview, records, marker)
+    return project(restoreRelayWindow(preview, records, marker))
   }
 
   const groupSearch = (roomId, query, page) => {
     const room = rt.roomOf(roomId)
     if (room !== undefined) ensureRoomLog(room)
-    return searchGroupBook(rt.ledger.records(bookOf(roomId)), query, page)
+    return searchGroupBook(rt.ledger.records(bookOf(roomId)).map(line => projectRoomLine(room, line)), query, page)
   }
 
   Object.assign(rt, {
-    keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch,
+    keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch, projectRoomLine,
     logRoom: (room, line) => say(room, line),
+    roomsMatchingVault: mask => Object.values(rt.state.rooms).filter(room => {
+      // The matches may occur only past the preview, in immutable attachment bytes.
+      const matches = line => lineOverflow(line) !== undefined || maskRoomLine(line, value => redactDeep(value, mask)) !== line
+      // A retained group Session can also hold a post that hasn't reached the room ledger.
+      return room.sessionId !== undefined || room.parts?.length > 0 || rt.hasGroupMemory?.(room.id)
+        || rt.ledger.records(bookOf(room.id)).some(matches) || room.log?.some(matches)
+    }).map(room => room.id),
+    roomOverflow,
+    scrubGroupVaultPosts: async (mask) => {
+      for (const room of Object.values(rt.state.rooms)) {
+        const scrub = line => maskRoomLine(lineOverflow(line) === undefined ? line : { ...line, overflow: true }, value => redactDeep(value, mask))
+        if (!await rt.ledger.mergeRecords(bookOf(room.id), [], scrub)) return false
+        if (Array.isArray(room.log)) room.log = room.log.map(scrub)
+      }
+      return true
+    },
     onRoomLine: (listener) => {
       roomLineListeners.add(listener)
       return () => roomLineListeners.delete(listener)
     },
     backfillGroupLog,
-    groupLinesAfter: async (roomId, since) => rt.ledger.after(bookOf(roomId), since).filter(memberLine),
+    groupLinesAfter: async (roomId, since) => rt.ledger.after(bookOf(roomId), since).filter(memberLine)
+      .map(line => projectRoomLine(rt.roomOf(roomId), line)),
     groupLine: async (roomId, seq) => {
       const record = rt.ledger.record(bookOf(roomId), seq)
-      return memberLine(record) ? record : undefined
+      return memberLine(record) ? projectRoomLine(rt.roomOf(roomId), record) : undefined
     },
-    searchGroupLog: async (roomId, query) => rt.ledger.search(bookOf(roomId), query, { filter: memberLine }),
+    searchGroupLog: async (roomId, query) => (await rt.ledger.search(bookOf(roomId), query, { filter: memberLine }))
+      .map(line => projectRoomLine(rt.roomOf(roomId), line)),
   })
+
+  function roomOverflow(room, id) {
+    if (id === undefined) return undefined
+    const find = lines => lines.map(lineOverflow).find(file => file?.attachmentId === id)
+    return find(room.log ?? []) ?? find(rt.ledger.records(bookOf(room.id)))
+  }
 
   const noteFailure = (room, member, failure) => {
     const { code, status, requestId, message } = failure
@@ -1838,6 +1896,7 @@ export function install(rt) {
   const activeWorkIdForSession = (sessionId, info) => {
     const explicit = info?.workId ?? info?.work ?? info?.batchKey
     if (typeof explicit === 'string' && explicit !== '') return explicit
+    if (info?.role === 'secret') return undefined
     const owner = rt.groupOwners.get(sessionId)
     if (owner === undefined) return undefined
     const waiter = info?.role === 'room' ? rt.roomWaiters.get(info.exchangeId) : undefined
@@ -2273,6 +2332,7 @@ export function install(rt) {
       ...(error !== undefined ? { error } : {}),
     })
     if (res.alreadyTerminal) return { wokenCount: 0, usedFirstPost: false }
+    if (outcome === 'stopped') rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId)
     if (!disposed && rt.roomOf(room.id) === room && !signal?.aborted && !round?.abort?.signal.aborted) {
       for (const asker of res.wokenAskers ?? []) await wakeRoomClarification(asker, 'answer')
     }
@@ -2870,6 +2930,7 @@ export function install(rt) {
   // restarts recover completed results, adopt queued/running turns via group-owned observers,
   // or visibly pause yielded/interrupted work as `needs_verification` instead of blindly stopping.
   rt.settleRoomBatches = async () => {
+    const resumedSecrets = await rt.recoverGroupSecretAnswers?.()
     if (typeof rt.hasExistingCoordDb === 'function' && !rt.hasExistingCoordDb()) return
     const handle = writableDb()
     if (handle === null) return
@@ -2885,9 +2946,11 @@ export function install(rt) {
     })
     const wokenThisPass = new Set()
     for (const snapshot of active) {
+      if (resumedSecrets?.has(snapshot.workId)) continue
       const work = handle.getWork(snapshot.workId)
       if (!work || TERMINAL_STATUSES.has(work.status)) continue
       if (isHeldRoomStatus(work.status)) continue
+      if (handle.listWaits({ workId: work.workId, kind: 'secret', status: 'open', limit: 1 }).length > 0) continue
       const room = rt.roomOf(work.roomId)
       const member = rt.botOf(work.botId)
       if (room === undefined || member === undefined) {
@@ -3001,7 +3064,7 @@ export function install(rt) {
   // ---------------------------------------------------------------------------
   // Prompt building & round execution.
 
-  function roomPrompt(room, member, round, slot, finished = { results: [], quiet: [] }, sessionId) {
+  async function roomPrompt(room, member, round, slot, finished = { results: [], quiet: [] }, sessionId) {
     const { results, quiet } = finished
     const peers = room.members.filter(id => id !== member.id).map(rt.botOf).filter(Boolean)
       .map(bot => `${bot.name}${rt.isAdminOf(room, bot.id) ? ' (admin)' : ''}`)
@@ -3080,14 +3143,14 @@ export function install(rt) {
       ...headerBlocks,
       goal,
       earlier.length
-        ? `Earlier in the group, before this round (context only):\n${omittedNotice ? `${omittedNotice}\n` : ''}${transcript(earlier, memberText(room))}`
+        ? `Earlier in the group, before this round (context only):\n${omittedNotice ? `${omittedNotice}\n` : ''}${transcript(earlier, memberText(room), line => projectRoomLine(room, line))}`
         : omittedNotice,
       owed.length ? `Results of the work you asked for that the lines here leave out (oldest first):\n${owed.map(result => (result.line
-        ? transcript([result.line], memberText(room))
+        ? transcript([result.line], memberText(room), line => projectRoomLine(room, line))
         : `[${result.name}'s result, message #${result.seq}, is not available here; read_group_chat with seq ${result.seq} reads it]`)).join('\n')}` : '',
       quiet.length ? `Finished without a closing message: ${quiet.join(' and ')}. What they said while they worked is their result; read_group_chat reads it.` : '',
       current.length
-        ? `This round so far${spokeThisRound ? ', since your last message' : ', starting with the new message'} (oldest first):\n${transcript(current, memberText(room))}`
+        ? `This round so far${spokeThisRound ? ', since your last message' : ', starting with the new message'} (oldest first):\n${transcript(current, memberText(room), line => projectRoomLine(room, line))}`
         : 'Nothing new in this round since your last message.',
       round.shown?.includes(member.id) ? '' : referenceNote(round.references),
       working.length > 0 ? `Still at work on what they were asked; each posts here when done: ${working.map(item => `${item.bot.name} (${minutesSince(item.since)} min${item.unread > 0 ? `, with ${item.unread} group message(s) it has not read yet` : ''})`).join(', ')}.` : '',
@@ -3095,7 +3158,27 @@ export function install(rt) {
       footer,
     ].filter(Boolean).join('\n\n')
     const shown = [...earlier, ...owed.flatMap(result => result.line ?? []), ...current]
-    return { text, images: shown.flatMap(line => line.images ?? []), files: shown.flatMap(line => line.files ?? []), meta: nextMeta }
+    const files = []
+    for (const line of shown) {
+      for (const linked of line.files ?? []) {
+        const overflow = lineOverflow(line) ?? roomOverflow(room, linked.attachmentId)
+        if (overflow === undefined) {
+          files.push(linked)
+          continue
+        }
+        try {
+          const file = await rt.projectRoomOverflow(overflow)
+          if (file === undefined || file.withheld) continue
+          const ref = file.changed
+            ? await ctx.get?.('attachments')?.saveFile({ name: file.name, data: file.bytes })
+            : overflow
+          if (ref !== undefined) files.push(ref)
+        } catch {
+          // The original attachment must not be relayed when a safe copy is unavailable.
+        }
+      }
+    }
+    return { text, images: shown.flatMap(line => line.images ?? []), files, meta: nextMeta }
   }
 
   async function finishedLines(room, slot) {
@@ -3616,7 +3699,7 @@ export function install(rt) {
       delete round.nudge
     }
     const alone = round.soleAdmin !== undefined && round.slots.find(slot => slot.id === round.soleAdmin.id)?.status === 'passed'
-    const answered = round.slots.some(slot => ['posted', 'working', 'waiting-approval', 'waiting-answer'].includes(slot.status))
+    const answered = round.slots.some(slot => slot.waitingSecret || ['posted', 'working', 'waiting-approval', 'waiting-answer'].includes(slot.status))
     if (alone && !answered) {
       say(room, { who: 'DS Bot', kind: 'notice', reason: 'admin-passed', names: [round.soleAdmin.name], about: round.soleAdmin.id })
       await rt.save()
@@ -3666,12 +3749,13 @@ export function install(rt) {
     const consumedFinished = slot.finished
       ? { names: [...(slot.finished.names ?? [])], results: [...(slot.finished.results ?? [])] }
       : undefined
-    const prompt = roomPrompt(room, member, round, slot, await finishedLines(room, slot), session.id)
+    const prompt = await roomPrompt(room, member, round, slot, await finishedLines(room, slot), session.id)
     round.shown?.push(member.id)
     const text = session.brief === undefined ? prompt.text : `${session.brief}\n\n${prompt.text}`
     const said = []
     const posted = []
     const startedAt = Date.now()
+    const priorSecretRequests = new Set((rt.state.secretRequests?.[member.id] ?? []).map(request => request.id))
     let worked = false
     const onWork = () => {
       worked = true
@@ -3736,6 +3820,8 @@ export function install(rt) {
       return
     }
     const activeSid = room.sessions?.[member.id] ?? session.id
+    slot.waitingSecret = typeof reply === 'string' && (rt.state.secretRequests?.[member.id] ?? []).some(request =>
+      request.roomId === room.id && request.sessionId === activeSid && request.status === 'pending' && !priorSecretRequests.has(request.id))
     const liveSession = ctx.get?.('agents')?.get(activeSid)?.session ?? { id: activeSid }
     const final = typeof reply === 'string' && !isPass(reply) ? reply : undefined
     const changes = await rt.turnChanges?.(activeSid, finishedTurn)
@@ -4122,7 +4208,7 @@ export function install(rt) {
           loggedSeq = say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })?.seq
         } else {
           const presented = presentedFiles(post.presented)
-          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })?.seq
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) })?.seq
         }
         const postWithSeq = typeof loggedSeq === 'number' ? { ...post, logged: loggedSeq } : post
         const callOutcome = callPost(room, round, sender, post.text ?? '', postWithSeq)
@@ -4305,6 +4391,7 @@ export function install(rt) {
         ...(post.eventSession === undefined ? {} : { eventSession: post.eventSession }),
         ...(post.images === undefined ? {} : { images: post.images }),
         ...(post.files === undefined ? {} : { files: post.files }),
+        ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}),
         ...(presented.length > 0 ? { presented } : {}),
         ...(post.via === undefined ? {} : { via: post.via }),
         ...(post.claims === undefined ? {} : { claims: post.claims }),
@@ -4960,7 +5047,7 @@ export function install(rt) {
       if (args.seq !== undefined) {
         const seq = Number(args.seq)
         const line = room.log.find(entry => entry.seq === seq)
-        if (line !== undefined) return lineText(line, memberText(room)(line))
+        if (line !== undefined) return lineText(projectRoomLine(room, line), memberText(room)(line))
         let kept = await rt.groupLine(room.id, seq).catch(() => undefined)
         if (kept === undefined && Number.isInteger(seq) && seq >= 1 && seq <= room.seq) {
           await backfillGroupLog(room.id, seq - 1).catch(() => {})
@@ -4978,6 +5065,7 @@ export function install(rt) {
         return found.length === 0 ? `Nothing said in "${room.name}" has "${args.query}".` : `In "${room.name}" (newest first):\n${found.map(line => `#${line.seq} ${lineText(line, excerpt(line.text ?? '', matchTerm(line.text ?? ''), TEXT_KEPT))}`).join('\n')}`
       }
       const short = (line) => {
+        line = projectRoomLine(room, line)
         if (line.text === undefined) return ''
         const length = line.length ?? line.text.length
         return length <= TEXT_KEPT ? line.text : `${headOf(line.text, TEXT_KEPT)}… (cut; ${length} characters in all; read_group_chat with seq ${line.seq} reads it whole)`
@@ -5004,7 +5092,7 @@ export function install(rt) {
         const hasMore = collected.length > ROOM_READ_MAX
         const page = collected.slice(0, ROOM_READ_MAX).reverse()
         if (page.length === 0) return `No earlier messages in "${room.name}" before #${before}.`
-        const body = page.map(line => `#${line.seq} ${lineText(line, short(line))}`).join('\n')
+        const body = page.map(line => `#${line.seq} ${lineText(projectRoomLine(room, line), short(line))}`).join('\n')
         const footer = hasMore ? `\n(Older messages exist; pass before_seq: ${page[0].seq} to read earlier.)` : ''
         return `Earlier in "${room.name}" before #${before} (oldest first):\n${body}${footer}`
       }
@@ -5028,7 +5116,7 @@ export function install(rt) {
         }
       }
       const footer = hasEarlier ? `\n(Showing messages #${lines[0].seq}–#${lines.at(-1).seq}; pass before_seq: ${lines[0].seq} to read earlier.)` : ''
-      return `Latest in "${room.name}" (oldest first):\n${transcript(lines, short)}${footer}`
+      return `Latest in "${room.name}" (oldest first):\n${transcript(lines, short, line => projectRoomLine(room, line))}${footer}`
     },
   }))
 
@@ -5036,6 +5124,7 @@ export function install(rt) {
   // Posting into a room, late replies/failures, step flushing, stopping.
 
   async function postToRoom(room, sender, text, extra = {}, files = []) {
+    text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text, { storage: true }) ?? text
     const { imOrigin, callerOrigin, ...postExtra } = extra
     const presented = presentedFiles(postExtra.presented)
     if (presented.length > 0) postExtra.presented = presented
@@ -5078,7 +5167,7 @@ export function install(rt) {
         // The round must not go on as if the book had the line: draw only once it landed.
         // `record.seq` is the number this line took; it is the seq the caller reports, and it
         // is known even when the write later fails (which throws and reports nothing).
-        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
+        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) })
         try {
           await rt.ledger.written?.(bookOf(room.id))
         } catch (error) {
@@ -5731,7 +5820,13 @@ export function install(rt) {
       rt.waitsForApproval?.(sessionId) === true
       || childIds.some(childId => rt.waitsForApproval?.(childId) === true)
     )
-    if (room === undefined || member === undefined || (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending)) return false
+    if (room === undefined || member === undefined) return false
+    const closePrivateRequests = () => rt.cancelStoppedGroupSecretRequests?.(room.id, botId, { includeDirect: true }) === true
+    if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
+      if (!closePrivateRequests()) return false
+      await rt.save()
+      return true
+    }
     clearPresented(room.id, botId)
     let cancelError
     if (sessionId !== undefined) {
@@ -5766,6 +5861,7 @@ export function install(rt) {
     rt.goalTaskReset?.(roomId, botId, 'Stopped by the user')
     rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
     if (wake) {
+      closePrivateRequests()
       const { usedFirstPost } = await exitMemberRoomCalls(room, botId, {
         member,
         outcome: 'stopped',
@@ -5782,6 +5878,7 @@ export function install(rt) {
           handle.stopWork(work.workId, { reason: 'Stopped in group' })
         }
       }
+      closePrivateRequests()
       say(room, { who: member.name, botId: member.id, kind: 'stopped', text: '' })
       await rt.save()
     }
@@ -5884,6 +5981,7 @@ export function install(rt) {
     if (handle !== null) {
       for (const work of listActiveRoomWorks(room.id)) {
         handle.stopWork(work.workId, { reason: 'Stopped by the user' })
+        rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId)
       }
       resetRoomChainProgress(room)
     }

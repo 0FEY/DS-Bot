@@ -1,4 +1,5 @@
 import { STORAGE } from './storage.js'
+import { lruGet, lruSet } from './lru.js'
 import { currentPart } from './text.js'
 
 // -------------------------------------------------------------------------
@@ -14,7 +15,8 @@ import { currentPart } from './text.js'
 const NO_FILES = []
 
 // Files live only in this page: browser storage cannot hold them, and a reload ends the
-// shell's own images too.
+// shell's own images too. Live chats' unsent attachments (including long pasted text folded
+// into paste cards) are never silently evicted; `pruneDrafts` drops deleted chats.
 const keptFiles = new Map()
 const storageCache = new WeakMap()
 let listeningStorage = false
@@ -518,6 +520,7 @@ export function isSentAdmitted(watch, { chat, pendingSubmissions, queue, nextSte
 // to the Session that sent it, so another Session of the same chat neither reads it nor
 // consumes it (#2003 review).
 const sentTexts = new Map()
+const MAX_SENT_DRAFTS = 256
 
 const sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ''}`
 
@@ -529,7 +532,7 @@ const sentKey = (chatId, sessionId) => `${chatId}:${sessionId ?? ''}`
 export function keepSentDraft({ chatId, sessionId, text, baseline }) {
   const key = sentKey(chatId, sessionId)
   if (text === '') sentTexts.delete(key)
-  else sentTexts.set(key, { text, baseline, admitted: false })
+  else lruSet(sentTexts, key, { text, baseline, admitted: false }, MAX_SENT_DRAFTS)
 }
 
 /**
@@ -537,7 +540,7 @@ export function keepSentDraft({ chatId, sessionId, text, baseline }) {
  * @param {{ chatId: string, sessionId: string }} where
  */
 export function peekSentDraft({ chatId, sessionId }) {
-  return sentTexts.get(sentKey(chatId, sessionId))
+  return lruGet(sentTexts, sentKey(chatId, sessionId))
 }
 
 /**
@@ -545,7 +548,7 @@ export function peekSentDraft({ chatId, sessionId }) {
  * @param {{ chatId: string, sessionId: string }} where
  */
 export function markSentAdmitted({ chatId, sessionId }) {
-  const entry = sentTexts.get(sentKey(chatId, sessionId))
+  const entry = lruGet(sentTexts, sentKey(chatId, sessionId))
   if (entry !== undefined) entry.admitted = true
 }
 

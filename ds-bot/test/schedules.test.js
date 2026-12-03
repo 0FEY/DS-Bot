@@ -213,6 +213,160 @@ test('a due reminder reaches a group as its prompts', () => {
   assert.equal(reminderText('plain text'), 'plain text')
 })
 
+test('retained group schedules withhold while locked and mask deleted keys without changing storage', async (t) => {
+  const schedule = scheduleService()
+  const secret = { name: 'SCHEDULE_KEY', purpose: 'private schedule purpose', value: 'synthetic-schedule-value', scope: 'all' }
+  const passphrase = 'synthetic-schedule-passphrase'
+  const title = `Review ${secret.name}`
+  const prompt = `Remember ${secret.purpose}`
+  const first = setup({ schedule })
+  let current = first
+  t.after(async () => { await current.ctx.dispose(); rmSync(first.home, { recursive: true, force: true, maxRetries: 5 }) })
+  const stored = await schedule.create('g1', { title, prompt, daily: { time: '09:00:00', time_zone: 'UTC' } })
+  stored.timing = { ...stored.timing, note: secret.value }
+  const privateTask = await schedule.create('m1', { title, prompt, every_seconds: 3600 })
+  assert.equal((await first.call('secret-set', secret)).ok, true)
+  assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+  assert.equal((await first.call('secret-delete', { name: secret.name })).ok, true)
+  await first.ctx.dispose()
+  current = setup({ schedule }, TEAM, first.home)
+
+  const list = async () => {
+    const response = await current.call('schedules', {})
+    assert.equal(response.ok, true, JSON.stringify(response.error))
+    assert.equal(response.value.tasks.find(task => task.id === privateTask.id).title, title)
+    const group = response.value.tasks.find(task => task.id === stored.id)
+    assert.equal(group.sessionId, 'g1')
+    assert.equal(group.roomId, 'g1')
+    assert.equal(group.kind, 'daily')
+    return group
+  }
+  const hidden = '[hidden until vault unlocks]'
+  const locked = await list()
+  assert.deepEqual([locked.title, locked.prompt, locked.timing.note], [hidden, hidden, hidden])
+  assert.equal((await current.call('secret-unlock', { passphrase })).ok, true)
+  const unlocked = await list()
+  assert.deepEqual([unlocked.title, unlocked.prompt, unlocked.timing.note], ['Review [secret]', 'Remember [secret]', '[secret]'])
+  assert.deepEqual([stored.title, stored.prompt, stored.timing.note], [title, prompt, secret.value])
+  assert.deepEqual((await current.call('schedule-delete', { id: stored.id, sessionId: 'g1' })).value.tasks.map(task => task.id), [privateTask.id])
+})
+
+test('pending group input is projected in live and retained queue views without changing the inbox', async (t) => {
+  const purpose = 'private "quoted" queue purpose'
+  const secret = { name: 'PENDING_KEY', purpose, value: 'synthetic-pending-value', scope: 'all' }
+  const passphrase = 'synthetic-queue-passphrase'
+  const textMessage = (id, kind, text) => ({ id, role: 'user', source: { kind }, content: [{ type: 'text', text }] })
+  const messages = [
+    textMessage('reminder', 'schedule', `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(purpose)}`),
+    textMessage('change', 'schedule', '[SCHEDULE CHANGE]\nschedule_title_json: "PENDING_KEY"'),
+    textMessage('steer', 'user', `Review ${secret.value}`),
+    textMessage('ordinary', 'user', 'Ordinary input'),
+  ]
+  const inbox = { 'next-turn': messages, 'next-step': [] }
+  const retained = { id: 'g1' }
+  const agent = { id: 'g1', session: retained, inbox: { nextTurn: messages, nextStep: [] } }
+  let live = true
+  const values = { inbox }
+  const services = {
+    agents: { get: id => live && id === 'g1' ? agent : undefined, list: () => live ? [agent] : [] },
+    sessions: { list: () => [retained] },
+    sessionProjections: { snapshot: () => ({ values }) },
+    sessionQuery: { observeSession: async () => ({ header: retained, projections: { values }, [Symbol.dispose]() {} }) },
+  }
+  const first = setup(services)
+  let current = first
+  t.after(async () => { await current.ctx.dispose(); rmSync(first.home, { recursive: true, force: true, maxRetries: 5 }) })
+  assert.equal((await first.call('secret-set', secret)).ok, true)
+  assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+  assert.equal((await first.call('secret-delete', { name: secret.name })).ok, true)
+  await first.ctx.dispose()
+  current = setup(services, TEAM, first.home)
+
+  const hidden = '[hidden until vault unlocks]'
+  const raw = structuredClone(messages)
+  for (const locked of [true, false]) {
+    if (!locked) assert.equal((await current.call('secret-unlock', { passphrase })).ok, true)
+    for (live of [true, false]) {
+      const controls = await current.call('session-controls', { sessionId: 'g1' })
+      assert.equal(controls.ok, true, JSON.stringify(controls.error))
+      const state = await current.call('state', {})
+      assert.equal(state.ok, true, JSON.stringify(state.error))
+      for (const rows of [controls.value.queue, state.value.sessionQueues.g1]) {
+        assert.deepEqual(rows.map(row => row.id), messages.map(row => row.id))
+        const texts = rows.map(row => row.content[0].text)
+        assert.equal(reminderText(texts[0]), locked ? hidden : '[Scheduled task] [secret]')
+        assert.equal(texts[1], locked ? hidden : '[SCHEDULE CHANGE]\nschedule_title_json: "[secret]"')
+        assert.deepEqual(texts.slice(2), locked ? [hidden, hidden] : ['Review [secret]', 'Ordinary input'])
+      }
+    }
+  }
+  assert.deepEqual(messages, raw)
+  messages.length = 0
+  assert.deepEqual((await current.call('session-controls', { sessionId: 'g1' })).value.queue, [])
+  assert.equal((await current.call('state', {})).value.sessionQueues.g1, undefined)
+})
+
+test('group schedule reminders and change notices are projected before the step admits them', async (t) => {
+  const schedule = scheduleService()
+  const { ctx, home, call, rt } = setup({ schedule })
+  let current = ctx
+  t.after(async () => { await current.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const purpose = 'private "quoted" reminder purpose'
+  assert.equal((await call('secret-set', { name: 'REMINDER_KEY', purpose, value: 'synthetic-reminder-value' })).ok, true)
+  const reminder = { id: 'reminder', role: 'user', source: { kind: 'schedule' },
+    content: [{ type: 'text', text: `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify(`Review ${purpose}`)}` }] }
+  const change = { id: 'change', role: 'user', source: { kind: 'schedule' },
+    content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nschedule_title_json: "REMINDER_KEY"' }] }
+  const messages = [reminder, change]
+  const admit = async () => (current.listeners.get('agent/pre-step') ?? []).reduceRight(
+    (next, hook) => () => hook({
+      agent: { id: 'g1', session: { header: { id: 'g1' } } }, messages, step: 2, signal: AbortSignal.timeout(2000),
+    }, next),
+    async () => ({ kind: 'enter', messages }),
+  )()
+  const admitted = await admit()
+  assert.deepEqual(admitted.messages.map(message => message.id), ['reminder', 'change'])
+  assert.equal(reminderText(admitted.messages[0].content[0].text), '[Scheduled task] Review [secret]')
+  assert.match(admitted.messages[1].content[0].text, /schedule_title_json: "\[secret\]"/)
+  assert.match(reminderText(reminder.content[0].text), /private "quoted" reminder purpose/)
+  for (const event of [
+    { type: 'user/message', data: reminder },
+    { type: 'agent/inbox/spliced', data: { inserted: messages } },
+  ]) {
+    const projected = rt.projectGroupSessionEvent('g1', event)
+    assert.doesNotMatch(JSON.stringify(projected), /quoted|REMINDER_KEY/)
+  }
+  assert.equal((await call('secret-encrypt', { passphrase: 'synthetic-reminder-passphrase' })).ok, true)
+  await ctx.dispose()
+  current = setup({ schedule }, TEAM, home).ctx
+  const locked = await admit()
+  assert.deepEqual(locked.messages.map(message => reminderText(message.content[0].text)),
+    ['[hidden until vault unlocks]', '[hidden until vault unlocks]'])
+})
+
+test('group schedule tools mask returned fields without changing the write payload', async (t) => {
+  const schedule = hostSchedule()
+  const team = structuredClone(TEAM)
+  team.rooms.g1.sessions = { m1: 'g-m1' }
+  const { ctx, home, call, rt } = setup({ schedule }, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const record = { id: 'task', kind: 'at', title: 'TASK_KEY', prompt: 'private task purpose', scheduledAt: '2030-01-01T00:00:00.000Z' }
+  schedule.tasks.set(record.id, { record, target: { kind: 'session', sessionId: 'g-m1' }, status: 'active' })
+  assert.equal((await call('secret-set', { name: record.title, purpose: record.prompt, value: 'synthetic-task-value' })).ok, true)
+  for (const name of ['schedule_list', 'schedule_view', 'schedule_create', 'schedule_edit']) {
+    const exec = { agent: { id: 'g-m1' }, name, arguments: { id: record.id, title: record.title, prompt: record.prompt } }
+    const [entry] = await schedule.catalog()
+    const result = await ctx.listeners.get('tools/execute').reduceRight((next, hook) => () => hook(exec, next), async () => {
+      assert.equal(exec.arguments.prompt, record.prompt)
+      return { isError: false, value: name === 'schedule_list' ? { items: [entry] } : entry }
+    })()
+    const item = name === 'schedule_list' ? result.value.items[0] : result.value
+    assert.deepEqual([item.title, item.prompt], ['[secret]', '[secret]'])
+  }
+})
+
 // Fei2411/DS-Bot#814: DSH 0.2.2 keeps tasks Host-wide with a delivery target.
 test('on DSH 0.2.2 tasks target the Bot’s current part, list by target, delete by id and move in place', async (t) => {
   const schedule = hostSchedule()

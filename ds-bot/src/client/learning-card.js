@@ -6,9 +6,11 @@ import { t } from './i18n.js'
 import { CheckIcon, MemoryIcon, PencilIcon } from './icons.js'
 import { spring, SPRING_TAP, useLinger } from './motion.js'
 import { useEscape } from './overlay-hooks.js'
+import { lruGet, lruSet } from './lru.js'
 
 // One entry per proposal still waiting for another try, kept across remounts.
 const failedAnswers = new Map()
+const MAX_FAILED_ANSWERS = 128
 
 export function PendingLearning({ sessionId, useRoster, actions }) {
   const roster = useRoster(value => value)
@@ -31,7 +33,7 @@ export function PendingLearning({ sessionId, useRoster, actions }) {
   }, [open])
   if (proposals.length === 0) return null
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) })
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS)
     else failedAnswers.delete(proposal.id)
   }
   const onResolved = id => { failedAnswers.delete(id) }
@@ -48,7 +50,7 @@ function PendingLearningPanel({ proposals, actions, onFailure, onResolved, close
     proposals.map(proposal => h(ProposalCard, {
       key: proposal.id,
       proposal,
-      initialError: failedAnswers.get(proposal.id)?.error,
+      initialError: lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions,
@@ -190,7 +192,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
   // so a retry cannot work and leaving it up only pins a dead card. Every other failure —
   // network, a host error, a skill of that name already existing — keeps it for another go.
   const onFailure = (proposal, failure) => {
-    if (answerKeepsCard(failure)) failedAnswers.set(proposal.id, { proposal, error: failure?.message ?? String(failure) })
+    if (answerKeepsCard(failure)) lruSet(failedAnswers, proposal.id, { proposal, error: failure?.message ?? String(failure) }, MAX_FAILED_ANSWERS)
     else failedAnswers.delete(proposal.id)
     setFailed(current => answerFailure(current, proposal, failure))
   }
@@ -201,7 +203,7 @@ function LearningProposals({ turn, dock, sessionId, useRoster, actions }) {
   return h('div', { className: dock ? 'bt-learning-stack bt-learning-dock' : 'bt-learning-stack' }, cards.map(proposal => h('div', { className: 'bt-q-inline', key: proposal.id },
     h(ProposalCard, {
       proposal,
-      initialError: failed[proposal.id]?.error ?? failedAnswers.get(proposal.id)?.error,
+      initialError: failed[proposal.id]?.error ?? lruGet(failedAnswers, proposal.id)?.error,
       onFailure,
       onResolved,
       actions,

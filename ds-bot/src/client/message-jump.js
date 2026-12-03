@@ -69,15 +69,46 @@ export function highlightMessage(row, onClear) {
   highlights.set(row, clear)
 }
 
+const jumps = new WeakMap()
+
+/**
+ * Cancel the in-flight jump scheduled for this root, if any.
+ * @param {object} root
+ */
+export function cancelJumpToMountedMessage(root) {
+  jumps.get(root)?.()
+}
+
+/**
+ * Poll briefly for a message row after navigation. One root has at most one in-flight
+ * jump: a newer jump cancels the older one, and the returned cancel function stops every
+ * later DOM query immediately.
+ * @returns {() => void} cancel the jump
+ */
 export function jumpToMountedMessage(root, target, currentSession, isCurrent) {
+  if (root !== null && typeof root === 'object') cancelJumpToMountedMessage(root)
   const started = Date.now()
-  const find = () => {
-    if (!isCurrent() || Date.now() - started >= 2000) return
-    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : undefined
-    if (row) highlightMessage(row)
-    else setTimeout(find, 50)
+  let timer = 0
+  let cancelled = false
+  const cancel = () => {
+    if (cancelled) return
+    cancelled = true
+    clearTimeout(timer)
+    if (root !== null && typeof root === 'object' && jumps.get(root) === cancel) jumps.delete(root)
   }
-  setTimeout(find, 0)
+  const finish = () => {
+    if (root !== null && typeof root === 'object' && jumps.get(root) === cancel) jumps.delete(root)
+  }
+  const find = () => {
+    if (cancelled) return
+    if (!isCurrent() || Date.now() - started >= 2000) { finish(); return }
+    const row = currentSession() === target.sessionId ? findMessageRow(root, target) : undefined
+    if (row) { highlightMessage(row); finish(); return }
+    if (!cancelled) timer = setTimeout(find, 50)
+  }
+  if (root !== null && typeof root === 'object') jumps.set(root, cancel)
+  timer = setTimeout(find, 0)
+  return cancel
 }
 
 export function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {

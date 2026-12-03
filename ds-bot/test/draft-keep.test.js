@@ -169,6 +169,28 @@ test('admission verification distinguishes new Host admissions from pre-existing
   assert.equal(isSentAdmitted(peekSentDraft({ chatId: 'bee', sessionId: 'bee-2' }), {}), true)
 })
 
+
+test('in-memory attachment drafts are never silently dropped across many chats and clear on pruneDrafts', () => {
+  const foldedPaste = { kind: 'file', file: new File(['x'.repeat(20_000)], 'pasted-log.txt', { type: 'text/plain' }) }
+  keepDraft({ chatId: 'chat-0', part: 'part-0', text: '', files: [foldedPaste] }, storage)
+  for (let i = 1; i <= 40; i += 1) {
+    keepDraft({ chatId: `chat-${i}`, part: `part-${i}`, text: '', files: [image(`${i}.png`)] }, storage)
+  }
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['pasted-log.txt'], 'folded pasted text in an earlier chat must survive beyond 32 other attachment drafts')
+  assert.deepEqual(takeDraft({ chatId: 'chat-40', part: 'part-40', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['40.png'])
+  pruneDrafts(['chat-0'], storage)
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files, [], 'deleting a chat still frees its attachment draft')
+})
+
+test('sent draft watches are bounded least-recently-used memory, keeping the active send', () => {
+  for (let i = 0; i < 256; i += 1) keepSentDraft({ chatId: `chat-${i}`, sessionId: 's', text: `send ${i}` })
+  assert.equal(peekSentDraft({ chatId: 'chat-0', sessionId: 's' })?.text, 'send 0')
+  keepSentDraft({ chatId: 'chat-256', sessionId: 's', text: 'send 256' })
+  assert.equal(peekSentDraft({ chatId: 'chat-0', sessionId: 's' })?.text, 'send 0', 'the active send survives eviction')
+  assert.equal(peekSentDraft({ chatId: 'chat-1', sessionId: 's' }), undefined, 'the least recently used send watch is evicted')
+  assert.equal(peekSentDraft({ chatId: 'chat-256', sessionId: 's' })?.text, 'send 256')
+})
+
 test('dropPartDraft drops only the named part and hasLivePartDraft detects another tab\'s draft on the same part', () => {
   keepDraft({ chatId: 'bee', part: 'bee', text: 'older', files: [image('a.png')] }, storage)
   assert.equal(hasLivePartDraft({ chatId: 'bee', part: 'bee-2' }, storage), false)
