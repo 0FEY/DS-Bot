@@ -77,6 +77,8 @@ const crashLoad = process.argv.includes('--crash-load')
 const crashSecondPromptOnce = process.argv.find(arg => arg.startsWith('--crash-second-prompt-once='))?.slice('--crash-second-prompt-once='.length)
 const crashAfterToolOnce = process.argv.find(arg => arg.startsWith('--crash-after-tool-once='))?.slice('--crash-after-tool-once='.length)
 let promptCount = 0
+let busyLoads = process.argv.includes('--load-busy-always') ? Infinity : Number(process.argv.includes('--load-busy-once'))
+const keepLoadedMcp = process.argv.includes('--keep-loaded-mcp')
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
@@ -561,6 +563,11 @@ process.stdin.on('data', (chunk) => {
           process.exit(1)
         }
         if (failLoad) { fail(id, 'session not found'); break }
+        if (busyLoads > 0) {
+          busyLoads--
+          send({ jsonrpc: '2.0', id, error: { code: -32015, message: 'Session already open in another process' } })
+          break
+        }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
         if (rejectHttpMcp && servers.some(entry => entry.type === 'http')) { fail(id, 'Invalid params: http mcp unsupported'); break }
@@ -572,7 +579,8 @@ process.stdin.on('data', (chunk) => {
         // Bare on purpose: some agents list no modes on load (cursor-agent does).
         if (session === undefined) { session = { id: params.sessionId, mcp: undefined, mode: MODES[0], thoughtLevel: 'medium', ...(legacyModels ? { model: 'legacy-std' } : {}) }; sessions.set(session.id, session) }
         if (opencodeWorkspace !== undefined) session.workspace = params.cwd === opencodeWorkspace
-        if (server !== undefined) {
+        // A warm load can keep the original MCP connection until the session is closed.
+        if (server !== undefined && (!keepLoadedMcp || session.mcp === undefined)) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
             : { url: server.url, token: (server.headers ?? []).find(header => header.name === 'Authorization')?.value?.replace('Bearer ', '') }
