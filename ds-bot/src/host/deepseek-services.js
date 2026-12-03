@@ -602,15 +602,18 @@ export function install(rt) {
     const pages = Array.isArray(body.pages) ? body.pages : []
     const count = typeof body.page_count === 'number' ? body.page_count : pages.length
     if (pages.length === 0) throw refused('Document recognition returned no pages')
-    const whole = pages.map((page) => {
+    const raw = pages.map((page) => {
       const index = typeof page?.index === 'number' ? page.index : '?'
       const cut = page?.finish_reason === 'length' ? ' — possibly incomplete' : ''
       return `[page ${index}${cut}]\n${typeof page?.text === 'string' ? page.text : ''}`
     }).join('\n\n')
+    const sessionId = exec.agent?.session?.id ?? exec.agent?.id
+    const whole = rt.redactGroupVault?.(sessionId, raw) ?? raw
     const head = [`Recognized ${input.name} on api.deepseek.com: ${count} page${count === 1 ? '' : 's'}, ${pages.reduce((total, page) => total + String(page?.text ?? '').length, 0)} characters.`]
     if (pages.some(page => page?.finish_reason === 'length')) head.push('Pages marked "possibly incomplete" were cut at the service\'s per-page output limit.')
     if (whole.length <= OCR_INLINE_MAX) return `${head.join(' ')}\n\n${whole}`
-    const spilled = await spillResult(exec, whole, input.name, { isPrivateBot, privateBot: callerBot })
+    const spillName = rt.redactGroupVault?.(sessionId, input.name) ?? input.name
+    const spilled = await spillResult(exec, whole, spillName, { isPrivateBot, privateBot: callerBot })
     if (spilled?.privateTruncated === true) {
       const preview = sliceSafe(whole, OCR_INLINE_MAX)
       return `${head.join(' ')} Showing the first ${preview.length} characters; the rest was omitted because this private Bot could not save a private copy.\n\n${preview}\n\n[... ${whole.length - preview.length} more characters omitted]`

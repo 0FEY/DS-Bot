@@ -1503,6 +1503,9 @@ export function install(rt) {
       await archived
       await Promise.allSettled(noteCleanups)
       const failed = await saveForDelete()
+      if (failed === undefined) {
+        await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
+      }
       // Armed scheduled tasks refuse a plain archive and would keep delivering into
       // the deleted group; the session-stop that stopActivity runs removes them.
       await ctx.workspaceRegistry.archiveSession(rt.sessionOfRoom(room), { stopActivity: true })

@@ -70,6 +70,27 @@ function textOf(node) {
   return (node.children ?? []).map(textOf).join('')
 }
 
+
+test('renderer-only drafts and retries use bounded LRU maps and cancel their repeat timers', () => {
+  const providerPage = readFileSync(join(clientDir, 'providers-page.js'), 'utf8')
+  assert.match(providerPage, /MAX_PROVIDER_DRAFTS = 64/)
+  assert.match(providerPage, /lruSet\(drafts, memoryKey,/)
+  const learningCard = readFileSync(join(clientDir, 'learning-card.js'), 'utf8')
+  assert.match(learningCard, /MAX_FAILED_ANSWERS = 128/)
+  assert.equal((learningCard.match(/lruSet\(failedAnswers,/g) ?? []).length, 2)
+  const composerArea = readFileSync(join(repoRoot, 'app', 'ui', 'src', 'composer-area.js'), 'utf8')
+  assert.match(composerArea, /MAX_DRAFT_REVISIONS = 256/)
+  assert.match(composerArea, /let draftRevisionSeq = 0/)
+  assert.match(composerArea, /const nextDraftRevision = \(\) => \+\+draftRevisionSeq/)
+  assert.match(composerArea, /lruSet\(draftRevisions,/)
+  const index = readFileSync(join(clientDir, 'index.js'), 'utf8')
+  assert.match(index, /cancelChangesReview\(\)[\s\S]*setInterval/)
+  assert.match(index, /ctx\.effect\(\(\) => cancelChangesReview, 'ds-bot: changes review'\)/)
+  assert.match(index, /setPinnedPicture\(pictureOwner, undefined\)\s*disposePictureCache\(\)/)
+  assert.match(index, /openAgentSession: \(sessionId\) => \{\s*nav\.bumpNavSeq\(\)\s*cancelMessageJump\?\.\(\)\s*cancelMessageJump = null/)
+  assert.match(index, /clearTimeout\(switchTimer\)[\s\S]*setTimeout\(\(\) =>/)
+})
+
 test('zh-tw dictionary translates Revoke as 撤銷, Undo as 復原, and 划 as 劃', async () => {
   const { convertDict, toTraditional } = await import('../src/client/locales/zh-tw.js')
   const dict = convertDict({ Revoke: '撤销', Undo: '撤销', Plan: '计划' })

@@ -298,6 +298,7 @@ export function SecretToolCell({ sessionId, callId, name, done, content, roster,
   if (!bot) return h(CellEmpty)
   // Call ids repeat across a Bot's chat parts.
   const request = (roster.secretRequests?.[bot.id] ?? []).find(entry => entry.callId === callId && (entry.sessionId ?? sessionId) === sessionId)
+  if (request?.roomId !== undefined) return h(CellEmpty)
   if (request?.status === 'pending' && heldCards[heldCardKey('secret', request.id)] > 0) return h(CellEmpty)
   if (request) return h('div', { className: 'bt-q-inline' }, h(RequestView, { sessionId, bot, request, roster, actions }))
   if (done && /already saved/.test(contentText(content))) {
@@ -321,7 +322,7 @@ export function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actio
   const bot = roster.byId[sessionId]
   if (!bot || currentPart(bot) !== sessionId) return null
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('secret', entry.id)] > 0)
-  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter(entry => entry.status === 'pending' && !drawn(entry))
+  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter(entry => entry.roomId === undefined && entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
   return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(SecretCard, { key: JSON.stringify([sessionId, request.id, request.kind]), sessionId, bot, request, roster, actions })))
 }
@@ -656,13 +657,13 @@ export const SECRET_CSS = `
 .bt-secret-input::placeholder{color:var(--bt-ink-3);font-family:var(--bt-font);letter-spacing:0;-webkit-text-security:none;text-shadow:none}
 .bt-secret-scope{position:relative;display:inline-grid;grid-template-columns:1fr 1fr;align-self:flex-start;padding:2px;border-radius:999px;background:var(--bt-hover)}
 .bt-secret-scope-seg{align-self:flex-start}
-.bt-secret-seg-compact{padding:2px;border-radius:8px;flex:0 1 auto}
-.bt-secret-seg-compact button{min-height:24px;line-height:24px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:500}
+.bt-secret-seg-compact{padding:2px;border-radius:8px;flex:0 1 auto;max-width:100%;min-width:0}
+.bt-secret-seg-compact button{flex:0 1 auto;min-width:0;min-height:24px;line-height:24px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis}
 .bt-secret-seg-compact>.bt-thumb{border-radius:6px}
-.bt-secret-scope-compact button{max-width:160px;overflow:hidden;text-overflow:ellipsis}
-.bt-secret-foot{justify-content:space-between;align-items:center;gap:8px 12px;padding-top:10px;border-top:1px solid var(--bt-q-rule)}
-.bt-secret-foot-start{display:flex;align-items:center;min-width:0;max-width:100%}
-.bt-secret-foot-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
+.bt-secret-scope-compact button{max-width:160px}
+.bt-secret-foot{flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 12px;padding-top:10px;border-top:1px solid var(--bt-q-rule)}
+.bt-secret-foot-start{display:flex;align-items:center;flex:0 1 auto;min-width:0;max-width:100%}
+.bt-secret-foot-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto;margin-left:auto}
 .bt-secret-foot .bt-q-btn,.bt-secret-foot .bt-q-submit{height:32px;padding:0 14px;font-size:13px}
 .bt-secret-foot .bt-q-submit{padding:0 16px}
 .bt-secret-replace{background:transparent;color:var(--bt-ink-2);padding:0 10px}
