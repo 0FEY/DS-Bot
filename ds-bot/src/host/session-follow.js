@@ -392,8 +392,16 @@ export function install(rt) {
   const activityHandles = new Map()
   const resolveActivity = ({ roomId, botId, handle }) => {
     const selection = activityHandles.get(handle)
+    const room = rt.roomOf(roomId)
+    const bot = rt.botOf(botId)
     if (selection === undefined || selection.roomId !== roomId || selection.botId !== botId
-      || rt.roomOf(roomId)?.sessions?.[botId] !== selection.sessionId) throw missing('The group activity is no longer available')
+      || !room?.members.includes(botId) || bot === undefined || bot.private === true || bot.privacy === true
+      || room.sessions?.[botId] !== selection.sessionId) throw missing('The group activity is no longer available')
+    return selection
+  }
+  const requireLiveActivity = body => {
+    const selection = resolveActivity(body)
+    if (!rt.canStopRoomActivity(selection.sessionId, selection.turn)) throw stale('This group activity is no longer active')
     return selection
   }
 
@@ -445,10 +453,10 @@ export function install(rt) {
     const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn)
     const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
     const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
-    const approval = current && rt.waitsForApproval?.(sessionId)
+    const approvalIds = rt.live.get(sessionId)?.turn === turn ? rt.groupTurnApprovalIds?.(sessionId, turn) ?? [] : []
     const helperRunning = rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn
     const helperStoppedAt = rt.stoppedRoomSubagentAt?.(sessionId, turn)
-    const status = approval ? 'approval'
+    const status = approvalIds.length > 0 ? 'approval'
       : workStatus === 'paused' || workStatus === 'needs_verification' ? 'blocked'
         : current && (rt.state.questions[sessionId] || rt.state.views[sessionId]) ? 'input'
           : live?.turn === turn || helperRunning ? 'running'
@@ -461,7 +469,7 @@ export function install(rt) {
     activityHandles.set(handle, { roomId, botId, sessionId, turn })
     if (activityHandles.size > ACTIVITY_HANDLES) activityHandles.delete(activityHandles.keys().next().value)
     return {
-      ...trace, status, handle,
+      ...trace, status, handle, approvalIds, canStop: rt.canStopRoomActivity?.(sessionId, turn) === true,
       finishedAt: helperRunning ? undefined
         : helperStoppedAt === undefined ? trace.finishedAt : Math.max(helperStoppedAt, trace.finishedAt ?? 0),
       startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
@@ -471,6 +479,15 @@ export function install(rt) {
   }
 
   rt.sessionEndpoint = async (name, body, signal) => {
+    if (name === 'group-activity-stop' || name === 'group-activity-answer') {
+      await rt.load()
+      const selection = requireLiveActivity(body)
+      if (name === 'group-activity-stop') return rt.stopRoomActivity(selection, () => requireLiveActivity(body))
+      if (!rt.groupTurnApprovalIds(selection.sessionId, selection.turn).includes(body.id)) throw stale('This group approval is no longer open')
+      if (body.choice !== 'allow' && body.choice !== 'reject') throw invalid('Choose allow or reject')
+      await rt.answerApproval(body.id, body.choice)
+      return true
+    }
     if (name !== 'page') throw missing(`Unknown endpoint session-${name}`)
     if (body.groupActivity !== undefined) return groupActivity(body.groupActivity ?? {}, signal)
     await rt.load()

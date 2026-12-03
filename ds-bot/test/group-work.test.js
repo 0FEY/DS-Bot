@@ -2292,6 +2292,47 @@ test('the user stops a member\'s work in a group, and the group shows it', async
   assert.deepEqual(log.map(line => [line.who, line.kind]), [['Writer', 'stopped']])
 })
 
+test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const records = []
+  const emit = (type, data) => {
+    records.push({ event: { type, data, seq: records.length + 1, time: Date.now() } })
+    host.emit('gb', type, data)
+  }
+  host.ctx.sessionController.events = async () => ({ records })
+  const read = fields => host.call('session-page', { groupActivity: { ...scope, ...fields } })
+  const request = host.ctx.listeners.get('approval/request')[0]
+  const ask = () => request({ agent: host.agentOf('gb'), toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
+
+  emit('turn/start', { turn: 1 })
+  const firstAsk = ask()
+  t.after(() => rt.cancelApprovals('gb'))
+  await settle(() => rt.waitsForApproval('gb'))
+  const { value: first } = await read()
+  assert.equal(first.status, 'approval')
+  assert.equal(first.approvalIds.length, 1)
+  assert.equal((await host.call('session-group-activity-answer', { ...scope, handle: first.handle, id: first.approvalIds[0], choice: 'reject' })).ok, true)
+  assert.equal(await firstAsk, 'rejected')
+
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  emit('turn/start', { turn: 2 })
+  const secondAsk = ask()
+  await settle(() => rt.waitsForApproval('gb'))
+  const { value: second } = await read()
+  assert.equal(second.approvalIds.length, 1)
+  const { value: pinned } = await read({ handle: first.handle })
+  assert.deepEqual([pinned.status, pinned.approvalIds, pinned.canStop], ['done', [], false])
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: first.handle })).error.code, 'bot/stale')
+  assert.equal((await host.call('session-group-activity-answer', { ...scope, handle: first.handle, id: second.approvalIds[0], choice: 'allow' })).error.code, 'bot/stale')
+  assert.deepEqual(host.agentOf('gb').cancelled, [])
+  assert.equal(rt.waitsForApproval('gb'), true)
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: second.handle })).value, true)
+  assert.deepEqual(host.agentOf('gb').cancelled, [{ kind: 'user' }])
+  rt.cancelApprovals('gb')
+  assert.equal(await secondAsk, 'cancelled')
+})
+
 // #592: stopping only the round left a member the round moved on from working. The round
 // runs in DS Bot, not in the group's Session, so the Session has nothing to cancel.
 test('one press stops the group\'s round and every member at work there, and nothing elsewhere', async (t) => {

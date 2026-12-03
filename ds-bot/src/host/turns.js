@@ -429,6 +429,10 @@ export function install(rt) {
     return undefined
   }
   rt.stoppedRoomSubagentAt = (id, turn) => stoppedRoomSubagentTurns.get(`${id}:${turn}`)
+  rt.canStopRoomActivity = (id, turn) => {
+    const liveTurn = live.get(id)?.turn
+    return liveTurn === turn || (liveTurn === undefined && rt.activeRoomSubagentTurn(id, { turn }) === turn)
+  }
 
   const subagentsForWork = (sessionId, workId) => {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof workId !== 'string' || workId === '') return []
@@ -677,6 +681,19 @@ export function install(rt) {
       if (shouldRemove) parent.inbox.remove(message.id)
     }
     return true
+  }
+
+  rt.stopRoomActivity = async ({ sessionId, turn }, verify) => {
+    const agent = live.get(sessionId)?.turn === turn
+      ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId) : undefined
+    verify()
+    const parentRunning = live.get(sessionId)?.turn === turn
+    if (parentRunning && !agent?.cancel) return false
+    const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
+      .filter(child => child.parentTurn === turn).map(child => child.childId)
+    if (parentRunning) agent.cancel({ kind: 'user' })
+    if (children.length > 0) await stopSubagents(sessionId, { childIds: children })
+    return parentRunning || children.length > 0
   }
 
   // Rebuilds process-local live turn and subagent maps from currently running DSH Agents

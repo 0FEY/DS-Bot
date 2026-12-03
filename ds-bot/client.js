@@ -83915,8 +83915,14 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
     };
   }, [selection]);
   const close = actions.closeGroupActivity;
-  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.handle !== void 0 && !error && !readOnly;
-  const approving = snapshot?.status === "approval" && !error && entry?.state === "ask" ? { ...entry, approvals: entry.approvals.filter((item) => item.roomId === roomId && item.taskId === void 0) } : null;
+  const canAct = !error && !readOnly;
+  const pinned = { roomId, botId, handle: snapshot?.handle };
+  const scopedActions = {
+    ...actions,
+    stopMemberWork: () => call("session-group-activity-stop", pinned),
+    answerApproval: (id, choice) => call("session-group-activity-answer", { ...pinned, id, choice })
+  };
+  const approvals = canAct && snapshot?.status === "approval" && entry?.state === "ask" ? entry.approvals.filter((item) => snapshot.approvalIds.includes(item.id)).map((item) => ({ ...item, alwaysAllow: void 0 })) : [];
   const rows2 = snapshot?.rows ?? [];
   const started = snapshot?.startedAt;
   const finished = snapshot?.finishedAt;
@@ -83934,7 +83940,7 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
       focusTrap: true,
       size: "lg",
       footer: [
-        canAct ? (0, import_react100.createElement)(StopMemberWork, { key: "stop", room: room2, bot, entry, actions }) : null,
+        canAct && snapshot?.canStop ? (0, import_react100.createElement)(StopMemberWork, { key: "stop", room: room2, bot, entry: { here: true, state: "work" }, actions: scopedActions }) : null,
         (0, import_react100.createElement)(
           "button",
           { key: "chat", type: "button", className: "bt-soft", onClick: () => {
@@ -83960,7 +83966,7 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
       (0, import_react100.createElement)(ActivitySection, { title: "Group message", text: snapshot?.trigger }),
       (0, import_react100.createElement)(ActivitySection, { title: "Assignment", text: snapshot?.goal }),
       (0, import_react100.createElement)(ActivitySection, { title: "Recent error", text: snapshot?.recentError }),
-      approving && !readOnly ? (0, import_react100.createElement)(MemberApprovals, { entry: approving, bot, actions }) : null,
+      approvals.length ? (0, import_react100.createElement)(MemberApprovals, { entry: { state: "ask", approvals }, bot, actions: scopedActions }) : null,
       snapshot ? (0, import_react100.createElement)(
         "section",
         null,

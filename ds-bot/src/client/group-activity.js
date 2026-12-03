@@ -48,9 +48,16 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
     return () => { controller.abort(); clearTimeout(timer) }
   }, [selection])
   const close = actions.closeGroupActivity
-  const canAct = snapshot && LIVE.has(snapshot.status) && snapshot.handle !== undefined && !error && !readOnly
-  const approving = snapshot?.status === 'approval' && !error && entry?.state === 'ask'
-    ? { ...entry, approvals: entry.approvals.filter(item => item.roomId === roomId && item.taskId === undefined) } : null
+  const canAct = !error && !readOnly
+  const pinned = { roomId, botId, handle: snapshot?.handle }
+  const scopedActions = {
+    ...actions,
+    stopMemberWork: () => call('session-group-activity-stop', pinned),
+    answerApproval: (id, choice) => call('session-group-activity-answer', { ...pinned, id, choice }),
+  }
+  const approvals = canAct && snapshot?.status === 'approval' && entry?.state === 'ask'
+    ? entry.approvals.filter(item => snapshot.approvalIds.includes(item.id)).map(item => ({ ...item, alwaysAllow: undefined }))
+    : []
   const rows = snapshot?.rows ?? []
   const started = snapshot?.startedAt
   const finished = snapshot?.finishedAt
@@ -59,7 +66,7 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
       h(BotMark, { bot, size: 24 }), `Activity for ${bot.name}`),
     onClose: close, focusTrap: true, size: 'lg',
     footer: [
-      canAct ? h(StopMemberWork, { key: 'stop', room, bot, entry, actions }) : null,
+      canAct && snapshot?.canStop ? h(StopMemberWork, { key: 'stop', room, bot, entry: { here: true, state: 'work' }, actions: scopedActions }) : null,
       h('button', { key: 'chat', type: 'button', className: 'bt-soft', onClick: () => { close(); actions.openSession(bot.id) } },
         t("Open {name}'s chat", { name: bot.name })),
     ],
@@ -74,7 +81,7 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
     h(ActivitySection, { title: 'Group message', text: snapshot?.trigger }),
     h(ActivitySection, { title: 'Assignment', text: snapshot?.goal }),
     h(ActivitySection, { title: 'Recent error', text: snapshot?.recentError }),
-    approving && !readOnly ? h(MemberApprovals, { entry: approving, bot, actions }) : null,
+    approvals.length ? h(MemberApprovals, { entry: { state: 'ask', approvals }, bot, actions: scopedActions }) : null,
     snapshot ? h('section', null,
       h('h3', null, Number.isInteger(snapshot.step) ? `Execution · Step ${snapshot.step}` : 'Execution'),
       snapshot.truncated ? h('p', null, 'Showing recent activity only.') : null,
