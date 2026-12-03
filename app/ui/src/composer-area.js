@@ -363,12 +363,15 @@ function hydrateDraftQuotes(rawList) {
 const hasLocalDraftStorage = () => typeof globalThis.localStorage === 'object' && globalThis.localStorage !== null
 
 function readSavedDraftQuotes(scopeId, chatKey) {
+  const persisted = (scopeId && hasLocalDraftStorage()) ? readDraftQuotes(scopeId) : []
   const cached = chatKey ? lruGet(draftQuotesByChat, chatKey) : undefined
-  if (Array.isArray(cached) && cached.length > 0) return hydrateDraftQuotes(cached)
-  if (scopeId && hasLocalDraftStorage()) {
-    return hydrateDraftQuotes(readDraftQuotes(scopeId))
+  if (cached && Array.isArray(cached.quotes) && cached.quotes.length > 0) {
+    if (!scopeId || !hasLocalDraftStorage() || JSON.stringify(persisted) === cached.baseSnapshot) {
+      return hydrateDraftQuotes(cached.quotes)
+    }
+    draftQuotesByChat.delete(chatKey)
   }
-  return []
+  return persisted.length > 0 ? hydrateDraftQuotes(persisted) : []
 }
 
 export function pruneDraftQuotes(gone) {
@@ -777,12 +780,17 @@ export const Composer = memo(function Composer({
   const inputActions = useInput(field, textRef, setText, setCaret, noteDraftEdit)
   const syncSavedQuotes = useCallback((targetKey, list, { forceMemory = false } = {}) => {
     if (!targetKey) return
-    if (!forceMemory && draftScopeIdRef.current && hasLocalDraftStorage()) {
+    const scopeId = draftScopeIdRef.current
+    if (!forceMemory && scopeId && hasLocalDraftStorage()) {
       draftQuotesByChat.delete(targetKey)
       return
     }
     if (list.length > 0) {
-      lruSet(draftQuotesByChat, targetKey, list.map(item => ({ quote: item.quote, note: item.note ?? '' })), MAX_DRAFT_QUOTES)
+      const baseSnapshot = (scopeId && hasLocalDraftStorage()) ? JSON.stringify(readDraftQuotes(scopeId)) : '[]'
+      lruSet(draftQuotesByChat, targetKey, {
+        quotes: list.map(item => ({ quote: item.quote, note: item.note ?? '' })),
+        baseSnapshot,
+      }, MAX_DRAFT_QUOTES)
     } else {
       draftQuotesByChat.delete(targetKey)
     }
@@ -1486,7 +1494,9 @@ export const Composer = memo(function Composer({
       }
     }
     draftEditSeqRef.current += 1
-    const hasStructuredQuotes = Array.isArray(entry.quotes) && entry.quotes.length > 0
+    // Restore structured quote chips when the composer body is empty; if the user already
+    // typed body text, append the serialized failed message intact so quote+body stay ordered.
+    const hasStructuredQuotes = Array.isArray(entry.quotes) && entry.quotes.length > 0 && (textRef.current ?? '').trim() === ''
     const restoreBody = hasStructuredQuotes ? (entry.rawText ?? '') : (entry.text ?? '')
     const nextText = restoreBody ? mergeRescuedDraft(textRef.current ?? '', restoreBody) : (textRef.current ?? '')
     textRef.current = nextText
@@ -2002,7 +2012,7 @@ export const Composer = memo(function Composer({
           : item
       ))
       if (!mountedRef.current || !isSameChat) {
-        if (originDraftId && lruGet(draftRevisions, originDraftId) === clearedRev && !(lruGet(draftQuotesByChat, originChatKey)?.length > 0)) {
+        if (originDraftId && lruGet(draftRevisions, originDraftId) === clearedRev && !(lruGet(draftQuotesByChat, originChatKey)?.quotes?.length > 0)) {
           writeDraft({
             chatId: originDraftId,
             part: originSessionId,

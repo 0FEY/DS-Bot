@@ -59,20 +59,23 @@ const watchStorage = () => {
 }
 
 const entryFor = (storage, { sync = false } = {}) => {
-  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), timer: 0 }
+  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), failedKeys: new Set(), timer: 0 }
   if (storage === globalThis.localStorage) watchStorage()
   let entry = storageCache.get(storage)
   if (entry === undefined) {
     let raw = null
     try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
-    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), timer: 0 }
+    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), failedKeys: new Set(), timer: 0 }
     storageCache.set(storage, entry)
     return entry
   }
   if (sync) {
     let raw = null
     try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
-    if (raw !== entry.raw) mergeIncoming(entry, raw)
+    if (raw !== entry.raw) {
+      mergeIncoming(entry, raw)
+      entry.failedKeys.clear()
+    }
   }
   return entry
 }
@@ -82,7 +85,7 @@ const writeEntry = (storage, entry) => {
     clearTimeout(entry.timer)
     entry.timer = 0
   }
-  if (entry.dirtyKeys.size === 0) return
+  if (entry.dirtyKeys.size === 0) return true
   if (storage && typeof storage.getItem === 'function') {
     try {
       const latestRaw = storage.getItem(STORAGE.drafts) ?? null
@@ -97,9 +100,17 @@ const writeEntry = (storage, entry) => {
       wrote = true
     }
   } catch { /* storage unavailable or quota exceeded */ }
-  entry.raw = raw
+  if (wrote) {
+    entry.raw = raw
+    entry.failedKeys.clear()
+  } else {
+    for (const key of entry.dirtyKeys) entry.failedKeys.add(key)
+    let actualRaw = null
+    try { actualRaw = storage?.getItem?.(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
+    entry.raw = actualRaw
+    entry.texts = parseTexts(actualRaw)
+  }
   entry.dirtyKeys.clear()
-  entry.lastWriteOk = wrote
   return wrote
 }
 
@@ -263,7 +274,7 @@ export function keepDraft({ chatId, part, text, files, quotes }, storage = globa
   }
   if (!changed) {
     if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry)
-    return entry.lastWriteOk !== false && Boolean(storage && typeof storage.setItem === 'function')
+    return !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === 'function')
   }
   entry.dirtyKeys.add(chatId)
   if (deferMs > 0 && typeof setTimeout === 'function' && typeof clearTimeout === 'function') {
