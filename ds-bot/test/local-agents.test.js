@@ -3983,6 +3983,20 @@ test('Claude reports a local agent exit when closed during executable discovery'
   await assert.rejects(opening, { code: 'LOCAL_AGENT_EXIT' })
 })
 
+test('Codex reports a local agent exit when closed during executable discovery', async (t) => {
+  const lookup = Promise.withResolvers()
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex', command: process.execPath, args: [FIXTURES.codex],
+  }, { findExecutable: () => lookup.promise })
+  t.after(() => engine.close())
+  const starting = engine.ensure()
+  await engine.close()
+  lookup.resolve(process.execPath)
+  await assert.rejects(starting, { code: 'LOCAL_AGENT_EXIT' })
+  assert.equal(engine.child, undefined)
+  assert.equal(engine.peer, undefined)
+})
+
 test('ACP upstream error data preserves code, detail and status (#1806)', async (t) => {
   const detail = "This request was blocked by Factory's usage policy check."
   const cases = [
