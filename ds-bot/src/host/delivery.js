@@ -53,6 +53,7 @@ export function install(rt) {
     if (role === 'ask_back') return `[Work${tag} · ${fromName} asks before continuing${goesOn} · call answer_work to unblock or cancel_work to stop]`
     if (role === 'answer') return `[Work${tag} · ${fromName} answered your question · continue and reply when done]`
     if (role === 'room') return `[Group chat "${roomName}" · ${label}]`
+    if (role === 'group-note') return `[Group chat "${roomName}" · body @Name woke nobody · no reply needed]`
     if (role === 'report') return `[Group chat "${roomName}" · ${reportLabel}${goesOn}]`
     if (role === 'kickoff') return '[Bot team setup]'
     if (role === 'continue') return '[Retry after a failed turn]'
