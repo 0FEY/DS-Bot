@@ -832,6 +832,7 @@ export function install(rt) {
   }
 
   async function fileDownload(body) {
+    await rt.load()
     const chunked = body.offset !== undefined
     const offset = chunked ? body.offset : 0
     if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error('Invalid file offset'), { code: 'bot/invalid' })
@@ -866,6 +867,21 @@ export function install(rt) {
     // Presented files keep their own part's sessionId, because seq is local to one Session.
     if (presentedSeq !== undefined && !owned.has(sessionId)) throw unavailable()
     const sessions = presentedSeq !== undefined ? [sessionId] : [...owned].reverse()
+    const overflowDownload = async ref => {
+      const file = await rt.projectRoomOverflow(ref, FILE_DOWNLOAD_MAX).catch(() => undefined)
+      if (file === undefined) throw unavailable()
+      const { bytes, name } = file
+      const result = { name: nameOf(name), mime: 'text/plain', size: bytes.length }
+      if (!chunked) return { ...result, bytes: bytes.toString('base64') }
+      const version = createHash('sha256').update(bytes).update('\0').update(name).digest('hex')
+      if (offset > bytes.length || (body.version !== undefined && body.version !== version)) throw unavailable()
+      const nextOffset = Math.min(bytes.length, offset + FILE_CHUNK_BYTES)
+      return { ...result, version, nextOffset, done: nextOffset === bytes.length, bytes: bytes.subarray(offset, nextOffset).toString('base64') }
+    }
+    if (room !== undefined && attachmentId !== undefined && presentedSeq === undefined) {
+      const overflow = rt.roomOverflow(room, attachmentId)
+      if (overflow !== undefined) return overflowDownload(overflow)
+    }
     const locatorKey = chunked && attachmentId !== undefined && presentedSeq === undefined ? `${sessionId}\n${attachmentId}` : undefined
     const locator = fileLocators.get(locatorKey)
     if (locator !== undefined && locator.expires > Date.now() && sessions.includes(locator.targetId)) {
@@ -912,6 +928,11 @@ export function install(rt) {
           const content = Array.isArray(event?.data?.content) ? event.data.content : []
           for (const block of content) {
             if (block?.type !== 'file' || String(block.attachment?.attachmentId) !== attachmentId) continue
+            const source = event.data?.source
+            if (room !== undefined && event.type === 'user/message' && source?.kind === SOURCE_KIND && source.role === 'post'
+              && source.externalPost === true && Number.isInteger(source.length) && typeof source.fullText === 'string') {
+              return overflowDownload(block.attachment)
+            }
             if (chunked) {
               if (locatorKey !== undefined) {
                 fileLocators.delete(locatorKey)

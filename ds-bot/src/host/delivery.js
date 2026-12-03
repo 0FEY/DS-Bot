@@ -514,6 +514,29 @@ export function install(rt) {
     return { text: headOf(text, maxLength), whole: text.length <= maxLength }
   }
 
+  async function projectRoomOverflow(file, maxBytes = Infinity) {
+    await rt.loadSecrets()
+    const withheld = { name: 'Post.txt', bytes: Buffer.from('[hidden until vault unlocks]'), withheld: true }
+    if (rt.groupVaultUnavailable()) return withheld
+    const attachments = ctx.get?.('attachments')
+    if (attachments === undefined) return undefined
+    const chunks = []
+    let size = 0
+    for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
+      size += chunk.length
+      if (size > maxBytes) return undefined
+      chunks.push(Buffer.from(chunk))
+    }
+    if (rt.groupVaultUnavailable()) return withheld
+    const mask = rt.roomFileTextMask()
+    const raw = Buffer.concat(chunks)
+    const original = raw.toString('utf8')
+    const text = mask(original)
+    const name = mask(file.name ?? 'Post.txt')
+    const changed = text !== original || name !== file.name
+    return { name, bytes: changed ? Buffer.from(text) : raw, changed }
+  }
+
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
     const kept = headOf(record.text ?? '', TEXT_KEPT)
     const { delivered: _delivered, ...rest } = record
@@ -551,6 +574,7 @@ export function install(rt) {
     migrateLegacyExchanges,
     exchangeText,
     attachLong,
+    projectRoomOverflow,
     fileText,
     exchangesOf,
     exchangeOf,

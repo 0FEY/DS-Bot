@@ -828,7 +828,14 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       const room = findAuthorizedGroup(principal, groupId)
       const page = await rt.mobileEndpoint('room-chat', { roomId: room.id, cursor: validateCursor(cursor) })
       const cap = Math.max(1, Math.min(200, Number(limit) || 60))
-      const items = (page.items ?? []).slice(-cap)
+      const items = (page.items ?? []).slice(-cap).map(item => {
+        const file = item.whole?.file
+        if (typeof file?.attachmentId !== 'string') return item
+        const fileRef = runs.registerFile({
+          kind: 'attachment', roomId: room.id, sessionId: room.id, attachmentId: file.attachmentId, mime: 'text/plain',
+        })
+        return { ...item, whole: { ...item.whole, fileRef } }
+      })
       return {
         groupId: room.id,
         items,

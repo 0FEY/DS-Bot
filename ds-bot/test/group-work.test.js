@@ -1526,6 +1526,91 @@ test('a long group post masks the full text for Show all and the member relay', 
   assert.equal((await host.call('file-text', { file: { ...file, attachmentId: 'missing' } })).ok, false)
 })
 
+test('legacy group overflow masks deleted vault details only in the linked file', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const entry = { name: 'LEGACY_POST_KEY', purpose: 'private legacy post purpose', value: 'synthetic legacy post value' }
+  const opening = `First paragraph: ${filler(MESSAGE_INLINE_MAX)}`
+  const whole = `${opening}\n${entry.name}: ${entry.purpose}: ${entry.value}`
+  // Use the same raw attachment writer and source fields as the pre-fix post tool.
+  const legacy = await rt.attachLong(whole, `Post from ${entry.name}.txt`)
+  const [file] = legacy.files
+  const post = {
+    content: [{ type: 'text', text: `[Group post from Chief]\n${legacy.text}` }, { type: 'file', attachment: file }],
+    source: { kind: SOURCE_KIND, role: 'post', form: 'relay', externalPost: true, senderSessionId: 'a', senderName: 'Chief', length: legacy.length, fullText: whole },
+  }
+  const uploaded = await store.saveFile({ data: Buffer.from(whole), name: 'Post from Chief.txt' })
+  const upload = { content: [{ type: 'text', text: legacy.text }, { type: 'file', attachment: uploaded }], source: { kind: 'user' } }
+  host.ctx.sessionController.page = async () => ({
+    records: [post, upload].map((data, i) => ({ event: { type: 'user/message', seq: i + 1, data } })),
+    hasMore: false,
+  })
+  const room = rt.roomOf('r1')
+  const record = { seq: 1, time: Date.now(), who: 'Chief', botId: 'a', text: legacy.text, files: [file] }
+  rt.ledger.append('group-r1', record)
+  await rt.ledger.written('group-r1')
+  room.log = [record]
+  room.seq = record.seq
+  assert.equal((await host.call('secret-set', entry)).ok, true)
+  assert.equal((await host.call('secret-delete', { name: entry.name })).ok, true)
+
+  const request = { sessionId: 'r1', attachmentId: file.attachmentId }
+  const expected = `${opening}\n[secret]: [secret]: [secret]`
+  const check = response => {
+    assert.equal(response.ok, true)
+    assert.equal(response.value.name, 'Post from [secret].txt')
+    assert.equal(Buffer.from(response.value.bytes, 'base64').toString(), expected)
+  }
+  await t.test('mobile download, whole and chunked', async () => {
+    check(await host.call('file-download', request))
+    check(await host.call('file-download', { ...request, offset: 0 }))
+    const other = await host.call('file-download', { ...request, attachmentId: uploaded.attachmentId })
+    assert.equal(other.value.name, uploaded.name)
+    assert.equal(Buffer.from(other.value.bytes, 'base64').toString(), whole)
+  })
+  await t.test('HTTP API download of the Show all file', async () => {
+    const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await rt.apiEndpoint('api-token-create', { name: 'History reader', scopes: ['read'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}` }
+    const history = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, { headers })
+    assert.equal(history.status, 200)
+    const ref = (await history.json()).items.find(item => item.whole)?.whole.fileRef
+    assert.equal(typeof ref, 'string')
+    const download = await fetch(`${view.baseUrl}/v1/files/${ref}`, { headers })
+    assert.equal(download.status, 200)
+    assert.match(download.headers.get('content-disposition'), /Post from (?:\[secret\]|%5Bsecret%5D)\.txt/)
+    assert.equal(await download.text(), expected)
+  })
+  await t.test('member relay', async () => {
+    const round = host.round('legacy-overflow', host.say('@Writer Please read the earlier post.'))
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    const relayed = fileOf(store, host.begin('gb'))
+    host.finish('gb', 'Read it.')
+    await settle(() => round() !== undefined)
+    assert.equal(relayed.file?.name, 'Post from [secret].txt')
+    assert.equal(relayed.whole, expected)
+    assert.equal(fileOf(store, post).whole, whole)
+  })
+  await t.test('locked vault withholds linked bytes and name', async () => {
+    const unavailable = rt.groupVaultUnavailable
+    rt.groupVaultUnavailable = () => true
+    try {
+      const hidden = await host.call('file-download', request)
+      assert.equal(hidden.value.name, 'Post.txt')
+      assert.equal(Buffer.from(hidden.value.bytes, 'base64').toString(), '[hidden until vault unlocks]')
+      room.seen.b = 0
+      const round = host.round('legacy-overflow-locked', host.say('@Writer Please look again.'))
+      await settle(() => host.agentOf('gb').calls.length === 2)
+      const turn = host.begin('gb')
+      host.finish('gb', 'Noted.')
+      await settle(() => round() !== undefined)
+      assert.equal(fileOf(store, turn).file, undefined)
+    } finally {
+      rt.groupVaultUnavailable = unavailable
+    }
+  })
+})
+
 test('a long post calls a member named past the preview, and the preview stays the opening', async (t) => {
   const store = fakeAttachments()
   const host = await start(t, {}, { attachments: store })
