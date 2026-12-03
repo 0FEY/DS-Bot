@@ -1792,10 +1792,21 @@ export function install(rt) {
     }
   }
 
-  const hasD2DeliveryStatusQuery = () => (
-    typeof ctx.sessionController?.deliveryStatus === 'function'
-    || typeof ctx.get?.('sessionQuery')?.queryDeliveryStatus === 'function'
-  )
+  const hasDeliveryStatusBackend = (sessionId) => {
+    if (typeof ctx.sessionController?.deliveryStatus === 'function') return true
+    const sessionQuery = ctx.get?.('sessionQuery')
+    if (typeof sessionQuery?.queryDeliveryStatus === 'function') return true
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
+      if (liveAgent && (typeof liveAgent.getDeliveryStatus === 'function'
+        || typeof liveAgent.session?.snapshotEvents === 'function')) {
+        return true
+      }
+    }
+    if (typeof sessionQuery?.observeSession === 'function') return true
+    if (typeof ctx.sessionController?.page === 'function') return true
+    return false
+  }
 
   // Recovers a non-group work left in SQLite `status = 'running'` when its turn is
   // provably gone (no live turn, no parked DSH inbox delivery, no in-flight dispatch or
@@ -1810,7 +1821,7 @@ export function install(rt) {
     if (isStopped(coordDb) || typeof coordDb.requeueStrandedRunningWork !== 'function') {
       return { requeued: false, reason: 'stopped' }
     }
-    if (isWorkDispatching(workId) || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+    if (isWorkDispatching(workId) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
       return { requeued: false, reason: 'in_flight' }
     }
     const work = coordDb.getWork(workId)
@@ -1834,12 +1845,12 @@ export function install(rt) {
 
   // Async companion to `recoverStrandedRunningWork`: when an in-memory claim lingers on
   // a delivery whose unread input was ALREADY inside the claimed batch (e.g. DSH aborted
-  // before consuming the `answer` message), verifies via D2 `queryDeliveryStatus` before
-  // releasing the dead claim and requeuing so live/unverified mock deliveries are never stolen.
+  // before consuming the `answer` message), verifies via `queryDeliveryStatus` (native D2
+  // or DSH 0.2.2-rc.5 event-log fallback) before releasing the dead claim and requeuing
+  // so live/unverified mock deliveries are never stolen.
   const recoverStrandedRunningWorkAsync = async (workId, { reason = 'stranded_running_requeue', kick = false } = {}) => {
     const syncRes = recoverStrandedRunningWork(workId, { reason })
     if (syncRes?.requeued === true || syncRes?.reason !== 'no_unread_waking') return syncRes
-    if (!hasD2DeliveryStatusQuery()) return syncRes
     const existing = pendingStrandedVerifications.get(workId)
     if (existing !== undefined) return existing
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
@@ -1850,7 +1861,7 @@ export function install(rt) {
     }
     const snapClaimSid = activeWorkClaims.get(workId)
     const querySid = snapClaimSid ?? snapshot.sessionId ?? rt.resolveLogicalSession?.(snapshot.logicalAddress)
-    if (typeof querySid !== 'string' || querySid === '') return syncRes
+    if (typeof querySid !== 'string' || querySid === '' || !hasDeliveryStatusBackend(querySid)) return syncRes
 
     const checkPromise = (async () => {
       let status
@@ -1864,7 +1875,7 @@ export function install(rt) {
       if (isStopped(latestDb) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
         return { requeued: false, reason: 'stopped' }
       }
-      if (isWorkDispatching(workId) || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+      if (isWorkDispatching(workId) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
         return { requeued: false, reason: 'in_flight' }
       }
       const latest = latestDb.getWork(workId)
@@ -1914,8 +1925,12 @@ export function install(rt) {
           const rec = recoverStrandedRunningWork(work.workId, { reason })
           if (rec?.requeued === true) {
             recoveredRunning += 1
-          } else if (rec?.reason === 'no_unread_waking' && hasD2DeliveryStatusQuery() && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
-            void recoverStrandedRunningWorkAsync(work.workId, { reason, kick }).catch(() => {})
+          } else if (rec?.reason === 'no_unread_waking' && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+            const claimSid = activeWorkClaims.get(work.workId)
+            const querySid = claimSid ?? work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress)
+            if (hasDeliveryStatusBackend(querySid)) {
+              void recoverStrandedRunningWorkAsync(work.workId, { reason, kick }).catch(() => {})
+            }
           }
         }
       } catch { /* best-effort */ }
@@ -3118,6 +3133,15 @@ export function install(rt) {
     const coordDb = rt.coordDb
     if (!coordDb || coordDb.readonly || coordDb.isClosed()) return { adopted: false, woken: false }
 
+    const key = work.activeDeliveryKey
+    const snapshotStillMatches = () => {
+      const current = coordDb.getWork(work.workId)
+      return current !== undefined
+        && current.status === 'running'
+        && current.claimToken === work.claimToken
+        && current.activeDeliveryKey === key
+    }
+
     const activeDelivery = work.meta?.activeDelivery && typeof work.meta.activeDelivery === 'object'
       && work.meta.activeDelivery.idempotencyKey === work.activeDeliveryKey
       ? work.meta.activeDelivery
@@ -3153,21 +3177,33 @@ export function install(rt) {
       return { adopted: true, woken: false }
     }
 
+    beginWorkDispatch(work.workId)
     try {
       await rt.ensureCapabilities?.(sessionId)
       const agent = await rt.resolveAgent(sessionId)
+      if (disposed || isStopped(coordDb)) {
+        releaseClaimRecord(sessionId, claimRecord)
+        return { adopted: false, woken: false }
+      }
       if (agent.status === 'running') {
+        if (!snapshotStillMatches() || activeClaims.get(sessionId) !== claimRecord) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
+        }
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
         return { adopted: true, woken: false }
       }
 
-      const key = work.activeDeliveryKey
       const nextStepHit = (agent.inbox?.nextStep ?? []).find(m => matchesIdempotency(m?.source, key))
       const nextTurnHit = nextStepHit ? undefined : (agent.inbox?.nextTurn ?? []).find(m => matchesIdempotency(m?.source, key))
       const parked = nextStepHit ?? nextTurnHit
       const target = nextStepHit ? 'next-step' : 'next-turn'
 
       if (parked !== undefined) {
+        if (!snapshotStillMatches() || activeClaims.get(sessionId) !== claimRecord) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
+        }
         const msg = createUserMessage({ content: parked.content, source: parked.source })
         const caps = dshCapabilities(agent)
         if (caps.idempotency && typeof agent.send === 'function') {
@@ -3187,13 +3223,6 @@ export function install(rt) {
       if (isStopped(coordDb)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
       if (isStopped(coordDb)) return { adopted: false, woken: false }
-      const snapshotStillMatches = () => {
-        const current = coordDb.getWork(work.workId)
-        return current !== undefined
-          && current.status === 'running'
-          && current.claimToken === work.claimToken
-          && current.activeDeliveryKey === key
-      }
       // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
       // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
       // and never mint a fresh delivery key while the original parked entry may still replay
@@ -3275,6 +3304,8 @@ export function install(rt) {
         emitWorkSettled({ outcome: 'failed', ...outcome.result })
       }
       return { adopted: false, woken: false }
+    } finally {
+      endWorkDispatch(work.workId)
     }
   }
 

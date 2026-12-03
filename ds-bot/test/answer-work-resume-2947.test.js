@@ -787,16 +787,195 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     const activeKey = env.rt.coordDb.getWork(delegated.childWork.workId).activeDeliveryKey
     assert.ok(activeKey)
 
-    // Stub D2 deliveryStatus reporting aborted + consumed: false.
-    env.ctx.sessionController.deliveryStatus = async (_sid, key) => (
-      key === activeKey ? { status: 'aborted', consumed: false } : { status: 'not_found', consumed: false }
-    )
+    // Stub native D2 deliveryStatus with the real `(req, signal)` object signature
+    // and assert it hits the `aborted / consumed: false` branch (not `not_found`).
+    const seenRequests = []
+    env.ctx.sessionController.deliveryStatus = async (req) => {
+      seenRequests.push(req)
+      if (req?.sessionId === 'sess-worker' && req?.idempotencyKey === activeKey) {
+        return { status: 'aborted', consumed: false }
+      }
+      throw new Error(`Unexpected deliveryStatus query: ${JSON.stringify(req)}`)
+    }
 
     const res = await env.rt.recoverStrandedRunningWorkAsync(delegated.childWork.workId, { reason: 'test_d2_recover' })
+    assert.equal(seenRequests.length, 1)
+    assert.equal(seenRequests[0].sessionId, 'sess-worker')
+    assert.equal(seenRequests[0].idempotencyKey, activeKey)
     assert.equal(res.requeued, true)
     assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'queued')
     assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), false)
     assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === delegated.childWork.workId), true)
+  })
+
+  it('review R2 P1 #1: DSH 0.2.2-rc.5 event-log fallback recovers claimed-but-unconsumed aborted delivery on both answer_work and reconcileScheduler', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerEvents = []
+    const workerAgent = makeFakeAgent('sess-worker')
+    workerAgent.session = {
+      id: 'sess-worker',
+      snapshotEvents: () => workerEvents.map((event, idx) => ({ seq: idx + 1, ...event })),
+    }
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('rc5-fallback-aborted', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+    // Confirm native D2 APIs are absent (DSH 0.2.2-rc.5 environment).
+    assert.equal(env.ctx.sessionController.deliveryStatus, undefined)
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-rc5-aborted',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'RC5 aborted answer',
+      initialMessage: { text: 'RC5 aborted answer', payload: { role: 'request', text: 'RC5 aborted answer' } },
+    })
+    await env.rt.kickScheduler({ workId: delegated.childWork.workId })
+    const activeKey = env.rt.coordDb.getWork(delegated.childWork.workId).activeDeliveryKey
+    assert.ok(activeKey)
+
+    // Record DSH 0.2.2-rc.5 inbox splice: message queued then cancelled before consumption.
+    const splicedMsg = { id: 'msg-rc5-1', source: { kind: 'bot', idempotencyKey: activeKey } }
+    workerEvents.push(
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [splicedMsg] } },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'cancelled' } },
+    )
+
+    // First verify periodic reconcileScheduler triggers async fallback recovery and re-dispatches.
+    const beforeCalls = workerAgent.followups.length
+    env.rt.reconcileScheduler({ reason: 'test_periodic_rc5', kick: true })
+    await waitUntil(() => workerAgent.followups.length === beforeCalls + 1, 2000)
+    const secondKey = env.rt.coordDb.getWork(delegated.childWork.workId).activeDeliveryKey
+    assert.ok(secondKey && secondKey !== activeKey)
+
+    // Now simulate the second delivery also aborting before consumption, and verify direct recoverStrandedRunningWorkAsync.
+    const splicedMsg2 = { id: 'msg-rc5-2', source: { kind: 'bot', idempotencyKey: secondKey } }
+    workerEvents.push(
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [splicedMsg2] } },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } },
+    )
+    const directRes = await env.rt.recoverStrandedRunningWorkAsync(delegated.childWork.workId, { reason: 'test_direct_rc5' })
+    assert.equal(directRes.requeued, true)
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'queued')
+    assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), false)
+  })
+
+  it('review R2 P1 #2: adoptActiveDelivery holds dispatch guard during session hydration and aborts if claim changes concurrently', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('adopt-race', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-adopt-race',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Adopt race',
+      initialMessage: { text: 'Original prompt', payload: { role: 'request', text: 'Original prompt' } },
+    })
+    const claimed = env.rt.coordDb.claimReady({ workId: delegated.childWork.workId })
+    env.rt.coordDb.beginDeliveryAttempt({
+      workId: delegated.childWork.workId,
+      claimToken: claimed.claimToken,
+      throughSeq: claimed.claimedInboxSeq,
+      idempotencyKey: 'dk-adopt-orig',
+      sessionId: 'sess-worker',
+    })
+    // Park the original delivery in the worker's DSH inbox (simulating restart hydration).
+    workerAgent.inbox.nextTurn.push({
+      id: 'parked-orig',
+      content: [{ type: 'text', text: 'Original prompt' }],
+      source: { kind: 'bot', idempotencyKey: 'dk-adopt-orig', coordWorkId: delegated.childWork.workId },
+    })
+    const workSnap = env.rt.coordDb.getWork(delegated.childWork.workId)
+
+    // Pause adoptActiveDelivery inside ensureCapabilities, then invoke answer_work concurrently.
+    const capGate = Promise.withResolvers()
+    const origEnsure = env.rt.ensureCapabilities
+    env.rt.ensureCapabilities = async (sid) => {
+      if (sid === 'sess-worker') await capGate.promise
+      return origEnsure?.(sid)
+    }
+    const adoptPromise = env.rt.adoptActiveDelivery(workSnap, 'sess-worker', { status: 'queued' })
+    await Promise.resolve()
+
+    // Enqueue an answer_work reply while adoptActiveDelivery is hydrating sess-worker.
+    env.rt.coordDb.receiveMessage({
+      workId: delegated.childWork.workId,
+      kind: 'answer',
+      senderAddress: 'foreground:main',
+      senderBotId: 'main',
+      dedupKey: 'ans-during-adopt',
+      bodyPreview: 'Late answer',
+      payload: { role: 'answer', text: 'Late answer' },
+    })
+    const midRecover = env.rt.recoverStrandedRunningWork(delegated.childWork.workId, { reason: 'concurrent_answer' })
+    assert.equal(midRecover.requeued, false)
+    assert.equal(midRecover.reason, 'in_flight')
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).claimToken, claimed.claimToken)
+
+    capGate.resolve()
+    const adopted = await adoptPromise
+    assert.equal(adopted.adopted, true)
+    assert.equal(adopted.woken, true)
+    // Original delivery was woken exactly once (no duplicate dispatch of Original prompt).
+    assert.equal(workerAgent.followups.length, 1)
+
+    // Second scenario: claim is superseded externally while adoptActiveDelivery awaits resolveAgent.
+    const delegated2 = env.rt.createCall({
+      workId: 'w-adopt-superseded',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Adopt superseded',
+      initialMessage: { text: 'Stale prompt', payload: { role: 'request', text: 'Stale prompt' } },
+    })
+    const claimed2 = env.rt.coordDb.claimReady({ workId: delegated2.childWork.workId })
+    env.rt.coordDb.beginDeliveryAttempt({
+      workId: delegated2.childWork.workId,
+      claimToken: claimed2.claimToken,
+      throughSeq: claimed2.claimedInboxSeq,
+      idempotencyKey: 'dk-adopt-stale',
+      sessionId: 'sess-worker',
+    })
+    workerAgent.inbox.nextTurn.push({
+      id: 'parked-stale',
+      content: [{ type: 'text', text: 'Stale prompt' }],
+      source: { kind: 'bot', idempotencyKey: 'dk-adopt-stale', coordWorkId: delegated2.childWork.workId },
+    })
+    const workSnap2 = env.rt.coordDb.getWork(delegated2.childWork.workId)
+    const capGate2 = Promise.withResolvers()
+    env.rt.ensureCapabilities = async (sid) => {
+      if (sid === 'sess-worker') await capGate2.promise
+      return origEnsure?.(sid)
+    }
+    const adoptPromise2 = env.rt.adoptActiveDelivery(workSnap2, 'sess-worker', { status: 'queued' })
+    await Promise.resolve()
+    // External stop/cancellation changes DB status while hydration is suspended.
+    env.rt.coordDb.stopWork(delegated2.childWork.workId, { reason: 'cancelled_mid_adopt', notifyParents: false })
+    capGate2.resolve()
+    const adopted2 = await adoptPromise2
+    assert.equal(adopted2.adopted, false)
+    assert.equal(adopted2.woken, false)
+    assert.equal(adopted2.reconciled?.action, 'stale_snapshot')
+    assert.equal(workerAgent.followups.length, 1, 'superseded parked delivery must never be sent')
   })
 
   it('review P1 #4 & P2: cross-session answer_work preserves parent failure notice, and transient EIO reports queued retry instead of throwing', async () => {
