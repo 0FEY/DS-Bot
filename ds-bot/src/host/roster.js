@@ -1490,6 +1490,10 @@ export function install(rt) {
     await rt.stopRoomTasks?.(room.id, 'group deleted')
       .catch(error => rt.warn('ds-bot: stopping tasks of deleted group %s failed: %s', room.name, error))
     const noteCleanups = []
+    // The members' earlier group segments, captured before dropGroupSession empties the
+    // record: they are archived below like the group's own parts, since a segment move
+    // can leave armed tasks on the old Session, which otherwise stays armed and invisible.
+    const memberSegments = Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId).filter(Boolean)
     for (const botId of new Set([...Object.keys(room.sessions ?? {}), ...Object.keys(room.segments ?? {})])) {
       rt.forgetSessionChanges?.(room.sessions?.[botId])
       for (const segment of room.segments?.[botId] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
@@ -1512,9 +1516,12 @@ export function install(rt) {
         rt.forgetHeldSteps?.(sid)
         rt.forgetSessionModel?.(sid)
       }
-      delete state.rooms[id]
-      rt.roomInbox.delete(id)
-      rt.dropGroupLines(id)
+      // The canonical id keys the room everywhere: `roomOf` also resolves the group's
+      // current Session id, so the raw argument can be a Session id whose `delete` and
+      // ledger drop would silently miss the room.
+      delete state.rooms[room.id]
+      rt.roomInbox.delete(room.id)
+      rt.dropGroupLines(room.id)
       await archived
       await Promise.allSettled(noteCleanups)
       const failed = await saveForDelete()
@@ -1523,9 +1530,15 @@ export function install(rt) {
       }
       // Armed scheduled tasks refuse a plain archive and would keep delivering into
       // the deleted group; the session-stop that stopActivity runs removes them.
-      await ctx.workspaceRegistry.archiveSession(rt.sessionOfRoom(room), { stopActivity: true })
-        .catch(error => rt.warn('ds-bot: group chat %s not archived: %s', room.name, error))
-      for (const sid of roomSessions) rt.releaseSession?.(sid, { reason: 'room-deleted' })
+      // Same as deleteBot, past parts are archived too: a part move can leave tasks on
+      // the old Session, which otherwise stays armed and invisible. Already-archived
+      // ids are a no-op. The members' earlier group segments are included, and their
+      // current group Sessions are covered by dropGroupSession above.
+      for (const sid of new Set([...roomSessions, ...memberSegments])) {
+        await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
+          .catch(error => rt.warn('ds-bot: group chat %s not archived: %s', room.name, error))
+        rt.releaseSession?.(sid, { reason: 'room-deleted' })
+      }
       if (failed !== undefined) throw failed
     } finally {
       for (const release of releaseRetains) release?.()

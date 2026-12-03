@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -593,6 +593,92 @@ test('an archive failure on delete is warned instead of passing silently', async
   assert.equal((await call('delete-bot', { id: writer.id })).ok, true)
   await settle()
   assert.equal(warnings.filter(text => text.includes('not archived')).length, 1)
+})
+
+// A group whose own Session moved folders twice: the current Session (r3) and both
+// earlier parts (r1, the room's canonical id, and r2). A member also moved once,
+// its earlier segment (gw1) under segments and its current group Session (gw2).
+const TEAM_WITH_ROOM_PARTS = {
+  version: 1,
+  mainBotIds: ['m1'],
+  revision: 2,
+  bots: {
+    m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+    w1: { id: 'w1', sessionId: 'w1', name: 'Writer', role: '', instructions: '', createdAt: 2 },
+  },
+  rooms: {
+    r1: {
+      id: 'r1',
+      name: 'Ops',
+      named: true,
+      members: ['m1', 'w1'],
+      admin: 'w1',
+      mode: 'admin',
+      sessionId: 'r3',
+      parts: [{ sessionId: 'r1', endedAt: 10 }, { sessionId: 'r2', endedAt: 20 }],
+      sessions: { m1: 'gm1', w1: 'gw2' },
+      segments: { w1: [{ sessionId: 'gw1', endedAt: 5 }] },
+    },
+  },
+  exchanges: [],
+  exchangeTurns: {},
+  questions: {},
+}
+
+test('deleting a group by its current Session id removes the room record, its inbox, and its ledger under the canonical id', async (t) => {
+  const { call, stop, home } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  rt.roomInbox.set('r1', [{ text: 'queued post' }])
+  mkdirSync(join(home, 'group-lines', 'r1'), { recursive: true })
+  writeFileSync(join(home, 'group-lines', 'r1', 'lines.jsonl'), '')
+  mkdirSync(join(home, 'group-logs'), { recursive: true })
+  writeFileSync(join(home, 'group-logs', 'r1.jsonl'), '')
+  // The caller passes the Session the group currently relays in (r3), not the room id:
+  // roomOf resolves both, but the records live under the canonical r1, so a delete
+  // keyed by the raw argument would leave the room, its inbox, and its ledger behind.
+  assert.equal((await call('delete-room', { id: 'r3' })).ok, true)
+  const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(saved.rooms.r1, undefined)
+  assert.equal(saved.rooms.r3, undefined)
+  assert.equal(rt.state.rooms.r1, undefined)
+  assert.equal(rt.roomOf('r1'), undefined)
+  assert.equal(rt.roomOf('r3'), undefined)
+  assert.equal(rt.roomInbox.has('r1'), false)
+  await until(() => !existsSync(join(home, 'group-lines', 'r1')) && !existsSync(join(home, 'group-logs', 'r1.jsonl')))
+})
+
+test('deleting a group stops the activity of its current Session, every earlier part, and the members\' earlier segments, and releases them', async (t) => {
+  const { call, stop, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  const released = []
+  const releaseSession = rt.releaseSession
+  rt.releaseSession = (sessionId, options) => {
+    released.push([sessionId, options])
+    return releaseSession(sessionId, options)
+  }
+  archived.length = 0
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  // `stopActivity` lets DSH's session-stop hook drop the Sessions' armed scheduled
+  // tasks; skipping the past parts would orphan the tasks a failed part move left on
+  // them, exactly like a skipped archive. The members' current group Sessions (gm1,
+  // gw2) are archived by dropGroupSession, the relay parts (r3, r1, r2) and the
+  // member's earlier segment (gw1) by deleteRoom itself.
+  assert.deepEqual(archived, [
+    ['gm1', { stopActivity: true }],
+    ['gw2', { stopActivity: true }],
+    ['r3', { stopActivity: true }],
+    ['r1', { stopActivity: true }],
+    ['r2', { stopActivity: true }],
+    ['gw1', { stopActivity: true }],
+  ])
+  assert.deepEqual(released, [
+    ['r3', { reason: 'room-deleted' }],
+    ['r1', { reason: 'room-deleted' }],
+    ['r2', { reason: 'room-deleted' }],
+    ['gw1', { reason: 'room-deleted' }],
+  ])
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {
