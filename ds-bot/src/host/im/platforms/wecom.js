@@ -26,6 +26,7 @@ const LAST_REQ_ID_MAX = 1000
 // would still expire in transit, so the local copy ends one margin early.
 const PASSIVE_REPLY_TTL_MS = 5 * 60_000
 const PASSIVE_REPLY_MARGIN_MS = 30_000
+const SUBSCRIBE_TIMEOUT_MS = 15_000
 // Known permanent WeCom credential/config errcodes (invalid secret/corpid/token/agentid/bot or disabled API).
 // Transient errors (-1, 45009/45011 rate limits, session conflicts, unknown codes) retry with backoff.
 const FATAL_SUBSCRIBE_ERRCODES = new Set([40001, 40013, 40014, 40056, 41002, 41004, 48002, 60111])
@@ -99,6 +100,8 @@ export default {
     let reconnectAttempt = 0
     let fatalAuth = false
     let pingTimer
+    let subscribeTimer
+    const subscribeTimeoutMs = Number(env.config?.subscribeTimeoutMs) > 0 ? Number(env.config.subscribeTimeoutMs) : SUBSCRIBE_TIMEOUT_MS
     let reqCounter = 0
     // True only between the current socket's aibot_subscribe receipt and its
     // replacement: the open frame alone does not mean the gateway routes sends.
@@ -255,6 +258,8 @@ export default {
       const gen = ++generation
       clearInterval(pingTimer)
       pingTimer = undefined
+      clearTimeout(subscribeTimer)
+      subscribeTimer = undefined
       const previous = socket
       socket = undefined
       subscribed = false
@@ -282,6 +287,13 @@ export default {
         if (stopped || generation !== gen || socket !== next) return
         subscribeReqId = nextReqId()
         sendFrame({ cmd: 'aibot_subscribe', headers: { req_id: subscribeReqId }, body: { secret, bot_id: botId } })
+        clearTimeout(subscribeTimer)
+        subscribeTimer = setTimeout(() => {
+          subscribeTimer = undefined
+          if (stopped || generation !== gen || socket !== next || subscribed) return
+          try { next.close(1000, 'subscribe timeout') } catch { /* not open */ }
+        }, subscribeTimeoutMs)
+        subscribeTimer.unref?.()
       })
       next.on('message', (data) => {
         if (stopped || generation !== gen || socket !== next) return
@@ -302,6 +314,8 @@ export default {
             // A refused send is a failed job, not a broken connection: only a
             // subscribe refusal puts the connection itself into error.
             if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) {
+              clearTimeout(subscribeTimer)
+              subscribeTimer = undefined
               fail(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`))
               if (FATAL_SUBSCRIBE_ERRCODES.has(Number(packet.errcode))) fatalAuth = true
               clearInterval(pingTimer)
@@ -315,10 +329,19 @@ export default {
             pending.delete(packet.headers.req_id)
             held.resolve(packet.body)
           }
-          reconnectAttempt = 0
-          lastError = undefined
-          if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) subscribed = true
-          handlers.onStatus({ state: 'ready', account: { id: botId, name: botId } })
+          if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) {
+            clearTimeout(subscribeTimer)
+            subscribeTimer = undefined
+            subscribed = true
+          }
+          // Never report ready before the current socket's aibot_subscribe receipt
+          // succeeds — otherwise heartbeats/unrelated errcode:0 frames mask a dead
+          // subscription while transmit() rejects every outbound reply.
+          if (subscribed) {
+            reconnectAttempt = 0
+            lastError = undefined
+            handlers.onStatus({ state: 'ready', account: { id: botId, name: botId } })
+          }
           return
         }
         if (packet.cmd === 'aibot_msg_callback') {
@@ -333,6 +356,8 @@ export default {
           subscribed = false
           clearInterval(pingTimer)
           pingTimer = undefined
+          clearTimeout(subscribeTimer)
+          subscribeTimer = undefined
           lastReqId.clear()
           rejectPending(new Error('WeCom socket closed before send was acknowledged'))
         }
@@ -347,7 +372,7 @@ export default {
         if (stopped || generation !== gen || socket !== next) return
         fail(`WeCom socket failed: ${socketError(error)}`)
       })
-      pingTimer = setInterval(() => { if (!stopped && generation === gen && socket === next && next.readyState === 1) sendFrame({ cmd: 'ping', headers: { req_id: nextReqId() } }) }, 30_000)
+      pingTimer = setInterval(() => { if (!stopped && generation === gen && socket === next && subscribed && next.readyState === 1) sendFrame({ cmd: 'ping', headers: { req_id: nextReqId() } }) }, 30_000)
       pingTimer.unref?.()
     }
 
@@ -408,6 +433,8 @@ export default {
         clearTimeout(reconnectTimer)
         clearInterval(pingTimer)
         pingTimer = undefined
+        clearTimeout(subscribeTimer)
+        subscribeTimer = undefined
         lastReqId.clear()
         // An interrupted send is indistinguishable from a socket close: its frame
         // may or may not have left. The rejection stays retryable — without the

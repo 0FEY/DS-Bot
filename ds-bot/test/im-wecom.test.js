@@ -865,3 +865,46 @@ test('a send after stop rejects as stopped', async (t) => {
   assert.equal(error.stopped, true)
   assert.equal(fake.packets.some(packet => packet.cmd === 'aibot_send_msg' || packet.cmd === 'aibot_respond_msg'), false)
 })
+
+// If a socket opens and sends aibot_subscribe but never gets a matching receipt,
+// unrelated errcode:0 frames must not mark the connection ready, and the socket
+// must time out and reconnect so the bot can subscribe cleanly on the next try.
+test('a missing subscribe receipt times out, reconnects, and never marks ready on unrelated errcode:0 frames', async (t) => {
+  let connectionCount = 0
+  let firstClosed = false
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      const idx = ++connectionCount
+      ws.on('close', () => { if (idx === 1) firstClosed = true })
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        if (packet.cmd === 'aibot_subscribe') {
+          if (idx === 1) {
+            // Send an unrelated errcode:0 frame (e.g. stray pong) without answering subscribe.
+            ws.send(JSON.stringify({ headers: { req_id: 'stray-pong' }, errcode: 0, errmsg: 'ok' }))
+            return
+          }
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, body: { msgid: 'm-sub-ok' } }))
+        }
+      })
+    },
+  })
+  const statuses = []
+  const baseEnv = env({ url: wss.url, close: () => wss.close() })
+  const handle = wecom.connect(
+    FIELDS,
+    { ...baseEnv, config: { ...baseEnv.config, subscribeTimeoutMs: 80 } },
+    { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => { handle.stop(); wss.close() })
+  await until(() => firstClosed, 2000)
+  assert.equal(statuses.some(status => status.state === 'ready'), false, 'must not mark ready before subscribe receipt')
+  await until(() => connectionCount >= 2 && statuses.some(status => status.state === 'ready'), 5000)
+  const res = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after reconnect' })
+  assert.equal(res.messageId, 'm-sub-ok')
+})
