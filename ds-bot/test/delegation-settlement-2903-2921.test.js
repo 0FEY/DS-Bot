@@ -25,6 +25,7 @@ import { install as installHandoffs } from '../src/host/handoffs.js'
 import { install as installLedger } from '../src/host/ledger.js'
 import { install as installResume } from '../src/host/resume.js'
 import { install as installTools } from '../src/host/tools.js'
+import { install as installTurns } from '../src/host/turns.js'
 import { install as installChannel } from '../src/host/channel.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
@@ -2601,12 +2602,13 @@ describe('PR #2951 concurrency review regressions', () => {
     }
 
     const afterFlushErr = host.rt.coordDb.getWork(work.workId)
+    const retryMsg = agent.calls[1]
     assert.equal(afterFlushErr.status, 'running', 'post-enqueue flush failure must not force-fail the work')
     assert.equal(afterFlushErr.claimToken, activeClaimToken)
-    assert.equal(afterFlushErr.activeDeliveryKey, activeDeliveryKey)
+    assert.notEqual(retryMsg.source.idempotencyKey, activeDeliveryKey)
+    assert.equal(afterFlushErr.activeDeliveryKey, retryMsg.source.idempotencyKey, 'retry must rotate activeDeliveryKey to the queued retry key')
 
     // The already-queued retry turn still executes and settles the work as done.
-    const retryMsg = agent.calls[1]
     host.run('sess-worker', 2, retryMsg)
     host.emit('sess-worker', 'assistant/message', {
       message: { content: [{ type: 'text', text: 'Report complete' }] },
@@ -2638,8 +2640,8 @@ describe('PR #2951 concurrency review regressions', () => {
     const cardMsg = agent.calls[0]
     assert.equal(cardMsg.source.coordDeliveryKey, 'card-answer:card-retry-cancel')
 
-    // Turn 1 writes a tool call as text -> triggers auto-retry with a fresh idempotencyKey
-    // while carrying `coordDeliveryKey` + `coordClaimToken`.
+    // Turn 1 writes a tool call as text -> triggers auto-retry with a fresh rotated deliveryKey
+    // while carrying `coordClaimToken`.
     host.run(sessionId, 1, cardMsg)
     host.emit(sessionId, 'assistant/message', {
       message: { content: [{ type: 'text', text: 'Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
@@ -2648,7 +2650,8 @@ describe('PR #2951 concurrency review regressions', () => {
     await waitUntil(() => agent.calls.length === 2, 2_000)
     const retryMsg = agent.calls[1]
     assert.notEqual(retryMsg.source.idempotencyKey, cardMsg.source.coordDeliveryKey, 'card retry carries a fresh send idempotencyKey')
-    assert.equal(retryMsg.source.coordDeliveryKey, cardMsg.source.coordDeliveryKey)
+    assert.equal(retryMsg.source.coordDeliveryKey, retryMsg.source.idempotencyKey, 'retry rotates coordDeliveryKey to match the new delivery attempt')
+    assert.equal(host.rt.coordDb.getWork(work.workId).activeDeliveryKey, retryMsg.source.idempotencyKey)
     assert.equal(retryMsg.source.coordClaimToken, cardMsg.source.coordClaimToken)
 
     // Turn 2 (the retry turn) starts and commits its user/message while the agent is actively running.
@@ -2682,5 +2685,222 @@ describe('PR #2951 concurrency review regressions', () => {
     })
     await host.rt.abortWorkExecution({ workId: work2.workId, sessionId }, { reason: 'user cancelled replacement' })
     assert.equal(cancelCalls, 1, 'superseded retry with mismatched claimToken must not grant cancel authority over the live turn')
+  })
+
+  it('real DSH reload during a running card-continuation retry keeps the work running instead of settling from turn 1', async () => {
+    const retryModelHold = Promise.withResolvers()
+    let callCount = 0
+    const home = makeHome('card-retry-reload-running')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(jsonlPersistence, { root: join(home, 'sessions'), compression: 'none' })
+    await ctx.plugin(RealSessionQuery)
+    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
+    await ctx.plugin(ToolsService)
+    await ctx.plugin(nativeToolExecutor)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(AgentLoop, { agents: [] })
+
+    const llmCalls = []
+    ctx.llm.registerAdapter(['mock'], new RecordingStreamAdapter(llmCalls, () => {
+      callCount += 1
+      if (callCount === 1) {
+        return textStream('Checking now.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>')
+      }
+      return heldTextStream(retryModelHold.promise, 'retry completed cleanly')
+    }))
+
+    const bots = {
+      main: { id: 'main', name: 'Chief', parts: ['sess-main'], sessionId: 'sess-main', main: true },
+      worker: { id: 'worker', name: 'Builder', parts: ['sess-worker'], sessionId: 'sess-worker' },
+    }
+    const state = { bots, rooms: {}, exchanges: [], works: {}, questions: {}, views: {}, switching: {} }
+    const rt = {
+      ctx,
+      home,
+      state,
+      live: new Map(),
+      teamTools: [],
+      groupOwners: new Map(),
+      taskOwners: new Map(),
+      chatOwners: new Map(Object.values(bots).map(bot => [bot.sessionId, bot.id])),
+      readOnly: () => undefined,
+      warn: () => {},
+      load: async () => {},
+      save: async () => {},
+      botOf: id => state.bots[id],
+      bots: () => Object.values(state.bots),
+      findBot: name => Object.values(state.bots).find(b => b.name === name || b.id === name),
+      roomOf: () => undefined,
+      groupSessionsOf: () => [],
+      isBotSession: sid => Object.values(state.bots).some(b => b.sessionId === sid || b.parts?.includes(sid)),
+      selfOf: sid => Object.values(state.bots).find(b => b.sessionId === sid || b.parts?.includes(sid))?.id,
+      isMain: id => state.bots[id]?.main === true,
+      chatOf: id => state.bots[id]?.sessionId,
+      attachLong: async text => ({ text, files: [] }),
+      shouldSpawnPeerTask: () => false,
+      ensureCapabilities: async () => {},
+      userWrote: () => {},
+      userAnswered: () => {},
+      publish: () => {},
+      resolveAgent: async (sessionId) => {
+        const live = ctx.agents.get(sessionId)
+        if (live) return live
+        return (await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'm' } })).agent
+      },
+    }
+    installLedger(rt)
+    installCoordDb(rt)
+    installAdapter(rt)
+    installDelivery(rt)
+    installHandoffs(rt)
+    installTurns(rt)
+    installResume(rt)
+    rt.resolveAgent = async (sessionId) => {
+      const live = ctx.agents.get(sessionId)
+      if (live) return live
+      return (await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'm' } })).agent
+    }
+    for (const bot of Object.values(bots)) {
+      const h = await ctx.agents.create({ sessionId: bot.sessionId, agentOptions: { provider: 'mock', model: 'm' } })
+      await ctx.sessions.flush(h.agent.session)
+    }
+    activeEnvs.push({ ctx, rt })
+    try {
+
+    const work = rt.coordDb.createWork({
+      workId: 'w-card-retry-real-reload',
+      botId: 'worker',
+      kind: 'task',
+      status: 'waiting',
+      sessionId: 'sess-worker',
+    }).work
+    const unread = rt.coordDb.receiveMessage({
+      workId: work.workId,
+      kind: 'request',
+      bodyPreview: 'later unread inbox message',
+      wake: false,
+    }).message
+
+    await rt.sendDirectContinuation({
+      sessionId: 'sess-worker',
+      workId: work.workId,
+      idempotencyKey: 'card-answer:real-reload-1',
+      content: [{ type: 'text', text: 'Yes, proceed' }],
+      source: { kind: REPLY_KIND, coordWaitTarget: 'question:real-reload-1' },
+    })
+
+    // Wait until Turn 1 has completed with written tool call AND Turn 2 (auto-retry) is actively running in the model.
+    await waitUntil(() => callCount === 2, 5_000)
+    const duringRetry = rt.coordDb.getWork(work.workId)
+    assert.equal(duringRetry.status, 'running')
+    assert.notEqual(duringRetry.activeDeliveryKey, 'card-answer:real-reload-1', 'retry must have rotated activeDeliveryKey off the completed Turn 1 key')
+    assert.equal(duringRetry.meta?.activeDelivery?.consumesInbox, false, 'card retry must preserve consumesInbox: false')
+
+    // Simulate reload adoption (`adoptLiveWork`) querying DSH while Turn 2 is still running.
+    // Force `hasActiveWorkClaim` false by clearing in-memory claim via a fresh query check + adoptLiveWork.
+    const status = await rt.queryDeliveryStatus('sess-worker', { idempotencyKey: duringRetry.activeDeliveryKey })
+    assert.equal(status.status, 'running', 'DSH must report the rotated retry key as running, not Turn 1 completed')
+    const savedHasActive = rt.hasActiveWorkClaim
+    rt.hasActiveWorkClaim = () => false
+    try {
+      await rt.adoptLiveWork()
+    } finally {
+      rt.hasActiveWorkClaim = savedHasActive
+    }
+
+    const afterAdopt = rt.coordDb.getWork(work.workId)
+    assert.equal(afterAdopt.status, 'running', 'reload adoption must NOT prematurely settle a running card retry as done')
+    assert.equal(afterAdopt.activeDeliveryKey, duringRetry.activeDeliveryKey)
+    assert.equal(
+      rt.coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: true }).some(m => m.seq === unread.seq),
+      true,
+      'adopting a card retry must not swallow unread inbox messages',
+    )
+
+    // Releasing Turn 2 finishes the card retry without swallowing the unread inbox request,
+    // so the scheduler dispatches a 3rd turn for that unread request and then settles done.
+    retryModelHold.resolve()
+    await waitUntil(() => rt.coordDb.getWork(work.workId).status === 'done', 5_000)
+    assert.equal(callCount, 3, 'card retry must not swallow the unread inbox request; it must run in its own turn before work settles done')
+    } finally {
+      retryModelHold.resolve()
+    }
+  })
+
+  it('adoptActiveDelivery wakes a parked card-continuation retry by its rotated activeDeliveryKey', async () => {
+    const host = await bootTurnsRetryHost('card-retry-adopt-queued')
+    const sessionId = 'sess-worker'
+    const agent = host.agentOf(sessionId)
+    const work = addCardWork(host.rt, { workId: 'w-card-retry-queued', sessionId, cardId: 'card-retry-queued', callId: 'call-retry-queued' })
+    host.rt.coordDb.resolveWait({ waitId: waitOf(host.rt, work.workId).waitId, resolution: { selected: ['Yes'] } })
+    await host.rt.sendDirectContinuation({
+      sessionId,
+      workId: work.workId,
+      coordWaitTarget: 'question:card-retry-queued',
+      content: [{ type: 'text', text: 'Yes' }],
+      source: { kind: REPLY_KIND, cardId: 'card-retry-queued' },
+      idempotencyKey: 'card-answer:card-retry-queued',
+    })
+    const cardMsg = agent.calls[0]
+    host.run(sessionId, 1, cardMsg)
+    // Remove Turn 1 message from fake inbox so only the parked retry remains queued.
+    agent.inbox.nextTurn.length = 0
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Checking.\n<tool_call>\n<function=pwsh>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await waitUntil(() => agent.calls.length === 2, 2_000)
+
+    const beforeAdopt = host.rt.coordDb.getWork(work.workId)
+    const callsBeforeAdopt = agent.calls.length
+    const adopted = await host.rt.adoptActiveDelivery(beforeAdopt, sessionId, { status: 'queued' })
+    assert.equal(adopted.adopted, true)
+    assert.equal(adopted.woken, true, 'adoptActiveDelivery must find and wake the parked retry via its rotated activeDeliveryKey')
+    assert.equal(agent.calls.length, callsBeforeAdopt + 1)
+    assert.equal(agent.calls.at(-1).source.idempotencyKey, beforeAdopt.activeDeliveryKey)
+  })
+
+  it('a delayed stale retry from an older claimToken never settles a resumed replacement claim of the same work', async () => {
+    const host = await bootTurnsRetryHost('stale-retry-cannot-settle-new-claim')
+    const sessionId = 'sess-worker'
+    const agent = host.agentOf(sessionId)
+    const { work, retry: staleRetry } = await startRetryableWork(host, 'w-stale-retry-same-work')
+    const oldClaimToken = staleRetry.source.coordClaimToken
+
+    // Pause and resume the SAME work, dispatching a brand-new claim generation.
+    host.rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause' })
+    host.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+    host.rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'resume work', wake: true })
+    await host.rt.kickScheduler({ workId: work.workId })
+    const replacementMsg = agent.calls.at(-1)
+    const newClaimToken = replacementMsg.source.coordClaimToken
+    const newDeliveryKey = replacementMsg.source.coordDeliveryKey
+    assert.notEqual(newClaimToken, oldClaimToken)
+    assert.notEqual(newDeliveryKey, staleRetry.source.coordDeliveryKey)
+
+    // Delayed stale retry from the OLD claimToken executes and ends while the NEW claim is running.
+    host.run(sessionId, 2, staleRetry)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Stale retry output' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+
+    const afterStaleEnd = host.rt.coordDb.getWork(work.workId)
+    assert.equal(afterStaleEnd.status, 'running', 'stale retry from an old claimToken must never settle the resumed claim as done')
+    assert.equal(afterStaleEnd.claimToken, newClaimToken)
+    assert.equal(afterStaleEnd.activeDeliveryKey, newDeliveryKey)
+
+    // The replacement claim's own turn still settles the work done cleanly.
+    host.run(sessionId, 3, replacementMsg)
+    host.emit(sessionId, 'assistant/message', {
+      message: { content: [{ type: 'text', text: 'Replacement finished' }] },
+    })
+    host.emit(sessionId, 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+    await waitUntil(() => host.rt.coordDb.getWork(work.workId).status === 'done', 2_000)
   })
 })

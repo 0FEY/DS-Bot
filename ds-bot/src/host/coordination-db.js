@@ -2087,6 +2087,60 @@ export function openCoordinationDb({
     })
   }
 
+  // Atomically advances `active_delivery_key` when a running claim launches an auto-retry
+  // turn with a fresh DSH idempotencyKey, preserving `activeDelivery` inbox-consumption
+  // semantics and clearing `active_turn` until the retry turn opens.
+  function rotateDeliveryKey({
+    workId,
+    claimToken,
+    expectedDeliveryKey,
+    nextDeliveryKey,
+  }) {
+    nonEmptyString(workId, 'workId')
+    nonEmptyString(nextDeliveryKey, 'nextDeliveryKey')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work || work.status !== 'running') return { rotated: false }
+      if (typeof claimToken === 'string' && claimToken !== '' && work.claim_token !== claimToken) {
+        return { rotated: false }
+      }
+      if (typeof expectedDeliveryKey === 'string' && expectedDeliveryKey !== '' && work.active_delivery_key !== expectedDeliveryKey) {
+        return { rotated: false }
+      }
+      const ts = now()
+      const attempt = (work.delivery_attempt ?? 0) + 1
+      const meta = fromJson(work.meta_json) ?? {}
+      const nextMeta = {
+        ...meta,
+        activeDelivery: meta.activeDelivery && typeof meta.activeDelivery === 'object'
+          ? {
+              ...meta.activeDelivery,
+              idempotencyKey: nextDeliveryKey,
+            }
+          : {
+              idempotencyKey: nextDeliveryKey,
+              throughSeq: work.claimed_inbox_seq ?? 0,
+              consumesInbox: (work.claimed_inbox_seq ?? 0) > 0,
+            },
+      }
+      db.prepare(`
+        UPDATE works
+        SET delivery_attempt = ?,
+            active_delivery_key = ?,
+            active_turn = NULL,
+            meta_json = ?,
+            updated_at = ?
+        WHERE work_id = ?
+      `).run(attempt, nextDeliveryKey, toJson(nextMeta), ts, workId)
+      return {
+        rotated: true,
+        deliveryKey: nextDeliveryKey,
+        attempt,
+        work: mapWork(stmt.getWork.get(workId)),
+      }
+    })
+  }
+
   function markDelivered(workId, throughSeq) {
     nonEmptyString(workId, 'workId')
     return transaction(() => {
@@ -4242,6 +4296,7 @@ export function openCoordinationDb({
     claimReady,
     claimDirectContinuation,
     beginDeliveryAttempt,
+    rotateDeliveryKey,
     markDelivered,
     ackInbox,
     ackInboxSeq,

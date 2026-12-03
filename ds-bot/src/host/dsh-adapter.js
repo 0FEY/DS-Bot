@@ -395,6 +395,22 @@ export function install(rt) {
     && source.coordDeliveryKey === active.deliveryKey
   )
 
+  // Generation-aware check for whether `event.info` (the message that opened a turn)
+  // belongs to `claim`: when `coordClaimToken` or `coordDeliveryKey` is carried on `info`,
+  // it MUST match the live/durable claim so a delayed stale retry from an older claim
+  // generation can never settle a newer resumed claim for the same `workId`.
+  const infoMatchesClaim = (info, claim) => {
+    if (info === undefined || claim === undefined || info.coordWorkId === undefined) return false
+    if (info.coordWorkId !== claim.workId && rt.workOf?.(info) !== claim.workId) return false
+    if (typeof info.coordClaimToken === 'string' && info.coordClaimToken !== ''
+      && typeof claim.claimToken === 'string' && claim.claimToken !== ''
+      && info.coordClaimToken !== claim.claimToken) return false
+    if (typeof info.coordDeliveryKey === 'string' && info.coordDeliveryKey !== ''
+      && typeof claim.deliveryKey === 'string' && claim.deliveryKey !== ''
+      && info.coordDeliveryKey !== claim.deliveryKey) return false
+    return true
+  }
+
   const recordTurnDeliveryEvidence = (sessionId, turn, source) => {
     if (!Number.isInteger(turn)) return
     let observed = turnObservedUserMessages.get(sessionId)
@@ -1490,16 +1506,42 @@ export function install(rt) {
   }
 
   // Last pre-model gate for coordination-owned input. A queue race must never execute a
-  // continuation after its work was paused/cancelled or after another work reserved the session.
+  // continuation or stale auto-retry after its work was paused/cancelled or superseded.
   const gateCoordinationStep = (sessionId, step, claimed, decision) => {
     if (step !== 1 || !Array.isArray(claimed) || decision?.kind !== 'enter') return undefined
     const isCoordMessage = message => message?.source?.coordDirectContinuation === true
       && typeof message?.source?.coordWorkId === 'string'
       && message.source.coordWorkId !== ''
+    const isCoordRetryMessage = message => message?.source?.retried === true
+      && typeof message?.source?.coordWorkId === 'string'
+      && message.source.coordWorkId !== ''
+      && typeof message?.source?.coordClaimToken === 'string'
+      && message.source.coordClaimToken !== ''
     const coordMessages = claimed.filter(isCoordMessage)
-    if (coordMessages.length === 0) return undefined
+    const coordRetryMessages = claimed.filter(isCoordRetryMessage)
+    if (coordMessages.length === 0 && coordRetryMessages.length === 0) return undefined
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return undefined
+
+    const isStaleCoordRetry = (message) => {
+      if (!isCoordRetryMessage(message)) return false
+      const src = message.source
+      const work = coordDb.getWork(src.coordWorkId)
+      if (!work || work.status !== 'running') return true
+      if (work.claimToken !== src.coordClaimToken) return true
+      if (typeof src.coordDeliveryKey === 'string' && src.coordDeliveryKey !== '' && work.activeDeliveryKey !== src.coordDeliveryKey) {
+        return true
+      }
+      return false
+    }
+
+    if (coordMessages.length === 0) {
+      if (!coordRetryMessages.some(isStaleCoordRetry)) return undefined
+      const messages = decision.messages.filter(message => !isStaleCoordRetry(message))
+      if (messages.length === decision.messages.length) return undefined
+      if (messages.some(message => message?.source?.kind !== 'runtime-context')) return { ...decision, messages }
+      return { kind: 'enter', messages: [] }
+    }
 
     const pendingMatches = (workRow, src) => pendingContinuationsOf(workRow).some(item =>
       item?.idempotencyKey === src.idempotencyKey
@@ -1581,6 +1623,7 @@ export function install(rt) {
 
     const remainingValidCounts = new Map(validCounts)
     const messages = decision.messages.filter((message) => {
+      if (isStaleCoordRetry(message)) return false
       if (!isCoordMessage(message)) return true
       sawCoordInDecision = true
       const key = preStepContinuationKey(sessionId, message.source)
@@ -2249,17 +2292,15 @@ export function install(rt) {
         && turnObservedUserMessages.get(sessionId)?.has(event.turn) === true
       clearTurnDeliveryEvidence(sessionId, event.turn)
 
-      let active = activeClaims.get(sessionId)
+      const initialActive = activeClaims.get(sessionId)
+      let active = initialActive
       if (active) {
         const exact = exactTurnDeliveryEvidence(sessionId, event, active.deliveryKey, turnEvidence)
         // `info` is the message that OPENED this turn (never a steered/joined one): when it
-        // names this exact coordDb work, the turn is dedicated to the work regardless of
-        // key bookkeeping, because within one session a turn for this work cannot overlap
-        // with a newer delivery of the same work. `coordWorkId` is compared RAW: `rt.workOf`
-        // deliberately strips `fg:` ids, but foreground works are exactly the coordDb works
-        // a dispatch targets here.
-        const openedForWork = event.info !== undefined && event.info.coordWorkId !== undefined
-          && (event.info.coordWorkId === active.workId || rt.workOf?.(event.info) === active.workId)
+        // names this exact coordDb work AND matches its claim generation (`coordClaimToken` /
+        // `coordDeliveryKey`), the turn belongs to this claim. A delayed stale retry from an
+        // earlier claim generation of the same work must never settle the replacement claim.
+        const openedForWork = infoMatchesClaim(event.info, active)
         if (!exact && !openedForWork) {
           const turnCommittedAny = event.hadUserMessage === true
             || (turnEvidence !== undefined && turnEvidence.size > 0)
@@ -2327,8 +2368,9 @@ export function install(rt) {
           return
         }
         if (event.info !== undefined && event.info.coordWorkId !== undefined) {
-          if (event.info.coordWorkId !== active.workId && rt.workOf?.(event.info) !== active.workId) {
-            // An unrelated coordDb work's turn ended on this session: do not settle `active`.
+          if (!infoMatchesClaim(event.info, active)) {
+            // An unrelated coordDb work's turn (or a stale claim generation of the same work)
+            // ended on this session: do not settle `active`.
             active = undefined
           }
         } else if (!exact && event.verifiedDeliveryKey === undefined) {
@@ -2360,11 +2402,13 @@ export function install(rt) {
         // bypasses the heuristic kind/origin exclusions (including `foreground` works) that
         // only guard weakly-inferred works.
         const verified = typeof event.verifiedWorkId === 'string' && event.verifiedWorkId === infoWorkId
+        const rejectedLiveClaim = initialActive !== undefined && dbWork !== undefined && initialActive.workId === dbWork.workId
         if (dbWork
+          && !rejectedLiveClaim
           && (verified || (dbWork.kind !== 'foreground' && dbWork.kind !== 'room_work' && !(dbWork.kind === 'task' && dbWork.originKind !== 'bot')))
           && !['done', 'failed', 'stopped'].includes(dbWork.status)
           && (exactTurnDeliveryEvidence(sessionId, event, dbWork.activeDeliveryKey, turnEvidence)
-            || (event.info?.coordWorkId !== undefined && (event.info.coordWorkId === dbWork.workId || infoWorkId === dbWork.workId)))) {
+            || infoMatchesClaim(event.info, { workId: dbWork.workId, claimToken: dbWork.claimToken, deliveryKey: dbWork.activeDeliveryKey }))) {
           // Turn carrying the work's input completed after a restart/reload before
           // `activeClaims` was hydrated. `info` naming this exact work is proof on its own:
           // it is the message that opened the turn, and the work may have been requeued in
@@ -2440,7 +2484,7 @@ export function install(rt) {
         || sourceClaimsDeliveryKey(event.info, active.deliveryKey)
         || sourceClaimsDeliveryKey(event.source, active.deliveryKey)
         || turnEvidence?.has(active.deliveryKey) === true
-        || (event.info?.coordWorkId !== undefined && (event.info.coordWorkId === active.workId || rt.workOf?.(event.info) === active.workId))
+        || infoMatchesClaim(event.info, active)
       if (event.type === 'turn/ended' || event.type === 'turn/yielded') resetTransientRetryCount(coordDb, active.workId)
 
       const buildResultMeta = (outcome, bodyText, failure, long, targetWork = work) => {
@@ -3165,6 +3209,26 @@ export function install(rt) {
     })
   }
 
+  function rotateCoordRetryDelivery({ sessionId, workId, claimToken, expectedDeliveryKey, nextDeliveryKey }) {
+    if (typeof workId !== 'string' || workId === '' || typeof nextDeliveryKey !== 'string' || nextDeliveryKey === '') {
+      return false
+    }
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb) || typeof coordDb.rotateDeliveryKey !== 'function') return false
+    const active = typeof sessionId === 'string' && sessionId !== '' ? activeClaims.get(sessionId) : undefined
+    if (active !== undefined) {
+      if (active.workId !== workId) return false
+      if (typeof claimToken === 'string' && claimToken !== '' && active.claimToken !== claimToken) return false
+      if (typeof expectedDeliveryKey === 'string' && expectedDeliveryKey !== '' && active.deliveryKey !== expectedDeliveryKey) return false
+    }
+    const res = coordDb.rotateDeliveryKey({ workId, claimToken, expectedDeliveryKey, nextDeliveryKey })
+    if (res?.rotated !== true) return false
+    if (active !== undefined && active.workId === workId) {
+      active.deliveryKey = nextDeliveryKey
+    }
+    return true
+  }
+
   Object.assign(rt, {
     dshCapabilities,
     kickScheduler,
@@ -3199,6 +3263,7 @@ export function install(rt) {
     },
     adoptActiveDelivery,
     adoptDirectContinuation,
+    rotateCoordRetryDelivery,
     sendDirectContinuation,
     scanPendingDirectContinuations,
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
