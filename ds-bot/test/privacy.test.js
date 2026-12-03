@@ -1963,7 +1963,7 @@ test('secrets.json, state.json, chat-index.sqlite*, usage.sqlite*, and DSH crede
   writeFileSync(join(dsh, 'credentials', 'openai.json'), '{"key":"x"}')
 
   const HOST_CLOSED = /host state, secret store, credential, or database/
-  const HOST_OR_SECRET_CLOSED = /host state, secret store, credential, or database|API token|secret/i
+  const HOST_OR_SECRET_CLOSED = /host state, secret store, credential, or database|holds DeepSeek Harness data, so Bots cannot work there|API token|secret/i
   const agent = agentOf('b')
   agent.session.header.cwd = team
 

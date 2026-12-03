@@ -5659,7 +5659,12 @@ export function install(rt) {
         spellings(expanded, memo, base),
         hostProtectedSet(memo),
       ])
-      if (matchesProtectedSet(keys, protectedSet) || keys.some(key => protectedSet.containers.some(c => key === c))) {
+      if (matchesProtectedSet(keys, protectedSet)) throw closedHost()
+      if (keys.some(key => protectedSet.containers.some(c => key === c))) {
+        if (name === 'working_directory') {
+          const target = base === undefined ? resolve(expanded) : resolve(base, expanded)
+          throw new Error(`${target} holds DeepSeek Harness data, so Bots cannot work there`)
+        }
         throw closedHost()
       }
       return
