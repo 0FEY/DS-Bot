@@ -1116,10 +1116,46 @@ export function install(rt) {
         work: resolved.id,
         delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
-      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
-        await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
-      }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
+      const roomWoken = await rt.wakeRoomClarification?.(resolved.id, 'answer')
+      if (!roomWoken) {
+        if (outcome?.workWoken !== true && outcome?.work?.status === 'running') {
+          if (typeof rt.recoverStrandedRunningWorkAsync === 'function') {
+            await rt.recoverStrandedRunningWorkAsync(resolved.id, { reason: 'answer_work_stranded_running' })
+          } else {
+            rt.recoverStrandedRunningWork?.(resolved.id, { reason: 'answer_work_stranded_running' })
+          }
+        }
+        let dispatchError
+        if (typeof rt.kickScheduler === 'function') {
+          try {
+            await rt.kickScheduler({ botId: worker.id, workId: resolved.id, throwOnError: true, suppressParentNotify: false })
+          } catch (error) {
+            if (error?.delivered !== true) dispatchError = error
+          }
+        }
+        const latest = rt.existingCoordDb?.()?.getWork(resolved.id)
+        if (latest?.status === 'failed' || latest?.status === 'stopped') {
+          const detail = dispatchError?.message ?? latest.error?.message
+          refuse(`Recorded your answer for ${worker.name} on work ${ref}, but resuming failed (${latest.status}${detail ? `: ${detail}` : ''}).`)
+        }
+        if (latest?.status === 'paused' || latest?.status === 'needs_verification') {
+          const detail = dispatchError?.message ?? latest.pauseReason ?? latest.status
+          if (dispatchError !== undefined) {
+            refuse(`Recorded your answer for ${worker.name} on work ${ref}, but the work paused (${detail}).`)
+          }
+          return `Answered ${worker.name} on work ${ref}, but the work is paused (${detail}) and waiting for the user to continue or cancel.`
+        }
+        if (latest?.status === 'queued') {
+          if (dispatchError !== undefined) {
+            return `Answered ${worker.name} on work ${ref}; initial wake hit a transient error (${dispatchError.message ?? dispatchError}), so it is queued and will retry automatically. Reply [PASS] if nothing needs to be told to the user.`
+          }
+          return `Answered ${worker.name} on work ${ref}; it is queued and will resume once ${worker.name} is free. Reply [PASS] if nothing needs to be told to the user.`
+        }
+        if (dispatchError !== undefined) {
+          refuse(`Recorded your answer for ${worker.name} on work ${ref}, but could not wake ${worker.name}: ${dispatchError.message ?? dispatchError}.`)
+        }
+      }
       return `Answered ${worker.name} on work ${ref}; it will resume and return the result when done. Reply [PASS] if nothing needs to be told to the user.`
     },
   }))

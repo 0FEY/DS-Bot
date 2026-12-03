@@ -1805,17 +1805,38 @@ export function openCoordinationDb({
       let workWoken = false
       const allRequiredCleared = beforeRequired > 0 && afterRequired === 0
       const allBlockingCleared = beforeBlocking > 0 && afterBlocking === 0
-      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued')) {
+      const canWakeNullClaimRunning = workRow?.status === 'running'
+        && workRow.claim_token === null
+        && workRow.active_delivery_key === null
+        && !isGroupRelayWork(workRow)
+        && workRow.api_run_id === null
+        && (workRow.origin_kind ?? '') !== 'request_dedup'
+      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued' || canWakeNullClaimRunning)) {
         if (wake === false) {
           if (allRequiredCleared && workRow.status === 'waiting') {
             db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           }
         } else if ((workRow.kind === 'foreground' && inboxMessage !== undefined) || allRequiredCleared || allBlockingCleared) {
-          const priority = workRow.kind === 'foreground' ? 'foreground' : workRow.priority
+          if (canWakeNullClaimRunning) {
+            const nextMetaJson = withoutRequeuedClaimMeta(workRow.meta_json)
+            db.prepare(`
+              UPDATE works
+              SET status = 'queued',
+                  claim_owner = NULL,
+                  claimed_at = NULL,
+                  active_delivery_key = NULL,
+                  active_turn = NULL,
+                  meta_json = ?,
+                  updated_at = ?
+              WHERE work_id = ?
+            `).run(nextMetaJson, ts, workRow.work_id)
+          }
+          const latestForWake = stmt.getWork.get(workRow.work_id)
+          const priority = latestForWake.kind === 'foreground' ? 'foreground' : latestForWake.priority
           const wakeReason = afterRequired === 0
             ? 'waits_satisfied'
-            : (workRow.kind === 'foreground' ? 'foreground_wait_resolved' : 'waits_satisfied')
-          if (wakeWorkIfSchedulable(workRow, { priority, reason: wakeReason, ts }) === 'woken') {
+            : (latestForWake.kind === 'foreground' ? 'foreground_wait_resolved' : 'waits_satisfied')
+          if (wakeWorkIfSchedulable(latestForWake, { priority, reason: wakeReason, ts }) === 'woken') {
             workWoken = true
           }
         }
@@ -2469,6 +2490,18 @@ export function openCoordinationDb({
           WHERE work_id = ?
         `).run(toSql(deliveryStatus.turn), nextConsumed, ts, workId)
         return { action: 'adopt_live', work: mapWork(stmt.getWork.get(workId)) }
+      }
+
+      if (status === 'not_found' && deliveryStatus.truncated === true) {
+        db.prepare('UPDATE works SET active_delivery_key = NULL, active_turn = NULL WHERE work_id = ?').run(workId)
+        const paused = pauseWork(workId, {
+          status: 'needs_verification',
+          reason: 'delivery_history_truncated',
+          detail: {
+            deliveryKey: deliveryStatus.idempotencyKey ?? work.active_delivery_key,
+          },
+        })
+        return { action: 'needs_verification', work: paused.work }
       }
 
       if (status === 'not_found' || (status === 'aborted' && !consumed)) {
@@ -3474,6 +3507,51 @@ export function openCoordinationDb({
       clearPendingSessionBindMeta(work, ts)
       const currentForRequeue = stmt.getWork.get(workId)
       const nextMetaJson = withRequeuedClaimMeta(currentForRequeue)
+      db.prepare(`
+        UPDATE works
+        SET status = 'queued',
+            claim_token = NULL,
+            claim_owner = NULL,
+            claimed_at = NULL,
+            active_delivery_key = NULL,
+            active_turn = NULL,
+            meta_json = ?,
+            updated_at = ?
+        WHERE work_id = ?
+      `).run(nextMetaJson, ts, workId)
+      const refreshed = stmt.getWork.get(workId)
+      enqueueReadyInternal(refreshed, priority ?? (refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority), reason, ts)
+      return { requeued: true, work: mapWork(refreshed) }
+    })
+  }
+
+  // Requeues a non-group `running` work whose host turn is confirmed gone (no live turn,
+  // no parked inbox delivery, no in-flight dispatch) while unread waking inbox input
+  // (such as an `answer_work` reply) sits unconsumed with zero blocking required waits.
+  // Clears any stale claim and `requeuedClaim` allowlist so the fresh delivery runs cleanly.
+  function requeueStrandedRunningWork(workId, { reason = 'stranded_running_requeue', priority, afterClaimedOnly = false } = {}) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work) return { requeued: false, reason: 'not_found' }
+      if (work.status !== 'running') return { requeued: false, reason: 'not_running', work: mapWork(work) }
+      if (work.kind === 'room_work' && (work.origin_kind === 'group' || work.origin_kind === 'group_report')) {
+        return { requeued: false, reason: 'relay_managed', work: mapWork(work) }
+      }
+      if (work.api_run_id !== null || (work.origin_kind ?? '') === 'request_dedup') {
+        return { requeued: false, reason: 'excluded_work', work: mapWork(work) }
+      }
+      if (blockingRequiredWaitsFor(work) > 0) {
+        return { requeued: false, reason: 'still_blocked', work: mapWork(work) }
+      }
+      const afterSeq = afterClaimedOnly ? (work.claimed_inbox_seq ?? 0) : 0
+      if (stmt.hasUnreadWakingAfter.get(workId, afterSeq) === undefined) {
+        return { requeued: false, reason: 'no_unread_waking', work: mapWork(work) }
+      }
+      const ts = now()
+      clearPendingSessionBindMeta(work, ts)
+      const current = stmt.getWork.get(workId)
+      const nextMetaJson = withoutRequeuedClaimMeta(current.meta_json)
       db.prepare(`
         UPDATE works
         SET status = 'queued',
@@ -4505,6 +4583,7 @@ export function openCoordinationDb({
     recordProgressCheck,
     setCallDeliveryStatus,
     requeueInterruptedWork,
+    requeueStrandedRunningWork,
     unstarveWaitingWork,
     sweepStarvedWaitingWorks,
     reconcileRuntimeInvariants,
