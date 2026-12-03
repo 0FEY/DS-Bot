@@ -5,11 +5,12 @@
 // No state.works / closedWorks / pairLoops / abandonedWorks / imReplyOrigins / workSeq,
 // and no hardcoded WORK_ASK_BACK_LIMIT or WORK_REWORK_CHECKPOINT counters.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
 import { CoordinationError } from './coordination-db.js'
+import { replaceFileSync } from './files.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf, textOf } from './text.js'
 import { terminalWorkContinuation, terminalWorkResultText } from './work-result.js'
@@ -305,14 +306,14 @@ export function install(rt) {
   function keepResult(id, text) {
     const body = String(text ?? '')
     if (body.length <= TEXT_KEPT || !writes()) return undefined
+    whole.set(id, body)
     const name = resultName(id)
     const path = resultPath(name)
     const temp = `${path}.${process.pid}.tmp`
     try {
       mkdirSync(resultsDir, { recursive: true })
       writeFileSync(temp, body, 'utf8')
-      renameSync(temp, path)
-      whole.set(id, body)
+      replaceFileSync(temp, path)
       if (!startupSweepDone) uncommittedStartupResults.add(name)
       return name
     } catch (error) {
