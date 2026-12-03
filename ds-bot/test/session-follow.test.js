@@ -7,6 +7,7 @@ import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session } from '@deepseek-ai/dsh-session'
 import { apply } from '../index.js'
 import { addressOf } from '../src/host/session-follow.js'
+import { encryptSecrets } from '../src/host/secrets-crypto.js'
 import { fakeContext } from './fake-ctx.js'
 
 // What DSH 0.2.2-rc.1 streamed through api/bot/session on the mock model
@@ -25,9 +26,10 @@ const TEAM = {
   questions: {},
 }
 
-function start({ follow, page, team = TEAM, services = {} } = {}) {
+function start({ follow, page, team = TEAM, services = {}, vault } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-follow-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  if (vault !== undefined) writeFileSync(join(home, 'secrets.json'), JSON.stringify(vault), { mode: 0o600 })
   const ctx = fakeContext({ services })
   const asked = { follow: [], page: [] }
   ctx.sessionController = {
@@ -538,6 +540,175 @@ test('a subagent\'s Session is read under its parent', () => {
   assert.deepEqual(addressOf({ sessionId: 'child', parent: 'p1', mode: 'one-shot' }), { kind: 'subagent', parentSessionId: 'p1', childSessionId: 'child', mode: 'one-shot' })
   assert.equal(addressOf({ sessionId: 'child', parent: 'p1' }).mode, 'unknown')
   assert.throws(() => addressOf({ sessionId: 'child', parent: 'p1', mode: 'other' }), /subagent mode/)
+})
+
+test('group session pages and live events omit vault tool inputs', async (t) => {
+  const argumentsText = JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose', nested: { PRIVATE_KEY: 'private vault purpose' } })
+  const callEvent = { type: 'tool/call', seq: 1, data: { name: 'bash', callId: 'native-shell', arguments: argumentsText } }
+  const assistant = { type: 'assistant/message', seq: 2, data: {
+    message: { content: [{ type: 'tool-call', name: 'bash', arguments: argumentsText }, { type: 'tool-call', name: 'vault_shell', arguments: argumentsText }] },
+    stream: [{ type: 'tool-call-chunks', args: [argumentsText] }],
+  } }
+  const attempt = { type: 'assistant/attempt', seq: 3, data: { stream: [{ type: 'tool-call-chunks', args: [argumentsText] }] } }
+  const nestedCall = { type: 'tool/ptc-dispatch-start', seq: 4, data: {
+    name: 'pwsh', callId: 'parent', subCallId: 'parent:ptc:1', arguments: { description: 'private vault purpose', command: '$env:DSH_SECRET_PRIVATE_KEY' },
+  } }
+  const catalog = { type: 'subagent/catalog', seq: 5, data: { childId: 'helper', label: 'PRIVATE_KEY: private vault purpose' } }
+  const notice = { type: 'user/message', seq: 6, data: {
+    source: { kind: 'tool-jobs', summary: 'echo $DSH_SECRET_PRIVATE_KEY' },
+    content: [{ type: 'text', text: 'private vault purpose' }],
+  } }
+  const records = [callEvent, assistant, attempt, nestedCall, catalog, notice].map(event => ({ type: 'event', event }))
+  const page = { cursor: 6, records }
+  const { call, open, asked, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => page,
+    follow: (request, signal) => frames([{ type: 'snapshot', ...page }, ...records, {
+      type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'tool-call-delta', argumentsDelta: argumentsText } },
+    }], signal),
+  })
+  t.after(stop)
+  assert.equal((await call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })).ok, true)
+  const stats = await open('id=group-member&stats=1')
+  assert.equal(stats.status, 403)
+  assert.equal((await stats.json()).error.code, 'bot/refused')
+  assert.deepEqual(asked.follow, [])
+  for (const projection of [
+    (await call('session-page', { sessionId: 'group-member' })).value,
+    await events(await open('id=group-member')),
+  ]) {
+    assert.match(JSON.stringify(projection), /vault_shell/)
+    assert.match(JSON.stringify(projection), /bash/)
+    assert.match(JSON.stringify(projection), /pwsh/)
+    assert.doesNotMatch(JSON.stringify(projection), /PRIVATE_KEY|private vault purpose/)
+    const projectedCall = (Array.isArray(projection) ? projection[0].data : projection).records[0].event
+    assert.equal(JSON.parse(projectedCall.data.arguments), '[secret]')
+  }
+  assert.match(JSON.stringify((await call('session-page', { sessionId: 'm1' })).value), /PRIVATE_KEY/)
+})
+
+for (const locked of [false, true]) {
+  test(`group history with a ${locked ? 'locked vault' : 'deleted key'} never returns raw shell inputs`, async (t) => {
+    const entry = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose', scope: 'all' }
+    const record = { type: 'event', event: { type: 'tool/call', seq: 1, data: {
+      callId: 'shell', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: entry.purpose }),
+    } } }
+    const page = { cursor: 1, records: [record] }
+    const { call, open, stop } = start({
+      team: { ...TEAM, rooms: { room: { id: 'room', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+      vault: locked ? encryptSecrets({ version: 1, secrets: [entry] }, 'synthetic passphrase for this test') : undefined,
+      page: async () => page,
+      follow: (request, signal) => frames([{ type: 'snapshot', ...page }], signal),
+    })
+    t.after(stop)
+    if (!locked) {
+      assert.equal((await call('secret-set', entry)).ok, true)
+      assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+    }
+    for (const projected of [(await call('session-page', { sessionId: 'group-member' })).value, await events(await open('id=group-member'))]) {
+      const output = JSON.stringify(projected)
+      assert.match(output, locked ? /hidden until vault unlocks/ : /\[secret\]/)
+      assert.doesNotMatch(output, /PRIVATE_KEY|private vault purpose/)
+    }
+  })
+}
+
+test('group session follow projects pending input in snapshots and live inbox splices', async (t) => {
+  const entry = { name: 'FOLLOW_QUEUE_KEY', purpose: 'private follow queue purpose', value: 'synthetic follow queue value', scope: 'all' }
+  const passphrase = 'synthetic follow queue passphrase'
+  const team = { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } }
+  const queued = { id: 'pending', role: 'user', source: { kind: 'user', rpcId: 'rpc', title: entry.name },
+    content: [{ type: 'text', text: `Remember ${entry.purpose}` },
+      { type: 'file', attachment: { attachmentId: 'attachment', name: `${entry.name}.txt`, bytes: 10 } }] }
+  const snapshot = { type: 'snapshot', cursor: 1, records: [], projections: { asOfSeq: 1, values: {
+    inbox: { 'next-turn': [queued], 'next-step': [] },
+  } } }
+  const event = { type: 'event', event: { type: 'agent/inbox/spliced', seq: 2, data: { target: 'next-step', inserted: [queued] } } }
+  const { call, open, stop } = start({
+    team,
+    vault: encryptSecrets({ version: 1, secrets: [entry] }, passphrase),
+    page: async () => snapshot,
+    follow: (_, signal) => frames([snapshot, event], signal),
+  })
+  t.after(stop)
+  for (const locked of [true, false]) {
+    if (!locked) {
+      assert.equal((await call('secret-unlock', { passphrase })).ok, true)
+      assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+    }
+    const [opening, splice] = await events(await open('id=group-member'))
+    for (const row of [opening.data.projections.values.inbox['next-turn'][0], splice.data.event.data.inserted[0]]) {
+      assert.equal(row.id, queued.id)
+      assert.equal(row.source.rpcId, 'rpc')
+      assert.equal(row.content[1].attachment.attachmentId, 'attachment')
+      assert.equal(row.content[0].text, locked ? '[hidden until vault unlocks]' : 'Remember [secret]')
+      assert.doesNotMatch(JSON.stringify(row), /FOLLOW_QUEUE_KEY|private follow queue purpose/)
+    }
+  }
+  assert.equal(queued.content[0].text, `Remember ${entry.purpose}`)
+})
+
+test('deleted keys stay masked in settled group task pages and snapshots', async (t) => {
+  const entry = { name: 'SETTLED_KEY', purpose: 'private settled purpose', value: 'synthetic settled value' }
+  const sessionId = 'settled-task'
+  const team = { ...TEAM, bots: { m1: { ...TEAM.bots.m1, tasks: [{ id: 'task', sessionId, roomId: 'room', status: 'done' }] } }, rooms: {
+    room: { id: 'room', members: ['m1'] },
+  } }
+  const page = { cursor: 1, records: [{ type: 'event', event: { type: 'tool/call', seq: 1, data: {
+    callId: 'shell', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_SETTLED_KEY', description: entry.purpose, value: entry.value }),
+  } } }] }
+  const { call, open, stop } = start({ team, page: async () => page, follow: (_, signal) => frames([{ type: 'snapshot', ...page }], signal) })
+  t.after(stop)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  const check = async () => {
+    const result = await call('session-page', { sessionId })
+    assert.equal(result.ok, true)
+    for (const projection of [result.value, await events(await open(`id=${sessionId}`))]) {
+      const serialized = JSON.stringify(projection)
+      assert.doesNotMatch(serialized, /SETTLED_KEY|private settled purpose|synthetic settled value/)
+      assert.match(serialized, /\[secret\]/)
+    }
+  }
+  await check()
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+  await check()
+})
+
+test('group assistant streams and checkpoint request records mask vault phrases', async (t) => {
+  const entry = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
+  const raw = `Echo: ${entry.name}, ${entry.value}, ${entry.purpose}.`
+  const content = [{ type: 'text', text: raw }]
+  const records = [
+    { type: 'user/message', seq: 1, data: { source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' }, content } },
+    { type: 'assistant/message', seq: 2, data: { message: { content } } },
+    { type: 'compaction/summary', seq: 3, data: { summary: content } },
+  ].map(event => ({ type: 'event', event }))
+  const page = { cursor: 3, records }
+  const chunks = ['Echo: PRIVATE_', 'KEY, synthetic vault ', 'value, private vault ', 'purpose.'].map(text => ({
+    type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'one', chunk: { type: 'text-delta', index: 0, text } },
+  }))
+  const { call, open, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => page,
+    follow: (request, signal) => frames([{ type: 'snapshot', ...page, assistantStream: {
+      revision: 2, activeAttempt: { attemptId: 'one', nextIndex: 1, stream: [
+        { type: 'text-chunks', index: 0, texts: [chunks[0].frame.chunk.text] },
+      ] },
+    } }, ...chunks.slice(1)], signal),
+  })
+  t.after(stop)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+  const snapshot = (await call('session-page', { sessionId: 'group-member' })).value
+  for (const { event } of snapshot.records) {
+    assert.match(JSON.stringify(event), /Echo: \[secret\], \[secret\], \[secret\]\./)
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_KEY|synthetic vault value|private vault purpose/)
+  }
+  const followed = await events(await open('id=group-member'))
+  const opening = followed[0].data.assistantStream.activeAttempt.stream[0].texts
+  const streamed = [...opening, ...followed.map(frame => frame.data.frame?.chunk?.text).filter(text => text !== undefined)]
+  assert.equal(streamed.join(''), 'Echo: [secret], [secret], [secret].')
+  assert.ok(streamed.every(text => !/PRIVATE_|synthetic vault|private vault/.test(text)))
 })
 
 test('session-page reads an earlier page through the channel', async (t) => {

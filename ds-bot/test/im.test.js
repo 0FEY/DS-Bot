@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -966,6 +967,38 @@ test('a pending secret request sends text without buttons', async (t) => {
   const card = s.fake.sent.at(-1)
   assert.match(card.text, /MY_KEY/)
   assert.equal(card.buttons, undefined)
+})
+
+test('a group secret request sends only a generic waiting line to IM', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', title: 'G1', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { a: 'member-a' }
+  s.rt.groupOwners.set('member-a', { botId: 'a', roomId: 'r1' })
+  await s.rt.save()
+  await dm(s, 'u1', 'private hello')
+  s.imTurn('a')
+  await gm(s, 'u1', 'work in the group')
+  s.imTurn('r1')
+  s.fake.sent.length = 0
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const value = randomUUID()
+  const ask = s.rt.teamTools.find(tool => tool.name === 'request_secret')
+  assert.match(await ask.execute({ name, purpose }, { agent: { id: 'member-a' }, concludeTurn() {} }), /wait/i)
+  const [request] = s.rt.state.secretRequests.a
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => entry.chat.key), ['g1'])
+  assert.match(s.fake.sent[0].text, /wait/i)
+
+  const settled = await s.rt.secretEndpoint('secret-set', { requestId: request.id, value })
+  assert.equal(settled.name, name)
+  await s.rt.imWhenIdle()
+  const groupOutput = JSON.stringify([s.fake.sent, room.log, s.agentOf('member-a').lastFollowup])
+  for (const detail of [name, purpose, value]) assert.equal(groupOutput.includes(detail), false, 'group output exposed a private request detail')
+  assert.equal(s.agentOf('a').lastFollowup, undefined)
 })
 
 test('a read-only host runs no adapter; becoming writable starts it', async (t) => {
@@ -2096,6 +2129,31 @@ test('numbered group answers keep the mention gate and resume the asking member'
   assert.equal(s.rt.state.questions['member-b'], undefined)
   assert.match(s.agentOf('member-b').lastFollowup.content[0].text, /B/)
   assert.equal(s.rt.roomHasImOrigin('r1'), true)
+})
+
+test('group question and view cards omit vault inputs before room and IM delivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { b: 'member-b' }
+  s.rt.groupOwners.set('member-b', { botId: 'b', roomId: 'r1' })
+  await s.rt.save()
+  await s.rt.secretEndpoint('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })
+  await s.rt.secretEndpoint('secret-set', { name: 'SECOND_KEY', value: 'second synthetic value', purpose: 'options' })
+  await gm(s, 'u1', 'ask')
+  s.imTurn('r1')
+  const execute = (name, args) => s.rt.teamTools.find(tool => tool.name === name).execute(args, { agent: { id: 'member-b' }, concludeTurn() {} })
+  await execute('show_view', { title: 'View PRIVATE_KEY', view: { type: 'metric', label: 'Status', value: 'private vault purpose' } })
+  await execute('ask_user', { question: 'Choose PRIVATE_KEY', options: [{ label: 'private vault purpose' }, { label: 'Other' }] })
+  await s.flush()
+  assert.equal(s.rt.state.questions['member-b']?.options.length, 2)
+  for (const surface of [room.log, s.fake.sent, s.rt.state.questions['member-b']]) {
+    const projection = JSON.stringify(surface)
+    assert.match(projection, /\[secret\]/)
+    assert.doesNotMatch(projection, /PRIVATE_KEY|private vault purpose/)
+  }
 })
 
 for (const result of ['calculated total: 431', '', undefined]) {

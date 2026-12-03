@@ -1241,6 +1241,9 @@ test('new-part after an input-content block keeps old history and waits for new 
   assert.deepEqual(notedSessions, [oldId])
   assert.equal(h.rt.chatOf('b1'), oldId)
   assert.deepEqual(h.rt.coordDb.listInbox(foreground.workId, { unreadOnly: true }).map(row => row.dedupKey), ['note-before-clean', 'note-during-clean'])
+  // Failed recovery rollback must retire the uncommitted orphan fresh part instead of leaking it.
+  assert.deepEqual(archived, [freshId])
+  archived.length = 0
 
   const moveSchedules = h.rt.moveSchedules
   const schedulesPending = h.rt.schedulesPending
@@ -1294,6 +1297,7 @@ test('new-part after an input-content block keeps old history and waits for new 
 })
 
 test('group chat multi-member batch settlement collects ordered replies', async (t) => {
+  const vault = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
       const room = rt.roomOf(sessionId)
@@ -1309,8 +1313,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
         rt.publishFeed?.('room', { roomId: room.id })
       }, 15)
       setTimeout(() => {
-        room.seq = 2
-        room.log.push({ seq: 2, botId: 'b2', who: 'Analyst', text: 'Here is the analysis', time: Date.now() })
+        rt.logRoom(room, { botId: 'b2', who: 'Analyst', text: `Here is the analysis: ${vault.name}, ${vault.value}, ${vault.purpose}.` })
         activeFlag = false
         emitSessionEvent(sessionId, { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'rel_1', content: [{ type: 'text', text: '{}' }] } } })
         rt.publishFeed?.('room', { roomId: room.id })
@@ -1319,6 +1322,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   })
   t.after(h.stop)
   await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', vault)
   const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await h.rt.apiEndpoint('api-token-create', {
     name: 'GroupCaller',
@@ -1349,6 +1353,168 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.equal(run.output.messages[0].name, 'Chief')
   assert.equal(run.output.messages[1].name, 'Analyst')
   assert.ok(run.output.text.includes('Here is the analysis'))
+  assert.match(run.output.text, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  const eventStream = await fetch(`${view.baseUrl}/v1/runs/${run.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then(response => response.text())
+  assert.match(eventStream, /event: group\.message/)
+  assert.match(eventStream, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  for (const surface of [run.output, eventStream, h.rt.roomOf('r1').log, h.rt.ledger.record('group-r1', 2)]) {
+    assert.doesNotMatch(JSON.stringify(surface), /PRIVATE_KEY|synthetic vault value|private vault purpose/)
+  }
+})
+
+for (const withRoomWork of [true, false]) test(`a group API run waiting on a private secret exposes only generic waiting text (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      if (withRoomWork) rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name, purpose }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'waiting_human')
+  assert.equal(run.pendingAction?.summary, 'Waiting for the user to answer a private request.')
+  assert.equal(run.pendingAction.canRespondViaApi, false)
+  assert.equal(JSON.stringify(run).includes(name), false)
+  assert.equal(JSON.stringify(run).includes(purpose), false)
+  if (!withRoomWork) {
+    assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+    const agent = (h.ensureSession('g_b2'), h.agents.get('g_b2'))
+    let reply
+    agent.followup = message => { reply = message }
+    await h.rt.secretEndpoint('secret-cancel', { requestId: run.pendingAction.actionId })
+    assert.equal(reply?.source.idempotencyKey, `secret:${run.pendingAction.actionId}`)
+    const readRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then(res => res.json())
+    assert.equal((await readRun()).status, 'waiting_human')
+    const emit = (type, data) => h.emitSessionEvent('g_b2', { type, seq: agent.session.seq, time: Date.now(), data })
+    emit('turn/start', { turn: 2 })
+    emit('user/message', { content: reply.content, source: reply.source })
+    h.rt.logRoom(h.rt.roomOf('r1'), { who: 'Analyst', botId: 'b2', text: 'Continued after human input.' })
+    emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    const done = await readRun()
+    assert.equal(done.status, 'completed')
+    assert.ok(done.output.text.includes('Continued after human input.'))
+  }
+})
+
+async function checkGroupVaultApproval(t, tool) {
+  const name = 'PRIVATE_VAULT_KEY'
+  const purpose = 'private operation purpose'
+  const command = 'echo $DSH_SECRET_' + name
+  let approval
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, agents, triggerApproval }) {
+      if (!rt.roomOf(sessionId)) return
+      h.ensureSession('g_b2')
+      rt.callDetail = () => ({ command, description: purpose })
+      approval = triggerApproval({
+        agent: agents.get('g_b2'), toolName: tool, callId: 'vault-test',
+        reason: purpose + ': ' + name, displayReason: { en: purpose, zh: name },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', { name, purpose, value: 'synthetic vault value' })
+  const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  try {
+    assert.equal(run.pendingAction?.kind, 'approval')
+    assert.match(run.pendingAction.summary, tool === 'vault_shell' ? /Run a vault command/ : /bash: \[secret\]: \[secret\]/)
+    for (const surface of [run, h.rt.approvalsView()]) {
+      const projection = JSON.stringify(surface)
+      assert.equal(projection.includes(name), false)
+      assert.equal(projection.includes(purpose), false)
+    }
+  } finally {
+    const [entry] = h.rt.approvalsView()
+    if (entry) h.rt.answerApproval(entry.id, 'reject')
+    await approval
+  }
+}
+
+test('vault shell approval exposes only generic information to group API callers and approval cards', t => checkGroupVaultApproval(t, 'vault_shell'))
+test('native Bash approval masks vault metadata for group API callers', t => checkGroupVaultApproval(t, 'bash'))
+
+test('stopping a direct invite with a private action stops the group API run', async (t) => {
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name: 'GROUP_TEST_KEY', purpose: 'Private work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  assert.equal(run.status, 'waiting_human')
+  const request = h.rt.state.secretRequests.b2.find(item => item.id === run.pendingAction.actionId)
+  assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+  assert.equal(await h.rt.stopRoomWork('r1'), true)
+  assert.equal(request.status, 'canceled')
+  assert.equal(h.rt.groupSecretSession('b2', request), 'g_b2')
+  h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 20, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted' } } })
+  await h.rt.save()
+  const after = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+  assert.equal(after.status, 'stopped')
+  assert.equal(after.error?.code, 'api/cancelled')
+  assert.equal(after.pendingAction ?? null, null)
+})
+
+for (const withRoomWork of [true, false]) test(`a new group API run ignores a prior private secret request (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      rt.logRoom(room, { who: 'Analyst', botId: 'b2', text: 'New work completed.' })
+      emitSessionEvent('g_b2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  if (withRoomWork) h.rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+  const tool = h.rt.teamTools.find(entry => entry.name === 'request_secret')
+  await tool.execute({ name: 'EARLIER_REQUEST', purpose: 'Earlier group work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+  const [prior] = h.rt.state.secretRequests.b2
+  assert.equal(h.rt.coordDb.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${prior.id}` }).length, Number(withRoomWork))
+
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'New work unrelated to the key', mentions: ['b2'], wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'completed')
+  assert.equal(run.output.text, 'Analyst: New work completed.')
+  assert.equal(prior.status, 'pending')
 })
 
 test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {

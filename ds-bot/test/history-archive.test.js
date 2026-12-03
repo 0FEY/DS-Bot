@@ -11,6 +11,7 @@ import { install as installContextRuntime } from '../src/host/context-runtime.js
 import { install as installGroups } from '../src/host/groups.js'
 import { install as installParts } from '../src/host/parts.js'
 import { install as installPrompt } from '../src/host/prompt.js'
+import { redactor } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 
 function makeMockCtx() {
@@ -214,6 +215,9 @@ test('read_own_chat structured archive: overview, tool/file/error search, browse
     ledger: { importer() {}, append() {}, tail() { return [] }, read() { return [] }, after() { return [] }, records() { return [] }, lastSeq() { return 0 } },
     warn() {},
     redactSecrets: text => String(text).replace(/TOKEN_SECRET_42/g, '[REDACTED]'),
+    groupVaultMask: id => id === 'grp-r1-1'
+      ? redactor([], { anonymous: true, metadata: [{ name: 'PRIVATE_KEY', purpose: 'private vault purpose' }] })
+      : undefined,
     pickRoom(ref, self) {
       const room = Object.values(rt.state.rooms).find(r => r.id === ref || r.name === ref)
       if (!room) return { error: `Unknown group "${ref}".` }
@@ -242,6 +246,21 @@ test('read_own_chat structured archive: overview, tool/file/error search, browse
   assert.doesNotMatch(overview, /t-left-room/, 'tasks from groups the Bot left must not appear')
   assert.doesNotMatch(overview, /b2-task/, 'other Bot tasks must never appear')
   assert.match(overview, /"CoreTeam" \(1 part\)/)
+
+  sessionEvents.get('grp-r1-1').push(
+    { seq: 2, time: 202, type: 'tool/call', data: { callId: 'vault-call', name: 'vault_shell', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose' }) } },
+    { seq: 3, time: 203, type: 'tool/result', data: { message: { toolCallId: 'vault-call', ok: true, content: [{ type: 'text', text: '[secret]' }] } } },
+    { seq: 4, time: 204, type: 'tool/call', data: { callId: 'native-call', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose' }) } },
+    { seq: 5, time: 205, type: 'tool/result', data: { message: { toolCallId: 'native-call', ok: false, content: [{ type: 'text', text: 'Use vault_shell in the foreground.' }] } } },
+  )
+  const vault = await readOwnChat.execute({ call_id: 'vault-call', group: 'CoreTeam' }, dmExec)
+  assert.match(vault, /vault_shell/)
+  assert.match(vault, /\[secret\]/)
+  assert.doesNotMatch(vault, /PRIVATE_KEY|private vault purpose/)
+  const native = await readOwnChat.execute({ call_id: 'native-call', group: 'CoreTeam' }, dmExec)
+  assert.match(native, /bash \(native-call, error\) · echo \$\[secret\]/)
+  assert.match(native, /Use vault_shell in the foreground\./)
+  assert.doesNotMatch(native, /PRIVATE_KEY|private vault purpose/)
 
   // 2) Tool search by Chinese/English query, tool name, normalized file path, and only_errors — with redaction.
   const byChineseTool = await readOwnChat.execute({ view: 'tools', query: '令牌校验' }, dmExec)

@@ -36,6 +36,8 @@ const QODER_CN_SIGN_IN = { file: ['.qoder-cn', '.auth', 'user'] }
 const CLIS = {
   'devin-cli': {
     name: 'Devin CLI', kind: 'acp', command: 'devin', args: ['acp'], version: ['--version'], signIn: 'devin auth login',
+    // A warm Devin runtime keeps the original MCP bridge even after session/load.
+    sessionPerProcess: true,
     // `devin auth status` fetches remote team settings and can time out offline;
     // `devin auth logout` deletes credentials.toml, which requires top-level `windsurf_api_key`.
     signedIn: {
@@ -565,7 +567,7 @@ export function validateCustom({ name, command, args }) {
 export const MODES = {
   'read-only': { acp: ['ask', 'plan', 'read-only', 'readonly'], claude: 'plan', codex: 'read-only' },
   'workspace-write': { acp: ['accept-edits', 'accept_edits', 'acceptEdits'], claude: 'acceptEdits', codex: 'workspace-write' },
-  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve'], claude: 'bypassPermissions', codex: 'danger-full-access' },
+  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve', 'full_access'], claude: 'bypassPermissions', codex: 'danger-full-access' },
 }
 export const acpMode = (preset, advertised, modes) => {
   const wanted = modes?.[preset] ?? MODES[preset]?.acp ?? []

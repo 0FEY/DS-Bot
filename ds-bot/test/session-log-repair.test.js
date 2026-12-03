@@ -729,7 +729,13 @@ test('host prevention: parts.js pre-step skips mid-turn pruning when signal is a
 
 test('malformed image/offload targets never crash repair planner or host noteCorruptSession, and checkSessionLog preserves manual-title and native DSH errors', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-repair-malformed-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx
+  // Node 24 runs t.after hooks FIFO: dispose the runtime before removing `dir` so background
+  // writes and SQLite handles never race rmSync (ENOTEMPTY / Windows EPERM).
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
 
   const header = { type: 'session', version: 4, id: 's-malformed', createdAt: 1000, isSeeded: false, delegationDepth: 0 }
   const events = [
@@ -765,8 +771,7 @@ test('malformed image/offload targets never crash repair planner or host noteCor
   assert.ok(checked.violations.some(v => v.code === 'title-manual-message-seqs'))
   assert.ok(checked.violations.some(v => v.code === 'image-offload-invalid'))
 
-  const ctx = fakeContext()
-  t.after(() => ctx.dispose())
+  ctx = fakeContext()
   ctx.sessionPersistence = { stat: async () => ({ location: { path: logPath } }) }
   const rt = createRuntime(ctx, { home: dir })
   const record = await rt.noteCorruptSession('s-malformed', new Error('SessionFormatError: corrupt'))

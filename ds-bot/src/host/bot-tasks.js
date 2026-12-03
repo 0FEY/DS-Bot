@@ -831,7 +831,14 @@ export function install(rt) {
               cascadeChildren: true,
               notifyParents: false,
             })
-            if (res?.settled) retiredCoordWorks += 1
+            if (res?.settled) {
+              retiredCoordWorks += 1
+              for (const call of res.settledCalls ?? []) {
+                if (!call?.parentWorkId) continue
+                const repaired = coordDb.unstarveWaitingWork?.(call.parentWorkId, { reason: 'legacy_task_retired' })
+                if (repaired?.action === 'requeued') shouldKickScheduler = true
+              }
+            }
             continue
           }
 
