@@ -2894,7 +2894,7 @@ export function install(rt) {
   }
 
   function followupPartInput(agent, message) {
-    const restoreClaim = rt.movePartDeliveryClaim?.(message.source, agent.id)
+    const restoreClaim = rt.movePartDeliveryClaim?.(message, agent.id)
     try {
       agent.followup(message)
     } catch (error) {

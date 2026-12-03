@@ -320,6 +320,56 @@ test('a foreground chat receives a later result after its context fills', t =>
     },
   }))
 
+for (const committed of [false, true]) {
+  test(`a card reply continues once in a new part after ${committed ? 'commit' : 'enqueue'}`, async t => {
+    const host = await start({ services: { sessions: { get: id => host.agentOf(id).session } } })
+    t.after(host.stop)
+    const { rt, agentOf, emit } = host
+    const { childWork } = rt.createCall({
+      callerBotId: 'a', calleeBotId: 'b', sessionId: 'b', title: 'Continue with the chosen answer',
+    })
+    const { workId } = childWork
+    const key = 'coord-direct:card-answer'
+    const result = await rt.sendDirectContinuation({
+      sessionId: 'b', workId, idempotencyKey: key,
+      source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'Use the second option' }],
+    })
+    assert.equal(result.sent, true)
+    const reply = agentOf('b').calls.find(([, m]) => m.source.idempotencyKey === key)[1]
+    const enter = async (sid, message) => {
+      const payload = { agent: agentOf(sid), step: 1, messages: [message], signal: AbortSignal.timeout(3000) }
+      const listeners = host.ctx.listeners.get('agent/pre-step')
+      const run = listeners.reduceRight((next, listener) => () => listener(payload, next),
+        () => ({ kind: 'enter', messages: [message] }))
+      return (await run()).messages.filter(m => m.source?.idempotencyKey === key)
+    }
+    emit('b', 'turn/start', { turn: 1 })
+    if (committed) {
+      assert.deepEqual(await enter('b', reply), [reply])
+      emit('b', 'user/message', reply)
+      await until(() => !rt.coordDb.getWork(workId).meta.pendingDirectContinuations?.length)
+    }
+    await moveWorkspace(host)
+    await host.preStep('b', committed ? [] : [reply], committed ? 2 : 1)
+    emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await until(() => host.archived.some(([id]) => id === 'b'))
+    const sid = rt.chatOf('b')
+    const copies = agentOf(sid).calls.filter(([, m]) => m.source.idempotencyKey === key)
+    assert.equal(copies.length, 1)
+    const moved = copies[0][1]
+    emit(sid, 'turn/start', { turn: 1 })
+    assert.equal((await enter(sid, moved)).length, 1, 'successor admits the transferred card')
+    emit(sid, 'user/message', moved)
+    await until(() => !rt.coordDb.getWork(workId).meta.pendingDirectContinuations?.length)
+    assert.equal((await enter(sid, moved)).length, 0, 'successor drops a committed duplicate')
+    emit(sid, 'assistant/message', { message: { content: [{ type: 'text', text: 'Finished the second option' }] } })
+    emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await until(() => rt.coordDb.getWork(workId).status === 'done')
+    await rt.kickScheduler()
+    assert.equal(agentOf('a').calls.filter(([, m]) => text(m).includes('Finished the second option')).length, 1)
+  })
+}
+
 for (const failure of ['successor refusal', 'disk full', 'plugin unload']) {
   test(`late input on an earlier part survives ${failure} and reaches the successor once`, async t => {
     const host = await start()

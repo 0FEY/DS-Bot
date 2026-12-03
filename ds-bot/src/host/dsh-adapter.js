@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
@@ -350,7 +350,7 @@ export function install(rt) {
   const workSettledListeners = new Set()
   /** @type {Array<(payload: any) => Promise<any> | any>} */
   const promptGates = []
-  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string}>} */
+  /** @type {Map<string, {workId:string, claimToken:string, claimedRevision:number, claimedInboxSeq:number, deliveryKey:string, continuationToken?:string, transferredMessageId?:string, throughSeq:number, exactSeq?:number|null, consumesInbox?:boolean, logicalAddress:string}>} */
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
@@ -1249,12 +1249,15 @@ export function install(rt) {
   // Reserve the successor for the exact delivery being handed on. A refused
   // enqueue puts ownership back; after admission even a failed flush can leave
   // a live turn on the successor, so the claim must stay with that turn.
-  function movePartDeliveryClaim(source, target) {
-    if (source?.kind !== SOURCE_KIND || !source.coordWorkId || !source.idempotencyKey) return
+  function movePartDeliveryClaim(message, target) {
+    const source = message.source
+    const direct = source?.kind === REPLY_KIND && source.coordDirectContinuation === true
+    if ((!direct && source?.kind !== SOURCE_KIND) || !source.coordWorkId || !source.idempotencyKey) return
     const from = activeWorkClaims.get(source.coordWorkId)
     if (from === undefined || from === target) return
     const claim = activeClaims.get(from)
     if (claim?.workId !== source.coordWorkId || claim.deliveryKey !== source.idempotencyKey) return
+    if (!matchesActiveRetryDelivery(source, claim) || (direct && claim.continuationToken !== source.coordContinuationToken)) return
     if (pruneStaleActiveClaim(target) !== undefined) {
       throw new Error(`Cannot hand on delivery to part ${target} while it is handling another delivery`)
     }
@@ -1263,9 +1266,13 @@ export function install(rt) {
       activeClaims.set(newId, claim)
       activeWorkClaims.set(claim.workId, newId)
     }
+    const previousTransfer = claim.transferredMessageId
+    if (direct) claim.transferredMessageId = message.id
     move(from, target)
     return () => {
-      if (activeClaims.get(target) === claim) move(target, from)
+      if (activeClaims.get(target) !== claim) return
+      if (direct) claim.transferredMessageId = previousTransfer
+      move(target, from)
     }
   }
 
@@ -1680,7 +1687,10 @@ export function install(rt) {
       // In particular it must never release the live claim that the first copy legitimately owns.
       if (alreadyAccepted) continue
       if (exactActiveClaim && workOwnsClaim && activeContinuationMatches(work, src)) {
-        if (pendingMatches(work, src)) {
+        // A switch can hand on a turn after its old user/message retired the pending row.
+        const transferred = message.id !== undefined && active.transferredMessageId === message.id
+        if (transferred || pendingMatches(work, src)) {
+          if (transferred) delete active.transferredMessageId
           validCounts.set(key, 1)
           acceptedKeys.push(key)
         }
