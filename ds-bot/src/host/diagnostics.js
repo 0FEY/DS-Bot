@@ -697,7 +697,7 @@ export const dshVersion = () => {
 
 const KNOWN_MODEL_PROVIDERS = new Set([
   'deepseek', 'deepseek-official', 'deepseek-account', 'openai', 'anthropic', 'google',
-  'openrouter', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
+  'openrouter', 'modelgo', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
   'azure', 'bedrock', 'vertex', 'claude-code', 'codex', 'gemini', 'antigravity',
   'opencode', 'cursor', 'devin', 'qoder',
 ])

@@ -4,7 +4,7 @@
 // only as the store's masked preview.
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { BotAvatar } from './mark.js'
-import { CheckIcon, ChevronRightIcon, EyeIcon, HideIcon, PlusIcon, SearchIcon, TrashIcon } from './icons.js'
+import { ArrowUpRightIcon, CheckIcon, ChevronRightIcon, EyeIcon, HideIcon, PlusIcon, SearchIcon, TrashIcon } from './icons.js'
 import { KeyIcon, MaskedInput } from './secret-card.js'
 import { SPRING_SHAPE, SPRING_TAP } from './motion.js'
 import { reducedMotion } from './effects.js'
@@ -23,6 +23,18 @@ const PROTOCOL_NAMES = {
   'anthropic-messages': 'Anthropic Messages',
   'google-generative-ai': 'Google Gemini',
 }
+const PROVIDER_LABELS = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+  xai: 'xAI',
+  deepseek: 'DeepSeek API',
+  openrouter: 'OpenRouter',
+  opencode: 'OpenCode',
+  'opencode-go': 'OpenCode Go',
+  modelgo: 'ModelGo',
+}
+const providerLabel = (id, name) => (name && name !== id ? name : (PROVIDER_LABELS[id] ?? name ?? id))
 // Anthropic's SDK appends /v1/messages itself, Gemini takes /v1beta, and OpenAI takes /v1.
 const ENDPOINT_HINTS = {
   'anthropic-messages': 'https://gateway.example',
@@ -188,6 +200,10 @@ export function ProvidersPage({ actions, roster, Section }) {
     view.providers.map(provider => h(ProviderRow, { key: provider.id, provider, roster, onOpen: () => open(provider.id) })))
 }
 
+function SponsoredTag() {
+  return h('span', { className: 'bt-tag bt-pv-sponsored' }, t('Sponsored'))
+}
+
 export function ProviderRow({ provider, roster, onOpen }) {
   const isChatGPT = provider.auth === 'chatgpt'
   const state = isChatGPT ? null : keyState(provider.key)
@@ -197,7 +213,10 @@ export function ProviderRow({ provider, roster, onOpen }) {
   return h('button', { type: 'button', className: 'bt-set-row bt-pv-row', onClick: onOpen },
     h(Logo, { id: provider.id, name: provider.name, model: provider.models?.[0] }),
     h('span', { className: 'bt-set-copy' },
-      h('span', { className: 'bt-pv-row-title' }, provider.name, provider.custom && provider.name !== provider.id ? h('code', { className: 'bt-pv-row-id' }, provider.id) : null),
+      h('span', { className: 'bt-pv-row-title' },
+        providerLabel(provider.id, provider.name),
+        provider.sponsored ? h(SponsoredTag) : null,
+        provider.custom && !provider.sponsored && provider.name !== provider.id ? h('code', { className: 'bt-pv-row-id' }, provider.id) : null),
       hint ? h('span', { className: 'bt-set-hint', 'data-error': provider.error ? '' : undefined }, hint) : null),
     h('span', { className: 'bt-set-control' },
       h(UsedBy, { bots: usersOf(provider, roster) }),
@@ -232,22 +251,49 @@ function AddChooser({ actions }) {
   if (error) return h('p', { className: 'bt-set-hint', 'data-error': '' }, error)
   if (view === null) return h(Skeleton, { rows: 4 })
   const needle = query.trim().toLowerCase()
-  const options = [...(view.addable ?? [])].sort((a, b) => a.name.localeCompare(b.name))
-    .filter(option => needle === '' || option.name.toLowerCase().includes(needle) || option.id.includes(needle))
+  const addable = view.addable ?? []
+  const byPopularThenName = (a, b) => {
+    const ra = typeof a.popular === 'number' ? a.popular : Infinity
+    const rb = typeof b.popular === 'number' ? b.popular : Infinity
+    if (ra !== rb) return ra - rb
+    return a.name.localeCompare(b.name)
+  }
+  const tile = option => h('button', { key: option.id, type: 'button', role: 'listitem', className: 'bt-pv-tile', onClick: () => actions.openSettings('models', `new:${option.id}`) },
+    h(Logo, { id: option.id, name: option.name, size: 32 }),
+    h('span', { className: 'bt-pv-tile-head' },
+      h('span', { className: 'bt-pv-tile-name' }, providerLabel(option.id, option.name)),
+      option.sponsored ? h(SponsoredTag) : null))
+  const customTile = h('button', { type: 'button', className: 'bt-pv-tile bt-pv-tile-custom', onClick: () => actions.openSettings('models', 'custom') },
+    h('span', { className: 'bt-pv-logo bt-pv-logo-plus', 'data-size': 36, 'aria-hidden': true }, h(PlusIcon)),
+    h('span', { className: 'bt-pv-tile-copy' },
+      h('span', { className: 'bt-pv-tile-name' }, t('Custom API')),
+      h('span', { className: 'bt-pv-tile-sub' }, (view.protocols ?? []).map(api => PROTOCOL_NAMES[api]?.split(' ')[0] ?? api).filter((item, index, list) => list.indexOf(item) === index).join(' · '))),
+    h('span', { className: 'bt-pv-chevron', 'aria-hidden': true }, h(ChevronRightIcon)))
+  if (needle !== '') {
+    const matched = [...addable]
+      .filter(option => option.name.toLowerCase().includes(needle)
+        || option.id.toLowerCase().includes(needle)
+        || providerLabel(option.id, option.name).toLowerCase().includes(needle))
+      .sort(byPopularThenName)
+    return h('div', { className: 'bt-pv-add-page' },
+      h('label', { className: 'bt-pv-search bt-pv-search-lg' }, h(SearchIcon),
+        h('input', { autoFocus: true, value: query, placeholder: t('Search providers'), 'aria-label': t('Search providers'), spellCheck: false, onChange: event => setQuery(event.target.value) })),
+      customTile,
+      matched.length > 0 ? h('div', { className: 'bt-pv-grid-tiles', role: 'list' }, matched.map(tile))
+        : h('div', { className: 'bt-pv-empty' }, t('No provider matches')))
+  }
+  const popular = addable.filter(option => typeof option.popular === 'number').sort((a, b) => a.popular - b.popular)
+  const rest = addable.filter(option => typeof option.popular !== 'number').sort((a, b) => a.name.localeCompare(b.name))
   return h('div', { className: 'bt-pv-add-page' },
     h('label', { className: 'bt-pv-search bt-pv-search-lg' }, h(SearchIcon),
       h('input', { autoFocus: true, value: query, placeholder: t('Search providers'), 'aria-label': t('Search providers'), spellCheck: false, onChange: event => setQuery(event.target.value) })),
-    h('button', { type: 'button', className: 'bt-pv-tile bt-pv-tile-custom', onClick: () => actions.openSettings('models', 'custom') },
-      h('span', { className: 'bt-pv-logo bt-pv-logo-plus', 'data-size': 36, 'aria-hidden': true }, h(PlusIcon)),
-      h('span', { className: 'bt-pv-tile-copy' },
-        h('span', { className: 'bt-pv-tile-name' }, t('Custom API')),
-        h('span', { className: 'bt-pv-tile-sub' }, (view.protocols ?? []).map(api => PROTOCOL_NAMES[api]?.split(' ')[0] ?? api).filter((item, index, list) => list.indexOf(item) === index).join(' · '))),
-      h('span', { className: 'bt-pv-chevron', 'aria-hidden': true }, h(ChevronRightIcon))),
-    options.length > 0 ? h('div', { className: 'bt-pv-grid-tiles', role: 'list' },
-      options.map(option => h('button', { key: option.id, type: 'button', role: 'listitem', className: 'bt-pv-tile', onClick: () => actions.openSettings('models', `new:${option.id}`) },
-        h(Logo, { id: option.id, name: option.name, size: 32 }),
-        h('span', { className: 'bt-pv-tile-name' }, option.name))))
-      : needle !== '' ? h('div', { className: 'bt-pv-empty' }, t('No provider matches')) : null)
+    popular.length > 0 ? h('section', { className: 'bt-pv-add-group' },
+      h('h3', { className: 'bt-pv-add-heading' }, t('Popular')),
+      h('div', { className: 'bt-pv-grid-tiles bt-pv-grid-popular', role: 'list' }, popular.map(tile))) : null,
+    customTile,
+    rest.length > 0 ? h('section', { className: 'bt-pv-add-group' },
+      popular.length > 0 ? h('h3', { className: 'bt-pv-add-heading' }, t('More providers')) : null,
+      h('div', { className: 'bt-pv-grid-tiles', role: 'list' }, rest.map(tile))) : null)
 }
 
 // Drafts outlive a visit to another page until the window reloads; a typed key does not.
@@ -263,7 +309,7 @@ function initialDraft(detail, kind) {
     displayName: detail.displayName?.value ?? '',
     baseURL: detail.baseURL?.value ?? '',
     api: detail.api?.value || (kind === 'custom' ? detail.api?.choices?.[0] ?? '' : ''),
-    models: kind === 'custom' ? [] : (Array.isArray(detail.models?.user) ? detail.models.user : undefined),
+    models: kind === 'custom' || detail.preset ? [] : (Array.isArray(detail.models?.user) ? detail.models.user : undefined),
     overrides: detail.models?.overrides ?? undefined,
     retry: detail.retry?.value ?? undefined,
   }
@@ -362,20 +408,26 @@ function ProviderEditor({ kind, id, actions, roster }) {
   if (detail === null || draft === null) return h('div', { className: 'bt-pv-page' }, h(Skeleton, { rows: 4 }))
 
   const writable = detail.writable !== false
+  const isPresetNew = kind === 'new' && detail.preset === true
   const api = draft.api || detail.api?.value || ''
   const patch = patchOf(detail, base, draft)
   const keyChange = draft.key === null || (typeof draft.key === 'string' && draft.key.trim() !== '')
   const dirty = creating || Object.keys(patch).length > 0 || keyChange
   const impact = !creating && (patch.models !== undefined || patch.modelOverrides !== undefined) ? impactOf(detail, draft, roster) : { switching: [], failed: [], local: [] }
   const missing = []
+  const typedKeyNow = typeof draft.key === 'string' && draft.key.trim() !== ''
   if (kind === 'custom') {
     if (draft.id.trim() === '') missing.push(t('Provider ID'))
     if (draft.baseURL.trim() === '') missing.push(t('Endpoint'))
     if ((draft.models ?? []).length === 0) missing.push(t('At least one model'))
+  } else if (isPresetNew) {
+    if (draft.baseURL.trim() === '') missing.push(t('Endpoint'))
+    if ((draft.models ?? []).length === 0 && !typedKeyNow) {
+      missing.push(detail.key?.configured ? t('At least one model') : t('API key'))
+    }
   }
-  const typedKeyNow = typeof draft.key === 'string' && draft.key.trim() !== ''
   const needsKey = api === GEMINI && (kind === 'custom' || patch.api === GEMINI) && !typedKeyNow && !(detail.key?.configured && draft.key !== null)
-  if (needsKey) missing.push(t('API key'))
+  if (needsKey && !missing.includes(t('API key'))) missing.push(t('API key'))
   const badId = kind === 'custom' && draft.id.trim() !== '' && !ROUTE_ID.test(draft.id.trim())
   const ready = missing.length === 0 && !badId && !saving
 
@@ -401,11 +453,21 @@ function ProviderEditor({ kind, id, actions, roster }) {
         return
       }
       if (kind === 'new') {
-        const config = {}
-        if (patch.baseURL) config.baseURL = patch.baseURL
-        if (patch.models) config.models = patch.models
-        if (patch.modelOverrides) config.modelOverrides = patch.modelOverrides
-        if (patch.retryPolicy) config.retryPolicy = patch.retryPolicy
+        const config = detail.preset
+          ? {
+              displayName: draft.displayName.trim() || detail.displayName?.placeholder || detail.name,
+              baseURL: draft.baseURL.trim(),
+              api: draft.api,
+              ...((draft.models ?? []).length > 0 ? { models: draft.models } : {}),
+              ...(draft.retry ? { retryPolicy: draft.retry } : {}),
+            }
+          : {}
+        if (!detail.preset) {
+          if (patch.baseURL) config.baseURL = patch.baseURL
+          if (patch.models) config.models = patch.models
+          if (patch.modelOverrides) config.modelOverrides = patch.modelOverrides
+          if (patch.retryPolicy) config.retryPolicy = patch.retryPolicy
+        }
         await translated(actions.addProvider({ provider: id, key: typedKey ?? '', ...(Object.keys(config).length > 0 ? { config } : {}) }))
         drafts.delete(memoryKey)
         if (live.current) actions.openSettings('models', `provider:${id}`)
@@ -469,13 +531,21 @@ function ProviderEditor({ kind, id, actions, roster }) {
     (detail.id === 'openai' || isChatGPT) && actions.chatgpt && kind !== 'custom'
       ? h('section', { className: 'bt-set-section' }, h(ChatGPTSettings, { actions, apply, provider: isChatGPT ? { ...detail, models: detail.models?.served ?? [] } : undefined })) : null,
     showConnection ? h('section', { className: 'bt-set-section' },
-      h('h3', null, t('Connection')),
+      h('div', { className: 'bt-la-sec-head' },
+        h('h3', null, t('Connection')),
+        detail.keyUrl ? h('a', {
+          className: 'bt-pv-link bt-pv-key-url',
+          href: detail.keyUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, t('Get API key'), h(ArrowUpRightIcon)) : null),
       h('div', { className: 'bt-set-card bt-pv-card bt-pv-fields' },
         customFields ? h(Field, { label: t('Provider ID'), error: badId ? t('Lowercase letters, digits and dashes, starting with a letter') : '' },
           h('input', { className: 'bt-input bt-pv-mono', value: draft.id, autoFocus: true, placeholder: 'my-gateway', spellCheck: false, autoComplete: 'off', 'aria-label': t('Provider ID'), 'aria-invalid': badId || undefined, onChange: event => setDraft({ id: event.target.value.toLowerCase() }) })) : null,
+        isPresetNew ? keyField : null,
         customFields || fields.includes('displayName') ? h(Field, { label: t('Name') },
           h('input', { className: 'bt-input', value: draft.displayName, placeholder: customFields ? t('Optional') : detail.displayName?.placeholder, 'aria-label': t('Name'), disabled: !writable, onChange: event => setDraft({ displayName: event.target.value }) })) : null,
-        customFields ? null : keyField,
+        customFields || isPresetNew ? null : keyField,
         customFields || fields.includes('baseURL') ? h(Field, { label: t('Endpoint'), hint: !draft.baseURL && !detail.baseURL?.placeholder && detail.baseURL?.env?.length ? t('Set by {names} in the environment', { names: detail.baseURL.env.join(', ') }) : '' },
           h('input', {
             className: 'bt-input bt-pv-mono', value: draft.baseURL, spellCheck: false, autoComplete: 'off', 'aria-label': t('Endpoint'), disabled: !writable && !customFields,
@@ -496,7 +566,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
         isCustom: customFields,
         models: {
           ...detail.models,
-          listable: customFields ? draft.baseURL.trim() !== '' : detail.models?.listable,
+          listable: customFields || isPresetNew ? draft.baseURL.trim() !== '' : detail.models?.listable,
           levelsOnly: api === GEMINI,
           reasoningLevels: api === GEMINI ? (detail.models?.reasoningLevels ?? []).filter(level => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels,
         },
@@ -522,9 +592,9 @@ function ProviderEditor({ kind, id, actions, roster }) {
 }
 
 function Hero({ detail, draft, kind, roster }) {
-  const name = kind === 'custom' ? (draft.displayName.trim() || draft.id.trim() || t('Custom API')) : detail.name
+  const name = kind === 'custom' ? (draft.displayName.trim() || draft.id.trim() || t('Custom API')) : providerLabel(detail.id, detail.name)
   const served = detail.models?.served ?? []
-  const count = kind === 'custom' ? (draft.models ?? []).length : modelRows(detail, draft).rows.length
+  const count = kind === 'custom' || detail.preset ? (draft.models ?? []).length : modelRows(detail, draft).rows.length
   const state = detail.auth === 'chatgpt' || kind !== 'provider' ? null : keyState(detail.key)
   const bots = kind === 'provider' ? usersOf({ models: served }, roster) : []
   return h('div', { className: 'bt-pv-hero' },
@@ -532,7 +602,7 @@ function Hero({ detail, draft, kind, roster }) {
       ? h('span', { className: 'bt-pv-logo bt-pv-logo-plus', 'data-size': 44, 'aria-hidden': true }, h(PlusIcon))
       : h(Logo, { id: detail.id, name: detail.name, model: served[0], size: 44 }),
     h('div', { className: 'bt-pv-hero-copy' },
-      h('div', { className: 'bt-pv-hero-name' }, name),
+      h('div', { className: 'bt-pv-hero-name' }, h('span', { className: 'bt-pv-hero-title' }, name), detail.sponsored ? h(SponsoredTag) : null),
       h('div', { className: 'bt-pv-hero-meta' },
         kind === 'custom' ? null : h('code', null, detail.id),
         h('span', null, t('{count} models', { count })),
@@ -645,7 +715,7 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-row:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-pv-row .bt-set-copy{min-width:0;flex:1}
 .bt-pv-row .bt-set-control{flex:none;display:flex;align-items:center;gap:10px}
-.bt-pv-row-title{display:flex;align-items:baseline;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-pv-row-title{display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-pv-row-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--bt-ink-3)}
 .bt-pv-row .bt-set-hint[data-error]{color:var(--bt-danger)}
 .bt-pv-chevron{display:inline-flex;color:var(--bt-ink-3);transition:translate ${SPRING_TAP.duration}ms ${SPRING_TAP.easing}}
@@ -665,7 +735,9 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-page>.bt-set-section{margin:0}
 .bt-pv-hero{display:flex;align-items:center;gap:14px;padding:4px 2px 0}
 .bt-pv-hero-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
-.bt-pv-hero-name{font-size:17px;line-height:24px;font-weight:600;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-pv-hero-name{display:flex;align-items:center;gap:8px;min-width:0;font-size:17px;line-height:24px;font-weight:600;color:var(--bt-ink)}
+.bt-pv-hero-title{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-pv-sponsored{flex:none;font-size:11px;font-weight:500;line-height:16px;padding:1px 6px;border-radius:4px}
 .bt-pv-hero-meta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
 .bt-pv-hero-meta code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--bt-ink-3)}
 .bt-pv-hero-meta [data-error]{color:var(--bt-danger)}
@@ -701,6 +773,9 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-link:disabled{opacity:.5;cursor:default}
 .bt-pv-link:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-pv-link svg{width:14px;height:14px}
+.bt-pv-key-url{color:var(--bt-accent);text-decoration:none}
+.bt-pv-key-url:hover:not(:disabled){background:color-mix(in srgb,var(--bt-accent) 10%,transparent);color:var(--bt-accent)}
+.bt-pv-key-url svg{width:13px;height:13px}
 .bt-pv-danger{color:var(--bt-danger)}
 .bt-pv-danger:hover:not(:disabled){color:var(--bt-danger);background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-pv-danger-zone{display:flex;align-items:flex-start}
@@ -727,10 +802,14 @@ export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-pv-tile:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-pv-tile-custom{padding:14px}
 .bt-pv-tile-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.bt-pv-tile-head{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
 .bt-pv-tile-name{font-size:13px;line-height:18px;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .bt-pv-tile-custom .bt-pv-tile-name{font-size:14px;font-weight:500}
 .bt-pv-tile-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3)}
+.bt-pv-add-group{display:flex;flex-direction:column;gap:8px}
+.bt-pv-add-heading{margin:2px 0 0;font-size:12px;line-height:16px;font-weight:600;color:var(--bt-ink-2)}
 .bt-pv-grid-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(176px,1fr));gap:8px}
+.bt-pv-grid-popular{grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}
 ${MODEL_EDITOR_CSS}
 ${RETRY_EDITOR_CSS}
 @container (max-width:520px){.bt-pv-field{grid-template-columns:minmax(0,1fr);gap:6px}.bt-pv-field-top>.bt-pv-label{padding-top:0}.bt-pv-row .bt-used-by{display:none}}

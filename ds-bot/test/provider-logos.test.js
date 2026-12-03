@@ -44,6 +44,7 @@ test('every registered provider logo resolves to a valid SVG or data-URI image s
 test('matchProviderId distinguishes provider-first (Providers page) vs model-first (Usage page)', () => {
   // Provider-first (default): aggregators/gateways/runtimes keep their own provider mark.
   assert.equal(matchProviderId({ provider: 'openrouter', model: 'anthropic/claude-sonnet-4-5' }), 'openrouter')
+  assert.equal(matchProviderId({ provider: 'modelgo', model: 'anthropic/claude-sonnet-4-5' }), 'modelgo')
   assert.equal(matchProviderId({ provider: 'volcengine', model: 'doubao-seed-1.6' }), 'volcengine')
   assert.equal(matchProviderId({ provider: 'siliconflow', model: 'deepseek-ai/DeepSeek-R1' }), 'siliconflow')
   assert.equal(matchProviderId({ provider: 'ollama', model: 'llama-3.3' }), 'ollama')
@@ -64,6 +65,8 @@ test('matchProviderId distinguishes provider-first (Providers page) vs model-fir
   // Model-first (Usage): models behind aggregators/local agents get the model family's mark;
   // generic model names fall back to the provider/local-agent mark.
   assert.equal(matchProviderId({ provider: 'openrouter', model: 'anthropic/claude-sonnet-4-5', prefer: 'model' }), 'anthropic')
+  assert.equal(matchProviderId({ provider: 'modelgo', model: 'anthropic/claude-sonnet-4-5', prefer: 'model' }), 'anthropic')
+  assert.equal(matchProviderId({ provider: 'modelgo', model: 'custom-gateway-alias', prefer: 'model' }), 'modelgo')
   assert.equal(matchProviderId({ provider: 'volcengine', model: 'doubao-seed-1.6', prefer: 'model' }), 'doubao')
   assert.equal(matchProviderId({ provider: 'volcengine', model: 'seed-1.5-thinking', prefer: 'model' }), 'seed')
   assert.equal(matchProviderId({ provider: 'volcengine', model: 'ep-custom-123', prefer: 'model' }), 'volcengine')
@@ -124,6 +127,15 @@ test('ProviderLogo renders unique gradient/clip ids across mounts and dark-mode 
   const groq = ProviderLogo({ provider: 'groq', size: 20 })
   assert.equal(groq.type, 'svg')
   assert.equal(collectNodes(groq, n => n.type === 'path').length, 1)
+
+  const mg1 = ProviderLogo({ provider: 'modelgo', size: 20 })
+  const mg2 = ProviderLogo({ provider: 'modelgo', size: 20 })
+  assert.equal(mg1.type, 'svg')
+  assert.equal(mg2.type, 'svg')
+  const mgGrad1 = collectNodes(mg1, n => n.type === 'linearGradient')[0]
+  const mgGrad2 = collectNodes(mg2, n => n.type === 'linearGradient')[0]
+  assert.ok(mgGrad1?.props?.id && mgGrad2?.props?.id)
+  assert.notEqual(mgGrad1.props.id, mgGrad2.props.id)
 
   const gemini = ProviderLogo({ provider: 'google', size: 20 })
   assert.equal(gemini.type, 'img')

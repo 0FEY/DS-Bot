@@ -24,7 +24,7 @@ const { outputFiles } = await build({
 
 // Components this test opens up; the rest (menus, avatars, ChatGPT sign-in) stay leaves.
 const OPEN = new Set([
-  'ProviderPage', 'ProvidersPage', 'ProviderRow', 'AddChooser', 'ProviderEditor', 'Hero', 'Field', 'KeyField', 'SaveBar', 'Skeleton', 'Logo',
+  'ProviderPage', 'ProvidersPage', 'ProviderRow', 'AddChooser', 'ProviderEditor', 'Hero', 'Field', 'KeyField', 'SaveBar', 'Skeleton', 'Logo', 'SponsoredTag',
   'ModelsEditor', 'AddModel', 'DragList', 'ModelForm', 'IdField', 'CapacityField', 'ReasoningEditor', 'ModelPicker', 'Switch',
   'RetryEditor', 'NumberField', 'Section',
 ])
@@ -605,4 +605,66 @@ test('DeepSeek lists the catalog it inherits until the list is edited', () => {
   const detail = { family: 'deepseek', models: { inherited: [{ id: 'deepseek-flash', name: 'Flash' }], installed: [], served: [] } }
   assert.equal(modelRows(detail, { models: undefined }).mode, 'inherited')
   assert.deepEqual(modelRows(detail, { models: [{ id: 'deepseek-flash', maxTokens: 9 }] }).rows.map(row => row.info?.name), ['Flash'])
+})
+
+test('AddChooser groups popular providers before More providers and opens built-in presets', async () => {
+  const calls = await open('add', {
+    acts: {
+      providers: async () => ({
+        available: true,
+        providers: [],
+        protocols: ['openai-completions', 'anthropic-messages'],
+        addable: [
+          { id: 'groq', name: 'Groq' },
+          { id: 'modelgo', name: 'ModelGo', preset: true, sponsored: true, popular: 5 },
+          { id: 'opencode-go', name: 'opencode-go', popular: 4 },
+          { id: 'deepseek', name: 'deepseek', popular: 2 },
+          { id: 'openai', name: 'openai', popular: 0 },
+          { id: 'openrouter', name: 'openrouter', popular: 1 },
+          { id: 'google', name: 'google', popular: 3 },
+        ],
+      }),
+    },
+  })
+  const headings = byClass('bt-pv-add-heading').map(textOf)
+  assert.deepEqual(headings, ['Popular', 'More providers'])
+  const popularTiles = all(byClass('bt-pv-grid-popular')[0]).filter(node => node.props?.role === 'listitem')
+  assert.deepEqual(popularTiles.map(textOf), ['OpenAI', 'OpenRouter', 'DeepSeek API', 'Google', 'OpenCode Go', 'ModelGoSponsored'])
+  click(popularTiles[5])
+  assert.deepEqual(calls.opened.at(-1), ['models', 'new:modelgo'])
+})
+
+test('ModelGo preset page shows Get API key link, enables Add once a key is entered, and submits preset config', async () => {
+  const calls = await open('new:modelgo', {
+    detail: {
+      id: 'modelgo', name: 'ModelGo', family: 'pi-ai', declared: true, isNew: true, preset: true, sponsored: true,
+      keyUrl: 'https://modelgo.ai/?utm_source=dsbot',
+      writable: true, removable: false,
+      key: { ref: 'MODELGO_API_KEY', configured: false, writable: true }, env: [{ name: 'MODELGO_API_KEY', configured: false }],
+      fields: ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'],
+      displayName: { value: 'ModelGo', placeholder: 'ModelGo' },
+      baseURL: { value: 'https://api.modelgo.ai/v1', placeholder: 'https://api.modelgo.ai/v1', env: [] },
+      api: { value: 'openai-completions', choices: ['openai-completions', 'anthropic-messages'] },
+      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] }, reasoningLevels: ['off', 'low', 'medium', 'high'], listable: true },
+      retry: null,
+    },
+  })
+  const keyLink = all().find(node => node.type === 'a' && node.props?.href === 'https://modelgo.ai/?utm_source=dsbot')
+  assert.ok(keyLink)
+  assert.equal(keyLink.props.target, '_blank')
+  assert.match(keyLink.props.rel, /noopener/)
+  assert.equal(button('Add provider').props.disabled, true)
+  assert.match(saveBar(), /API key/)
+
+  type(input('API key'), 'mgk_live_abc')
+  assert.equal(button('Add provider').props.disabled, false)
+  click('Add provider')
+  await settle()
+  assert.equal(calls.add.length, 1)
+  assert.equal(calls.add[0].provider, 'modelgo')
+  assert.equal(calls.add[0].key, 'mgk_live_abc')
+  assert.equal(calls.add[0].config.baseURL, 'https://api.modelgo.ai/v1')
+  assert.equal(calls.add[0].config.api, 'openai-completions')
+  assert.equal(calls.add[0].config.displayName, 'ModelGo')
+  assert.deepEqual(calls.opened.at(-1), ['models', 'provider:modelgo'])
 })

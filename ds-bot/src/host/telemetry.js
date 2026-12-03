@@ -27,7 +27,7 @@ const SEND_TIMEOUT_MS = 5_000
 
 const KNOWN_PROVIDERS = new Set([
   'deepseek-official', 'deepseek-account', 'openai', 'anthropic', 'google',
-  'openrouter', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
+  'openrouter', 'modelgo', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
   'azure', 'bedrock', 'vertex',
 ])
 const KNOWN_LOCAL_AGENTS = new Set([

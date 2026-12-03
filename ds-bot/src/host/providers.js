@@ -5,6 +5,7 @@
 
 import { serviceOf } from './services.js'
 import { CHATGPT_PROVIDER } from './chatgpt.js'
+import { builtinPresets, popularRankOf, presetOf, providerMeta } from './provider-presets.js'
 import { PROTOCOLS, protocolsOf, reasoningLevelsOf, retryShapeOf, schemaDefault } from './provider-schema.js'
 export { PROTOCOLS } from './provider-schema.js'
 const PI_AI = 'llm-pi-ai'
@@ -423,15 +424,27 @@ export function install(rt) {
     const catalog = await rt.catalog({ fresh: true })
     const providers = []
     const addable = []
+    const configuredIds = new Set()
+    const addableIds = new Set()
     for (const entry of ctx.llm.listConfigurableProviders()) {
       const profile = profileOf(entry, map)
+      const meta = providerMeta(entry.provider)
       if (entry.settingsNs === PI_AI && profile === undefined) {
-        if (entry.declared !== true) addable.push({ id: entry.provider, name: entry.displayName })
+        if (entry.declared !== true) {
+          addableIds.add(entry.provider)
+          addable.push({
+            id: entry.provider,
+            name: entry.displayName,
+            ...(meta.sponsored ? { sponsored: true } : {}),
+            ...(meta.popular !== undefined ? { popular: meta.popular } : {}),
+          })
+        }
         continue
       }
       const ref = refOf(profile)
       const models = catalog.filter(model => model.provider === entry.provider).map(model => ({ id: model.id, ref: model.ref, name: model.name }))
       if (ref === undefined && models.length === 0 && entry.error === undefined) continue
+      configuredIds.add(entry.provider)
       const info = ref === undefined ? undefined : await found.credentials.describe(ref).catch(() => undefined)
       // A route can be refreshed when DSH's pi-ai discovery can list its endpoint and
       // the route has a user layer to write the new model list into. Native and
@@ -457,7 +470,19 @@ export function install(rt) {
         removable: entry.provider !== CHATGPT_PROVIDER && entry.settingsNs === PI_AI && profileOf(entry, map, 'user') !== undefined && profileOf(entry, map, 'base') === undefined,
         custom: entry.declared === true,
         editable: fieldsOf(entry).length > 0,
+        ...(meta.sponsored ? { sponsored: true } : {}),
         ...(entry.error ? { error: entry.error } : {}),
+      })
+    }
+    for (const preset of builtinPresets()) {
+      if (configuredIds.has(preset.id) || addableIds.has(preset.id)) continue
+      const popular = popularRankOf(preset.id)
+      addable.push({
+        id: preset.id,
+        name: preset.name,
+        preset: true,
+        ...(preset.sponsored ? { sponsored: true } : {}),
+        ...(popular !== undefined ? { popular } : {}),
       })
     }
     // The ones that come with the setup first, then the added ones as DSH lists them.
@@ -486,22 +511,23 @@ export function install(rt) {
     rt.dropCatalog()
   }
 
-  // `provider` from DSH's directory, or a route the user declares (`custom`) for an
-  // endpoint DSH ships nothing about. The route goes in first, then its key, as DSH's
-  // own Models page does it: a failed key write leaves a provider that asks for one.
+  // `provider` from DSH's directory, a built-in preset, or a route the user declares
+  // (`custom`) for an endpoint DSH ships nothing about. The route goes in first, then its
+  // key, as DSH's own Models page does it: a failed key write leaves a provider that asks
+  // for one.
   async function addProvider(body) {
     await repairing
     const { settings, credentials } = usable()
     const provider = String(body.provider ?? '').trim()
     if (provider === CHATGPT_PROVIDER) throw invalid('Use ChatGPT sign-in to add this connection.')
     const custom = body.custom === true
-    const known = custom ? await knownCatalogModels() : undefined
-    const map = sections(settings)
+    let map = sections(settings)
     const entry = entryOf(provider)
+    const preset = entry === undefined ? presetOf(provider) : undefined
     if (entry !== undefined && (entry.settingsNs !== PI_AI || profileOf(entry, map) !== undefined)) throw invalid(`${provider} is already set up`)
-    if (!custom && (entry === undefined || entry.declared === true)) throw invalid(`DSH offers no provider ${provider}`)
+    if (!custom && preset === undefined && (entry === undefined || entry.declared === true)) throw invalid(`DSH offers no provider ${provider}`)
     if (custom && !ROUTE_ID.test(provider)) throw invalid('A provider id is lowercase letters, digits and dashes, starting with a letter')
-    if (custom && entry !== undefined) throw invalid(`DSH already offers ${provider}; add it from its list`)
+    if (custom && (entry !== undefined || preset !== undefined)) throw invalid(`DSH already offers ${provider}; add it from its list`)
     const key = typeof body.key === 'string' && body.key.trim() !== '' ? checkKey(body.key) : undefined
     const ref = keyRefFor(provider)
     const info = await credentials.describe(ref)
@@ -509,14 +535,33 @@ export function install(rt) {
     // A blank key keeps a key that is already there, else the provider's own sign-in.
     const keyed = key !== undefined || info.configured === true
     const protocols = protocolsOf(map.get(PI_AI))
-    const profile = custom ? customProfile(body, known, protocols) : {}
-    // What the page set before adding: an endpoint, a model list, a retry policy.
     const extra = body.config && typeof body.config === 'object' ? body.config : {}
-    const allowed = custom ? ['retryPolicy'] : ['baseURL', 'models', 'modelOverrides', 'retryPolicy']
-    for (const [field, raw] of Object.entries(extra)) {
-      if (!allowed.includes(field)) throw invalid(`${provider} cannot set ${field} here`)
-      const value = raw === null ? undefined : cleanField(field, raw, { family: 'pi-ai', declared: custom, protocols })
-      if (value !== undefined) profile[field] = value
+    let profile
+    if (custom) {
+      const known = await knownCatalogModels()
+      profile = customProfile(body, known, protocols)
+      for (const [field, raw] of Object.entries(extra)) {
+        if (field !== 'retryPolicy') throw invalid(`${provider} cannot set ${field} here`)
+        const value = raw === null ? undefined : cleanField(field, raw, { family: 'pi-ai', declared: true, protocols })
+        if (value !== undefined) profile[field] = value
+      }
+    } else if (preset !== undefined) {
+      profile = await presetProfile(preset, body, extra, { key, keyConfigured: info.configured === true, protocols })
+      // Re-read after any model-discovery network call so concurrent writes are respected.
+      map = sections(settings)
+      const latestEntry = entryOf(provider)
+      if (latestEntry !== undefined && (latestEntry.settingsNs !== PI_AI || profileOf(latestEntry, map) !== undefined)) {
+        throw invalid(`${provider} is already set up`)
+      }
+    } else {
+      profile = {}
+      // What the page set before adding: an endpoint, a model list, a retry policy.
+      const allowed = ['baseURL', 'models', 'modelOverrides', 'retryPolicy']
+      for (const [field, raw] of Object.entries(extra)) {
+        if (!allowed.includes(field)) throw invalid(`${provider} cannot set ${field} here`)
+        const value = raw === null ? undefined : cleanField(field, raw, { family: 'pi-ai', declared: false, protocols })
+        if (value !== undefined) profile[field] = value
+      }
     }
     if (keyed) profile.apiKeyEnv = ref
     await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
@@ -525,6 +570,57 @@ export function install(rt) {
     rt.contextRuntime?.clearWindowCache?.()
     rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
+  }
+
+  async function presetProfile(preset, body, extra, { key, keyConfigured, protocols }) {
+    const allowed = ['displayName', 'baseURL', 'api', 'models', 'retryPolicy']
+    for (const field of Object.keys(extra)) {
+      if (!allowed.includes(field)) throw invalid(`${preset.id} cannot set ${field} here`)
+    }
+    const rawName = extra.displayName !== undefined ? extra.displayName : body.name
+    const displayName = rawName === undefined || rawName === null
+      ? preset.name
+      : (cleanField('displayName', rawName, { family: 'pi-ai', declared: true, protocols }) ?? preset.name)
+    const rawURL = extra.baseURL !== undefined ? extra.baseURL : body.baseURL
+    const baseURL = rawURL === undefined || rawURL === null || (typeof rawURL === 'string' && rawURL.trim() === '')
+      ? preset.baseURL
+      : checkEndpoint(rawURL)
+    const rawApi = extra.api !== undefined ? extra.api : body.api
+    const api = rawApi === undefined || rawApi === null || rawApi === ''
+      ? preset.api
+      : cleanField('api', rawApi, { family: 'pi-ai', declared: true, protocols })
+    const rawModels = extra.models !== undefined ? extra.models : body.models
+    let models
+    if (Array.isArray(rawModels) && rawModels.length > 0) {
+      models = cleanModels(rawModels, 'pi-ai', true)
+    } else {
+      if (key === undefined) {
+        throw invalid(keyConfigured ? 'Fetch models or add at least one model' : 'Enter the API key')
+      }
+      const discovered = await ctx.llm.discoverModels(PI_AI, { baseURL, api, apiKey: key })
+      const seen = new Set()
+      const unique = (Array.isArray(discovered) ? discovered : []).filter((model) => {
+        const id = typeof model?.id === 'string' ? model.id.trim() : ''
+        if (id === '' || seen.has(id)) return false
+        seen.add(id)
+        return true
+      }).slice(0, MAX_MODELS)
+      if (unique.length === 0) throw invalid('The endpoint lists no models. Add them by id.')
+      const known = await knownCatalogModels()
+      models = unique.map(model => modelEntry(model, known))
+    }
+    const retryPolicy = extra.retryPolicy === undefined || extra.retryPolicy === null
+      ? undefined
+      : cleanField('retryPolicy', extra.retryPolicy, { family: 'pi-ai', declared: true, protocols })
+    const compat = CUSTOM_COMPAT[api]
+    return {
+      displayName,
+      api,
+      baseURL,
+      ...(compat ? { compat: { ...compat } } : {}),
+      models,
+      ...(retryPolicy !== undefined ? { retryPolicy } : {}),
+    }
   }
 
   function customProfile(body, known, protocols = PROTOCOLS) {
@@ -551,6 +647,7 @@ export function install(rt) {
     const protocols = protocolsOf(map.get(PI_AI))
     const provider = typeof body.provider === 'string' && body.provider !== '' ? body.provider : undefined
     const entry = provider === undefined ? undefined : entryOf(provider)
+    const preset = entry === undefined && provider !== undefined ? presetOf(provider) : undefined
     const profile = entry !== undefined && entry.settingsNs === PI_AI ? profileOf(entry, map) : undefined
     const stored = entry !== undefined && entry.settingsNs === PI_AI
       && (profile !== undefined || entry.declared === false)
@@ -573,11 +670,17 @@ export function install(rt) {
         }
       : drafted
         ? { baseURL: draftURL ?? profile?.baseURL ?? entry.defaultBaseURL, ...(draftApi ?? profile?.api ? { api: draftApi ?? profile.api } : {}), ...(typedKey !== undefined ? { apiKey: typedKey } : {}) }
-        : {
-          baseURL: checkEndpoint(body.baseURL),
-          ...(protocols.includes(body.api) ? { api: body.api } : {}),
-          ...(typeof body.key === 'string' && body.key.trim() !== '' ? { apiKey: checkKey(body.key) } : {}),
-        }
+        : preset !== undefined
+          ? {
+              baseURL: draftURL ?? preset.baseURL,
+              ...(protocols.includes(draftApi ?? preset.api) ? { api: draftApi ?? preset.api } : {}),
+              ...(typedKey !== undefined ? { apiKey: typedKey } : {}),
+            }
+          : {
+              baseURL: checkEndpoint(body.baseURL),
+              ...(protocols.includes(body.api) ? { api: body.api } : {}),
+              ...(typeof body.key === 'string' && body.key.trim() !== '' ? { apiKey: checkKey(body.key) } : {}),
+            }
     const models = await ctx.llm.discoverModels(PI_AI, request)
     const known = request.provider === undefined ? await knownCatalogModels() : undefined
     return models.slice(0, MAX_MODELS).map((model) => {
@@ -636,13 +739,53 @@ export function install(rt) {
     }
   }
 
+  async function presetTemplate(preset, map, settings, credentials) {
+    const section = map.get(PI_AI)
+    const ref = keyRefFor(preset.id)
+    const info = await credentials.describe(ref).catch(() => undefined)
+    const configured = info?.configured === true
+    const key = {
+      ref,
+      configured,
+      writable: info?.writable !== false,
+      ...(configured && typeof info?.source === 'string' ? { source: info.source } : {}),
+      ...(configured && typeof info?.masked === 'string' && info.masked !== '' ? { masked: info.masked } : {}),
+    }
+    return {
+      id: preset.id,
+      name: preset.name,
+      family: 'pi-ai',
+      declared: true,
+      isNew: true,
+      preset: true,
+      ...(preset.sponsored ? { sponsored: true } : {}),
+      ...(preset.keyUrl ? { keyUrl: preset.keyUrl } : {}),
+      revision: section?.revision,
+      writable: settings.writable !== false,
+      removable: false,
+      key,
+      env: configured ? [] : [{ name: ref, configured: false }],
+      fields: ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'],
+      displayName: { value: preset.name, placeholder: preset.name },
+      baseURL: { value: preset.baseURL, placeholder: preset.baseURL, env: [] },
+      api: { value: preset.api, choices: protocolsOf(section) },
+      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true },
+      retry: { ...retryShapeOf(section, ['providers', '_', 'retryPolicy']) ?? retryShapeOf(undefined, []), value: null, inherited: null },
+    }
+  }
+
   async function providerDetail(provider, { custom = false } = {}) {
     await repairRoutes()
     const { settings, credentials } = usable()
     const map = sections(settings)
     if (custom) return customTemplate(map, settings)
-    const entry = entryOf(String(provider ?? ''))
-    if (entry === undefined) throw invalid(`${provider} is not set up`)
+    const providerId = String(provider ?? '')
+    const entry = entryOf(providerId)
+    if (entry === undefined) {
+      const preset = presetOf(providerId)
+      if (preset !== undefined) return presetTemplate(preset, map, settings, credentials)
+      throw invalid(`${provider} is not set up`)
+    }
     const section = map.get(entry.settingsNs)
     const profile = profileOf(entry, map)
     const user = profileOf(entry, map, 'user') ?? {}
@@ -735,12 +878,15 @@ export function install(rt) {
         }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
     const reasoningLevels = family === 'pi-ai' && declared ? reasoningLevelsOf(section) : []
+    const meta = providerMeta(entry.provider)
     return {
       id: entry.provider,
       name: entry.displayName,
       family: family ?? null,
       declared,
       ...(isNew ? { isNew: true } : {}),
+      ...(meta.sponsored ? { sponsored: true } : {}),
+      ...(meta.keyUrl ? { keyUrl: meta.keyUrl } : {}),
       ...(isChatGPT ? { auth: 'chatgpt' } : {}),
       ...(entry.error ? { error: entry.error } : {}),
       revision: section?.revision,
