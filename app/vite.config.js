@@ -81,6 +81,7 @@ const isEagerImporter = (importer) => {
 // tag creation on cold start, and guarantees zero missing/late CSS across every modal,
 // dialog, switch, panel, widget, and settings page.
 const EAGER_CSS_SPECS = [
+  ['ui/index.js', ['UI_CSS']],
   ['styles.js', ['SHELL_CSS']],
   ['settings-shell.js', ['SETTINGS_SHELL_CSS']],
   ['sidebar.js', ['SIDEBAR_CSS', 'RETURN_CSS']],

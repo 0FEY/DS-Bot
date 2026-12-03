@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { currentPart, latestMemoryChange } from './text.js'
 import { ArrowUpIcon, CloseIcon, ArrowDownIcon, GoalIcon, MemoryIcon, SearchIcon } from './icons.js'
@@ -7,10 +7,12 @@ import { AgentBadge } from './agent-badge.js'
 import { ActivityIndicator } from './activity-row.js'
 import { clockLabel, EarlierParts, newDividerIn, openingTurn, unseenSince } from './cells.js'
 import { GoalIsland, goalView } from './goal.js'
+import { LearningIslandPod, usePendingLearning } from './learning-card.js'
 import { ApprovalIslandPod, roomApprovals } from './member-status.js'
 import { Modal } from './dsh-primitives.js'
 import { OverlayBoundary } from './overlay-boundary.js'
 import { EarlierUserAttachments } from './user-message.js'
+import { IslandNotice, IslandPod } from './ui/island.js'
 import { viewBottom } from './motion.js'
 import { t } from './i18n.js'
 
@@ -23,6 +25,7 @@ const GoArrow = () => h('svg', { width: 14, height: 14, viewBox: '-12 -12 24 24'
 // How long the pill says "Memory updated" after the change reaches this window.
 const MEMORY_NOTICE_MS = 3_200
 const noNews = select => select({})
+const noConn = () => null
 
 // True while the latest memory change of the Bots in this conversation is news.
 function useMemoryNotice(ids, useMemoryNews) {
@@ -38,15 +41,27 @@ function useMemoryNotice(ids, useMemoryNews) {
   return shown
 }
 
-// The notice the pill stretches to show. Its width is measured, so the pill's spring
-// runs between two real widths.
+// The notice the pill stretches to show via the canonical `IslandNotice` carrier.
 function MemoryNotice({ shown }) {
-  const inner = useRef(null)
-  const [width, setWidth] = useState(0)
-  const label = t('Memory updated')
-  useLayoutEffect(() => { if (shown) setWidth(inner.current?.scrollWidth ?? 0) }, [label, shown])
-  return h('span', { className: 'bt-pill-mem', 'aria-hidden': true, style: { '--bt-mem-w': `${width}px` } },
-    h('span', { className: 'bt-pill-mem-in', ref: inner }, h('span', { className: 'bt-pill-mem-ico' }, h(MemoryIcon)), label))
+  return h(IslandNotice, { shown, icon: h(MemoryIcon), label: t('Memory updated') })
+}
+
+export function ConnectionIslandPod({ status, onReconnect }) {
+  if (!status || status === 'connected') return null
+  const isError = status === 'error'
+  return h(IslandPod, {
+    dotTone: isError ? 'danger' : 'warn',
+    label: isError ? t('Live updates paused: message too large') : t('Reconnecting…'),
+    expandable: false,
+    barAttrs: {
+      role: isError ? 'alert' : 'status',
+      'aria-live': isError ? 'assertive' : 'polite',
+      'data-tone': isError ? 'error' : 'warn',
+    },
+    action: isError && typeof onReconnect === 'function'
+      ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-island-conn-btn', onClick: onReconnect }, t('Reconnect'))
+      : null,
+  })
 }
 
 function CleanPartHistory({ sessionId, roster, actions, useUi }) {
@@ -75,7 +90,7 @@ function followsCleanPart(owner, parts, sessionId) {
   return index > 0 && owner.cleanParts.includes(parts[index - 1])
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, selectView, actions, PendingLearning, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
@@ -232,13 +247,49 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const memoryNotice = !away && notice && changed !== null && roster.memory !== false
   const showGoal = room !== undefined && !away && (goal !== undefined || goalCompose)
   const showApprovals = approvalTargetId !== undefined && !away && approvals.length > 0
-  const showIsland = showGoal || showApprovals
+  const useReadConn = useConnection ?? noConn
+  const conn = useReadConn(state => state)
+  const connStatus = conn && conn.status !== 'connected' ? conn.status : null
+  const learning = usePendingLearning(sessionId, useRoster)
+  const showLearning = !away && Boolean(PendingLearning) && learning.proposals.length > 0
+  const [learningOpen, setLearningOpen] = useState(false)
+  useEffect(() => { setLearningOpen(false) }, [sessionId, showLearning])
+  useEffect(() => {
+    if (goalOpen || goalCompose || approvalOpen) setLearningOpen(false)
+  }, [goalOpen, goalCompose, approvalOpen])
+  const toggleLearning = () => {
+    setLearningOpen((prev) => {
+      const next = !prev
+      if (next) {
+        if (goalCompose) actions.closeGoalCompose?.()
+        if (goalOpen) actions.closeGoal?.()
+        if (approvalOpen) actions.closeApproval?.()
+      }
+      return next
+    })
+  }
+  const extraPods = [
+    connStatus ? { id: 'connection', node: h(ConnectionIslandPod, { status: connStatus, onReconnect }), open: false } : null,
+    showLearning ? {
+      id: 'learning',
+      node: h(LearningIslandPod, {
+        proposals: learning.proposals,
+        open: learningOpen,
+        onToggle: toggleLearning,
+        actions,
+        onFailure: learning.onFailure,
+        onResolved: learning.onResolved,
+      }),
+      open: learningOpen,
+    } : null,
+  ].filter(Boolean)
+  const showIsland = showGoal || showApprovals || extraPods.length > 0
   // Once the last approval is answered, reset approvalOpen so future approvals
   // appear as a compact bar rather than popping straight into a 560px panel.
   useEffect(() => {
     if (approvalOpen && !showApprovals) actions.closeApproval?.()
   }, [approvalOpen, showApprovals])
-  const podRows = (showGoal ? 1 : 0) + (showApprovals ? 1 : 0)
+  const podRows = (showGoal ? 1 : 0) + (showApprovals ? 1 : 0) + extraPods.length
   // The island pads the transcript so its pod does not cover the first message.
   useEffect(() => {
     if (podRows <= 0) return undefined
@@ -264,9 +315,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const approvalPod = showApprovals ? h(ApprovalIslandPod, { approvals, open: approvalOpen, room, targetId: approvalTargetId, actions, readOnly: Boolean(roster.readOnly) }) : null
   const headRef = useRef(null)
   return h('div', { ref: headRef, className: 'bt-head' },
-    showIsland ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, roomWork, roster, actions, pill }) : pill,
+    showIsland ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, extraPods, extraOpen: learningOpen, onCloseExtra: () => setLearningOpen(false), roomWork, roster, actions, pill }) : pill,
     cleanHistory ? h(CleanPartHistory, { key: sessionId, sessionId, roster, actions, useUi }) : null,
-    !away && PendingLearning ? h(PendingLearning, { key: sessionId, sessionId, useRoster, actions }) : null,
     h('span', { className: 'bt-sr', role: 'status' }, memoryNotice ? t('Memory updated') : ''),
     room !== undefined && !away
       ? h('button', {

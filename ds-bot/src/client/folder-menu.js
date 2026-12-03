@@ -2,6 +2,7 @@ import { createElement as h, Fragment, useEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, PencilIcon, PlusIcon } from './icons.js'
 import { Caret, useAnchoredMenu } from './model-menu.js'
+import { Switch } from './ui/controls.js'
 import { t } from './i18n.js'
 
 export const MAX_EXTRA_DIRS = 8
@@ -389,14 +390,12 @@ export function FolderMenu({
       h('div', { className: 'bt-folder-mode' },
         h('div', { className: 'bt-folder-mode-left' },
           h('span', { className: 'bt-folder-mode-label' }, t('Multiple')),
-          h('button', {
-            type: 'button',
-            role: 'switch',
-            className: 'bt-switch bt-folder-mode-switch',
-            'aria-checked': multi,
-            'aria-label': t('Multiple'),
-            onClick: toggleMode,
-          }, h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))),
+          h(Switch, {
+            on: multi,
+            label: t('Multiple'),
+            className: 'bt-folder-mode-switch',
+            onChange: toggleMode,
+          })),
         multi ? h('button', { type: 'button', className: 'bt-folder-mode-done', onClick: finishDone },
           totalSelected > 1 ? t('Done ({count})', { count: totalSelected }) : t('Done')) : null),
       h('div', { className: 'bt-menu-sep', role: 'separator' }))
