@@ -1805,13 +1805,19 @@ export function openCoordinationDb({
       let workWoken = false
       const allRequiredCleared = beforeRequired > 0 && afterRequired === 0
       const allBlockingCleared = beforeBlocking > 0 && afterBlocking === 0
-      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued' || (workRow.status === 'running' && workRow.claim_token === null))) {
+      const canWakeNullClaimRunning = workRow?.status === 'running'
+        && workRow.claim_token === null
+        && workRow.active_delivery_key === null
+        && !isGroupRelayWork(workRow)
+        && workRow.api_run_id === null
+        && (workRow.origin_kind ?? '') !== 'request_dedup'
+      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued' || canWakeNullClaimRunning)) {
         if (wake === false) {
           if (allRequiredCleared && workRow.status === 'waiting') {
             db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           }
         } else if ((workRow.kind === 'foreground' && inboxMessage !== undefined) || allRequiredCleared || allBlockingCleared) {
-          if (workRow.status === 'running' && workRow.claim_token === null) {
+          if (canWakeNullClaimRunning) {
             const nextMetaJson = withoutRequeuedClaimMeta(workRow.meta_json)
             db.prepare(`
               UPDATE works

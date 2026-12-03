@@ -962,10 +962,23 @@ export function install(rt) {
   const pendingWorkIds = new Set()
   /** @type {Set<string>} workIds currently awaiting async `attachLong` before SQLite settlement */
   const pendingAttachWorks = new Set()
-  /** @type {Set<string>} workIds currently mid-`dispatchClaimedWork` */
-  const dispatchingWorkIds = new Set()
+  /** @type {Map<string, number>} workId -> refcount of in-flight dispatches (scheduler, direct continuation, adopt) */
+  const dispatchingWorkCounts = new Map()
+  const beginWorkDispatch = (workId) => {
+    if (typeof workId !== 'string' || workId === '') return
+    dispatchingWorkCounts.set(workId, (dispatchingWorkCounts.get(workId) ?? 0) + 1)
+  }
+  const endWorkDispatch = (workId) => {
+    if (typeof workId !== 'string' || workId === '') return
+    const next = (dispatchingWorkCounts.get(workId) ?? 0) - 1
+    if (next <= 0) dispatchingWorkCounts.delete(workId)
+    else dispatchingWorkCounts.set(workId, next)
+  }
+  const isWorkDispatching = workId => (dispatchingWorkCounts.get(workId) ?? 0) > 0
   /** @type {Map<string, Promise<void>>} workId -> in-flight async D2 pre-commit ownership check */
   const pendingTurnVerifications = new Map()
+  /** @type {Map<string, Promise<object>>} workId -> in-flight async D2 stranded-running check */
+  const pendingStrandedVerifications = new Map()
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
   let retryDelayMs = 0
@@ -1430,6 +1443,7 @@ export function install(rt) {
       const claim = adoptDirectContinuation(item.sessionId, source)
       if (claim === undefined) return { sent: false, held: true, status: coordDb.getWork(workId)?.status }
       let enqueued = false
+      beginWorkDispatch(workId)
       try {
         await rt.ensureCapabilities?.(item.sessionId)
         const agent = await rt.resolveAgent(item.sessionId)
@@ -1451,6 +1465,8 @@ export function install(rt) {
         if (!enqueued) releaseUncommittedClaim(coordDb, claim)
         else markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
         return { sent: false, held: true, error }
+      } finally {
+        endWorkDispatch(workId)
       }
       markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
       return { sent: true, held: false }
@@ -1745,10 +1761,47 @@ export function install(rt) {
     return busy
   }
 
+  const anyCandidateSessionActive = (sessionIds) => {
+    for (const s of sessionIds) {
+      if (typeof s !== 'string' || s === '') continue
+      if (isSessionTurnLive(s)
+        || liveInboxHasPendingMessages(s)
+        || (rt.runningJobs?.(s)?.length ?? 0) > 0
+        || rt.hasSubagents?.(s) === true
+        || rt.waitsForApproval?.(s) === true) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const candidateSessionsForWork = (work, claimSid) => {
+    const resolvedSid = work?.logicalAddress ? rt.resolveLogicalSession?.(work.logicalAddress) : undefined
+    return new Set([work?.sessionId, resolvedSid, claimSid].filter(s => typeof s === 'string' && s !== ''))
+  }
+
+  const releaseAllWorkClaims = (workId, sessionIds) => {
+    const claimSid = activeWorkClaims.get(workId)
+    if (claimSid !== undefined) {
+      const claim = activeClaims.get(claimSid)
+      if (claim !== undefined && claim.workId === workId) releaseClaimRecord(claimSid, claim)
+    }
+    for (const s of sessionIds) {
+      const sidClaim = activeClaims.get(s)
+      if (sidClaim !== undefined && sidClaim.workId === workId) releaseClaimRecord(s, sidClaim)
+    }
+  }
+
+  const hasD2DeliveryStatusQuery = () => (
+    typeof ctx.sessionController?.deliveryStatus === 'function'
+    || typeof ctx.get?.('sessionQuery')?.queryDeliveryStatus === 'function'
+  )
+
   // Recovers a non-group work left in SQLite `status = 'running'` when its turn is
   // provably gone (no live turn, no parked DSH inbox delivery, no in-flight dispatch or
-  // external wait) while unread waking inbox input (e.g. an `answer_work` reply) sits
-  // waiting with zero blocking required waits (#2947).
+  // external wait across BOTH the claim's session and the work's current session) while
+  // unread waking inbox input (e.g. an `answer_work` reply) sits waiting with zero
+  // blocking required waits (#2947).
   const recoverStrandedRunningWork = (workId, { reason = 'stranded_running_requeue' } = {}) => {
     if (disposed || rt.readOnly?.() !== undefined || typeof workId !== 'string' || workId === '') {
       return { requeued: false, reason: 'stopped' }
@@ -1757,36 +1810,92 @@ export function install(rt) {
     if (isStopped(coordDb) || typeof coordDb.requeueStrandedRunningWork !== 'function') {
       return { requeued: false, reason: 'stopped' }
     }
-    if (dispatchingWorkIds.has(workId) || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+    if (isWorkDispatching(workId) || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
       return { requeued: false, reason: 'in_flight' }
     }
     const work = coordDb.getWork(workId)
     if (!work || work.status !== 'running') return { requeued: false, reason: 'not_running' }
-    const sid = work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress)
-    if (typeof sid === 'string' && sid !== '') {
-      if (isSessionTurnLive(sid)
-        || liveInboxHasPendingMessages(sid)
-        || (rt.runningJobs?.(sid)?.length ?? 0) > 0
-        || rt.hasSubagents?.(sid) === true
-        || rt.waitsForApproval?.(sid) === true) {
-        return { requeued: false, reason: 'session_active' }
-      }
-    }
     const claimSid = activeWorkClaims.get(workId)
+    const candidateSids = candidateSessionsForWork(work, claimSid)
+    if (anyCandidateSessionActive(candidateSids)) {
+      return { requeued: false, reason: 'session_active' }
+    }
     const activeClaim = claimSid !== undefined ? activeClaims.get(claimSid) : undefined
     const hasLiveClaimRecord = activeClaim !== undefined && activeClaim.workId === workId
     // If an in-memory claim still points at this work (e.g. a mock agent before its turn
-    // flipped status), only requeue when strictly newer unread waking input arrived after
-    // the claimed inbox watermark (such as an `answer_work` reply after `ask_back`).
+    // flipped status), only requeue synchronously when strictly newer unread waking input
+    // arrived after the claimed inbox watermark (such as an `answer_work` reply after `ask_back`).
     const res = coordDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: hasLiveClaimRecord })
     if (res?.requeued === true) {
-      if (hasLiveClaimRecord) releaseClaimRecord(claimSid, activeClaim)
-      if (typeof sid === 'string' && sid !== '' && sid !== claimSid) {
-        const sidClaim = activeClaims.get(sid)
-        if (sidClaim !== undefined && sidClaim.workId === workId) releaseClaimRecord(sid, sidClaim)
-      }
+      releaseAllWorkClaims(workId, candidateSids)
     }
     return res
+  }
+
+  // Async companion to `recoverStrandedRunningWork`: when an in-memory claim lingers on
+  // a delivery whose unread input was ALREADY inside the claimed batch (e.g. DSH aborted
+  // before consuming the `answer` message), verifies via D2 `queryDeliveryStatus` before
+  // releasing the dead claim and requeuing so live/unverified mock deliveries are never stolen.
+  const recoverStrandedRunningWorkAsync = async (workId, { reason = 'stranded_running_requeue', kick = false } = {}) => {
+    const syncRes = recoverStrandedRunningWork(workId, { reason })
+    if (syncRes?.requeued === true || syncRes?.reason !== 'no_unread_waking') return syncRes
+    if (!hasD2DeliveryStatusQuery()) return syncRes
+    const existing = pendingStrandedVerifications.get(workId)
+    if (existing !== undefined) return existing
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (isStopped(coordDb)) return { requeued: false, reason: 'stopped' }
+    const snapshot = coordDb.getWork(workId)
+    if (!snapshot || snapshot.status !== 'running' || typeof snapshot.activeDeliveryKey !== 'string' || snapshot.activeDeliveryKey === '') {
+      return syncRes
+    }
+    const snapClaimSid = activeWorkClaims.get(workId)
+    const querySid = snapClaimSid ?? snapshot.sessionId ?? rt.resolveLogicalSession?.(snapshot.logicalAddress)
+    if (typeof querySid !== 'string' || querySid === '') return syncRes
+
+    const checkPromise = (async () => {
+      let status
+      try {
+        status = await queryDeliveryStatus(querySid, { idempotencyKey: snapshot.activeDeliveryKey })
+      } catch {
+        return { requeued: false, reason: 'delivery_status_error' }
+      }
+      if (disposed || rt.readOnly?.() !== undefined) return { requeued: false, reason: 'stopped' }
+      const latestDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      if (isStopped(latestDb) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
+        return { requeued: false, reason: 'stopped' }
+      }
+      if (isWorkDispatching(workId) || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+        return { requeued: false, reason: 'in_flight' }
+      }
+      const latest = latestDb.getWork(workId)
+      if (!latest || latest.status !== 'running'
+        || latest.claimToken !== snapshot.claimToken
+        || latest.activeDeliveryKey !== snapshot.activeDeliveryKey) {
+        return { requeued: false, reason: 'claim_changed' }
+      }
+      const currentClaimSid = activeWorkClaims.get(workId)
+      const currentSids = candidateSessionsForWork(latest, currentClaimSid)
+      currentSids.add(querySid)
+      if (anyCandidateSessionActive(currentSids)) {
+        return { requeued: false, reason: 'session_active' }
+      }
+      const deadAndUnconsumed = status?.status === 'not_found'
+        || ((status?.status === 'aborted' || status?.status === 'failed') && status?.consumed === false)
+      if (!deadAndUnconsumed) return { requeued: false, reason: `delivery_${status?.status ?? 'unknown'}` }
+
+      const rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
+      if (rec?.requeued === true) {
+        releaseAllWorkClaims(workId, currentSids)
+        if (kick) void kickScheduler({ workId })
+      }
+      return rec
+    })().finally(() => {
+      if (pendingStrandedVerifications.get(workId) === checkPromise) {
+        pendingStrandedVerifications.delete(workId)
+      }
+    })
+    pendingStrandedVerifications.set(workId, checkPromise)
+    return checkPromise
   }
 
   // Level-triggered runtime reconciler: scans SQLite directly for invariants that
@@ -1803,7 +1912,11 @@ export function install(rt) {
       try {
         for (const work of coordDb.listWorks({ statuses: ['running'], limit: null })) {
           const rec = recoverStrandedRunningWork(work.workId, { reason })
-          if (rec?.requeued === true) recoveredRunning += 1
+          if (rec?.requeued === true) {
+            recoveredRunning += 1
+          } else if (rec?.reason === 'no_unread_waking' && hasD2DeliveryStatusQuery() && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+            void recoverStrandedRunningWorkAsync(work.workId, { reason, kick }).catch(() => {})
+          }
         }
       } catch { /* best-effort */ }
     }
@@ -2195,7 +2308,7 @@ export function install(rt) {
 
   const dispatchErrorListeners = new Map()
 
-  function kickScheduler({ botId, workId, throwOnError = false } = {}) {
+  function kickScheduler({ botId, workId, throwOnError = false, suppressParentNotify = true } = {}) {
     if (disposed || rt.readOnly?.() !== undefined) return Promise.resolve()
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return Promise.resolve()
@@ -2209,7 +2322,7 @@ export function install(rt) {
     let capturedError
     let listenerEntry
     if (throwOnError && typeof workId === 'string' && workId !== '') {
-      listenerEntry = (err) => { capturedError = err }
+      listenerEntry = { fn: (err) => { capturedError = err }, suppressParentNotify: suppressParentNotify !== false }
       let set = dispatchErrorListeners.get(workId)
       if (set === undefined) dispatchErrorListeners.set(workId, set = new Set())
       set.add(listenerEntry)
@@ -2237,7 +2350,7 @@ export function install(rt) {
             const notifyError = (failedWorkId, err) => {
               const listeners = dispatchErrorListeners.get(failedWorkId)
               if (listeners === undefined) return
-              for (const fn of listeners) fn(err)
+              for (const entry of listeners) entry.fn(err)
             }
 
             const claimAndDispatch = async (filter) => {
@@ -2250,15 +2363,17 @@ export function install(rt) {
                   excludeSessionIds: collectBusySessions(),
                 })
                 if (!claim) return false
-                dispatchingWorkIds.add(claim.work.workId)
+                beginWorkDispatch(claim.work.workId)
                 let outcome
                 try {
+                  const listeners = dispatchErrorListeners.get(claim.work.workId)
+                  const syncCallerWaiting = listeners !== undefined && [...listeners].some(entry => entry.suppressParentNotify)
                   outcome = await dispatchClaimedWork(claim, {
                     onError: notifyError,
-                    syncCallerWaiting: (dispatchErrorListeners.get(claim.work.workId)?.size ?? 0) > 0,
+                    syncCallerWaiting,
                   })
                 } finally {
-                  dispatchingWorkIds.delete(claim.work.workId)
+                  endWorkDispatch(claim.work.workId)
                 }
                 if (outcome === 'stopped') return false
                 if (outcome === 'deferred' || outcome === 'reconciled') deferredWorkIds.add(claim.work.workId)
@@ -3486,6 +3601,7 @@ export function install(rt) {
     kickScheduler,
     reconcileScheduler,
     recoverStrandedRunningWork,
+    recoverStrandedRunningWorkAsync,
     isPendingAttachWork: workId => pendingAttachWorks.has(workId),
     awaitPendingTurnVerification: async (workId) => {
       if (typeof workId !== 'string' || workId === '') return

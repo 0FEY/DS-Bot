@@ -635,4 +635,273 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(env.rt.coordDb.getWork(queuedDelegated.childWork.workId).status, 'queued')
     assert.match(env.rt.statusOf('worker'), /queued work .*waiting to run/)
   })
+
+  it('review P1 #1: resolveWait never mutates running group-relay room_work with null claim_token', () => {
+    const db = openCoordinationDb({ path: join(makeHome('group-null-claim'), 'coordination.sqlite') })
+    try {
+      const caller = db.createWork({
+        workId: 'room-caller',
+        botId: 'main',
+        kind: 'room_work',
+        originKind: 'group',
+        roomId: 'r1',
+        logicalAddress: 'room:r1:main',
+        sessionId: 'sess-r1-main',
+        status: 'waiting',
+      }).work
+      db.createWork({
+        workId: 'room-member',
+        botId: 'worker',
+        kind: 'room_work',
+        originKind: 'group',
+        roomId: 'r1',
+        logicalAddress: 'room:r1:worker',
+        sessionId: 'sess-r1-worker',
+        status: 'waiting',
+      })
+      db.recordDirectDeliveryAttempt({ workId: 'room-member', idempotencyKey: 'del-room-1', sessionId: 'sess-r1-worker' })
+      const ask = db.askBack({ askerWorkId: 'room-member', targetWorkId: caller.workId, bodyPreview: 'group q?' })
+      const res = db.resolveWait({
+        waitId: ask.wait.waitId,
+        status: 'resolved',
+        inboxMessage: { kind: 'answer', bodyPreview: 'group a', payload: { role: 'answer', text: 'group a' } },
+      })
+      assert.equal(res.resolved, true)
+      assert.equal(res.workWoken, false)
+      assert.equal(res.work.status, 'running')
+      assert.equal(res.work.activeDeliveryKey, 'del-room-1')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('review P1 #2: recoverStrandedRunningWork protects live old-part claims and in-flight direct continuations', async () => {
+    const oldWorkerAgent = makeFakeAgent('sess-worker-old', { status: 'running' })
+    const newWorkerAgent = makeFakeAgent('sess-worker-new', { status: 'idle' })
+    const mainAgent = makeFakeAgent('sess-main', { status: 'idle' })
+    const agentsMap = new Map([
+      ['sess-main', mainAgent],
+      ['sess-worker-old', oldWorkerAgent],
+      ['sess-worker-new', newWorkerAgent],
+    ])
+    const env = makeHostStub('protect-old-part-and-direct', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker-old' },
+      },
+      agentsMap,
+    })
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-part-switch',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker-old',
+      title: 'Part switch task',
+      initialMessage: { text: 'Part switch task', payload: { role: 'request', text: 'Part switch task' } },
+    })
+    await env.rt.kickScheduler({ workId: delegated.childWork.workId })
+    assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), true)
+
+    // Switch worker's session to a new idle part while old part's turn is STILL running.
+    env.state.bots.worker.sessionId = 'sess-worker-new'
+    env.rt.coordDb.rebindSession(delegated.childWork.workId, 'sess-worker-new')
+    env.rt.askBackWork(delegated.childWork.workId, 'Still running on old part?')
+    env.rt.answerWork(delegated.childWork.workId, 'Wait for old part')
+
+    const rec = env.rt.recoverStrandedRunningWork(delegated.childWork.workId, { reason: 'test_part_switch' })
+    assert.equal(rec.requeued, false)
+    assert.equal(rec.reason, 'session_active')
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'running')
+
+    // Now test in-flight sendDirectContinuation paused inside ensureCapabilities.
+    oldWorkerAgent.status = 'idle'
+    const capGate = Promise.withResolvers()
+    env.rt.ensureCapabilities = () => capGate.promise
+    const cardDelegated = env.rt.createCall({
+      workId: 'w-direct-cont',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker-new',
+      title: 'Card task',
+      initialMessage: { text: 'Card task', payload: { role: 'request', text: 'Card task' } },
+    })
+    const cardClaim = env.rt.coordDb.claimReady({ workId: cardDelegated.childWork.workId })
+    env.rt.coordDb.yieldWork({
+      workId: cardDelegated.childWork.workId,
+      claimToken: cardClaim.claimToken,
+      expectedRevision: cardClaim.claimedRevision,
+      expectedInboxSeq: cardClaim.claimedInboxSeq,
+      nextStatus: 'waiting',
+    })
+    env.rt.coordDb.receiveMessage({
+      workId: cardDelegated.childWork.workId,
+      kind: 'answer',
+      bodyPreview: 'later answer',
+      payload: { role: 'answer', text: 'later answer' },
+      wake: false,
+    })
+
+    const sendPromise = env.rt.sendDirectContinuation({
+      sessionId: 'sess-worker-new',
+      workId: cardDelegated.childWork.workId,
+      content: [{ type: 'text', text: 'Card reply' }],
+      source: { kind: REPLY_KIND },
+    })
+    await Promise.resolve()
+    const whileDispatching = env.rt.recoverStrandedRunningWork(cardDelegated.childWork.workId, { reason: 'test_direct' })
+    assert.equal(whileDispatching.requeued, false)
+    assert.equal(whileDispatching.reason, 'in_flight')
+    capGate.resolve()
+    await sendPromise
+  })
+
+  it('review P1 #3: recoverStrandedRunningWorkAsync recovers claimed-but-unconsumed aborted delivery via D2', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const env = makeHostStub('d2-aborted-unconsumed', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-d2-aborted',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'D2 aborted answer',
+      initialMessage: { text: 'D2 aborted answer', payload: { role: 'request', text: 'D2 aborted answer' } },
+    })
+    // Dispatch the request so activeClaims holds the live claim on sess-worker (seq 1 claimed, unread).
+    await env.rt.kickScheduler({ workId: delegated.childWork.workId })
+    assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), true)
+    const activeKey = env.rt.coordDb.getWork(delegated.childWork.workId).activeDeliveryKey
+    assert.ok(activeKey)
+
+    // Stub D2 deliveryStatus reporting aborted + consumed: false.
+    env.ctx.sessionController.deliveryStatus = async (_sid, key) => (
+      key === activeKey ? { status: 'aborted', consumed: false } : { status: 'not_found', consumed: false }
+    )
+
+    const res = await env.rt.recoverStrandedRunningWorkAsync(delegated.childWork.workId, { reason: 'test_d2_recover' })
+    assert.equal(res.requeued, true)
+    assert.equal(env.rt.coordDb.getWork(delegated.childWork.workId).status, 'queued')
+    assert.equal(env.rt.hasActiveWorkClaim(delegated.childWork.workId), false)
+    assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === delegated.childWork.workId), true)
+  })
+
+  it('review P1 #4 & P2: cross-session answer_work preserves parent failure notice, and transient EIO reports queued retry instead of throwing', async () => {
+    const mainAgent = makeFakeAgent('sess-main')
+    const workerAgent = makeFakeAgent('sess-worker')
+    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    let resolveErr = null
+    const env = makeHostStub('cross-session-and-eio', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+      resolveAgentOverride: async (sid) => {
+        if (sid === 'sess-worker' && resolveErr) throw resolveErr
+        const a = agentsMap.get(sid)
+        if (!a) {
+          const err = new Error(`Session not found: ${sid}`)
+          err.code = 'session/not-found'
+          throw err
+        }
+        return a
+      },
+    })
+
+    // Parent task work on main (distinct from fg:main foreground turn that calls answer_work).
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const parentTask = env.rt.createCall({
+      workId: 'w-parent-task',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'main',
+      sessionId: 'sess-main',
+      title: 'Parent task',
+      initialMessage: { text: 'Parent task', payload: { role: 'request', text: 'Parent task' } },
+    }).childWork
+    const parentClaim = env.rt.coordDb.claimReady({ workId: parentTask.workId })
+    const child = env.rt.createCall({
+      workId: 'w-child-fail-notify',
+      parentWorkId: parentTask.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Child task',
+      initialMessage: { text: 'Child task', payload: { role: 'request', text: 'Child task' } },
+    }).childWork
+    env.rt.coordDb.yieldWork({
+      workId: parentTask.workId,
+      claimToken: parentClaim.claimToken,
+      expectedRevision: parentClaim.claimedRevision,
+      expectedInboxSeq: parentClaim.claimedInboxSeq,
+      nextStatus: 'waiting',
+    })
+    const childClaim = env.rt.coordDb.claimReady({ workId: child.workId })
+    env.rt.askBackWork(child.workId, 'Need clarification')
+    env.rt.coordDb.yieldWork({
+      workId: child.workId,
+      claimToken: childClaim.claimToken,
+      expectedRevision: childClaim.claimedRevision,
+      expectedInboxSeq: childClaim.claimedInboxSeq,
+    })
+
+    // Hard not-found error on worker when answering from main's chat must STILL notify parentTask!
+    resolveErr = Object.assign(new Error('Session not found: sess-worker'), { code: 'session/not-found' })
+    const answerTool = env.rt.teamTools.find(t => t.name === 'answer_work')
+    await assert.rejects(
+      () => answerTool.execute(
+        { work_id: child.workId, answer: 'Proceed' },
+        { agent: { id: 'sess-main', session: { id: 'sess-main' } } },
+      ),
+      /resuming failed/i,
+    )
+    const parentUnread = env.rt.coordDb.listInbox(parentTask.workId, { unreadOnly: true, includeNotes: false })
+    assert.equal(parentUnread.some(m => m.kind === 'result'), true, 'original parent task must still receive unread failure result')
+    assert.ok(['queued', 'running'].includes(env.rt.coordDb.getWork(parentTask.workId).status), 'original parent task must wake after child failure')
+    assert.equal(mainAgent.followups.some(f => textOf(f.msg.content).includes('Session not found')), true, 'parent task failure notice must be dispatched to parent')
+
+    // Finish parentTask so workspace write lock does not defer child2 before dispatch.
+    env.rt.coordDb.stopWork(parentTask.workId, { reason: 'done', notifyParents: false })
+
+    // P2: transient EIO reconciles work to queued -> answer_work returns honest queued retry notice (not a tool error).
+    const child2 = env.rt.createCall({
+      workId: 'w-child-eio-retry',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Child EIO',
+      initialMessage: { text: 'Child EIO', payload: { role: 'request', text: 'Child EIO' } },
+    }).childWork
+    const c2Claim = env.rt.coordDb.claimReady({ workId: child2.workId })
+    env.rt.askBackWork(child2.workId, 'Need input 2')
+    env.rt.coordDb.yieldWork({
+      workId: child2.workId,
+      claimToken: c2Claim.claimToken,
+      expectedRevision: c2Claim.claimedRevision,
+      expectedInboxSeq: c2Claim.claimedInboxSeq,
+    })
+    env.ctx.sessionController.deliveryStatus = async () => ({ status: 'not_found', consumed: false })
+    resolveErr = Object.assign(new Error('EIO: transient busy'), { code: 'EIO' })
+    const eioReply = await answerTool.execute(
+      { work_id: child2.workId, answer: 'Use v2' },
+      { agent: { id: 'sess-main', session: { id: 'sess-main' } } },
+    )
+    assert.match(eioReply, /queued and will retry automatically/i)
+    assert.equal(env.rt.coordDb.getWork(child2.workId).status, 'queued')
+  })
 })
