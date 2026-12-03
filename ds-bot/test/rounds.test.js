@@ -67,7 +67,17 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
       page: async () => ({ events: [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: {
+      get(id) {
+        const inbox = inboxes.get(id)
+        if (inbox === undefined) return undefined
+        return { id, snapshotEvents: () => [
+          { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [...inbox.nextTurn] } },
+          { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 0, inserted: [...inbox.nextStep] } },
+        ] }
+      },
+      flush: async () => true,
+    },
   })
   let route
   const register = ctx.connection.fetch.register

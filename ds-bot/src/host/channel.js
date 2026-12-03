@@ -1490,9 +1490,10 @@ export function install(rt) {
           for (const id of fileIds) stagedFiles.delete(id)
           const requestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
           const mode = body.mode === 'steer' ? 'steer' : 'queue'
+          let delivery
           try {
             await rt.load()
-            await rt.sendUser({
+            delivery = await rt.sendUser({
               sessionId: body.sessionId,
               ...(requestId !== undefined ? { requestId } : {}),
               ownerComposer: meta?.ownerComposer === true,
@@ -1503,7 +1504,6 @@ export function install(rt) {
               ],
               ...(files.length > 0 ? { files } : {}),
             })
-            return ok(true)
           } catch (error) {
             const now = Date.now()
             for (const [id, entry] of claimedImages) {
@@ -1520,6 +1520,14 @@ export function install(rt) {
             }
             throw error
           }
+          if (meta?.confirmSend && delivery.durable !== true
+            && (delivery.deferred || !await rt.confirmSessionFlushed(delivery.sessionId, delivery.requestId))) {
+            return fail('Message storage could not be confirmed. Retry with the same request ID.', 'bot/unavailable', {
+              requestId: delivery.requestId,
+              ...(claimedImages.length > 0 || claimedFiles.length > 0 ? { restageAttachments: true } : {}),
+            })
+          }
+          return ok(true)
         }
         case 'btw-delete': {
           if (typeof body.sessionId !== 'string' || body.sessionId === '' || typeof body.cardId !== 'string' || body.cardId === '') return fail('Nothing to delete', 'bot/invalid')
@@ -1922,7 +1930,7 @@ export function install(rt) {
     const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
-      return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
+      return { sessionId: admittedBefore.sessionId, requestId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
     }
     let blocks = content
     const hasFiles = Array.isArray(files) && files.length > 0
@@ -2004,15 +2012,15 @@ export function install(rt) {
         }
       }
       try {
-        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
+        if (!await sendPrompt(promptMode)) return { sessionId, requestId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
+        if (!await sendPrompt('queue')) return { sessionId, requestId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
-      return { sessionId, alreadyAdmitted: false, durable: false }
+      return { sessionId, requestId, alreadyAdmitted: false, durable: false }
     } finally {
       if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, requestId)
     }
@@ -2270,7 +2278,7 @@ export function install(rt) {
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
         const endpoint = String(body?.endpoint ?? '')
-        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin, confirmSend: true })
         const headers = { 'content-type': 'application/json' }
         if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
         return new Response(JSON.stringify(result), { status: 200, headers })

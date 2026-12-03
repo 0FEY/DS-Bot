@@ -58,7 +58,16 @@ function start(config = {}) {
       },
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: {
+      get(id) {
+        const prompts = () => sent.filter(row => row.prompt?.sessionId === id)
+        if (prompts().length === 0) return undefined
+        return { id, snapshotEvents: () => prompts().map(({ prompt }) => ({
+          type: 'user/message', data: { source: { rpcId: prompt.requestId } },
+        })) }
+      },
+      flush: async () => true,
+    },
   })
   const routes = {}
   const register = ctx.connection.fetch.register
@@ -536,6 +545,52 @@ test('stop-chat ends a Bot own-chat turn, and answers false when nothing runs', 
   await emit(sessionId, user(1, 'go'))
   assert.equal((await call('stop-chat', { botId: chief })).value, true)
   await stop()
+})
+
+test('Web send confirms the receiving session before acknowledging a message', async t => {
+  const { call, ctx, rt, sent, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const input = { sessionId: chief, requestId: 'web-crash-retry', text: 'Keep my message' }
+  const persisted = []
+  let allowFlush = false
+  ctx.sessions.flush = async session => {
+    if (allowFlush) persisted.push(session.id)
+    return allowFlush
+  }
+
+  const unconfirmed = await call('send', input)
+  assert.equal(unconfirmed.ok, false, 'an accepted but unflushed prompt must not be acknowledged')
+  assert.equal(unconfirmed.error.code, 'bot/unavailable')
+  assert.equal(unconfirmed.error.details.requestId, input.requestId)
+  assert.deepEqual(persisted, [])
+
+  allowFlush = true
+  assert.deepEqual(await call('send', input), { ok: true, value: true })
+  assert.deepEqual(await call('send', input), { ok: true, value: true })
+  assert.deepEqual(persisted, [rt.chatOf(chief)])
+  assert.equal(sent.filter(row => row.prompt?.requestId === input.requestId).length, 1)
+})
+
+test('Web send returns a generated retry ID and keeps admitted attachments consumed', async t => {
+  const { call, ctx, sent, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const photo = { mediaType: 'image/jpeg', data: Buffer.from('ffd8ffe000104a464946', 'hex').toString('base64') }
+  const stage = async () => (await call('stage-image', photo)).value.id
+  const input = { sessionId: chief, images: [await stage()] }
+  ctx.sessions.flush = async () => { throw new Error('could not flush') }
+
+  const unconfirmed = await call('send', input)
+  assert.equal(unconfirmed.error.code, 'bot/unavailable')
+  const { requestId, restageAttachments } = unconfirmed.error.details
+  assert.ok(requestId)
+  assert.equal(restageAttachments, true)
+  assert.equal((await call('send', { ...input, requestId: 'different-request' })).error.code, 'bot/stale')
+
+  ctx.sessions.flush = async () => true
+  assert.deepEqual(await call('send', { ...input, requestId, images: [await stage()] }), { ok: true, value: true })
+  assert.equal(sent.filter(row => row.prompt?.requestId === requestId).length, 1)
 })
 
 test('a phone stages photos one by one, then send puts them in one message with the text', async () => {
