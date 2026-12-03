@@ -408,6 +408,16 @@ export function install(rt) {
     }
     return effective.id
   }
+  // The preset the user chose for new Bots (`prefs.defaultBotPreset`), for a create that
+  // names none. It is saved, not picked now, so one that has since gone or broken is
+  // skipped with a warning and the Bot starts on DS Bot's own default instead.
+  async function newBotPreset(id = state.prefs?.defaultBotPreset) {
+    if (typeof id !== 'string' || id === '') return undefined
+    const effective = await presetUsability(id, await agentPresetRows())
+    if (effective.usable) return effective.id
+    rt.warn('ds-bot: the default agent preset for new Bots "%s" cannot be used (%s); the new Bot starts on DS Bot\'s default. Pick another one in DS Bot settings.', id, effective.reason)
+    return undefined
+  }
   // What a new Session of a Bot runs. Under the PTC preset (DSH Desktop's default) a
   // model may call only run_code, which turns down the group_relay call that a group
   // chat's Session is given; so the standard default is named explicitly when DSH
@@ -603,8 +613,10 @@ export function install(rt) {
 
   async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, agentPreset, extraDirs, copyOf, pickModel = false, section, sectionId, fallbackModels }) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
-    // one leaves no half-made Bot behind.
-    const presetId = cleanPreset(agentPreset) ?? undefined
+    // one leaves no half-made Bot behind. A create that names none (not even the
+    // default, null) takes the user's preset for new Bots.
+    const inherited = agentPreset === undefined
+    let presetId = inherited ? await newBotPreset() : cleanPreset(agentPreset) ?? undefined
     async function cleanFolders() {
       const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
       const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
@@ -640,7 +652,9 @@ export function install(rt) {
       const effortId = modelRef === undefined ? undefined
         : effort === null || effort === '' ? undefined
         : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
-      const sessionPresetId = presetId !== undefined && rt.isLocalAgentRef?.(modelRef) !== true
+      // The preset for new Bots can break while the create runs: it is skipped then too.
+      if (inherited && presetId !== undefined && rt.isLocalAgentRef?.(modelRef) !== true) presetId = await newBotPreset(presetId)
+      const sessionPresetId = presetId !== undefined && !inherited && rt.isLocalAgentRef?.(modelRef) !== true
         ? await checkedPreset(presetId)
         : presetId
       id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: sessionPresetId })
@@ -840,8 +854,9 @@ export function install(rt) {
       // explicit Default pick); else the create would inherit the profile level.
       effort: served ? (bot.effort ?? null) : undefined,
       // A preset that is gone or broken since fails the copy with a visible error,
-      // rather than starting the copy on some other composition.
-      agentPreset: bot.agentPreset,
+      // rather than starting the copy on some other composition. A copy of a Bot on
+      // the default stays on it, not on the preset for new Bots.
+      agentPreset: bot.agentPreset ?? null,
       workDir,
       extraDirs,
       sectionId: bot.sectionId,
@@ -1752,6 +1767,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     agentPresetCatalog,
+    checkedPreset,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,

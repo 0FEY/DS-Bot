@@ -783,6 +783,16 @@ export function install(rt) {
       state.prefs.theme = LEGACY_THEMES[state.prefs.theme]
       migrated = true
     }
+    if (state.prefs.defaultBotPreset !== undefined) {
+      const clean = typeof state.prefs.defaultBotPreset === 'string' ? state.prefs.defaultBotPreset.trim() : ''
+      if (clean === '') {
+        delete state.prefs.defaultBotPreset
+        migrated = true
+      } else if (clean !== state.prefs.defaultBotPreset) {
+        state.prefs.defaultBotPreset = clean
+        migrated = true
+      }
+    }
     if (state.works === null || typeof state.works !== 'object' || Array.isArray(state.works)) state.works = {}
     if (state.closedWorks === null || typeof state.closedWorks !== 'object' || Array.isArray(state.closedWorks)) state.closedWorks = {}
     if (state.pairLoops === null || typeof state.pairLoops !== 'object' || Array.isArray(state.pairLoops)) state.pairLoops = {}

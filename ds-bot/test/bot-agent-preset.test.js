@@ -1458,3 +1458,119 @@ test('a broken saved preset falls back, warns once, and warns again after it rec
   assert.equal(fallbackWarnings().length, 2)
   assert.match(fallbackWarnings()[1], /missing mcp again/)
 })
+
+// The user's preset for new Bots (#2946): a create that names no preset — from the
+// create dialog, a Main Bot's create_bot, or the external API — starts on it, an
+// explicit pick still wins, and Bots made before keep what they run.
+test('new Bots start on the preset the user set for new Bots', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state')
+  const before = (await host.call('create-bot', { name: 'Earlier' })).value
+  assert.equal(host.headers.get(before.id), 'standard')
+
+  const saved = await host.call('set-prefs', { defaultBotPreset: 'research' })
+  assert.equal(saved.ok, true, JSON.stringify(saved))
+  assert.equal(host.state().prefs.defaultBotPreset, 'research')
+
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, 'research')
+  assert.equal(host.headers.get(writer.id), 'research')
+
+  const answer = await host.rt.teamTools.find(tool => tool.name === 'create_bot')
+    .execute({ name: 'Editor', role: 'Editor', instructions: 'Edit.' }, { agent: { id: 'chief' } })
+  assert.match(String(answer), /Created Editor/)
+  const editor = Object.values(host.state().bots).find(bot => bot.name === 'Editor')
+  assert.equal(editor.agentPreset, 'research')
+  assert.equal(host.headers.get(editor.id), 'research')
+
+  // An explicit pick, the default included, still wins over the preset for new Bots.
+  const explicit = (await host.call('create-bot', { name: 'Explicit', agentPreset: 'standard' })).value
+  assert.equal(explicit.agentPreset, 'standard')
+  const onDefault = (await host.call('create-bot', { name: 'On Default', agentPreset: null })).value
+  assert.equal(onDefault.agentPreset, undefined)
+  assert.equal(host.headers.get(onDefault.id), 'standard')
+
+  // A copy of a Bot on the default stays on it.
+  const copy = (await host.call('duplicate-bot', { id: before.id })).value
+  assert.equal(host.state().bots[copy.id].agentPreset, undefined)
+  assert.equal(host.headers.get(copy.id), 'standard')
+
+  // Bots made earlier keep their own choice.
+  const bots = host.state().bots
+  assert.equal(bots[before.id].agentPreset, undefined)
+  assert.equal(bots.chief.agentPreset, undefined)
+
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: null })).ok, true)
+  assert.equal(host.state().prefs.defaultBotPreset, undefined)
+  const later = (await host.call('create-bot', { name: 'Later' })).value
+  assert.equal(later.agentPreset, undefined)
+  assert.equal(host.headers.get(later.id), 'standard')
+})
+
+test('the preset for new Bots is checked when the user sets it', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state')
+  const missing = await host.call('set-prefs', { defaultBotPreset: 'gone', theme: 'paper' })
+  assert.equal(missing.ok, false, JSON.stringify(missing))
+  assert.match(missing.error.message, /"gone" is not available/)
+  host.complete.add('research')
+  const replaces = await host.call('set-prefs', { defaultBotPreset: 'research' })
+  assert.equal(replaces.ok, false, JSON.stringify(replaces))
+  assert.match(replaces.error.message, /cannot be used for a Bot/)
+  const wrongType = await host.call('set-prefs', { defaultBotPreset: 7 })
+  assert.equal(wrongType.ok, false, JSON.stringify(wrongType))
+  assert.equal(host.state().prefs.defaultBotPreset, undefined)
+  assert.notEqual(host.state().prefs.theme, 'paper', 'a refused change saves no other field')
+})
+
+test('a preset for new Bots that broke since is skipped with a warning', async (t) => {
+  const presets = ROSTER.map(row => ({ ...row }))
+  const host = start({ presets })
+  t.after(host.stop)
+  await host.call('state')
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: 'research' })).ok, true)
+  presets[1].broken = 'missing mcp'
+  const writer = await host.call('create-bot', { name: 'Writer' })
+  assert.equal(writer.ok, true, JSON.stringify(writer))
+  assert.equal(writer.value.agentPreset, undefined)
+  assert.equal(host.headers.get(writer.value.id), 'standard')
+  assert.ok(host.warnings.some(line => line.includes('default agent preset for new Bots "research"') && line.includes('missing mcp')))
+  // The saved choice stays the user's: it applies again once the preset recovers.
+  assert.equal(host.state().prefs.defaultBotPreset, 'research')
+  delete presets[1].broken
+  const editor = (await host.call('create-bot', { name: 'Editor' })).value
+  assert.equal(editor.agentPreset, 'research')
+})
+
+test('a preset for new Bots that breaks while the create runs is skipped too', async (t) => {
+  const presets = ROSTER.map(row => ({ ...row }))
+  const host = start({ presets })
+  t.after(host.stop)
+  await host.call('state')
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: 'research' })).ok, true)
+  // The first catalog read of the create still finds it usable; it breaks right after.
+  const list = host.presetService.list
+  let reads = 0
+  host.presetService.list = async () => {
+    if (++reads === 2) presets[1].broken = 'missing mcp'
+    return list()
+  }
+  const writer = await host.call('create-bot', { name: 'Writer' })
+  assert.equal(writer.ok, true, JSON.stringify(writer))
+  assert.equal(writer.value.agentPreset, undefined)
+  assert.equal(host.headers.get(writer.value.id), 'standard')
+  assert.ok(host.warnings.some(line => line.includes('default agent preset for new Bots "research"') && line.includes('missing mcp')))
+})
+
+test('a corrupt saved defaultBotPreset is dropped on load', async (t) => {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.prefs = { defaultBotPreset: '   ' }
+  const host = start({ team })
+  t.after(host.stop)
+  const res = await host.call('state')
+  assert.equal(res.ok, true)
+  assert.equal(res.value.prefs.defaultBotPreset, undefined)
+  assert.equal(host.state().prefs.defaultBotPreset, undefined)
+})
