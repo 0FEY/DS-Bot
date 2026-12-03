@@ -15,9 +15,9 @@ import { currentPart } from './text.js'
 const NO_FILES = []
 
 // Files live only in this page: browser storage cannot hold them, and a reload ends the
-// shell's own images too.
+// shell's own images too. Live chats' unsent attachments (including long pasted text folded
+// into paste cards) are never silently evicted; `pruneDrafts` drops deleted chats.
 const keptFiles = new Map()
-const MAX_KEPT_FILE_DRAFTS = 32
 const storageCache = new WeakMap()
 let listeningStorage = false
 
@@ -153,7 +153,7 @@ export function chatOfSession(roster, sessionId) {
  */
 export function keepDraftFiles({ chatId, part, files }) {
   if (files.length === 0) keptFiles.delete(chatId)
-  else lruSet(keptFiles, chatId, { part, files: [...files] }, MAX_KEPT_FILE_DRAFTS)
+  else keptFiles.set(chatId, { part, files: [...files] })
 }
 
 /**
@@ -581,7 +581,7 @@ export function dropSentDraft({ chatId, sessionId }) {
  * @returns {{ text: string, files: readonly { kind: string, file: File }[], from: string | undefined }}
  */
 export function takeDraft({ chatId, part, text, attached }, storage = globalThis.localStorage) {
-  const kept = lruGet(keptFiles, chatId)
+  const kept = keptFiles.get(chatId)
   const files = attached === 0 && kept !== undefined ? kept.files : NO_FILES
   const entry = entryFor(storage, { sync: true }).texts[chatId]
   const carried = textEntry(entry) && entry.part !== part && text.trim() === '' ? entry.text : ''

@@ -170,15 +170,16 @@ test('admission verification distinguishes new Host admissions from pre-existing
 })
 
 
-test('in-memory attachment drafts are bounded least-recently-used memory, keeping the active chat', () => {
-  for (let i = 0; i < 32; i += 1) {
+test('in-memory attachment drafts are never silently dropped across many chats and clear on pruneDrafts', () => {
+  const foldedPaste = { kind: 'file', file: new File(['x'.repeat(20_000)], 'pasted-log.txt', { type: 'text/plain' }) }
+  keepDraft({ chatId: 'chat-0', part: 'part-0', text: '', files: [foldedPaste] }, storage)
+  for (let i = 1; i <= 40; i += 1) {
     keepDraft({ chatId: `chat-${i}`, part: `part-${i}`, text: '', files: [image(`${i}.png`)] }, storage)
   }
-  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['0.png'])
-  keepDraft({ chatId: 'chat-32', part: 'part-32', text: '', files: [image('32.png')] }, storage)
-  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['0.png'], 'the active chat survives eviction')
-  assert.deepEqual(takeDraft({ chatId: 'chat-1', part: 'part-1', text: '', attached: 0 }, storage).files, [], 'the least recently used attachment draft is evicted')
-  assert.deepEqual(takeDraft({ chatId: 'chat-32', part: 'part-32', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['32.png'])
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['pasted-log.txt'], 'folded pasted text in an earlier chat must survive beyond 32 other attachment drafts')
+  assert.deepEqual(takeDraft({ chatId: 'chat-40', part: 'part-40', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['40.png'])
+  pruneDrafts(['chat-0'], storage)
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files, [], 'deleting a chat still frees its attachment draft')
 })
 
 test('sent draft watches are bounded least-recently-used memory, keeping the active send', () => {

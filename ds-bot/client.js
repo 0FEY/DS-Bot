@@ -25167,7 +25167,6 @@ function runStatsOf(values) {
 // src/client/draft-keep.js
 var NO_FILES = [];
 var keptFiles = /* @__PURE__ */ new Map();
-var MAX_KEPT_FILE_DRAFTS = 32;
 var storageCache = /* @__PURE__ */ new WeakMap();
 var listeningStorage = false;
 var parseTexts = (raw) => {
@@ -25280,7 +25279,7 @@ function chatOfSession(roster, sessionId) {
 }
 function keepDraftFiles({ chatId, part, files }) {
   if (files.length === 0) keptFiles.delete(chatId);
-  else lruSet(keptFiles, chatId, { part, files: [...files] }, MAX_KEPT_FILE_DRAFTS);
+  else keptFiles.set(chatId, { part, files: [...files] });
 }
 function hasKeptDraftFiles() {
   for (const entry of keptFiles.values()) {
@@ -25578,7 +25577,7 @@ function dropSentDraft({ chatId, sessionId }) {
   sentTexts.delete(sentKey(chatId, sessionId));
 }
 function takeDraft({ chatId, part, text, attached }, storage = globalThis.localStorage) {
-  const kept = lruGet(keptFiles, chatId);
+  const kept = keptFiles.get(chatId);
   const files = attached === 0 && kept !== void 0 ? kept.files : NO_FILES;
   const entry = entryFor(storage, { sync: true }).texts[chatId];
   const carried = textEntry(entry) && entry.part !== part && text.trim() === "" ? entry.text : "";
