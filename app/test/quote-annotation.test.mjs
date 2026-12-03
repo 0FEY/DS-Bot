@@ -496,7 +496,56 @@ test('Composer persists staged quotes across remount/restart, keeps IDs unique, 
     secondMount.unmount()
   }
 
-  // 3. Inline queue preview (`parseQuotes: false`) must not emit block-level <blockquote>.
+  // 3. Storage quota error keeps staged quotes readable across Composer remount in the same renderer.
+  const origSetItem = window.localStorage.setItem
+  window.localStorage.setItem = () => { throw new Error('QuotaExceededError') }
+  try {
+    const quotaRef = { current: undefined }
+    const qMount1 = mountDom(React.createElement(Composer, {
+      sessionId: 'bot-persist',
+      placeholder: 'Message Kai',
+      disabled: false,
+      running: false,
+      insertQuoteRef: quotaRef,
+      onSend: async () => {},
+      useRoster,
+      useUi,
+      useWork,
+      useSessions,
+      useSessionQueues,
+      actions,
+    }))
+    await React.act(async () => {
+      quotaRef.current('Quota Quote', 'Stay in memory')
+    })
+    assert.equal(qMount1.host.querySelectorAll('.dsb-quote-row').length, 1)
+    qMount1.unmount()
+
+    const qMount2 = mountDom(React.createElement(Composer, {
+      sessionId: 'bot-persist',
+      placeholder: 'Message Kai',
+      disabled: false,
+      running: false,
+      onSend: async () => {},
+      useRoster,
+      useUi,
+      useWork,
+      useSessions,
+      useSessionQueues,
+      actions,
+    }))
+    try {
+      assert.equal(qMount2.host.querySelectorAll('.dsb-quote-row').length, 1, 'quota-rejected quote draft survives same-renderer remount')
+      assert.equal(qMount2.host.querySelector('.dsb-quote-note')?.textContent, 'Stay in memory')
+    } finally {
+      qMount2.unmount()
+    }
+  } finally {
+    window.localStorage.setItem = origSetItem
+    window.localStorage.clear()
+  }
+
+  // 4. Inline queue preview (`parseQuotes: false`) must not emit block-level <blockquote>.
   const inlineView = mountDom(React.createElement(UserMessageText, {
     text: '> Excerpt Follow up',
     interactive: false,

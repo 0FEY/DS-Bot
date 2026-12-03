@@ -8,7 +8,7 @@ import { build } from 'esbuild'
 import {
   captureAdmissionBaseline, chatOfSession, dropPartDraft, dropSentDraft,
   forgetKeptFiles, hasLivePartDraft, isSentAdmitted, keepDraft, keepSentDraft,
-  markSentAdmitted, maxUserSeqOf, peekSentDraft, pruneDrafts, takeDraft, takeSentDraft,
+  markSentAdmitted, maxUserSeqOf, peekSentDraft, pruneDrafts, readDraftQuotes, readDraftText, takeDraft, takeSentDraft,
 } from '../src/client/draft-keep.js'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
@@ -536,6 +536,41 @@ test('owned Classic Agent Sessions get stable draft keys and survive switches an
   assert.equal(afterPrune['classic-s1'], undefined)
   assert.equal(afterPrune['classic-s2'].text, 'draft two')
   assert.equal(afterPrune.bee.text, 'bot draft')
+})
+
+test('keepDraft preserves structured quotes when legacy callers omit quotes, clears on explicit [], and retains dirty quotes on storage quota error', () => {
+  keepDraft({
+    chatId: 'bee',
+    part: 'bee-2',
+    text: 'draft body',
+    files: [],
+    quotes: [{ quote: 'Excerpt A', note: 'Fix this' }],
+  }, storage)
+  assert.deepEqual(readDraftQuotes('bee', storage), [{ quote: 'Excerpt A', note: 'Fix this' }])
+
+  // Another tab (e.g., DSH Web plugin composer) edits text without passing `quotes`.
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'edited in plugin tab', files: [] }, storage)
+  assert.equal(readDraftText('bee', storage), 'edited in plugin tab')
+  assert.deepEqual(readDraftQuotes('bee', storage), [{ quote: 'Excerpt A', note: 'Fix this' }])
+
+  // Explicit `quotes: []` clears them.
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [], quotes: [] }, storage)
+  assert.deepEqual(readDraftQuotes('bee', storage), [])
+
+  // Storage quota failure returns false so callers can retain an in-memory fallback.
+  const failingStorage = {
+    getItem: key => storage.getItem(key),
+    setItem: () => { throw new Error('QuotaExceededError') },
+    removeItem: key => storage.removeItem(key),
+  }
+  const persisted = keepDraft({
+    chatId: 'bee',
+    part: 'bee-2',
+    text: '',
+    files: [],
+    quotes: [{ quote: 'Unsaved quota quote', note: '' }],
+  }, failingStorage)
+  assert.equal(persisted, false)
 })
 
 // Real DSH session + conversation fixtures matching SessionSnapshot and ChatSnapshot.

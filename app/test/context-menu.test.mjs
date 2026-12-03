@@ -152,13 +152,16 @@ test('destroyed webContents guards clicks, rejected openExternal does not throw,
       inputFieldType: 'password',
       misspelledWord: 'mypass',
       dictionarySuggestions: ['my pass'],
+      editFlags: { canCut: true, canCopy: true, canPaste: true },
     },
     { platform: 'darwin', lang: 'en', webContents: wc },
   )
   assert.equal(pwTpl.some(i => i.label?.includes('Look Up')), false)
   assert.equal(pwTpl.some(i => i.label === 'Speech'), false)
   assert.equal(pwTpl.some(i => i.label === 'Add to Dictionary'), false)
-  assert.ok(pwTpl.some(i => i.role === 'paste'))
+  assert.equal(pwTpl.find(i => i.role === 'cut')?.enabled, false)
+  assert.equal(pwTpl.find(i => i.role === 'copy')?.enabled, false)
+  assert.equal(pwTpl.find(i => i.role === 'paste')?.enabled, true)
 })
 
 test('attachContextMenu pops native Electron Menu only when template is non-empty and adds Inspect when unpackaged', () => {

@@ -26805,12 +26805,18 @@ var writeEntry = (storage, entry) => {
     }
   }
   const raw = JSON.stringify(entry.texts);
+  let wrote = false;
   try {
-    storage?.setItem(STORAGE.drafts, raw);
+    if (storage && typeof storage.setItem === "function") {
+      storage.setItem(STORAGE.drafts, raw);
+      wrote = true;
+    }
   } catch {
   }
   entry.raw = raw;
   entry.dirtyKeys.clear();
+  entry.lastWriteOk = wrote;
+  return wrote;
 };
 var textEntry = (value) => value !== null && typeof value === "object" && typeof value.part === "string" && typeof value.text === "string";
 var normalizeDraftQuotes = (quotes) => {
@@ -26899,8 +26905,8 @@ function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.l
   const entry = entryFor(storage);
   const texts2 = entry.texts;
   const before = texts2[chatId];
-  const nextQuotes = normalizeDraftQuotes(quotes);
   const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
+  const nextQuotes = quotes === void 0 ? prevQuotes : normalizeDraftQuotes(quotes);
   let changed = false;
   if (text === "" && nextQuotes.length === 0) {
     if (before !== void 0) {
@@ -26912,8 +26918,8 @@ function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.l
     changed = true;
   }
   if (!changed) {
-    if (deferMs <= 0 && entry.dirtyKeys.size > 0) writeEntry(storage, entry);
-    return;
+    if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry);
+    return entry.lastWriteOk !== false && Boolean(storage && typeof storage.setItem === "function");
   }
   entry.dirtyKeys.add(chatId);
   if (deferMs > 0 && typeof setTimeout === "function" && typeof clearTimeout === "function") {
@@ -26922,9 +26928,9 @@ function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.l
       entry.timer = 0;
       if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
     }, deferMs);
-    return;
+    return true;
   }
-  writeEntry(storage, entry);
+  return writeEntry(storage, entry);
 }
 function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
   if (keptFiles.get(chatId)?.part === part) keptFiles.delete(chatId);

@@ -100,7 +100,7 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .dsb-composer-wrap{position:relative;width:100%;max-width:min(992px,100%)}
 .dsb-composer{position:relative}
 .dsb-composer[data-multiline]{border-radius:18px!important}
-.dsb-quote-rail{order:0;flex:0 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:2px 4px 6px;box-sizing:border-box}
+.dsb-quote-rail{order:0;flex:0 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:2px 4px 6px;max-height:min(32vh,220px);overflow-y:auto;overscroll-behavior:contain;box-sizing:border-box}
 .dsb-quote-chip{display:inline-flex;align-items:center;gap:2px;max-width:min(340px,100%);min-width:0;padding:2px 3px 2px 2px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 10%,transparent);border:.5px solid color-mix(in srgb,var(--bt-accent) 20%,transparent);box-sizing:border-box;transition:background-color .12s ease,border-color .12s ease}
 body[data-ds-dark-theme] .dsb-quote-chip{background:color-mix(in srgb,var(--bt-accent) 18%,transparent);border-color:color-mix(in srgb,var(--bt-accent) 28%,transparent)}
 .dsb-quote-chip:hover{background:color-mix(in srgb,var(--bt-accent) 15%,transparent);border-color:color-mix(in srgb,var(--bt-accent) 30%,transparent)}

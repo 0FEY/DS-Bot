@@ -115,10 +115,11 @@ const draftRevisions = new Map()
 const MAX_DRAFT_REVISIONS = 256
 let draftRevisionSeq = 0
 const nextDraftRevision = () => ++draftRevisionSeq
+let lastDraftPersisted = true
 const writeDraft = (entry) => {
   const next = nextDraftRevision()
   lruSet(draftRevisions, entry.chatId, next, MAX_DRAFT_REVISIONS)
-  keepDraft(entry)
+  lastDraftPersisted = keepDraft(entry) !== false
   return next
 }
 
@@ -362,11 +363,12 @@ function hydrateDraftQuotes(rawList) {
 const hasLocalDraftStorage = () => typeof globalThis.localStorage === 'object' && globalThis.localStorage !== null
 
 function readSavedDraftQuotes(scopeId, chatKey) {
+  const cached = chatKey ? lruGet(draftQuotesByChat, chatKey) : undefined
+  if (Array.isArray(cached) && cached.length > 0) return hydrateDraftQuotes(cached)
   if (scopeId && hasLocalDraftStorage()) {
     return hydrateDraftQuotes(readDraftQuotes(scopeId))
   }
-  const cached = chatKey ? lruGet(draftQuotesByChat, chatKey) : undefined
-  return Array.isArray(cached) && cached.length > 0 ? hydrateDraftQuotes(cached) : []
+  return []
 }
 
 export function pruneDraftQuotes(gone) {
@@ -773,13 +775,12 @@ export const Composer = memo(function Composer({
   textRef.current = text
   const noteDraftEdit = useCallback(() => { draftEditSeqRef.current += 1 }, [])
   const inputActions = useInput(field, textRef, setText, setCaret, noteDraftEdit)
-  const syncSavedQuotes = useCallback((targetKey, list, scopeOverride = undefined) => {
-    const scopeId = scopeOverride !== undefined ? scopeOverride : draftScopeIdRef.current
-    if (scopeId && hasLocalDraftStorage()) {
-      if (targetKey) draftQuotesByChat.delete(targetKey)
+  const syncSavedQuotes = useCallback((targetKey, list, { forceMemory = false } = {}) => {
+    if (!targetKey) return
+    if (!forceMemory && draftScopeIdRef.current && hasLocalDraftStorage()) {
+      draftQuotesByChat.delete(targetKey)
       return
     }
-    if (!targetKey) return
     if (list.length > 0) {
       lruSet(draftQuotesByChat, targetKey, list.map(item => ({ quote: item.quote, note: item.note ?? '' })), MAX_DRAFT_QUOTES)
     } else {
@@ -787,7 +788,6 @@ export const Composer = memo(function Composer({
     }
   }, [])
   const persistCurrentQuotes = useCallback((nextQuotes) => {
-    syncSavedQuotes(chatKeyRef.current, nextQuotes)
     const scopeId = draftScopeIdRef.current
     if (scopeId && hydratedChatRef.current === scopeId) {
       writeDraft({
@@ -801,7 +801,10 @@ export const Composer = memo(function Composer({
           ...(item.pastedText ? { pastedText: item.pastedText } : {}),
         })),
       })
+      syncSavedQuotes(chatKeyRef.current, nextQuotes, { forceMemory: !lastDraftPersisted })
+      return
     }
+    syncSavedQuotes(chatKeyRef.current, nextQuotes, { forceMemory: true })
   }, [syncSavedQuotes])
   const removeQuote = useCallback((id) => {
     draftEditSeqRef.current += 1
@@ -1248,7 +1251,8 @@ export const Composer = memo(function Composer({
         ...(item.pastedText ? { pastedText: item.pastedText } : {}),
       })),
     })
-  }, [draftScopeId, sessionId, text, quotes, attachments])
+    syncSavedQuotes(chatKeyRef.current, quotes, { forceMemory: !lastDraftPersisted })
+  }, [draftScopeId, sessionId, text, quotes, attachments, syncSavedQuotes])
 
   // Open the chat-reference `@` picker when "+ → Reference a chat" is clicked,
   // or insert an `@file` mention when triggered from FileTree context menu / drag-and-drop.
@@ -1482,10 +1486,21 @@ export const Composer = memo(function Composer({
       }
     }
     draftEditSeqRef.current += 1
-    const nextText = entry.text ? mergeRescuedDraft(textRef.current ?? '', entry.text) : (textRef.current ?? '')
+    const hasStructuredQuotes = Array.isArray(entry.quotes) && entry.quotes.length > 0
+    const restoreBody = hasStructuredQuotes ? (entry.rawText ?? '') : (entry.text ?? '')
+    const nextText = restoreBody ? mergeRescuedDraft(textRef.current ?? '', restoreBody) : (textRef.current ?? '')
     textRef.current = nextText
     setText(nextText)
     setCaret(nextText.length)
+    if (hasStructuredQuotes) {
+      const restoredQuotes = hydrateDraftQuotes(entry.quotes)
+      if (restoredQuotes.length > 0) {
+        const nextQuotes = [...(quotesRef.current ?? []), ...restoredQuotes]
+        quotesRef.current = nextQuotes
+        persistCurrentQuotes(nextQuotes)
+        setQuotes(nextQuotes)
+      }
+    }
     if (incomingItems.length > 0) {
       const rekeyed = incomingItems.map((item) => {
         if (item?.previewUrl) {
@@ -1523,7 +1538,7 @@ export const Composer = memo(function Composer({
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
     else focusEnd()
-  }, [startAttachmentUpload])
+  }, [startAttachmentUpload, persistCurrentQuotes])
 
   const runClassicCommand = useCallback(async (line, items = []) => {
     if (!isAgentChat || disabled || typeof actions?.runSessionCommand !== 'function') return false
@@ -1948,7 +1963,7 @@ export const Composer = memo(function Composer({
     setCaret(0)
     setQuotes([])
     setAttachments([])
-    syncSavedQuotes(originChatKey, [], originDraftId)
+    syncSavedQuotes(originChatKey, [])
     const clearedRev = originDraftId ? writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] }) : null
     trackInFlightUrls(items, true)
     try {
@@ -1988,7 +2003,6 @@ export const Composer = memo(function Composer({
       ))
       if (!mountedRef.current || !isSameChat) {
         if (originDraftId && lruGet(draftRevisions, originDraftId) === clearedRev && !(lruGet(draftQuotesByChat, originChatKey)?.length > 0)) {
-          if (stagedQuotes.length > 0) syncSavedQuotes(originChatKey, stagedQuotes, originDraftId)
           writeDraft({
             chatId: originDraftId,
             part: originSessionId,
@@ -2000,6 +2014,7 @@ export const Composer = memo(function Composer({
               ...(item.pastedText ? { pastedText: item.pastedText } : {}),
             })),
           })
+          if (stagedQuotes.length > 0) syncSavedQuotes(originChatKey, stagedQuotes, { forceMemory: !lastDraftPersisted })
           // `writeDraft` keeps the raw File objects; returning to this chat creates fresh URLs.
           for (const item of items) {
             if (item.previewUrl) {
@@ -2013,6 +2028,8 @@ export const Composer = memo(function Composer({
           pushFailedSend(originChatKey, {
             id: `fail-${++failedSendSeq}`,
             text: value,
+            rawText: rawValue,
+            quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
             items: failedItems,
             error: errMsg,
             time: Date.now(),
@@ -2027,6 +2044,8 @@ export const Composer = memo(function Composer({
         pushFailedSend(chatKeyRef.current, {
           id: `fail-${++failedSendSeq}`,
           text: value,
+          rawText: rawValue,
+          quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
           items: failedItems,
           error: errMsg,
           time: Date.now(),

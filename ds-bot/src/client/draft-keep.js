@@ -90,9 +90,17 @@ const writeEntry = (storage, entry) => {
     } catch { /* storage unavailable */ }
   }
   const raw = JSON.stringify(entry.texts)
-  try { storage?.setItem(STORAGE.drafts, raw) } catch { /* storage unavailable */ }
+  let wrote = false
+  try {
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(STORAGE.drafts, raw)
+      wrote = true
+    }
+  } catch { /* storage unavailable or quota exceeded */ }
   entry.raw = raw
   entry.dirtyKeys.clear()
+  entry.lastWriteOk = wrote
+  return wrote
 }
 
 const textEntry = value => value !== null && typeof value === 'object' && typeof value.part === 'string' && typeof value.text === 'string'
@@ -239,8 +247,10 @@ export function keepDraft({ chatId, part, text, files, quotes }, storage = globa
   const entry = entryFor(storage)
   const texts = entry.texts
   const before = texts[chatId]
-  const nextQuotes = normalizeDraftQuotes(quotes)
   const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : []
+  // Callers that do not manage structured quote chips (e.g. plugin composer in another tab)
+  // omit `quotes`; preserve any existing quotes rather than silently clearing them.
+  const nextQuotes = quotes === undefined ? prevQuotes : normalizeDraftQuotes(quotes)
   let changed = false
   if (text === '' && nextQuotes.length === 0) {
     if (before !== undefined) {
@@ -252,8 +262,8 @@ export function keepDraft({ chatId, part, text, files, quotes }, storage = globa
     changed = true
   }
   if (!changed) {
-    if (deferMs <= 0 && entry.dirtyKeys.size > 0) writeEntry(storage, entry)
-    return
+    if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry)
+    return entry.lastWriteOk !== false && Boolean(storage && typeof storage.setItem === 'function')
   }
   entry.dirtyKeys.add(chatId)
   if (deferMs > 0 && typeof setTimeout === 'function' && typeof clearTimeout === 'function') {
@@ -262,9 +272,9 @@ export function keepDraft({ chatId, part, text, files, quotes }, storage = globa
       entry.timer = 0
       if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
     }, deferMs)
-    return
+    return true
   }
-  writeEntry(storage, entry)
+  return writeEntry(storage, entry)
 }
 
 /**

@@ -97,15 +97,16 @@ function isMacPlatform() {
 async function copySelectedText(text) {
   if (!text) return false
   try {
-    await writeClipboard(text)
-    return true
-  } catch {
+    const ok = await writeClipboard(text)
+    if (ok !== false) return true
+  } catch { /* fall through to navigator.clipboard */ }
+  try {
     if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
       await navigator.clipboard.writeText(text)
       return true
     }
-    return false
-  }
+  } catch { /* ignore */ }
+  return false
 }
 
 export const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, containerRef, insertQuoteRef, canQuote = true, actions, useRoster }) {

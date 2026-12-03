@@ -1,8 +1,8 @@
 // Native OS context menu for the desktop app's main window (`webContents` `context-menu`).
 // Only runs when the page did not call `event.preventDefault()` on the DOM `contextmenu`
 // event, so custom UI menus (sidebar Bot menu, file tree menu) remain untouched while
-// selected text, inputs, links, and images get the full native system menu (including
-// macOS Look Up, Speech, Services, spellcheck, Copy/Cut/Paste, link and image actions).
+// selected text, inputs, links, and images get the native system menu (including
+// macOS Look Up, Speech, spellcheck, Copy/Cut/Paste, link and image actions).
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
 const SAFE_IMAGE_URL_RE = /^(?:https?:\/\/|blob:|data:image\/)/iu
@@ -219,8 +219,8 @@ export function buildContextMenuTemplate(params, {
       { role: 'redo', enabled: editFlags.canRedo !== false },
     ])
     const editGroup = [
-      { role: 'cut', enabled: editFlags.canCut !== false },
-      { role: 'copy', enabled: editFlags.canCopy !== false },
+      { role: 'cut', enabled: !isPassword && editFlags.canCut !== false },
+      { role: 'copy', enabled: !isPassword && editFlags.canCopy !== false },
       { role: 'paste', enabled: editFlags.canPaste !== false },
     ]
     if (isMac) {
