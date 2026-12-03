@@ -133,3 +133,13 @@ test('the install registers contributions and decoration with the command surfac
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(notices, ['Wait for the current turn to finish before starting a new part'])
 })
+
+test('both READMEs document every DS Bot action in the `/` menu', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { contributions, decorations } = commandEntries({ roster: rosterOf(), actions })
+  const names = [...contributions, ...decorations].map(item => `\`/${item.name}\``)
+  for (const file of ['../../README.md', '../../README.zh.md']) {
+    const text = await readFile(new URL(file, import.meta.url), 'utf8')
+    for (const name of names) assert.ok(text.includes(name), `${file.slice(6)} must document ${name}`)
+  }
+})
