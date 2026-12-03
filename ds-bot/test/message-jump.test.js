@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { findMessageRow, messageAnchor, messageJumpTarget } from '../src/client/message-jump.js'
+import { cancelJumpToMountedMessage, findMessageRow, jumpToMountedMessage, messageAnchor, messageJumpTarget } from '../src/client/message-jump.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 
 test('a palette response hit prefers the reply when its prompt has the same text', () => {
@@ -99,4 +99,58 @@ test('stackReplies collects all roomSeqs across stacked posts from the same Bot'
   assert.equal(stacked.length, 2)
   assert.deepEqual(stacked[0].roomSeqs, [11, 12])
   assert.deepEqual(stacked[1].roomSeqs, [13])
+})
+
+
+test('jumpToMountedMessage cancels a prior jump and its cancel stops later DOM queries', (t) => {
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let nextId = 0
+  globalThis.setTimeout = (fn, ms) => {
+    const id = ++nextId
+    timers.set(id, { fn, ms })
+    return id
+  }
+  globalThis.clearTimeout = (id) => { timers.delete(id) }
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+  })
+  const fire = (id) => {
+    const timer = timers.get(id)
+    timers.delete(id)
+    timer.fn()
+  }
+
+  let queries = 0
+  const root = { querySelectorAll: () => { queries += 1; return [] } }
+  const target = messageJumpTarget('session', { turn: 6, snippet: 'hello' })
+  const first = jumpToMountedMessage(root, target, () => 'session', () => true)
+  assert.equal(timers.size, 1)
+  const second = jumpToMountedMessage(root, target, () => 'session', () => true)
+  assert.equal(timers.size, 1, 'the newer jump cancels the older one before either polls')
+
+  const [id] = timers.keys()
+  fire(id)
+  assert.equal(queries, 1)
+  assert.equal(timers.size, 1, 'a missing row schedules the next poll')
+  second()
+  assert.equal(timers.size, 0, 'the returned cancel clears the next poll')
+  assert.equal(queries, 1, 'no detached DOM query runs after cancellation')
+
+  jumpToMountedMessage(root, target, () => 'session', () => true)
+  assert.equal(timers.size, 1)
+  cancelJumpToMountedMessage(root)
+  assert.equal(timers.size, 0, 'the root-level cancel path clears the in-flight jump')
+
+  let cancelDuringQuery
+  const cancellingRoot = { querySelectorAll: () => { cancelDuringQuery?.(); return [] } }
+  cancelDuringQuery = jumpToMountedMessage(cancellingRoot, target, () => 'session', () => true)
+  assert.equal(timers.size, 1)
+  const [cancelId] = timers.keys()
+  fire(cancelId)
+  assert.equal(timers.size, 0, 'a cancel during the DOM query does not schedule another poll')
+  first()
+  second()
 })

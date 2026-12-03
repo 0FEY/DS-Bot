@@ -22,6 +22,19 @@ function auditLines(home) {
   }
 }
 
+function pauseNextTokenReload(auth) {
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const reload = auth.reloadTokensAsync
+  auth.reloadTokensAsync = async () => {
+    auth.reloadTokensAsync = reload
+    started.resolve()
+    await resume.promise
+    return reload()
+  }
+  return { started: started.promise, resume: resume.resolve }
+}
+
 test('audit records are serialized in order across concurrent flushes', async t => {
   const { home, auth } = authHarness(t)
   const total = 40
@@ -163,7 +176,13 @@ test('upload mime sniffing and byte integrity survive the async write path', asy
 test('resolving an attachment whose staged file vanished reports invalid-attachment', async t => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-resolve-'))
   const rt = { home, ctx: {}, state: {}, botOf: id => ({ id, name: id }) }
-  const runs = { startBotRun: async () => ({ run: { runId: 'r' }, replayed: false }) }
+  const runs = {
+    async startBotRun({ attachments }) {
+      assert.equal(attachments.length, 1)
+      await attachments[0].load()
+      assert.fail('The missing file should be rejected on load')
+    },
+  }
   const routes = createApiRoutes(rt, { auth: {}, runs, sseClients: new Set() })
   t.after(() => { routes.dispose(); rmSync(home, { recursive: true, force: true }) })
   const req = Readable.from([Buffer.from('vanishing')])
@@ -380,17 +399,9 @@ test('revoking token or restricting target during async resolveAttachments block
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const bots = { b1: { id: 'b1', name: 'Chief', private: false } }
   const rooms = { r1: { id: 'r1', name: 'Ops', members: ['b1'] } }
-  let saveGate = null
   const rt = {
     home,
-    ctx: {
-      get: (name) => name === 'attachments' ? {
-        saveFile: async ({ name: fileName }) => {
-          if (saveGate) await saveGate
-          return { id: 'saved', name: fileName }
-        },
-      } : undefined,
-    },
+    ctx: {},
     state: { bots, rooms },
     botOf: id => bots[id],
     roomOf: id => rooms[id],
@@ -420,16 +431,15 @@ test('revoking token or restricting target during async resolveAttachments block
     return JSON.parse(body).uploadId
   }
 
-  // Case 1: Token revoked while resolveAttachments is awaiting disk/attachment store.
+  // Case 1: Token revoked while resolveAttachments is awaiting the token reload after reading upload bytes.
   const tok1 = auth.createToken({ name: 'RevokeMidResolve', scopes: ['read', 'message'], targetScope: 'all_public' })
   const p1 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok1.token}` }, socket: { remoteAddress: 'local' } })).token
   const upload1 = await stageUpload(p1)
-  const gate1 = Promise.withResolvers()
-  saveGate = gate1.promise
+  const gate1 = pauseNextTokenReload(auth)
   const send1 = routes.service.sendToBot(p1, 'b1', { text: 'hello', attachments: [{ uploadId: upload1 }] })
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await gate1.started
   auth.revokeToken(tok1.meta.keyId)
-  gate1.resolve()
+  gate1.resume()
   await assert.rejects(() => send1, error => error.status === 401 && error.code === 'api/unauthorized')
   assert.equal(botDispatches, 0, 'revoked token must not start bot run after attachment resolution')
 
@@ -437,12 +447,11 @@ test('revoking token or restricting target during async resolveAttachments block
   const tok2 = auth.createToken({ name: 'RestrictGroup', scopes: ['read', 'message'], targetScope: 'selected', roomIds: ['r1'] })
   const p2 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok2.token}` }, socket: { remoteAddress: 'local' } })).token
   const upload2 = await stageUpload(p2)
-  const gate2 = Promise.withResolvers()
-  saveGate = gate2.promise
+  const gate2 = pauseNextTokenReload(auth)
   const send2 = routes.service.sendToGroup(p2, 'r1', { text: 'hello group', attachments: [{ uploadId: upload2 }] })
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await gate2.started
   auth.updateToken(tok2.meta.keyId, { roomIds: [] })
-  gate2.resolve()
+  gate2.resume()
   await assert.rejects(() => send2, error => error.status === 403 && error.code === 'api/token-changed')
   assert.equal(groupDispatches, 0, 'restricted token must not start group run after attachment resolution')
 
@@ -450,12 +459,11 @@ test('revoking token or restricting target during async resolveAttachments block
   const tok3 = auth.createToken({ name: 'FlipPrivate', scopes: ['read', 'message'], targetScope: 'all_public' })
   const p3 = (await auth.authenticate({ headers: { host: 'localhost', authorization: `Bearer ${tok3.token}` }, socket: { remoteAddress: 'local' } })).token
   const upload3 = await stageUpload(p3)
-  const gate3 = Promise.withResolvers()
-  saveGate = gate3.promise
+  const gate3 = pauseNextTokenReload(auth)
   const send3 = routes.service.sendToBot(p3, 'b1', { text: 'hello private', attachments: [{ uploadId: upload3 }] })
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await gate3.started
   bots.b1.private = true
-  gate3.resolve()
+  gate3.resume()
   await assert.rejects(() => send3, error => error.status === 404 && error.code === 'bot/not-found')
   assert.equal(botDispatches, 0, 'newly-private bot must not start run after attachment resolution')
 })
@@ -464,18 +472,10 @@ test('cross-process api-tokens.json revocation/scope shrink is enforced during r
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-xproc-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const bots = { b1: { id: 'b1', name: 'Chief', private: false } }
-  let saveGate = null
   let downloadGate = null
   const rt = {
     home,
-    ctx: {
-      get: (name) => name === 'attachments' ? {
-        saveFile: async ({ name: fileName }) => {
-          if (saveGate) await saveGate
-          return { id: 'saved', name: fileName }
-        },
-      } : undefined,
-    },
+    ctx: {},
     state: { bots, rooms: {} },
     botOf: id => bots[id],
     roomOf: () => undefined,
@@ -511,12 +511,11 @@ test('cross-process api-tokens.json revocation/scope shrink is enforced during r
   await routes.handleV1(stageReq, stageRes, new URL('http://localhost/v1/uploads'), p1, {})
   const { uploadId } = JSON.parse(stageBody)
 
-  const gate1 = Promise.withResolvers()
-  saveGate = gate1.promise
+  const gate1 = pauseNextTokenReload(auth)
   const sendP = routes.service.sendToBot(p1, 'b1', { text: 'hi', attachments: [{ uploadId }] })
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await gate1.started
   editTokensOnDisk(list => { list.find(e => e.keyId === tok1.meta.keyId).revoked = true })
-  gate1.resolve()
+  gate1.resume()
   await assert.rejects(() => sendP, error => error.status === 401 && error.code === 'api/unauthorized')
   assert.equal(dispatches, 0, 'cross-process revoke blocks dispatch after resolveAttachments')
 

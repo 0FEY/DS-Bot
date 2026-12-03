@@ -12,6 +12,7 @@ import { engineOf, isLocalAgentRoute } from './local-agents/engines.js'
 
 const PREFIX_WARN_RATIO = 0.4
 const DEFAULT_CACHE_MS = 0
+const CATALOG_CACHE_TTL_MS = 5 * 60_000
 const MIN_LEARNED_WINDOW = 1_024
 const DSH_SYNTHETIC_PI_AI_WINDOW = 1_000_000
 
@@ -266,6 +267,28 @@ export function install(rt) {
     return false
   }
 
+  const stripProviderPrefix = (provider, id) => {
+    if (typeof provider !== 'string' || provider === '' || typeof id !== 'string') return id
+    const prefix = `${provider}/`
+    return id.toLowerCase().startsWith(prefix.toLowerCase()) ? id.slice(prefix.length) : id
+  }
+
+  const hasCatalogModel = (byModel, provider, model) => {
+    if (typeof model !== 'string' || model === '') return false
+    if (byModel.has(model)) return true
+    const stripped = stripProviderPrefix(provider, model)
+    if (stripped !== model && byModel.has(stripped)) return true
+    const targetLower = model.toLowerCase()
+    const strippedLower = stripped.toLowerCase()
+    for (const id of byModel.keys()) {
+      const idLower = id.toLowerCase()
+      if (idLower === targetLower || idLower === strippedLower) return true
+      const idStrippedLower = stripProviderPrefix(provider, id).toLowerCase()
+      if (idStrippedLower === targetLower || idStrippedLower === strippedLower) return true
+    }
+    return false
+  }
+
   // DSH's `dsh-llm-pi-ai` fills `defaultContextWindow: 1_000_000` into every
   // profile and returns `{ context: { contextWindow: 1_000_000 } }` for custom
   // models that declare no capacity of their own. Detect that synthetic 1M so
@@ -295,9 +318,14 @@ export function install(rt) {
       || (cfgEntry === undefined && typeof (userProfile ?? baseProfile)?.api === 'string')
     if (isCustomRoute) return true
     if (cfgEntry?.declared === false && typeof ctx?.llm?.discoverModels === 'function') {
-      let byModel = catalogWindowCache.get(provider)
-      if (byModel === undefined) {
-        byModel = new Map()
+      const now = Date.now()
+      let cached = catalogWindowCache.get(provider)
+      if (cached !== undefined && now - cached.at >= CATALOG_CACHE_TTL_MS) {
+        catalogWindowCache.delete(provider)
+        cached = undefined
+      }
+      if (cached === undefined) {
+        const byModel = new Map()
         try {
           const catalogModels = await ctx.llm.discoverModels('llm-pi-ai', { provider })
           if (Array.isArray(catalogModels)) {
@@ -310,9 +338,11 @@ export function install(rt) {
         } catch {
           return false
         }
-        catalogWindowCache.set(provider, byModel)
+        if (byModel.size === 0) return false
+        cached = { byModel, at: Date.now() }
+        catalogWindowCache.set(provider, cached)
       }
-      return !byModel.has(model)
+      return !hasCatalogModel(cached.byModel, provider, model)
     }
     return false
   }

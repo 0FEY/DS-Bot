@@ -19,7 +19,8 @@ import { HandoffCall } from './handoff-card.js'
 import { AppAccessCall, ComputerCallRow, ComputerHandoffCall } from './computer.js'
 import { localeKey, mdLabels, t } from './i18n.js'
 import { call } from './api.js'
-import { failureLabel } from './diagnostics.js'
+import { extractProviderReason, failureLabelWithStatus, isAuthLikeFailure, shouldShowProviderReason } from './diagnostics.js'
+import { failureFacts } from './turn-error.js'
 import { turnReasoning, turnActivity, thinkingStep, opensReply, stepLiveActivity } from './turn-reasoning.js'
 import { compressedRelayPreview, parseReplies, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { metaToolTextName } from '../shared/meta-tools.js'
@@ -33,6 +34,7 @@ import { EarlierUserAttachments, PresentedFiles, ViaTag } from './user-message.j
 import { botReactionIdentity, firstPendingLegacyKey, postReactionIdentity, readReactionsFor } from './reaction-key.js'
 import { layoutOf, thinkingShown } from './themes.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { messagePopupRoot } from './popup-ownership.js'
 import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
 import { safeRenderCard, wrapCellBoundary } from './error-boundary.js'
 
@@ -271,7 +273,7 @@ function useDismiss(open, close, refs) {
     window.addEventListener('touchstart', onDown)
     return () => { window.removeEventListener('mousedown', onDown); window.removeEventListener('touchstart', onDown) }
   }, [open])
-  useEscape(close, open, { priority: ESCAPE_PRIORITY.MENU })
+  useEscape(() => close(true), open, { priority: ESCAPE_PRIORITY.MENU })
 }
 
 // The hover toolbar beside a reply bubble: Add reaction, Reply, More. `open` is
@@ -283,10 +285,30 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [copied, setCopied] = useState(false)
   const tools = useRef(null)
   const pop = useRef(null)
+  const popupRoot = panel === null ? null : messagePopupRoot(panel.node)
+  const scoped = panel !== null && popupRoot !== panel.node.ownerDocument.body
   const tick = useViewport(panel !== null)
-  const close = () => setPanel(null)
+  const close = (restoreFocus = false) => {
+    if (restoreFocus && scoped) panel.node.focus({ preventScroll: true })
+    setPanel(null)
+  }
   useDismiss(panel !== null, close, [tools, pop])
-  const open = (kind, event) => { if (panel?.kind === kind) { close(); return } setPanel({ kind, node: event.currentTarget }) }
+  const open = (kind, event) => { if (panel?.kind === kind) { close(true); return } setPanel({ kind, node: event.currentTarget }) }
+  useLayoutEffect(() => {
+    if (scoped) pop.current?.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
+  }, [scoped, panel])
+  const onMenuKeyDown = scoped ? (event) => {
+    // DSH's parent modal leaves Tab handling to the active menu.
+    if (!['Tab', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Tab') { close(true); return }
+    const items = [...event.currentTarget.querySelectorAll('[role="menuitem"]')]
+    const index = items.indexOf(event.target)
+    const delta = event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? -1 : 1
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + delta + items.length) % items.length
+    items[next]?.focus()
+  } : undefined
   const place = useMemo(() => {
     if (!panel) return null
     const rect = panel.node.getBoundingClientRect()
@@ -312,15 +334,15 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
-  const item = (label, Icon, run) => h('button', { key: label, type: 'button', role: 'menuitem', onClick: () => { close(); run() } }, h(Icon), label)
+  const item = (label, Icon, run) => h('button', { key: label, type: 'button', role: 'menuitem', onClick: () => { close(true); run() } }, h(Icon), label)
   return h('div', { ref: tools, className: 'bt-tools', 'data-open': panel !== null || tapped || undefined },
     react ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Add reaction'), title: t('Add reaction'), 'aria-expanded': panel?.kind === 'react', onClick: event => open('react', event) }, h(SmileIcon)) : null,
     sessionId ? h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('Reply'), title: t('Reply'), onClick: () => actions.quote(sessionId, text) }, h(ReplyIcon)) : null,
     h('button', { type: 'button', className: 'bt-tool', 'aria-label': t('More message actions'), title: t('More'), 'aria-haspopup': 'menu', 'aria-expanded': panel?.kind === 'more', onClick: event => open('more', event) }, copied ? h(CheckIcon) : h(DotsIcon)),
-    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place },
-      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(); react(emoji) } }, emoji))), document.body) : null,
-    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place },
-      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), document.body) : null)
+    panel?.kind === 'react' ? createPortal(h('div', { ref: pop, className: 'bt-react-strip', role: 'menu', 'aria-label': t('Reactions'), style: place, onKeyDown: onMenuKeyDown },
+      REACTIONS.map(emoji => h('button', { key: emoji, type: 'button', role: 'menuitem', 'aria-label': emoji, onClick: () => { close(true); react(emoji) } }, emoji))), popupRoot) : null,
+    panel?.kind === 'more' ? createPortal(h('div', { ref: pop, className: 'bt-menu', role: 'menu', 'aria-label': t('Message actions'), style: place, onKeyDown: onMenuKeyDown },
+      item(t('Copy'), CopyIcon, copy), item(t('Download'), DownloadIcon, download)), popupRoot) : null)
 }
 
 // A Turn's settled thinking time, keyed per turn and refreshed as settled steps grow.
@@ -1800,13 +1822,96 @@ function RoomPauseEvent({ reply, bot, room, canResume, actions }) {
       : null)
 }
 
+function groupFailureHint(code) {
+  switch (code) {
+    case 'MISSING_CREDENTIAL':
+    case 'INVALID_CREDENTIAL':
+    case 'AUTH': return t('Check its model API key in Settings.')
+    case 'ACCOUNT_SIGN_IN_REQUIRED':
+    case 'ACCOUNT_SIGNED_OUT':
+    case 'ACCOUNT_TOKEN_INVALID': return t('Sign in to the DeepSeek account again.')
+    case 'QUOTA':
+    case 'ACCOUNT_QUOTA':
+    case 'LOCAL_AGENT_QUOTA': return t('Top up the account or switch its model.')
+    case 'CONTEXT_WINDOW_EXCEEDED': return t('Switch to a larger-context model or start a new part.')
+    case 'REQUEST_TOO_LARGE': return t('Send less content or switch its model.')
+    case 'TOOL_HISTORY_INVALID':
+    case 'INVALID_REPLAY_STATE': return t('Start a new part for this Bot to continue.')
+    case 'INPUT_CONTENT_BLOCKED':
+    case 'CONTENT_POLICY':
+    case 'CONTENT_REFUSED': return t('Edit the input or start a clean part.')
+    case 'UNKNOWN_MODEL':
+    case 'MODEL_UNSUPPORTED':
+    case 'NO_ADAPTER':
+    case 'UNSUPPORTED_CONTENT':
+    case 'UNSUPPORTED_OPTION':
+    case 'UNSUPPORTED_REASONING_EFFORT':
+    case 'INVALID_CONFIG':
+    case 'LOCAL_AGENT_MODEL': return t('Switch its model in Bot settings.')
+    case 'RATE_LIMIT':
+    case 'LOCAL_AGENT_BUSY': return t('Wait a moment, then ask it to go on.')
+    case 'TIMEOUT':
+    case 'TRANSPORT':
+    case 'SERVER':
+    case 'STREAM_CLOSED':
+    case 'EMPTY_RESPONSE':
+    case 'MALFORMED_RESPONSE':
+    case 'INTERRUPTED': return t('Ask it to go on, or switch its model.')
+    case 'LOCAL_AGENT_MISSING':
+    case 'LOCAL_AGENT_SIGNIN':
+    case 'LOCAL_AGENT_MODE': return t('Check its local agent settings or switch its model.')
+    case 'CLIENT_UPGRADE_REQUIRED': return t('Update DS Bot to use this model service.')
+    default: return t('Switch its model or ask it to go on.')
+  }
+}
+
+function GroupFailureEvent({ reply, bot }) {
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const reason = failureLabelWithStatus(reply.code, reply.status, reply.text)
+  const hint = groupFailureHint(reply.code)
+  const extracted = shouldShowProviderReason(reply.code, reply.status) ? extractProviderReason(reply.text, reply.code, reply.status) : ''
+  const detail = extracted !== '' && extracted !== reason ? extracted : ''
+  const facts = failureFacts({
+    code: reply.code,
+    status: reply.status,
+    requestId: reply.requestId,
+    message: reply.text,
+  })
+  const title = [reply.code, reply.status, isAuthLikeFailure(reply.code, reply.status) ? '' : reply.text].filter(Boolean).join(' · ') || undefined
+  const copy = () => {
+    const text = facts.map(([name, , value]) => `${name}: ${value}`).join('\n')
+    const write = navigator.clipboard?.writeText
+      ? () => navigator.clipboard.writeText(text)
+      : () => Promise.resolve(writeClipboard(text))
+    void Promise.resolve(write()).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) }).catch(() => {})
+  }
+  return h('div', { className: 'bt-event bt-event-error bt-fail-row', role: 'status', title },
+    h('div', { className: 'bt-fail-row-head' },
+      h('span', { className: 'bt-fail-row-dot', 'aria-hidden': true }),
+      h('span', { className: 'bt-fail-row-text' }, t('{name} stopped: {reason}. {hint}', { name: bot.name, reason, hint })),
+      facts.length > 0
+        ? h('button', {
+            type: 'button',
+            className: 'bt-fail-row-toggle',
+            'aria-expanded': open,
+            onClick: () => setOpen(value => !value),
+          }, open ? t('Hide details') : t('Details'))
+        : null),
+    detail && !open ? h('div', { className: 'bt-fail-row-reason', 'data-provider-reason': '' }, detail) : null,
+    open && facts.length > 0
+      ? h('div', { className: 'bt-fail-row-details' },
+          h('dl', null, facts.map(([name, label, value]) => [h('dt', { key: `${name}:t` }, label), h('dd', { key: `${name}:d` }, value)])),
+          h('button', { type: 'button', className: 'bt-fail-copy', onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon), copied ? t('Copied') : t('Copy')))
+      : null)
+}
+
 // One non-message row of a group round: the same event line the live view draws
 // for a reply that is not a member's message or the user's own line. `bot` is the
 // resolved member the reply names.
 function RelayEvent({ reply, bot, room, sessionId, actions, latestPaused = false }) {
   if (reply.kind === 'failed') {
-    return h('div', { className: 'bt-event bt-event-error', role: 'status', title: [reply.code, reply.status, reply.text].filter(Boolean).join(' · ') },
-      t('{name} stopped: {reason}. Switch its model or ask it to go on.', { name: bot.name, reason: failureLabel(reply.code, reply.text) }))
+    return h(GroupFailureEvent, { reply, bot })
   }
   if (reply.kind === 'helper-failed') {
     return h('div', { className: 'bt-event bt-event-error', role: 'status', title: reply.text || undefined },
@@ -1821,7 +1926,7 @@ function RelayEvent({ reply, bot, room, sessionId, actions, latestPaused = false
   }
   if (reply.kind === 'admin-passed') {
     return h('div', { className: 'bt-event' },
-      t('{name} did not answer or call anyone; call a member with @Name', { name: bot.name }))
+      t('{name} did not answer or delegate to anyone. The user can address a member with @Name.', { name: bot.name }))
   }
   // Bots that went back and forth without progress. LEGACY: rounds from when groups
   // paused at a relay limit.

@@ -1,9 +1,9 @@
-import { scaleCss } from './css-scale.js'
 import { INKS } from './inks.js'
 import { DEFAULT_MASK } from './characters.js'
 import { MENTION_ORIGIN } from './text.js'
 import { SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, SPRING_STRETCH, SPRING_POP, spring } from './motion.js'
 import { DSH_NARROW } from './frame-layout.js'
+export { installStyles, installLastStyles, installCompiledStyles } from './style-install.js'
 
 // The pill stretches for "Memory updated" on SPRING_STRETCH, and its icon pops on
 // SPRING_POP; it closes on SPRING_SHAPE.
@@ -166,16 +166,24 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-le
 /* The width settings: the share of the column a bubble may take, and the flat text. */
 body{--bt-msg-w:.8;--bt-flat-w:1}
 .bt-astack{display:flex;flex-direction:column;align-items:flex-start;gap:4px;margin:0}
-.bt-bubble{max-width:min(calc(var(--bt-msg-w) * 100%),calc(100% - 82px));background:var(--bt-bubble);color:var(--bt-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
+.bt-bubble{max-width:min(calc(var(--bt-msg-w) * 100%),calc(100% - 82px));background:var(--bt-bubble);color:var(--bt-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:var(--bt-line-height,calc(var(--bt-content-fs,14px) + 10px));box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
 .bt-msg[data-join-top]>.bt-msg-line>.bt-bubble{border-start-start-radius:4px}
 .bt-msg[data-join-bottom]>.bt-msg-line>.bt-bubble{border-end-start-radius:4px}
 .bt-bubble .bt-md>*+*{margin-top:10px}
-.bt-bubble .bt-md{color:inherit!important;font-size:inherit!important;line-height:inherit!important}
+.bt-bubble .bt-md>*+:is(h1,h2){margin-top:16px}
+.bt-bubble .bt-md>*+h3{margin-top:14px}
+.bt-bubble .bt-md>:is(h1,h2,h3)+*{margin-top:8px}
+.bt-bubble .bt-md{color:color-mix(in srgb,var(--bt-ink) 88%,transparent)!important;font-size:inherit!important;line-height:inherit!important}
+body[data-ds-dark-theme] .bt-bubble .bt-md{color:color-mix(in srgb,var(--bt-ink) 86%,transparent)!important}
+.bt-bubble .bt-md strong{font-weight:650;color:var(--bt-ink)}
 .bt-bubble p{margin:0}
 .bt-bubble p + p{margin-top:6px}
 .bt-bubble ul,.bt-bubble ol{margin:4px 0;padding-left:20px}
+.bt-bubble .bt-md ul.contains-task-list{padding-left:2px}
 .bt-bubble .bt-md li+li{margin-top:6px}
-.bt-bubble .bt-md li::marker{color:var(--bt-ink-2)}
+.bt-bubble .bt-md li>:is(ul,ol){margin-top:4px}
+.bt-bubble .bt-md li>p+p{margin-top:6px}
+.bt-bubble .bt-md li::marker{color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 /* line-height:1 keeps the monospace line box from making an inline code line taller. */
 .bt-bubble .bt-md :not(pre)>code{line-height:1;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .bt-bubble :is(img,video),.bt-ububble :is(img,video){max-width:100%;height:auto}
@@ -257,18 +265,20 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-fold:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-q.bt-q-settled[data-open]>.bt-q-fold{border-radius:16px 16px 0 0}
 .bt-q.bt-q-settled[data-open]>.bt-q-fold:hover{background:color-mix(in srgb,var(--bt-hover) 55%,transparent)}
-.bt-q-chevron{flex:none;width:20px;height:20px;border-radius:6px;color:var(--bt-ink-3);display:inline-flex;align-items:center;justify-content:center;transition:transform ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing},color .12s ease}
+.bt-q-chevron{flex:none;width:20px;height:20px;border-radius:6px;color:var(--bt-ink-3);display:inline-flex;align-items:center;justify-content:center;transition:transform ${SPRING_SLIDE.duration}ms ${SPRING_SLIDE.easing},color .12s ease}
 .bt-q.bt-q-settled:hover .bt-q-chevron{color:var(--bt-ink-2)}
 .bt-q.bt-q-settled[data-open] .bt-q-chevron{transform:rotate(180deg);color:var(--bt-ink-2)}
 .bt-q-settled .bt-q-title{font-size:14px;line-height:20px;font-weight:500}
 .bt-q.bt-q-settled>.bt-q-head:not(.bt-q-fold):has(+.bt-q-list){padding-bottom:0;border-bottom:0}
-.bt-q.bt-q-settled>.bt-q-fold:has(+.bt-q-summary){padding-bottom:6px;margin-bottom:-6px}
+.bt-q.bt-q-settled>.bt-q-fold:has(+.bt-q-summary){padding-bottom:6px;margin-bottom:-6px;border-bottom:0;border-radius:16px 16px 0 0}
 .bt-q.bt-q-settled>.bt-q-head+.bt-q-list{margin-top:0}
 .bt-q-summary{margin-top:0}
+.bt-q.bt-q-settled[data-folding]>.bt-q-summary{animation:bt-summary-in .14s ease-out .07s backwards}
 .bt-q-expand{display:flex;flex-direction:column;gap:10px;min-width:0;margin-top:6px;padding-top:10px;border-top:1px solid var(--bt-q-rule);animation:bt-expand-in .18s ease-out backwards}
-.bt-q-expand[data-leaving]{position:absolute;top:var(--bt-fold-top,44px);left:var(--bt-q-px,16px);right:var(--bt-q-px,16px);margin-top:0;z-index:1;background:var(--bt-card);pointer-events:none;animation:bt-expand-out .14s ease-out forwards}
+.bt-q-expand[data-leaving]{position:absolute;top:var(--bt-fold-top,44px);left:var(--bt-q-px,16px);right:var(--bt-q-px,16px);margin-top:0;z-index:1;border-top-color:transparent;pointer-events:none;animation:bt-expand-out .09s ease-out forwards}
 @keyframes bt-expand-in{from{opacity:0;transform:translateY(-4px)}}
 @keyframes bt-expand-out{to{opacity:0;transform:translateY(-4px)}}
+@keyframes bt-summary-in{from{opacity:0;transform:translateY(3px)}}
 .bt-q-full-list .bt-q-opt{padding:6px 8px;cursor:default}
 .bt-q-full-list .bt-q-opt:not([data-chosen]) .bt-key{opacity:1;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-q-full-list .bt-q-opt:not([data-chosen]) .bt-q-label{color:var(--bt-ink-2)}
@@ -309,7 +319,7 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-ownrow{cursor:text}
 .bt-q-ownrow .bt-q-input{color:var(--bt-ink)}
 .bt-q-raised .bt-q-foot{padding:0 8px 8px}
-@media (prefers-reduced-motion:reduce){.bt-q{animation:bt-fade .12s ease-out backwards}.bt-q-settled,.bt-q-submit,.bt-q-expand,.bt-q-dock[data-leaving]{animation:none}.bt-q-chevron{transition:none}}
+@media (prefers-reduced-motion:reduce){.bt-q{animation:bt-fade .12s ease-out backwards}.bt-q-settled,.bt-q-submit,.bt-q-expand,.bt-q.bt-q-settled[data-folding]>.bt-q-summary,.bt-q-dock[data-leaving]{animation:none}.bt-q-chevron{transition:none}}
 
 .bt-newchat{flex:1;display:flex;flex-direction:column;min-width:0;position:relative;animation:bt-veil-in .18s ease-out}
 .bt-to-wrap{position:relative;flex:none}
@@ -402,6 +412,7 @@ html[data-windows-titlebar] body[data-bt-os=macos] .bt-panel [data-window-drag] 
 .bt-dialog{flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-dialog .bt-head{height:62px}
 .bt-dialog-log{flex:1;overflow-y:auto;padding:8px 16px 20px;width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;box-sizing:border-box}
+.bt-clean-history .bt-dialog-log{max-height:55vh}
 .bt-dialog-foot{display:flex;justify-content:center;padding:10px 10px 16px}
 .bt-exchange{animation:bt-sheet-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both,bt-veil-in .24s ease-out both}
 .bt-exchange[data-leaving]{animation:bt-sheet-out .22s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
@@ -749,7 +760,7 @@ body[data-ds-dark-theme] .bt-set-palette{border-color:var(--bt-line-2)}
 .bt-look-row{display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:8px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
 .bt-look-row[data-on]{background:var(--bt-hover);color:var(--bt-ink);font-weight:500}
 .bt-look-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-look-chat{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;padding:16px 18px 12px;box-sizing:border-box;font-size:var(--bt-content-fs,14px);line-height:1.57}
+.bt-look-chat{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px;padding:16px 18px 12px;box-sizing:border-box;font-size:var(--bt-content-fs,14px);line-height:var(--bt-line-height,1.57)}
 .bt-look-user{align-self:flex-end;padding:8px 14px;border-radius:12px;background:var(--bt-user);color:var(--bt-user-ink);box-sizing:border-box;transition:max-width .3s ease}
 .bt-look-think{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-3)}
 .bt-look-think svg{width:13px;height:13px}
@@ -1787,8 +1798,29 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
   .bt-utools[data-open]{opacity:1;visibility:visible}
   .bt-utools button{width:44px;height:44px}
 }
-body[data-bt-room] .bt-voice{display:none!important}
+:is(body[data-bt-room],.dsb-chat[data-bt-room]) .bt-voice{display:none!important}
 .bt-mic-note{position:absolute;right:12px;bottom:calc(100% + 8px);padding:5px 10px;border-radius:8px;background:var(--bt-user);color:var(--bt-user-ink);font-size:12px;line-height:16px;white-space:nowrap;pointer-events:none;animation:bt-rise .16s ease-out}
+.bt-mic-note-action{display:inline-flex;align-items:center;gap:8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--bt-card);color:var(--bt-ink);box-shadow:inset 0 0 0 .5px var(--bt-line-2),var(--bt-glass-shadow);pointer-events:auto;z-index:12}
+.bt-mic-note-btn{height:24px;padding:0 9px;border:0;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font:inherit;font-size:11.5px;line-height:24px;font-weight:500;cursor:pointer;white-space:nowrap}
+.bt-mic-note-btn:hover{opacity:.9}
+.bt-mic-note-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-mic-note-x{width:22px;height:22px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-3);cursor:pointer}
+.bt-mic-note-x:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-mic-note-x svg{width:12px;height:12px}
+.bt-rec-bar{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 4px 0 9px;border-radius:999px;background:var(--bt-danger-soft);box-shadow:inset 0 0 0 .5px var(--bt-danger);color:var(--bt-ink);flex:none}
+.bt-rec-dot{width:7px;height:7px;border-radius:50%;background:var(--bt-danger);flex:none;animation:bt-rec-blink 1.1s ease-in-out infinite}
+@keyframes bt-rec-blink{0%,100%{opacity:1}50%{opacity:.3}}
+@media (prefers-reduced-motion:reduce){.bt-rec-dot{animation:none}}
+.bt-rec-wave{display:inline-flex;align-items:center;gap:2px;height:14px}
+.bt-rec-wave i{display:block;width:2px;height:14px;border-radius:999px;background:var(--bt-danger);transform:scaleY(var(--rec-lvl,.3));transition:transform .08s linear}
+.bt-rec-time{font-size:11.5px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--bt-ink-2);min-width:28px;text-align:center}
+.bt-rec-cancel,.bt-rec-done{width:24px;height:24px;padding:0;border:0;border-radius:50%;display:inline-grid;place-items:center;cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease}
+.bt-rec-cancel{background:none;color:var(--bt-ink-2)}
+.bt-rec-cancel:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-rec-done{background:var(--bt-danger);color:var(--bt-accent-ink)}
+.bt-rec-done:hover{opacity:.9}
+.bt-rec-cancel:focus-visible,.bt-rec-done:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-rec-cancel svg,.bt-rec-done svg{width:12px;height:12px}
 [data-chain-overlay-fallback="conversation.composer"]:has(~ .bt-q){display:block!important;order:2}
 .bt-q{order:1}
 /* A steering message the Bot has not read yet shows a small unread label under
@@ -1869,7 +1901,7 @@ body[data-bt-room] .bt-voice{display:none!important}
 .bt-earlier-top:empty{display:none}
 .bt-earlier-top .bt-soft{height:28px;font-size:12px;padding:0 12px}
 .bt-urow{display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin:6px 0}
-.bt-ububble{max-width:calc(var(--bt-msg-w) * 100%);background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:calc(var(--bt-content-fs,14px) + 10px);box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
+.bt-ububble{max-width:calc(var(--bt-msg-w) * 100%);background:var(--bt-user);color:var(--bt-user-ink);border-radius:12px;padding:7px 12px;font-size:var(--bt-content-fs,14px);line-height:var(--bt-line-height,calc(var(--bt-content-fs,14px) + 10px));box-sizing:border-box;overflow-wrap:anywhere;text-wrap:pretty;text-autospace:normal}
 .bt-ububble .bt-md,.bt-ububble a{color:inherit!important}
 .bt-ububble p{margin:0;line-height:inherit}
 .bt-uimages{display:block;font-size:12px;opacity:.7}
@@ -1910,11 +1942,6 @@ body[data-bt-effects=off] :is([data-bt-enter="new"],[data-bt-enter="after-collap
 `
 
 // -------------------------------------------------------------------------
-
-// DSH's ClientModuleSystem claims every <style> without a `data-plugin` for the module
-// it is materializing and deletes a module's styles when it unloads. Ours carry our
-// module id from the start, so another plugin's claim or teardown never takes them.
-const PLUGIN_ID = 'ds-bot'
 
 // The part of a style sheet that only reaches DS Bot's own elements: selectors on a
 // `.bt-` class, the `--bt-*` variables on the page root, and the keyframes they run.
@@ -1967,161 +1994,6 @@ export function botOwnCss(css) {
     if (own.length > 0) out += `${own.join(',')}{${body}}\n`
   }
   return out
-}
-
-// Corners and text sizes follow the appearance (css-scale.js); the theme and the
-// appearance sheets hold no such sizes, and the user's own stylesheet is kept as written.
-export function installStyles(text, tag) {
-  const style = document.createElement('style')
-  style.dataset.dshBot = tag
-  style.dataset.plugin = PLUGIN_ID
-  style.textContent = scaleCss(text)
-  document.head.appendChild(style)
-  if (lastSheet?.isConnected) document.head.appendChild(lastSheet)
-  return style
-}
-
-// The user's own stylesheet (appearance.js) stays after every DS Bot sheet, so a rule of
-// theirs wins over one of ours with the same specificity, as "loaded last" promises.
-let lastSheet = null
-export function installLastStyles(tag) {
-  const style = document.createElement('style')
-  style.dataset.dshBot = tag
-  style.dataset.plugin = PLUGIN_ID
-  document.head.appendChild(style)
-  lastSheet = style
-  return style
-}
-
-// Shell chrome only exposes hashed CSS-module classes (`hem6sG_footArea`,
-// `_bubble_12mhf_1`), so the overrides above match on name fragments. Substring
-// attribute selectors bypass the style engine's class index, and ~20 of them made
-// every style recalc about ten times slower. Rewrite each one into the exact class
-// names defined by the loaded stylesheets; keep the substring form when none match.
-const FRAGMENT_SELECTOR = /\[class\*="(_[\w-]+)"\]/g
-const CLASS_TOKEN = /\.((?:\\.|[\w-])+)/g
-
-function sheetClassNames(sheet) {
-  const names = []
-  const visit = (rules) => {
-    for (const rule of rules) {
-      if (rule.selectorText) for (const match of rule.selectorText.matchAll(CLASS_TOKEN)) names.push(match[1])
-      if (rule.cssRules) visit(rule.cssRules)
-    }
-  }
-  try { visit(sheet.cssRules) } catch { /* cross-origin sheet */ }
-  return names
-}
-
-function compileFragmentSelectors(text, names) {
-  const compiled = new Map()
-  return text.replace(FRAGMENT_SELECTOR, (whole, fragment) => {
-    if (!compiled.has(fragment)) {
-      const exact = []
-      for (const name of names) if (name.includes(fragment)) exact.push(`.${name}`)
-      compiled.set(fragment, exact.length ? `:is(${exact.join(',')})` : whole)
-    }
-    return compiled.get(fragment)
-  })
-}
-
-const compiledEntries = new Set()
-const sheetCache = new WeakMap()
-let headObserver = null
-let headTimer = 0
-let headLoadAttached = false
-
-function collectSheetNames() {
-  const names = new Set()
-  for (const sheet of document.styleSheets) {
-    if (sheet.ownerNode?.dataset?.dshBot) continue
-    let list = sheetCache.get(sheet)
-    if (!list) { list = sheetClassNames(sheet); sheetCache.set(sheet, list) }
-    for (const name of list) names.add(name)
-  }
-  return names
-}
-
-function flushCompiledStyles(onlyMissing = false) {
-  let names = null
-  for (const entry of compiledEntries) {
-    if (entry.disposed) continue
-    if (!entry.style.isConnected) document.head.appendChild(entry.style)
-    if (onlyMissing || !entry.needsCompile) continue
-    if (names === null) names = collectSheetNames()
-    const next = compileFragmentSelectors(entry.text, names)
-    if (entry.style.textContent !== next) entry.style.textContent = next
-  }
-}
-
-const scheduleCompiledFlush = () => {
-  clearTimeout(headTimer)
-  headTimer = setTimeout(() => flushCompiledStyles(false), 120)
-}
-
-const onStyleLinkLoad = (event) => {
-  if (event.target instanceof HTMLLinkElement) scheduleCompiledFlush()
-}
-
-function syncHeadWatchers() {
-  if (compiledEntries.size === 0) {
-    headObserver?.disconnect()
-    headObserver = null
-    if (headLoadAttached) {
-      document.removeEventListener('load', onStyleLinkLoad, true)
-      headLoadAttached = false
-    }
-    clearTimeout(headTimer)
-    return
-  }
-  if (headObserver === null) {
-    const shell = node => node?.dataset?.dshBot === undefined
-    headObserver = new MutationObserver((records) => {
-      let missing = false
-      let shellChanged = false
-      for (const record of records) {
-        for (const removed of record.removedNodes) {
-          for (const entry of compiledEntries) {
-            if (entry.style === removed) { missing = true; break }
-          }
-          if (shell(removed)) shellChanged = true
-        }
-        for (const added of record.addedNodes) {
-          if (shell(added)) shellChanged = true
-        }
-      }
-      if (missing) flushCompiledStyles(true)
-      if (shellChanged && [...compiledEntries].some(entry => entry.needsCompile)) scheduleCompiledFlush()
-    })
-    headObserver.observe(document.head, { childList: true })
-  }
-  const anyCompile = [...compiledEntries].some(entry => entry.needsCompile)
-  if (anyCompile && !headLoadAttached) {
-    document.addEventListener('load', onStyleLinkLoad, true)
-    headLoadAttached = true
-  } else if (!anyCompile && headLoadAttached) {
-    document.removeEventListener('load', onStyleLinkLoad, true)
-    headLoadAttached = false
-  }
-}
-
-export function installCompiledStyles(source, tag) {
-  const text = scaleCss(source)
-  const needsCompile = /\[class\*="_[\w-]+"\]/.test(text)
-  const style = installStyles(needsCompile ? '' : text, tag)
-  const entry = { style, text, needsCompile, disposed: false }
-  compiledEntries.add(entry)
-  if (needsCompile) {
-    const next = compileFragmentSelectors(text, collectSheetNames())
-    if (style.textContent !== next) style.textContent = next
-  }
-  syncHeadWatchers()
-  return () => {
-    entry.disposed = true
-    compiledEntries.delete(entry)
-    syncHeadWatchers()
-    style.remove()
-  }
 }
 
 // The classic page's return button draws its surface from these. Agent mode withdraws the

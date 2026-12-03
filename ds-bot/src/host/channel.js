@@ -12,13 +12,49 @@ import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
+import { listClassicSubagents, readClassicTrace } from './classic-session.js'
+import { windowError } from './session-follow.js'
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const STAGED_MS = 30 * 60_000
 const STAGED_SWEEP_MS = 5 * 60_000
 const STAGED_FILE_MAX = 16 * 1024 * 1024
+const UPLOAD_FILE_MAX = 64 * 1024 * 1024
 const STAGED_TOTAL_MAX = 64 * 1024 * 1024
 const STAGED_MAX_ENTRIES = 20
+
+function decodeHeaderFileName(raw) {
+  if (typeof raw !== 'string' || raw === '') return ''
+  try {
+    return sanitizeFileName(decodeURIComponent(raw))
+  } catch {
+    return sanitizeFileName(raw)
+  }
+}
+
+async function readBoundedBytes(stream, maxBytes, signal) {
+  if (!stream) return { bytes: Buffer.alloc(0) }
+  const reader = stream.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      signal?.throwIfAborted?.()
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return { tooLarge: true }
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+  } finally {
+    try { reader.releaseLock() } catch { /* already released */ }
+  }
+  return { bytes: chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total) }
+}
 
 function sanitizeFileName(raw) {
   const base = String(raw ?? '').split(/[\\/]/).pop() ?? ''
@@ -248,26 +284,77 @@ export function install(rt) {
     }
   }
 
+  const findUserQuestionWaits = ({ kind, cardId, callId, includeClosed = false, exactCardOnly = false }) => {
+    const db = existingCoord()
+    if (!db || db.readonly || db.isClosed?.()) return { db, matches: [] }
+    const matches = db.findUserQuestionWaitsByCard({
+      cardKind: kind,
+      cardId,
+      callId,
+      includeClosed,
+      exactCardOnly,
+    })
+    return { db, matches }
+  }
+
+  // The card answer is sent as a real user/card reply, not as a coordination relay batch.
+  // Carry the owning work on that reply so the continuation turn can rejoin the delegation
+  // tree; only non-foreground works need lifecycle adoption.
+  const userQuestionReplySource = ({ sessionId, kind, cardId, callId }) => {
+    const found = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    const { db } = found
+    if (!db) return {}
+    let { matches } = found
+    const foregroundSource = () => {
+      const botId = rt.chatOwners?.get?.(sessionId) ?? rt.selfOf?.(sessionId)
+      const work = botId === undefined ? undefined : (db.getForegroundWork?.(botId) ?? rt.ensureForegroundWorkForBot?.(botId))
+      return work === undefined ? {} : { coordWorkId: work.workId }
+    }
+    if (matches.length === 0 && typeof cardId === 'string' && cardId !== '') {
+      // Cancellation closes the wait before the user necessarily closes the card. The wait row
+      // is still the durable card→work binding: use it to route the late answer into the
+      // terminal discard path instead of falling back to the foreground work.
+      matches = findUserQuestionWaits({ kind, cardId, includeClosed: true, exactCardOnly: true }).matches
+        .filter(wait => wait.status !== 'open')
+    }
+    if (matches.length === 0) return foregroundSource()
+    let fallback
+    let terminal
+    for (const wait of matches) {
+      const work = db.getWork(wait.workId)
+      if (!work) continue
+      const base = { coordWorkId: work.workId, coordWaitTarget: wait.targetId }
+      if (work.status === 'done' || work.status === 'failed' || work.status === 'stopped' || wait.status === 'cancelled') {
+        if (work.kind !== 'foreground') {
+          terminal ??= {
+            ...base,
+            coordDirectContinuation: true,
+            coordDiscardContinuation: true,
+            idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+          }
+        }
+        continue
+      }
+      if (work.kind === 'foreground') {
+        fallback ??= base
+        continue
+      }
+      return {
+        ...base,
+        coordDirectContinuation: true,
+        idempotencyKey: `coord-direct:${work.workId}:${kind}:${cardId}:${randomUUID()}`,
+      }
+    }
+    return terminal ?? fallback ?? foregroundSource()
+  }
+
   // Closes any open `waits(kind='user_question')` matching a question or view card when the
   // user submits or dismisses it. Runs only on the writable lock-holding host.
-  const resolveUserQuestionWait = ({ sessionId, kind, cardId, status = 'resolved', resolution }) => {
-    const db = existingCoord()
-    if (!db || db.readonly || db.isClosed?.()) return
+  const resolveUserQuestionWait = ({ sessionId, kind, cardId, callId, status = 'resolved', resolution }) => {
+    const { db, matches } = findUserQuestionWaits({ sessionId, kind, cardId, callId })
+    if (!db || db.readonly || db.isClosed?.()) return undefined
     try {
-      const candidateTargets = new Set([
-        ...(cardId ? [String(cardId), `${kind}:${cardId}`] : []),
-        ...(sessionId ? [`${kind}:${sessionId}`, `question:${sessionId}`, `view:${sessionId}`] : []),
-      ])
-      const workBySession = sessionId ? db.getWorkBySessionId(sessionId) : undefined
-      const open = db.listWaits({ kind: 'user_question', status: 'open', limit: 200 })
-      const matches = open.filter((w) => {
-        if (candidateTargets.has(w.targetId)) return true
-        if (cardId !== undefined && (w.meta?.cardId === cardId || w.meta?.questionId === cardId || w.meta?.viewId === cardId)) return true
-        if (sessionId && w.meta?.sessionId === sessionId && w.targetId.startsWith(`${kind}:`)) return true
-        if (workBySession && w.workId === workBySession.workId && w.targetId.startsWith(`${kind}:`)) return true
-        return false
-      })
-      if (matches.length === 0) return
+      if (matches.length === 0) return { matches: [], resolvedWorkIds: [] }
       const realWokenWorkIds = []
       db.transaction(() => {
         for (const w of matches) {
@@ -298,8 +385,10 @@ export function install(rt) {
       for (const workId of realWokenWorkIds) {
         void Promise.resolve(rt.kickScheduler?.({ workId })).catch(() => {})
       }
+      return { matches, resolvedWorkIds: matches.map(w => w.workId) }
     } catch (error) {
       rt.warn?.('ds-bot: resolving user_question wait (%s) failed: %s', cardId ?? sessionId, error?.message ?? error)
+      return undefined
     }
   }
 
@@ -347,7 +436,8 @@ export function install(rt) {
     rooms: Object.values(state.rooms).map(({ log, seen, paused, sessions, segments, parts: ownParts, ...room }) => {
       const archived = [...Object.values(segments ?? {}).flat(), ...(ownParts ?? [])]
       const parts = [...Object.values(sessions ?? {}), ...archived.map(segment => segment.sessionId)]
-      const last = (log ?? []).filter(line => line.kind === undefined).at(-1)
+      const raw = (log ?? []).filter(line => line.kind === undefined).at(-1)
+      const last = raw === undefined ? undefined : rt.projectRoomLine(room, raw)
       const lastBody = last ? (last.text || (Array.isArray(last.presented) ? last.presented.map(file => presentedFileName(file.path)).join(', ') : '')) : ''
       return { ...room, sessionId: rt.sessionOfRoom(room), ownParts: (ownParts ?? []).map(segment => segment.sessionId), parts, ...cleanPartsView(archived), ...(last ? { lastAt: last.time, preview: last.who === 'User' ? lastBody : `${last.who}：${lastBody}` } : {}) }
     }),
@@ -375,7 +465,12 @@ export function install(rt) {
     // How the secrets file is stored and whether this process can read it now.
     secretStore: rt.secretStoreStatus(),
     capabilities: rt.capabilityLibraryView(),
-    secretRequests: state.secretRequests ?? {},
+    secretRequests: Object.fromEntries(Object.entries(state.secretRequests ?? {}).map(([botId, requests]) => [
+      botId, requests.filter(request => request.roomId === undefined
+        || (request.status !== 'pending' && request.answerPending !== true)
+        || rt.isLocalAgentSession?.(rt.groupSecretSession(botId, request)) !== true)
+        .map(request => request.answerPending === true ? { ...request, status: 'pending' } : request),
+    ])),
     connectorRequests: state.connectorRequests ?? {},
     mailRequests: state.mailRequests ?? {},
     colors: [...COLORS, ...EXTRA_COLORS],
@@ -394,10 +489,18 @@ export function install(rt) {
       const mediaTypes = Array.isArray(hostLimits?.mediaTypes)
         ? hostLimits.mediaTypes.filter(type => STAGED_TYPES.has(type))
         : undefined
+      const maxImagesPerMessage = Number.isFinite(hostLimits?.maxImagesPerMessage) && hostLimits.maxImagesPerMessage > 0
+        ? hostLimits.maxImagesPerMessage
+        : undefined
+      const maxMessageImageBytes = Number.isFinite(hostLimits?.maxMessageImageBytes) && hostLimits.maxMessageImageBytes > 0
+        ? hostLimits.maxMessageImageBytes
+        : undefined
       return {
         maxImageBytes,
-        maxFileBytes: STAGED_FILE_MAX,
+        maxFileBytes: UPLOAD_FILE_MAX,
         maxBatchBytes: STAGED_TOTAL_MAX,
+        ...(maxImagesPerMessage !== undefined ? { maxImagesPerMessage } : {}),
+        ...(maxMessageImageBytes !== undefined ? { maxMessageImageBytes } : {}),
         ...(mediaTypes && mediaTypes.length > 0 ? { mediaTypes } : {}),
       }
     })(),
@@ -732,7 +835,7 @@ export function install(rt) {
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         rt.refreshCoordDb?.()
-        if (!READS.has(endpoint)) return fail(readOnly, 'bot/read-only')
+        if (!READS.has(endpoint) && endpoint !== 'session-trace' && endpoint !== 'session-subagents') return fail(readOnly, 'bot/read-only')
       }
       switch (endpoint) {
         case 'state': {
@@ -770,7 +873,7 @@ export function install(rt) {
         // one stays listed with its reason, and so does one whose composition would
         // replace the Bot's own prompt, so the picker shows it as unusable.
         case 'presets':
-          return ok({ presets: await rt.agentPresetRows({ fit: true }) })
+          return ok(await rt.agentPresetCatalog())
         case 'efforts':
           return ok(await rt.reasoningOf(String(body.ref ?? '')) ?? { efforts: [] })
         // A Turn's exact thinking time, from the timed stream in its events; `ms`
@@ -832,12 +935,30 @@ export function install(rt) {
         // A long Bot post's file (attachLong), for the group chat's "Show all".
         case 'file-text': {
           if (typeof body.file?.attachmentId !== 'string') return fail('No file named', 'bot/invalid')
-          const read = await rt.fileText(body.file)
+          await rt.load()
+          await rt.loadSecrets()
+          const read = await rt.fileText(body.file, undefined, rt.roomFileTextMask())
           return read === undefined ? fail('This file cannot be read here', 'bot/unavailable') : ok(read)
         }
         case 'earlier':
           await rt.load()
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-trace':
+        case 'session-subagents': {
+          const deadline = AbortSignal.timeout(30_000)
+          const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+          try {
+            return ok(await (endpoint === 'session-trace'
+              ? readClassicTrace(rt, body, readSignal)
+              : listClassicSubagents(rt, body.sessionId, readSignal)))
+          } catch (error) {
+            if (readSignal.aborted) return fail('The Classic session read was cancelled or timed out', 'bot/unavailable')
+            if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT') {
+              return fail('The Classic session journal could not be read', 'bot/unavailable')
+            }
+            throw windowError(error)
+          }
+        }
         case 'session-mentions': {
           const { sessionId, seqs } = body
           if (typeof sessionId !== 'string' || !/^[\w-]{1,128}$/.test(sessionId)
@@ -1042,6 +1163,7 @@ export function install(rt) {
         case 'folders':
         case 'folder-pick':
         case 'folder-list':
+        case 'folder-mkdir':
           await rt.load()
           return ok(await rt.folderEndpoint(endpoint, body, signal))
         case 'team-workspace':
@@ -1055,7 +1177,7 @@ export function install(rt) {
           return ok(await rt.agentPage(String(body.agentId ?? ''), body.cursor ?? undefined, body.steps === true))
         case 'agent-session':
           await rt.load()
-          return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId, body.agentPreset) })
+          return ok({ sessionId: await rt.createAgentSession(body.agentId, body.workspaceId, body.agentPreset, body.workDir) })
         case 'agent-adopt':
           await rt.load()
           return ok({ sessionId: await rt.adoptAgentSession(body.agentId, body.sessionId) })
@@ -1067,6 +1189,11 @@ export function install(rt) {
           await rt.load()
           await rt.renameAgentSession(body.agentId, body.sessionId, body.title)
           return ok(true)
+        case 'session-fork':
+          await rt.load()
+          return ok(await rt.forkAgentSession(String(body.sessionId ?? ''), {
+            ...(Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {}),
+          }))
         case 'remove-agent':
           await rt.load()
           await rt.removeAgent(body.agentId)
@@ -1157,6 +1284,11 @@ export function install(rt) {
           return ok(await rt.stopAgent(
             String(body.agentId ?? ''),
             typeof body.sessionId === 'string' && body.sessionId !== '' ? body.sessionId : undefined,
+          ))
+        case 'stop-subagent':
+          return ok(await rt.stopSubagent(
+            String(body.sessionId ?? ''),
+            typeof body.parentSessionId === 'string' && body.parentSessionId !== '' ? body.parentSessionId : undefined,
           ))
         case 'dismiss-question':
           await rt.load()
@@ -1317,8 +1449,8 @@ export function install(rt) {
           staged.set(id, { mediaType, data, byteLength, ...(name ? { name } : {}), at: now })
           return ok({ id })
         }
-        // A file for the next `send`: held here until `sendUser` resolves the receiving
-        // Session (after any foreground rollover) and uploads it through DSH's fileUploads.
+        // Hold a file for the next `send` until `sendUser` resolves the receiving
+        // Session and stages it through DSH's fileUploads.
         case 'stage-file': {
           if (typeof ctx.get?.('fileUploads')?.uploadStream !== 'function') {
             return fail('File uploads are not available on this host', 'bot/refused')
@@ -1672,6 +1804,13 @@ export function install(rt) {
                       throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
                     }
                     for (const file of files) {
+                      if (typeof file.receiptId === 'string' && file.receiptId !== '' && file.targetSessionId === targetSessionId) {
+                        uploaded.push({ type: 'file', receiptId: file.receiptId })
+                        continue
+                      }
+                      if (file.bytes === undefined) {
+                        throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
+                      }
                       const bytes = file.bytes
                       const receipt = await uploads.uploadStream({
                         sessionId: targetSessionId,
@@ -1768,36 +1907,57 @@ export function install(rt) {
     return undefined
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false }) {
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const callerSupplied = providedRequestId !== undefined
     const requestId = providedRequestId ?? randomUUID()
-    const past = rt.pastOwners.get(ref)
-    const room = rt.roomOf(ref)
-    const sessionId = ownThreadTarget(ref, past)
-      ?? (room !== undefined ? rt.sessionOfRoom(room)
-        : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref)
+    const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
+    const resolveTarget = () => {
+      const past = rt.pastOwners.get(ref)
+      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+      return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+    }
+    const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
       return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
     }
     let blocks = content
-    if (Array.isArray(files) && files.length > 0) {
+    const hasFiles = Array.isArray(files) && files.length > 0
+    if (hasFiles) {
       const uploads = ctx.get?.('fileUploads')
       if (typeof uploads?.uploadStream !== 'function') {
         throw Object.assign(new Error('File uploads are not available on this host'), { code: 'bot/refused' })
       }
-      const uploaded = []
+      blocks = Array.isArray(content) ? [...content] : []
       for (const file of files) {
-        const bytes = file.bytes
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        if (typeof file.receiptId === 'string' && file.receiptId !== '' && file.targetSessionId === sessionId) {
+          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: file.receiptId })
+          continue
+        }
+        const cached = fileReceipts?.get(file.id)
+        if (cached?.sessionId === sessionId) {
+          blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: cached.receiptId })
+          continue
+        }
+        if (file.load === undefined && file.bytes === undefined) {
+          throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
+        }
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
+        const bytes = file.load !== undefined ? await file.load(signal) : file.bytes
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        signal.throwIfAborted()
         const receipt = await uploads.uploadStream({
           sessionId,
-          name: file.name,
+          name: sanitizeFileName(file.name) || 'upload.bin',
           data: (async function* () { yield bytes })(),
-          signal: AbortSignal.timeout(30_000),
+          signal,
         })
-        uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
+        blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
-      blocks = [...(Array.isArray(content) ? content : []), ...uploaded]
     }
     await rt.ensureCapabilities(sessionId)
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
@@ -1817,13 +1977,22 @@ export function install(rt) {
     let accepted = false
     try {
       const sendPrompt = async (modeToUse) => {
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        if (checkFileDispatch !== undefined && hasFiles && sessionId !== resolveTarget()) {
+          throw Object.assign(new Error('The destination chat changed while staging attachments. Retry with a new Idempotency-Key.'), {
+            status: 409, code: 'api/attachment-target-changed',
+          })
+        }
         try {
+          if (beforeGroupPrompt?.(sessionId) === false) return false
+          beforePrompt?.()
           await ctx.sessionController.prompt({
             requestId,
             sessionId,
             mode: modeToUse,
             content: blocks,
           }, AbortSignal.timeout(30_000))
+          return true
         } catch (error) {
           if (rt.isCorruptSessionError?.(error)) {
             throw await rt.decorateCorruptSessionError(sessionId, error)
@@ -1832,10 +2001,10 @@ export function install(rt) {
         }
       }
       try {
-        await sendPrompt(promptMode)
+        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        await sendPrompt('queue')
+        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
@@ -1854,13 +2023,27 @@ export function install(rt) {
     if (question === undefined || question.id !== questionId) throw Object.assign(new Error('This question is no longer open'), { code: 'bot/stale' })
     const reply = questionReply(question, answer)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'question', cardId: questionId, callId: question.callId })
     // Claim the question before queueing so a second answer is refused.
     delete state.questions[sessionId]
     try {
-      await rt.ensureCapabilities(sessionId)
-      const agent = await rt.resolveAgent(sessionId)
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        await rt.ensureCapabilities(sessionId)
+        const agent = await rt.resolveAgent(sessionId)
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       state.questions[sessionId] ??= question
       throw error
@@ -1869,6 +2052,7 @@ export function install(rt) {
       sessionId,
       kind: 'question',
       cardId: questionId,
+      callId: question.callId,
       status: 'resolved',
       resolution: { answer },
     })
@@ -1884,6 +2068,7 @@ export function install(rt) {
     if (checked.error !== undefined) throw Object.assign(new Error(checked.error), { code: 'bot/invalid' })
     const reply = viewReply(pending, action, values)
     if (reply === undefined) throw Object.assign(new Error('Nothing to send'), { code: 'bot/invalid' })
+    const coordinationSource = userQuestionReplySource({ sessionId, kind: 'view', cardId: viewId, callId: pending.callId })
     // Claim the view before queueing so a second answer is refused.
     delete state.views[sessionId]
     let consumed = false
@@ -1898,8 +2083,21 @@ export function install(rt) {
         issueReportResult = await rt.settleIssueReport(sessionId, pending.issueDraft)
         reply.text = JSON.stringify({ ...JSON.parse(reply.text), issueReportResult })
       }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: reply.text }], source: { ...reply.source, ...(requestId === undefined ? {} : { rpcId: requestId }) } }))
-      await ctx.sessions.flush(agent.session)
+      const content = [{ type: 'text', text: reply.text }]
+      const source = { ...reply.source, ...coordinationSource, ...(requestId === undefined ? {} : { rpcId: requestId }) }
+      if (coordinationSource.coordDirectContinuation === true && typeof rt.sendDirectContinuation === 'function') {
+        await rt.sendDirectContinuation({
+          sessionId,
+          workId: coordinationSource.coordWorkId,
+          coordWaitTarget: coordinationSource.coordWaitTarget,
+          idempotencyKey: coordinationSource.idempotencyKey,
+          content,
+          source,
+        })
+      } else {
+        agent.followup(createUserMessage({ content, source }))
+        await ctx.sessions.flush(agent.session)
+      }
     } catch (error) {
       if (!consumed) state.views[sessionId] ??= pending
       throw error
@@ -1908,6 +2106,7 @@ export function install(rt) {
       sessionId,
       kind: 'view',
       cardId: viewId,
+      callId: pending.callId,
       status: 'resolved',
       resolution: { action, ...(values !== undefined ? { values } : {}) },
     })
@@ -1917,10 +2116,147 @@ export function install(rt) {
 
   Object.assign(rt, { sendUser, answerQuestion, answerView, resolveUserQuestionWait })
 
+  async function handleBinaryUpload(request) {
+    const jsonRes = (payload, status = 200) => new Response(JSON.stringify(payload), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })
+    try {
+      const readOnlyReason = rt.readOnly?.()
+      if (readOnlyReason !== undefined) {
+        return jsonRes(fail(readOnlyReason, 'bot/read-only'), 200)
+      }
+      const kind = String(request.headers.get('x-upload-kind') ?? 'file').trim().toLowerCase()
+      const name = decodeHeaderFileName(request.headers.get('x-file-name') ?? '')
+      const rawMediaType = String(request.headers.get('x-media-type') ?? request.headers.get('content-type') ?? '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase()
+      const rawSessionId = String(request.headers.get('x-session-id') ?? '').trim()
+
+      if (kind === 'image') {
+        if (!STAGED_TYPES.has(rawMediaType)) {
+          return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
+        }
+        const hostImageMax = ctx.get?.('attachments')?.imageLimits?.maxImageBytes
+        const maxBytes = Number.isFinite(hostImageMax) && hostImageMax > 0
+          ? Math.min(hostImageMax, STAGED_FILE_MAX)
+          : STAGED_FILE_MAX
+        const read = await readBoundedBytes(request.body, maxBytes, request.signal)
+        if (read.tooLarge) {
+          const label = maxBytes >= 1024 * 1024
+            ? `${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MB`
+            : `${Math.max(1, Math.round(maxBytes / 1024))} KB`
+          return jsonRes(fail(`This file is too large to send (max ${label})`, 'bot/refused'), 200)
+        }
+        if (!read.bytes || read.bytes.length === 0) {
+          return jsonRes(fail('This is not a photo DS Bot can send', 'bot/invalid'), 200)
+        }
+        const data = read.bytes.toString('base64')
+        const now = Date.now()
+        const byteLength = data.length
+        pruneStaged(staged, byteLength, now)
+        const id = randomUUID()
+        staged.set(id, { mediaType: rawMediaType, data, byteLength, ...(name ? { name } : {}), at: now })
+        return jsonRes(ok({ id }), 200)
+      }
+
+      const uploads = ctx.get?.('fileUploads')
+      if (typeof uploads?.uploadStream !== 'function') {
+        return jsonRes(fail('File uploads are not available on this host', 'bot/refused'), 200)
+      }
+      if (name === '') {
+        return jsonRes(fail('This is not a file DS Bot can send', 'bot/invalid'), 200)
+      }
+      const declaredLength = Number(request.headers.get('content-length') ?? '')
+      if (Number.isFinite(declaredLength) && declaredLength > UPLOAD_FILE_MAX) {
+        const label = `${Math.round((UPLOAD_FILE_MAX / (1024 * 1024)) * 10) / 10} MB`
+        return jsonRes(fail(`This file is too large to send (max ${label})`, 'bot/refused'), 200)
+      }
+
+      let targetSessionId = null
+      if (rawSessionId !== '' && /^[\w-]{1,128}$/.test(rawSessionId)) {
+        await rt.load()
+        const past = rt.pastOwners.get(rawSessionId)
+        const room = rt.roomOf(rawSessionId) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+        const resolved = ownThreadTarget(rawSessionId, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : rawSessionId)
+        const isOwned = rt.agentOf?.(resolved) !== undefined
+          || rt.selfOf?.(resolved) !== undefined
+          || rt.chatOwners?.has?.(resolved) === true
+          || rt.roomOf?.(resolved) !== undefined
+          || rt.botOf?.(resolved) !== undefined
+        if (isOwned) targetSessionId = resolved
+      }
+
+      if (targetSessionId !== null && request.body) {
+        let totalBytes = 0
+        let tooLarge = false
+        const reader = request.body.getReader()
+        async function* streamChunks() {
+          try {
+            for (;;) {
+              request.signal?.throwIfAborted?.()
+              const { value, done } = await reader.read()
+              if (done) break
+              if (!value || value.byteLength === 0) continue
+              totalBytes += value.byteLength
+              if (totalBytes > UPLOAD_FILE_MAX) {
+                tooLarge = true
+                await reader.cancel().catch(() => {})
+                throw Object.assign(new Error(`This file is too large to send (max ${Math.round((UPLOAD_FILE_MAX / (1024 * 1024)) * 10) / 10} MB)`), { code: 'bot/refused' })
+              }
+              yield value
+            }
+          } finally {
+            try { reader.releaseLock() } catch { /* already released */ }
+          }
+        }
+        try {
+          const receipt = await uploads.uploadStream({
+            sessionId: targetSessionId,
+            name,
+            data: streamChunks(),
+            signal: request.signal ?? AbortSignal.timeout(120_000),
+          })
+          const now = Date.now()
+          pruneStaged(stagedFiles, 0, now)
+          const id = randomUUID()
+          stagedFiles.set(id, { name, receiptId: receipt.receiptId, targetSessionId, byteLength: 0, fileSize: totalBytes, at: now })
+          return jsonRes(ok({ id }), 200)
+        } catch (error) {
+          if (tooLarge || error?.code === 'bot/refused') {
+            return jsonRes(fail(error?.message || 'This file is too large to send', 'bot/refused'), 200)
+          }
+          throw error
+        }
+      }
+
+      const read = await readBoundedBytes(request.body, UPLOAD_FILE_MAX, request.signal)
+      if (read.tooLarge) {
+        const label = `${Math.round((UPLOAD_FILE_MAX / (1024 * 1024)) * 10) / 10} MB`
+        return jsonRes(fail(`This file is too large to send (max ${label})`, 'bot/refused'), 200)
+      }
+      const now = Date.now()
+      pruneStaged(stagedFiles, read.bytes.length, now)
+      const id = randomUUID()
+      stagedFiles.set(id, { name, bytes: read.bytes, byteLength: read.bytes.length, at: now })
+      return jsonRes(ok({ id }), 200)
+    } catch (error) {
+      if (request.signal?.aborted) return jsonRes(fail('Upload aborted', 'bot/aborted'), 200)
+      return jsonRes(fail(error?.message || 'Upload failed', errorCode(error)), 200)
+    }
+  }
+
   // An exact Fetch route on the shared /api channel; the browser authenticates with its session cookie.
   ctx.effect(() => {
     const timer = setInterval(() => sweepStaged(Date.now()), STAGED_SWEEP_MS)
     timer.unref?.()
+    const stopUploadRoute = ctx.connection.fetch.register({
+      path: `${ROUTE}/upload`,
+      methods: ['POST'],
+      requestBody: 'streaming',
+      fetch: handleBinaryUpload,
+    })
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -1930,8 +2266,11 @@ export function install(rt) {
         try { body = await request.json() } catch { body = {} }
         let requestOrigin
         try { requestOrigin = new URL(request.url).origin } catch { requestOrigin = undefined }
-        const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal, { requestOrigin })
-        return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
+        const endpoint = String(body?.endpoint ?? '')
+        const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+        const headers = { 'content-type': 'application/json' }
+        if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
+        return new Response(JSON.stringify(result), { status: 200, headers })
       },
     })
     return () => {
@@ -1939,6 +2278,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopUploadRoute?.()
       return rt.terminalDispose?.()
     }
   }, 'ds-bot: api route')

@@ -3,13 +3,15 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { AcpEngine, stdioBridgePath } from '../src/host/local-agents/acp.js'
+import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { stdioBridgePath } from '../src/host/local-agents/mcp-bridge.js'
 import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.js'
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
@@ -289,6 +291,104 @@ test('the MCP bridge suspends the turn and the next stream answers it', async (t
   assert.equal(second.finish.kind, 'stop')
   assert.match(second.text, /tool said: Kai says hi back/)
 })
+
+test('Devin idle resume reconnects team tools without interrupting a session in the same workspace', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-devin-resume-'))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+  })
+
+  const send = (sessionId, messages) => collect(adapter.stream(options(sessionId, messages, { provider: 'local-devin-cli' })))
+  const first = [user('m1', 'hello')]
+  await send('a', first)
+  await send('b', first)
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const savedId = records.a.cliSessionId
+  const childOf = live => (live.engine.workerOf(live.engineSession) ?? live.engine).child
+  const bProcess = childOf(b)
+
+  await adapter.closeLive(a, { idle: true })
+  assert.equal(a.mcp.server.listening, false)
+  for (const id of ['a', 'b']) {
+    const messages = [...first, user('m2', 'call-tool')]
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const result = await send(id, [...messages, toolResult('m3', call.calls[0].id, `reply for ${id}`)])
+    assert.equal(result.text, `tool said: reply for ${id}`)
+  }
+  assert.equal(records.a.cliSessionId, savedId)
+  assert.equal(adapter.live.get('a').engineSession.resumed, true)
+  assert.equal(childOf(adapter.live.get('b')), bProcess)
+})
+
+for (const busy of ['once', 'always']) {
+  test(`Devin ACP retries the same session and bridge when the saved session is busy: ${busy}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-busy-'))
+    const record = join(dir, 'calls.jsonl')
+    const engine = new AcpEngine('local-devin-cli', {
+      ...ENGINES['local-devin-cli'], command: process.execPath,
+      args: [FIXTURES.acp, `--load-busy-${busy}`, '--record', record],
+    }, { findExecutable: path => path })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const mcp = { url: 'http://127.0.0.1:4321/mcp', token: 'fixture' }
+    const resumeId = 'saved-devin-session'
+    const opening = engine.open('s1', { cwd: dir, resumeId, mcp })
+    if (busy === 'always') await assert.rejects(opening, /already open/i)
+    else assert.equal((await opening).resumed, true)
+
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(calls.length >= 2)
+    assert.equal(calls[0].params.mcpServers[0].url, mcp.url)
+    for (const { method, params } of calls) {
+      assert.equal(method, 'session/load')
+      assert.equal(params.sessionId, resumeId)
+      assert.deepEqual(params.mcpServers, calls[0].params.mcpServers)
+    }
+  })
+}
+
+for (const [variant, helpOutput, launchArgs] of [
+  ['legacy', 'Usage: devin acp', ['acp']],
+  ['process model supported', 'Options: --process-model <model>', ['acp', '--process-model=in-process']],
+  ['help command fails', null, null],
+]) {
+  test(`Devin ACP startup negotiates compatible arguments: ${variant}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-cli-'))
+    const record = join(dir, 'argv.jsonl')
+    const script = join(dir, 'devin.mjs')
+    writeFileSync(script, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(record)}, JSON.stringify(args) + '\\n')
+if (args.includes('--help')) {
+  const help = ${JSON.stringify(helpOutput)}
+  if (help === null) process.exit(1)
+  console.log(help)
+} else await import(${JSON.stringify(new URL('./fixtures/fake-acp.mjs', import.meta.url).href)})
+`, { mode: 0o755 })
+    const bin = process.platform === 'win32' ? join(dir, 'devin.cmd') : script
+    if (process.platform === 'win32') writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+    const engine = new AcpEngine('local-devin-cli', ENGINES['local-devin-cli'], { findExecutable: () => bin })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const opening = engine.open('test', { cwd: dir })
+    if (launchArgs === null) await assert.rejects(opening, /Could not check Devin ACP options/)
+    else await opening
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const expected = [['acp', '--help']]
+    if (launchArgs !== null) expected.push(launchArgs)
+    assert.deepEqual(calls, expected)
+  })
+}
 
 test('queued calls finish later streams', async (t) => {
   const adapter = makeAdapter()
@@ -1166,6 +1266,34 @@ test('codex app-server: failed thread start closes the bridge so the same sessio
   assert.equal(out.finish.kind, 'stop')
 })
 
+test('codex app-server: team tools load with a proxy that rejects loopback MCP (#2891)', async (t) => {
+  const proxyRequests = []
+  const proxy = createServer((request, response) => {
+    proxyRequests.push(request.url)
+    response.writeHead(502).end()
+  })
+  proxy.on('connect', (request, socket) => {
+    proxyRequests.push(request.url)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => { proxy.close(); proxy.closeAllConnections() })
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const mcp = new LoopbackMcp(() => [{ name: 'delegate_work', description: 'Delegate work' }])
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex CLI', command: process.execPath, args: [FIXTURES.codex, '--cache-mcp-tools'],
+    env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: 'existing.example' },
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const thread = await engine.open('proxy-test', { cwd: process.cwd(), mcp })
+  const { tools } = await engine.peer.request('mcpServerStatus/list', { threadId: thread.threadId })
+  assert.deepEqual(tools, ['delegate_work'])
+  assert.deepEqual(proxyRequests, [])
+})
+
 test('codex app-server: idle resume reconnects team tools without disturbing another conversation', async (t) => {
   const records = {}
   const adapter = makeAdapter({ records })
@@ -1607,8 +1735,9 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
       assert.equal(params.cwd, records.s1.cwd, `${preset} ${phase}: cwd`)
       assert.equal(params.model, 'gpt-5.1-codex', `${preset} ${phase}: model`)
       const server = params.config?.mcp_servers?.dsbot
-      assert.match(server?.url ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
-      assert.match(server?.http_headers?.Authorization ?? '', /^Bearer \S+$/, `${preset} ${phase}: MCP auth`)
+      assert.equal(server?.command, process.execPath, `${preset} ${phase}: MCP command`)
+      assert.match(server?.env?.DSBOT_MCP_URL ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
+      assert.match(server?.env?.DSBOT_MCP_TOKEN ?? '', /^\S+$/, `${preset} ${phase}: MCP auth`)
       for (const wrong of ['sandbox_mode', 'approval_policy', 'developer_instructions', 'mcp_servers']) {
         assert.equal(wrong in params, false, `${preset} ${phase}: ${wrong} must not be sent`)
       }
@@ -1628,8 +1757,9 @@ test('codex: a thread opens with the permission preset, instructions and tool se
   assert.equal(params.approvalPolicy, 'on-request')
   assert.match(params.developerInstructions, /be brief/)
   const server = params.config.mcp_servers.dsbot
-  assert.match(server.url, /^http:\/\/127\.0\.0\.1:/)
-  assert.match(server.http_headers.Authorization, /^Bearer /)
+  assert.equal(server.command, process.execPath)
+  assert.match(server.env.DSBOT_MCP_URL, /^http:\/\/127\.0\.0\.1:/)
+  assert.match(server.env.DSBOT_MCP_TOKEN, /^\S+$/)
 })
 
 // The level goes on the request that starts the turn, so a Bot's choice travels
@@ -4446,4 +4576,82 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
   assert.equal(start.params.developerInstructions, sysText, 'Codex developerInstructions carry the team words verbatim')
   const turnInput = codexCalls.find(call => call.method === 'turn/start').params.input.map(block => block.text ?? '').join('\n')
   assert.doesNotMatch(turnInput, /## Working inside DS Bot/, 'no bridge rules in the Codex replay prompt either')
+})
+
+test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls back when --add-dir is unsupported', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-claude-adddir-'))
+  const engines = []
+  t.after(async () => {
+    await Promise.allSettled(engines.map(e => e.close()))
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const mainDir = join(base, 'main')
+  const projA = join(base, 'proj-a')
+  const projB = join(base, 'proj-b')
+  mkdirSync(mainDir)
+  mkdirSync(projA)
+  mkdirSync(projB)
+
+  const echoArgsScript = join(base, 'fake-claude-args.mjs')
+  writeFileSync(echoArgsScript, `
+const args = process.argv.slice(2)
+if (process.env.REJECT_ADD_DIR === '1' && args.includes('--add-dir')) {
+  process.stderr.write("error: unknown option '--add-dir'\\n")
+  process.exit(1)
+}
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-adddir' }) + '\\n')
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', () => {
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: JSON.stringify(args) }] } }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'sid-adddir', result: JSON.stringify(args) }) + '\\n')
+})
+`)
+
+  const engine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+  }, { findExecutable: path => path })
+  engines.push(engine)
+
+  const session = await engine.open('s-add', {
+    cwd: mainDir,
+    extraDirs: [mainDir, projA, projB, projA],
+  })
+  const received = []
+  await engine.prompt(session, [{ type: 'text', text: 'check' }])
+  for (;;) {
+    const event = await session.next()
+    received.push(event)
+    if (event.type === 'done' || event.type === 'error') break
+  }
+  const textEvent = received.find(e => e.type === 'text')
+  assert.ok(textEvent, 'received args text')
+  const passedArgs = JSON.parse(textEvent.text)
+  const addDirValues = []
+  for (let i = 0; i < passedArgs.length; i += 1) {
+    if (passedArgs[i] === '--add-dir') addDirValues.push(passedArgs[i + 1])
+  }
+  assert.deepEqual(addDirValues, [projA, projB])
+
+  // Older Claude builds that reject `--add-dir` set `noAddDir` and `cliFlagUnsupported`.
+  const oldEngine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+    env: { REJECT_ADD_DIR: '1' },
+  }, { findExecutable: path => path })
+  engines.push(oldEngine)
+
+  const rejectedSession = await oldEngine.open('s-old', { cwd: mainDir, extraDirs: [projA] })
+  let exitEvent
+  for (;;) {
+    const event = await rejectedSession.next()
+    if (event.type === 'error') { exitEvent = event; break }
+  }
+  assert.ok(exitEvent)
+  assert.equal(oldEngine.noAddDir, true)
+  assert.equal(rejectedSession.cliFlagUnsupported, true)
 })

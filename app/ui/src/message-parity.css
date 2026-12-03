@@ -255,6 +255,18 @@
   font-size:12.5px;
   color:var(--bt-danger);
 }
+.dsb-fb-hint{
+  margin:0;
+  font-size:12px;
+  line-height:17px;
+  color:var(--bt-ink-3);
+}
+.dsb-fb-confirmed{
+  font-size:12px;
+  line-height:18px;
+  color:var(--bt-green);
+  white-space:nowrap;
+}
 .dsb-fb-foot{
   display:flex;
   align-items:center;
@@ -338,10 +350,27 @@
   gap:8px;
   pointer-events:none;
 }
-.md_markdown .md-code-bar .md-copy{
-  position:static;
+.md_markdown .md-code-actions{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
   margin-left:auto;
   pointer-events:auto;
+}
+.md_markdown .md-code-bar .md-copy,
+.md_markdown .md-code-bar .md-wrap{
+  position:static;
+  pointer-events:auto;
+}
+.md_markdown .md-code[data-wrap] pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.md_markdown .md-code-bar .md-wrap[aria-pressed=true]{
+  opacity:1;
+  background:color-mix(in srgb,var(--bt-accent) 16%,var(--bt-main));
+  color:var(--bt-accent);
 }
 .md_markdown .md-code-lang{
   font-family:var(--bt-mono,ui-monospace,"SF Mono",Menlo,Consolas,monospace);

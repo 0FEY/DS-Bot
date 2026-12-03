@@ -17,6 +17,7 @@ const { outputFiles } = await build({
 })
 
 const react = {
+  Component: class {},
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
@@ -280,6 +281,28 @@ test('a chat\'s marks come from the inbox: what stops it, what does not, and its
   const group = waiting(['question', 'q3', { botId: 'reviewer', roomId: 'r1' }], ['room-paused', 'r1', { roomId: 'r1' }], ['goal', 'g1', { botId: 'reviewer', roomId: 'r1' }])
   assert.deepEqual(lines(group, { botId: 'reviewer' }), [null, null, false])
   assert.deepEqual(lines(group, { roomId: 'r1' }), ['Waiting for your answer', 'Paused', true])
+})
+
+test('a group secret marks only the Inbox, while a second private request still marks the Bot chat', () => {
+  const bot = { id: 'reviewer', name: 'Reviewer', sectionId: 'sec-1', createdAt: 1 }
+  const room = { id: 'r1', name: 'Review Group', members: [bot.id], createdAt: 2 }
+  const group = { id: 'group-key', roomId: room.id, sessionId: 'room-reviewer', status: 'pending' }
+  const own = { id: 'own-key', sessionId: bot.id, status: 'pending' }
+  const groupItem = ['secret', group.id, { botId: bot.id }]
+  const ownItem = ['secret', own.id, { botId: bot.id, sessionId: bot.id }]
+  const rosterOnlyGroup = { ...waiting(groupItem), secretRequests: { [bot.id]: [group] } }
+  const tree = renderSidebar({ bots: [bot], rooms: [room], sections: [{ id: 'sec-1', name: 'Review' }], rosterExtra: rosterOnlyGroup })
+  const [botRow] = walk(tree, node => node.props?.['data-bot-id'] === bot.id)
+  assert.ok(botRow)
+  assert.doesNotMatch(botRow.props['aria-label'], /Waiting for your approval/)
+  assert.equal(walk(botRow, node => classes(node).includes('bt-badge-alert')).length, 0)
+  assert.equal(walk(tree, node => node.props?.['data-kind'] === 'alert').length, 0)
+  assert.equal(waitsOf(rosterOnlyGroup, { roomId: room.id }).any, false)
+  const [badge] = walk(tree, node => classes(node).includes('bt-ib-badge'))
+  assert.equal(textOf(badge), '1')
+
+  const mixed = { ...waiting(groupItem, ownItem), secretRequests: { [bot.id]: [group, own] } }
+  assert.equal(waitsOf(mixed, { botId: bot.id }).blocking?.ref, own.id)
 })
 
 test('a Bot with a pending skill learning proposal shows alert badge, approval status text, and wait dot', () => {

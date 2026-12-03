@@ -31,10 +31,13 @@ after(() => {
 const settle = async (check, ms = 5000, label = 'condition not reached') => {
   const until = Date.now() + ms
   while (!check() && Date.now() < until) await delay(15)
-  assert.ok(check(), label)
+  assert.ok(check(), typeof label === 'function' ? label() : label)
 }
 
 const textOf = message => (message?.content ?? []).map(block => block.text ?? '').join('\n')
+// Tracks real unhashed SessionIds whose turn/end event has fired on each test host
+// (LlmAdapter.stream receives a hashed sessionId, so seenPrompts keys are not raw SessionIds).
+const completedTurnsByRoot = new WeakMap()
 
 // Boots a real DSH 0.2.2-rc.5 host stack (JSONL persistence on disk, SQLite
 // SessionQuery, WorkspaceRegistry, SessionTitle, AgentRegistry, AgentLoop,
@@ -67,6 +70,11 @@ async function createRealDshHost(t, {
 
   const seenPrompts = new Map()
   const seenSystems = new Map()
+  const completedTurns = new Set()
+  root.on('session/event', (session, event) => {
+    if (event?.type === 'turn/end' && typeof session?.id === 'string') completedTurns.add(session.id)
+  })
+  completedTurnsByRoot.set(root, completedTurns)
   const holdGate = Promise.withResolvers()
   const holdStarted = Promise.withResolvers()
   let heldOnce = false
@@ -258,13 +266,14 @@ const sendUser = (root, sessionId, text) => root.sessionController.prompt({
 
 const promptHistory = (seenPrompts) => [...seenPrompts.values()].flat()
 
-const waitKickoffs = async (root, rt, seenPrompts, sessionIds, label = 'kickoffs settled') => {
+const waitKickoffs = async (root, rt, _seenPrompts, sessionIds, label = 'kickoffs settled') => {
+  const completedTurns = completedTurnsByRoot.get(root)
   await settle(
     () => rt.sessionPoolStats().activeLeases === 0
-      && seenPrompts.size >= sessionIds.length
+      && sessionIds.every(id => completedTurns?.has(id) === true)
       && sessionIds.every(id => (root.agents.get(id)?.status ?? 'idle') === 'idle'),
     5000,
-    label,
+    () => `${label}: activeLeases=${rt.sessionPoolStats().activeLeases} completed=${JSON.stringify([...(completedTurns ?? [])])} expected=${JSON.stringify(sessionIds)} statuses=${JSON.stringify(sessionIds.map(id => root.agents.get(id)?.status))}`,
   )
 }
 
@@ -548,6 +557,7 @@ test('real DSH SessionController: active holds (running turn, lease, DSH job/sub
 
   // 9. Viewing an archived Session via `follow({ activate: true })` stays cold.
   await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.list().length, 0, 'all idle Agents unloaded before archiving')
   await root.workspaceRegistry.archiveSession(sid, { stopActivity: true })
   const archivedAbort = new AbortController()
   const archivedStream = root.sessionController.follow({ address: { kind: 'session', sessionId: sid }, activate: true }, archivedAbort.signal)
@@ -875,4 +885,56 @@ test('real DSH SessionController: flush failure aborts unload safely, isChecking
   await root.workspaceRegistry.archiveSession(sid, { stopActivity: true })
   await settle(() => root.agents.get(sid) === undefined, 3000, 'archived agent disposed')
   assert.equal(idleFlagDuringArchiveDispose, false, 'isIdleUnloading is false during agent/disposed for permanent archive')
+})
+
+test('real DSH SessionController: concurrent rt.save() / syncScopedTools during idle unload or after Agent disposal never throws INACTIVE_EFFECT', async (t) => {
+  const { root, rt, seenPrompts } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+
+  const bot = await rt.createBot({ name: 'DisposeRace', role: 'Tester', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await waitKickoffs(root, rt, seenPrompts, [sid])
+  const live = root.agents.get(sid)
+  assert.ok(live !== undefined, 'agent is live before unload')
+
+  // Hold teardown inside `awaitSessionRelease` so `rt.save()` -> `syncScopedTools()`
+  // runs after `releaseSession()` unscoped the Agent while it is still tearing down.
+  const releaseGate = Promise.withResolvers()
+  const releaseEntered = Promise.withResolvers()
+  const origAwaitRelease = rt.awaitSessionRelease
+  rt.awaitSessionRelease = async (id) => {
+    if (id === sid) {
+      releaseEntered.resolve()
+      await releaseGate.promise
+    }
+    return origAwaitRelease?.(id)
+  }
+
+  const evictPromise = rt.evictIdleSessions({ idleUnloadMs: 0 })
+  try {
+    await releaseEntered.promise
+    assert.equal(rt.isSessionDisposing(sid), true, 'session is marked disposing during release')
+    // Must neither throw nor re-attach scoped tools/shell shadows onto the disposing Agent.
+    await rt.save()
+    rt.syncScopedTools?.()
+    assert.deepEqual(rt.shadowShells?.(live), [], 'shadowShells skips Agent mid-teardown')
+  } finally {
+    rt.awaitSessionRelease = origAwaitRelease
+    releaseGate.resolve()
+  }
+
+  const evicted = await evictPromise
+  assert.deepEqual(evicted.evicted, [sid])
+  assert.equal(root.agents.get(sid), undefined, 'agent disposed')
+
+  // Even calling hideBotUnusedTools / shadowShells / rt.save directly against the
+  // now-inactive Agent reference must never throw Cordis INACTIVE_EFFECT.
+  assert.doesNotThrow(() => rt.hideBotUnusedTools?.(live))
+  assert.deepEqual(rt.shadowShells?.(live), [])
+  await rt.save()
+  const nextBot = await rt.createBot({ name: 'AfterDispose', role: 'Helper', model: 'pool-test/m1' })
+  await waitKickoffs(root, rt, seenPrompts, [rt.chatOf(nextBot.id)])
 })

@@ -15,7 +15,7 @@ import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
-import { normalizeFailureCode } from '../overload.js'
+import { isOutputConfigLimitMessage, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp } from './mcp.js'
@@ -58,6 +58,34 @@ const toolSignature = tools => (tools ?? []).map(tool => tool.name).sort().join(
 // A local CLI may have already performed actions before its request fails.
 const LOCAL_RETRY_POLICY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'local-agent')
 const APPROVE_TOOL = 'approve_agent_action'
+// Interactive user-card tools wait on human input; if a CLI's loopback MCP
+// transport reconnects and retries the exact same call before the card is
+// answered (even while the old SSE is still half-open), coalesce onto the
+// already-pending card instead of emitting a duplicate card (#2279).
+const DEDUP_OPEN_TOOLS = new Set(['ask_user'])
+
+function stableCallArgs(value) {
+  const canonical = (node, seen) => {
+    if (node === null || typeof node !== 'object') return node
+    if (seen.has(node)) throw new Error('circular')
+    seen.add(node)
+    try {
+      if (Array.isArray(node)) return node.map(item => canonical(item, seen))
+      const out = {}
+      for (const key of Object.keys(node).sort()) {
+        if (node[key] !== undefined) out[key] = canonical(node[key], seen)
+      }
+      return out
+    } finally {
+      seen.delete(node)
+    }
+  }
+  try {
+    return JSON.stringify(canonical(value ?? {}, new Set()))
+  } catch {
+    return undefined
+  }
+}
 // A CLI that answers its compaction command first and condenses after (Devin) says
 // that it started within this long, or it is taken to have condensed without a word.
 const COMPACT_START_MS = 15_000
@@ -1096,9 +1124,36 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.servedToolSig = sig
     live.notifiedToolSig = undefined
     const mcp = new LoopbackMcp(() => live.tools(), ({ name, arguments: args, callId }) => {
+      const argsKey = stableCallArgs(args)
+      if (argsKey !== undefined) {
+        for (const entry of live.pending.values()) {
+          if (entry.name !== name || entry.argsKey !== argsKey) continue
+          if (entry.detached !== true && !DEDUP_OPEN_TOOLS.has(name)) continue
+          return new Promise((resolve) => {
+            entry.waiters.set(callId, resolve)
+            entry.detached = false
+            entry.mcpCallId = callId
+          })
+        }
+      }
       const dshCallId = `dsbot-${callId}`
       return new Promise((resolve) => {
-        live.pending.set(dshCallId, { name, mcpCallId: callId, resolve })
+        const waiters = new Map([[callId, resolve]])
+        let resolved = false
+        live.pending.set(dshCallId, {
+          name,
+          argsKey,
+          mcpCallId: callId,
+          waiters,
+          detached: false,
+          resolve: (result) => {
+            if (resolved) return
+            resolved = true
+            const pendingWaiters = [...waiters.values()]
+            waiters.clear()
+            for (const waiter of pendingWaiters) waiter(result)
+          },
+        })
         live.push({ type: 'call', name, args, dshCallId })
       })
     }, {
@@ -1110,6 +1165,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       },
       onStreamsEmpty: () => {
         live.notifiedToolSig = undefined
+      },
+      onCallClosed: (closedCallId) => {
+        for (const entry of live.pending.values()) {
+          if (!entry.waiters?.delete(closedCallId)) continue
+          if (entry.waiters.size === 0) entry.detached = true
+          break
+        }
       },
     })
     await mcp.listen()
@@ -1128,6 +1190,18 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (options.purpose === 'compaction') {
       yield* digestChunks(options.messages)
       return
+    }
+    // A part-switch handoff note degrades to the same one-shot digest rather than ever
+    // opening a turn on the live CLI session it would freeze behind.
+    if (options.purpose === 'handoff') {
+      yield* digestChunks(options.messages)
+      return
+    }
+    // The steward needs a JSON decision a digest can never be; local parts ask their
+    // CLI through a one-off session instead, so a steward request reaching the live
+    // adapter is a routing bug worth failing loudly.
+    if (options.purpose === 'steward') {
+      throw new LlmError('steward decisions must not run on a live local-agent session', 'INVALID_REQUEST')
     }
     if (options.purpose === 'aside') {
       throw new LlmError('aside requests must not run on a live local-agent session', 'INVALID_REQUEST')
@@ -1214,6 +1288,19 @@ export class LocalAgentAdapter extends LlmAdapter {
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId))
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
+    const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
+    const extraDirsSig = JSON.stringify(extraDirs)
+    // Claude Code takes extra workspace roots as `--add-dir` spawn flags, so when a
+    // user changes them between turns, recycle an idle process so the next resume
+    // picks up the new directories.
+    if (live.engineSession !== undefined && live.spec.kind === 'claude' && live.state === 'idle' && live.extraDirsSig !== extraDirsSig) {
+      const stale = live.engineSession
+      live.engineSession = undefined
+      live.pumpToken = undefined
+      live.events.length = 0
+      await live.engine.closeSession?.(stale).catch(() => {})
+      live.engine.forget?.(sessionId)
+    }
 
     if (live.engineSession === undefined && live.forkFrom === true && (live.engine.forkSupported === false || this.isForkUnsupported(live.route))) {
       // Another task already discovered this CLI rejects `--fork-session`:
@@ -1266,6 +1353,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const isForkOpen = live.forkFrom === true && priorCliId !== undefined
       await this.openEngineSession(live, sessionId, permissionArgs => ({
         cwd,
+        extraDirs,
         mcp,
         resumeId: priorCliId,
         forkSession: isForkOpen,
@@ -1291,6 +1379,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (live.spec.kind === 'codex' || error?.code === 'LOCAL_AGENT_SESSION_LOST') await this.closeLive(live)
         },
       })
+      live.extraDirsSig = extraDirsSig
       if (live.dead || live.engineSession === undefined) {
         throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
       }
@@ -2069,9 +2158,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
+    const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
+    const extraDirsSig = JSON.stringify(extraDirs)
     const priorCliId = live.cliSessionId
     await this.openEngineSession(live, sessionId, permissionArgs => ({
       cwd,
+      extraDirs,
       mcp: undefined,
       resumeId: priorCliId,
       resumeOnly: priorCliId !== undefined,
@@ -2080,6 +2172,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       defaultEffort: live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined,
       effort: live.effort,
     }))
+    live.extraDirsSig = extraDirsSig
     if (live.dead || live.engineSession === undefined) {
       throw toLlmError(live.closeFailure?.error ?? new LlmError(`${live.spec.name} session closed while opening.`, 'LOCAL_AGENT_EXIT'), live)
     }
@@ -2457,8 +2550,8 @@ function toLlmError(error, live) {
     || /\brate[\s_-]?limit\b|too many requests|tokens per minute|\btpm\b|\brpm\b|requests per minute|\bquota\b|usage limit|insufficient[\s_-]?balance|credit balance|\bbilling\b/i.test(text)
     || isQuotaExceededError(text)
   // Reuse DSH's canonical overflow matcher without the ambiguous "too many tokens" clause.
-  const overflow = isContextWindowExceededError(text)
-    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text)
+  const overflow = !isOutputConfigLimitMessage(text) && (isContextWindowExceededError(text)
+    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text))
   const code = error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
     : upstreamCode !== undefined ? repairCode(upstreamCode) ?? upstreamCode
       : repairCode(error?.code) ?? (

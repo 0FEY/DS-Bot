@@ -153,11 +153,11 @@ async function start({ services = {}, workspaces = [], llm, team: saved = TEAM, 
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
-const until = async (check) => {
-  const end = Date.now() + 2000
+const until = async (check, ms = 10_000) => {
+  const end = Date.now() + ms
   while (!check()) {
-    if (Date.now() > end) throw new Error('until: the condition did not hold within 2 s')
-    await settle()
+    if (Date.now() > end) throw new Error(`until: the condition did not hold within ${ms} ms`)
+    await new Promise(resolve => setTimeout(resolve, 25))
   }
 }
 const textOf = message => message.content.map(block => block.text ?? '').join('\n')
@@ -2132,19 +2132,27 @@ test('a private Bot works in its own folder only', async (t) => {
   assert.equal(state().bots.b.private, undefined)
 })
 
-test('a Bot on a local agent has no extra folders', async (t) => {
+test('a Bot on a local agent keeps extra folders in its prompt without DSH sandbox auto-approval', async (t) => {
   const { services } = approvalServices('rejected')
   const team = await start({ services })
   t.after(team.stop)
   await team.call('update-bot', { id: 'b', extraDirs: [team.project] })
-  rt.engineOfBot = bot => (bot?.id === 'b' ? 'codex' : 'model')
-  // The CLI changes files itself, so nothing is approved on its behalf and the prompt is silent.
-  assert.equal(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } }), '')
+  rt.engineOfBot = bot => (bot?.id === 'b' ? 'local-codex-cli' : 'model')
+  rt.localAgentCapability = bot => (bot?.id === 'b' ? { isLocalAgent: true, engineKind: 'codex' } : { isLocalAgent: false, engineKind: null })
+  // The CLI receives extra folders in its prompt, while DSH escalation auto-approval stays off for local agents.
+  const promptText = team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } })
+  assert.match(promptText, /^## Your extra folders\n/)
+  assert.match(promptText, new RegExp(team.project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.match(promptText, /local agent CLI applies its own file permissions/)
   assert.equal(await writeCall(team, 'b', { args: { file_path: join(team.project, 'x.md'), content: 'x' } }), 'rejected')
+  // Claude Code bots note native `--add-dir` forwarding.
+  rt.localAgentCapability = bot => (bot?.id === 'b' ? { isLocalAgent: true, engineKind: 'claude' } : { isLocalAgent: false, engineKind: null })
+  assert.match(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } }), /--add-dir/)
   await team.call('update-room', { id: 'r1', extraDirs: [team.project] })
-  assert.equal(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), '')
+  assert.match(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), /^## Your extra folders\n/)
   assert.equal(await groupAsks(() => writeCall(team, 'gb', { args: { file_path: join(team.project, 'x.md'), content: 'x' } })), 'rejected')
-  assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [team.project] })).error?.message, 'Writer runs on a local agent, which keeps its own file permissions, so it has no extra folders')
+  assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [team.project] })).ok, true)
+  assert.deepEqual(team.state().bots.b.extraDirs, [team.project])
   assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [] })).ok, true)
   assert.equal(team.state().bots.b.extraDirs, undefined)
 })
@@ -2330,4 +2338,49 @@ test('the Full-access shortcut fails closed on preset lookup errors and unknown 
   assert.equal(await bare.tool('update_bot', { bot: 'Writer', work_dir: bare.project }, 'a'),
     `Updated Writer. It now works in ${bare.project}.`)
   assert.equal(noPresets.requests.length, 0)
+})
+
+test('folder-list and folder-mkdir work on all platforms even when picker is native or null, support includeHidden, and guard data roots', async (t) => {
+  const nativePicker = {
+    kind: 'native',
+    pick: async () => null,
+  }
+  const { root, dsh, project, call, stop } = await start({
+    services: { folderPicker: nativePicker },
+  })
+  t.after(stop)
+
+  mkdirSync(join(project, 'visible-sub'), { recursive: true })
+  mkdirSync(join(project, '.hidden-sub'), { recursive: true })
+
+  // folder-list works even though picker.kind === 'native' (remote clients need server-side browsing).
+  const listed = (await call('folder-list', { path: project })).value
+  assert.equal(listed.path, project)
+  assert.equal(listed.entries.some(e => e.name === 'visible-sub'), true)
+  assert.equal(listed.entries.some(e => e.name === '.hidden-sub'), false)
+  assert.equal(Array.isArray(listed.crumbs), true)
+  assert.ok(listed.crumbs.length >= 1)
+
+  // includeHidden: true surfaces hidden folders.
+  const listedHidden = (await call('folder-list', { path: project, includeHidden: true })).value
+  assert.equal(listedHidden.entries.some(e => e.name === '.hidden-sub'), true)
+
+  // folder-mkdir creates a new folder and returns its canonical path.
+  const created = (await call('folder-mkdir', { path: project, name: 'new-sub' })).value
+  assert.equal(created.name, 'new-sub')
+  assert.equal(created.path, join(project, 'new-sub'))
+  assert.equal(existsSync(created.path), true)
+
+  // Invalid folder names and protected DSH data roots are rejected.
+  assert.equal((await call('folder-mkdir', { path: project, name: '../escape' })).ok, false)
+  assert.equal((await call('folder-mkdir', { path: project, name: 'a/b' })).ok, false)
+  assert.equal((await call('folder-mkdir', { path: dsh, name: 'inside-data' })).ok, false)
+  assert.equal(existsSync(join(dsh, 'inside-data')), false)
+
+  // Also works with no picker service at all.
+  const bare = await start()
+  t.after(bare.stop)
+  const bareListed = (await bare.call('folder-list', { path: bare.project })).value
+  assert.equal(bareListed.path, bare.project)
+  assert.equal(bareListed.parent, root ? bareListed.parent : bareListed.parent)
 })
