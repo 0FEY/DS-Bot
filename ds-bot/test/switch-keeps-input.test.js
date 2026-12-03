@@ -370,6 +370,40 @@ for (const committed of [false, true]) {
   })
 }
 
+test('a partially forwarded batch runs once across a second part switch', async t => {
+  const host = await start()
+  t.after(host.stop)
+  const { rt, agentOf, emit } = host
+  const nextPart = async sid => {
+    const reply = await host.call('new-part', { botId: 'b', sessionId: sid, manual: true, clean: true })
+    assert.equal(reply.ok, true, JSON.stringify(reply))
+    await until(() => host.archived.some(([id]) => id === sid))
+    return rt.chatOf('b')
+  }
+  const middle = await nextPart('b')
+  const a = said('a-late', 'First late input')
+  const b = said('b-late', 'Second late input')
+  const executions = []
+  const finish = (sid, message, turn) => {
+    emit(sid, 'turn/start', { turn })
+    emit(sid, 'user/message', message)
+    emit(sid, 'turn/end', { turn, reason: { kind: 'completed' } })
+    executions.push([sid, message.source.transferId])
+  }
+  agentOf(middle).followup = message => {
+    if (message.source.transferId === b.id) throw new Error('second input refused')
+    finish(middle, message, 1)
+  }
+  await host.preStep('b', [a, b])
+  assert.deepEqual(executions, [[middle, a.id]])
+  assert.ok(host.state().switching.b)
+  const last = await nextPart(middle)
+  agentOf(last).followup = message => finish(last, message, executions.length + 1)
+  await rt.heldBack()
+  assert.deepEqual(executions, [[middle, a.id], [last, b.id]])
+  assert.deepEqual(agentOf('b').inbox.nextTurn, [])
+})
+
 for (const failure of ['successor refusal', 'disk full', 'plugin unload']) {
   test(`late input on an earlier part survives ${failure} and reaches the successor once`, async t => {
     const host = await start()

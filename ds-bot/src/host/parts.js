@@ -2905,7 +2905,7 @@ export function install(rt) {
 
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
-  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false } = {}) {
+  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false, onForwarded } = {}) {
     if (target === undefined || messages.length === 0) return
     await rt.ensureCapabilities(target)
     const agent = await rt.resolveAgent(target)
@@ -2914,7 +2914,14 @@ export function install(rt) {
     const { seenTransferIds, seenExchangeIds } = collectTargetSeen(agent)
     const recoveryEntry = recordToolHistoryRecovery ? toolHistoryRecovered.get(target) : undefined
     let flushNeeded = false
-    for (const message of messages) {
+    for (const [index, message] of messages.entries()) {
+      if (onForwarded && index > 0) {
+        // The old part may retry against a different successor. Retire its prefix
+        // only after the current successor has made that prefix durable.
+        if (flushNeeded) await ctx.sessions.flush(agent.session)
+        onForwarded(index)
+        flushNeeded = false
+      }
       const kind = message.source?.kind
       // DSH's notice of a folder change is about the Session it was queued in; the part
       // that goes on has its own folder, which its handoff names.
@@ -4686,8 +4693,12 @@ export function install(rt) {
             registerToolHistoryRecoveryMessages(target, payload.messages)
           }
         }
-        await forward(past, payload.messages, target, { recordToolHistoryRecovery: switchingRepair }).catch(async error => {
-          restore(agent, payload.messages)
+        let forwarded = 0
+        await forward(past, payload.messages, target, {
+          recordToolHistoryRecovery: switchingRepair,
+          onForwarded: count => { forwarded = count },
+        }).catch(async error => {
+          restore(agent, payload.messages.slice(forwarded))
           const job = switches.get(agent.id)
           if (job !== undefined) job.kept = true
           state.switching[agent.id] ??= { ...past }
