@@ -37326,12 +37326,20 @@ body{--bt-msg-w:.8;--bt-flat-w:1}
 .bt-msg[data-join-top]>.bt-msg-line>.bt-bubble{border-start-start-radius:4px}
 .bt-msg[data-join-bottom]>.bt-msg-line>.bt-bubble{border-end-start-radius:4px}
 .bt-bubble .bt-md>*+*{margin-top:10px}
-.bt-bubble .bt-md{color:inherit!important;font-size:inherit!important;line-height:inherit!important}
+.bt-bubble .bt-md>*+:is(h1,h2){margin-top:16px}
+.bt-bubble .bt-md>*+h3{margin-top:14px}
+.bt-bubble .bt-md>:is(h1,h2,h3)+*{margin-top:8px}
+.bt-bubble .bt-md{color:color-mix(in srgb,var(--bt-ink) 88%,transparent)!important;font-size:inherit!important;line-height:inherit!important}
+body[data-ds-dark-theme] .bt-bubble .bt-md{color:color-mix(in srgb,var(--bt-ink) 86%,transparent)!important}
+.bt-bubble .bt-md strong{font-weight:650;color:var(--bt-ink)}
 .bt-bubble p{margin:0}
 .bt-bubble p + p{margin-top:6px}
 .bt-bubble ul,.bt-bubble ol{margin:4px 0;padding-left:20px}
+.bt-bubble .bt-md ul.contains-task-list{padding-left:2px}
 .bt-bubble .bt-md li+li{margin-top:6px}
-.bt-bubble .bt-md li::marker{color:var(--bt-ink-2)}
+.bt-bubble .bt-md li>:is(ul,ol){margin-top:4px}
+.bt-bubble .bt-md li>p+p{margin-top:6px}
+.bt-bubble .bt-md li::marker{color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
 /* line-height:1 keeps the monospace line box from making an inline code line taller. */
 .bt-bubble .bt-md :not(pre)>code{line-height:1;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .bt-bubble :is(img,video),.bt-ububble :is(img,video){max-width:100%;height:auto}
