@@ -475,10 +475,11 @@ test('W6 PR C: running Enter defaults to queue, setting flips to steer, Cmd/Ctrl
     actions,
     classicCatalog: { skills: [{ name: 'review', description: 'Code review' }] },
   })
-  assert.ok(dmCmds.some(c => c.code === '/side'), 'Bot DM slash menu should expose /side')
+  const sideCmd = dmCmds.find(c => c.code === '/side')
+  assert.ok(sideCmd, 'Bot DM slash menu should expose /side')
+  assert.equal(sideCmd.kind, 'insert', 'Bot DM /side menu item inserts /side prefix so user can type a side question')
+  assert.equal(sideCmd.insertText, '/side ')
   assert.ok(dmCmds.some(c => c.code === '/review' && c.kind === 'insert'), 'Bot slash menu should include skills')
-  dmCmds.find(c => c.code === '/side').run()
-  assert.deepEqual(ran[0], ['side', 'b1'])
 
   const dmFiles = buildComposerMenuItems({
     mode: 'mention',
@@ -813,7 +814,7 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
     canOpenFiles: () => false,
     canOpenTerminal: () => false,
   }
-  let rejectSend
+  let rejectSend = null
   const roster = makeRoster()
   const addFilesRef = { current: null }
   const inst = mount(Composer, {
@@ -842,43 +843,70 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
   assert.equal(imgAttempts, 1)
   assert.equal(fileAttempts, 1)
 
-  // Click Send while both are still uploading; then user starts typing the next message so failure goes to FailedSendBar.
-  const sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  // Clicking Send while uploading is blocked and surfaces an inline notice instead of dispatching onSend.
+  let sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  assert.equal(sendBtn.props.disabled, true, 'Send button must stay disabled while attachments are uploading')
+  sendBtn.props.onClick()
+  tree = inst.render()
+  assert.equal(rejectSend, null, 'onSend must not run while attachments are uploading')
+  assert.ok(JSON.stringify(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Still uploading'))
+
+  // If an upload fails, Send stays blocked with an error notice until retried or removed.
+  failPendingUpload()
+  resolveReadyUpload()
+  await tick()
+  await tick()
+  tree = inst.render()
+  sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  assert.equal(sendBtn.props.disabled, true, 'Send button must stay disabled when an attachment failed to upload')
+  sendBtn.props.onClick()
+  tree = inst.render()
+  assert.equal(rejectSend, null, 'onSend must not run when an attachment failed')
+  assert.ok(JSON.stringify(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Remove or retry failed attachments'))
+
+  // Retry the failed image, settle it, then click Send and type a next draft before onSend fails.
+  const retryBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-retry')[0]
+  assert.ok(retryBtn, 'failed image shows retry button')
+  retryBtn.props.onClick()
+  await tick()
+  tree = inst.render()
+  assert.equal(imgAttempts, 2)
+  resolveRestoredUpload()
+  await tick()
+  await tick()
+  tree = inst.render()
+  sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  assert.equal(sendBtn.props.disabled, false, 'Send button enables once all attachments are ready')
   sendBtn.props.onClick()
   tree = inst.render()
   const ta = all(tree, n => n.type === 'textarea')[0]
   ta.props.onChange({ target: { value: 'next draft', selectionStart: 10 } })
   tree = inst.render()
 
-  // Settle docFile as ready while imgFile is still uploading, then reject onSend.
-  resolveReadyUpload()
-  await tick()
-  await tick()
   rejectSend(new Error('Send failed'))
   await tick()
   await tick()
   tree = inst.render()
-  // Even if the superseded first upload rejects later, FailedSendBar must already have normalized it.
-  failPendingUpload()
-  await tick()
 
-  // FailedSendBar snapshot must have settled ready status for docFile and error (never 'uploading') for imgFile.
+  // FailedSendBar snapshot must never store stale uploading status and preserves settled ready attachments.
   const savedEntries = pendingFailedByChat.get('b1') ?? []
   assert.equal(savedEntries.length, 1)
   const [savedImg, savedDoc] = savedEntries[0].items
-  assert.equal(savedImg.status, 'error', 'FailedSendBar must never store stale uploading status')
-  assert.equal(savedImg.stagedId, null)
+  assert.equal(savedImg.status, 'ready')
+  assert.equal(savedImg.stagedId, 'img-restored-2')
   assert.equal(savedDoc.status, 'ready', 'FailedSendBar must preserve already-settled ready attachment')
   assert.equal(savedDoc.stagedId, 'file-ready-1')
 
   // Clicking "Restore to input" re-triggers upload ONLY for the unstaged image, not the already-staged file.
+  savedImg.status = 'error'
+  savedImg.stagedId = null
   const restoreBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0]
   assert.ok(restoreBtn, 'FailedSendBar should render Restore button')
   restoreBtn.props.onClick()
   tree = inst.render()
   await tick()
   tree = inst.render()
-  assert.equal(imgAttempts, 2, 'restoreFailedSend must re-trigger upload for unstaged attachment')
+  assert.equal(imgAttempts, 3, 'restoreFailedSend must re-trigger upload for unstaged attachment')
   assert.equal(fileAttempts, 1, 'restoreFailedSend must NOT re-upload an already-ready staged attachment')
   const restoredThumb = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
   assert.equal(restoredThumb.props['data-status'], 'uploading')

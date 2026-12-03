@@ -630,11 +630,17 @@ export function cleanText(text, { redact = value => value, home = homedir(), max
 
 const errorText = error => `${error.name && error.name !== 'Error' ? `${error.name}: ` : ''}${error.message}`
 
+const isAuthLikeTurnEntry = entry => entry?.source === 'turn' && (
+  entry.code === 'AUTH' || entry.code === 'HTTP_401' || entry.code === 'HTTP_403'
+  || (entry.code !== 'CONTENT_POLICY' && entry.code !== 'CONTENT_REFUSED' && (Number(entry.status) === 401 || Number(entry.status) === 403))
+)
+
 // One log line, as the downloaded log and the report show it.
 export function entryLine(entry) {
   const where = [entry.bot, entry.where].filter(Boolean).join(' · ')
   const code = entry.code ? ` [${entry.code}${entry.status ? ` ${entry.status}` : ''}]` : ''
-  return `${new Date(entry.time).toISOString()} ${entry.level.toUpperCase()} ${entry.source}${where ? ` (${where})` : ''}${code} ${entry.text}`
+  const text = isAuthLikeTurnEntry(entry) ? 'the model call failed' : entry.text
+  return `${new Date(entry.time).toISOString()} ${entry.level.toUpperCase()} ${entry.source}${where ? ` (${where})` : ''}${code} ${text}`
 }
 
 // The Markdown block for an issue. `facts` come from this host, `client` from the
@@ -989,7 +995,7 @@ export function install(rt) {
     const cleanBody = value => cleanStrict(value, privateSource)
     const out = {
       ...entry,
-      text: cleanBody(entry.text),
+      text: isAuthLikeTurnEntry(entry) ? 'the model call failed' : cleanBody(entry.text),
       ...(entry.stack ? { stack: cleanBody(entry.stack) } : {}),
     }
     for (const key of ['code', 'status', 'requestId']) {

@@ -899,16 +899,50 @@ test('in admin mode a sole admin that passes leaves the group a notice', async (
   assert.equal(notices.length, 1, 'the group is told once')
   assert.deepEqual({ reason: notices[0].reason, names: notices[0].names },
     { reason: 'admin-passed', names: ['Chief'] })
-  assert.match(lineText(notices[0]), /did not answer or call anyone/)
-  assert.match(lineText(notices[0]), /@Name/)
+  const notice = /Chief did not answer or delegate to anyone\. The user can address a member with @Name\./
+  assert.match(lineText(notices[0]), notice)
 
   // The notice is in the group: the next member to speak reads it.
   await emit(room.id, userMessage('Anyone there?'))
   const next = relay(room.id, 'relay-2')
   const turn = await turnFor(sent, first)
-  assert.match(turn.message.content[0].text, /did not answer or call anyone/)
+  assert.match(turn.message.content[0].text, notice)
   await answer(turn.sessionId, turn.message.source.exchangeId, 'Here.', 2)
   await next
+})
+
+test('in admin mode a private secret handoff does not leave a no-answer notice', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = (await call('state', {})).value.mainBotId
+  await call('update-room', { id: room.id, mode: 'admin' })
+
+  await emit(room.id, userMessage('Check the service.'))
+  const running = relay(room.id, 'secret-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  await answer(first.sessionId, first.message.source.exchangeId, '', 1, { during: async () => {
+    let concluded = false
+    const request = rt.teamTools.find(tool => tool.name === 'request_secret')
+    assert.match(await request.execute({ name: 'SERVICE_KEY', purpose: 'Check the service' }, {
+      agent: { id: first.sessionId }, concludeTurn() { concluded = true },
+    }), /waiting/i)
+    assert.equal(concluded, true)
+  } })
+  const result = JSON.parse(await running)
+  assert.equal(rt.state.secretRequests[chief][0].status, 'pending')
+  const log = rt.roomOf(room.id).log
+  assert.ok(log.some(line => line.text === 'Waiting for the user to answer a private request.'))
+  assert.equal(result.replies.some(reply => reply.kind === 'admin-passed'), false)
+  assert.equal(log.some(line => line.reason === 'admin-passed'), false)
+
+  await emit(room.id, userMessage('Anything else?'))
+  const next = relay(room.id, 'silent-round')
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  await answer(second.sessionId, second.message.source.exchangeId, '[PASS]', 2)
+  assert.ok(JSON.parse(await next).replies.some(reply => reply.kind === 'admin-passed'))
 })
 
 test('in admin mode an admin that answers leaves the group no notice', async (t) => {

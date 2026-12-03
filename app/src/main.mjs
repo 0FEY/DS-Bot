@@ -5,7 +5,7 @@
 // the team window hides it; the tray brings it back and its Quit ends the app (shell.mjs). Only
 // what the start window and the tray need is imported up front; the rest loads once the start
 // window is up (docs/plans/2026-10-26-start-window.md §11).
-import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
 import { createChatGPTSignIn } from './chatgpt-signin.mjs'
 import { createChatGPTRelay } from './chatgpt-relay.mjs'
 import { createChatGPTBridge } from './chatgpt-bridge.mjs'
@@ -70,7 +70,8 @@ const IPC = {
   appUpdateDownload: 'ds-bot:app-update-download', appUpdateAuto: 'ds-bot:app-update-auto',
   appUpdateChanged: 'ds-bot:app-update-changed',
   idleSeconds: 'ds-bot:idle-seconds', computer: 'ds-bot:computer', computerAction: 'ds-bot:computer-action', computerCursor: 'ds-bot:computer-cursor',
-  notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge', openSession: 'ds-bot:open-session',
+  notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge',
+  trayBots: 'ds-bot:tray-bots', openSession: 'ds-bot:open-session', openSettings: 'ds-bot:open-settings',
   syncShortcuts: 'ds-bot:sync-shortcuts', shortcut: 'ds-bot:shortcut',
   openInAppList: 'ds-bot:open-in-app-list', openInAppOpen: 'ds-bot:open-in-app-open',
   startDrag: 'ds-bot:start-drag', copyImage: 'ds-bot:copy-image', saveImage: 'ds-bot:save-image',
@@ -130,6 +131,8 @@ let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, u
 let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readAutoUpdate, writeAutoUpdate, getDshRuntimeVersion, electronUpdater
 
 let mainWindow
+let mainReady = false
+let pendingTrayAction
 // Settles once the hidden team window exists.
 let mainCreated
 let startWindow
@@ -278,6 +281,7 @@ const pickers = new Pickers({ ipcMain, getPath: name => app.getPath(name) })
 const shell = createShell({
   electron: { app, Menu, Tray, powerMonitor },
   platform: process.platform,
+  osRelease: release(),
   messages: () => shellText(),
   trayImage: () => trayImage(),
   window: () => mainWindow,
@@ -292,6 +296,10 @@ const shell = createShell({
   quit: () => { app.quit() },
   // A tray entry's Stop (or Stop all) goes back to the page, which owns the actions.
   computer: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
+  openSession: (sessionId) => { deliverToMain(IPC.openSession, sessionId) },
+  openSettings: () => { deliverToMain(IPC.openSettings) },
+  settingsAccelerator: 'CommandOrControl+,',
+  createIcon: trayBotIcon,
   busy: () => copying !== undefined,
   // Before the first run has chosen its places there is no window to show, and before the
   // first load of the Host there is no address to load.
@@ -1091,7 +1099,13 @@ function handleIpc() {
   })
   ipcMain.on(IPC.badge, (event, count) => {
     if (!fromWindow(event)) return
-    try { app.setBadgeCount(process.platform === 'darwin' || process.platform === 'linux' ? badgeCount(count) : 0) } catch { /* no dock here */ }
+    const value = badgeCount(count)
+    shell.setBadge(value)
+    try { app.setBadgeCount(process.platform === 'darwin' || process.platform === 'linux' ? value : 0) } catch { /* no dock here */ }
+  })
+  ipcMain.on(IPC.trayBots, (event, payload) => {
+    if (!fromWindow(event)) return
+    shell.setBots(payload)
   })
   app.on('browser-window-focus', () => notifications.clear())
   const computerCursor = createComputerCursor({ BrowserWindow, screen, platform: process.platform, log: logs })
@@ -1113,6 +1127,7 @@ function handleIpc() {
   powerMonitor.on('resume', onResume)
   powerMonitor.on('unlock-screen', onUnlockScreen)
   app.on('before-quit', () => {
+    pendingTrayAction = undefined
     powerMonitor.off?.('suspend', onSuspend)
     powerMonitor.off?.('lock-screen', onLockScreen)
     powerMonitor.off?.('resume', onResume)
@@ -1124,7 +1139,12 @@ function handleIpc() {
     if (!fromWindow(event)) return ''
     return preferredSystemLanguage()
   })
-  ipcMain.on(IPC.ready, (event, report) => { if (fromWindow(event)) startWindow.ready(report) })
+  ipcMain.on(IPC.ready, (event, report) => {
+    if (!fromWindow(event)) return
+    mainReady = true
+    startWindow.ready(report)
+    flushPendingTrayAction()
+  })
   // It has drawn the whale the start window hands over: the windows cross-fade.
   ipcMain.on(IPC.handoffReady, (event) => { if (fromWindow(event)) startWindow.teamReady() })
   ipcMain.on(IPC.cardShown, (event, id) => { if (fromWindow(event)) cards.get(id)?.shown() })
@@ -1589,12 +1609,6 @@ function handleIpc() {
     if (!buf) return { ok: false, error: 'invalid-image' }
     const img = nativeImage.createFromBuffer(buf)
     if (img.isEmpty()) return { ok: false, error: 'unsupported-image' }
-    if (typeof clipboard.write === 'function' && typeof ClipboardItem === 'function') {
-      const png = img.toPNG()
-      const blob = new Blob([png], { type: 'image/png' })
-      await clipboard.write([new ClipboardItem({ 'image/png': blob })])
-      return { ok: true }
-    }
     if (typeof clipboard.writeImage === 'function') {
       clipboard.writeImage(img)
       return { ok: true }
@@ -2057,6 +2071,7 @@ function createWindow() {
   })
   if (material === 'vibrancy') keepVibrancy(win, sidebarFill)
   mainWindow = win
+  mainReady = false
   if (!rebuilt) startWindow.placeMain(win)
   else win.setBounds(initialBounds)
   let rebuiltReady = !(rebuilt && savedBounds?.maximized === true)
@@ -2081,6 +2096,7 @@ function createWindow() {
     boundsWatcher.dispose()
     if (mainWindow !== win) return
     mainWindow = undefined
+    mainReady = false
     // The Bot browsers' tabs belonged to this window; they wait for the next one.
     botViews.release()
   })
@@ -2096,6 +2112,9 @@ function createWindow() {
     openExternal: url => electronShell.openExternal(url),
     getLang: () => langOf(preferredSystemLanguage() || app.getLocale()),
     isPackaged: app.isPackaged,
+  })
+  contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (mainWindow === win && isMainFrame && !isInPlace) mainReady = false
   })
   // The session is the same for every window of the app, so the handler is bound once.
   if (!downloadsBound) {
@@ -2157,7 +2176,7 @@ function createWindow() {
     child.webContents.on('will-redirect', away)
   })
   contents.on('will-frame-navigate', (details) => {
-    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin)) return
+    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame)) return
     details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {
@@ -2236,6 +2255,40 @@ async function hostCookie() {
     console.error(error)
     return false
   }
+}
+
+function deliverToMain(channel, arg) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainReady && !mainWindow.webContents.isLoading()) {
+    if (arg === undefined) mainWindow.webContents.send(channel)
+    else mainWindow.webContents.send(channel, arg)
+    return
+  }
+  pendingTrayAction = { channel, arg }
+}
+
+function flushPendingTrayAction() {
+  if (pendingTrayAction === undefined || !mainWindow || mainWindow.isDestroyed()) return
+  const action = pendingTrayAction
+  pendingTrayAction = undefined
+  if (action.arg === undefined) mainWindow.webContents.send(action.channel)
+  else mainWindow.webContents.send(action.channel, action.arg)
+}
+
+function trayBotIcon(dataUrl) {
+  if (typeof dataUrl !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(dataUrl) || dataUrl.length > 16384) return undefined
+  const decoded = nativeImage.createFromDataURL(dataUrl)
+  if (decoded.isEmpty()) return undefined
+  const size = decoded.getSize()
+  if (size.width <= 0 || size.height <= 0) return undefined
+  const dip = process.platform === 'darwin' ? 18 : 16
+  const icon = nativeImage.createEmpty()
+  const lo = size.width === dip && size.height === dip ? decoded : decoded.resize({ width: dip, height: dip })
+  icon.addRepresentation({ scaleFactor: 1, width: dip, height: dip, buffer: lo.toPNG() })
+  if (size.width >= dip * 2 && size.height >= dip * 2) {
+    const hi = size.width === dip * 2 && size.height === dip * 2 ? decoded : decoded.resize({ width: dip * 2, height: dip * 2 })
+    icon.addRepresentation({ scaleFactor: 2, width: dip * 2, height: dip * 2, buffer: hi.toPNG() })
+  }
+  return icon
 }
 
 // The mark of the tray: the file of this platform, and on macOS the template that follows the

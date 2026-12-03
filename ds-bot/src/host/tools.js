@@ -16,6 +16,7 @@ import {
   SOURCE_KIND,
   TASK_HIDDEN_TEAM_TOOLS,
   TEXT_KEPT,
+  VAULT_SHELL_TOOL,
 } from './constants.js'
 import { within } from './folders.js'
 import { missingFileRefs } from './claims.js'
@@ -173,7 +174,7 @@ const DELEGATION_REFUSAL = 'Bots do not start subagents, teammates or workflows.
 const MODE_PARAM = {
   type: 'string',
   enum: ROOM_MODES,
-  description: '"everyone": every member answers a plain message in turn, admin first. "admin" (the default): a plain message goes to the admin, who calls others with @Name. @mentions always choose who answers.',
+  description: '"everyone" invites every member to answer a plain user message in turn, with the admin first. "admin" (the default) sends a plain user message to the admin, who can assign work with delegate_work. The user can address members with @Name in either mode.',
 }
 // Roster storage cuts a longer role label, so the tools refuse one rather than save it cut.
 function roleProblem(role) {
@@ -512,10 +513,17 @@ export function install(rt) {
     const senderReturn = rt.returnAddress?.({ sessionId: fromSessionId, fromPart, botId: sender.id, workId: parentWorkId })
       ?? foregroundAddress(sender.id)
 
+    const markUnsent = (err) => {
+      if (err && typeof err === 'object' && err.requestOutcome === undefined) {
+        err.requestOutcome = 'unsent'
+      }
+      return err
+    }
+
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
         const fgTarget = rt.ensureForegroundWorkForBot?.(target.id)
-        if (fgTarget === undefined) refuse(`Unknown Bot ${target.name}.`)
+        if (fgTarget === undefined) throw markUnsent(new Error(`Unknown Bot ${target.name}.`))
         const userPayload = {
           role: 'request',
           audience: 'user',
@@ -535,8 +543,9 @@ export function install(rt) {
           exchangeId,
           pairExchange: { id: exchangeId, from: sender.id, to: target.id },
         }
+        let admittedSeq
         if (typeof rt.admitUserDelegation === 'function') {
-          rt.admitUserDelegation({
+          const admitted = rt.admitUserDelegation({
             callerBotId: sender.id,
             calleeBotId: target.id,
             title: text,
@@ -549,8 +558,9 @@ export function install(rt) {
             payload: userPayload,
             fgWorkId: fgTarget.workId,
           })
+          if (admitted?.deduplicated !== true) admittedSeq = admitted?.seq
         } else {
-          rt.coordDb.receiveMessage({
+          const received = rt.coordDb.receiveMessage({
             workId: fgTarget.workId,
             kind: 'request',
             dedupKey: request?.dedupKey ?? `delegate_user:${exchangeId}`,
@@ -561,7 +571,33 @@ export function install(rt) {
             priority: 'foreground',
             wake: true,
           })
+          if (received?.deduplicated !== true) admittedSeq = received?.message?.seq
         }
+
+        let userDispatchError
+        try {
+          await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId, throwOnError: true })
+        } catch (error) {
+          userDispatchError = error
+          const fgNow = rt.coordDb?.getWork?.(fgTarget.workId)
+          const heldOrAdopted = error?.delivered === true
+            || error?.adoptedLive === true
+            || fgNow?.status === 'needs_verification'
+            || fgNow?.status === 'paused'
+          if (error?.code !== 'EIO' && !heldOrAdopted) {
+            if (error?.delivered !== true && admittedSeq !== undefined && fgNow !== undefined && fgNow.status !== 'running' && fgNow.status !== 'needs_verification' && fgNow.activeDeliveryKey === null) {
+              const dropped = rt.coordDb?.dropUnreadInboxSeq?.(fgTarget.workId, admittedSeq)
+              if (dropped === true && error?.sendAttempted !== true) markUnsent(error)
+            }
+            throw error
+          }
+        }
+
+        const finalFg = rt.coordDb?.getWork?.(fgTarget.workId)
+        const finalFgStatus = finalFg?.status
+        const userDeliveredNow = userDispatchError?.delivered === true
+          || (userDispatchError === undefined && admittedSeq !== undefined && finalFgStatus === 'running' && (finalFg?.lastDeliveredSeq ?? 0) >= admittedSeq)
+
         void Promise.resolve(rt.recordPairExchange?.({
           id: exchangeId,
           from: sender.id,
@@ -573,9 +609,19 @@ export function install(rt) {
           length: long.length,
           files: long.files,
           audience: 'user',
-          delivered: typeof rt.markPairExchangeDelivered !== 'function',
+          delivered: typeof rt.markPairExchangeDelivered !== 'function' || userDeliveredNow,
         })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
-        await rt.kickScheduler({ botId: target.id, workId: fgTarget.workId })
+
+        const transientUserIo = userDispatchError !== undefined && userDispatchError?.delivered !== true
+        const userIoLabel = userDispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
+        if (finalFgStatus === 'needs_verification' || finalFgStatus === 'paused') {
+          return userDispatchError !== undefined
+            ? `Delivery to ${target.name} hit ${userIoLabel} and could not be verified, so its chat is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution), and do not point the user to ${target.name}'s chat as if it already started.`
+            : `Queued for ${target.name}, whose chat is currently paused waiting for verification (the user must continue or cancel it from the paused work card before it runs). Do not re-send it; tell the user to check ${target.name}'s paused card.`
+        }
+        if (transientUserIo && finalFgStatus === 'queued') {
+          return `Delegated to ${target.name} (queued for retry after a transient I/O error; not delivered yet). Once delivered, it will answer the user in its own chat and nothing comes back to you; do not re-send it.`
+        }
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
       }
 
@@ -650,26 +696,64 @@ export function install(rt) {
         })
       } catch (error) {
         rt.dropWork?.(created.workId)
-        throw error
+        throw markUnsent(error)
       }
 
+      let dispatchError
       try {
         await rt.kickScheduler({ botId: target.id, workId: created.workId, throwOnError: true })
       } catch (error) {
-        if (error?.code !== 'EIO') {
-          const w = rt.coordDb?.getWork?.(created.workId)
+        dispatchError = error
+        const w = rt.coordDb?.getWork?.(created.workId)
+        const heldOrAdopted = error?.adoptedLive === true
+          || w?.status === 'needs_verification'
+          || w?.status === 'paused'
+        if (error?.code !== 'EIO' && !heldOrAdopted) {
           if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.status !== 'needs_verification' && w.activeDeliveryKey === null) {
             rt.dropWork?.(created.workId)
+            if (error?.sendAttempted !== true) markUnsent(error)
           }
           throw error
         }
       }
+
+      const finalWork = rt.coordDb?.getWork?.(created.workId)
+      const finalStatus = finalWork?.status
+      if ((finalStatus === 'failed' || finalStatus === 'stopped')
+        && dispatchError?.delivered !== true
+        && (dispatchError !== undefined || (finalWork?.deliveryAttempt ?? 0) === 0)) {
+        const fatalErr = dispatchError ?? new Error(finalWork?.error?.message ?? `Could not deliver work to ${target.name}.`)
+        if (fatalErr?.sendAttempted !== true) markUnsent(fatalErr)
+        throw fatalErr
+      }
+
       const label = created.workRef ? ` work #${created.workRef}` : ''
+      const workNoun = label || ' work'
+      const theWork = label || ' the work'
       const parentResolved = parentWorkId ? rt.resolveWork?.(parentWorkId) : undefined
       const asker = parentResolved !== undefined && rt.ownsWork?.(sender.id, parentWorkId) ? rt.botOf(parentResolved.work.from)?.name : undefined
-      const sent = when === 'queue'
-        ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
-        : `Delegated${label} to ${target.name}. Its result returns automatically and closes${label || ' the work'} when done; do not wait or poll.`
+      const transientIo = dispatchError !== undefined && dispatchError?.delivered !== true
+      const receiptState = (finalStatus === 'needs_verification' || finalStatus === 'paused')
+        ? 'needs_verification'
+        : finalStatus === 'queued'
+          ? 'queued'
+          : 'running'
+      const queuedReason = transientIo
+        ? 'queued for retry after a transient I/O error; not delivered yet'
+        : `queued while ${target.name} is busy`
+      const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
+      const receipts = {
+        needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
+        queued: when === 'queue'
+          ? (transientIo
+            ? `Queued${label} for ${target.name} (kept queued for retry after a transient I/O error; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
+            : `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`)
+          : `Delegated${label} to ${target.name} (${queuedReason}). Its result returns automatically and closes${theWork} ${transientIo ? 'once delivered and done; do not re-send, wait, or poll' : 'when done; do not wait or poll'}.`,
+        running: when === 'queue'
+          ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
+          : `Delegated${label} to ${target.name}. Its result returns automatically and closes${theWork} when done; do not wait or poll.`,
+      }
+      const sent = receipts[receiptState]
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
@@ -749,7 +833,7 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'delegate_work',
-    description: 'Delegate a concrete task or specific question to another Bot on the team, opening a tracked work (#W…) whose final reply returns automatically and closes the work. NEVER use this for thanks, acknowledgements, wrap-ups, or "收工/待命" — use note_bot for silent FYI updates, or cancel_work to stop open work. With deliver_to "user", the Bot answers the user directly in its own chat and nothing returns to you. Do not delegate back to a Bot already waiting on your work. In a group chat it calls a member of that group like "@Name".',
+    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命".',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
       goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation' },
@@ -757,12 +841,12 @@ export function install(rt) {
       deliver_to: {
         type: 'string',
         enum: ['me', 'user'],
-        description: '"me" (default): the result returns to you and closes the work (hidden from the user). "user": the Bot answers the user directly in its own chat and nothing returns to you.',
+        description: 'Applies to delegations from a Bot chat. "me" (default) returns the result privately to you and closes the work. "user" sends the response to the user in the receiving Bot\'s chat.',
       },
       when: {
         type: 'string',
         enum: ['now', 'queue'],
-        description: '"now" (default): starts promptly as an independent work. "queue": schedules at background priority. With deliver_to "user" the request goes to the target\'s foreground chat.',
+        description: 'Applies to work delegated from a Bot chat that returns to you. "now" (default) delivers promptly when the receiving Bot is available. "queue" schedules the work at background priority.',
       },
       request_id: {
         type: 'string',
@@ -784,7 +868,7 @@ export function install(rt) {
       const text = absoluteLinks(rawGoal, rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const taskRoomId = rt.taskOwners?.get(exec.agent?.id)?.roomId
       if (taskRoomId !== undefined) {
-        refuse('Background tasks in a group chat cannot call delegate_work directly. Finish your work and mention @Name in your final reply so it goes to the group.')
+        refuse('Group background task sessions have been retired. Use delegate_work from the active group chat to assign work to a member.')
       }
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
       const deliverTo = args.deliver_to === 'user' || args.reply_to === 'user' ? 'user' : 'me'
@@ -1032,10 +1116,46 @@ export function install(rt) {
         work: resolved.id,
         delivered: typeof rt.markPairExchangeDelivered !== 'function',
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
-      if (!(await rt.wakeRoomClarification?.(resolved.id, 'answer')) && typeof rt.kickScheduler === 'function') {
-        await rt.kickScheduler({ botId: worker.id, workId: resolved.id })
-      }
       const ref = resolved.work.ref ? `#${resolved.work.ref}` : resolved.id
+      const roomWoken = await rt.wakeRoomClarification?.(resolved.id, 'answer')
+      if (!roomWoken) {
+        if (outcome?.workWoken !== true && outcome?.work?.status === 'running') {
+          if (typeof rt.recoverStrandedRunningWorkAsync === 'function') {
+            await rt.recoverStrandedRunningWorkAsync(resolved.id, { reason: 'answer_work_stranded_running' })
+          } else {
+            rt.recoverStrandedRunningWork?.(resolved.id, { reason: 'answer_work_stranded_running' })
+          }
+        }
+        let dispatchError
+        if (typeof rt.kickScheduler === 'function') {
+          try {
+            await rt.kickScheduler({ botId: worker.id, workId: resolved.id, throwOnError: true, suppressParentNotify: false })
+          } catch (error) {
+            if (error?.delivered !== true) dispatchError = error
+          }
+        }
+        const latest = rt.existingCoordDb?.()?.getWork(resolved.id)
+        if (latest?.status === 'failed' || latest?.status === 'stopped') {
+          const detail = dispatchError?.message ?? latest.error?.message
+          refuse(`Recorded your answer for ${worker.name} on work ${ref}, but resuming failed (${latest.status}${detail ? `: ${detail}` : ''}).`)
+        }
+        if (latest?.status === 'paused' || latest?.status === 'needs_verification') {
+          const detail = dispatchError?.message ?? latest.pauseReason ?? latest.status
+          if (dispatchError !== undefined) {
+            refuse(`Recorded your answer for ${worker.name} on work ${ref}, but the work paused (${detail}).`)
+          }
+          return `Answered ${worker.name} on work ${ref}, but the work is paused (${detail}) and waiting for the user to continue or cancel.`
+        }
+        if (latest?.status === 'queued') {
+          if (dispatchError !== undefined) {
+            return `Answered ${worker.name} on work ${ref}; initial wake hit a transient error (${dispatchError.message ?? dispatchError}), so it is queued and will retry automatically. Reply [PASS] if nothing needs to be told to the user.`
+          }
+          return `Answered ${worker.name} on work ${ref}; it is queued and will resume once ${worker.name} is free. Reply [PASS] if nothing needs to be told to the user.`
+        }
+        if (dispatchError !== undefined) {
+          refuse(`Recorded your answer for ${worker.name} on work ${ref}, but could not wake ${worker.name}: ${dispatchError.message ?? dispatchError}.`)
+        }
+      }
       return `Answered ${worker.name} on work ${ref}; it will resume and return the result when done. Reply [PASS] if nothing needs to be told to the user.`
     },
   }))
@@ -1116,7 +1236,7 @@ export function install(rt) {
       const sender = callerBot(exec)
       if (sender === undefined) return 'Only Bots on the team can use note_bot.'
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
-      if (room !== undefined) refuse('In a group chat, write a normal message without @Name so members see it without waking anyone.')
+      if (room !== undefined) refuse('In a group chat, write a normal reply to share an update with members. Mentions in that reply are for display only.')
       const target = rt.findBot(args.to)
       if (target === undefined) return `No Bot named ${args.to}. Team: ${Object.values(state.bots).map(bot => bot.name).join(', ')}`
       if (target.id === sender.id) return 'You cannot leave a note for yourself.'
@@ -1661,7 +1781,7 @@ export function install(rt) {
       if (error) return error
       const member = !rt.isMain(self) && !rt.isAdminOf(room, self)
       const info = rt.live.get(exec.agent?.id)?.info
-      if (info?.role === 'room' && info.roomId === room.id) return `You are speaking in "${room.name}" right now. Write your message as your reply instead.`
+      if (info?.role === 'room' && info.roomId === room.id) return `You are speaking in "${room.name}" right now. Write your message as your reply. Mentions in your reply are for display only. Use delegate_work to assign work to group members.`
       const folder = rt.sessionFolder?.(exec.agent?.session ?? exec.agent)
       const text = absoluteLinks(String(args.message ?? '').trim(), folder)
       if (text === '') return 'Write a message to post.'
@@ -1679,10 +1799,15 @@ export function install(rt) {
         return 'Nobody would answer: your post only calls the members you name. Write "@Name" for each member who should answer, or post with report_back: false.'
       }
       const reportBack = !notice && !(member && named.length === 0) && args.report_back !== false
-      const mentionBots = text.length > MESSAGE_INLINE_MAX ? Object.values(rt.state.bots) : undefined
-      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(text), mentionBots)
-      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(text, mentionBots)
-      const long = await rt.attachLong(text, `Post from ${sender.name}.txt`)
+      const groupId = rt.sessionOfRoom(room)
+      const overflow = text.length > MESSAGE_INLINE_MAX
+      if (overflow && rt.groupVaultUnavailable?.()) return 'Unlock the vault in Settings → Secrets before sending a long group post.'
+      const publicText = overflow ? rt.redactGroupVault?.(groupId, text) ?? text : text
+      const mentionBots = overflow ? Object.values(rt.state.bots) : undefined
+      const postMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(stripToolCallTags(publicText), mentionBots)
+      const wholePostMentionRefs = mentionBots === undefined ? undefined : captureMentionRefs(publicText, mentionBots)
+      const fileName = `Post from ${sender.name}.txt`
+      const long = await rt.attachLong(publicText, rt.redactGroupVault?.(groupId, fileName) ?? fileName)
       if (long === undefined) return tooLong(text)
 
       const taskOwner = rt.taskOwners?.get(exec.agent?.id)
@@ -1717,7 +1842,7 @@ export function install(rt) {
           } : {}),
           ...(member ? { member: true } : {}),
           ...(sub ? { sub } : {}),
-          ...(long.length ? { length: long.length, fullText: text } : {}),
+          ...(long.length ? { length: long.length, fullText: publicText } : {}),
           ...(postMentionRefs === undefined ? {} : { postMentionRefs }),
           ...(wholePostMentionRefs === undefined ? {} : { wholePostMentionRefs }),
         }, long.files)
@@ -1780,6 +1905,7 @@ export function install(rt) {
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'Question cards only work in your own chat. In a group, ask in your message instead.'
       if (owner !== undefined && args.allowCustom === true) return 'Group question cards accept listed choices only. Call ask_user with allowCustom: false, or ask for free text in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use ask_user. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
+      args = rt.redactGroupVault?.(id, args) ?? args
       const options = (Array.isArray(args.options) ? args.options : [])
         .map(option => (typeof option === 'string' ? { label: option } : option ?? {}))
         .map(option => ({
@@ -1852,6 +1978,7 @@ export function install(rt) {
       const owner = rt.groupOwners.get(id)
       if (owner !== undefined && !rt.roomHasImOrigin?.(owner.roomId)) return 'View cards only work in your own chat. In a group, ask in your message instead.'
       if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can use show_view. Use ${BLOCKING_QUESTION_TOOL} if it is available in this session, or ask the user in your reply.`
+      args = rt.redactGroupVault?.(id, args) ?? args
       const checked = checkShownView(args.title, args.view)
       if (checked.error !== undefined) return checked.error
       const title = checked.title
@@ -1939,14 +2066,16 @@ export function install(rt) {
   const scopeKeyOf = (id) => {
     const s = scopeOf(id)
     const hideTaskTools = s.isTask && !s.preserveTaskPrefix
-    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}`
+    return `${s.main ? 1 : 0}:${s.main && mainGroupToolsAvailable(id, s) ? 1 : 0}:${s.inRoom ? 1 : 0}:${(s.isGroup || s.hasTaskRoom) ? 1 : 0}:${hideTaskTools ? 1 : 0}:${hideTaskTools && s.hasTaskRoom ? 1 : 0}:${s.hasPacks ? 1 : 0}:${groupVaultShell(id) ? 1 : 0}`
   }
 
+  const groupVaultShell = id => rt.groupOwners.has(id) && rt.isLocalAgentSession?.(id) !== true
   const hiddenTeamToolsFor = (id) => {
     const hidden = new Set()
     if (!rt.isBotSession(id)) return hidden
     const s = scopeOf(id)
     hidden.add(RELAY_ONLY_TOOL)
+    if (!groupVaultShell(id)) hidden.add(VAULT_SHELL_TOOL)
     if (!s.main) {
       for (const name of MAIN_ONLY_TOOLS) hidden.add(name)
       if (!s.inRoom) {
