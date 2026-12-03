@@ -181,9 +181,13 @@ export function psLstart(output) {
   return start
 }
 
+const SYNCHRONIZE = 0x00100000
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 const WIN32_ERROR_ACCESS_DENIED = 5
 const WIN32_ERROR_INVALID_PARAMETER = 87
+const WAIT_OBJECT_0 = 0
+const WAIT_TIMEOUT = 0x00000102
+const STILL_ACTIVE = 259
 export const WIN_NATIVE_UNAVAILABLE = Symbol('win-native-unavailable')
 
 const fileTimeToBigInt = pair => (BigInt(pair[1] >>> 0) << 32n) | BigInt(pair[0] >>> 0)
@@ -191,20 +195,44 @@ const fileTimeToBigInt = pair => (BigInt(pair[1] >>> 0) << 32n) | BigInt(pair[0]
 // Direct Win32 kernel32.dll probe via koffi: reads the same 100ns UTC FILETIME
 // creation timestamp as `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()` in
 // sub-millisecond time without cold-starting PowerShell's CLR (#2857).
+// Liveness is checked via WaitForSingleObject(handle, 0) (or GetExitCodeProcess when
+// SYNCHRONIZE is denied) — never via GetProcessTimes' lpExitTime, which Microsoft's
+// Win32 contract leaves undefined for live processes.
 export function createWinProcessTimeProbe(koffi) {
   const kernel32 = koffi.load('kernel32.dll')
   const openProcess = kernel32.func('void * __stdcall OpenProcess(uint32 dwDesiredAccess, int32 bInheritHandle, uint32 dwProcessId)')
+  const waitForSingleObject = kernel32.func('uint32 __stdcall WaitForSingleObject(void * hHandle, uint32 dwMilliseconds)')
+  const getExitCodeProcess = kernel32.func('int32 __stdcall GetExitCodeProcess(void * hProcess, _Out_ uint32 * lpExitCode)')
   const getProcessTimes = kernel32.func('int32 __stdcall GetProcessTimes(void * hProcess, _Out_ uint32 * lpCreationTime, _Out_ uint32 * lpExitTime, _Out_ uint32 * lpKernelTime, _Out_ uint32 * lpUserTime)')
   const closeHandle = kernel32.func('int32 __stdcall CloseHandle(void * hObject)')
   const getLastError = kernel32.func('uint32 __stdcall GetLastError()')
   return (pid) => {
-    const handle = openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    let canWait = true
+    let handle = openProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
     if (!handle) {
       const err = getLastError()
-      if (err === WIN32_ERROR_INVALID_PARAMETER || err === WIN32_ERROR_ACCESS_DENIED) return null
-      return undefined
+      if (err === WIN32_ERROR_INVALID_PARAMETER) return null
+      if (err !== WIN32_ERROR_ACCESS_DENIED) return undefined
+      canWait = false
+      handle = openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+      if (!handle) {
+        const retryErr = getLastError()
+        if (retryErr === WIN32_ERROR_INVALID_PARAMETER || retryErr === WIN32_ERROR_ACCESS_DENIED) return null
+        return undefined
+      }
     }
     try {
+      if (canWait) {
+        const wait = waitForSingleObject(handle, 0)
+        if (wait === WAIT_OBJECT_0) return null
+        if (wait !== WAIT_TIMEOUT) return undefined
+      } else {
+        const exitCode = new Uint32Array(1)
+        if (!getExitCodeProcess(handle, exitCode)) {
+          return getLastError() === WIN32_ERROR_ACCESS_DENIED ? null : undefined
+        }
+        if (exitCode[0] !== STILL_ACTIVE) return null
+      }
       const creation = new Uint32Array(2)
       const exit = new Uint32Array(2)
       const kernel = new Uint32Array(2)
@@ -212,8 +240,6 @@ export function createWinProcessTimeProbe(koffi) {
       if (!getProcessTimes(handle, creation, exit, kernel, user)) {
         return getLastError() === WIN32_ERROR_ACCESS_DENIED ? null : undefined
       }
-      // Non-zero exit time confirms the process has exited even while an open handle keeps the pid alive.
-      if (fileTimeToBigInt(exit) !== 0n) return null
       const created = fileTimeToBigInt(creation)
       return created > 0n ? created.toString() : undefined
     } finally {
@@ -273,7 +299,7 @@ function powershellFileTime(pid, execFile = execFileSync) {
 // native kernel32 probe on Windows (falling back to PowerShell if unavailable).
 // Same as in ds-bot's src/host/home-lock.js.
 export function processStartDefault(platform, pid, { execFile, winNative } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return undefined
   try {
     if (platform === 'linux' || platform === 'android') {
       return procStatStart(readFileSync(`/proc/${pid}/stat`, 'utf8'), pid)

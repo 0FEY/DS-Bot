@@ -451,17 +451,33 @@ test('a missing absolute PowerShell falls back to the bare shell exactly once', 
 
 test('the Windows probe never spawns a shell for a malformed pid', () => {
   const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
-  for (const pid of [0, -1, 1.5, NaN]) {
+  for (const pid of [0, -1, 1.5, NaN, 0x80000000, Number.MAX_SAFE_INTEGER]) {
     assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
   }
   assert.deepEqual(calls, [])
 })
 
-test('the native Windows kernel32 probe reads FILETIME directly and falls back to PowerShell when unavailable (#2857)', () => {
-  const makeFakeKoffi = ({ handle = { h: 1 }, lastError = 0, timesOk = 1, creation = 133820577300000000n, exit = 0n } = {}) => {
+test('the native Windows kernel32 probe uses WaitForSingleObject and GetProcessTimes and falls back cleanly (#2857)', () => {
+  const makeFakeKoffi = ({
+    open = () => ({ h: 1 }),
+    waitResult = 0x102,
+    exitCodeOk = 1,
+    exitCode = 259,
+    lastError = 0,
+    timesOk = 1,
+    creation = 133820577300000000n,
+    exit = 0xdeadbeefcafebaben,
+  } = {}) => {
     const closed = []
+    let currentError = lastError
     const api = {
-      OpenProcess: () => handle,
+      OpenProcess: (access, inherit, pid) => (typeof open === 'function' ? open({ access, inherit, pid, setError: code => { currentError = code } }) : open),
+      WaitForSingleObject: () => waitResult,
+      GetExitCodeProcess: (_h, lpExitCode) => {
+        if (!exitCodeOk) return 0
+        lpExitCode[0] = exitCode
+        return 1
+      },
       GetProcessTimes: (_h, lpCreation, lpExit) => {
         if (!timesOk) return 0
         lpCreation[0] = Number(creation & 0xffffffffn)
@@ -471,14 +487,14 @@ test('the native Windows kernel32 probe reads FILETIME directly and falls back t
         return 1
       },
       CloseHandle: (h) => { closed.push(h); return 1 },
-      GetLastError: () => lastError,
+      GetLastError: () => currentError,
     }
     return {
       closed,
       koffi: {
         load(dll) {
           assert.equal(dll, 'kernel32.dll')
-          return { func: sig => api[/\b(OpenProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)[1]] }
+          return { func: sig => api[/\b(OpenProcess|WaitForSingleObject|GetExitCodeProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)[1]] }
         },
       },
     }
@@ -490,13 +506,24 @@ test('the native Windows kernel32 probe reads FILETIME directly and falls back t
   assert.equal(live.closed.length, 1)
   assert.equal(calls.length, 0)
 
-  const exited = makeFakeKoffi({ exit: 133820577400000000n })
+  const exited = makeFakeKoffi({ waitResult: 0 })
   assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(exited.koffi), execFile }), null)
   assert.equal(exited.closed.length, 1)
 
-  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ handle: null, lastError: 87 }).koffi), execFile }), null)
-  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ handle: null, lastError: 5 }).koffi), execFile }), null)
-  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ handle: null, lastError: 1450 }).koffi), execFile }), undefined)
+  const waitFailed = makeFakeKoffi({ waitResult: 0xffffffff })
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(waitFailed.koffi), execFile }), undefined)
+  assert.equal(waitFailed.closed.length, 1)
+
+  const limited = makeFakeKoffi({
+    open: ({ access, setError }) => (access === 0x00101000 ? (setError(5), null) : { h: 2 }),
+    exitCode: 0,
+  })
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(limited.koffi), execFile }), null)
+  assert.equal(limited.closed.length, 1)
+
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ open: () => null, lastError: 87 }).koffi), execFile }), null)
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ open: () => null, lastError: 5 }).koffi), execFile }), null)
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ open: () => null, lastError: 1450 }).koffi), execFile }), undefined)
 
   const fb = fakeExecFile(['133820577300000000\n'])
   assert.equal(processStartDefault('win32', 101, { winNative: () => WIN_NATIVE_UNAVAILABLE, execFile: fb.execFile }), 'win:133820577300000000')
