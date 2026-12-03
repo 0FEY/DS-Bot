@@ -6,7 +6,7 @@ import { sendsOnEnter } from './enter-key.js'
 import { t } from './i18n.js'
 import { useDockHold } from './card-hold.js'
 import { blockingQuestionId } from './question-draft.js'
-import { SPRING_SHAPE, reducedEffects, reducedMotion, useMorph } from './motion.js'
+import { SPRING_SHAPE, SPRING_SLIDE, reducedEffects, reducedMotion, useMorph } from './motion.js'
 import { heldCardKey } from './sources.js'
 import { ActionCard, SettledCard } from './ui/card.js'
 
@@ -178,14 +178,14 @@ export function useFoldCard(cardRef, bodyRef, hasDetail) {
   const [open, setOpen] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const foldTopRef = useRef(44)
-  useMorph(cardRef, open)
+  useMorph(cardRef, open, { curve: SPRING_SLIDE })
   useLayoutEffect(() => {
     if (open && bodyRef.current) foldTopRef.current = bodyRef.current.offsetTop
   }, [open, hasDetail])
   useEffect(() => {
     if (open || !leaving) return undefined
     if (reducedMotion() || typeof setTimeout !== 'function') { setLeaving(false); return undefined }
-    const timer = setTimeout(() => setLeaving(false), 150)
+    const timer = setTimeout(() => setLeaving(false), 220)
     return () => clearTimeout(timer)
   }, [open, leaving])
   const toggle = () => {

@@ -198,6 +198,7 @@ export function SettledCard({
     role: 'group',
     'aria-label': ariaLabel ?? (typeof title === 'string' ? title : undefined),
     'data-open': open ? '' : undefined,
+    'data-folding': leaving ? '' : undefined,
     'data-expandable': expandable ? '' : undefined,
     onClick: expandable && !open ? onCardClick : undefined,
     ...dataAttrs,

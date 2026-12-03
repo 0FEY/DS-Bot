@@ -157,6 +157,7 @@ export function SettledView({ id, title, view, answer = null, closed }) {
     ref: cardRef,
     className: summary.answered ? 'bt-q bt-q-settled bt-q-answered bt-view-settled' : 'bt-q bt-q-settled bt-q-dismissed bt-view-settled',
     'data-open': fold.open ? '' : undefined,
+    'data-folding': fold.leaving ? '' : undefined,
     'data-expandable': hasDetail ? '' : undefined,
     role: 'group',
     'aria-label': prompt,
