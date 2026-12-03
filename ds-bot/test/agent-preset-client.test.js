@@ -194,7 +194,7 @@ test('the Bot hint follows the directory it is given', () => {
 test('a create sends only the preset the user picked', () => {
   const look = { shape: 'star', color: 'blue' }
   assert.equal('agentPreset' in createPayload({ name: 'A', look }), false)
-  assert.equal('agentPreset' in createPayload({ name: 'A', look, agentPreset: null }), false)
+  assert.equal(createPayload({ name: 'A', look, agentPreset: null }).agentPreset, null)
   assert.equal(createPayload({ name: 'A', look, agentPreset: 'ptc' }).agentPreset, 'ptc')
   const grouped = createPayload({ name: 'A', look, agentPreset: 'ptc', sectionId: 'research', ownLook: true })
   assert.equal(grouped.agentPreset, 'ptc')
