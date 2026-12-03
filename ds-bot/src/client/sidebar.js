@@ -92,6 +92,7 @@ const sameBotRow = (a, b) => a.bot === b.bot
   && a.roster.roomsById === b.roster.roomsById
   && a.roster.exchangeTurns === b.roster.exchangeTurns
   && a.roster.botTails?.[a.bot.id]?.preview === b.roster.botTails?.[b.bot.id]?.preview
+  && a.roster.secretRequests?.[a.bot.id] === b.roster.secretRequests?.[b.bot.id]
   && a.roster.inbox === b.roster.inbox
 
 const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, onDragStart }) {

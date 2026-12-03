@@ -30686,13 +30686,13 @@ function lastTurnFailed(bot, latestTurn) {
   return !(failure.turn >= 1 && latestTurn > failure.turn);
 }
 var useFalse = () => false;
-var hasPendingRequest = (list) => Array.isArray(list) && list.some((entry) => entry?.status === "pending");
+var hasPendingRequest = (list, matches3 = () => true) => Array.isArray(list) && list.some((entry) => entry?.status === "pending" && matches3(entry));
 function botPendingOf(roster, bot) {
   if (bot === void 0) return { learning: false, cardApproval: false, question: false };
   const id = bot.id;
   const part = currentPart(bot);
   const learning = (roster?.learning?.[id]?.length ?? 0) > 0;
-  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id]) || hasPendingRequest(roster?.connectorRequests?.[id]) || hasPendingRequest(roster?.mailRequests?.[id]);
+  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id], (entry) => entry.roomId === void 0) || hasPendingRequest(roster?.connectorRequests?.[id]) || hasPendingRequest(roster?.mailRequests?.[id]);
   const question = roster?.questions?.[part] !== void 0 || roster?.views?.[part] !== void 0;
   return { learning, cardApproval, question };
 }
@@ -44977,6 +44977,7 @@ function SecretToolCell({ sessionId, callId, name, done, content, roster, action
   const bot = roster.byId[sessionId];
   if (!bot) return (0, import_react24.createElement)(CellEmpty);
   const request2 = (roster.secretRequests?.[bot.id] ?? []).find((entry) => entry.callId === callId && (entry.sessionId ?? sessionId) === sessionId);
+  if (request2?.roomId !== void 0) return (0, import_react24.createElement)(CellEmpty);
   if (request2?.status === "pending" && heldCards[heldCardKey("secret", request2.id)] > 0) return (0, import_react24.createElement)(CellEmpty);
   if (request2) return (0, import_react24.createElement)("div", { className: "bt-q-inline" }, (0, import_react24.createElement)(RequestView, { sessionId, bot, request: request2, roster, actions }));
   if (done && /already saved/.test(contentText(content))) {
@@ -44994,7 +44995,7 @@ function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const bot = roster.byId[sessionId];
   if (!bot || currentPart(bot) !== sessionId) return null;
   const drawn = (entry) => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey("secret", entry.id)] > 0);
-  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.status === "pending" && !drawn(entry));
+  const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.roomId === void 0 && entry.status === "pending" && !drawn(entry));
   if (waiting.length === 0) return null;
   return (0, import_react24.createElement)("div", { className: "bt-q-dock bt-secret-dock" }, waiting.map((request2) => (0, import_react24.createElement)(SecretCard, { key: JSON.stringify([sessionId, request2.id, request2.kind]), sessionId, bot, request: request2, roster, actions })));
 }
@@ -56610,9 +56611,15 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
 var import_react46 = require("react");
 var NONE3 = Object.freeze([]);
 var inboxItems = (roster) => Array.isArray(roster?.inbox?.items) ? roster.inbox.items : NONE3;
+var secretRequestOf = (roster, item) => (roster.secretRequests?.[item.botId] ?? NONE3).find((request2) => request2.id === item.ref);
+var isInboxOnlySecret = (roster, item) => item.kind === "secret" && secretRequestOf(roster, item)?.roomId !== void 0;
 var blocks = (item) => item.group === "decide" && item.taskId === void 0;
 function waitsOf(roster, { botId, roomId }) {
-  const items = inboxItems(roster).filter((item) => roomId !== void 0 ? item.roomId === roomId : item.roomId === void 0 && item.botId === botId);
+  const items = inboxItems(roster).filter((item) => {
+    if (roomId !== void 0) return item.roomId === roomId;
+    if (item.roomId !== void 0 || item.botId !== botId) return false;
+    return !isInboxOnlySecret(roster, item);
+  });
   return { blocking: items.find(blocks), deferred: items.find((item) => !blocks(item)), any: items.length > 0 };
 }
 var LINES = {
@@ -56688,7 +56695,7 @@ var waitingFor = (roster, waits) => {
   const names = [...(waits?.bots ?? []).map((id) => roster.byId[id]?.name), ...(waits?.rooms ?? []).map((id) => roster.roomsById[id]?.name)].filter(Boolean);
   return names.length === 0 ? "" : t("Waiting for {names}", { names: names.join(t(" and ")) });
 };
-var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.inbox === b2.roster.inbox;
+var sameBotRow = (a, b2) => a.bot === b2.bot && a.wide === b2.wide && a.marked === b2.marked && a.actions === b2.actions && a.onDragStart === b2.onDragStart && a.useSessions === b2.useSessions && a.useBotCompletions === b2.useBotCompletions && a.useSessionStatus === b2.useSessionStatus && a.useSessionRetainInfo === b2.useSessionRetainInfo && a.useActivity === b2.useActivity && a.useWork === b2.useWork && a.roster.mainBotId === b2.roster.mainBotId && a.roster.mainBotIds === b2.roster.mainBotIds && a.roster.byId === b2.roster.byId && a.roster.roomsById === b2.roster.roomsById && a.roster.exchangeTurns === b2.roster.exchangeTurns && a.roster.botTails?.[a.bot.id]?.preview === b2.roster.botTails?.[b2.bot.id]?.preview && a.roster.secretRequests?.[a.bot.id] === b2.roster.secretRequests?.[b2.bot.id] && a.roster.inbox === b2.roster.inbox;
 var BotRow = memo(function BotRow2({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked: marked2, onDragStart }) {
   const id = bot.id;
   const part = currentPart(bot);
@@ -81514,7 +81521,7 @@ function hasOwnAction(item, bot, roster, hooks) {
     case "view":
       return Boolean(roster.views?.[item.sessionId]);
     case "secret":
-      return Boolean(bot && (roster.secretRequests?.[item.botId] ?? []).some((entry) => entry.id === item.ref));
+      return Boolean(bot && secretRequestOf(roster, item));
     case "connector":
       return Boolean(bot && (roster.connectorRequests?.[item.botId] ?? []).some((entry) => entry.id === item.ref));
     case "mail":
@@ -81607,7 +81614,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return view ? (0, import_react96.createElement)(PendingView, { sessionId: item.sessionId, view, actions, inline: true }) : compact2("Open in chat", open);
     }
     case "secret": {
-      const request2 = (roster.secretRequests?.[item.botId] ?? []).find((entry) => entry.id === item.ref);
+      const request2 = secretRequestOf(roster, item);
       return request2 && bot ? (0, import_react96.createElement)(SecretCard, { sessionId: request2.sessionId ?? currentPart(bot), bot, request: request2, roster, actions, inline: true }) : compact2("Open in chat", open);
     }
     case "connector": {
@@ -81651,7 +81658,7 @@ function TriageCard({ item, gone, roster, actions, hooks, itemRef }) {
   const room2 = item.roomId === void 0 ? void 0 : roster.roomsById?.[item.roomId];
   const who = [bot?.name, room2?.name].filter(Boolean).join(" · ");
   const summary = inboxSummary(item, t, (id) => roster.byId?.[id]?.name);
-  const showOpenLink = !gone && hasOwnAction(item, bot, roster, hooks);
+  const showOpenLink = !gone && !isInboxOnlySecret(roster, item) && hasOwnAction(item, bot, roster, hooks);
   return (0, import_react96.createElement)(
     "article",
     {
