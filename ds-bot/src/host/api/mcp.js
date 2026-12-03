@@ -1,7 +1,7 @@
 // Standard MCP Streamable HTTP endpoint (/mcp) sharing the exact same Bearer auth,
 // scopes, target whitelist, privacy filters, and Run coordinator as /v1/*.
 import { readFileSync } from 'node:fs'
-import { assertPrincipalCurrent, createRequestAbortSignal, httpError, JSON_BODY_LIMIT, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sanitizeErrorMessage, sanitizeRunError, sendJson } from './routes.js'
+import { assertPrincipalCurrent, createRequestAbortSignal, httpError, IMAGE_MIMES, JSON_BODY_LIMIT, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sanitizeErrorMessage, sanitizeRunError, sendJson } from './routes.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -462,7 +462,9 @@ export function createMcpHandler({ auth, service }) {
         }
         const fileRef = args.fileRef.trim()
         const { bytes, mime, sniffedImageMime, name } = await service.readFile(principal, fileRef)
-        const meta = { fileRef, name, mime, size: bytes.length }
+        const declaredBase = String(mime ?? '').split(';')[0].trim().toLowerCase()
+        const effectiveMime = sniffedImageMime ?? (IMAGE_MIMES.has(declaredBase) ? 'application/octet-stream' : mime)
+        const meta = { fileRef, name, mime: effectiveMime, size: bytes.length }
         if (sniffedImageMime !== null && bytes.length <= MCP_MAX_IMAGE_BYTES) {
           return {
             content: [
@@ -472,7 +474,7 @@ export function createMcpHandler({ auth, service }) {
             structuredContent: meta,
           }
         }
-        if (isTextMime(mime) && bytes.length <= MCP_MAX_TEXT_BYTES) {
+        if (isTextMime(effectiveMime) && bytes.length <= MCP_MAX_TEXT_BYTES) {
           const text = bytes.toString('utf8')
           return {
             content: [{ type: 'text', text }],

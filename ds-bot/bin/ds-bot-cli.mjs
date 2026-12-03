@@ -18,6 +18,7 @@ import { isLoopbackHost } from '../src/host/api/auth.js'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DOCTOR_BIN = join(HERE, 'ds-bot-doctor.mjs')
 const MAX_ATTACH_BYTES = 32 * 1024 * 1024
+const MAX_ATTACH_COUNT = 20
 const MULTI_FLAGS = new Set(['attach'])
 
 function desktopDataDir() {
@@ -474,6 +475,10 @@ export async function main(argv) {
         return 2
       }
       const attachPaths = rawAttaches
+      if (attachPaths.length > MAX_ATTACH_COUNT) {
+        console.error(`ds-bot send: at most ${MAX_ATTACH_COUNT} attachments may be sent per message`)
+        return 2
+      }
       if ((!bot && !group) || (bot && group) || (text.trim() === '' && attachPaths.length === 0)) {
         console.error('ds-bot send: specify --bot <id|name> or --group <id|name>, and --text "..." or --attach <path>')
         return 2

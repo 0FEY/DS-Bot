@@ -1163,12 +1163,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
 
       const sniffedImageMime = mimeOf(bytes)
-      const declaredBase = typeof mime === 'string' ? mime.split(';')[0].trim().toLowerCase() : ''
-      const resolvedMime = sniffedImageMime !== undefined
-        ? sniffedImageMime
-        : IMAGE_MIMES.has(declaredBase)
-          ? 'application/octet-stream'
-          : safeMimeType(mime)
+      const resolvedMime = safeMimeType(sniffedImageMime ?? mime)
       return { bytes, mime: resolvedMime, sniffedImageMime: sniffedImageMime ?? null, name }
     },
 

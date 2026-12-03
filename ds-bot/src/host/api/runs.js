@@ -1648,7 +1648,10 @@ export function createRunCoordinator(rt, auth) {
       idempotencyKey,
       payload: { targetKind: 'bot', targetId: bot.id, mode: cleanMode, text: cleanText, title: title ?? null, attachments: attachments.map(a => a.fingerprint ?? a.id ?? a.name) },
     })
-    if (idemRecord.replay !== undefined) return { run: idemRecord.replay, replayed: true }
+    if (idemRecord.replay !== undefined) {
+      for (const attachment of attachments) attachment.markConsumed?.()
+      return { run: idemRecord.replay, replayed: true }
+    }
 
     const slot = auth.acquireRunSlot(principal)
     if (!slot.ok) throw Object.assign(new Error(slot.message), { status: slot.status, code: slot.code, details: slot.details })
@@ -1784,6 +1787,7 @@ export function createRunCoordinator(rt, auth) {
       throw error
     }
     if (idemRecord.replay !== undefined) {
+      for (const attachment of attachments) attachment.markConsumed?.()
       releaseAllAttachments(attachments)
       return { run: idemRecord.replay, replayed: true }
     }
