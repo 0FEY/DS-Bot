@@ -373,6 +373,7 @@ export function install(rt) {
       childId,
       label: redact(label) || existing?.label || subagentLabelFromCall(parentEntry, redact),
       since: existing?.since ?? since,
+      parentTurn: existing?.parentTurn ?? parentEntry?.turn,
       ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
     if (rt.groupOwners.has(parentId)) {
@@ -420,6 +421,12 @@ export function install(rt) {
   }
 
   const hasSubagents = id => (subagentsByParent.get(id)?.size ?? 0) > 0
+  rt.activeRoomSubagentTurn = (id, { since, turn }) => {
+    for (const sub of subagentsByParent.get(id)?.values() ?? []) {
+      if (sub.parentTurn !== undefined && (turn === undefined ? sub.since === since : sub.parentTurn === turn)) return sub.parentTurn
+    }
+    return undefined
+  }
 
   const subagentsForWork = (sessionId, workId) => {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof workId !== 'string' || workId === '') return []

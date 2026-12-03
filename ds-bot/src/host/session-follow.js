@@ -399,9 +399,10 @@ export function install(rt) {
     const records = (page.records ?? []).map(record => record.event).filter(Boolean)
     const live = rt.live.get(sessionId)
     const lastStart = records.findLast(event => event.type === 'turn/start')
-    const turn = pinnedTurn ?? live?.turn ?? lastStart?.data?.turn
+    const subagentTurn = rt.activeRoomSubagentTurn?.(sessionId, { since, turn: pinnedTurn })
+    const turn = pinnedTurn ?? subagentTurn ?? live?.turn ?? lastStart?.data?.turn
     if (!Number.isSafeInteger(turn)
-      || (pinnedTurn === undefined && live?.turn === undefined && Number.isFinite(since) && (lastStart?.time ?? 0) < since)) {
+      || (pinnedTurn === undefined && subagentTurn === undefined && live?.turn === undefined && Number.isFinite(since) && (lastStart?.time ?? 0) < since)) {
       return { status: 'starting', rows: [] }
     }
     let older = page
@@ -424,12 +425,13 @@ export function install(rt) {
     const status = approval ? 'approval'
       : workStatus === 'paused' || workStatus === 'needs_verification' ? 'blocked'
         : current && (rt.state.questions[sessionId] || rt.state.views[sessionId]) ? 'input'
-          : live?.turn === turn ? 'running'
+          : live?.turn === turn || subagentTurn === turn ? 'running'
             : workStatus === 'waiting' ? 'waiting'
               : trace.reason === 'completed' ? 'done' : trace.reason === 'aborted' ? 'stopped'
                 : trace.reason || workStatus === 'failed' ? 'failed' : 'ended'
     return {
       ...trace, status, sessionId, turn,
+      finishedAt: subagentTurn === turn ? undefined : trace.finishedAt,
       startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
       trigger: preview(trigger), goal: preview(redact(goal)),
       truncated: trace.truncated || (trace.startedAt === undefined && older.hasMore === true),

@@ -3575,12 +3575,26 @@ test('a group member with a running DSH subagent stays working and stop-room-wor
   const stateDuring = (await host.call('state', {})).value
   assert.equal(stateDuring.activity.b, 'working')
   assert.deepEqual(stateDuring.work.rooms.r1, [{ botId: 'b', since: stateDuring.work.rooms.r1[0].since, tool: 'subagent', note: 'Run long benchmark' }])
+  const since = stateDuring.work.rooms.r1[0].since
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { type: 'turn/start', seq: 1, time: since - 10, data: { turn: 1 } },
+      { type: 'turn/end', seq: 2, time: since + 10, data: { turn: 1, reason: { kind: 'completed' } } },
+    ].map(event => ({ event })),
+  })
+  const { value: activity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since } })
+  assert.equal(activity.turn, 1)
+  assert.equal(activity.status, 'running')
+  assert.equal(activity.finishedAt, undefined)
 
   // User clicks "Stop all" in the group: it interrupts sub-1 and logs Writer as stopped.
   const stopped = await host.call('stop-room-work', { roomId: 'r1' })
   assert.deepEqual([stopped.ok, stopped.value], [true, true])
   assert.deepEqual(interrupted, [{ childId: 'sub-1', opts: { kind: 'user', parentSessionId: 'gb' } }])
   assert.deepEqual((await host.call('state', {})).value.work.rooms.r1, undefined)
+  const { value: stoppedActivity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', sessionId: 'gb', turn: 1, since } })
+  assert.equal(stoppedActivity.status, 'done')
+  assert.equal(stoppedActivity.finishedAt, since + 10)
 
   // stop-room-work logs Writer as stopped directly into room.log without queueing a relay post.
   assert.ok(logLines(host).some(line => line.botId === 'b' && line.kind === 'stopped'))
