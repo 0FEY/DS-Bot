@@ -487,6 +487,43 @@ for (const ref of ['ds/pro', CLI]) {
   })
 }
 
+test('a group keeps answering when its workspace does not serve the composer pick', async (t) => {
+  const env = await start(t)
+  const folder = join(env.root, 'group-workspace')
+  mkdirSync(folder)
+  env.rt.roomOf('r1').workDir = folder
+  const oldRoute = { provider: 'ds', model: 'flash' }
+  const agent = env.agentOf('gb')
+  agent.session.header.cwd = folder
+  agent.status = 'running'
+  env.lastRoute.set('gb', oldRoute)
+  env.rt.liveOf('gb').turn = 4
+  env.rt.localAgentWorkspaceModels = (provider, _model, cwd) => provider === 'local-acp-fake'
+    ? Promise.resolve(cwd === folder ? [] : [{ id: 'default' }])
+    : undefined
+  const create = env.ctx.sessionController.create
+  env.ctx.sessionController.create = async options => {
+    const fresh = await create(options)
+    if (options.cwd !== undefined) env.agentOf(fresh.sessionId).session.header.cwd = options.cwd
+    return fresh
+  }
+  const select = env.ctx.sessionController.selectModel
+  env.ctx.sessionController.selectModel = options => {
+    if (options.provider === 'local-acp-fake' && env.agentOf(options.sessionId).session.header.cwd === folder) {
+      throw new Error('the selected model is not served in this workspace')
+    }
+    return select(options)
+  }
+
+  const picked = await env.call('chat-model-select', { sessionId: 'b', ref: CLI, confirm: true })
+  assert.equal(picked.ok, true, JSON.stringify(picked))
+  assert.equal(await env.preStep('gb', [], 2, oldRoute, 4), 'next')
+  env.rt.liveOf('gb').turn = 5
+  const input = createUserMessage({ content: [{ type: 'text', text: 'keep answering here' }], source: { kind: 'user' } })
+  assert.equal(await env.preStep('gb', [input], 1, oldRoute, 5), 'next')
+  assert.equal(env.state().rooms.r1.sessions.b, 'gb')
+})
+
 test('an idle composer rollover waits for work owned by the current part', async (t) => {
   const env = await start(t, { saved: { ...team(), rooms: {} } })
   const agent = env.agentOf('b')

@@ -3930,6 +3930,14 @@ export function install(rt) {
   const freshPartFolder = async dir => dir !== undefined && await rt.isFolder(dir) ? dir : rt.teamFolder()
   rt.chatModelFolder = async botId => await freshPartFolder(rt.workDirOf({ botId })) ?? rt.defaultTeamFolder()
 
+  async function groupPickServed(ref, place) {
+    if (!rt.isLocalAgentRef?.(ref)) return true
+    if (rt.isLocalAgentAvailable?.(splitRef(ref).provider) === false) return false
+    const cwd = await freshPartFolder(rt.workDirOf(place))
+    const models = rt.workspaceModels?.(ref, { cwd })
+    return models === undefined || (await models).some(model => model.id === splitRef(ref).model)
+  }
+
   // A fresh part runs on its Bot's model. A Bot without a model of its own keeps the
   // earlier part's route. That route is what its last request used, which misses a model
   // the user picked since. A group's own Session has no Bot: see selectRoomSession.
@@ -4031,6 +4039,7 @@ export function install(rt) {
     const thread = bot === undefined || room !== undefined ? undefined : threadOf(bot, agent.id)
     if (bot !== undefined && room === undefined && thread === undefined) return
     const pendingModel = rt.pendingChatModel?.(agent.id)
+    if (job.chatModel && room !== undefined && !await groupPickServed(bot.model, job)) return
     const routeBot = pendingModel !== undefined && !job.chatModel
       ? { ...bot, model: pendingModel.previousRef ?? undefined, appliedModel: pendingModel.previousRef ?? undefined, effort: pendingModel.previousEffort }
       : bot
@@ -4740,8 +4749,14 @@ export function install(rt) {
     const job = switches.get(agent.id)
     if (job !== undefined) return joinSwitch(agent, job, payload)
     if (!readOnly() && nextChatTurn && !activeWorkSignals(agent).hasLiveActivity) {
-      if (Date.now() < (engineRetry.get(agent.id) ?? 0)) return holdStep(agent, payload)
-      return switchBeforeStep(agent, payload, { engine: true, chatModel: true })
+      const coolingDown = Date.now() < (engineRetry.get(agent.id) ?? 0)
+      if (place.roomId === undefined) {
+        if (coolingDown) return holdStep(agent, payload)
+        return switchBeforeStep(agent, payload, { engine: true, chatModel: true })
+      }
+      if (!coolingDown && await groupPickServed(rt.botOf(place.botId)?.model, place)) {
+        return switchBeforeStep(agent, payload, { engine: true, chatModel: true })
+      }
     }
     const fresh = freshParts.get(agent.id)
     if (fresh !== undefined) {
@@ -5033,6 +5048,7 @@ export function install(rt) {
       if (rt.pendingChatModel?.(id) === undefined || readOnly()) return
       try {
         const agent = await rt.resolveAgent(id)
+        if (rt.groupOwners?.has(id)) engineRetry.delete(id)
         startSwitch(agent, { idle: true, engine: true, chatModel: true })
       } catch (error) {
         rt.warn('ds-bot: %s could not move on to the picked model: %s', bot.name, error)
