@@ -467,6 +467,20 @@ test('plugin mode reserves the Windows DSH caption-menu band above the sidebar t
   assert.equal(mac.document.querySelector('.bt-side-top').matches(topSel), false)
 })
 
+test('macOS DSH sidebar toolbar excludes its buttons from window dragging (#2980)', async () => {
+  const { DSH_SHELL_CSS } = await import('../src/client/styles-dsh.js')
+  const selector = 'html[data-platform=darwin] .bt-side-top button'
+  assert.ok(DSH_SHELL_CSS.includes(`${selector}{-webkit-app-region:no-drag}`))
+  const { window } = new JSDOM('<html data-platform="darwin"><div class="bt-side-top"><button></button><span></span></div><button></button></html>')
+  const { document } = window
+  const [toolbarButton, outsideButton] = document.querySelectorAll('button')
+  assert.equal(toolbarButton.matches(selector), true)
+  assert.equal(outsideButton.matches(selector), false)
+  assert.equal(document.querySelector('.bt-side-top span').matches(selector), false)
+  document.documentElement.dataset.platform = 'win32'
+  assert.equal(toolbarButton.matches(selector), false)
+})
+
 test('command and group search palettes use light/dark calibrated backdrop and opaque elevated card surface', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
   assert.match(css, /\.bt-backdrop\{[^}]*background:rgba\(0,0,0,\.18\)/)

@@ -1,10 +1,10 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
-import { install as installAdapter, inspectDeliveryStatusFromEvents } from '../src/host/dsh-adapter.js'
+import { install as installAdapter, inspectDeliveryStatusFromEvents, createPersistedSessionFileProbe } from '../src/host/dsh-adapter.js'
 import { install as installResume } from '../src/host/resume.js'
 import { install as installDelivery } from '../src/host/delivery.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
@@ -267,6 +267,13 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
 
     const notFoundStatus = await rtFallback.queryDeliveryStatus('sess-absent', { idempotencyKey: 'missing' })
     assert.equal(notFoundStatus.status, 'not_found')
+    const lateDir = join(rtFallback.home, 'sessions', 'cwd-late', 'sess-absent')
+    mkdirSync(lateDir, { recursive: true })
+    writeFileSync(join(lateDir, 'session.v4.jsonl'), '{corrupt-header\n', 'utf8')
+    await assert.rejects(
+      () => rtFallback.queryDeliveryStatus('sess-absent', { idempotencyKey: 'missing' }),
+      err => err.code === 'session/log_unreadable',
+    )
 
     await assert.rejects(
       () => rtFallback.queryDeliveryStatus('sess-io-err', { idempotencyKey: 'k2' }),
@@ -294,6 +301,81 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     const shortNotFound = await rtFallback.queryDeliveryStatus('sess', { idempotencyKey: 'k4' })
     assert.equal(shortNotFound.status, 'not_found')
     ctxFallback.dispose()
+  })
+
+  it('async persisted-session probe scans exact files across roots to depth 3 and tolerates filesystem errors', async () => {
+    const baseA = makeHome()
+    const baseB = makeHome()
+    const rootA = join(baseA, 'sessions')
+    const rootB = join(baseB, 'sessions')
+    const probe = createPersistedSessionFileProbe(() => [rootA, rootB, join(baseA, 'missing-root')])
+
+    assert.equal(await probe(''), false)
+    assert.equal(await probe(123), false)
+    assert.equal(await probe('absent-session'), false)
+
+    const depth3 = join(rootA, 'one', 'two', 'three')
+    mkdirSync(depth3, { recursive: true })
+    writeFileSync(join(depth3, 'depth-three.jsonl'), '{}\n', 'utf8')
+    assert.equal(await probe('depth-three'), true)
+    assert.equal(await probe('depth'), false)
+
+    const depth4 = join(depth3, 'four')
+    mkdirSync(depth4, { recursive: true })
+    writeFileSync(join(depth4, 'depth-four.jsonl'), '{}\n', 'utf8')
+    assert.equal(await probe('depth-four'), false)
+
+    const realLayout = join(rootB, 'cwd-key', 'real-layout')
+    mkdirSync(realLayout, { recursive: true })
+    writeFileSync(join(realLayout, 'session.v4.jsonl.zst'), 'compressed\n', 'utf8')
+    assert.equal(await probe('real-layout'), true)
+
+    const rotatedDir = join(rootB, 'rot', 'one', 'two')
+    mkdirSync(rotatedDir, { recursive: true })
+    writeFileSync(join(rotatedDir, 'prefix-rotated-session.jsonl.1'), '{}\n', 'utf8')
+    assert.equal(await probe('rotated-session'), true)
+
+    const errorBase = makeHome()
+    const errorRoot = join(errorBase, 'sessions')
+    const blocked = join(errorRoot, 'blocked')
+    mkdirSync(blocked, { recursive: true })
+    writeFileSync(join(blocked, 'blocked-session.jsonl'), '{}\n', 'utf8')
+    const errorProbe = createPersistedSessionFileProbe(() => [errorRoot, join(errorBase, 'missing-root')])
+    if (process.platform !== 'win32') {
+      chmodSync(blocked, 0)
+      try {
+        const blockedResult = await errorProbe('blocked-session')
+        if (process.getuid?.() !== 0) assert.equal(blockedResult, false)
+      } finally {
+        chmodSync(blocked, 0o700)
+      }
+    }
+    assert.equal(await errorProbe('still-absent'), false)
+  })
+
+  it('async persisted-session probe coalesces in-flight scans and never caches a miss', async () => {
+    const base = makeHome()
+    const root = join(base, 'sessions')
+    mkdirSync(join(root, 'one', 'two', 'three'), { recursive: true })
+    const probe = createPersistedSessionFileProbe(() => [root])
+
+    const first = probe('late-session')
+    const second = probe('late-session')
+    assert.strictEqual(second, first)
+    let settled = false
+    void first.then(() => { settled = true }, () => { settled = true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(settled, false)
+    assert.equal(await first, false)
+
+    const sessionDir = join(root, 'one', 'late-session')
+    mkdirSync(sessionDir, { recursive: true })
+    writeFileSync(join(sessionDir, 'session.v4.jsonl'), '{}\n', 'utf8')
+    const afterCreateA = probe('late-session')
+    const afterCreateB = probe('late-session')
+    assert.strictEqual(afterCreateB, afterCreateA)
+    assert.notStrictEqual(afterCreateA, first)
+    assert.equal(await afterCreateA, true)
   })
 
   it('D1 fallback buffers note without waking and acks ONLY note seq without touching earlier unread request', async () => {
