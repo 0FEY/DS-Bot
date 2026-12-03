@@ -587,16 +587,16 @@ test('in a Chinese interface every repair card state reads in Chinese, outside T
     },
     getLocale: () => ({ active: 'zh' }),
   })
-  // Text shown to the user, leaving out the Technical details, which keep the raw facts.
+  // Text shown to the user, leaving out Technical details and verbatim provider reasons.
   const shown = (node) => {
     if (node === null || node === undefined || typeof node === 'boolean') return ''
     if (typeof node === 'string' || typeof node === 'number') return String(node)
     if (Array.isArray(node)) return node.map(shown).join(' ')
-    if (node.type === 'details') return ''
+    if (node.type === 'details' || node.props?.['data-provider-reason'] !== undefined) return ''
     return shown(node.props?.children)
   }
   try {
-    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'OTHER']
+    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'REQUEST_TOO_LARGE', 'TOOL_HISTORY_INVALID', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'OTHER']
     const account = { status: 'credential-stored', links: { topUpUrl: 'https://platform.example/top_up' }, attempt: null }
     for (const code of codes) {
       for (const blocked of [undefined, { code, status: 401, requestId: 'req-1', provider: 'deepseek-official', at: 1 }]) {
@@ -623,4 +623,43 @@ test('a provider that is not in the catalog yet keeps a readable name in the key
   const [card] = walk(side.render(), node => node.props?.model !== undefined)
   assert.equal(card.props.model.provider, 'deepseek-official')
   assert.equal(card.props.model.providerName, 'DeepSeek')
+})
+
+test('INVALID_REQUEST surfaces the extracted provider reason and HTTP status, while AUTH never surfaces provider text', () => {
+  const invalid = cell({
+    code: 'INVALID_REQUEST',
+    message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}',
+    bot: { failures: { 'chief-part': { turn: 3, code: 'INVALID_REQUEST', status: 400, requestId: 'req-9', message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}' } } },
+  })
+  const invalidTree = invalid.render()
+  assert.equal(textOf(walk(invalidTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek refused this request (400).')
+  const [reasonNode] = walk(invalidTree, node => node.props?.['data-provider-reason'] !== undefined)
+  assert.equal(textOf(reasonNode), 'Unknown parameter: reasoning_effort')
+
+  const auth = cell({ code: 'AUTH', message: 'Bearer sk-secret-key rejected', blocked: { code: 'AUTH', status: 401, provider: 'deepseek-official', at: 1 } })
+  const authTree = auth.render()
+  assert.equal(walk(authTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+
+  const http401 = cell({ code: 'HTTP_401', message: 'Bearer sk-secret-http401 rejected', bot: { failures: { 'chief-part': { turn: 3, code: 'HTTP_401', status: 401, message: 'Bearer sk-secret-http401 rejected' } } } })
+  const http401Tree = http401.render()
+  assert.equal(walk(http401Tree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+  assert.equal(http401.tech(http401Tree).some(line => line.includes('sk-secret-http401')), false)
+})
+
+test('REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID, and UNKNOWN_MODEL show clear copy and recovery actions', () => {
+  const large = cell({
+    code: 'REQUEST_TOO_LARGE',
+    bot: { failures: { 'chief-part': { turn: 3, code: 'REQUEST_TOO_LARGE', status: 413, message: '413 Payload Too Large' } } },
+  })
+  const largeTree = large.render()
+  assert.equal(textOf(walk(largeTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek rejected this request because it is too large (413). Start a new part or send less content.')
+  assert.deepEqual(labels(large.buttons(largeTree)), ['Start a new part', 'Pick another model', 'Retry'])
+
+  const brokenTools = cell({ code: 'TOOL_HISTORY_INVALID', message: '400 tool_use ids were found without tool_result blocks' })
+  const brokenTree = brokenTools.render()
+  assert.equal(textOf(walk(brokenTree, node => node.props?.className === 'bt-fail-text')[0]), 'This conversation has an incomplete tool call in its history. Start a new part to continue.')
+  assert.deepEqual(labels(brokenTools.buttons(brokenTree)), ['Start a new part', 'Retry'])
+
+  const unknownModel = cell({ code: 'UNKNOWN_MODEL', message: 'model_not_found' })
+  assert.deepEqual(labels(unknownModel.buttons(unknownModel.render())), ['Pick another model', 'Retry'])
 })
