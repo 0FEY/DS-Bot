@@ -56335,7 +56335,7 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
   const labels2 = mdLabels();
   const linked = (0, import_react50.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
   const openFile = (0, import_react50.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
-  const revealFolder = (0, import_react50.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
+  const revealFolder = (0, import_react50.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const mediaSessionId = imageSessionId ?? sessionId;
   const body = (0, import_react50.useMemo)(
     () => linked === "" ? null : (0, import_react50.createElement)(import_dsh_client_ui_primitives.MarkdownText, {

@@ -206,9 +206,9 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
     : undefined), [actions, sessionId, selfId])
   const revealFolder = useMemo(() => (typeof actions?.revealFolder === 'function'
     ? target => actions.revealFolder(typeof target === 'string'
-      ? { path: target, sessionId, ...(selfId ? { botId: selfId } : {}) }
-      : { ...target, sessionId: target?.sessionId ?? sessionId, ...(selfId && !target?.botId ? { botId: selfId } : {}) })
-    : undefined), [actions, sessionId, selfId])
+      ? { path: target, sessionId }
+      : { ...target, sessionId: target?.sessionId ?? sessionId })
+    : undefined), [actions, sessionId])
   const mediaSessionId = imageSessionId ?? sessionId
   const body = useMemo(
     () => (linked === '' ? null : h(MarkdownText, {

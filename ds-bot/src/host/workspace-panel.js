@@ -11,7 +11,6 @@ import { watch as fsWatch, constants as fsConstants } from 'node:fs'
 import { access, copyFile, mkdtemp, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, posix as posixPath, relative, resolve, sep, win32 as win32Path } from 'node:path'
-import { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { pathToFileURL } from 'node:url'
 import { within } from './folders.js'
@@ -28,6 +27,7 @@ const MAX_OFFICE_OUTPUT_BYTES = 24 * 1024 * 1024
 const MAX_OFFICE_CONVERSIONS = 2
 const MAX_MEDIA_TOKENS = 64
 const MEDIA_TOKEN_TTL_MS = 30 * 60_000
+const MEDIA_STREAM_CHUNK = 64 * 1024
 const MAX_TERMINALS = 8
 const MAX_WATCHES = 16
 const MAX_WATCH_ROOTS = 8
@@ -130,49 +130,109 @@ export function parseByteRange(header, size) {
   const [, startStr, endStr] = match
   if (startStr === '' && endStr === '') return null
   if (size === 0) return { unsatisfiable: true }
+  const bigSize = BigInt(size)
   if (startStr === '') {
-    const suffix = Number(endStr)
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { unsatisfiable: true }
-    return { start: Math.max(0, size - suffix), end: size - 1 }
+    const suffix = BigInt(endStr)
+    if (suffix <= 0n) return { unsatisfiable: true }
+    const start = suffix >= bigSize ? 0 : Number(bigSize - suffix)
+    return { start, end: size - 1 }
   }
-  const start = Number(startStr)
-  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return { unsatisfiable: true }
+  const startBig = BigInt(startStr)
+  if (startBig >= bigSize) return { unsatisfiable: true }
+  const start = Number(startBig)
   if (endStr === '') return { start, end: size - 1 }
-  const rawEnd = Number(endStr)
-  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return { unsatisfiable: true }
-  return { start, end: Math.min(rawEnd, size - 1) }
+  const endBig = BigInt(endStr)
+  if (endBig < startBig) return { unsatisfiable: true }
+  const end = endBig >= bigSize ? size - 1 : Number(endBig)
+  return { start, end }
 }
 
-function createFileBodyStream(fh, { start, end } = {}, signal) {
+function buildInlineContentDisposition(name) {
+  const cleaned = String(name ?? 'media')
+    .replace(/[\r\n\0/\\]+/g, '_')
+    .trim() || 'media'
+  const ascii = cleaned
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/["\\;]/g, '_')
+    .trim() || 'media'
+  const encoded = encodeURIComponent(cleaned)
+    .replace(/['()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `inline; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
+function createFileBodyStream(fh, { start = 0, end } = {}, signal) {
+  let pos = start
+  const limit = end !== undefined ? end + 1 : Number.POSITIVE_INFINITY
   let closed = false
-  const closeHandle = () => {
-    if (closed) return
+  let aborted = Boolean(signal?.aborted)
+  let reading = false
+  const finishClose = () => {
+    if (closed || reading) return
     closed = true
+    signal?.removeEventListener?.('abort', onAbort)
     void fh.close().catch(() => {})
   }
-  const nodeStream = fh.createReadStream({
-    ...(start !== undefined ? { start } : {}),
-    ...(end !== undefined ? { end } : {}),
-    autoClose: true,
-  })
   const onAbort = () => {
-    nodeStream.destroy()
-    closeHandle()
+    aborted = true
+    finishClose()
   }
-  if (signal) {
-    if (signal.aborted) {
-      onAbort()
-    } else {
-      signal.addEventListener('abort', onAbort, { once: true })
-    }
+  if (aborted) {
+    finishClose()
+  } else if (signal) {
+    signal.addEventListener('abort', onAbort, { once: true })
   }
-  const detach = () => {
-    signal?.removeEventListener?.('abort', onAbort)
-    closeHandle()
-  }
-  nodeStream.once('close', detach)
-  nodeStream.once('error', detach)
-  return Readable.toWeb(nodeStream)
+  return new ReadableStream({
+    async pull(controller) {
+      if (aborted || closed || pos >= limit) {
+        finishClose()
+        controller.close()
+        return
+      }
+      const remaining = Number.isFinite(limit) ? limit - pos : MEDIA_STREAM_CHUNK
+      const toRead = Math.min(MEDIA_STREAM_CHUNK, remaining)
+      if (toRead <= 0) {
+        finishClose()
+        controller.close()
+        return
+      }
+      const buf = Buffer.allocUnsafe(toRead)
+      reading = true
+      let bytesRead = 0
+      try {
+        ({ bytesRead } = await fh.read(buf, 0, toRead, pos))
+      } catch (err) {
+        reading = false
+        finishClose()
+        if (aborted) {
+          controller.close()
+        } else {
+          controller.error(err)
+        }
+        return
+      }
+      reading = false
+      if (aborted) {
+        finishClose()
+        controller.close()
+        return
+      }
+      if (bytesRead <= 0) {
+        finishClose()
+        controller.close()
+        return
+      }
+      pos += bytesRead
+      controller.enqueue(bytesRead === toRead ? buf : buf.subarray(0, bytesRead))
+      if (pos >= limit) {
+        finishClose()
+        controller.close()
+      }
+    },
+    cancel() {
+      aborted = true
+      finishClose()
+    },
+  })
 }
 
 async function readBoundedBytes(filePath, maxBytes, offset = 0) {
@@ -813,10 +873,11 @@ export function install(rt) {
       const scope = resolveSessionScope(sessionId, botIdHint)
       const taskEntry = rt.taskBySession?.(sessionId)?.task
       const hasConfiguredScope = scope.roomId !== undefined || scope.botId !== undefined || taskEntry?.workDir !== undefined
+      const fallbackConfigured = rt.teamFolder() ?? resolve(rt.defaultTeamFolder())
       const configuredRaw = taskEntry?.workDir !== undefined
-        ? (taskEntry.workDir ?? rt.teamFolder())
+        ? (taskEntry.workDir ?? fallbackConfigured)
         : hasConfiguredScope
-          ? (rt.workDirOf({ roomId: scope.roomId, botId: scope.botId }) ?? rt.teamFolder())
+          ? (rt.workDirOf({ roomId: scope.roomId, botId: scope.botId }) ?? fallbackConfigured)
           : undefined
       if (scope.isGroupRelay) {
         // A group's own relay session never runs `working_directory` tools; always honor
@@ -1364,20 +1425,36 @@ export function install(rt) {
     return { ok: true, removed: true }
   }
 
-  const pruneMediaTokens = (now = Date.now()) => {
+  const pruneExpiredMediaTokens = (now = Date.now()) => {
     for (const [token, entry] of mediaTokens.entries()) {
       if (entry.expiresAt <= now) mediaTokens.delete(token)
+    }
+  }
+
+  const mintMediaToken = ({ target, root, sessionId, botId, mime, kind, name, size, mtimeMs }) => {
+    const now = Date.now()
+    pruneExpiredMediaTokens(now)
+    for (const [existingToken, entry] of mediaTokens.entries()) {
+      if (
+        entry.target === target
+        && entry.root === root
+        && entry.sessionId === sessionId
+        && entry.botId === botId
+        && entry.mime === mime
+        && entry.size === size
+        && entry.mtimeMs === mtimeMs
+      ) {
+        mediaTokens.delete(existingToken)
+        entry.expiresAt = now + MEDIA_TOKEN_TTL_MS
+        mediaTokens.set(existingToken, entry)
+        return existingToken
+      }
     }
     while (mediaTokens.size >= MAX_MEDIA_TOKENS) {
       const oldest = mediaTokens.keys().next().value
       if (oldest === undefined) break
       mediaTokens.delete(oldest)
     }
-  }
-
-  const mintMediaToken = ({ target, root, sessionId, botId, mime, kind, name }) => {
-    const now = Date.now()
-    pruneMediaTokens(now)
     const token = randomUUID()
     mediaTokens.set(token, {
       target,
@@ -1387,6 +1464,8 @@ export function install(rt) {
       mime,
       kind,
       name,
+      size,
+      mtimeMs,
       expiresAt: now + MEDIA_TOKEN_TTL_MS,
     })
     return token
@@ -1423,6 +1502,9 @@ export function install(rt) {
       mediaTokens.delete(token)
       return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } })
     }
+    if (disposed) {
+      return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+    }
     if (!currentRoots.some(r => sameRootPath(r.path, entry.root))) {
       mediaTokens.delete(token)
       return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } })
@@ -1434,14 +1516,22 @@ export function install(rt) {
       mediaTokens.delete(token)
       return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
     }
+    if (disposed) {
+      return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+    }
     if (!withinRoot(realTarget, entry.root) || await isProtectedData(realTarget)) {
       mediaTokens.delete(token)
       return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } })
     }
     let fh = null
     try {
-      fh = await open(realTarget, 'r')
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      fh = await open(realTarget, openFlags)
       const info = await fh.stat()
+      if (disposed) {
+        await fh.close().catch(() => {})
+        return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+      }
       if (!info.isFile()) {
         await fh.close().catch(() => {})
         return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
@@ -1450,14 +1540,17 @@ export function install(rt) {
         await fh.close().catch(() => {})
         return new Response(null, { status: 499, headers: { 'cache-control': 'no-store' } })
       }
-      // Refresh sliding TTL and LRU position while the user plays or seeks through media.
-      mediaTokens.delete(token)
-      entry.expiresAt = now + MEDIA_TOKEN_TTL_MS
-      mediaTokens.set(token, entry)
+      // Refresh sliding TTL and LRU position only if the token has not been revoked or cleared.
+      if (mediaTokens.get(token) === entry) {
+        mediaTokens.delete(token)
+        entry.expiresAt = now + MEDIA_TOKEN_TTL_MS
+        mediaTokens.set(token, entry)
+      }
 
       const size = info.size
       const baseHeaders = {
         'content-type': entry.mime,
+        'content-disposition': buildInlineContentDisposition(entry.name),
         'accept-ranges': 'bytes',
         'cache-control': 'private, no-store',
         'x-content-type-options': 'nosniff',
@@ -1654,13 +1747,14 @@ export function install(rt) {
         const isVideo = VIDEO_MIMES.has(ext)
         const mime = isVideo ? VIDEO_MIMES.get(ext) : AUDIO_MIMES.get(ext)
         const kind = isVideo ? 'video' : 'audio'
-        const token = mintMediaToken({ target, root: targetRoot, sessionId, botId: botIdHint, mime, kind, name: fileName })
+        const mtimeMs = Math.round(info.mtimeMs)
+        const token = mintMediaToken({ target, root: targetRoot, sessionId, botId: botIdHint, mime, kind, name: fileName, size: info.size, mtimeMs })
         return withRoot({
           kind,
           name: fileName,
           path: relPath,
           size: info.size,
-          mtimeMs: Math.round(info.mtimeMs),
+          mtimeMs,
           mime,
           ext,
           mediaUrl: `api/bot/workspace-media?token=${encodeURIComponent(token)}`,

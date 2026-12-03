@@ -2156,15 +2156,62 @@ test('resolveWorkspaceRoot prefers room.workDir over stale group relay cwd, hand
     }),
     { code: 'bot/refused' },
   )
+
+  // 5. Archived room.parts session honors member botIdHint and rejects spoofed non-member botIdHint.
+  rt.pastOwners.set('room-no-dir-part-0', { roomId: 'room-no-dir' })
+  const archivedMemberRead = await rt.workspaceEndpoint('read', {
+    sessionId: 'room-no-dir-part-0',
+    botId: 'b1',
+    path: join(botADir, 'a-root.txt'),
+  })
+  assert.equal(archivedMemberRead.text, 'a-root')
+  await assert.rejects(
+    () => rt.workspaceEndpoint('read', {
+      sessionId: 'room-no-dir-part-0',
+      botId: 'b2',
+      path: join(botBPrivateDir, 'secret.txt'),
+    }),
+    { code: 'bot/refused' },
+  )
+
+  // 6. Host IPC `ds-bot:workspace-resolve-target` honors member `botId` hint and rejects spoofed non-member `botId`.
+  const ipc = new EventEmitter()
+  const replies = []
+  ipc.send = (msg) => { replies.push(msg) }
+  const { rt: ipcRt } = createRuntime(teamDir, {
+    dshHome,
+    bots,
+    extraRt: {
+      hostIpc: ipc,
+      roomOf: id => rooms[id],
+      extraDirsOf: ({ botId }) => (botId === 'b1' ? [botAExtraDir] : []),
+    },
+  })
+  t.after(() => ipcRt.terminalDispose())
+  const ask = async (payload) => {
+    const id = `member-ipc-${replies.length + 1}`
+    const before = replies.length
+    ipc.emit('message', { type: 'ds-bot:workspace-resolve-target', id, ...payload })
+    for (let i = 0; i < 40 && replies.length === before; i += 1) {
+      await new Promise(r => setTimeout(r, 5))
+    }
+    return replies.find(m => m?.type === 'ds-bot:workspace-resolve-target-response' && m.id === id)
+  }
+  const okMemberIpc = await ask({ sessionId: 'room-no-dir', botId: 'b1', path: 'a-root.txt', expectedRoot: realBotA })
+  assert.equal(okMemberIpc?.result?.target, join(realBotA, 'a-root.txt'))
+  const badMemberIpc = await ask({ sessionId: 'room-no-dir', botId: 'b2', path: join(botBPrivateDir, 'secret.txt') })
+  assert.match(badMemberIpc?.error?.message ?? '', /outside the active workspace/i)
 })
 
 test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEAD, TOCTOU defense, and scope revocation', async (t) => {
-  // Pure parseByteRange coverage.
+  // Pure parseByteRange coverage (including >MAX_SAFE_INTEGER RFC 9110 clamping).
   assert.deepEqual(parseByteRange('bytes=0-3', 10), { start: 0, end: 3 })
   assert.deepEqual(parseByteRange('bytes=4-', 10), { start: 4, end: 9 })
   assert.deepEqual(parseByteRange('bytes=-4', 10), { start: 6, end: 9 })
   assert.deepEqual(parseByteRange('bytes=-99', 10), { start: 0, end: 9 })
+  assert.deepEqual(parseByteRange('bytes=-99999999999999999999', 10), { start: 0, end: 9 })
   assert.deepEqual(parseByteRange('bytes=2-999', 10), { start: 2, end: 9 })
+  assert.deepEqual(parseByteRange('bytes=0-99999999999999999999', 10), { start: 0, end: 9 })
   assert.equal(parseByteRange('bytes=0-1,2-3', 10), null)
   assert.equal(parseByteRange('items=0-3', 10), null)
   assert.equal(parseByteRange('bytes=-', 10), null)
@@ -2182,9 +2229,13 @@ test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEA
 
   const mp4Bytes = Buffer.from('0123456789ABCDEF-mp4-payload')
   const mp3Bytes = Buffer.from('ID3-audio-payload-xyz')
+  const bigMp4Bytes = Buffer.alloc(160 * 1024, 0x41)
   writeFileSync(join(workDir, 'demo.mp4'), mp4Bytes)
   writeFileSync(join(workDir, 'voice.mp3'), mp3Bytes)
+  writeFileSync(join(workDir, 'empty.mp4'), Buffer.alloc(0))
+  writeFileSync(join(workDir, 'large.mp4'), bigMp4Bytes)
   writeFileSync(join(outsideDir, 'secret.mp4'), Buffer.from('outside-secret'))
+  writeFileSync(join(dshHome, 'protected.mp4'), Buffer.from('dsh-secret'))
 
   const bots = { b1: { id: 'b1', name: 'Chief', sessionId: 'b1', workDir } }
   const { rt } = createRuntime(workDir, { dshHome, bots })
@@ -2198,18 +2249,26 @@ test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEA
   assert.equal(video.base64, undefined, 'video preview must stream via URL rather than embedding base64')
   assert.match(video.mediaUrl, /^api\/bot\/workspace-media\?token=/)
 
+  // Repeated workspace-read on unchanged file reuses the same media token (prevents playback reset on auto-refresh).
+  const videoAgain = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'demo.mp4' })
+  assert.equal(videoAgain.mediaUrl, video.mediaUrl)
+
   const audio = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'voice.mp3' })
   assert.equal(audio.kind, 'audio')
   assert.equal(audio.mime, 'audio/mpeg')
   assert.equal(audio.ext, '.mp3')
   assert.match(audio.mediaUrl, /^api\/bot\/workspace-media\?token=/)
 
+  const emptyVideo = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'empty.mp4' })
+  const largeVideo = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'large.mp4' })
+
   const mediaReq = (urlPath, init = {}) => rt.workspaceMediaRequest(new Request(`http://127.0.0.1/${urlPath}`, init))
 
-  // Full 200 GET stream.
+  // Full 200 GET stream with Content-Disposition filename header.
   const fullRes = await mediaReq(video.mediaUrl)
   assert.equal(fullRes.status, 200)
   assert.equal(fullRes.headers.get('content-type'), 'video/mp4')
+  assert.match(fullRes.headers.get('content-disposition') ?? '', /^inline; filename="demo\.mp4"; filename\*=UTF-8''demo\.mp4$/)
   assert.equal(fullRes.headers.get('accept-ranges'), 'bytes')
   assert.equal(fullRes.headers.get('x-content-type-options'), 'nosniff')
   assert.equal(fullRes.headers.get('content-length'), String(mp4Bytes.length))
@@ -2222,12 +2281,38 @@ test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEA
   assert.equal(partRes.headers.get('content-length'), '6')
   assert.deepEqual(Buffer.from(await partRes.arrayBuffer()), mp4Bytes.subarray(4, 10))
 
-  // HEAD request returns headers with empty body.
+  // HEAD request (full 200 and partial 206) returns headers with empty body.
   const headRes = await mediaReq(audio.mediaUrl, { method: 'HEAD' })
   assert.equal(headRes.status, 200)
   assert.equal(headRes.headers.get('content-type'), 'audio/mpeg')
   assert.equal(headRes.headers.get('content-length'), String(mp3Bytes.length))
   assert.equal((await headRes.arrayBuffer()).byteLength, 0)
+
+  const headRangeRes = await mediaReq(audio.mediaUrl, { method: 'HEAD', headers: { range: 'bytes=0-3' } })
+  assert.equal(headRangeRes.status, 206)
+  assert.equal(headRangeRes.headers.get('content-range'), `bytes 0-3/${mp3Bytes.length}`)
+  assert.equal(headRangeRes.headers.get('content-length'), '4')
+  assert.equal((await headRangeRes.arrayBuffer()).byteLength, 0)
+
+  // 0-byte media file: GET returns 200 with 0 bytes, Range: bytes=0-0 returns 416.
+  const emptyGet = await mediaReq(emptyVideo.mediaUrl)
+  assert.equal(emptyGet.status, 200)
+  assert.equal(emptyGet.headers.get('content-length'), '0')
+  assert.equal((await emptyGet.arrayBuffer()).byteLength, 0)
+  const emptyRange = await mediaReq(emptyVideo.mediaUrl, { headers: { range: 'bytes=0-0' } })
+  assert.equal(emptyRange.status, 416)
+  assert.equal(emptyRange.headers.get('content-range'), 'bytes */0')
+
+  // Mid-stream AbortSignal closes the ReadableStream cleanly without throwing AbortError.
+  const ac = new AbortController()
+  const abortRes = await mediaReq(largeVideo.mediaUrl, { signal: ac.signal })
+  assert.equal(abortRes.status, 200)
+  const reader = abortRes.body.getReader()
+  const firstChunk = await reader.read()
+  assert.equal(firstChunk.done, false)
+  ac.abort()
+  const afterAbort = await reader.read()
+  assert.equal(afterAbort.done, true)
 
   // Unsatisfiable range -> 416; unknown token -> 404; POST -> 405.
   const badRange = await mediaReq(video.mediaUrl, { headers: { range: 'bytes=9999-' } })
@@ -2236,13 +2321,18 @@ test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEA
   assert.equal((await mediaReq('api/bot/workspace-media?token=unknown')).status, 404)
   assert.equal((await mediaReq(video.mediaUrl, { method: 'POST' })).status, 405)
 
+  // Changing file content rotates the media token so players reload fresh bytes.
+  writeFileSync(join(workDir, 'voice.mp3'), Buffer.from('ID3-audio-payload-updated-longer'))
+  const audioUpdated = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'voice.mp3' })
+  assert.notEqual(audioUpdated.mediaUrl, audio.mediaUrl)
+
   // Changing bot.workDir immediately revokes previously minted media tokens for the old folder.
   bots.b1.workDir = nextDir
-  const revokedRes = await mediaReq(audio.mediaUrl)
+  const revokedRes = await mediaReq(audioUpdated.mediaUrl)
   assert.equal(revokedRes.status, 403)
   bots.b1.workDir = workDir
 
-  // TOCTOU symlink swap after token minting is rejected with 403.
+  // TOCTOU symlink swap (outside workspace and into protected dshHome) is rejected with 403.
   let hasSymlink = false
   try {
     rmSync(join(workDir, 'demo.mp4'))
@@ -2250,10 +2340,28 @@ test('parseByteRange and workspace-media stream video/audio with HTTP Range, HEA
     hasSymlink = true
   } catch { /* Windows without symlink privilege */ }
   if (hasSymlink) {
-    const escapedRes = await mediaReq(video.mediaUrl)
-    assert.equal(escapedRes.status, 403)
+    assert.equal((await mediaReq(video.mediaUrl)).status, 403)
+    const protectedTarget = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'empty.mp4' })
+    rmSync(join(workDir, 'empty.mp4'))
+    symlinkSync(join(dshHome, 'protected.mp4'), join(workDir, 'empty.mp4'))
+    assert.equal((await mediaReq(protectedTarget.mediaUrl)).status, 403)
   }
 
+  // LRU eviction caps active tokens at 64 while keeping recently used tokens alive.
+  const lruUrls = []
+  for (let i = 0; i < 66; i += 1) {
+    const fileName = `lru-${i}.mp4`
+    writeFileSync(join(workDir, fileName), Buffer.from(`payload-${i}`))
+    const res = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: fileName })
+    lruUrls.push(res.mediaUrl)
+  }
+  assert.equal((await mediaReq(lruUrls[0])).status, 404, 'oldest token beyond LRU capacity is evicted')
+  assert.equal((await mediaReq(lruUrls[65])).status, 200, 'newest token stays valid')
+
+  // Concurrent terminalDispose() during handleWorkspaceMedia never resurrects tokens.
+  const disposeReqPromise = mediaReq(lruUrls[65])
   await rt.terminalDispose()
-  assert.equal((await mediaReq(video.mediaUrl)).status, 503)
+  const disposeRaceRes = await disposeReqPromise
+  assert.ok(disposeRaceRes.status === 200 || disposeRaceRes.status === 503)
+  assert.equal((await mediaReq(lruUrls[65])).status, 503)
 })

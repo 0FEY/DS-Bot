@@ -4800,3 +4800,105 @@ test('WorkspacePaneBody forwards group member botId and auto-reloads errored pre
     uiProbe.unmount()
   }
 })
+
+test('VideoPreview switches cleanly from errored clip without stale fallback flash, and WorkspacePaneBody forwards botId to watch/openInApp and keeps sibling member tabs distinct', async () => {
+  // 1. VideoPreview switching from failed src to valid src never flashes stale fallback on first render.
+  const badFile = { kind: 'video', name: 'bad.mov', path: 'bad.mov', ext: '.mov', size: 100, mediaUrl: 'api/bot/workspace-media?token=bad' }
+  const goodFile = { kind: 'video', name: 'good.mp4', path: 'good.mp4', ext: '.mp4', size: 200, mediaUrl: 'api/bot/workspace-media?token=good' }
+  const vp = mount(FilePreview, { file: badFile, loading: false, error: '', onOpenInDefaultApp: () => {} })
+  try {
+    let tree = vp.render()
+    const badVideo = all(tree, n => n.type === 'video')[0]
+    badVideo.props.onError()
+    tree = vp.render()
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+
+    // Switch immediately to a valid video: first render already renders <video> without flashing fallback.
+    tree = vp.render({ file: goodFile, loading: false, error: '', onOpenInDefaultApp: () => {} })
+    assert.equal(all(tree, n => n.type === 'video').length, 1)
+    assert.doesNotMatch(textOf(tree), /Media format cannot be played in preview/)
+  } finally {
+    vp.unmount()
+  }
+
+  // 2. Two different members in a room without room.workDir opening relative `README.md` get distinct tabs,
+  //    and workspace-watch / Electron openInApp forward `botId`.
+  const watchCalls = []
+  const openInAppListCalls = []
+  const openInAppOpenCalls = []
+  const prevDsBotApp = sandbox.window.dsBotApp
+  const prevCall = sandbox.__testCall
+  sandbox.window.dsBotApp = {
+    openInApp: {
+      list: async (target) => {
+        openInAppListCalls.push(target)
+        return { apps: [{ id: 'editor', name: 'Editor', category: 'editor' }], defaultId: 'editor' }
+      },
+      open: async (appId, target) => {
+        openInAppOpenCalls.push({ appId, target })
+        return { ok: true, defaultId: appId }
+      },
+    },
+  }
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-watch') {
+      watchCalls.push(body)
+      return { watchId: 'w-1', root: body.root || '/work/b2' }
+    }
+    if (endpoint === 'workspace-unwatch') {
+      return { ok: true }
+    }
+    if (endpoint === 'workspace-read') {
+      const root = body.botId === 'b2' ? '/work/b2' : '/work/b1'
+      return {
+        kind: 'markdown',
+        name: 'README.md',
+        path: 'README.md',
+        root,
+        size: 12,
+        text: `# ${body.botId}`,
+      }
+    }
+    return {}
+  }
+  const rosterSnap = {
+    roomsById: { r1: { id: 'r1', name: 'shared', sessionId: 'r1', members: ['b1', 'b2'], workDir: '' } },
+    rooms: [{ id: 'r1', name: 'shared', sessionId: 'r1', members: ['b1', 'b2'], workDir: '' }],
+    byId: {
+      b1: { id: 'b1', name: 'Bot1', sessionId: 'b1', workDir: '/work/b1' },
+      b2: { id: 'b2', name: 'Bot2', sessionId: 'b2', workDir: '/work/b2' },
+    },
+    bots: [
+      { id: 'b1', name: 'Bot1', sessionId: 'b1', workDir: '/work/b1' },
+      { id: 'b2', name: 'Bot2', sessionId: 'b2', workDir: '/work/b2' },
+    ],
+  }
+  const baseTeam = createTeam()
+  const team = {
+    ...baseTeam,
+    useRoster: (selector = s => s) => selector(rosterSnap),
+  }
+  const uiProbe = mount(() => ({ type: 'probe', props: baseTeam.hooks.useUi(s => s.rightPanel) }), {})
+  let body = null
+  try {
+    baseTeam.actions.openFile({ path: 'README.md', sessionId: 'r1', botId: 'b1' })
+    baseTeam.actions.openFile({ path: 'README.md', sessionId: 'r1', botId: 'b2' })
+    const panel = uiProbe.render().props
+    const previewTabs = Object.values(panel?.previews ?? {})
+    assert.equal(previewTabs.length, 2, 'relative README.md from different members must create two separate tabs')
+    assert.deepEqual(previewTabs.map(p => p.botId).sort(), ['b1', 'b2'])
+
+    body = mount(WorkspacePaneBody, { sessionId: 'r1', panel, team, visible: true })
+    body.render()
+    await tick()
+    body.render()
+    await tick()
+    assert.ok(watchCalls.some(c => c.botId === 'b2'), 'workspace-watch must forward activePreview.botId')
+    assert.ok(openInAppListCalls.some(c => c.botId === 'b2'), 'openInApp.list must forward activePreview.botId')
+  } finally {
+    body?.unmount()
+    uiProbe.unmount()
+    sandbox.__testCall = prevCall
+    sandbox.window.dsBotApp = prevDsBotApp
+  }
+})

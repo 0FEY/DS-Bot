@@ -1364,28 +1364,24 @@ function MediaFallback({ file, canOpenApp, onOpen, onRevealInFolder }) {
 }
 
 function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
-  const [meta, setMeta] = useState({ w: 0, h: 0, duration: '' })
-  const [failed, setFailed] = useState(false)
+  const [meta, setMeta] = useState({ src: '', w: 0, h: 0, duration: '' })
+  const [failedSrc, setFailedSrc] = useState('')
   const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
 
-  useEffect(() => {
-    setMeta({ w: 0, h: 0, duration: '' })
-    setFailed(false)
-  }, [file?.path, src])
-
-  if (!src || failed) {
+  if (!src || failedSrc === src) {
     return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder })
   }
 
+  const activeMeta = meta.src === src ? meta : { w: 0, h: 0, duration: '' }
   const infoParts = []
-  if (meta.w > 0 && meta.h > 0) infoParts.push(`${meta.w} × ${meta.h}`)
-  if (meta.duration) infoParts.push(meta.duration)
+  if (activeMeta.w > 0 && activeMeta.h > 0) infoParts.push(`${activeMeta.w} × ${activeMeta.h}`)
+  if (activeMeta.duration) infoParts.push(activeMeta.duration)
 
   return h('div', { className: 'dsb-pv-media-shell' },
     h('div', { className: 'dsb-pv-banner dsb-pv-media-bar' },
       h('span', { className: 'dsb-pv-image-dims' }, infoParts.join(' · ')),
       h('div', { className: 'dsb-pv-image-actions' },
-        h('a', { className: 'bt-soft bt-soft-sm', href: src, download: file.name || 'video' }, h(DownloadIcon), t('Save')))),
+        h('a', { className: 'bt-soft bt-soft-sm bt-with-icon', href: src, download: file.name || 'video' }, h(DownloadIcon), t('Save')))),
     h('div', { className: 'dsb-pv-video-wrap' },
       h('video', {
         key: src,
@@ -1398,29 +1394,26 @@ function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
         onLoadedMetadata: (event) => {
           const el = event.currentTarget
           setMeta({
+            src,
             w: el?.videoWidth ?? 0,
             h: el?.videoHeight ?? 0,
             duration: formatMediaDuration(el?.duration),
           })
         },
-        onError: () => { setFailed(true) },
+        onError: () => { setFailedSrc(src) },
       })))
 }
 
 function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
-  const [duration, setDuration] = useState('')
-  const [failed, setFailed] = useState(false)
+  const [durationState, setDurationState] = useState({ src: '', duration: '' })
+  const [failedSrc, setFailedSrc] = useState('')
   const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
 
-  useEffect(() => {
-    setDuration('')
-    setFailed(false)
-  }, [file?.path, src])
-
-  if (!src || failed) {
+  if (!src || failedSrc === src) {
     return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder })
   }
 
+  const duration = durationState.src === src ? durationState.duration : ''
   const metaParts = []
   if (file.ext) metaParts.push(file.ext.slice(1).toUpperCase())
   if (duration) metaParts.push(duration)
@@ -1441,12 +1434,12 @@ function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
         preload: 'metadata',
         'aria-label': file.name,
         onLoadedMetadata: (event) => {
-          setDuration(formatMediaDuration(event.currentTarget?.duration))
+          setDurationState({ src, duration: formatMediaDuration(event.currentTarget?.duration) })
         },
-        onError: () => { setFailed(true) },
+        onError: () => { setFailedSrc(src) },
       }),
       h('div', { className: 'dsb-pv-audio-actions' },
-        h('a', { className: 'bt-soft bt-soft-sm', href: src, download: file.name || 'audio' }, h(DownloadIcon), t('Save')))))
+        h('a', { className: 'bt-soft bt-soft-sm bt-with-icon', href: src, download: file.name || 'audio' }, h(DownloadIcon), t('Save')))))
 }
 
 export function HtmlPreviewNotice({ interactive = false } = {}) {
@@ -1475,6 +1468,7 @@ export function HtmlPreviewFrame({ html, title, interactive = false }) {
  */
 export function FilePreview({
   sessionId = null,
+  botId = null,
   file,
   line = null,
   endLine = null,
@@ -1590,6 +1584,7 @@ export function FilePreview({
           path: resolved,
           ...(file.root && !baseObj.root ? { root: file.root } : {}),
           ...(sessionId && !baseObj.sessionId ? { sessionId } : {}),
+          ...(botId && !baseObj.botId ? { botId } : {}),
         })
       }
     : undefined

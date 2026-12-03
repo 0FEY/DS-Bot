@@ -1832,7 +1832,16 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     if (!roster || !sessionId) return ''
     const room = roster.roomsById?.[sessionId]
       ?? (roster.rooms ?? []).find(entry => entry.id === sessionId || entry.sessionId === sessionId || (entry.parts ?? []).includes(sessionId))
-    if (room) return JSON.stringify([room.workDir ?? '', room.extraDirs ?? []])
+    if (room) {
+      if (room.workDir) return JSON.stringify([room.workDir, room.extraDirs ?? []])
+      const memberScopes = Array.isArray(room.members)
+        ? room.members.map((memberId) => {
+            const member = roster.byId?.[memberId]
+            return [memberId, member?.workDir ?? '', member?.extraDirs ?? []]
+          })
+        : []
+      return JSON.stringify(['', room.extraDirs ?? [], room.memberDirs ?? {}, memberScopes])
+    }
     const bot = roster.byId?.[sessionId]
       ?? (roster.bots ?? []).find(entry => entry.id === sessionId || entry.sessionId === sessionId || (entry.parts ?? []).includes(sessionId))
     if (bot) return JSON.stringify([bot.workDir ?? '', bot.extraDirs ?? []])
@@ -1934,7 +1943,13 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       return
     }
     const effectiveSessionId = entry.sessionId ?? sessionId
-    void bridge.open(appId, { sessionId: effectiveSessionId ?? '', path: targetPath, dirPath: '', expectedRoot: entryRoot }).then((res) => {
+    void bridge.open(appId, {
+      sessionId: effectiveSessionId ?? '',
+      ...(entry.botId ? { botId: entry.botId } : {}),
+      path: targetPath,
+      dirPath: '',
+      expectedRoot: entryRoot,
+    }).then((res) => {
       const nextDefault = typeof res?.defaultId === 'string' ? res.defaultId : appId
       setPreviewDefaultAppId(nextDefault)
     }).catch((failure) => {
@@ -2063,17 +2078,27 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
           actions.closeWorkspaceTab?.(entry.id)
           return
         }
-        setFileStates(current => ({
-          ...current,
-          [entry.id]: {
-            key: entryKey,
-            path: entry.path,
-            data: res,
-            loading: false,
-            error: '',
-            updated: false,
-          },
-        }))
+        setFileStates((current) => {
+          const prev = current[entry.id]
+          const isUnchangedMedia = silent
+            && prev?.data
+            && (prev.data.kind === 'video' || prev.data.kind === 'audio')
+            && prev.data.kind === res?.kind
+            && prev.data.mediaUrl === res?.mediaUrl
+            && prev.data.size === res?.size
+            && prev.data.mtimeMs === res?.mtimeMs
+          return {
+            ...current,
+            [entry.id]: {
+              key: entryKey,
+              path: entry.path,
+              data: isUnchangedMedia ? prev.data : res,
+              loading: false,
+              error: '',
+              updated: false,
+            },
+          }
+        })
       })
       .catch((failure) => {
         if (fileReqsRef.current.get(entry.id) !== reqId) return
@@ -2130,11 +2155,12 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   }, [previewEntries, sessionId, loadPreviewEntry])
 
   // Re-check errored preview tabs (e.g. `Path is outside the active workspace`) when the
-  // Bot or group updates its working folder or extra folders.
-  const prevPreviewScopeRef = useRef(folderScopeKey)
+  // active Bot or group updates its working folder or extra folders.
+  const prevPreviewScopeRef = useRef({ sessionId, folderScopeKey })
   useEffect(() => {
-    if (prevPreviewScopeRef.current === folderScopeKey) return
-    prevPreviewScopeRef.current = folderScopeKey
+    const prev = prevPreviewScopeRef.current
+    prevPreviewScopeRef.current = { sessionId, folderScopeKey }
+    if (prev.sessionId !== sessionId || prev.folderScopeKey === folderScopeKey) return
     for (const entry of previewEntriesRef.current) {
       if (entry.virtual) continue
       const cur = fileStatesRef.current[entry.id]
@@ -2142,7 +2168,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         loadPreviewEntryRef.current(entry, { silent: false, retry: true })
       }
     }
-  }, [folderScopeKey])
+  }, [sessionId, folderScopeKey])
 
   // Watch the active preview tab's workspace so external edits show "Updated · Reload"
   // or auto-refresh silently when enabled, even if the Files tab is hidden or closed.
@@ -2151,6 +2177,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   const activePreviewVirtual = activePreview?.virtual === true
   const activePreviewState = activePreviewId ? fileStates[activePreviewId] : null
   const activePreviewSessionId = activePreview?.sessionId ?? sessionId
+  const activePreviewBotId = activePreview?.botId ?? ''
   const activePreviewRoot = activePreviewState?.data?.root || activePreview?.root || ''
   const activePreviewRelPath = activePreview
     ? resolvePreviewRelPath(activePreview, activePreviewState, activePreviewRoot)
@@ -2181,6 +2208,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       void call('workspace-watch', {
         sessionId: activePreviewSessionId,
         dirs,
+        ...(activePreviewBotId ? { botId: activePreviewBotId } : {}),
         ...(activePreviewRoot ? { root: activePreviewRoot, expectedRoot: activePreviewRoot } : {}),
       })
         .then((res) => {
@@ -2268,7 +2296,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       off()
       if (watchId) void call('workspace-unwatch', { watchId }).catch(() => {})
     }
-  }, [visible, activePreviewId, activePreviewPath, activePreviewVirtual, activePreviewWatchParent, activePreviewSessionId, activePreviewRoot, sessionId, feed])
+  }, [visible, activePreviewId, activePreviewPath, activePreviewVirtual, activePreviewWatchParent, activePreviewSessionId, activePreviewBotId, activePreviewRoot, sessionId, feed])
 
   // Lazily mount plugin tabs only once opened/activated, keep them mounted while open,
   // and unmount them as soon as their tab is closed or unregistered.
@@ -2327,13 +2355,18 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     }
     let alive = true
     const dirRel = parentRelDir(activePreviewRelPath)
-    void bridge.list({ sessionId: activePreviewSessionId ?? '', path: dirRel, expectedRoot: activePreviewRoot }).then((res) => {
+    void bridge.list({
+      sessionId: activePreviewSessionId ?? '',
+      ...(activePreviewBotId ? { botId: activePreviewBotId } : {}),
+      path: dirRel,
+      expectedRoot: activePreviewRoot,
+    }).then((res) => {
       if (!alive) return
       setPreviewOpenApps(Array.isArray(res?.apps) ? res.apps : [])
       setPreviewDefaultAppId(typeof res?.defaultId === 'string' ? res.defaultId : null)
     }).catch(() => {})
     return () => { alive = false }
-  }, [activePreviewId, activePreviewRelPath, activePreviewRoot, activePreviewSessionId])
+  }, [activePreviewId, activePreviewRelPath, activePreviewRoot, activePreviewSessionId, activePreviewBotId])
 
   // Handle Mod+R refresh requests dispatched while focus is inside the right panel.
   useEffect(() => {
@@ -2378,6 +2411,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       },
       h(FilePreview, {
         sessionId: entry.sessionId ?? sessionId,
+        botId: entry.botId ?? null,
         file: state.data,
         line: entry.line ?? null,
         endLine: entry.endLine ?? null,
