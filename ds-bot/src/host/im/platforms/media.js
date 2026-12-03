@@ -44,21 +44,28 @@ export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args),
 // timeout surfaces as a retryable TimeoutError while a stop surfaces as stopped.
 // The timer is a plain setTimeout (not AbortSignal.timeout) so tests with
 // mocked timers can drive it, and it is disarmed as soon as the head arrives.
+//
+// The signal handed to fetch is an AbortSignal.any composite, not the
+// controller's own signal: fetch ties the caller-visible signal to the response
+// body too, so the parent must stay connected past the head — a stalled body
+// read has to keep honoring the caller's own deadline (mediaSignal's) and the
+// adapter's stop. Forwarding the parent into the controller by hand did the
+// opposite: the `finally` below disconnected the listener the moment the head
+// arrived, and a body that never finished ignored both. The composite is
+// already aborted when the parent is, keeps the parent's exact reason, and
+// registers nothing to clean up — the `finally` only disarms the timer, which
+// bounds the head wait alone because the composite of an aborted controller
+// never fires again once the timer is cleared.
 export async function timedFetch(fetchImpl, url, init, timeoutMs = FETCH_TIMEOUT_MS) {
   const parent = init?.signal ?? undefined
   const controller = new AbortController()
-  const forward = () => controller.abort(parent?.reason)
-  if (parent !== undefined) {
-    if (parent.aborted) forward()
-    else parent.addEventListener('abort', forward, { once: true })
-  }
+  const signal = parent === undefined ? controller.signal : AbortSignal.any([parent, controller.signal])
   const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
   timer.unref?.()
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal })
+    return await fetchImpl(url, { ...init, signal })
   } finally {
     clearTimeout(timer)
-    parent?.removeEventListener?.('abort', forward)
   }
 }
 

@@ -8,6 +8,28 @@ import { chunkMarkdown } from '../format.js'
 import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, timedFetch } from './media.js'
 import { retryDelay } from './retry.js'
 
+// Loaded on first socket so plugin startup skips `ws` when Slack is unused.
+// The production socket has to be `ws`, not Node's built-in WebSocket: the
+// built-in only has close(), which waits for the peer's close handshake, and a
+// gateway that accepts the upgrade, never speaks and blackholes close frames
+// leaves its TCP socket open on every reconnect forever. `ws` speaks the same
+// standard interface (constructor, addEventListener, readyState, send, close)
+// and adds terminate(), which destroys the transport at once.
+let wsModule
+const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
+// A test's own WebSocket class wins. Anything else — undefined, or Node's
+// built-in passed straight through by the host — is replaced by `ws`.
+const socketClass = (env) => env.WebSocket !== undefined && env.WebSocket !== null && env.WebSocket !== globalThis.WebSocket
+  ? Promise.resolve(env.WebSocket)
+  : loadWs()
+// Dropping a socket for good: terminate() when the implementation has it, so
+// the TCP transport dies even when the peer ignores close frames; close()
+// otherwise, which is all a standard socket (or a fake one in a test) can do.
+const teardown = (socket, code, reason) => {
+  if (typeof socket?.terminate === 'function') socket.terminate()
+  else socket?.close(code, reason)
+}
+
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
 // How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
@@ -184,7 +206,7 @@ export default {
       helloTimer = undefined
       const previous = socket
       socket = undefined
-      try { previous?.close(4001) } catch { /* already gone */ }
+      try { teardown(previous, 4001, 'hello timeout') } catch { /* already gone */ }
       // One verdict, matching the other retryable Slack failures: overwriting
       // it with `connecting` in the same tick hid the cause from the status.
       handlers.onStatus({ state: 'error', error: 'Slack socket hello timed out' })
@@ -196,7 +218,7 @@ export default {
       const gen = ++generation
       const previous = socket
       socket = undefined
-      try { previous?.close(1000, 'replaced') } catch { /* not open */ }
+      try { teardown(previous, 1000, 'replaced') } catch { /* not open */ }
       // The deadline belongs to the socket being replaced: dropping it here
       // keeps a late close event on that socket from finding a live timer to
       // clear — the identity check in the close handler is the second guard.
@@ -213,7 +235,12 @@ export default {
       if (stopped || generation !== gen) return
       let next
       try {
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class; the same
+        // generation guard as every other await in this loop applies.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         socket = next
       } catch (error) {
         // A constructor that throws used to end the connection for good: no
@@ -391,7 +418,7 @@ export default {
         helloTimer = undefined
         const previous = socket
         socket = undefined
-        try { previous?.close(1000) } catch { /* not open */ }
+        try { teardown(previous, 1000, 'stop') } catch { /* not open */ }
       },
     }
   },

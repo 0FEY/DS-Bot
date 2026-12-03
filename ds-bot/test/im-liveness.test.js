@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { setImmediate as flush } from 'node:timers/promises'
 import { test } from 'node:test'
 import dingtalk from '../src/host/im/platforms/dingtalk.js'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
 import slack from '../src/host/im/platforms/slack.js'
+import { mediaSignal, timedFetch } from '../src/host/im/platforms/media.js'
 
 const FIELDS = { appId: 'fixture', appSecret: 'fixture', clientId: 'fixture', clientSecret: 'fixture' }
 const adapters = { feishu, dingtalk }
@@ -616,3 +619,147 @@ for (const name of Object.keys(adapters)) {
     assert.equal(fake.sockets.length, 1)
   })
 }
+
+// Real network probes for the two paths mocked sockets cannot show: an abort
+// that must survive past the response head into a stalled body, and a TCP
+// transport that must die when the peer blackholes the close handshake.
+const realSetTimeout = setTimeout
+const untilReal = async (fn, tries = 100) => {
+  for (let at = 0; at < tries; at += 1) {
+    const value = await fn()
+    if (value !== undefined && value !== false) return value
+    await new Promise(done => realSetTimeout(done, 25))
+  }
+  return undefined
+}
+
+test('timedFetch keeps the caller signal wired into a stalled body after the head arrives', async (t) => {
+  // The regression this guards: forwarding the parent into the controller by
+  // hand disconnected the listener in `finally`, the moment headers arrived —
+  // a body that never finished then ignored both the adapter's stop and the
+  // mediaSignal deadline. The composite AbortSignal.any has to carry both into
+  // the body read: fetch ties its signal to the response stream for good.
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.flushHeaders()
+    // Headers only, never a body byte: the stalled-download shape.
+  })
+  t.after(() => { server.closeAllConnections?.(); server.close() })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${server.address().port}/stalled`
+
+  // Case 1: an explicit stop after the head must reject the body read with the
+  // caller's own reason.
+  const stopping = new AbortController()
+  const stopReason = Object.assign(new Error('stopped'), { stopped: true })
+  const first = await timedFetch(globalThis.fetch, url, { signal: stopping.signal }, 30_000)
+  assert.equal(first.status, 200, 'the head arrived before the abort')
+  const read = first.json().then(
+    () => ({ resolved: true }),
+    error => ({ stopped: error?.stopped === true }),
+  )
+  stopping.abort(stopReason)
+  assert.deepEqual(await read, { stopped: true }, 'a stop after the head still aborts the stalled body')
+
+  // Case 2: the mediaSignal deadline — the exact composition downloadCodeBytes
+  // builds — must fire into the body read too, not just the head wait.
+  const second = await timedFetch(globalThis.fetch, url, { signal: mediaSignal(undefined, 120) }, 30_000)
+  assert.equal(second.status, 200, 'the second head arrived before the deadline')
+  const deadlineRead = second.json().then(
+    () => ({ resolved: true }),
+    error => ({ name: error?.name }),
+  )
+  assert.deepEqual(await deadlineRead, { name: 'TimeoutError' }, 'the mediaSignal deadline aborts the stalled body')
+
+  // Case 3: a parent already aborted before the call is honored at once, with
+  // the parent's exact reason — the composite inherits both without a manual
+  // listener to clean up.
+  const preAborted = new AbortController()
+  preAborted.abort(stopReason)
+  await assert.rejects(
+    () => timedFetch(globalThis.fetch, url, { signal: preAborted.signal }, 30_000),
+    error => error === stopReason,
+  )
+})
+
+test('Slack terminates the transport of a socket whose peer blackholes close frames', async (t) => {
+  // A bare TCP server that completes the WebSocket upgrade, then never sends a
+  // frame and never answers one — the blackholing gateway shape. No `ws`
+  // server: it would answer close frames politely, which is exactly what must
+  // not be needed. Incoming bytes are consumed and ignored so close frames the
+  // client does send vanish into a black hole. Node hands upgrade sockets with
+  // allowHalfOpen on, so the passive EOF half-close TCP mandates when the peer
+  // is gone has to be applied here by hand — ending the writable side answers
+  // nothing at the protocol level (it is the FIN the kernel would report
+  // anyway) and leaves `close` as honest proof that the transport died: a peer
+  // that was merely quiet but still connected never produces it.
+  const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  const accepted = []
+  const server = createServer((req, res) => { res.writeHead(404); res.end() })
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'] ?? ''
+    const accept = createHash('sha1').update(key + GUID).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.closedFully = false
+    socket.on('data', () => { /* blackholed: close frames go unanswered */ })
+    socket.on('end', () => socket.end())
+    socket.on('close', () => { socket.closedFully = true })
+    socket.on('error', () => {})
+    accepted.push(socket)
+  })
+  t.after(() => {
+    for (const socket of accepted) { try { socket.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const wsUrl = `ws://127.0.0.1:${server.address().port}`
+
+  // Mocked timers drive the adapter's hello deadline in a virtual instant;
+  // the network below still runs in real time, and only real-time waits touch
+  // it. env.WebSocket is left undefined, the production shape after the host
+  // passes Node's built-in through: the adapter must fall back to `ws`, whose
+  // terminate() is what kills the transport.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 })
+  const statuses = []
+  const environment = {
+    config: {},
+    async fetch(url) {
+      const path = new URL(url).pathname
+      if (path.endsWith('/auth.test')) return Response.json({ ok: true, user_id: 'U81', user: 'fixturebot' })
+      if (path.endsWith('/apps.connections.open')) return Response.json({ ok: true, url: wsUrl })
+      return Response.json({ ok: true, ts: '1700.1' })
+    },
+    log: { warn() {} },
+  }
+  const handle = slack.connect({ appToken: 'xapp-fixture', botToken: 'xoxb-fixture' }, environment, {
+    onStatus: status => statuses.push(status),
+    async onMessage() {},
+    onAction() {},
+  })
+  t.after(() => handle.stop())
+  assert.equal(await untilReal(() => accepted.length === 1), true, 'the socket completed the upgrade')
+  const first = accepted[0]
+  assert.equal(first.closedFully, false, 'the silent upgrade is alive before the deadline')
+
+  // The peer never says hello. The deadline fires and must tear the transport
+  // down — not close(), which the blackholing peer would leave in CLOSING with
+  // the TCP socket alive, but terminate(), which destroys it outright. The
+  // proof is server-side: half of nothing — a graceful close frame the peer
+  // blackholes leaves this socket open (the `end` EOF that triggers the
+  // passive half-close above only exists once the client transport is really
+  // destroyed).
+  t.mock.timers.tick(30_001)
+  await flush()
+  assert.equal(await untilReal(() => first.closedFully), true, 'the server side saw the TCP socket die after the hello deadline')
+  assert.ok(statuses.some(status => /hello timed out/i.test(status.error ?? '')), 'the timeout is reported')
+
+  // The backoff reconnects into the same blackhole and dies the same way,
+  // sockets never piling up open: the second transport dies at its own
+  // deadline too.
+  t.mock.timers.tick(250)
+  assert.equal(await untilReal(() => accepted.length === 2), true, 'the reconnect opened a second transport')
+  t.mock.timers.tick(30_001)
+  await flush()
+  assert.equal(await untilReal(() => accepted[1]?.closedFully), true, 'the second silent socket is terminated too')
+})
