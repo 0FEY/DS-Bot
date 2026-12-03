@@ -820,6 +820,101 @@ test('readonly mode safely reads WAL snapshot from active writer, blocks all mut
   assert.equal(rt.coordDb, null)
 })
 
+test('writeFence blocks every mutation path and rolls back a mid-transaction lease loss', (t) => {
+  let leaseLost = false
+  const leaseError = () => Object.assign(new Error('write lease lost'), { code: 'ELOCKLOST' })
+  const writeFence = () => { if (leaseLost) throw leaseError() }
+  const { db } = makeDb(t, { writeFence })
+  const fg = db.ensureForegroundWork({ botId: 'botA', sessionId: 's-fence' }).work
+  db.receiveMessage({ workId: fg.workId, kind: 'request', dedupKey: 'before-loss', bodyPreview: 'before loss' })
+
+  assert.throws(
+    () => db.transaction(() => {
+      db.createWork({ workId: 'w-mid-loss', botId: 'botA', kind: 'task' })
+      leaseLost = true
+    }),
+    err => err?.code === 'ELOCKLOST',
+  )
+  assert.equal(db.getWork('w-mid-loss'), undefined, 'mid-transaction lease loss must roll back before COMMIT')
+
+  for (const write of [
+    () => db.createWork({ workId: 'w-after-loss', botId: 'botA', kind: 'task' }),
+    () => db.receiveMessage({ workId: fg.workId, kind: 'note', bodyPreview: 'after loss' }),
+    () => db.noteForegroundTurn('botA', 's-fence', 1),
+    () => db.replaceInboxDeliveryKey(fg.workId, 1, null, 'replacement-key'),
+    () => db.transaction(() => db.updateWorkMeta(fg.workId, { afterLoss: true })),
+  ]) {
+    assert.throws(write, err => err?.code === 'ELOCKLOST')
+  }
+
+  assert.equal(db.getWork('w-after-loss'), undefined)
+  assert.equal(db.listInbox(fg.workId).length, 1)
+  assert.equal(db.listInbox(fg.workId)[0].dshIdempotencyKey, null)
+  assert.equal(db.getWork(fg.workId).meta?.directTurn, undefined)
+  assert.equal(db.getWork(fg.workId).meta?.afterLoss, undefined)
+})
+
+test('writeFence also gates schema initialization, while standalone memory and file databases stay writable without one', (t) => {
+  const dir = tempDir('dsb-coord-fence-schema-')
+  const fencedPath = join(dir, 'coordination.sqlite')
+  const fenceError = Object.assign(new Error('lease lost before schema'), { code: 'ELOCKLOST' })
+  assert.throws(
+    () => openCoordinationDb({ path: fencedPath, writeFence: () => { throw fenceError } }),
+    err => err === fenceError,
+  )
+  const raw = new DatabaseSync(fencedPath)
+  t.after(() => raw.close())
+  assert.equal(raw.prepare('PRAGMA user_version').get()?.user_version ?? 0, 0)
+
+  const memory = openCoordinationDb({ path: ':memory:' })
+  t.after(() => memory.close())
+  const memoryFg = memory.ensureForegroundWork({ botId: 'memBot', sessionId: 'mem-s' }).work
+  memory.receiveMessage({ workId: memoryFg.workId, kind: 'request', dedupKey: 'mem-1' })
+  memory.noteForegroundTurn('memBot', 'mem-s', 2)
+  assert.equal(memory.getForegroundWork('memBot').meta?.directTurn?.turn, 2)
+  assert.equal(memory.replaceInboxDeliveryKey(memoryFg.workId, 1, null, 'mem-key'), true)
+  assert.equal(memory.listInbox(memoryFg.workId)[0].dshIdempotencyKey, 'mem-key')
+
+  const plain = makeDb(t)
+  const plainFg = plain.db.ensureForegroundWork({ botId: 'fileBot', sessionId: 'file-s' }).work
+  plain.db.receiveMessage({ workId: plainFg.workId, kind: 'request', dedupKey: 'file-1' })
+  assert.equal(plain.db.getWork(plainFg.workId).workId, plainFg.workId)
+})
+
+test('install binds writes to the store write lease across lock takeover, reclaim, and cached handles', async (t) => {
+  const dir = tempDir('dsb-coord-store-fence-')
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home: dir })
+  t.after(async () => { await ctx.dispose() })
+  await rt.load()
+
+  const cached = rt.coordDb
+  assert.equal(cached.readonly, false)
+  const fg = cached.ensureForegroundWork({ botId: 'botA', sessionId: 's-real-lease' }).work
+  cached.receiveMessage({ workId: fg.workId, kind: 'request', dedupKey: 'real-before-loss' })
+
+  writeFileSync(join(dir, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-owner', since: Date.now() }))
+  for (const write of [
+    () => cached.createWork({ workId: 'w-real-after-loss', botId: 'botA', kind: 'task' }),
+    () => cached.noteForegroundTurn('botA', 's-real-lease', 4),
+    () => cached.replaceInboxDeliveryKey(fg.workId, 1, null, 'real-replacement-key'),
+  ]) {
+    assert.throws(write, err => err?.code === 'ELOCKLOST')
+  }
+  assert.equal(rt.coordDb.readonly, true, 'the lazy handle downgrades once the store lease is gone')
+
+  rmSync(join(dir, 'state.lock'))
+  await rt.refresh()
+  const reopened = rt.coordDb
+  assert.equal(reopened.readonly, false, 'a fresh writable handle is opened after the lock is reclaimed')
+  assert.notEqual(reopened, cached)
+  assert.equal(reopened.getWork('w-real-after-loss'), undefined)
+  assert.equal(reopened.listInbox(fg.workId).length, 1)
+  assert.equal(reopened.listInbox(fg.workId)[0].dshIdempotencyKey, null)
+  assert.equal(reopened.getWork(fg.workId).meta?.directTurn, undefined)
+})
+
 test('crash/restart persistence and idempotent replay across reopened database handles', (t) => {
   const dir = tempDir('dsb-coord-crash-')
 

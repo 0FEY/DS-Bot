@@ -791,6 +791,28 @@ test('a reading host takes over the team once the dsh that held it is gone', asy
   assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).prefs.marker, 'handed over')
 })
 
+test('a team write lease dies on lock loss and never revives after the lock is reclaimed', async (t) => {
+  const { rt, home } = runtime(t)
+  await rt.load()
+  await rt.save()
+  const lease = rt.teamWriteLease()
+  assert.equal(lease.access, 'locked')
+  assert.doesNotThrow(() => rt.assertTeamWriteLease(lease))
+
+  fs.writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-owner', since: Date.now() }))
+  assert.equal(rt.teamWriteLease(), undefined)
+  assert.throws(() => rt.assertTeamWriteLease(lease), { code: 'ELOCKLOST' })
+
+  fs.rmSync(join(home, 'state.lock'))
+  await rt.refresh()
+  assert.equal(rt.teamWriteAccess(), 'locked')
+  assert.throws(() => rt.assertTeamWriteLease(lease), { code: 'ELOCKLOST' })
+  const next = rt.teamWriteLease()
+  assert.equal(next.access, 'locked')
+  assert.notEqual(next.serial, lease.serial)
+  assert.doesNotThrow(() => rt.assertTeamWriteLease(next))
+})
+
 test('an unusable state lock warns and keeps the team saving', async (t) => {
   const { rt, home, statePath, warnings } = runtime(t)
   const lockPath = join(home, 'state.lock')
@@ -802,6 +824,9 @@ test('an unusable state lock warns and keeps the team saving', async (t) => {
     await rt.load()
     assert.equal(rt.readOnly(), undefined)
     assert.equal(warnings.filter(([template]) => template.includes('cannot lock')).length, 1)
+    const lease = rt.teamWriteLease()
+    assert.equal(lease.access, 'unlocked')
+    assert.doesNotThrow(() => rt.assertTeamWriteLease(lease))
     rt.state.prefs.marker = 'saved without a lock'
     await rt.save()
     await rt.refresh()
