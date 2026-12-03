@@ -2257,6 +2257,14 @@ export function install(rt) {
       requestBody: 'streaming',
       fetch: handleBinaryUpload,
     })
+    const stopMediaRoute = typeof rt.workspaceMediaRequest === 'function'
+      ? ctx.connection.fetch.register({
+        path: `${ROUTE}/workspace-media`,
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: rt.workspaceMediaRequest,
+      })
+      : null
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -2278,6 +2286,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopMediaRoute?.()
       stopUploadRoute?.()
       return rt.terminalDispose?.()
     }

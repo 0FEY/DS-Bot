@@ -44,6 +44,24 @@ const PlusSmallIcon = () => h('svg', {
   strokeWidth: 1.7, strokeLinecap: 'round', 'aria-hidden': true,
 }, h('path', { d: 'M10 4.5v11M4.5 10h11' }))
 
+const AudioIcon = () => h('svg', {
+  width: 18, height: 18, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+},
+h('path', { d: 'M8 14.5V5.5l8-1.5v9' }),
+h('circle', { cx: 6, cy: 14.5, r: 2 }),
+h('circle', { cx: 14, cy: 13, r: 2 }))
+
+export function formatMediaDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return ''
+  const total = Math.floor(seconds)
+  const hrs = Math.floor(total / 3600)
+  const mins = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  const pad = n => String(n).padStart(2, '0')
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`
+}
+
 const RefreshSmallIcon = () => h('svg', {
   width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
   strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
@@ -1333,6 +1351,104 @@ function ImagePreview({ file }) {
     })))
 }
 
+function MediaFallback({ file, canOpenApp, onOpen, onRevealInFolder }) {
+  return h('div', { className: 'dsb-pv-fallback' },
+    h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(file.kind === 'audio' ? AudioIcon : FileIcon)),
+    h('strong', null, file.name),
+    h('span', { className: 'dsb-pv-note' }, t('Media format cannot be played in preview')),
+    (canOpenApp || typeof onRevealInFolder === 'function')
+      ? h('div', { className: 'dsb-pv-fallback-actions' },
+        canOpenApp ? h('button', { type: 'button', className: 'bt-soft', onClick: onOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
+        typeof onRevealInFolder === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null)
+      : null)
+}
+
+function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
+  const [meta, setMeta] = useState({ w: 0, h: 0, duration: '' })
+  const [failed, setFailed] = useState(false)
+  const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+
+  useEffect(() => {
+    setMeta({ w: 0, h: 0, duration: '' })
+    setFailed(false)
+  }, [file?.path, src])
+
+  if (!src || failed) {
+    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder })
+  }
+
+  const infoParts = []
+  if (meta.w > 0 && meta.h > 0) infoParts.push(`${meta.w} × ${meta.h}`)
+  if (meta.duration) infoParts.push(meta.duration)
+
+  return h('div', { className: 'dsb-pv-media-shell' },
+    h('div', { className: 'dsb-pv-banner dsb-pv-media-bar' },
+      h('span', { className: 'dsb-pv-image-dims' }, infoParts.join(' · ')),
+      h('div', { className: 'dsb-pv-image-actions' },
+        h('a', { className: 'bt-soft bt-soft-sm', href: src, download: file.name || 'video' }, h(DownloadIcon), t('Save')))),
+    h('div', { className: 'dsb-pv-video-wrap' },
+      h('video', {
+        key: src,
+        className: 'dsb-pv-video',
+        src,
+        controls: true,
+        playsInline: true,
+        preload: 'metadata',
+        'aria-label': file.name,
+        onLoadedMetadata: (event) => {
+          const el = event.currentTarget
+          setMeta({
+            w: el?.videoWidth ?? 0,
+            h: el?.videoHeight ?? 0,
+            duration: formatMediaDuration(el?.duration),
+          })
+        },
+        onError: () => { setFailed(true) },
+      })))
+}
+
+function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder }) {
+  const [duration, setDuration] = useState('')
+  const [failed, setFailed] = useState(false)
+  const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+
+  useEffect(() => {
+    setDuration('')
+    setFailed(false)
+  }, [file?.path, src])
+
+  if (!src || failed) {
+    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder })
+  }
+
+  const metaParts = []
+  if (file.ext) metaParts.push(file.ext.slice(1).toUpperCase())
+  if (duration) metaParts.push(duration)
+  if (Number.isFinite(file.size)) metaParts.push(fileSizeText(file.size))
+
+  return h('div', { className: 'dsb-pv-audio-wrap' },
+    h('div', { className: 'dsb-pv-audio-card' },
+      h('div', { className: 'dsb-pv-audio-head' },
+        h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(AudioIcon)),
+        h('div', { className: 'dsb-pv-audio-copy' },
+          h('strong', { className: 'dsb-pv-audio-name', title: file.name }, file.name),
+          metaParts.length > 0 ? h('span', { className: 'dsb-pv-audio-meta' }, metaParts.join(' · ')) : null)),
+      h('audio', {
+        key: src,
+        className: 'dsb-pv-audio',
+        src,
+        controls: true,
+        preload: 'metadata',
+        'aria-label': file.name,
+        onLoadedMetadata: (event) => {
+          setDuration(formatMediaDuration(event.currentTarget?.duration))
+        },
+        onError: () => { setFailed(true) },
+      }),
+      h('div', { className: 'dsb-pv-audio-actions' },
+        h('a', { className: 'bt-soft bt-soft-sm', href: src, download: file.name || 'audio' }, h(DownloadIcon), t('Save')))))
+}
+
 export function HtmlPreviewNotice({ interactive = false } = {}) {
   return h('div', {
     className: interactive ? 'dsb-pv-banner dsb-pv-html-interactive' : 'dsb-pv-banner',
@@ -1451,9 +1567,10 @@ export function FilePreview({
 
   const badge = file.convertedFrom ? file.convertedFrom.slice(1).toUpperCase()
     : file.kind === 'spreadsheet' ? (file.ext ? file.ext.slice(1).toUpperCase() : 'XLSX')
-      : file.language && file.language !== 'text' ? file.language.toUpperCase()
-        : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
-          : file.kind.toUpperCase()
+      : (file.kind === 'video' || file.kind === 'audio') ? (file.ext ? file.ext.slice(1).toUpperCase() : file.kind.toUpperCase())
+        : file.language && file.language !== 'text' ? file.language.toUpperCase()
+          : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
+            : file.kind.toUpperCase()
 
   const markdownBaseDir = (() => {
     const rawPath = typeof file?.path === 'string' ? file.path.replace(/\\/g, '/') : ''
@@ -1641,8 +1758,12 @@ export function FilePreview({
               ? (mode === 'source' || !file.base64 ? h(CodeLines, { text: file.text, language: 'xml', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name }) : h(ImagePreview, { file }))
               : file.kind === 'image'
                 ? h(ImagePreview, { file })
-                : file.kind === 'pdf'
-                  ? h(PdfPreview, { file })
+                : file.kind === 'video'
+                  ? h(VideoPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder })
+                  : file.kind === 'audio'
+                    ? h(AudioPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder })
+                    : file.kind === 'pdf'
+                      ? h(PdfPreview, { file })
                   : file.kind === 'code' || file.kind === 'text'
                     ? h(CodeLines, { text: file.text, language: file.language || '', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
                     : h('div', { className: 'dsb-pv-fallback' },

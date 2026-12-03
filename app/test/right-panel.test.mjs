@@ -4670,3 +4670,133 @@ test('FolderMenu auto-uses browseView on Web Remote clients (without window.dsBo
     if (prevApp !== undefined) sandbox.window.dsBotApp = prevApp
   }
 })
+
+test('FilePreview renders video and audio players with metadata and falls back to OS open actions on codec errors', () => {
+  let openCount = 0
+  let revealCount = 0
+  const videoFile = {
+    kind: 'video',
+    name: 'clip.mp4',
+    path: '02_brand/03_video/clip.mp4',
+    ext: '.mp4',
+    mime: 'video/mp4',
+    size: 4_200_000,
+    mediaUrl: 'api/bot/workspace-media?token=vid-1',
+  }
+  const view = mount(FilePreview, {
+    file: videoFile,
+    loading: false,
+    error: '',
+    onOpenInDefaultApp: () => { openCount += 1 },
+    onRevealInFolder: () => { revealCount += 1 },
+  })
+  try {
+    let tree = view.render()
+    assert.match(textOf(tree), /MP4/)
+    const videoEl = all(tree, n => n.type === 'video')[0]
+    assert.ok(videoEl, 'video preview must render a native <video> element')
+    assert.equal(videoEl.props.src, videoFile.mediaUrl)
+    assert.equal(videoEl.props.controls, true)
+    assert.equal(videoEl.props.playsInline, true)
+
+    // Loaded metadata displays dimensions and formatted duration.
+    videoEl.props.onLoadedMetadata({ currentTarget: { videoWidth: 1920, videoHeight: 1080, duration: 75 } })
+    tree = view.render()
+    assert.match(textOf(tree), /1920 × 1080 · 1:15/)
+
+    // Codec error swaps cleanly to fallback with Open in app / Show in folder actions.
+    all(tree, n => n.type === 'video')[0].props.onError()
+    tree = view.render()
+    assert.equal(all(tree, n => n.type === 'video').length, 0)
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+    const fallbackOpen = all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n)))[0]
+    const fallbackReveal = all(tree, n => n.type === 'button' && /Show in folder/.test(textOf(n)))[0]
+    assert.ok(fallbackOpen && fallbackReveal)
+    fallbackOpen.props.onClick()
+    fallbackReveal.props.onClick()
+    assert.equal(openCount, 1)
+    assert.equal(revealCount, 1)
+
+    // Audio preview renders native <audio> with MP3 badge and duration.
+    const audioFile = {
+      kind: 'audio',
+      name: 'memo.mp3',
+      path: 'audio/memo.mp3',
+      ext: '.mp3',
+      mime: 'audio/mpeg',
+      size: 512_000,
+      mediaUrl: 'api/bot/workspace-media?token=aud-1',
+    }
+    tree = view.render({ file: audioFile, loading: false, error: '' })
+    assert.match(textOf(tree), /MP3/)
+    const audioEl = all(tree, n => n.type === 'audio')[0]
+    assert.ok(audioEl, 'audio preview must render a native <audio> element')
+    assert.equal(audioEl.props.src, audioFile.mediaUrl)
+    audioEl.props.onLoadedMetadata({ currentTarget: { duration: 125 } })
+    tree = view.render({ file: audioFile, loading: false, error: '' })
+    assert.match(textOf(tree), /2:05/)
+  } finally {
+    view.unmount()
+  }
+})
+
+test('WorkspacePaneBody forwards group member botId and auto-reloads errored previews when folder scope changes', async () => {
+  const reads = []
+  let roomWorkDir = ''
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-read') {
+      reads.push(body)
+      if (!roomWorkDir) {
+        throw Object.assign(new Error('Path is outside the active workspace'), { code: 'bot/refused' })
+      }
+      return {
+        kind: 'video',
+        name: 'clip.mp4',
+        path: '02_brand/03_video/clip.mp4',
+        ext: '.mp4',
+        mime: 'video/mp4',
+        size: 1024,
+        root: roomWorkDir,
+        mediaUrl: 'api/bot/workspace-media?token=reloaded',
+      }
+    }
+    return {}
+  }
+
+  const makeRoster = () => ({
+    roomsById: { r1: { id: 'r1', name: 'design-dept', sessionId: 'r1', members: ['b1'], workDir: roomWorkDir || undefined } },
+    rooms: [{ id: 'r1', name: 'design-dept', sessionId: 'r1', members: ['b1'], workDir: roomWorkDir || undefined }],
+    byId: { b1: { id: 'b1', name: 'CBO', sessionId: 'b1' } },
+    bots: [{ id: 'b1', name: 'CBO', sessionId: 'b1' }],
+  })
+  const baseTeam = createTeam()
+  const team = {
+    ...baseTeam,
+    useRoster: (selector = s => s) => selector(makeRoster()),
+  }
+
+  baseTeam.actions.openFile({ path: '/projects/design-assets/02_brand/03_video/clip.mp4', sessionId: 'r1', botId: 'b1' })
+  const uiProbe = mount(() => ({ type: 'probe', props: baseTeam.hooks.useUi(s => s.rightPanel) }), {})
+  const panel = uiProbe.render().props
+  const body = mount(WorkspacePaneBody, { sessionId: 'r1', panel, team, visible: true })
+  try {
+    body.render()
+    await tick()
+    let tree = body.render()
+    assert.equal(reads.length, 1)
+    assert.equal(reads[0].sessionId, 'r1')
+    assert.equal(reads[0].botId, 'b1')
+    assert.match(textOf(tree), /Path is outside the active workspace/)
+
+    // User updates room.workDir -> folderScopeKey changes -> errored preview reloads automatically.
+    roomWorkDir = '/projects/design-assets'
+    body.render()
+    await tick()
+    tree = body.render()
+    assert.equal(reads.length, 2)
+    assert.equal(all(tree, n => n.type === 'video').length, 1)
+  } finally {
+    body.unmount()
+    uiProbe.unmount()
+  }
+})

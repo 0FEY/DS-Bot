@@ -2572,6 +2572,7 @@ var init_zh = __esm({
       "File truncated for preview": "文件较大，仅展示预览片段",
       "Office preview is unavailable on this host": "当前宿主暂不支持 Office 预览",
       "Binary file cannot be previewed as text": "二进制文件不支持文本预览",
+      "Media format cannot be played in preview": "当前预览器不支持播放此媒体格式",
       "No line differences": "没有行级改动",
       "No changes selected": "未选择改动记录",
       "Changed files": "改动的文件",
@@ -6500,6 +6501,7 @@ var init_ja = __esm({
       "File truncated for preview": "プレビュー用に一部のみ表示しています",
       "Office preview is unavailable on this host": "このホストでは Office プレビューを利用できません",
       "Binary file cannot be previewed as text": "バイナリファイルはテキスト表示できません",
+      "Media format cannot be played in preview": "このメディア形式はプレビューで再生できません",
       "No line differences": "行の差分はありません",
       "No changes selected": "変更が選択されていません",
       "Changed files": "変更されたファイル",
@@ -10763,6 +10765,7 @@ var init_ko = __esm({
       "File truncated for preview": "미리 보기를 위해 파일 일부만 표시됩니다",
       "Office preview is unavailable on this host": "이 호스트에서는 Office 미리 보기를 사용할 수 없습니다",
       "Binary file cannot be previewed as text": "바이너리 파일은 텍스트로 미리 볼 수 없습니다",
+      "Media format cannot be played in preview": "미리 보기에서 이 미디어 형식을 재생할 수 없습니다",
       "No line differences": "변경된 줄이 없습니다",
       "No changes selected": "선택된 변경 사항이 없습니다",
       "Changed files": "변경된 파일",
@@ -15027,6 +15030,7 @@ var init_es = __esm({
       "File truncated for preview": "Archivo truncado para la vista previa",
       "Office preview is unavailable on this host": "Vista previa de Office no disponible en este host",
       "Binary file cannot be previewed as text": "El archivo binario no se puede previsualizar como texto",
+      "Media format cannot be played in preview": "Este formato multimedia no se puede reproducir en la vista previa",
       "No line differences": "Sin diferencias de líneas",
       "No changes selected": "Ningún cambio seleccionado",
       "Changed files": "Archivos modificados",
@@ -19247,6 +19251,7 @@ var init_fr = __esm({
       "File truncated for preview": "Fichier tronqué pour l'aperçu",
       "Office preview is unavailable on this host": "L'aperçu Office n'est pas disponible sur cet hôte",
       "Binary file cannot be previewed as text": "Le fichier binaire ne peut pas être affiché en texte",
+      "Media format cannot be played in preview": "Ce format multimédia ne peut pas être lu dans l’aperçu",
       "No line differences": "Aucune différence de ligne",
       "No changes selected": "Aucune modification sélectionnée",
       "Changed files": "Fichiers modifiés",
@@ -23510,6 +23515,7 @@ var init_de = __esm({
       "File truncated for preview": "Datei für Vorschau gekürzt",
       "Office preview is unavailable on this host": "Office-Vorschau auf diesem Host nicht verfügbar",
       "Binary file cannot be previewed as text": "Binärdatei kann nicht als Text angezeigt werden",
+      "Media format cannot be played in preview": "Dieses Medienformat kann in der Vorschau nicht wiedergegeben werden",
       "No line differences": "Keine Zeilenunterschiede",
       "No changes selected": "Keine Änderungen ausgewählt",
       "Changed files": "Geänderte Dateien",
@@ -56328,8 +56334,8 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
   const linked = (0, import_react50.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
-  const openFile = (0, import_react50.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
-  const revealFolder = (0, import_react50.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
+  const openFile = (0, import_react50.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
+  const revealFolder = (0, import_react50.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
   const mediaSessionId = imageSessionId ?? sessionId;
   const body = (0, import_react50.useMemo)(
     () => linked === "" ? null : (0, import_react50.createElement)(import_dsh_client_ui_primitives.MarkdownText, {

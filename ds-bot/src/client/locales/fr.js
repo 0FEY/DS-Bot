@@ -2689,6 +2689,7 @@ export const FR = {
   "File truncated for preview": "Fichier tronqué pour l'aperçu",
   "Office preview is unavailable on this host": "L'aperçu Office n'est pas disponible sur cet hôte",
   "Binary file cannot be previewed as text": "Le fichier binaire ne peut pas être affiché en texte",
+  "Media format cannot be played in preview": "Ce format multimédia ne peut pas être lu dans l’aperçu",
   "No line differences": "Aucune différence de ligne",
   "No changes selected": "Aucune modification sélectionnée",
   "Changed files": "Fichiers modifiés",

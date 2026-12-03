@@ -387,6 +387,7 @@ export function createTeam() {
             endLine: Number.isInteger(meta.endLine) && meta.endLine > 0 ? meta.endLine : null,
             lineNonce: 0,
             sessionId: typeof meta.sessionId === 'string' && meta.sessionId !== '' ? meta.sessionId : null,
+            botId: typeof meta.botId === 'string' && meta.botId !== '' ? meta.botId : null,
             root: typeof meta.root === 'string' && meta.root !== '' ? meta.root : null,
             fallback: null,
           }
@@ -437,6 +438,7 @@ export function createTeam() {
         endLine: Number.isInteger(entry.endLine) && entry.endLine > 0 ? entry.endLine : null,
         lineNonce: 0,
         sessionId: typeof entry.sessionId === 'string' && entry.sessionId !== '' ? entry.sessionId : null,
+        botId: typeof entry.botId === 'string' && entry.botId !== '' ? entry.botId : null,
         root: typeof entry.root === 'string' && entry.root !== '' ? entry.root : null,
         fallback: null,
       }
@@ -1050,9 +1052,10 @@ export function createTeam() {
       const target = typeof path === 'string' ? path : (typeof path?.path === 'string' ? path.path : '')
       if (target === '') return
       const fileSessionId = typeof path?.sessionId === 'string' && path.sessionId !== '' ? path.sessionId : null
+      const fileBotId = typeof path?.botId === 'string' && path.botId !== '' ? path.botId : null
       const isDir = path?.isDir === true || (/[\\/]$/.test(target) && target !== '/' && !/^[A-Za-z]:[\\/]$/.test(target))
       if (isDir) {
-        actions.revealFolder({ path: target, sessionId: fileSessionId })
+        actions.revealFolder({ path: target, sessionId: fileSessionId, ...(fileBotId ? { botId: fileBotId } : {}) })
         return
       }
       const fileRoot = typeof path?.root === 'string' && path.root !== '' ? path.root : null
@@ -1065,8 +1068,12 @@ export function createTeam() {
       const targetIsAbs = normTarget.startsWith('/') || /^[a-z]:\//.test(normTarget)
       const activeSid = fileSessionId ?? currentPanel?.sessionId ?? ui.getSnapshot().subject ?? null
       const rosterSnap = roster.getSnapshot?.() ?? null
+      const activeRoom = activeSid ? rosterSnap?.roomsById?.[activeSid] : null
+      const memberBotWorkDir = activeRoom && fileBotId && Array.isArray(activeRoom.members) && activeRoom.members.includes(fileBotId)
+        ? (rosterSnap?.byId?.[fileBotId]?.workDir || null)
+        : null
       const primaryRoot = activeSid
-        ? (rosterSnap?.roomsById?.[activeSid]?.workDir || rosterSnap?.byId?.[activeSid]?.workDir || null)
+        ? (activeRoom?.workDir || memberBotWorkDir || rosterSnap?.byId?.[activeSid]?.workDir || null)
         : null
       // Never borrow an arbitrary open preview's root for an unqualified relative chat link:
       // resolve relative links only against an explicit `fileRoot` or the session's primary root.
@@ -1095,6 +1102,7 @@ export function createTeam() {
             endLine: fileLine !== null ? fileEndLine : (prevEntry?.endLine ?? null),
             lineNonce: nextLineNonce,
             sessionId: fileSessionId ?? prevEntry?.sessionId ?? null,
+            botId: fileBotId ?? prevEntry?.botId ?? null,
             root: fileRoot ?? (matchedExisting ? (prevEntry?.root ?? null) : null),
             fallback: fileFallback ?? prevEntry?.fallback ?? null,
           },

@@ -2723,6 +2723,7 @@ export const DE = {
   "File truncated for preview": "Datei für Vorschau gekürzt",
   "Office preview is unavailable on this host": "Office-Vorschau auf diesem Host nicht verfügbar",
   "Binary file cannot be previewed as text": "Binärdatei kann nicht als Text angezeigt werden",
+  "Media format cannot be played in preview": "Dieses Medienformat kann in der Vorschau nicht wiedergegeben werden",
   "No line differences": "Keine Zeilenunterschiede",
   "No changes selected": "Keine Änderungen ausgewählt",
   "Changed files": "Geänderte Dateien",
