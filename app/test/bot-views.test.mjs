@@ -1014,3 +1014,111 @@ test('Bot browser views never steal focus over CDP and return focus to main wind
   await manager.close('a', created.result.targetId)
   assert.equal(mainFocusCalls, 4, 'closing a visible focused view returns focus to the main window')
 })
+
+async function flushMicrotasks(turns = 6) {
+  for (let index = 0; index < turns; index += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+async function waitUntil(condition, message) {
+  const deadline = Date.now() + 1000
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(message)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
+async function queuedAttachRace(t) {
+  const { manager, views, changes } = fixture({ maxLiveViews: 1, idleMs: 0 })
+  t.after(() => manager.dispose())
+  const first = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  const root = await request(socket, 1, 'Target.attachToTarget', { targetId: first.tabId, flatten: true })
+  const second = manager.create('a', { tabId: 'T2' })
+  const dbg = views[0].webContents.debugger
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  let startEnable
+  let releaseEnable
+  const enableStarted = new Promise(resolve => { startEnable = resolve })
+  const enableGate = new Promise(resolve => { releaseEnable = resolve })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Page.enable') {
+      startEnable()
+      await enableGate
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+  socket.send(JSON.stringify({ id: 2, method: 'Page.enable', params: {}, sessionId: root.result.sessionId }))
+  await enableStarted
+  socket.send(JSON.stringify({ id: 3, method: 'Target.attachToTarget', params: { targetId: second.tabId, flatten: true } }))
+  socket.send(JSON.stringify({ id: 4, method: 'Target.createTarget', params: { url: 'about:blank' } }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  return { manager, views, changes, socket, first, second, releaseEnable }
+}
+
+function assertQueuedAttachDropped({ manager, views, changes }) {
+  assert.equal(views[1].webContents.debugger.attachCount, 0, 'the queued attach must not attach the second view debugger')
+  assert.equal(manager.sync('a').find(entry => entry.tabId === 'T2')?.botAttached ?? false, false)
+  assert.equal(changes.some(change => change.tabId === 'T2' && change.botAttached === true), false)
+}
+
+function assertViewsEvictable(manager) {
+  manager.create('a', { tabId: 'T3' })
+  assert.deepEqual(manager.sync('a').map(entry => entry.tabId), ['T3'])
+  assert.equal(manager.sync('a')[0].botAttached, false)
+}
+
+test('CDP close drops a queued attach behind an in-flight command and leaves views evictable', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  race.socket.close()
+  await done
+  await waitUntil(
+    () => race.manager.sync('a').find(entry => entry.tabId === 'T1')?.botAttached === false,
+    'the server did not clean up the closed socket session',
+  )
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assert.equal(race.views[0].webContents.debugger.attached, false, 'the in-flight command must not reattach the first view debugger')
+  assertViewsEvictable(race.manager)
+})
+
+test('user hold drops queued CDP attach work without leaked sessions and leaves views evictable', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  await race.manager.hold('a', true)
+  await done
+  await waitUntil(
+    () => race.manager.sync('a').find(entry => entry.tabId === 'T1')?.botAttached === false,
+    'hold did not clean up the socket session',
+  )
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assertViewsEvictable(race.manager)
+})
+
+test('forget drops queued CDP attach work without resurrecting a removed Bot view', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  await race.manager.forget('a')
+  await done
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assert.equal(race.manager.sync('a').length, 0)
+  assert.equal(race.views.length, 2, 'the queued command must not create another view')
+})
+
+test('dispose drops queued CDP attach work without resurrecting a removed Bot view', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  race.manager.dispose()
+  await done
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assert.equal(race.manager.sync('a').length, 0)
+  assert.equal(race.views.length, 2, 'the queued command must not create another view')
+})
