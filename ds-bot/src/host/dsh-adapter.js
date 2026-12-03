@@ -1445,7 +1445,15 @@ export function install(rt) {
       : undefined
     if (activeBinding?.idempotencyKey === key) {
       if (src.coordContinuationToken !== activeBinding.continuationToken) return false
+      if (typeof activeBinding.claimToken === 'string' && activeBinding.claimToken !== '' && src.coordClaimToken !== activeBinding.claimToken) return false
       if (pendingForKey === undefined) return false
+    }
+    if (work.status === 'running' && typeof work.claimToken === 'string' && work.claimToken !== '' && src.coordClaimToken !== work.claimToken) {
+      return false
+    }
+    const liveClaim = activeClaims.get(sessionId)
+    if (liveClaim?.workId === src.coordWorkId && liveClaim.claimToken !== src.coordClaimToken) {
+      return false
     }
     if (pendingForKey !== undefined && src.coordContinuationToken !== pendingForKey.continuationToken) return false
     const continuationToken = randomUUID()
@@ -1490,6 +1498,9 @@ export function install(rt) {
         && binding?.claimToken === src.coordClaimToken
     }
     const adoptionCandidate = (workRow, src) => {
+      if (workRow?.status === 'running' && typeof workRow.claimToken === 'string' && workRow.claimToken !== '' && src.coordClaimToken !== workRow.claimToken) {
+        return false
+      }
       const binding = activeContinuationOf(workRow)
       if (binding?.idempotencyKey === src.idempotencyKey) {
         return binding.continuationToken === src.coordContinuationToken

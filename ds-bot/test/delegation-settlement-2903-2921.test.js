@@ -2512,4 +2512,54 @@ describe('PR #2951 concurrency review regressions', () => {
     assert.match(siblingResult.payload.renderedText, /\[Work #W102 failed/)
     assert.doesNotMatch(siblingResult.payload.renderedText, /\[Work #W101 failed/)
   })
+
+  it('stale copy sharing the same continuationToken with an older claimToken never rotates SQLite or drops the resumed copy', async () => {
+    const first = bootFakeChannelHost('stale-same-continuation-token-race')
+    const { rt, agent, sessionId } = first
+    const work = addCardWork(rt, { workId: 'w-card-same-cont-token', sessionId, cardId: 'card-same-cont-token', callId: 'call-same-cont-token' })
+    rt.state.questions[sessionId] = {
+      id: 'card-same-cont-token',
+      callId: 'call-same-cont-token',
+      question: 'Continue after restart?',
+      options: [{ label: 'Proceed' }],
+    }
+
+    await rt.answerQuestion(sessionId, 'card-same-cont-token', { selected: ['Proceed'] })
+    assert.equal(agent.followups.length, 1)
+    const staleCopy = agent.followups[0].msg
+    const sharedContToken = staleCopy.source.coordContinuationToken
+    const oldClaimToken = staleCopy.source.coordClaimToken
+    assert.ok(sharedContToken)
+    assert.ok(oldClaimToken)
+
+    // Pause before pre-step ever runs, then restart from the persisted SQLite snapshot
+    // and resume: the fresh process reuses sharedContToken under a brand-new claimToken.
+    rt.coordDb.pauseWork(work.workId, { reason: 'manual_pause_before_restart' })
+    rt.coordDb.close()
+
+    const restarted = bootFakeChannelHost('stale-same-continuation-token-race-second', sessionId, first.home)
+    restarted.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
+    await restarted.rt.scanPendingDirectContinuations()
+    assert.equal(restarted.agent.followups.length, 1, 'resumed process must repump the durable continuation')
+    const currentCopy = restarted.agent.followups[0].msg
+    assert.equal(currentCopy.source.coordContinuationToken, sharedContToken, 'resumed redispatch shares the persisted continuationToken')
+    assert.notEqual(currentCopy.source.coordClaimToken, oldClaimToken, 'resumed redispatch holds a fresh claimToken')
+
+    const preStep = restarted.ctx.listeners.get('agent/pre-step').find(fn => String(fn).includes('gateCoordinationStep'))
+    const staleDecision = await preStep(
+      { agent: restarted.agent, step: 1, messages: [staleCopy], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [staleCopy] }),
+    )
+    assert.deepEqual(staleDecision, { kind: 'enter', messages: [] }, 'stale copy with older claimToken must be dropped')
+    const pendingAfterStale = restarted.rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []
+    assert.equal(pendingAfterStale.length, 1)
+    assert.equal(pendingAfterStale[0].continuationToken, sharedContToken, 'stale copy must not rotate the active pending continuationToken')
+    assert.equal(restarted.rt.coordDb.getWork(work.workId).claimToken, currentCopy.source.coordClaimToken, 'stale copy must not disturb the active claim')
+
+    const currentDecision = await preStep(
+      { agent: restarted.agent, step: 1, messages: [currentCopy], signal: AbortSignal.timeout(1000) },
+      async () => ({ kind: 'enter', messages: [currentCopy] }),
+    )
+    assert.deepEqual(currentDecision, { kind: 'enter', messages: [currentCopy] }, 'current copy with matching claimToken must still be accepted cleanly')
+  })
 })
