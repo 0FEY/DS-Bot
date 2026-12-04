@@ -421,9 +421,10 @@ export function homeLock(path, {
         try { unlinkSync(tmpPath) } catch {}
       }
     }
-    // Fallback for filesystems without hard-link support: write exclusively, guard
-    // error cleanup with (dev, ino) so a superseded replacement can never be unlinked,
-    // and verify our own token + (dev, ino) remain at `filePath` before succeeding.
+    // Fallback for filesystems without hard-link support: write exclusively and
+    // verify our own token + (dev, ino) remain at `filePath` before succeeding.
+    // Never unlink `filePath` on write error (stat+unlink is not atomic; an
+    // incomplete file is safely reclaimed by the stale-lock path).
     let fd
     let createdStat
     try {
@@ -443,17 +444,8 @@ export function homeLock(path, {
     }
     try {
       writeSync(fd, serialized, undefined, 'utf8')
-    } catch (error) {
-      try { closeSync(fd) } catch {}
-      fd = undefined
-      if (sameCreatedFile()) {
-        try { unlinkSync(filePath) } catch {}
-      }
-      throw error
     } finally {
-      if (fd !== undefined) {
-        try { closeSync(fd) } catch {}
-      }
+      try { closeSync(fd) } catch {}
     }
     return sameCreatedFile() && readAt(filePath)?.token === payload?.token
   }

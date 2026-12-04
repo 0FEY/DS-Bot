@@ -1020,17 +1020,23 @@ test('R4 P2: recovery succeeds in one pass even after >16 crashed reclaim guards
 
 test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard without pidStart past staleMs, and wx fallback error safety', (t) => {
   // 1. Relative path `./state.lock` must match guard path identically during reclaim.
+  //    Clean up in strict reverse order (release lock → restore cwd → remove dir)
+  //    so Windows never fails removing the active working directory.
   {
-    const home = tempHome(t)
+    const home = mkdtempSync(join(tmpdir(), 'ds-bot-lock-rel-'))
     const prevCwd = process.cwd()
+    let reclaimer
+    t.after(() => {
+      try { reclaimer?.release() } catch {}
+      process.chdir(prevCwd)
+      rmSync(home, { recursive: true, force: true })
+    })
     const absPath = join(home, 'state.lock')
     writeFileSync(absPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-rel-T', since: Date.now() - 120_000 }))
     const old = new Date(Date.now() - 120_000)
     utimesSync(absPath, old, old)
     process.chdir(home)
-    t.after(() => process.chdir(prevCwd))
-    const reclaimer = homeLock('./state.lock', { pid: 505, isAlive: pid => pid === 505 })
-    t.after(() => reclaimer.release())
+    reclaimer = homeLock('./state.lock', { pid: 505, isAlive: pid => pid === 505 })
     assert.equal(reclaimer.claim(), undefined, 'relative ./state.lock must reclaim dead lock cleanly')
     assert.equal(reclaimer.owns(), true)
     assert.equal(JSON.parse(readFileSync(absPath, 'utf8')).pid, 505)
