@@ -926,11 +926,14 @@ export function install(rt) {
         }
         if (reconciled.action === 'adopt_live') {
           liveTaskSessions.add(sessionId)
-          // Adoption synchronously re-registers the active claim before its first await;
-          // letting the bounded activation/flush/status stages finish in the background
-          // keeps one cold Session from serially blocking recovery of every other work.
-          void rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
-            ?.catch(error => rt.warn?.('ds-bot: adopting active delivery for %s failed: %s', work.workId, error?.message ?? error))
+          // Reconciliation tasks are already parallel, so their first D2 reads cannot
+          // starve one another. Await the adoption itself here as well: `adoptLiveWork`
+          // must not finish while the Session claim or parked wake is still unattached.
+          try {
+            await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+          } catch (error) {
+            rt.warn?.('ds-bot: adopting active delivery for %s failed: %s', work.workId, error?.message ?? error)
+          }
         } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
           if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
             rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
@@ -1011,6 +1014,12 @@ export function install(rt) {
       }
 
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Give already-ready work an immediate scheduler pass before waiting for the
+      // slowest interrupted-delivery D2 probe. Cleanup/retirement still runs only
+      // after those probes reconcile the running rows they may finalize.
+      await rt.kickScheduler?.()
+      await Promise.allSettled(deliveryReconciliations)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       const foreground = await foregroundRecoveries(coordDb)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       for (const { botId, sessionId, turn, repeatedRestart } of foreground) {
@@ -1089,7 +1098,6 @@ export function install(rt) {
         rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
       }
       await rt.kickScheduler?.()
-      await Promise.allSettled(deliveryReconciliations)
     })().finally(() => {
       if (adopting === run) adopting = null
     })

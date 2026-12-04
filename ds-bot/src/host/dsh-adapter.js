@@ -3704,7 +3704,10 @@ export function install(rt) {
       return true
     }
 
-    const claimRecord = claimFromWork(work)
+    if (!snapshotStillMatches()) {
+      return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
+    }
+    let claimRecord = claimFromWork(work)
     const occupying = pruneStaleActiveClaim(sessionId)
     if (occupying !== undefined) {
       const sameDelivery = occupying.workId === work.workId
@@ -3714,10 +3717,16 @@ export function install(rt) {
         rememberHeldAdoption(sessionId, work, deliveryStatus)
         return { adopted: false, woken: false, held: true }
       }
-      return { adopted: true, woken: false, alreadyActive: true }
+      if (deliveryStatus?.status !== 'queued') {
+        return { adopted: true, woken: false, alreadyActive: true }
+      }
+      // A queued adoption of the exact live claim still has to finish the wake path:
+      // the in-memory claim alone does not prove DSH's driver has admitted the parked input.
+      claimRecord = occupying
+    } else {
+      activeClaims.set(sessionId, claimRecord)
+      activeWorkClaims.set(work.workId, sessionId)
     }
-    activeClaims.set(sessionId, claimRecord)
-    activeWorkClaims.set(work.workId, sessionId)
     seedAdoptedLiveTurnEvidence(sessionId, work.activeDeliveryKey, deliveryStatus, work.activeTurn)
 
     if (deliveryStatus?.status !== 'queued') {

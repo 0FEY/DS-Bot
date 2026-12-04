@@ -2026,9 +2026,9 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       await new Promise(resolve => setTimeout(resolve, 5))
     }
     assert.equal(healthyAgent.followups.length, 1, 'healthy ready work dispatches while the first D2 query is still hung')
-    assert.equal(await eventually(() => startupKeepSessions !== undefined, 100), true, 'task retirement runs before the hung D2 query resolves')
-    assert.equal(startupKeepSessions.has('sess-stuck'), true, 'task retirement keeps a Session whose delivery adoption is still in progress')
+    assert.equal(startupKeepSessions, undefined, 'task retirement waits for interrupted-delivery reconciliation')
     await adoption
+    assert.equal(startupKeepSessions?.has('sess-stuck'), true, 'task retirement keeps a Session whose delivery adoption is still in progress')
     assert.equal(rt.coordDb.getWork('w-stuck-startup').status, 'needs_verification', 'the hung first query is bounded and isolated')
     ctx.dispose()
   })
