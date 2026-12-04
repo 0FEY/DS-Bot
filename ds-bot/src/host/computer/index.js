@@ -1069,12 +1069,12 @@ export function install(rt) {
       ? flight.selector
       : undefined
     const fallbackPaths = [nonEmpty(flightConsent?.path), selectorPath].filter(p => p !== undefined)
-    const extraPathsField = app.path === undefined && fallbackPaths.length > 0 ? { selectorPaths: fallbackPaths } : {}
+    const extraPathsField = fallbackPaths.length > 0 ? { selectorPaths: fallbackPaths } : {}
     const revokeAppSubject = (app.id !== undefined && app.path === undefined && normName(app.name) !== '')
       ? { ...app, matchNoIdName: true, ...extraPathsField }
       : (app.id === undefined && app.path !== undefined && normName(app.name) !== '')
-        ? { ...app, matchName: true }
-        : (app.path === undefined && fallbackPaths.length > 0)
+        ? { ...app, matchName: true, ...extraPathsField }
+        : (fallbackPaths.length > 0)
           ? { ...app, ...extraPathsField }
           : app
     if (flight !== undefined && hasStableIdentity(revokeAppSubject)) {
@@ -1455,8 +1455,11 @@ export function install(rt) {
     }
     const botId = typeof botOrId === 'object' && botOrId !== null ? botOrId.id : botOrId
     const stale = Object.assign(new Error('The computer-use consent was no longer valid when its grant was saved'), { code: 'computer/consent-stale' })
+    const effectiveRevokeApp = grantPath !== undefined && revokeApp !== undefined
+      ? { ...revokeApp, selectorPaths: [...(Array.isArray(revokeApp.selectorPaths) ? revokeApp.selectorPaths : []), grantPath] }
+      : revokeApp
     const validate = consent === undefined ? undefined : () => {
-      const problem = consentProblem(botId, revokeApp, consent, consent)
+      const problem = consentProblem(botId, effectiveRevokeApp, consent, consent)
       if (problem !== undefined) {
         stale.message = problem
         throw stale
@@ -1642,14 +1645,15 @@ export function install(rt) {
     // unknown); an absolute path selector or legacy path-only consent without a bundle
     // ID keeps `matchName` (scoped strictly to `nopath-name:` revokes) so bundleId-only
     // revokes match before native launch without falsely matching different-path apps.
+    const extraSelPathField = selectorPath !== undefined ? { selectorPath } : {}
     const revokeAppSubject = (!hasStableIdentity(app) && selectorId !== undefined)
-      ? { ...app, id: selectorId, key: selectorId, ...(normName(app.name) !== '' ? { matchNoIdName: true } : {}) }
+      ? { ...app, id: selectorId, key: selectorId, ...(normName(app.name) !== '' ? { matchNoIdName: true } : {}), ...extraSelPathField }
       : (legacy && app.id === undefined && selectorId !== undefined)
-        ? { ...app, id: selectorId, key: selectorId }
+        ? { ...app, id: selectorId, key: selectorId, ...extraSelPathField }
         : (legacy && app.id === undefined && normName(app.name) !== '')
-          ? { ...app, matchName: true }
-          : (app.path === undefined && selectorPath !== undefined)
-            ? { ...app, selectorPath }
+          ? { ...app, matchName: true, ...extraSelPathField }
+          : (selectorPath !== undefined)
+            ? { ...app, ...extraSelPathField }
             : app
     if (flight?.sessionId === sessionId) {
       if (hasStableIdentity(revokeAppSubject)) flight.appKeys.clear()

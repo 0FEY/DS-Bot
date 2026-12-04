@@ -2552,3 +2552,117 @@ test('R25: legacy consent path vetoes bundleId-only Always save on different-nam
     assert.equal(resA.isError, false)
   }
 })
+
+test('R26: alternate path spellings (flightConsent.path vs result.executablePath, selectorPath vs subject.executablePath) veto Always persistence', async (t) => {
+  // Case 1: Legacy DSH flightConsent.path differs from result.executablePath -> revoking flightConsent.path
+  // during Always save vetoes persistence even though result also carries an executablePath.
+  {
+    const consentPath = '/Applications/AliasNotes.app/Contents/MacOS/Notes'
+    const resultPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'OldAlias', path: consentPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [consentPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyQuestion = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Apple Notes?',
+      detail: `Application: ${consentPath}\nTask access applies to the selected application instance for this task.`,
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Apple Notes' } }, agent: { id: 'w1' }, callId: 'c-r26-leg', token: Symbol('tR26Leg') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const realSave = rt.save
+    const started = deferred()
+    const release = deferred()
+    let paused = false
+    rt.save = async (opts = {}) => {
+      if (!paused && typeof opts.stage === 'function') {
+        paused = true
+        started.resolve()
+        await release.promise
+      }
+      return realSave.call(rt, opts)
+    }
+    try {
+      const task = track(exec, async () => {
+        const ans = await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, signal: exec.signal, questions: [legacyQuestion] }, async () => ({ answers: [] }))
+        assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this task')
+        return { isError: false, value: { appHandle: 'h-r26-leg', name: 'Apple Notes', bundleId: 'com.apple.Notes', executablePath: resultPath, running: true } }
+      })
+      await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+      const ask = Object.values(rt.computerLive().asks)[0]
+      assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+      await started.promise
+
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: consentPath })
+      await tick()
+      release.resolve()
+      assert.equal(await revoking, true)
+      const res = await task
+      assert.equal(res.isError, true)
+      assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.bots.w1.computer?.apps?.['com.apple.Notes'], undefined)
+    } finally {
+      rt.save = realSave
+    }
+  }
+
+  // Case 2: Native consent carries both bundleId and executablePath, while selector uses a different path spelling ->
+  // revoking the selector path aborts the call and vetoes Always persistence without breaking distinct-ID isolation.
+  {
+    const reqPath = '/Applications/NotesSymlink.app/Contents/MacOS/Notes'
+    const realExecPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'OldLink', path: reqPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [reqPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: reqPath } }, agent: { id: 'w1' }, callId: 'c-r26-nat', token: Symbol('tR26Nat') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const realSave = rt.save
+    const started = deferred()
+    const release = deferred()
+    let paused = false
+    rt.save = async (opts = {}) => {
+      if (!paused && typeof opts.stage === 'function') {
+        paused = true
+        started.resolve()
+        await release.promise
+      }
+      return realSave.call(rt, opts)
+    }
+    try {
+      const task = track(exec, async () => {
+        const ans = await consentHook({
+          agent: { id: 'w1', session: { id: 'w1' } },
+          signal: exec.signal,
+          questions: [{
+            id: 'cua-app-access',
+            intent: { subject: { name: 'Apple Notes', id: 'com.apple.Notes', executablePath: realExecPath } },
+            options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+          }],
+        }, async () => ({ answers: [] }))
+        return { isError: ans?.answers?.[0]?.selected?.[0] !== 'Allow for this session', value: { appHandle: 'h-r26-nat', name: 'Apple Notes', bundleId: 'com.apple.Notes', executablePath: realExecPath, running: true } }
+      })
+      await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+      const ask = Object.values(rt.computerLive().asks)[0]
+      assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+      await started.promise
+
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: reqPath })
+      await tick()
+      assert.equal(exec.signal?.aborted, true, 'revoking selectorPath must synchronously abort even when subject carries a different executablePath')
+      release.resolve()
+      assert.equal(await revoking, true)
+      const res = await task
+      assert.equal(res.isError, true)
+      assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.bots.w1.computer?.apps?.['com.apple.Notes'], undefined)
+    } finally {
+      rt.save = realSave
+    }
+  }
+})
