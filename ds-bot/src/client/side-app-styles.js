@@ -5,7 +5,9 @@ import { SPRING_TAP } from './motion.js'
 export const SIDE_APP_CSS = `
 .bt-sapp{min-height:0;flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-sapp-bar{display:flex;align-items:center;gap:8px;flex:none;height:44px;padding:0 10px;border-bottom:.5px solid var(--bt-line);min-width:0}
-.bt-sapp-bar>.bt-pmenu:last-child{margin-left:auto}
+.bt-sapp-end{margin-left:auto;flex:none}
+.bt-sapp-live+.bt-sapp-end{margin-left:0}
+.bt-sapp-end[data-copied]{color:var(--bt-green)}
 .bt-sapp-seg{flex:none}
 .bt-sapp-seg button{height:26px;padding:0 10px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}
 .bt-sapp-count{min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;text-align:center}
@@ -70,11 +72,11 @@ export const SIDE_APP_CSS = `
 .bt-sapp-article img{max-width:100%;height:auto;display:block;margin:0 auto;border-radius:6px}
 .bt-sapp-figure{margin:0 0 1em}
 .bt-sapp-figure[data-state=loading],.bt-sapp-figure[data-state=error]{color:var(--bt-ink-3,var(--bt-ink));opacity:.7;font-size:13px}
-.bt-sapp-contents{flex:1;min-width:0}
+.bt-sapp-contents{flex:0 1 auto;min-width:0}
 .bt-sapp-contents-btn{display:inline-flex;align-items:center;gap:6px;max-width:100%;height:26px;padding:0 8px;border:.5px solid var(--bt-line-2);border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer}
 .bt-sapp-contents-btn:hover{background:var(--bt-hover)}
 .bt-sapp-contents-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-sapp-menu{position:absolute;z-index:6;top:calc(100% + 4px);left:0;max-height:min(360px,60vh);overflow:auto;min-width:200px;max-width:min(320px,100vw - 32px)}
+.bt-sapp-menu{position:absolute;z-index:6;top:calc(100% + 4px);right:0;left:auto;max-height:min(360px,60vh);overflow:auto;min-width:200px;max-width:min(300px,100vw - 32px)}
 .bt-sapp-menu button[data-depth="1"]{padding-left:22px}
 .bt-sapp-menu button[data-depth="2"]{padding-left:34px}
 .bt-sapp-menu button[aria-current]{color:var(--bt-accent);font-weight:500}

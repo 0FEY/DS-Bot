@@ -16,8 +16,8 @@ const BUILTIN_SIDE_APPS = {
   browser: { id: 'browser', order: 1, width: { min: 360, initial: 520, max: null }, files: false, source: 'builtin' },
   side: { id: 'side', order: 2, width: { min: 320, initial: 320, max: 520 }, files: false, source: 'builtin' },
   workspace: { id: 'workspace', order: 3, width: { min: 360, initial: 440, max: null }, files: false, source: 'builtin' },
-  canvas: { id: 'canvas', order: 4, width: { min: 400, initial: 560, max: null }, files: true, extensions: ['.html', '.htm'], source: 'builtin' },
-  reader: { id: 'reader', order: 5, width: { min: 360, initial: 480, max: 720 }, files: true, extensions: ['.md', '.markdown', '.mdx'], source: 'builtin' },
+  canvas: { id: 'canvas', order: 4, width: { min: 400, initial: 520, max: null }, files: true, extensions: ['.html', '.htm'], source: 'builtin' },
+  reader: { id: 'reader', order: 5, width: { min: 360, initial: 520, max: 720 }, files: true, extensions: ['.md', '.markdown', '.mdx'], source: 'builtin' },
 }
 
 const normWidth = (w) => {

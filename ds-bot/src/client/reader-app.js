@@ -5,14 +5,12 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom'
 import { MarkdownText } from './dsh-primitives.js'
 import { useArticleImage, useHostBase, useWorkspaceFile } from './side-file-source.js'
-import { DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, useDiffCount } from './side-file-views.js'
+import { CopyPathButton, DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, useDiffCount } from './side-file-views.js'
 import { headingsIn, outlineOf, sectionAt } from './reading.js'
 import { readerParts, revisionMessage, siblingPath } from './side-app-article.js'
-import { PanelMenu } from './browser-pane.js'
-import { ChevronDownIcon, CopyIcon } from './icons.js'
+import { ChevronDownIcon } from './icons.js'
 import { reducedMotion, stepMenuFocus, useLinger } from './motion.js'
 import { useEscape } from './overlay-hooks.js'
-import { writeClipboard } from './dsh-primitives.js'
 import { mdLabels, t } from './i18n.js'
 
 // The outline is a column of its own from this panel width; below it, a menu.
@@ -219,8 +217,6 @@ export function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
     scroller.current.scrollTo({ top: node.offsetTop - 8, behavior: reducedMotion() ? 'auto' : 'smooth' })
     setMenu(false)
   }
-  const copyPath = () => { void writeClipboard(tab.displayPath) }
-  const items = [{ key: 'copy', icon: CopyIcon, label: t('Copy path'), onPick: copyPath }]
   const sectionLabel = current >= 0 && outline[current] ? outline[current].text : t('Contents')
   const list = outline.length > 0
   let body
@@ -241,6 +237,7 @@ export function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
   }
   return h('div', { className: 'bt-panel-view bt-sapp', 'data-app': 'reader', ref: box },
     h('div', { className: 'bt-sapp-bar' },
+      h(ModeSwitch, { app: 'reader', mode, onMode, changes }),
       reading && !wide && list ? h('span', { className: 'bt-pmenu bt-sapp-contents' },
         h('button', {
           ref: trigger, type: 'button', className: 'bt-sapp-contents-btn', 'aria-haspopup': 'menu', 'aria-expanded': menu,
@@ -253,8 +250,7 @@ export function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
         }, outline.map((entry, index) => h('button', {
           key: index, type: 'button', role: 'menuitem', 'data-depth': entry.depth || undefined, 'aria-current': index === current || undefined, onClick: () => toSection(index),
         }, h('span', { className: 'bt-menu-label' }, entry.text)))) : null) : null,
-      h(ModeSwitch, { app: 'reader', mode, onMode, changes }),
-      h(PanelMenu, { items, className: 'bt-icon-btn', 'aria-label': t('More') })),
+      h(CopyPathButton, { path: tab.displayPath })),
     h(StatusLine, { file, path: tab.displayPath }),
     h('div', { className: 'bt-sapp-body' }, body))
 }

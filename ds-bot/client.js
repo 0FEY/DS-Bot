@@ -26314,7 +26314,6 @@ var STORAGE = {
   agentSessions: "ds-bot:agent-sessions",
   agentForks: "ds-bot:pending-agent-forks",
   browserWidth: "ds-bot:browser-width",
-  sideWidths: "ds-bot:side-widths",
   sideApps: "ds-bot:side-apps",
   browserImportSource: "ds-bot:browser-import-source",
   sidebar: "ds-bot:sidebar",
@@ -26385,8 +26384,8 @@ var BUILTIN_SIDE_APPS = {
   browser: { id: "browser", order: 1, width: { min: 360, initial: 520, max: null }, files: false, source: "builtin" },
   side: { id: "side", order: 2, width: { min: 320, initial: 320, max: 520 }, files: false, source: "builtin" },
   workspace: { id: "workspace", order: 3, width: { min: 360, initial: 440, max: null }, files: false, source: "builtin" },
-  canvas: { id: "canvas", order: 4, width: { min: 400, initial: 560, max: null }, files: true, extensions: [".html", ".htm"], source: "builtin" },
-  reader: { id: "reader", order: 5, width: { min: 360, initial: 480, max: 720 }, files: true, extensions: [".md", ".markdown", ".mdx"], source: "builtin" }
+  canvas: { id: "canvas", order: 4, width: { min: 400, initial: 520, max: null }, files: true, extensions: [".html", ".htm"], source: "builtin" },
+  reader: { id: "reader", order: 5, width: { min: 360, initial: 520, max: 720 }, files: true, extensions: [".md", ".markdown", ".mdx"], source: "builtin" }
 };
 var normWidth = (w) => {
   const min = Number.isFinite(w?.min) && w.min >= 240 ? Math.round(w.min) : 360;
@@ -83798,7 +83797,9 @@ var SIDE_CSS = `
 var SIDE_APP_CSS = `
 .bt-sapp{min-height:0;flex:1;display:flex;flex-direction:column;min-width:0}
 .bt-sapp-bar{display:flex;align-items:center;gap:8px;flex:none;height:44px;padding:0 10px;border-bottom:.5px solid var(--bt-line);min-width:0}
-.bt-sapp-bar>.bt-pmenu:last-child{margin-left:auto}
+.bt-sapp-end{margin-left:auto;flex:none}
+.bt-sapp-live+.bt-sapp-end{margin-left:0}
+.bt-sapp-end[data-copied]{color:var(--bt-green)}
 .bt-sapp-seg{flex:none}
 .bt-sapp-seg button{height:26px;padding:0 10px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}
 .bt-sapp-count{min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;text-align:center}
@@ -83863,11 +83864,11 @@ var SIDE_APP_CSS = `
 .bt-sapp-article img{max-width:100%;height:auto;display:block;margin:0 auto;border-radius:6px}
 .bt-sapp-figure{margin:0 0 1em}
 .bt-sapp-figure[data-state=loading],.bt-sapp-figure[data-state=error]{color:var(--bt-ink-3,var(--bt-ink));opacity:.7;font-size:13px}
-.bt-sapp-contents{flex:1;min-width:0}
+.bt-sapp-contents{flex:0 1 auto;min-width:0}
 .bt-sapp-contents-btn{display:inline-flex;align-items:center;gap:6px;max-width:100%;height:26px;padding:0 8px;border:.5px solid var(--bt-line-2);border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer}
 .bt-sapp-contents-btn:hover{background:var(--bt-hover)}
 .bt-sapp-contents-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-sapp-menu{position:absolute;z-index:6;top:calc(100% + 4px);left:0;max-height:min(360px,60vh);overflow:auto;min-width:200px;max-width:min(320px,100vw - 32px)}
+.bt-sapp-menu{position:absolute;z-index:6;top:calc(100% + 4px);right:0;left:auto;max-height:min(360px,60vh);overflow:auto;min-width:200px;max-width:min(300px,100vw - 32px)}
 .bt-sapp-menu button[data-depth="1"]{padding-left:22px}
 .bt-sapp-menu button[data-depth="2"]{padding-left:34px}
 .bt-sapp-menu button[aria-current]{color:var(--bt-accent);font-weight:500}
@@ -87927,6 +87928,30 @@ var MODE_LABELS = {
   canvas: { preview: "Render", source: "Source", diff: "Changes" },
   reader: { preview: "Read", source: "Source", diff: "Changes" }
 };
+function CopyPathButton({ path: path2 }) {
+  const [copied, setCopied] = (0, import_react113.useState)(false);
+  const timer2 = (0, import_react113.useRef)(null);
+  (0, import_react113.useEffect)(() => () => {
+    clearTimeout(timer2.current);
+  }, []);
+  const onCopy = () => {
+    void Promise.resolve((0, import_dsh_client_ui_primitives.writeClipboard)(path2)).then((ok) => {
+      if (ok === false) return;
+      setCopied(true);
+      clearTimeout(timer2.current);
+      timer2.current = setTimeout(() => setCopied(false), 1400);
+    });
+  };
+  const label = copied ? t("Copied") : t("Copy path");
+  return (0, import_react113.createElement)("button", {
+    type: "button",
+    className: "bt-icon-btn bt-sapp-end",
+    "aria-label": label,
+    title: label,
+    "data-copied": copied || void 0,
+    onClick: onCopy
+  }, (0, import_react113.createElement)(copied ? CheckIcon : CopyIcon));
+}
 function ModeSwitch({ app, mode, onMode, changes = 0 }) {
   return (0, import_react113.createElement)(
     Segmented,
@@ -88124,16 +88149,10 @@ function CanvasView({ tab, mode, onMode, visible }) {
   const changes = useDiffCount(file, host);
   const ready = file.status === "ready" || typeof file.text === "string";
   const width = DEVICES.find(([id]) => id === device)?.[2] ?? null;
-  const copyPath = () => {
-    void (0, import_dsh_client_ui_primitives.writeClipboard)(tab.displayPath);
-  };
   const refresh = () => {
     void preview.refresh();
     void file.refresh();
   };
-  const items = [
-    { key: "copy", icon: CopyIcon, label: t("Copy path"), onPick: copyPath }
-  ];
   const frameTitle = t("Canvas preview of {path}", { path: tab.displayPath });
   let body;
   if (mode === "source") {
@@ -88181,7 +88200,7 @@ function CanvasView({ tab, mode, onMode, visible }) {
         title: t("Refresh the preview by itself when the file changes"),
         onClick: () => setLive((value) => !value)
       }, (0, import_react114.createElement)("span", { className: "bt-sapp-live-dot", "aria-hidden": true }), t("Live")) : null,
-      (0, import_react114.createElement)(PanelMenu, { items, className: "bt-icon-btn", "aria-label": t("More") })
+      (0, import_react114.createElement)(CopyPathButton, { path: tab.displayPath })
     ),
     (0, import_react114.createElement)(StatusLine, { file: statusFile, path: tab.displayPath, extra: failed ? (0, import_react114.createElement)("button", { type: "button", className: "bt-sapp-retry", onClick: refresh }, t("Try again")) : null }),
     (0, import_react114.createElement)("div", { className: "bt-sapp-body" }, body)
@@ -88565,10 +88584,6 @@ function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
     scroller.current.scrollTo({ top: node.offsetTop - 8, behavior: reducedMotion() ? "auto" : "smooth" });
     setMenu(false);
   };
-  const copyPath = () => {
-    void (0, import_dsh_client_ui_primitives.writeClipboard)(tab.displayPath);
-  };
-  const items = [{ key: "copy", icon: CopyIcon, label: t("Copy path"), onPick: copyPath }];
   const sectionLabel = current2 >= 0 && outline2[current2] ? outline2[current2].text : t("Contents");
   const list = outline2.length > 0;
   let body;
@@ -88607,6 +88622,7 @@ function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
     (0, import_react115.createElement)(
       "div",
       { className: "bt-sapp-bar" },
+      (0, import_react115.createElement)(ModeSwitch, { app: "reader", mode, onMode, changes }),
       reading && !wide && list ? (0, import_react115.createElement)(
         "span",
         { className: "bt-pmenu bt-sapp-contents" },
@@ -88642,8 +88658,7 @@ function ReaderView({ tab, mode, onMode, visible, actions, openFile }) {
           onClick: () => toSection(index)
         }, (0, import_react115.createElement)("span", { className: "bt-menu-label" }, entry.text)))) : null
       ) : null,
-      (0, import_react115.createElement)(ModeSwitch, { app: "reader", mode, onMode, changes }),
-      (0, import_react115.createElement)(PanelMenu, { items, className: "bt-icon-btn", "aria-label": t("More") })
+      (0, import_react115.createElement)(CopyPathButton, { path: tab.displayPath })
     ),
     (0, import_react115.createElement)(StatusLine, { file, path: tab.displayPath }),
     (0, import_react115.createElement)("div", { className: "bt-sapp-body" }, body)
@@ -88670,8 +88685,6 @@ attachSideAppView("reader", {
 });
 var PANEL_LINGER_MS = 300;
 var WIDTH_KEY = STORAGE.browserWidth;
-var DEFAULT_WIDTH = 520;
-var DEFAULT_WORKSPACE_WIDTH = 440;
 var DETAILS_WIDTH = 320;
 var READ_FLASH_MS = 2400;
 var EMPTY_PAGE = { url: "", title: "", favicon: null, loading: false, canGoBack: false, canGoForward: false, error: null, excerpt: "" };
@@ -88709,21 +88722,6 @@ var savedWidth = () => {
 var widthRange = (view, room2) => widthRangeOf(view, room2);
 var fitWidth = (width, [low, high]) => Math.round(Math.max(low, Math.min(width, high)));
 var attrValue = (value) => String(value ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-var appWidth = (view) => {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE.sideWidths) ?? "{}");
-    return Number.isFinite(saved?.[view]) ? saved[view] : null;
-  } catch {
-    return null;
-  }
-};
-var saveAppWidth = (view, value) => {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE.sideWidths) ?? "{}");
-    localStorage.setItem(STORAGE.sideWidths, JSON.stringify({ ...saved, [view]: value }));
-  } catch {
-  }
-};
 var isBlankUrl = (url) => !url || url === "about:blank" || String(url).startsWith("about:blank#");
 var visibleUrl = (url) => isBlankUrl(url) ? "" : String(url);
 var shortAddress = (url) => visibleUrl(url).replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "");
@@ -89574,14 +89572,11 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
   const [resizing, setResizing] = (0, import_react116.useState)(false);
   const instant = dragging || resizing;
   const [reading, setReading] = (0, import_react116.useState)(false);
-  const [appWidths, setAppWidths] = (0, import_react116.useState)({});
-  const ownWidthView = isFileApp(view) || customSideApp !== void 0;
   const defaultWidth = defaultWidthOf(view);
-  const panelWidth = fitWidth(ownWidthView ? appWidths[view] ?? appWidth(view) ?? defaultWidth : width ?? defaultWidth, widthRange(view, room2));
+  const panelWidth = fitWidth(width ?? defaultWidth, widthRange(view, room2));
   (0, import_react116.useLayoutEffect)(() => {
     if (width !== null) return;
-    if (view === "browser") setWidth(DEFAULT_WIDTH);
-    else if (view === "workspace") setWidth(DEFAULT_WORKSPACE_WIDTH);
+    if (view !== "details" && view !== "side") setWidth(defaultWidthOf(view));
   }, [view, width]);
   (0, import_react116.useLayoutEffect)(() => {
     chatRoom.hold(instant);
@@ -89798,11 +89793,6 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
       panel?.style.setProperty("--bt-panel-w", `${next}px`);
       setDragging(false);
       if (next === from.width) return;
-      if (ownWidthView) {
-        setAppWidths((prev) => ({ ...prev, [view]: next }));
-        saveAppWidth(view, next);
-        return;
-      }
       setWidth(next);
       try {
         localStorage.setItem(WIDTH_KEY, String(next));

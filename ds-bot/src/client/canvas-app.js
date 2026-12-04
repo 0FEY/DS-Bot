@@ -3,11 +3,9 @@
 // the host serves it (and the assets beside it) only to the ticket in `frameUrl`.
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { useHostBase, usePreview, useWorkspaceFile } from './side-file-source.js'
-import { DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, useDiffCount } from './side-file-views.js'
-import { PanelMenu } from './browser-pane.js'
-import { CopyIcon, RefreshIcon } from './icons.js'
+import { CopyPathButton, DiffView, FileEmpty, ModeSwitch, SourceView, StatusLine, useDiffCount } from './side-file-views.js'
+import { RefreshIcon } from './icons.js'
 import { reducedMotion } from './motion.js'
-import { writeClipboard } from './dsh-primitives.js'
 import { t } from './i18n.js'
 
 // Scripts run because a draft is meant to be interactive; form submission, downloads,
@@ -87,11 +85,7 @@ export function CanvasView({ tab, mode, onMode, visible }) {
   const changes = useDiffCount(file, host)
   const ready = file.status === 'ready' || typeof file.text === 'string'
   const width = DEVICES.find(([id]) => id === device)?.[2] ?? null
-  const copyPath = () => { void writeClipboard(tab.displayPath) }
   const refresh = () => { void preview.refresh(); void file.refresh() }
-  const items = [
-    { key: 'copy', icon: CopyIcon, label: t('Copy path'), onPick: copyPath },
-  ]
   const frameTitle = t('Canvas preview of {path}', { path: tab.displayPath })
   let body
   if (mode === 'source') {
@@ -124,7 +118,7 @@ export function CanvasView({ tab, mode, onMode, visible }) {
         type: 'button', className: 'bt-sapp-live', 'aria-pressed': live, title: t('Refresh the preview by itself when the file changes'),
         onClick: () => setLive(value => !value),
       }, h('span', { className: 'bt-sapp-live-dot', 'aria-hidden': true }), t('Live')) : null,
-      h(PanelMenu, { items, className: 'bt-icon-btn', 'aria-label': t('More') })),
+      h(CopyPathButton, { path: tab.displayPath })),
     h(StatusLine, { file: statusFile, path: tab.displayPath, extra: failed ? h('button', { type: 'button', className: 'bt-sapp-retry', onClick: refresh }, t('Try again')) : null }),
     h('div', { className: 'bt-sapp-body' }, body))
 }

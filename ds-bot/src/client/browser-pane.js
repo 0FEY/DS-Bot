@@ -43,9 +43,7 @@ export { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionC
 
 export const PANEL_LINGER_MS = 300
 const WIDTH_KEY = STORAGE.browserWidth
-// One width for the panel, shared by the core views; each App's range lives in side-apps.js.
-const DEFAULT_WIDTH = 520
-const DEFAULT_WORKSPACE_WIDTH = 440
+// One width for the unified panel, shared across tabs; each App's range lives in side-apps.js.
 const DETAILS_WIDTH = 320
 // How long the Bot's mark shows that it read the page.
 const READ_FLASH_MS = 2400
@@ -88,19 +86,6 @@ const savedWidth = () => {
 const widthRange = (view, room) => widthRangeOf(view, room)
 const fitWidth = (width, [low, high]) => Math.round(Math.max(low, Math.min(width, high)))
 const attrValue = value => String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
-// Each file App keeps a width of its own; the Bot page and the browser share the old key.
-const appWidth = (view) => {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE.sideWidths) ?? '{}')
-    return Number.isFinite(saved?.[view]) ? saved[view] : null
-  } catch { return null }
-}
-const saveAppWidth = (view, value) => {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE.sideWidths) ?? '{}')
-    localStorage.setItem(STORAGE.sideWidths, JSON.stringify({ ...saved, [view]: value }))
-  } catch { /* storage unavailable */ }
-}
 // The address as the bar shows it while not editing: no scheme, no trailing slash.
 const isBlankUrl = url => !url || url === 'about:blank' || String(url).startsWith('about:blank#')
 const visibleUrl = url => (isBlankUrl(url) ? '' : String(url))
@@ -811,16 +796,14 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   const instant = dragging || resizing
   const [reading, setReading] = useState(false)
 
-  // A file App (or plugin Side App) keeps a width of its own; the core views share `width`.
-  const [appWidths, setAppWidths] = useState({})
-  const ownWidthView = isFileApp(view) || customSideApp !== undefined
+  // One shared width across every tab in the unified panel so switching tabs stays steady.
   const defaultWidth = defaultWidthOf(view)
-  const panelWidth = fitWidth(ownWidthView ? appWidths[view] ?? appWidth(view) ?? defaultWidth : width ?? defaultWidth, widthRange(view, room))
-  // Once the browser or workspace has shown, the Bot page keeps its width (up to DETAILS_MAX).
+  const panelWidth = fitWidth(width ?? defaultWidth, widthRange(view, room))
+  // Once any wide tab (browser, workspace, Canvas, Reader, or plugin) has shown,
+  // keep that width across switches instead of shrinking back to DETAILS_WIDTH.
   useLayoutEffect(() => {
     if (width !== null) return
-    if (view === 'browser') setWidth(DEFAULT_WIDTH)
-    else if (view === 'workspace') setWidth(DEFAULT_WORKSPACE_WIDTH)
+    if (view !== 'details' && view !== 'side') setWidth(defaultWidthOf(view))
   }, [view, width])
   useLayoutEffect(() => { chatRoom.hold(instant) }, [instant])
   // A view switch that changes the width holds the guest back and pins both views to
@@ -1035,7 +1018,6 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
       panel?.style.setProperty('--bt-panel-w', `${next}px`)
       setDragging(false)
       if (next === from.width) return
-      if (ownWidthView) { setAppWidths(prev => ({ ...prev, [view]: next })); saveAppWidth(view, next); return }
       setWidth(next)
       try { localStorage.setItem(WIDTH_KEY, String(next)) } catch { /* storage unavailable */ }
     }

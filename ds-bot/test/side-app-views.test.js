@@ -60,7 +60,7 @@ const descriptor = { v: 1, app: 'canvas', workspaceTag: 't1', displayPath: 'site
 const result = text => [{ type: 'text', text }]
 
 test('the mode switch labels Canvas Render and Reader Read, and shows how many changes wait', () => {
-  const { ModeSwitch, MODE_LABELS } = views.exports
+  const { ModeSwitch, MODE_LABELS, CopyPathButton } = views.exports
   assert.equal(MODE_LABELS.canvas.preview, 'Render')
   assert.equal(MODE_LABELS.reader.preview, 'Read')
   const picked = []
@@ -71,6 +71,10 @@ test('the mode switch labels Canvas Render and Reader Read, and shows how many c
   buttons[0].props.onClick()
   buttons[2].props.onClick()
   assert.deepEqual(picked, ['preview', 'diff'])
+  const copyBtn = views.render(() => CopyPathButton({ path: 'docs/a.md' }))
+  assert.equal(copyBtn.type, 'button')
+  assert.equal(copyBtn.props['aria-label'], 'Copy path')
+  assert.ok(copyBtn.props.className.includes('bt-sapp-end'))
 })
 
 test('a missing file and a failed read say different things, and only a failure offers a retry by itself', () => {

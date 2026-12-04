@@ -1,16 +1,41 @@
 // The pieces the Canvas and Reader Apps share: the mode switch, the status line, the
 // read-only source and the unified diff, and the empty and failure states. They only
 // draw what a tab's file session holds.
-import { createElement as h, useMemo, useState } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { Segmented } from './motion.js'
 import { DIFF_LINES_MAX, changeRuns, diffLines, foldRows } from './line-diff.js'
 import { SOURCE_SHOW_MAX } from './side-apps.js'
+import { CheckIcon, CopyIcon } from './icons.js'
+import { writeClipboard } from './dsh-primitives.js'
 import { relativeShort } from './text.js'
 import { t } from './i18n.js'
 
 export const MODE_LABELS = {
   canvas: { preview: 'Render', source: 'Source', diff: 'Changes' },
   reader: { preview: 'Read', source: 'Source', diff: 'Changes' },
+}
+
+export function CopyPathButton({ path }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef(null)
+  useEffect(() => () => { clearTimeout(timer.current) }, [])
+  const onCopy = () => {
+    void Promise.resolve(writeClipboard(path)).then((ok) => {
+      if (ok === false) return
+      setCopied(true)
+      clearTimeout(timer.current)
+      timer.current = setTimeout(() => setCopied(false), 1400)
+    })
+  }
+  const label = copied ? t('Copied') : t('Copy path')
+  return h('button', {
+    type: 'button',
+    className: 'bt-icon-btn bt-sapp-end',
+    'aria-label': label,
+    title: label,
+    'data-copied': copied || undefined,
+    onClick: onCopy,
+  }, h(copied ? CheckIcon : CopyIcon))
 }
 
 export function ModeSwitch({ app, mode, onMode, changes = 0 }) {
