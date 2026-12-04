@@ -4390,7 +4390,7 @@ export function DefaultPermissionPresetItem({ readOnly = false }) {
   const catalog = {
     options: keys.map(value => ({ value, name: presetMap[value]?.name || value })),
   }
-  const options = keys.map(value => ({ value, label: presetName(value, catalog) }))
+  const options = keys.map(value => ({ value, label: presetName(value, catalog), danger: presetDanger(value) }))
   const disabled = Boolean(busyKey) || readOnly || !settingsData?.writable
 
   const commit = (next) => {

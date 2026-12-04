@@ -2796,6 +2796,7 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
     permTree = permHarness.render({ readOnly: false })
     const opt = findAll(permTree, n => n.props?.role === 'option' && textOf(n) === label)[0]
     assert.ok(opt, `permission option ${label} exists`)
+    if (label === 'Full access') assert.equal(opt.props['data-danger'], '', 'Full access option is marked danger')
     opt.props.onClick()
     permTree = permHarness.render({ readOnly: false })
   }
@@ -2808,11 +2809,16 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   await new Promise(resolve => setTimeout(resolve, 20))
   permTree = permHarness.render({ readOnly: false })
   assert.equal(permState.defaultPreset, 'danger-full-access')
+  const dangerTrigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default permissions')[0]
+  assert.equal(dangerTrigger?.props?.['data-danger'], '', 'Default permissions trigger is marked danger when Full access is selected')
 
   assert.equal(findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset').length, 0, 'Default permissions omits Reset button')
   pickPerm('Workspace')
   await new Promise(resolve => setTimeout(resolve, 20))
+  permTree = permHarness.render({ readOnly: false })
   assert.equal(permState.defaultPreset, 'workspace-write')
+  const safeTrigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default permissions')[0]
+  assert.equal(safeTrigger?.props?.['data-danger'], undefined, 'Default permissions trigger clears danger when Workspace is selected')
 
   // 3) WebSearchDetailForm renders empty schema-declared model & apiVersion fields, and CredentialRefRow toggles secret visibility.
   const webHarness = createHarness(mod.WebSearchSettingsPage, { readOnly: false })
