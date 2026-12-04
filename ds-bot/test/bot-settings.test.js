@@ -218,6 +218,38 @@ test('working folder uses a fixed-height staged multi-select picker without layo
   assert.equal(closed.some(node => node.props?.workDir === '/work' && node.props?.multiple === false), true)
 })
 
+const named = (tree, name) => tree.find(node => typeof node.type === 'function' && node.type.name === name)
+
+test('the settings form shows a Connectors card with one switch per ready connector', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => { calls.push([id, patch]); return 'sent' } }
+  const connectors = { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready', offFor: ['other'] }, { id: 'slack', name: 'Slack', state: 'error' }] }
+  const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors }
+  const card = named(walk(BotSettingsForm({ bot, roster, actions, run: value => value })), 'BotConnectors')
+  assert.ok(card, 'BotSettingsForm mounts BotConnectors')
+  const rendered = walk(card.type(card.props))
+  assert.equal(rendered[0].props.title, 'Connectors')
+  const rows = rendered.filter(node => node.props?.label !== undefined && typeof node.props.onChange === 'function' && node.props.hint === undefined && node.type.name === 'SwitchRow')
+  assert.deepEqual(rows.map(row => [row.props.label, row.props.on, row.props.disabled]), [['GitHub', true, false]])
+  rows[0].props.onChange(false)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['gh', { offFor: ['other', 'b'] }]])
+  const empty = named(walk(BotSettingsForm({ bot, roster: { ...roster, connectors: { connectors: [connectors.connectors[1]] } }, actions, run: fn => fn })), 'BotConnectors')
+  assert.equal(empty.type(empty.props), null)
+})
+
+test('a read-only roster disables the connector switches', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => calls.push([id, patch]), updateBot: () => {} }
+  const roster = { readOnly: true, mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors: { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready' }] } }
+  const tree = walk(BotSettingsForm({ bot, roster, actions, run: fn => fn }))
+  assert.equal(named(tree, 'PermissionPicker'), undefined, 'the form leaves permissions to the drawer')
+  const card = named(tree, 'BotConnectors')
+  const row = walk(card.type(card.props)).find(node => node.props?.label === 'GitHub')
+  assert.equal(row.props.disabled, true)
+  row.props.onChange(false)
+  assert.equal(calls.length, 0)
+})
+
 // One InlineText with working state, so a test can type into it, press keys and blur it.
 function field(props) {
   const cells = []

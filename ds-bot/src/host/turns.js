@@ -1394,14 +1394,93 @@ export function install(rt) {
     const code = info?.code
     return typeof code === 'string' && NON_RUNAWAY_TOOL_ERROR_CODES.has(code)
   }
+  const rawContentText = (content) => (Array.isArray(content) ? content : [])
+    .map(part => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+    .join('\n')
+  // Decide whether an outer `run_code` CODE_RUN_FAILED result is an uncaught echo of a
+  // non-runaway child tool refusal rather than an independent script failure (e.g. the
+  // script caught the refusal and then threw ReferenceError or hit a timeout).
+  const ptcCodeRunEchoesChildRefusal = (content, childEntry) => {
+    const childMessage = typeof childEntry === 'string' ? childEntry : (childEntry?.message ?? '')
+    const childTool = typeof childEntry === 'string' ? '' : (childEntry?.tool ?? '')
+    const raw = rawContentText(content).trim().replace(/^error:\s*/i, '')
+    // `@deepseek-ai/dsh-tool-executor-ptc` formats program failures as:
+    // `code run failed (<kind>): <failureText>[\nCaptured output:...][\nFile sandbox:...]`
+    const match = /^code run failed \(([^)]+)\):\s*([\s\S]*)$/i.exec(raw)
+    if (!match) return false
+    const kind = match[1].toLowerCase()
+    if (kind !== 'exception' && kind !== 'error') return false
+    // Strip captured logs, sandbox footers, and code-mode middle truncation markers
+    // (`\n[code-mode: <N> characters omitted...]`) so a caught refusal printed to stdout
+    // cannot disguise an independent error, while genuine `maxResultChars` head prefixes
+    // remain recognizable.
+    let failure = match[2]
+    const codeModeCapIdx = failure.indexOf('\n[code-mode: ')
+    const cappedByCodeMode = codeModeCapIdx !== -1 && /characters omitted/.test(failure.slice(codeModeCapIdx))
+    if (cappedByCodeMode) failure = failure.slice(0, codeModeCapIdx)
+    const logsIdx = failure.indexOf('\nCaptured output:\n')
+    if (logsIdx !== -1) failure = failure.slice(0, logsIdx)
+    const sandboxIdx = failure.indexOf('\nFile sandbox:')
+    if (sandboxIdx !== -1) failure = failure.slice(0, sandboxIdx)
+    failure = failure.trim()
+    if (failure === '') return false
+    // Extract the error headline: terminal line for Python tracebacks, or everything
+    // before the first JS stack frame (`\n    at ...`).
+    let headline
+    if (/^Traceback \(most recent call last\):/i.test(failure)) {
+      const lines = failure.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+      headline = lines.at(-1) ?? ''
+    } else {
+      const stackIdx = failure.search(/\r?\n\s+at\s+/)
+      headline = (stackIdx === -1 ? failure : failure.slice(0, stackIdx)).replace(/\s+/g, ' ').trim()
+    }
+    if (headline === '') return false
+    const probe = childMessage.slice(0, 80)
+    const matchesToolCallBody = (body) => {
+      if (body === '') return false
+      if (probe === '' || body.startsWith(probe) || body.includes(probe)) return true
+      if (!cappedByCodeMode) return false
+      if (childMessage.startsWith(body)) return true
+      const colonIdx = body.indexOf(':')
+      if (colonIdx !== -1) {
+        const prefix = body.slice(0, colonIdx).trim()
+        const afterColon = body.slice(colonIdx + 1).trim()
+        if (afterColon !== '') return childMessage.startsWith(afterColon)
+        return childTool !== '' && (prefix === childTool || prefix.endsWith(`"${childTool}" failed`) || prefix.endsWith(childTool))
+      }
+      // Cut off before the colon inside a very long tool name.
+      if (childTool !== '') {
+        if (`${childTool}: ${childMessage}`.startsWith(body)) return true
+        if (`tool "${childTool}" failed: ${childMessage}`.startsWith(body)) return true
+      }
+      return false
+    }
+    const toolCallErr = /^ToolCallError:\s*([\s\S]*)$/.exec(headline)
+    if (toolCallErr) {
+      return matchesToolCallBody(toolCallErr[1].trim())
+    }
+    // Without a `ToolCallError:` wrapper, only accept a bare echo whose headline starts
+    // with the child refusal message itself (rejecting ReferenceError/TypeError/etc.).
+    if (probe !== '' && headline.startsWith(probe)) return true
+    if (cappedByCodeMode && probe !== '' && childMessage.startsWith(headline)) return true
+    return false
+  }
   // One concise line describing why a tool call errored: the durable error info's
   // message is not persisted, so the content text is the only source. It goes into the
   // pause's failure message (logs, diagnostics uploads) and the Continue prompt, so it
   // gets the same credential/path cleaning as turn failure messages.
   const toolErrorReasonOf = (content) => {
-    const text = (Array.isArray(content) ? content : []).map(part => part?.type === 'text' ? part.text : '').join(' ')
-    const squashed = text.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
-    return squashed === '' ? undefined : cleanText(squashed, { redact: rt.redactSecrets, maxLength: 100 })
+    const raw = rawContentText(content)
+    if (raw.trim() === '') return undefined
+    // Redact secrets BOTH before AND after whitespace collapse: the raw pass catches
+    // secrets with consecutive spaces/line breaks, and the post-collapse pass catches
+    // space-containing secrets split across adjacent text blocks joined by `\n`.
+    const cleaned = cleanText(raw, { redact: rt.redactSecrets, maxLength: Infinity })
+    const squashed = cleaned.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+    if (squashed === '') return undefined
+    const reRedacted = cleanText(squashed, { redact: rt.redactSecrets, maxLength: Infinity }).trim()
+    if (reRedacted === '') return undefined
+    return reRedacted.length > 100 ? `${reRedacted.slice(0, 100)}…` : reRedacted
   }
   const noteGuardError = (guard, tool, reason) => {
     guard.errorNotes.push({ tool, ...(reason === undefined ? {} : { reason }) })
@@ -1683,9 +1762,15 @@ export function install(rt) {
           const parentCallId = event.data?.parentCallId
           if (isError && typeof parentCallId === 'string') {
             let children = guard.ptcChildren.get(parentCallId)
-            if (children === undefined) guard.ptcChildren.set(parentCallId, children = { realError: false, lastFailingNonRunaway: false })
+            if (children === undefined) {
+              guard.ptcChildren.set(parentCallId, children = { realError: false, lastFailingNonRunaway: false, nonRunawayMessages: [] })
+            }
             if (!nonRunaway) children.realError = true
             children.lastFailingNonRunaway = nonRunaway
+            if (nonRunaway) {
+              const childMsg = rawContentText(event.data?.content).trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+              children.nonRunawayMessages.push({ message: childMsg, tool: meta.name ?? '' })
+            }
           }
           if (!nonRunaway) {
             guard.stepTotal += 1
@@ -1738,6 +1823,7 @@ export function install(rt) {
             const neutralProgramFailure = isError && !nonRunaway
               && event.data?.error?.code === 'CODE_RUN_FAILED'
               && children !== undefined && children.realError === false && children.lastFailingNonRunaway === true
+              && children.nonRunawayMessages.some(msg => ptcCodeRunEchoesChildRefusal(message?.content, msg))
             if (isError && !nonRunaway && !neutralProgramFailure) {
               guard.stepTotal += 1
               guard.stepErrors += 1
@@ -2321,6 +2407,7 @@ export function install(rt) {
           const guard = runawayGuards.get(id)
           if (guard !== undefined) {
             guard.pendingArgs.clear()
+            guard.ptcChildren.clear()
             if (reason?.kind === 'aborted') {
               guard.stepTotal = 0
               guard.stepErrors = 0

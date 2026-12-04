@@ -1334,3 +1334,45 @@ test('forget ends CDP clients before closing tabs when detach rejects in-flight 
   assert.equal(manager.sync('a').length, 0, 'forget must leave no views alive')
   assert.equal(views.length, entries.length, 'queued createTarget commands must not resurrect views during forget')
 })
+
+test('forget closes old WebSockets immediately while hold is still awaiting native child detach', async t => {
+  const { manager, views } = fixture()
+  t.after(() => manager.dispose())
+  const entry = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  const dbg = views[0].webContents.debugger
+  emitNativeChild(dbg, 'native-child')
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  let nativeStarted = false
+  let releaseNative
+  const nativeGate = new Promise(resolve => { releaseNative = resolve })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Target.detachFromTarget' && params.sessionId === 'native-child') {
+      nativeStarted = true
+      await nativeGate
+      return {}
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+
+  let closed = false
+  const closedPromise = new Promise(resolve => socket.once('close', () => { closed = true; resolve() }))
+
+  const holdPromise = manager.hold('a', true)
+  await waitUntil(() => nativeStarted, 'native child detach did not start')
+  assert.equal(closed, false, 'hold keeps waiting for native detach before closing the socket')
+
+  // Concurrent forget() must find and close the draining socket immediately without waiting
+  // for the slow native child detach to finish.
+  await manager.forget('a')
+  await Promise.race([
+    closedPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('old WebSocket stayed open after forget while hold awaited native detach')), 500)),
+  ])
+  assert.equal(closed, true, 'old WebSocket must close promptly on forget even while native detach is pending')
+
+  releaseNative()
+  await holdPromise
+})

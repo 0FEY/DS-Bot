@@ -467,7 +467,23 @@ export function install(rt) {
         ...(workRef ? { workRef } : {}),
       },
     })
-    const fgWork = writableCoordDb() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
+    const dispatchLease = rt.teamWriteLease?.()
+    const hasLiveWriteLease = () => {
+      if (rt.readOnly?.() !== undefined) return false
+      if (typeof rt.teamWriteLease !== 'function') return true
+      if (dispatchLease === undefined) return false
+      if (typeof rt.assertTeamWriteLease === 'function') {
+        try {
+          rt.assertTeamWriteLease(dispatchLease)
+        } catch {
+          return false
+        }
+      } else if (rt.teamWriteLease() === undefined) {
+        return false
+      }
+      return true
+    }
+    const fgWork = writableCoordDb() && hasLiveWriteLease() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
     const notePayload = {
       role,
       text,
@@ -481,7 +497,7 @@ export function install(rt) {
       exchangeId,
     }
     if (typeof rt.dispatchNote === 'function') {
-      await rt.dispatchNote(targetAddr, message, {
+      const dispatchResult = await rt.dispatchNote(targetAddr, message, {
         ...(fgWork ? { workId: fgWork.workId } : {}),
         ...(resolvedSession ? { sessionId: resolvedSession } : {}),
         senderAddress: senderAddress ?? (senderId ? foregroundAddress(senderId) : 'system:user'),
@@ -491,6 +507,36 @@ export function install(rt) {
         bodyPreview: oneLine(text, 400),
         payload: notePayload,
       })
+      const deliveredNow = dispatchResult === undefined
+        ? true
+        : (dispatchResult === true || dispatchResult?.delivered === true)
+      const queuedInDb = dispatchResult?.queuedInDb === true
+      const leaseStillValid = hasLiveWriteLease()
+      if (!deliveredNow && !queuedInDb) {
+        const readOnlyReason = rt.readOnly?.()
+        const error = new Error(
+          readOnlyReason !== undefined
+            ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+            : !leaseStillValid
+              ? 'Not sent: silent note could not be delivered because this host lost the team write lease.'
+              : 'Not sent: silent note could not be delivered to the target Bot.',
+        )
+        error.code = readOnlyReason !== undefined ? 'bot/read-only' : (!leaseStillValid ? 'ELOCKLOST' : 'bot/note-not-delivered')
+        error.delivered = false
+        error.queued = false
+        throw error
+      }
+      if (!leaseStillValid) {
+        const error = new Error(
+          deliveredNow
+            ? 'Silent note was delivered, but this host lost the team write lease before finalizing history; do not retry blindly.'
+            : 'Silent note was queued in the coordination store, but this host lost the team write lease before delivery could be confirmed; do not retry blindly.',
+        )
+        error.code = 'ELOCKLOST'
+        error.delivered = deliveredNow
+        error.queued = queuedInDb
+        throw error
+      }
       void Promise.resolve(rt.recordPairExchange?.({
         id: exchangeId,
         from: senderId,
@@ -501,8 +547,20 @@ export function install(rt) {
         workRef,
         length,
         files,
+        delivered: deliveredNow || queuedInDb,
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       return exchangeId
+    }
+    if (!hasLiveWriteLease()) {
+      const readOnlyReason = rt.readOnly?.()
+      const error = new Error(
+        readOnlyReason !== undefined
+          ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+          : 'Not sent: silent note could not be delivered because this host lost the team write lease.',
+      )
+      error.code = readOnlyReason !== undefined ? 'bot/read-only' : 'ELOCKLOST'
+      error.delivered = false
+      throw error
     }
     if (fgWork !== undefined) {
       rt.coordDb.receiveMessage({
@@ -2408,15 +2466,21 @@ export function install(rt) {
               held.disposers.push(dispose)
             }
             ;(held.added ??= new Set()).add(def.name)
+            held.foreign?.delete(def.name)
             held.unlisted.add(def.name)
           } catch (error) {
-            if (/already registered/i.test(String(error?.message ?? error))) continue
+            if (/already registered/i.test(String(error?.message ?? error))) {
+              // Another scope holds the name: retrying cannot free it, so it must not keep the
+              // retry timer alive. The next prompt assembly tries again once that scope lets go.
+              ;(held.foreign ??= new Set()).add(def.name)
+              continue
+            }
             if (held.missed?.has(def.name) === true) continue
             ;(held.missed ??= new Set()).add(def.name)
             rt.warn('ds-bot: team tool %s not added to %s: %s', def.name, id, error)
           }
         }
-        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name))) {
+        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name) && !held.foreign?.has(def.name))) {
           retryBotTools(agent, held)
         } else {
           clearTimeout(held.retryTimer)

@@ -7,8 +7,8 @@
 import { chunkMarkdown, toPlain } from '../format.js'
 import { toQqMarkdown } from '../qq-markdown.js'
 import {
-  createChatQueue, detectImageMediaType, discardBody, fileExtension,
-  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes,
+  createChatQueue, detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline,
+  fileExtension, FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -99,22 +99,32 @@ const textOf = d => {
     .join('\n')
 }
 
-const getToken = async (fields, env) => {
-  const response = await env.fetch(`${tokenBase(env)}/app/getAppAccessToken`, {
+const getToken = async (fields, env, signal) => fetchWithDeadline(
+  env.fetch,
+  `${tokenBase(env)}/app/getAppAccessToken`,
+  {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ appId: String(fields.appId ?? '').trim(), clientSecret: String(fields.appSecret ?? '').trim() }),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (body.access_token === undefined) {
-    const error = new Error(body.error_reason ?? body.error ?? 'QQ refused these credentials')
-    // A refusal is not fixed by trying again; a server or network failure is.
-    error.permanent = response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)
-    throw error
-  }
-  const ttl = Number(body.expires_in ?? 7200)
-  return { token: body.access_token, expiresAt: Date.now() + (Number.isFinite(ttl) ? ttl : 7200) * 1000 }
-}
+    ...(signal !== undefined ? { signal } : {}),
+  },
+  async (response, deadlineSignal) => {
+    const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    if (response.ok && !parsed.ok) {
+      throw new Error(`QQ returned an invalid JSON token response (HTTP ${response.status})`)
+    }
+    const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+    if (body.access_token === undefined) {
+      const error = new Error(body.error_reason ?? body.error ?? 'QQ refused these credentials')
+      // A refusal is not fixed by trying again; a server or network failure is.
+      error.permanent = response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)
+      throw error
+    }
+    const ttl = Number(body.expires_in ?? 7200)
+    return { token: body.access_token, expiresAt: Date.now() + (Number.isFinite(ttl) ? ttl : 7200) * 1000 }
+  },
+  fetchTimeoutOf(env),
+)
 
 export default {
   id: 'qq',
@@ -213,14 +223,17 @@ export default {
       if (tokenFlight) return tokenFlight
       const flight = (async () => {
         try {
-          if (stopped) throw new Error('QQ connection stopped before delivery')
-          const next = await getToken(fields, env)
-          if (stopped) throw new Error('QQ connection stopped before delivery')
+          if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
+          const next = await getToken(fields, env, stopping.signal)
+          if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
           token = next.token
           expiresAt = next.expiresAt
           refreshAttempt = 0
           refresh()
           return token
+        } catch (error) {
+          if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
+          throw error
         } finally {
           tokenFlight = undefined
         }
@@ -410,7 +423,7 @@ export default {
           current = await ensureToken(failedToken === undefined ? {} : { force: true, failedToken })
           if (stopped) return
           failedToken = undefined
-          const gateway = await api(env, current, '/gateway', { method: 'GET' })
+          const gateway = await api(env, current, '/gateway', { method: 'GET', signal: stopping.signal })
           if (stopped) return
           if (!gateway?.url) {
             // A 200 that names no gateway is the platform refusing this app, the
@@ -445,14 +458,15 @@ export default {
     // (same body, same msg_seq) is retried once.
     const authedApi = async (path, opts) => {
       const current = await ensureToken()
-      if (stopped) throw new Error('QQ connection stopped before delivery')
+      if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
+      const withSignal = { ...opts, signal: opts?.signal ?? stopping.signal }
       try {
-        return await api(env, current, path, opts)
+        return await api(env, current, path, withSignal)
       } catch (error) {
-        if (error?.status !== 401 || stopped) throw error
+        if (error?.status !== 401 || stopped || stopping.signal.aborted) throw error
         const fresh = await ensureToken({ force: true, failedToken: current })
-        if (stopped) throw new Error('QQ connection stopped before delivery')
-        return api(env, fresh, path, opts)
+        if (stopped || stopping.signal.aborted) throw new Error('QQ connection stopped before delivery')
+        return api(env, fresh, path, withSignal)
       }
     }
 
@@ -545,37 +559,53 @@ const parseRetryAfter = (headers) => {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
 }
 
-async function api(env, token, path, { method = 'GET', body } = {}) {
-  const response = await env.fetch(`${apiBase(env)}${path}`, {
-    method,
-    headers: { authorization: `QQBot ${token}`, 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
-  const json = await response.json().catch(() => ({}))
-  const bizCode = [json.err_code, json.code].find(code => code !== undefined && Number(code) !== 0)
-  // Awaiting audit is accepted, not a refusal; retrying could duplicate delivery.
-  if ([304023, 304024].includes(Number(bizCode))) return json
-  if (!response.ok || bizCode !== undefined) {
-    const reason = json.message ?? json.error ?? `QQ answered ${response.status}`
-    const traceId = json.trace_id ?? response.headers.get('X-Tps-trace-ID')
-    const error = new Error(`${reason}${traceId ? ` (trace_id: ${traceId})` : ''}`)
-    error.status = response.status
-    error.bizCode = bizCode
-    // Auth and rate-limit answers are transient regardless of localized reason
-    // text: the caller refreshes a 401 once or backs off a 429. A refusal
-    // outside the reply window or over quota is permanent; other 4xx are too.
-    if (response.status === 401 || response.status === 429) {
-      error.permanent = false
-    } else {
-      error.permanent = response.ok && bizCode !== undefined
-        || response.status >= 400 && response.status < 500
-        || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
-    }
-    if (response.status === 429) {
-      const retryAfter = parseRetryAfter(response.headers)
-      if (retryAfter !== undefined) error.retryAfter = retryAfter
-    }
-    throw error
-  }
-  return json
+async function api(env, token, path, { method = 'GET', body, signal } = {}) {
+  return await fetchWithDeadline(
+    env.fetch,
+    `${apiBase(env)}${path}`,
+    {
+      method,
+      headers: { authorization: `QQBot ${token}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal !== undefined ? { signal } : {}),
+    },
+    async (response, deadlineSignal) => {
+      if (response.status === 204) {
+        await discardBody(response)
+        return {}
+      }
+      const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+      const json = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+      const bizCode = [json.err_code, json.code].find(code => code !== undefined && Number(code) !== 0)
+      // Awaiting audit is accepted, not a refusal; retrying could duplicate delivery.
+      if ([304023, 304024].includes(Number(bizCode))) return json
+      if (!response.ok || bizCode !== undefined) {
+        const reason = json.message ?? json.error ?? `QQ answered ${response.status}`
+        const traceId = json.trace_id ?? response.headers.get('X-Tps-trace-ID')
+        const error = new Error(`${reason}${traceId ? ` (trace_id: ${traceId})` : ''}`)
+        error.status = response.status
+        error.bizCode = bizCode
+        // Auth and rate-limit answers are transient regardless of localized reason
+        // text: the caller refreshes a 401 once or backs off a 429. A refusal
+        // outside the reply window or over quota is permanent; other 4xx are too.
+        if (response.status === 401 || response.status === 429) {
+          error.permanent = false
+        } else {
+          error.permanent = response.ok && bizCode !== undefined
+            || response.status >= 400 && response.status < 500
+            || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
+        }
+        if (response.status === 429) {
+          const retryAfter = parseRetryAfter(response.headers)
+          if (retryAfter !== undefined) error.retryAfter = retryAfter
+        }
+        throw error
+      }
+      if (!parsed.ok) {
+        throw new Error(`QQ returned an invalid JSON response (HTTP ${response.status})`)
+      }
+      return json
+    },
+    fetchTimeoutOf(env),
+  )
 }

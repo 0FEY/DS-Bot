@@ -517,3 +517,64 @@ test('a fresher webhook committed during an in-flight dead-session verdict survi
   assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, webhooksBefore + 1, 'the renewed webhook survives the dead verdict on the entry it replaced')
   assert.equal(fake.calls.filter(call => call.path === '/v1.0/robot/oToMessages/batchSend').length, robotsBefore, 'no robot fallback for the renewed webhook')
 })
+
+test('DingTalk OpenAPI HTTP 200 truncated or empty JSON rejects instead of returning empty messageId success', async (t) => {
+  let mode = 'truncated'
+  const wss = await fakeWsServer({ onSocket() {} })
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/gettoken')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ errcode: 0, access_token: 'dt-tok', expires_in: 7200 }))
+      return
+    }
+    if (req.url === '/v1.0/gateway/connections/open') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ endpoint: wss.url, ticket: 'tk1' }))
+      return
+    }
+    if (mode === 'truncated') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"processQueryKey":"q-trunc')
+      return
+    }
+    if (mode === 'empty200') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('')
+      return
+    }
+    res.writeHead(204)
+    res.end()
+  })
+  t.after(() => { wss.close(); server.closeAllConnections?.(); server.close() })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+  const handle = dingtalk.connect(FIELDS, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api, gateway: api, oapi: api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  await until(() => wss.sockets[0])
+
+  // Direct batchSend HTTP 200 with truncated JSON must reject (not resolve with empty messageId).
+  await assert.rejects(
+    () => handle.send({ key: 'u9', kind: 'direct' }, { text: 'hello' }),
+    error => /invalid JSON/i.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  // Group send HTTP 200 with truncated JSON must also reject.
+  await assert.rejects(
+    () => handle.send({ key: 'g9', kind: 'group' }, { text: 'hello group' }),
+    error => /invalid JSON/i.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  // HTTP 200 with empty body must reject too.
+  mode = 'empty200'
+  await assert.rejects(
+    () => handle.send({ key: 'u9', kind: 'direct' }, { text: 'empty' }),
+    error => /invalid JSON/i.test(error.message) && error.permanent !== true,
+  )
+  // Valid HTTP 204 No Content still succeeds cleanly.
+  mode = 'noContent204'
+  assert.deepEqual(await handle.send({ key: 'u9', kind: 'direct' }, { text: 'ok 204' }), { messageId: '' })
+})

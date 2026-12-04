@@ -19,6 +19,7 @@ import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
+import { BotConnectors } from './bot-connectors.js'
 import { InlineText, SettingCard as Card, SettingRow, Switch, SwitchRow } from './ui/controls.js'
 
 export { Card, InlineText, Switch, SwitchRow }
@@ -220,6 +221,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
           value: bot.agentPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
+    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(Card, { title: t('Working folder') },
       h(WorkingFolders, {
         workDir: bot.workDir,

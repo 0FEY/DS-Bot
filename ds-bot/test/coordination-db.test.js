@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { spawn } from 'node:child_process'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, test } from 'node:test'
@@ -1043,6 +1044,312 @@ test('install binds writes to the store write lease across lock takeover, reclai
   assert.equal(reopened.listInbox(fg.workId).length, 1)
   assert.equal(reopened.listInbox(fg.workId)[0].dshIdempotencyKey, null)
   assert.equal(reopened.getWork(fg.workId).meta?.directTurn, undefined)
+})
+
+test('corrupt recovery enforces exclusive recover.lock, writeFence, recovery-lock ownership, (dev, ino), and fails closed on ino === 0n', () => {
+  // Helper: seed a valid SQLite file directly (simulating an external/bypassing writer) without touching recover.lock.
+  const writeExternalHealthyDb = (targetPath, marker) => {
+    const raw = new DatabaseSync(targetPath)
+    raw.exec(`CREATE TABLE marker (val TEXT); INSERT INTO marker VALUES ('${marker}');`)
+    raw.close()
+  }
+  const readExternalMarker = (targetPath) => {
+    const raw = new DatabaseSync(targetPath, { readOnly: true })
+    try {
+      return raw.prepare('SELECT val FROM marker').get()?.val
+    } finally {
+      raw.close()
+    }
+  }
+
+  // 1. Mutual exclusion: while Host A is inside corrupt recovery, a concurrent writable openCoordinationDb
+  //    is blocked by `${dbPath}.recover.lock` and cannot recreate or race with `coordination.sqlite`.
+  {
+    const dir = tempDir('dsb-coord-corrupt-mutex-')
+    const dbPath = join(dir, 'coordination.sqlite')
+    writeFileSync(dbPath, 'corrupt header during mutual exclusion test!!!')
+    let fenceCalls = 0
+    let concurrentBlocked = false
+    const recovered = openCoordinationDb({
+      path: dbPath,
+      writeFence: () => {
+        fenceCalls += 1
+        if (fenceCalls === 6) {
+          assert.equal(existsSync(`${dbPath}.recover.lock`), true, 'recover.lock must be held during corrupt cleanup')
+          assert.throws(
+            () => openCoordinationDb({ path: dbPath }),
+            err => err instanceof CoordinationError && err.code === 'coordination/recovery_in_progress',
+          )
+          concurrentBlocked = true
+        }
+      },
+    })
+    recovered.close()
+    assert.equal(concurrentBlocked, true)
+    assert.equal(existsSync(`${dbPath}.recover.lock`), false, 'recover.lock must be released after openCoordinationDb completes')
+  }
+
+  // 2. Live foreign recover.lock blocks writable open; stale dead-PID recover.lock is reclaimed cleanly.
+  {
+    const dir = tempDir('dsb-coord-recover-lock-foreign-')
+    const dbPath = join(dir, 'coordination.sqlite')
+    const lockPath = `${dbPath}.recover.lock`
+    writeFileSync(dbPath, 'corrupt header behind foreign lock!!!')
+    writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-holder', since: Date.now() }))
+    assert.throws(
+      () => openCoordinationDb({ path: dbPath }),
+      err => err instanceof CoordinationError && err.code === 'coordination/recovery_in_progress',
+    )
+    assert.equal(readFileSync(dbPath, 'utf8'), 'corrupt header behind foreign lock!!!', 'foreign recover.lock must prevent modifying dbPath')
+
+    // Replace with a dead-PID stale lock -> openCoordinationDb reclaims it and recovers cleanly.
+    writeFileSync(lockPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-holder', since: Date.now() - 120_000 }))
+    const db = openCoordinationDb({ path: dbPath })
+    db.close()
+    assert.equal(existsSync(lockPath), false, 'reclaimed recover.lock must be removed on close of openAndInit')
+  }
+
+  // 3. Defense-in-depth: write-lease lost immediately before unlinkSync preserves an externally recreated DB.
+  {
+    const dirLease = tempDir('dsb-coord-corrupt-lease-mid-')
+    const leaseDbPath = join(dirLease, 'coordination.sqlite')
+    writeFileSync(leaseDbPath, 'corrupt header before takeover!!!')
+    const fenceError = Object.assign(new Error('write lease lost before unlink'), { code: 'ELOCKLOST' })
+    let leaseFenceCalls = 0
+    let recreatedByTakeover = false
+    assert.throws(
+      () => openCoordinationDb({
+        path: leaseDbPath,
+        writeFence: () => {
+          leaseFenceCalls += 1
+          // Calls 1..5 cover open entry, openAndInit, PRAGMAs, pre-close snapshot, and post-close backup start.
+          // Call 6 runs right before unlinking the original corrupt file.
+          if (leaseFenceCalls === 6) {
+            rmSync(leaseDbPath)
+            writeExternalHealthyDb(leaseDbPath, 'healthy-takeover')
+            recreatedByTakeover = true
+            throw fenceError
+          }
+        },
+      }),
+      err => err === fenceError,
+    )
+    assert.equal(recreatedByTakeover, true)
+    assert.equal(readExternalMarker(leaseDbPath), 'healthy-takeover', 'healthy DB recreated by takeover must survive lost-lease unlink guard')
+    assert.equal(existsSync(`${leaseDbPath}.recover.lock`), false)
+  }
+
+  // 4. Defense-in-depth: file identity (dev, ino) changed mid-backup even when writeFence does not throw.
+  {
+    const dirInode = tempDir('dsb-coord-corrupt-inode-mid-')
+    const inodeDbPath = join(dirInode, 'coordination.sqlite')
+    writeFileSync(inodeDbPath, 'corrupt header before inode replacement!!!')
+    let inodeFenceCalls = 0
+    let replacedInode = false
+    assert.throws(
+      () => openCoordinationDb({
+        path: inodeDbPath,
+        writeFence: () => {
+          inodeFenceCalls += 1
+          if (inodeFenceCalls === 6) {
+            // Create the replacement DB BEFORE removing the old file so filesystems
+            // like Linux ext4 cannot immediately recycle the freed inode number.
+            const replacementPath = `${inodeDbPath}.replacement`
+            writeExternalHealthyDb(replacementPath, 'healthy-new-inode')
+            renameSync(replacementPath, inodeDbPath)
+            replacedInode = true
+          }
+        },
+      }),
+      err => err?.code === 'coordination/corrupt_reset_failed' && err?.details?.reason === 'identity_changed',
+    )
+    assert.equal(replacedInode, true)
+    assert.equal(readExternalMarker(inodeDbPath), 'healthy-new-inode', 'healthy DB with new inode must not be unlinked')
+  }
+
+  // 5. Defense-in-depth: recovery lock replaced before unlink fails closed with recovery_lock_lost.
+  {
+    const dirLockLost = tempDir('dsb-coord-recover-lock-lost-')
+    const dbPath = join(dirLockLost, 'coordination.sqlite')
+    const lockPath = `${dbPath}.recover.lock`
+    writeFileSync(dbPath, 'corrupt header with lost recover lock!!!')
+    let calls = 0
+    assert.throws(
+      () => openCoordinationDb({
+        path: dbPath,
+        writeFence: () => {
+          calls += 1
+          if (calls === 6) {
+            writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-lock', since: Date.now() }))
+          }
+        },
+      }),
+      err => err?.code === 'coordination/corrupt_reset_failed' && err?.details?.reason === 'recovery_lock_lost',
+    )
+    assert.equal(readFileSync(dbPath, 'utf8'), 'corrupt header with lost recover lock!!!', 'losing recover.lock must abort before unlink')
+    rmSync(lockPath, { force: true })
+  }
+
+  // 6. Fail closed when filesystem reports ino === 0n (e.g. Windows/FAT/virtual FS where a same-size/same-mtime
+  //    replacement file is indistinguishable by lstat): refuse to unlink and leave file intact!
+  {
+    const dirZeroIno = tempDir('dsb-coord-corrupt-zero-ino-')
+    const dbPath = join(dirZeroIno, 'coordination.sqlite')
+    const originalPayload = 'corrupt-payload-exact-32-bytes!!'
+    writeFileSync(dbPath, originalPayload)
+    const zeroInoLstat = (filePath, options) => {
+      const real = lstatSync(filePath, options)
+      return {
+        dev: real.dev,
+        ino: 0n,
+        size: real.size,
+        mtimeNs: real.mtimeNs,
+        isFile: () => real.isFile(),
+        isSymbolicLink: () => real.isSymbolicLink(),
+      }
+    }
+    assert.throws(
+      () => openCoordinationDb({ path: dbPath, lstat: zeroInoLstat }),
+      err => err instanceof CoordinationError
+        && err.code === 'coordination/corrupt_reset_failed'
+        && err.details?.reason === 'unverifiable_identity',
+    )
+    assert.equal(readFileSync(dbPath, 'utf8'), originalPayload, 'file must not be unlinked when inode is 0n')
+    assert.equal(readdirSync(dirZeroIno).some(name => name.startsWith('coordination.sqlite.corrupt-')), true, 'backup must still be preserved')
+    assert.equal(existsSync(`${dbPath}.recover.lock`), false)
+  }
+})
+
+test('real 2-process concurrent corrupt recovery behind stale recover.lock preserves single recovery and healthy DB', async () => {
+  const dir = tempDir('dsb-coord-2proc-recover-')
+  const dbPath = join(dir, 'coordination.sqlite')
+  const lockPath = `${dbPath}.recover.lock`
+  const coordModule = new URL('../src/host/coordination-db.js', import.meta.url).href
+
+  writeFileSync(dbPath, 'not a valid sqlite file — corrupt payload for 2-proc race!!!')
+  writeFileSync(lockPath, JSON.stringify({
+    pid: 99999999,
+    host: hostname(),
+    token: 'dead-rec',
+    since: Date.now() - 120_000,
+  }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(lockPath, old, old)
+
+  const goAt = Date.now() + 150
+  const runWorker = workerId => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { openCoordinationDb } from ${JSON.stringify(coordModule)}
+      const goAt = ${goAt}
+      while (Date.now() < goAt) {}
+      let warnings = 0
+      try {
+        const db = openCoordinationDb({
+          path: ${JSON.stringify(dbPath)},
+          onWarn: () => { warnings += 1 },
+        })
+        db.createWork({ workId: ${JSON.stringify(`work-from-${workerId}`)}, botId: 'botA', kind: 'task' })
+        db.close()
+        process.stdout.write(JSON.stringify({ ok: true, workerId: ${JSON.stringify(workerId)}, warnings }))
+      } catch (error) {
+        process.stdout.write(JSON.stringify({ ok: false, workerId: ${JSON.stringify(workerId)}, code: error?.code ?? null, message: error?.message ?? String(error) }))
+      }
+    `], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.once('error', reject)
+    child.once('exit', (code) => {
+      if (code !== 0) reject(new Error(`worker ${workerId} exited ${code}: ${stderr}`))
+      else resolve(JSON.parse(stdout))
+    })
+  })
+
+  const results = await Promise.all([runWorker('A'), runWorker('B')])
+  const succeeded = results.filter(r => r.ok)
+  const failed = results.filter(r => !r.ok)
+  assert.ok(succeeded.length >= 1, `at least one process must succeed: ${JSON.stringify(results)}`)
+  for (const f of failed) {
+    assert.equal(f.code, 'coordination/recovery_in_progress', `contending loser must fail cleanly with recovery_in_progress, got ${JSON.stringify(f)}`)
+  }
+  const recoverWarnings = succeeded.reduce((sum, r) => sum + r.warnings, 0)
+  assert.equal(recoverWarnings, 1, `exactly one process may execute corrupt reset (warnings=${recoverWarnings}, results=${JSON.stringify(results)})`)
+
+  const files = readdirSync(dir)
+  const corruptBackups = files.filter(name => name.startsWith('coordination.sqlite.corrupt-'))
+  assert.equal(corruptBackups.length, 1, `expected exactly 1 corrupt backup file, got ${JSON.stringify(corruptBackups)}`)
+  assert.equal(existsSync(lockPath), false, 'recover.lock must be cleaned up')
+  assert.deepEqual(files.filter(name => name.includes('.reclaim')), [], 'no leftover reclaim guard files')
+
+  const verify = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.equal(verify.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    const works = verify.prepare('SELECT work_id FROM works').all().map(r => r.work_id).sort()
+    assert.deepEqual(works, succeeded.map(r => `work-from-${r.workerId}`).sort())
+  } finally {
+    verify.close()
+  }
+})
+
+test('transaction guards COMMIT and RELEASE SAVEPOINT cleanly when callback closes handle and returns normally', async (t) => {
+  // 1. Standalone handle closed inside outer transaction callback -> coordination/closed (not ERR_INVALID_STATE).
+  const dir1 = tempDir('dsb-coord-tx-close-outer-')
+  const db1 = openCoordinationDb({ home: dir1 })
+  assert.throws(
+    () => db1.transaction(() => {
+      db1.createWork({ workId: 'w-outer-closed', botId: 'botA', kind: 'task' })
+      db1.close()
+      return 'normal-return'
+    }),
+    err => err?.code === 'coordination/closed' && err?.code !== 'ERR_INVALID_STATE',
+  )
+  const check1 = openCoordinationDb({ home: dir1, readonly: true })
+  assert.equal(check1.getWork('w-outer-closed'), undefined)
+  check1.close()
+
+  // 2. Standalone handle closed inside nested savepoint callback -> coordination/closed (not ERR_INVALID_STATE).
+  const dir2 = tempDir('dsb-coord-tx-close-nested-')
+  const db2 = openCoordinationDb({ home: dir2 })
+  assert.throws(
+    () => db2.transaction(() => {
+      db2.createWork({ workId: 'w-nested-outer', botId: 'botA', kind: 'task' })
+      db2.transaction(() => {
+        db2.createWork({ workId: 'w-nested-inner', botId: 'botA', kind: 'task' })
+        db2.close()
+        return 'normal-nested-return'
+      })
+    }),
+    err => err?.code === 'coordination/closed' && err?.code !== 'ERR_INVALID_STATE',
+  )
+  const check2 = openCoordinationDb({ home: dir2, readonly: true })
+  assert.equal(check2.getWork('w-nested-outer'), undefined)
+  assert.equal(check2.getWork('w-nested-inner'), undefined)
+  check2.close()
+
+  // 3. Lock lost + inner rt.coordDb read closes handle during nested transaction, callback returns normally -> ELOCKLOST.
+  const dir3 = tempDir('dsb-coord-tx-close-lockloss-')
+  writeFileSync(join(dir3, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home: dir3 })
+  t.after(async () => { await ctx.dispose() })
+  await rt.load()
+
+  assert.throws(
+    () => rt.coordDb.transaction(() => {
+      rt.coordDb.createWork({ workId: 'w-lockloss-outer', botId: 'botA', kind: 'task' })
+      rt.coordDb.transaction(() => {
+        writeFileSync(join(dir3, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-owner', since: Date.now() }))
+        // Reading rt.coordDb downgrades and closes the active writable handle, then callback returns normally.
+        assert.equal(rt.coordDb.readonly, true)
+        return 'returned-after-close'
+      })
+    }),
+    err => err?.code === 'ELOCKLOST' && err?.code !== 'ERR_INVALID_STATE',
+  )
+  rmSync(join(dir3, 'state.lock'))
+  await rt.refresh()
+  assert.equal(rt.coordDb.getWork('w-lockloss-outer'), undefined)
 })
 
 test('crash/restart persistence and idempotent replay across reopened database handles', (t) => {

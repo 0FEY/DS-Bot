@@ -7,8 +7,8 @@
 // NOTICE).
 import { chunkMarkdown } from '../format.js'
 import {
-  createChatQueue, detectImageMediaType, discardBody,
-  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, timedFetch,
+  createChatQueue, detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline,
+  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -90,16 +90,24 @@ export default {
             hook = undefined
           }
           if (hook !== undefined) {
-            // timedFetch pairs the stop signal with a head deadline: before this,
-            // the bare stopping.signal bypassed the boundedFetch timeout and a
-            // hung webhook connection stalled this chat's send queue forever.
-            const response = await timedFetch(env.fetch, hook.url, {
+            // fetchWithDeadline keeps the timeout armed across headers and body
+            // while still honoring stopping.signal immediately on stop().
+            const { response, parsed } = await fetchWithDeadline(env.fetch, hook.url, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ msgtype: 'markdown', markdown: { title: chunk.slice(0, 30), text: chunk } }),
               signal: stopping.signal,
-            })
-            const body = await response.json().catch(() => ({}))
+            }, async (response, signal) => ({
+              response,
+              parsed: await readJson(response, { allowInvalid: true, signal }),
+            }), fetchTimeoutOf(env))
+            if (!response.ok && (response.status >= 500 || response.status === 429)) {
+              throw new Error(`DingTalk answered ${response.status}`)
+            }
+            if (response.ok && !parsed.ok) {
+              throw new Error(`DingTalk returned an invalid JSON response (HTTP ${response.status})`)
+            }
+            const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
             if (body.errcode !== 0) {
               // Only a definitive dead-session verdict evicts the webhook and
               // falls through to OpenAPI: DingTalk answered 200 and refused, so
@@ -270,7 +278,7 @@ export default {
       const gen = ++generation
       let url
       try {
-        const response = await timedFetch(env.fetch, `${gatewayBase(env)}/v1.0/gateway/connections/open`, {
+        url = await fetchWithDeadline(env.fetch, `${gatewayBase(env)}/v1.0/gateway/connections/open`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -279,18 +287,24 @@ export default {
             subscriptions: [{ type: 'CALLBACK', topic: '/v1.0/im/bot/messages/get' }],
           }),
           signal: stopping.signal,
-        })
-        if (!response.ok && !(response.status >= 500 || response.status === 429)) {
-          throw Object.assign(new Error(`DingTalk answered ${response.status}`), { permanent: true })
-        }
-        const body = await response.json().catch(() => ({}))
-        if (body.endpoint === undefined) {
-          const error = new Error(String(body.message ?? body.error ?? 'DingTalk refused the connection'))
-          // A 200 that names no endpoint is the platform refusing the app.
-          error.permanent = response.ok
-          throw error
-        }
-        url = `${body.endpoint}?ticket=${body.ticket}`
+        }, async (response, signal) => {
+          if (!response.ok && !(response.status >= 500 || response.status === 429)) {
+            await discardBody(response)
+            throw Object.assign(new Error(`DingTalk answered ${response.status}`), { permanent: true })
+          }
+          const parsed = await readJson(response, { allowInvalid: true, signal })
+          if (response.ok && !parsed.ok) {
+            throw new Error(`DingTalk returned an invalid JSON response (HTTP ${response.status})`)
+          }
+          const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+          if (body.endpoint === undefined) {
+            const error = new Error(String(body.message ?? body.error ?? 'DingTalk refused the connection'))
+            // A 200 that names no endpoint is the platform refusing the app.
+            error.permanent = response.ok
+            throw error
+          }
+          return `${body.endpoint}?ticket=${body.ticket}`
+        }, fetchTimeoutOf(env))
       } catch (error) {
         if (stopped || generation !== gen) return
         if (error?.permanent === true) {
@@ -355,7 +369,7 @@ export default {
       let attempt = 0
       while (!stopped) {
         try {
-          const got = await appToken(fields, env)
+          const got = await appToken(fields, env, stopping.signal)
           token = got.accessToken
           tokenExpiresAt = got.expiresAt
           break
@@ -380,15 +394,22 @@ export default {
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         const form = new FormData()
         form.append('media', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
-        const sendSignal = mediaSignal(stopping.signal, 30_000)
+        const uploadTimeoutMs = fetchTimeoutOf(env, 30_000)
+        const sendSignal = mediaSignal(stopping.signal, uploadTimeoutMs)
         try {
           if (stopped || stopping.signal.aborted) throw stoppedError()
-          const upResp = await env.fetch(`${oapiBase(env)}/media/upload?access_token=${encodeURIComponent(await ensureToken(sendSignal))}&type=image`, {
+          const { response: upResp, parsed } = await fetchWithDeadline(env.fetch, `${oapiBase(env)}/media/upload?access_token=${encodeURIComponent(await ensureToken(sendSignal))}&type=image`, {
             method: 'POST',
             body: form,
             signal: sendSignal,
-          })
-          const upJson = await upResp.json().catch(() => ({}))
+          }, async (response, signal) => ({
+            response,
+            parsed: await readJson(response, { allowInvalid: true, signal }),
+          }), uploadTimeoutMs)
+          if (upResp.ok && !parsed.ok) {
+            throw new Error(`DingTalk returned an invalid JSON upload response (HTTP ${upResp.status})`)
+          }
+          const upJson = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
           const mediaId = String(upJson?.media_id ?? '')
           if (!upResp.ok || (upJson.errcode !== undefined && upJson.errcode !== 0) || mediaId === '') {
             // Clear cached token on expired/invalid access_token codes so retry fetches a fresh one.
@@ -432,32 +453,46 @@ export default {
 // it expires).
 async function appToken(fields, env, signal) {
   const url = `${oapiBase(env)}/gettoken?appkey=${encodeURIComponent(String(fields.clientId ?? '').trim())}&appsecret=${encodeURIComponent(String(fields.clientSecret ?? '').trim())}`
-  const response = await timedFetch(env.fetch, url, signal !== undefined ? { signal } : {})
-  const body = await response.json().catch(() => ({}))
-  if (body.errcode !== 0 || body.access_token === undefined) {
-    const error = new Error(String(body.errmsg ?? 'DingTalk refused these credentials'))
-    // A 5xx or a 429 is the service, not the credentials: retry those.
-    error.permanent = !(response.status >= 500 || response.status === 429)
-    throw error
-  }
-  return { accessToken: body.access_token, expiresAt: Date.now() + Math.max(60, Number(body.expires_in ?? 7200) - 300) * 1000 }
+  return await fetchWithDeadline(env.fetch, url, signal !== undefined ? { signal } : {}, async (response, deadlineSignal) => {
+    const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    if (response.ok && !parsed.ok) {
+      throw new Error(`DingTalk returned an invalid JSON token response (HTTP ${response.status})`)
+    }
+    const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+    if (body.errcode !== 0 || body.access_token === undefined) {
+      const error = new Error(String(body.errmsg ?? 'DingTalk refused these credentials'))
+      // A 5xx or a 429 is the service, not the credentials: retry those.
+      error.permanent = !(response.status >= 500 || response.status === 429)
+      throw error
+    }
+    return { accessToken: body.access_token, expiresAt: Date.now() + Math.max(60, Number(body.expires_in ?? 7200) - 300) * 1000 }
+  }, fetchTimeoutOf(env))
 }
 
 async function robot(env, token, clientId, path, body, signal) {
   if (token === undefined) throw Object.assign(new Error('DingTalk has no access token yet'), { permanent: false })
-  const response = await timedFetch(env.fetch, `${gatewayBase(env)}${path}`, {
+  return await fetchWithDeadline(env.fetch, `${gatewayBase(env)}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-acs-dingtalk-access-token': token },
     body: JSON.stringify(body),
     ...(signal !== undefined ? { signal } : {}),
-  })
-  const json = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    const error = new Error(String(json.message ?? json.errmsg ?? `DingTalk answered ${response.status}`))
-    error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
-    throw error
-  }
-  return json
+  }, async (response, deadlineSignal) => {
+    if (response.status === 204) {
+      await discardBody(response)
+      return {}
+    }
+    const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    if (!response.ok) {
+      const json = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+      const error = new Error(String(json.message ?? json.errmsg ?? `DingTalk answered ${response.status}`))
+      error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+      throw error
+    }
+    if (!parsed.ok || parsed.value === null || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+      throw new Error(`DingTalk returned an invalid JSON response (HTTP ${response.status})`)
+    }
+    return parsed.value
+  }, fetchTimeoutOf(env))
 }
 
 // The callback can carry sessionWebhookExpiredTime, the platform's own deadline
