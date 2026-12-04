@@ -837,6 +837,7 @@ var init_zh = __esm({
       "Delete {name}?": "删除 {name}？",
       "Delete Bot": "删除 Bot",
       "Click again to delete. Its chats are archived.": "再点一次删除，它的对话会归档。",
+      "{names} will have no admin.": "{names} 将没有管理员。",
       "Removes the Bot from the team.": "把这个 Bot 从团队里移除。",
       "Pick a model and {name} can start.": "选好模型，{name} 就能开始工作。",
       "Permissions": "权限",
@@ -4715,6 +4716,7 @@ var init_ja = __esm({
       "Delete {name}?": "{name} を削除しますか？",
       "Delete Bot": "Bot を削除",
       "Click again to delete. Its chats are archived.": "もう一度クリックすると削除します。チャット履歴はアーカイブされます。",
+      "{names} will have no admin.": "{names} の管理者がいなくなります。",
       "Removes the Bot from the team.": "この Bot をチームから削除します。",
       "Pick a model and {name} can start.": "モデルを選択すると {name} が稼働できるようになります。",
       "Permissions": "権限",
@@ -8958,6 +8960,7 @@ var init_ko = __esm({
       "Delete {name}?": "{name}을(를) 삭제하시겠습니까?",
       "Delete Bot": "Bot 삭제",
       "Click again to delete. Its chats are archived.": "삭제하려면 한 번 더 클릭하세요. 대화 내역은 보관됩니다.",
+      "{names} will have no admin.": "{names}에 관리자가 없어집니다.",
       "Removes the Bot from the team.": "이 Bot을 팀에서 제거합니다.",
       "Pick a model and {name} can start.": "모델을 선택하면 {name}이(가) 작업을 시작할 수 있습니다.",
       "Permissions": "권한",
@@ -13235,6 +13238,7 @@ var init_es = __esm({
       "Delete {name}?": "¿Eliminar a {name}?",
       "Delete Bot": "Eliminar Bot",
       "Click again to delete. Its chats are archived.": "Haz clic de nuevo para eliminar. Sus chats se archivarán.",
+      "{names} will have no admin.": "Sin administrador: {names}.",
       "Removes the Bot from the team.": "Elimina al Bot del equipo.",
       "Pick a model and {name} can start.": "Elige un modelo y {name} podrá empezar.",
       "Permissions": "Permisos",
@@ -17501,6 +17505,7 @@ var init_fr = __esm({
       "Delete {name}?": "Supprimer {name} ?",
       "Delete Bot": "Supprimer le Bot",
       "Click again to delete. Its chats are archived.": "Cliquez à nouveau pour supprimer. Ses discussions seront archivées.",
+      "{names} will have no admin.": "Sans admin ensuite : {names}.",
       "Removes the Bot from the team.": "Retire le Bot de l’équipe.",
       "Pick a model and {name} can start.": "Choisissez un modèle pour que {name} puisse commencer.",
       "Permissions": "Autorisations",
@@ -21744,6 +21749,7 @@ var init_de = __esm({
       "Delete {name}?": "{name} löschen?",
       "Delete Bot": "Bot löschen",
       "Click again to delete. Its chats are archived.": "Zum Löschen erneut klicken. Seine Chats werden archiviert.",
+      "{names} will have no admin.": "Danach ohne Admin: {names}.",
       "Removes the Bot from the team.": "Entfernt den Bot aus dem Team.",
       "Pick a model and {name} can start.": "Wähle ein Modell, damit {name} starten kann.",
       "Permissions": "Berechtigungen",
@@ -53191,6 +53197,11 @@ function MemoryCard({ bot, actions }) {
     )
   );
 }
+function deleteConsequences(bot, roster) {
+  const orphaned = (roster?.rooms ?? []).filter((room2) => room2.admin === bot.id && room2.members?.includes(bot.id));
+  if (orphaned.length === 0) return [];
+  return [t("{names} will have no admin.", { names: orphaned.map((room2) => room2.name).join(", ") })];
+}
 function BotSettingsForm({ bot, roster, actions, run: run2 }) {
   const readOnly = Boolean(roster?.readOnly);
   const [editing, setEditing] = (0, import_react42.useState)(false);
@@ -53381,7 +53392,7 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
           "span",
           { className: "bt-set-copy" },
           (0, import_react42.createElement)("span", { className: "bt-bs-label" }, confirming ? t("Delete {name}?", { name: bot.name }) : t("Delete Bot")),
-          (0, import_react42.createElement)("span", { className: "bt-set-hint" }, confirming ? t("Click again to delete. Its chats are archived.") : t("Removes the Bot from the team."))
+          (0, import_react42.createElement)("span", { className: "bt-set-hint" }, confirming ? [t("Click again to delete. Its chats are archived."), ...deleteConsequences(bot, roster)].join(" ") : t("Removes the Bot from the team."))
         ),
         (0, import_react42.createElement)("span", { className: "bt-chevron" }, (0, import_react42.createElement)(ChevronRightIcon))
       )
