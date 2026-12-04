@@ -839,20 +839,21 @@ test('R2 regressions: cancelled in-flight exchange never commits, rollback preve
   assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET', 'cancelled exchange must not overwrite client secret')
   assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-a.test', 'cancelled exchange must not overwrite pin')
 
-  // 5. Mid-commit failure on final `saveState` (AFTER all 3 secrets were already written)
-  //    rolls back ALL 3 secrets cleanly AND surfaces error status (R3 P1-1 & P2).
+  // 5. Mid-commit failure on FINAL `saveState` (specifically when `oauth.issuer` has
+  //    already been updated to B in memory, AFTER all 3 secrets were already written
+  //    and saved) rolls back ALL 3 secrets cleanly AND surfaces error status (R4 P2).
   holdExchange = false
   await rt.connectorEndpoint('connector-connect', { id: 'notion' })
   const pendingFail = rt.connectorsInternals.pendings.get('notion')
   const origSave = rt.save
   let saveStateRejected = false
   rt.save = async (...args) => {
-    if (!saveStateRejected
-      && rt.secretValue('CONNECTOR_NOTION_TOKEN') === 'AT-B'
-      && rt.secretValue('CONNECTOR_NOTION_REFRESH') === 'RT-B'
-      && rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET') !== 'LEGACY-SECRET') {
+    if (!saveStateRejected && rt.state.connectors?.notion?.oauth?.issuer === 'https://as-b.test') {
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-B')
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-B')
+      assert.notEqual(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET')
       saveStateRejected = true
-      throw new Error('disk full during saveState')
+      throw new Error('disk full during final saveState')
     }
     return origSave.apply(rt, args)
   }
@@ -869,12 +870,34 @@ test('R2 regressions: cancelled in-flight exchange never commits, rollback preve
   assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-OLD', 'failed commit must roll back refresh token')
   assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET', 'failed commit must roll back client secret')
   assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-a.test', 'failed commit must keep original pin')
+  assert.equal(rt.state.connectors.notion.credentialsTainted, undefined, 'successful rollback clears write-ahead taint marker')
   assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'error', 'commit failure after exchange must surface error status')
 
   // 6. Refresh with an unscoped confidential DCR or manual client fails closed with oauth-lock (R3 P1-3).
   activeAs = 'A'
   assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false)
   assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
+  rt.state.connectors.notion.client = { via: 'manual', clientId: 'legacy-manual' }
+  assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false)
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
+
+  // 7. Persisted `credentialsTainted: true` (e.g. after crash or failed rollback) survives
+  //    a cold restart and fails closed on refresh until a fresh sign-in completes (R4 P1-1).
+  rt.state.connectors.notion.client = {
+    via: 'dcr',
+    clientId: 'scoped-ok',
+    authorizationServerOrigin: 'https://as-a.test',
+    issuer: 'https://as-a.test',
+    tokenEndpointOrigin: 'https://as-a.test',
+  }
+  rt.state.connectors.notion.credentialsTainted = true
+  await rt.save()
+  const ctx2 = fakeContext()
+  const rt2 = createRuntime(ctx2, { home, github: false })
+  t.after(async () => { await ctx2.dispose() })
+  await rt2.load(); await rt2.loadSecrets()
+  assert.equal(await rt2.connectorsInternals.refreshConnector('notion'), false, 'persisted credentialsTainted must fail closed after restart')
+  assert.equal(rt2.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
 })
 
 test('a refresh succeeds when re-discovery keeps the issuer and origin the sign-in pinned', async (t) => {

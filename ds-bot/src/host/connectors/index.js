@@ -412,6 +412,9 @@ export function install(rt) {
     return updateCredentials(id, async () => {
       if (typeof extra.canCommit === 'function' && !extra.canCommit()) return false
       await rt.loadSecrets()
+      // Re-verify attempt ownership AFTER `await rt.loadSecrets()` with zero awaits
+      // before our first mutation so a cancel/replacement during loadSecrets aborts cleanly.
+      if (typeof extra.canCommit === 'function' && !extra.canCommit()) return false
       const purpose = `${entry.name} connector`
       const prevConnector = state.connectors?.[id]
       const prevSecrets = {
@@ -419,6 +422,7 @@ export function install(rt) {
         refresh: rt.secretValue(refreshSecretOf(id)),
         client: rt.secretValue(clientSecretOf(id)),
       }
+      const needsWalMarker = extra.oauth !== undefined || extra.client !== undefined
       let rollbackFailed = false
       const restoreSecret = async (name, value) => {
         try {
@@ -443,14 +447,32 @@ export function install(rt) {
               state.connectors = next
               await rt.save()
             }
-          } else if (state.connectors?.[id] !== prevConnector) {
+          } else {
             state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
             await rt.save()
           }
         } catch {
           rollbackFailed = true
         }
-        if (rollbackFailed) taintedCredentials.add(id)
+        if (rollbackFailed) {
+          taintedCredentials.add(id)
+          if (state.connectors?.[id] !== undefined) {
+            state.connectors = { ...(state.connectors ?? {}), [id]: { ...state.connectors[id], credentialsTainted: true } }
+            await rt.save().catch(() => {})
+          }
+        }
+      }
+      // Write-ahead taint marker before mutating secrets when pin/client changes:
+      // if the process crashes or rollback fails mid-commit, a cold restart still
+      // sees `credentialsTainted: true` on disk and refuses to send mixed credentials.
+      if (needsWalMarker) {
+        await saveState(id, { credentialsTainted: true })
+        // If `canCommit()` was lost during the WAL save before any secret changed,
+        // restore previous state and abort cleanly.
+        if (typeof extra.canCommit === 'function' && !extra.canCommit()) {
+          await rollback()
+          return false
+        }
       }
       try {
         await writeSecret(tokenSecretOf(id), tokens.access_token, purpose)
@@ -469,13 +491,17 @@ export function install(rt) {
           }
           clientPatch = clientRest
         }
-        await saveState(id, {
+        const nextRow = {
+          ...state.connectors?.[id],
           account,
           connectedAt: Date.now(),
           tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
           ...(extra.oauth !== undefined ? { oauth: extra.oauth } : {}),
           ...(clientPatch !== undefined ? { client: clientPatch } : {}),
-        })
+        }
+        delete nextRow.credentialsTainted
+        state.connectors = { ...(state.connectors ?? {}), [id]: nextRow }
+        await rt.save()
         taintedCredentials.delete(id)
         return true
       } catch (error) {
@@ -583,8 +609,10 @@ export function install(rt) {
       // Never backfill `saved.oauth` onto a legacy client that lacks its own trust
       // scope: older releases persisted `saved.oauth` during `beginSignIn()` before
       // code exchange, so it may point at a different AS than `clientSecret`.
-      // If a prior commit rollback failed, treat stored client credentials as tainted.
-      const storedClient = explicitClient ?? (!taintedCredentials.has(id) && saved?.client ? {
+      // If a prior commit crashed or failed rollback (in memory or persisted on disk),
+      // treat stored client credentials as tainted.
+      const tainted = taintedCredentials.has(id) || saved?.credentialsTainted === true
+      const storedClient = explicitClient ?? (!tainted && saved?.client ? {
         ...saved.client,
         clientSecret: rt.secretValue(clientSecretOf(id)),
       } : undefined)
@@ -769,11 +797,11 @@ export function install(rt) {
       while (credentialCommits.has(id)) {
         await credentialCommits.get(id)
       }
-      if (taintedCredentials.has(id)) {
+      const saved = state.connectors?.[id]
+      if (taintedCredentials.has(id) || saved?.credentialsTainted === true) {
         statuses.set(id, { state: 'needs-sign-in', error: reason(oauth.lockError()), owner: 'refresh' })
         return false
       }
-      const saved = state.connectors?.[id]
       const refresh = rt.secretValue(refreshSecretOf(id))
       const storedClientSecret = rt.secretValue(clientSecretOf(id))
       const epoch = epochOf(id)
