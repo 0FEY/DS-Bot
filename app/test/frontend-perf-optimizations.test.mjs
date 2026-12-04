@@ -85,10 +85,10 @@ test('built ui/dist stays within eager JS budget, extracts ds-bot CSS into stati
   assert.equal(eagerCss.length, 1, `expected 1 consolidated eager CSS file, got ${eagerCss.length}`)
 
   const totalEagerJsBytes = eagerJs.reduce((sum, file) => sum + statSync(join(distDir, 'assets', file)).size, 0)
-  const EAGER_JS_BUDGET_KB = 1350
+  const eagerJsBudgetKiB = 1350
   assert.ok(
-    totalEagerJsBytes < EAGER_JS_BUDGET_KB * 1024,
-    `eager JS budget regression: ${(totalEagerJsBytes / 1024).toFixed(1)} KB (must stay < ${EAGER_JS_BUDGET_KB} KB)`,
+    totalEagerJsBytes < eagerJsBudgetKiB * 1024,
+    `eager JS budget regression: ${(totalEagerJsBytes / 1024).toFixed(1)} KiB (must stay < ${eagerJsBudgetKiB} KiB)`,
   )
 
   const cssText = readFileSync(join(distDir, 'assets', eagerCss[0]), 'utf8')
