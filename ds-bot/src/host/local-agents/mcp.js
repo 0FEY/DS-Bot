@@ -212,6 +212,7 @@ export class LoopbackMcp {
     this.coreTools = Array.isArray(coreTools) ? coreTools : DEFAULT_CORE_TOOLS
     this.calls = new Map()
     this.streams = new Set()
+    this.closed = false
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
       response.end()
@@ -251,7 +252,38 @@ export class LoopbackMcp {
     return notified
   }
 
+  // Detaches the loopback server from an idle live session while keeping its
+  // listener, bearer token, and open SSE streams alive for a shared CLI process.
+  detach() {
+    if (this.closed) return
+    const snapshot = [...this.liveTools()]
+    this.onToolsListed = undefined
+    this.onStreamsEmpty = undefined
+    this.onCallClosed = undefined
+    this.tools = () => snapshot
+    this.onCall = async () => ({ isError: true, text: 'The session is idle and not accepting tool calls.' })
+    this.failAll(new Error('the session closed'))
+  }
+
+  // Rebinds a retained loopback server to a resumed live session's callbacks.
+  rebind(tools, onCall, { onToolsListed, onStreamsEmpty, onCallClosed, schemaBudget, coreTools } = {}) {
+    this.tools = tools
+    this.onCall = onCall
+    this.onToolsListed = onToolsListed
+    this.onStreamsEmpty = onStreamsEmpty
+    this.onCallClosed = onCallClosed
+    this.schemaBudget = Number.isSafeInteger(schemaBudget) && schemaBudget > 0 ? schemaBudget : undefined
+    this.coreTools = Array.isArray(coreTools) ? coreTools : DEFAULT_CORE_TOOLS
+  }
+
   close() {
+    if (this.closed) return
+    this.closed = true
+    this.onToolsListed = undefined
+    this.onStreamsEmpty = undefined
+    this.onCallClosed = undefined
+    this.tools = () => []
+    this.onCall = async () => ({ isError: true, text: 'the session closed' })
     this.failAll(new Error('the session closed'))
     for (const stream of [...this.streams]) stream.close()
     this.streams.clear()

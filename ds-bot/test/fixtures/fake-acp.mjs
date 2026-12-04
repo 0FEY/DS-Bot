@@ -93,6 +93,7 @@ const WINDOW = 262_000
 const MODES = refuseModes ? [] : agyModes ? ['default', 'accept-edits', 'auto', 'plan'] : cursorModes ? ['agent', 'plan', 'ask'] : ['ask', 'accept-edits', 'bypass']
 let refusedModes = 0
 const sessions = new Map()
+const loadedInProcess = new Set()
 let nextId = 0
 if (stateFile) {
   try {
@@ -214,6 +215,7 @@ async function stdioMcpCall(server, name, args) {
 }
 
 async function mcpCall(server, name, args) {
+  if (server === undefined) throw new Error('Not connected')
   if (server?.command !== undefined) return stdioMcpCall(server, name, args)
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${server.token}` }
   const post = (body) => fetch(server.url, { method: 'POST', headers, body: JSON.stringify(body) })
@@ -551,6 +553,7 @@ process.stdin.on('data', (chunk) => {
             : { url: server.url, token: (server.headers ?? []).find(header => header.name === 'Authorization')?.value?.replace('Bearer ', '') }
         }
         sessions.set(session.id, session)
+        loadedInProcess.add(session.id)
         saveSaved()
         // Devin lists its commands before it answers session/new.
         update(session.id, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'status', description: 'Show status' }, ...(listsCompact ? [{ name: 'compact', description: 'Force conversation compaction' }] : [])] })
@@ -609,11 +612,15 @@ process.stdin.on('data', (chunk) => {
         // Bare on purpose: some agents list no modes on load (cursor-agent does).
         if (session === undefined) { session = { id: params.sessionId, mcp: undefined, mode: MODES[0], thoughtLevel: 'medium', ...(legacyModels ? { model: 'legacy-std' } : {}) }; sessions.set(session.id, session) }
         if (opencodeWorkspace !== undefined) session.workspace = params.cwd === opencodeWorkspace
-        // A warm load can keep the original MCP connection until the session is closed.
-        if (server !== undefined && (!keepLoadedMcp || session.mcp === undefined)) {
+        // A warm load can keep the original MCP connection (including none) until the session is closed.
+        const alreadyLoaded = loadedInProcess.has(params.sessionId)
+        loadedInProcess.add(params.sessionId)
+        if (server !== undefined && (!keepLoadedMcp || !alreadyLoaded)) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
             : { url: server.url, token: (server.headers ?? []).find(header => header.name === 'Authorization')?.value?.replace('Bearer ', '') }
+        } else if (keepLoadedMcp && !alreadyLoaded && server === undefined) {
+          session.mcp = undefined
         }
         saveSaved()
         reply(id, {
@@ -732,6 +739,7 @@ process.stdin.on('data', (chunk) => {
       case 'session/close':
         record('session/close', params)
         sessions.delete(params.sessionId)
+        loadedInProcess.delete(params.sessionId)
         reply(id, {})
         break
       case 'session/cancel':

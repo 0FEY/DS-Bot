@@ -481,7 +481,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           ? new LlmError(`${live.spec.name} stopped: ${reason}.`, code)
           : undefined
         if (error === undefined) this.stopTurn(live, reason)
-        await this.closeLive(live, { idle: true, error }).catch(() => {})
+        await this.closeLive(live, { idle: true, releaseMcp: true, error }).catch(() => {})
       }
       const engine = this.engines.get(route)
       if (engine !== undefined) {
@@ -610,6 +610,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     const engine = spec.kind === 'codex'
       ? this.deps.spawnEngine(spec.kind, route, Object.keys(secrets).length === 0 ? spec : { ...spec, env: { ...spec.env, ...secrets } })
       : this.engine(route)
+    for (const other of this.engines.values()) {
+      if (other !== engine) other.releaseRetainedMcp?.(sessionId)
+    }
     const pendingContext = Array.isArray(record?.pendingContext)
       ? record.pendingContext.filter(entry => !isDshOnlyContext(entry.kind ?? entry.key)).map(entry => ({ ...entry }))
       : []
@@ -841,7 +844,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       || [...this.activeProbes].some(probe => probe !== except && probe.engine === engine)
   }
 
-  async closeLive(live, { idle = false, error } = {}) {
+  async closeLive(live, { idle = false, releaseMcp = false, error } = {}) {
     if (live.dead) return
     this.flushContext(live)
     live.dead = true
@@ -853,9 +856,21 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
     this.approvalDecisions.delete(String(live.sessionId))
+    const engineSession = live.engineSession
     live.engine.forget?.(live.sessionId)
     if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
-    live.mcp?.close()
+    const stillUsed = this.engineInUse(live.engine)
+    if (live.mcp !== undefined) {
+      const retained = idle && !releaseMcp && error === undefined && stillUsed
+        && live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
+          cliSessionId: live.cliSessionId,
+          servedToolSig: live.servedToolSig,
+        }) === true
+      if (!retained) live.mcp.close()
+    }
+    if (!idle || releaseMcp || error !== undefined) {
+      live.engine.releaseRetainedMcp?.(live.sessionId)
+    }
     if (idle) {
       // The CLI session survives on the agent side; the process leaves and the
       // next prompt resumes it.
@@ -863,7 +878,6 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.started = false
     }
     for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
-    const stillUsed = this.engineInUse(live.engine)
     if (!stillUsed) {
       const prev = this.closingSessions.get(live.sessionId)
       const closing = (async () => {
@@ -951,8 +965,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     const live = this.live.get(key)
     if (live !== undefined) {
       this.stopTurn(live, reason)
-      await this.closeLive(live, { idle: true })
+      if (live.spec.kind === 'acp' && !live.spec.sessionPerProcess && live.engineSession !== undefined
+        && (live.engine.workerOf?.(live.engineSession) ?? live.engine).caps?.close) {
+        await live.engine.closeSession?.(live.engineSession).catch(() => {})
+      }
+      await this.closeLive(live, { idle: true, releaseMcp: true })
       return
+    }
+    for (const engine of this.engines.values()) {
+      if (engine.closeRetainedSession !== undefined) await engine.closeRetainedSession(key).catch(() => {})
+      else engine.releaseRetainedMcp?.(key)
     }
     const closing = this.closingSessions.get(key)
     if (closing !== undefined) await closing.catch(() => {})
@@ -1121,7 +1143,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // The loopback MCP server for one live session; tools/call lands in its event queue.
   // `tools` lists the current turn's tools; the server outlives the turn that
   // started it, so tools/list reads the latest one.
-  async ensureMcp(live, tools) {
+  async ensureMcp(live, tools, cwd = live.cwd) {
     live.tools = tools
     const sig = toolSignature(tools?.())
     if (live.mcp !== undefined) {
@@ -1134,9 +1156,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       return live.mcp
     }
-    live.servedToolSig = sig
-    live.notifiedToolSig = undefined
-    const mcp = new LoopbackMcp(() => live.tools(), ({ name, arguments: args, callId }) => {
+    const onCall = ({ name, arguments: args, callId }) => {
       const argsKey = stableCallArgs(args)
       if (argsKey !== undefined) {
         for (const entry of live.pending.values()) {
@@ -1169,7 +1189,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         })
         live.push({ type: 'call', name, args, dshCallId })
       })
-    }, {
+    }
+    const mcpOpts = {
       schemaBudget: live.spec?.mcpSchemaBudget,
       onToolsListed: (listed) => {
         const listedSig = toolSignature(listed)
@@ -1186,7 +1207,21 @@ export class LocalAgentAdapter extends LlmAdapter {
           break
         }
       },
-    })
+    }
+    const retained = live.engine?.claimRetainedMcp?.(live.sessionId, { cwd, cliSessionId: live.cliSessionId })
+    if (retained !== undefined) {
+      retained.mcp.rebind(() => live.tools(), onCall, mcpOpts)
+      live.mcp = retained.mcp
+      live.servedToolSig = retained.servedToolSig ?? sig
+      live.notifiedToolSig = undefined
+      if (live.servedToolSig !== sig && (retained.mcp.streams?.size ?? 0) > 0) {
+        if (retained.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = sig
+      }
+      return retained.mcp
+    }
+    live.servedToolSig = sig
+    live.notifiedToolSig = undefined
+    const mcp = new LoopbackMcp(() => live.tools(), onCall, mcpOpts)
     await mcp.listen()
     live.mcp = mcp
     return mcp
@@ -1304,11 +1339,11 @@ export class LocalAgentAdapter extends LlmAdapter {
 
     const rawSystem = messages.filter(message => message.role === 'system').map(message => textOf(message.content)).join('\n').trim()
     const hasMemoryDelta = messages.some(message => message.source?.kind === OWN_MEMORY_SOURCE || message.source?.kind === MEMORY_UPDATE_SOURCE || message.source?.kind === GROUP_MEMORY_SOURCE)
-    const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId))
     const cwd = live.engineSession === undefined
       ? await this.openCwdFor(live, sessionId)
       : live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
+    const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId), cwd)
     const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
     const extraDirsSig = JSON.stringify(extraDirs)
     // Claude Code takes extra workspace roots as `--add-dir` spawn flags, so when a
@@ -2216,7 +2251,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     if (live.state !== 'idle' || live.pending.size > 0) {
-      if (opened) await this.closeLive(live, { idle: true }).catch(() => {})
+      if (opened) {
+        if (live.spec.kind === 'acp' && !live.spec.sessionPerProcess && live.engineSession !== undefined
+          && !live.engine.hasRetainedMcp?.(live.sessionId, { cwd: live.cwd })) {
+          await live.engine.closeSession?.(live.engineSession).catch(() => {})
+        }
+        await this.closeLive(live, { idle: true }).catch(() => {})
+      }
       throw new LlmError('the local agent is in the middle of a turn', 'LOCAL_AGENT_BUSY')
     }
     // What a finished turn left behind is not this request's answer.
@@ -2235,7 +2276,13 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.state !== 'idle') await this.stopTurn(live, 'the request was stopped')
       live.events.length = 0
       live.mute = true
-      if (opened || retry) await this.closeLive(live, { idle: true })
+      if (opened || retry) {
+        if (opened && live.spec.kind === 'acp' && !live.spec.sessionPerProcess && live.engineSession !== undefined
+          && !live.engine.hasRetainedMcp?.(live.sessionId, { cwd: live.cwd })) {
+          await live.engine.closeSession?.(live.engineSession).catch(() => {})
+        }
+        await this.closeLive(live, { idle: true })
+      }
     }
     return await this.maintain(sessionId, signal, work, { retryCliFlags: retryCliFlags - 1 })
   }

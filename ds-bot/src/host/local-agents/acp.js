@@ -72,6 +72,7 @@ export class AcpEngine {
     this.peer = undefined
     this.starting = undefined
     this.sessions = new Map()
+    this.retainedMcps = new Map()
     this.caps = {}
     // What the CLI listed: its modes, config options and model variants. None of it
     // is per-process state — every worker of a cwdPerProcess engine runs the same
@@ -133,6 +134,7 @@ export class AcpEngine {
     if (worker.retired) return false
     worker.retired = true
     for (const [key, entry] of this.workers) if (entry === worker) this.workers.delete(key)
+    worker.closeRetainedMcps()
     return true
   }
 
@@ -251,11 +253,13 @@ export class AcpEngine {
       clearTimeout(exitDrainTimer)
       // A process close() let go of must not take the one that replaced it along.
       if (this.child !== child) {
+        this.closeRetainedMcps(peer)
         peer.close(error)
         return
       }
       this.child = undefined
       this.peer = undefined
+      this.closeRetainedMcps(peer)
       const runningWithoutPendingPrompt = []
       for (const session of this.sessions.values()) {
         session.dead = true
@@ -741,6 +745,7 @@ export class AcpEngine {
     const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
     const peer = await this.ensure()
     const session = this.sessionFor(dshSessionId)
+    session._peer = peer
     try {
       const readConfigOrder = captureConfigOrder(session)
       const { reply, loaded } = resumeId !== undefined
@@ -1148,8 +1153,107 @@ export class AcpEngine {
     this.sessions.delete(dshSessionId)
   }
 
+  closeRetainedMcps(onlyPeer) {
+    for (const [key, entry] of this.retainedMcps) {
+      if (onlyPeer !== undefined && entry.peer !== onlyPeer) continue
+      this.retainedMcps.delete(key)
+      entry.mcp?.close()
+    }
+  }
+
+  retainMcp(dshSessionId, session, mcp, { cliSessionId, servedToolSig } = {}) {
+    if (this.engine.sessionPerProcess || this.retired) return false
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const worker = this.workerOf(session, dshSessionId)
+      if (worker === undefined || worker.retired) return false
+      return worker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
+    }
+    if (session === undefined || session.dead === true || session._peer !== this.peer
+      || this.peer === undefined || this.peer.closeError !== undefined
+      || mcp?.server?.listening !== true || mcp.closed === true) {
+      return false
+    }
+    const prev = this.retainedMcps.get(key)
+    if (prev !== undefined && prev.mcp !== mcp) prev.mcp.close()
+    mcp.detach()
+    this.retainedMcps.set(key, { mcp, peer: this.peer, cliSessionId, servedToolSig })
+    return true
+  }
+
+  claimRetainedMcp(dshSessionId, { cwd, cliSessionId } = {}) {
+    if (this.engine.sessionPerProcess) return undefined
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const target = this.workers.get(cwd ? resolve(cwd) : '')
+      for (const worker of this.workers.values()) {
+        if (worker !== target) worker.releaseRetainedMcp(key)
+      }
+      if (target === undefined || target.retired) return undefined
+      return target.claimRetainedMcp(key, { cliSessionId })
+    }
+    const entry = this.retainedMcps.get(key)
+    if (entry === undefined) return undefined
+    this.retainedMcps.delete(key)
+    const cliCompatible = entry.cliSessionId === undefined || cliSessionId === undefined || entry.cliSessionId === cliSessionId
+    if (entry.peer === this.peer && this.peer?.closeError === undefined && entry.mcp?.server?.listening === true && entry.mcp.closed !== true && cliCompatible) {
+      return { mcp: entry.mcp, servedToolSig: entry.servedToolSig }
+    }
+    entry.mcp?.close()
+    return undefined
+  }
+
+  hasRetainedMcp(dshSessionId, { cwd } = {}) {
+    if (this.engine.sessionPerProcess) return false
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const worker = this.workers.get(cwd ? resolve(cwd) : '')
+      return worker !== undefined && !worker.retired && worker.hasRetainedMcp(key)
+    }
+    const entry = this.retainedMcps.get(key)
+    return entry !== undefined
+      && entry.peer === this.peer
+      && this.peer?.closeError === undefined
+      && entry.mcp?.server?.listening === true
+      && entry.mcp.closed !== true
+  }
+
+  releaseRetainedMcp(dshSessionId) {
+    if (this.engine.sessionPerProcess) return
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      for (const worker of this.workers.values()) worker.releaseRetainedMcp(key)
+      return
+    }
+    const entry = this.retainedMcps.get(key)
+    if (entry === undefined) return
+    this.retainedMcps.delete(key)
+    entry.mcp?.close()
+  }
+
+  async closeRetainedSession(dshSessionId) {
+    if (this.engine.sessionPerProcess) return
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key)))
+      return
+    }
+    const entry = this.retainedMcps.get(key)
+    if (entry === undefined) return
+    this.retainedMcps.delete(key)
+    entry.mcp?.close()
+    if (entry.cliSessionId !== undefined && entry.peer === this.peer && this.peer?.closeError === undefined) {
+      this.commands.delete(entry.cliSessionId)
+      this.sessionEfforts.delete(entry.cliSessionId)
+      if (this.caps.close) {
+        await this.peer.request('session/close', { sessionId: entry.cliSessionId }, { timeout: 15_000 }).catch(() => {})
+      }
+    }
+  }
+
   async close({ forceKillAfterMs } = {}) {
     this.launchProbe?.abort(new Error(`${this.engine.name} closed`))
+    this.closeRetainedMcps()
     for (const pending of this.pendingOpens.values()) {
       for (const token of pending) token.forgotten = true
     }
