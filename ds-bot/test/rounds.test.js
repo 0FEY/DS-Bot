@@ -39,6 +39,8 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -61,13 +63,27 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
       selectModel: async () => {},
       prompt: async (request) => {
         const inbox = inboxOf(request.sessionId)
-        inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn'].push({ id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+        const target = request.mode === 'steer' ? 'next-step' : 'next-turn'
+        const list = inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn']
+        const start = list.length
+        const msg = { id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content }
+        list.push(msg)
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: events.length + 1,
+          data: { target, start, removedCount: 0, inserted: [msg] },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
         return { accepted: true }
       },
       page: async () => ({ events: [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   let route
   const register = ctx.connection.fetch.register
@@ -899,16 +915,50 @@ test('in admin mode a sole admin that passes leaves the group a notice', async (
   assert.equal(notices.length, 1, 'the group is told once')
   assert.deepEqual({ reason: notices[0].reason, names: notices[0].names },
     { reason: 'admin-passed', names: ['Chief'] })
-  assert.match(lineText(notices[0]), /did not answer or call anyone/)
-  assert.match(lineText(notices[0]), /@Name/)
+  const notice = /Chief did not answer or delegate to anyone\. The user can address a member with @Name\./
+  assert.match(lineText(notices[0]), notice)
 
   // The notice is in the group: the next member to speak reads it.
   await emit(room.id, userMessage('Anyone there?'))
   const next = relay(room.id, 'relay-2')
   const turn = await turnFor(sent, first)
-  assert.match(turn.message.content[0].text, /did not answer or call anyone/)
+  assert.match(turn.message.content[0].text, notice)
   await answer(turn.sessionId, turn.message.source.exchangeId, 'Here.', 2)
   await next
+})
+
+test('in admin mode a private secret handoff does not leave a no-answer notice', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = (await call('state', {})).value.mainBotId
+  await call('update-room', { id: room.id, mode: 'admin' })
+
+  await emit(room.id, userMessage('Check the service.'))
+  const running = relay(room.id, 'secret-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  await answer(first.sessionId, first.message.source.exchangeId, '', 1, { during: async () => {
+    let concluded = false
+    const request = rt.teamTools.find(tool => tool.name === 'request_secret')
+    assert.match(await request.execute({ name: 'SERVICE_KEY', purpose: 'Check the service' }, {
+      agent: { id: first.sessionId }, concludeTurn() { concluded = true },
+    }), /waiting/i)
+    assert.equal(concluded, true)
+  } })
+  const result = JSON.parse(await running)
+  assert.equal(rt.state.secretRequests[chief][0].status, 'pending')
+  const log = rt.roomOf(room.id).log
+  assert.ok(log.some(line => line.text === 'Waiting for the user to answer a private request.'))
+  assert.equal(result.replies.some(reply => reply.kind === 'admin-passed'), false)
+  assert.equal(log.some(line => line.reason === 'admin-passed'), false)
+
+  await emit(room.id, userMessage('Anything else?'))
+  const next = relay(room.id, 'silent-round')
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  await answer(second.sessionId, second.message.source.exchangeId, '[PASS]', 2)
+  assert.ok(JSON.parse(await next).replies.some(reply => reply.kind === 'admin-passed'))
 })
 
 test('in admin mode an admin that answers leaves the group no notice', async (t) => {
@@ -1693,6 +1743,31 @@ test('waitingLines preserves strict FIFO across nextStep, nextTurn, images, and 
   const result = JSON.parse(await running)
   assert.equal(result.replies.some(reply => reply.text?.includes('plain text in nextTurn')), false, 'user message behind a non-user post must wait in FIFO order')
   assert.equal(inboxOf(room.id).nextTurn.length, 2)
+})
+
+test('a queued API message waits for its own group turn', async (t) => {
+  const { call, ctx, emit, userMessage, relay, inboxOf, answer, stop, sent } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+
+  await emit(room.id, userMessage('Start'))
+  const running = relay(room.id, 'current-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+
+  await ctx.sessionController.prompt({
+    requestId: 'api:fixture:run_later',
+    sessionId: room.id,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'Separate API request' }],
+  })
+  await answer(first.sessionId, first.message.source.exchangeId, 'chief done', 1)
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  assert.doesNotMatch(second.message.content[0].text, /Separate API request/)
+  await answer(second.sessionId, second.message.source.exchangeId, 'writer done', 2)
+  await running
+  assert.deepEqual(inboxOf(room.id).nextTurn.map(message => message.source.rpcId), ['api:fixture:run_later'])
 })
 
 test('removing or deleting a speaking member immediately resolves its round waiter, cleans cards, and lets the round continue', async (t) => {

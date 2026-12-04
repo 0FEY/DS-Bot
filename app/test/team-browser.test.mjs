@@ -851,15 +851,17 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
   assert.equal(readHook(reloaded.hooks.useLayout).pref, 'rail')
   assert.equal(readHook(reloaded.hooks.useLayout).width, 340)
 
-  // Opening Files sets panelYield; hiding and restoring the sidebar preserves panelYield so the
-  // workspace stays visible when restored in a tight window, while closing the panel clears it.
+  // Opening Files sets panelYield; toggling the left sidebar clears panelYield (clearPanelYieldOnToggle)
+  // so the user's explicit sidebar toggle is never stuck yielded, and closing the panel also clears it.
   team.actions.openFiles()
   assert.equal(readHook(team.hooks.useUi).panelYield, true)
   team.actions.toggleLeftHidden()
   assert.equal(readHook(team.hooks.useLayout).pref, 'hidden')
-  assert.equal(readHook(team.hooks.useUi).panelYield, true)
+  assert.equal(readHook(team.hooks.useUi).panelYield, false)
   team.actions.toggleLeftHidden()
   assert.equal(readHook(team.hooks.useLayout).pref, 'rail')
+  assert.equal(readHook(team.hooks.useUi).panelYield, false)
+  team.actions.openFiles()
   assert.equal(readHook(team.hooks.useUi).panelYield, true)
   team.actions.closePanel()
   assert.equal(readHook(team.hooks.useUi).panelYield, false)
@@ -886,10 +888,12 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
 test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores focus only on dismiss', async () => {
   const appStubs = {
     'characters.js': 'export const maskOf = () => ""',
+    'error-boundary.js': 'export const ChatErrorBoundary = ({ children }) => children; export const CardErrorBoundary = ({ children }) => children',
     'enter-key.js': 'export const sendsOnEnter = () => true',
     'feedback.js': 'export const ErrorToast = () => null',
-    'header.js': 'export const HeaderPill = () => null',
-    'i18n.js': 'export const t = s => s',
+    'header.js': 'export const HeaderPill = () => null; export const ConnectionIslandPod = () => null',
+    'island.js': 'export const DynamicIsland = () => null',
+    'i18n.js': 'export const t = s => s; export const language = () => "en"',
     'icons.js': 'export const SidebarIcon = () => ({ type: "svg", props: { children: [] } })',
     'inks.js': 'export const inkText = () => ""; export const paintCss = () => ""',
     'learning-card.js': 'export const PendingLearning = () => null',
@@ -901,9 +905,11 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'overlay-hooks.js': 'export const ESCAPE_PRIORITY = { DRAWER: 10 }; export const useEscape = (fn, active) => { globalThis.__testEscape = active ? fn : null }; export const useInert = () => {}',
     'sidebar.js': 'export const BotReturn = () => null; export const YouAvatar = () => null; export const TeamSidebar = (props) => ({ type: "team-sidebar", props })',
     'styles.js': 'export const installStyles = () => {}',
-    'text.js': 'export const MENTION_ORIGIN = "https://bot.mention.invalid/"',
+    'style-install.js': 'export const installStyles = () => {}',
+    'text.js': 'export const MENTION_ORIGIN = "https://bot.mention.invalid/"; export const currentPart = x => x?.sessionId ?? x?.id ?? ""',
     'themes.js': 'export const allThemes = () => ({ deepseek: {} }); export const effectsOf = () => "full"; export const flatWidthOf = () => 100; export const layoutOf = () => "bubbles"; export const themeCss = () => ""; export const themesOf = () => ({}); export const widthOf = () => 100',
-    'appearance.js': 'export const appearanceCss = () => ""; export const onSafeAppearance = () => () => {}; export const pictureUrl = () => ""; export const safeAppearance = () => false; export const watchSafeAppearance = () => () => {}',
+    'appearance.js': 'export const appearanceCss = () => ""; export const backgroundShown = () => false; export const effectiveBackground = () => undefined; export const onSafeAppearance = () => () => {}; export const pictureUrl = () => ""; export const safeAppearance = () => false; export const setPinnedPicture = () => {}; export const watchSafeAppearance = () => () => {}',
+    'computer.js': 'export const ComputerIndicator = () => null',
     'api.js': 'export const call = async () => ({})',
     'shared-appearance.js': 'export const readAppearance = () => ({})',
     'mode.js': 'export const paintMode = () => {}',
@@ -913,6 +919,8 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'locale.js': 'export const getAppLocale = () => ({ subscribe: () => () => {} })',
     'plugin-runtime.js': 'export const pluginRuntime = {}; export const usePluginPage = () => {}',
     'right-panel.js': 'export const WorkspacePaneBody = () => null; export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
+    'right-panel-tabs.js': 'export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
+    'retryable-lazy.js': 'export const createChunkLoader = fn => fn; export const createRetryableLazy = () => () => null',
     'shortcuts.js': 'export const ShortcutsDialog = () => null; export const matchGlobalShortcut = (...args) => globalThis.__testMatchShortcut?.(...args) ?? null; export const resolveActiveModal = () => null; export const setLiveShortcutContext = () => {}',
     'shortcuts-model.js': 'export const SHORTCUT_BY_ID = {}; export const isCommandAvailable = () => false; export const isShortcutRecording = () => false; export const shortcutsStore = { getSnapshot: () => ({}), subscribe: () => () => {} }; export const visibleClassicSessions = () => []; export const visibleSidebarTargets = () => globalThis.__testSidebarTargets ?? []',
     'sidebar-slots.js': 'export const useSidebarPanel = (_registry, id) => globalThis.__testSidebarPanels?.get(id); export const SidebarFooterActions = () => null; export const SidebarMainPanel = () => null; export const SidebarSlotRows = () => null',

@@ -30,6 +30,7 @@ const entryCode = `
     PluginsSettingsPage,
     AgentPresetsSettingsPage,
     ArchivedSessionsPage,
+    DefaultPermissionPresetItem,
   } from './ui/src/engine-settings.js'
   export {
     publishDesktopAccountState,
@@ -37,6 +38,7 @@ const entryCode = `
   } from './ui/src/deepseek-account.js'
   export {
     SETTINGS_SECTION_ICON_SLOT,
+    OpenDocumentAction,
     registerEngineSettingsPlugin,
     useDshSettingsBridge,
   } from './ui/src/engine-settings-bridge.js'
@@ -692,6 +694,163 @@ test('AgentPresetsSettingsPage omits verbose intro, supports whole-card 0ms opti
   assert.equal(findAll(immediate, n => n.props?.['data-preset-id'] === 'ptc')[0].props['data-active'], '')
 })
 
+test('ArchivedSessionsPage previews inactive Classic sessions and opens candidates without archiving', async () => {
+  let days = null
+  const calls = []
+  const opened = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    calls.push([endpoint, body?.days])
+    if (endpoint === 'engine-archived-list') return { sessions: [{ id: 'archived', title: 'Already archived' }] }
+    if (endpoint === 'engine-inactive-sessions-set') {
+      days = body.days
+      return { enabled: days !== null, days }
+    }
+    assert.equal(endpoint, 'engine-inactive-sessions')
+    return {
+      enabled: days !== null,
+      days,
+      sessions: days === 7 ? [{ id: 'classic', title: 'Classic notes', inactiveDays: 14 }] : [],
+    }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage, {
+    onOpenClassicSession: id => opened.push(id),
+    close: () => opened.push('closed'),
+  })
+  const render = async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    return harness.render()
+  }
+  const button = (tree, label) => findAll(tree, n => n.type === 'button' && textOf(n) === label)[0]
+  harness.render()
+  const off = await render()
+  assert.equal(button(off, 'Off').props['aria-pressed'], true)
+  assert.ok(button(off, '90 days'))
+  assert.match(textOf(off), /Nothing is archived automatically\./)
+  assert.doesNotMatch(textOf(off), /Classic notes/)
+
+  button(off, '7 days').props.onClick()
+  const enabled = await render()
+  assert.equal(button(enabled, '7 days').props['aria-pressed'], true)
+  const candidate = button(enabled, 'Classic notesInactive for 14 days')
+  assert.ok(candidate)
+  candidate.props.onClick()
+  assert.deepEqual(opened, ['classic', 'closed'])
+  assert.match(textOf(enabled), /Already archived/)
+  assert.equal(findAll(enabled, n => n.type === 'button' && textOf(n) === 'Restore').length, 1)
+
+  button(enabled, '30 days').props.onClick()
+  const empty = await render()
+  assert.equal(button(empty, '30 days').props['aria-pressed'], true)
+  assert.match(textOf(empty), /No inactive Classic sessions\./)
+
+  button(empty, 'Off').props.onClick()
+  const disabled = await render()
+  assert.equal(button(disabled, 'Off').props['aria-pressed'], true)
+  assert.doesNotMatch(textOf(disabled), /No inactive Classic sessions\./)
+  assert.deepEqual(calls.filter(([endpoint]) => endpoint !== 'engine-archived-list'), [
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', 7],
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', 30],
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', null],
+  ])
+})
+
+test('ArchivedSessionsPage clears stale candidates on timeout and retries without writing', async () => {
+  let days = 7
+  let timedOut = false
+  const writes = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    if (endpoint === 'engine-archived-list') return { sessions: [] }
+    if (endpoint === 'engine-inactive-sessions-set') {
+      writes.push(body.days)
+      days = body.days
+      return { enabled: true, days }
+    }
+    assert.equal(endpoint, 'engine-inactive-sessions')
+    if (timedOut) throw new Error('Classic inactivity preview timed out')
+    return { enabled: true, days, sessions: [{ id: 'old', title: 'Old notes', inactiveDays: 45 }] }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage)
+  const render = async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    return harness.render()
+  }
+  const button = (tree, label) => findAll(tree, n => n.type === 'button' && textOf(n) === label)[0]
+  harness.render()
+  const loaded = await render()
+  assert.ok(button(loaded, 'Old notesInactive for 45 days'))
+
+  timedOut = true
+  button(loaded, '30 days').props.onClick()
+  const failed = await render()
+  assert.equal(button(failed, '30 days').props['aria-pressed'], true)
+  assert.equal(button(failed, 'Old notesInactive for 45 days'), undefined)
+  assert.doesNotMatch(textOf(failed), /No inactive Classic sessions\./)
+  assert.equal(textOf(findAll(failed, n => n.props?.role === 'alert')[0]), 'Classic inactivity preview timed out')
+
+  timedOut = false
+  button(failed, 'Retry').props.onClick()
+  const recovered = await render()
+  assert.ok(button(recovered, 'Old notesInactive for 45 days'))
+  assert.equal(findAll(recovered, n => n.props?.role === 'alert').length, 0)
+  assert.deepEqual(writes, [30])
+})
+
+test('ArchivedSessionsPage lets writers turn preview Off when the first scan times out', async () => {
+  const calls = []
+  const { mod } = loadMod(async (endpoint, body) => {
+    if (endpoint === 'engine-archived-list') return { sessions: [] }
+    calls.push([endpoint, body?.days])
+    if (endpoint === 'engine-inactive-sessions') throw new Error('Classic inactivity preview timed out')
+    assert.equal(endpoint, 'engine-inactive-sessions-set')
+    return { enabled: false, days: null }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage)
+  const off = tree => findAll(tree, n => n.type === 'button' && textOf(n) === 'Off')[0]
+  assert.equal(off(harness.render()).props.disabled, true)
+  await new Promise(resolve => setImmediate(resolve))
+  const failed = harness.render()
+  assert.match(textOf(failed), /Classic inactivity preview timed out/)
+  assert.equal(off(failed).props.disabled, false)
+  assert.equal(off(failed).props['aria-pressed'], false)
+  off(failed).props.onClick()
+
+  await new Promise(resolve => setImmediate(resolve))
+  const disabled = harness.render()
+  assert.equal(off(disabled).props['aria-pressed'], true)
+  assert.doesNotMatch(textOf(disabled), /timed out|No inactive Classic sessions\./)
+  assert.deepEqual(calls, [
+    ['engine-inactive-sessions', undefined],
+    ['engine-inactive-sessions-set', null],
+  ])
+})
+
+test('ArchivedSessionsPage lets read-only windows open candidates but not change the preview', async () => {
+  const calls = []
+  const opened = []
+  const { mod } = loadMod(async endpoint => {
+    calls.push(endpoint)
+    if (endpoint === 'engine-archived-list') return { sessions: [] }
+    assert.equal(endpoint, 'engine-inactive-sessions')
+    return { enabled: true, days: 90, sessions: [{ id: 'old', title: 'Old notes', inactiveDays: 100 }] }
+  })
+  const harness = createHarness(mod.ArchivedSessionsPage, { readOnly: true, onOpenClassicSession: id => opened.push(id) })
+  harness.render()
+  await new Promise(resolve => setImmediate(resolve))
+  const tree = harness.render()
+  const control = findAll(tree, n => n.props?.['aria-label'] === 'Preview after')[0]
+  const options = findAll(control, n => n.type === 'button')
+  assert.equal(options.length, 4)
+  assert.ok(options.every(n => n.props.disabled))
+  assert.equal(options.find(n => textOf(n) === '90 days').props['aria-pressed'], true)
+  options[0].props.onClick()
+  findAll(tree, n => n.type === 'button' && textOf(n) === 'Old notesInactive for 100 days')[0].props.onClick()
+  assert.deepEqual(opened, ['old'])
+  assert.deepEqual(calls.sort(), ['engine-archived-list', 'engine-inactive-sessions'])
+})
+
 test('registerEngineSettingsPlugin registers web-search and engine-diagnostics slots and forwards props', () => {
   const { mod } = loadMod()
   const slots = mod.createSlotRegistry()
@@ -714,6 +873,15 @@ test('registerEngineSettingsPlugin registers web-search and engine-diagnostics s
   assert.equal(lazyNodes.length, 2)
   assert.equal(lazyNodes[1].props.subTarget, 'shell')
   assert.equal(lazyNodes[1].props.openToken, 2)
+
+  const onOpenClassicSession = () => {}
+  const ArchivedProbe = () => {
+    const bridge = mod.useDshSettingsBridge(slots, { surfaceMode: 'agent', readOnly: true, onOpenClassicSession })
+    return bridge.renderSlot(mod.SETTINGS_SECTION_SLOT, {}, { only: 'archived-sessions' })
+  }
+  const [archived] = findAll(createHarness(ArchivedProbe).render(), n => n.type === 'lazy-stub')
+  assert.equal(archived.props.onOpenClassicSession, onOpenClassicSession)
+  assert.equal(archived.props.readOnly, true)
 })
 
 test('AccountSettingsPage opens view.attempt.authorizeUrl on sign-in and supports cancel and sign-out', async () => {
@@ -2510,4 +2678,162 @@ test('DesktopDeepSeekSignInModal dismiss cancels an active sign-in attempt', asy
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(completed, 1, 'dismiss completes modal')
   assert.equal(calls.some(([ep, b]) => ep === 'engine-account-cancel' && b?.attemptId === 'att-modal-1'), true, 'dismiss cancels active sign-in attempt')
+})
+
+test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fields, and CredentialRefRow reveal toggle', async () => {
+  const calls = []
+  let permState = { defaultPreset: 'workspace-write' }
+  let permRev = 1
+  const { mod, sandbox } = loadMod(async (endpoint, payload) => {
+    calls.push([endpoint, payload])
+    if (endpoint === 'engine-settings-open-file') return { ok: true }
+    if (endpoint === 'engine-settings-list') {
+      return {
+        available: true,
+        writable: true,
+        documentPath: '/tmp/profile.yaml',
+        namespaces: [
+          {
+            ns: 'permission',
+            autoGenerate: true,
+            revision: permRev,
+            value: { ...permState },
+            base: { defaultPreset: 'workspace-write' },
+            user: permState.defaultPreset !== 'workspace-write' ? { defaultPreset: permState.defaultPreset } : {},
+            secrets: [],
+            schema: { type: 'object', dict: { defaultPreset: { type: 'string' } } },
+          },
+          {
+            ns: 'web',
+            autoGenerate: true,
+            revision: 1,
+            value: { searchProvider: 'deepseek-official', fetchProvider: 'auto' },
+            base: { searchProvider: 'auto', fetchProvider: 'auto' },
+            user: { searchProvider: 'deepseek-official' },
+            secrets: [],
+            schema: { type: 'object', dict: {} },
+          },
+          {
+            ns: 'web-search-deepseek',
+            autoGenerate: true,
+            revision: 1,
+            value: { apiKeyEnv: 'CUSTOM_WEB_KEY', model: '', apiVersion: '', maxTokens: '', maxUses: 5 },
+            base: { apiKeyEnv: 'DEEPSEEK_API_KEY', model: '', apiVersion: '', maxTokens: '', maxUses: 5 },
+            user: { apiKeyEnv: 'CUSTOM_WEB_KEY' },
+            secrets: [],
+            schema: {
+              type: 'object',
+              dict: {
+                apiKeyEnv: { type: 'string' },
+                model: { type: 'string' },
+                apiVersion: { type: 'string' },
+                maxTokens: { type: 'number' },
+                maxUses: { type: 'number' },
+              },
+            },
+          },
+        ],
+      }
+    }
+    if (endpoint === 'engine-settings-mutate' && payload.ns === 'permission') {
+      permRev += 1
+      for (const op of payload.ops ?? []) {
+        if (op.op === 'set' && op.path[0] === 'defaultPreset') permState.defaultPreset = op.value
+        if (op.op === 'unset' && op.path[0] === 'defaultPreset') permState.defaultPreset = 'workspace-write'
+      }
+      return {
+        ns: 'permission',
+        autoGenerate: true,
+        revision: permRev,
+        value: { ...permState },
+        base: { defaultPreset: 'workspace-write' },
+        user: permState.defaultPreset !== 'workspace-write' ? { defaultPreset: permState.defaultPreset } : {},
+        secrets: [],
+        schema: { type: 'object', dict: { defaultPreset: { type: 'string' } } },
+      }
+    }
+    if (endpoint === 'engine-web-providers') {
+      return { available: true, search: [{ id: 'auto' }, { id: 'deepseek-official' }], fetch: [{ id: 'auto' }] }
+    }
+    if (endpoint === 'engine-credentials-describe') {
+      return { available: true, views: { CUSTOM_WEB_KEY: { configured: false, writable: true, source: '' } } }
+    }
+    return {}
+  })
+
+  // 1) OpenDocumentAction renders on loopback when writable and invokes engine-settings-open-file; hides on readOnly or non-loopback.
+  sandbox.location = { hostname: '127.0.0.1' }
+  const openDocHarness = createHarness(mod.OpenDocumentAction, { readOnly: false })
+  openDocHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let openDocTree = openDocHarness.render({ readOnly: false })
+  const openBtn = findAll(openDocTree, n => n.type === 'button' && textOf(n) === 'Open settings file')[0]
+  assert.ok(openBtn, 'Open settings file button renders on loopback')
+  await openBtn.props.onClick()
+  assert.equal(calls.some(([ep]) => ep === 'engine-settings-open-file'), true)
+
+  openDocTree = openDocHarness.render({ readOnly: true })
+  assert.equal(findAll(openDocTree, n => n.type === 'button').length, 0, 'Open settings file hides in readOnly mode')
+
+  sandbox.location = { hostname: 'remote.example.com' }
+  const remoteDocHarness = createHarness(mod.OpenDocumentAction, { readOnly: false })
+  openDocTree = remoteDocHarness.render({ readOnly: false })
+  assert.equal(findAll(openDocTree, n => n.type === 'button').length, 0, 'Open settings file hides on non-loopback host')
+
+  // 2) DefaultPermissionPresetItem saves read-only directly, gates danger-full-access behind Confirm, and supports Reset.
+  const permHarness = createHarness(mod.DefaultPermissionPresetItem, { readOnly: false })
+  permHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let permTree = permHarness.render({ readOnly: false })
+  const pickPerm = (label) => {
+    const trigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default preset')[0]
+    assert.ok(trigger, 'Default preset select trigger renders')
+    if (trigger.props.ref) {
+      trigger.props.ref.current = { getBoundingClientRect: () => ({ left: 400, right: 620, top: 180, bottom: 212, width: 220, height: 32 }), focus() {} }
+    }
+    trigger.props.onClick({ detail: 1 })
+    permTree = permHarness.render({ readOnly: false })
+    permTree = permHarness.render({ readOnly: false })
+    const opt = findAll(permTree, n => n.props?.role === 'option' && textOf(n) === label)[0]
+    assert.ok(opt, `permission option ${label} exists`)
+    opt.props.onClick()
+    permTree = permHarness.render({ readOnly: false })
+  }
+
+  pickPerm('Full access')
+  assert.equal(calls.some(([ep, b]) => ep === 'engine-settings-mutate' && b?.ns === 'permission'), false, 'Full access does not save without confirmation')
+  const confirmBtn = findAll(permTree, n => n.type === 'button' && textOf(n) === 'Confirm')[0]
+  assert.ok(confirmBtn, 'Full access shows Confirm button')
+  await confirmBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  permTree = permHarness.render({ readOnly: false })
+  assert.equal(permState.defaultPreset, 'danger-full-access')
+
+  const resetBtn = findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset')[0]
+  assert.ok(resetBtn, 'Reset button renders when defaultPreset is overridden')
+  await resetBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(permState.defaultPreset, 'workspace-write')
+
+  // 3) WebSearchDetailForm renders empty schema-declared model & apiVersion fields, and CredentialRefRow toggles secret visibility.
+  const webHarness = createHarness(mod.WebSearchSettingsPage, { readOnly: false })
+  webHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let webTree = webHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  webTree = webHarness.render({ readOnly: false })
+
+  assert.equal(findAll(webTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Model').length, 1, 'empty model field renders when declared by schema')
+  assert.equal(findAll(webTree, n => n.type === 'input' && n.props?.['aria-label'] === 'API version').length, 1, 'empty apiVersion field renders when declared by schema')
+
+  const credRow = findAll(webTree, n => n.props?.['data-credential-ref'] === 'CUSTOM_WEB_KEY')[0]
+  assert.ok(credRow, 'CUSTOM_WEB_KEY credential row rendered')
+  const secretInputBefore = findAll(credRow, n => n.type === 'input')[0]
+  assert.equal(secretInputBefore.props.type, 'password')
+  const revealBtn = findAll(credRow, n => n.type === 'button' && n.props?.['data-credential-toggle'] !== undefined)[0]
+  assert.ok(revealBtn, 'Show/Hide secret toggle renders in CredentialRefRow')
+  revealBtn.props.onClick()
+  webTree = webHarness.render({ readOnly: false })
+  const credRowAfter = findAll(webTree, n => n.props?.['data-credential-ref'] === 'CUSTOM_WEB_KEY')[0]
+  assert.equal(findAll(credRowAfter, n => n.type === 'input')[0].props.type, 'text', 'Show/Hide toggle reveals secret input')
 })

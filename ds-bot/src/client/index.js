@@ -17,12 +17,13 @@ import {
   teamActions,
 } from './team-core/index.js'
 import { themeCss, shellTokens, surfaceColors, registry, registerShape, registerTheme, allThemes, themesOf, layoutOf, effectsOf, widthOf, flatWidthOf } from './themes.js'
-import { appearanceCss, backgroundShown, onSafeAppearance, pictureUrl, safeAppearance, userCss, watchSafeAppearance } from './appearance.js'
+import { appearanceCss, backgroundShown, disposePictureCache, effectiveBackground, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, userCss, watchSafeAppearance } from './appearance.js'
 import { dshAppearanceCss } from './appearance-dsh.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart } from './text.js'
 import { jumpToMountedMessage, messageJumpTarget } from './message-jump.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
+import { UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
 import { installDshAdapter } from './adapter-dsh.js'
 import { lookOf } from './mark.js'
@@ -83,12 +84,12 @@ import { ABOUT_CSS } from './about.js'
 import { INBOX_CSS } from './inbox.js'
 import { MEMBER_CSS, MemberDock } from './member-status.js'
 import { TASK_CSS } from './task-board.js'
+import { DELEGATIONS_CSS } from './group-delegations.js'
 import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
-import { TASKS_CSS } from './bot-tasks.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
-import { QueueDock, QUEUE_CSS } from './queue-dock.js'
+import { SessionQueueDock, QUEUE_CSS } from './queue-dock.js'
 import { PASTE_CSS } from './paste-card.js'
 import { DSH_PASTE_CSS, PasteDock, PasteGuard } from './paste-card-dsh.js'
 import { OPENING_CSS, bindOpeningWait } from './opening.js'
@@ -186,10 +187,12 @@ export function apply(ctx) {
   ctx.effect(() => store.attachWindowListeners(window), 'ds-bot: follow other windows and visits')
   const refreshed = new Set()
   const foldWrites = sectionFoldWrites()
+  const sessionQueues = createSource(undefined)
   const { pull, reset: resetPull } = createTeamPull({
     call,
     store,
     foldWrites,
+    onLiveValue: value => sessionQueues.set(value.sessionQueues),
     onChatsRemoved: (gone) => { pruneRemovedChatDrafts(gone, questionDrafts) },
     onHydrated: (indexed) => {
       try {
@@ -237,6 +240,10 @@ export function apply(ctx) {
         ui.set(state => (state.bootFailed ? { ...state, bootFailed: false } : state))
       } catch (error) {
         if (!stopped) {
+          if (sessionQueues.getSnapshot() !== undefined) {
+            sessionQueues.set(undefined)
+            resetPull()
+          }
           console.warn('[ds-bot] state', error)
           // Only a missing Bot API counts toward a failed start: while the
           // host plugin stays unmounted the route answers 404. A network miss
@@ -316,17 +323,32 @@ export function apply(ctx) {
       })) return
       lastReg = reg
       lastSig = bots.map(b => [b.id, b.name, b.color, b.avatar?.shape, b.avatar?.color, b.avatar?.image])
-      const next = bots.map((bot) => {
+      const maskVars = new Map()
+      const maskRef = (uri) => {
+        let name = maskVars.get(uri)
+        if (!name) {
+          name = `--bt-mm-${maskVars.size}`
+          maskVars.set(uri, name)
+        }
+        return `var(${name})`
+      }
+      const defaultMaskRef = maskRef(DEFAULT_MASK)
+      const rules = bots.map((bot) => {
         const anchor = `.bt-bubble a[href="${MENTION_ORIGIN}${bot.id}"]`
         const chip = /\s/.test(bot.name) ? '' : `:is([class*="_userRow"],.bt-uhost) [data-ref-chip="file"][title="@${bot.name.replace(/["\\]/g, '\\$&')}" i]`
         const look = lookOf(bot)
         const marks = chip ? `${anchor}::before,${chip}::before` : `${anchor}::before`
         const mark = look.image
           ? `${marks}{background:center/cover url("${look.image}");-webkit-mask:none;mask:none;border-radius:50%}`
-          : `${marks}{background:${paintCss(look.color)};-webkit-mask-image:${maskOf(look.shape)};mask-image:${maskOf(look.shape)}}`
-        const chipBase = chip ? `${chip}{color:inherit;font-weight:600}${chip}>svg{display:none}${chip}::before{content:"";display:inline-block;flex:none;width:16px;height:16px;margin-right:3px;vertical-align:-3px;-webkit-mask:${DEFAULT_MASK} center/contain no-repeat;mask:${DEFAULT_MASK} center/contain no-repeat}` : ''
+          : (() => {
+            const ref = maskRef(maskOf(look.shape))
+            return `${marks}{background:${paintCss(look.color)};-webkit-mask-image:${ref};mask-image:${ref}}`
+          })()
+        const chipBase = chip ? `${chip}{color:inherit;font-weight:600}${chip}>svg{display:none}${chip}::before{content:"";display:inline-block;flex:none;width:16px;height:16px;margin-right:3px;vertical-align:-3px;-webkit-mask:${defaultMaskRef} center/contain no-repeat;mask:${defaultMaskRef} center/contain no-repeat}` : ''
         return `${anchor}{color:${inkText(look.color)}}${chipBase}${mark}`
-      }).join('\n')
+      })
+      const maskDecl = [...maskVars.entries()].map(([uri, name]) => `${name}:${uri}`).join(';')
+      const next = maskVars.size > 0 ? `:root{${maskDecl}}\n${rules.join('\n')}` : rules.join('\n')
       if (next !== last) style.textContent = last = next
     }
     render()
@@ -347,6 +369,7 @@ export function apply(ctx) {
     let key = ''
     let releaseTokens = null
     let activeTheme = null
+    const pictureOwner = {}
     // A third-party skin's glass sliders change DSH's background tokens; the surfaces
     // follow them through --bt-skin-*, and nothing is set while the tokens are opaque.
     // DS Bot's own background sets the panes itself (appearance.js); the skin bridge then stays out.
@@ -389,6 +412,8 @@ export function apply(ctx) {
       const open = shownSessionId()
       const chat = open === undefined ? undefined : snapshot.byId?.[open] ?? snapshot.roomsById?.[open]
       const safe = safeAppearance()
+      const shownBackground = effectiveBackground(prefs.appearance, chat?.background, safe)
+      setPinnedPicture(pictureOwner, shownBackground?.kind === 'image' ? shownBackground.image : undefined)
       const lookCss = [
         appearanceCss({ appearance: prefs.appearance, theme: themes[id], background: chat?.background, pictureUrl: picture => pictureUrl(picture, call, render), safe, user: false }),
         dshAppearanceCss({ appearance: prefs.appearance, fonts: false }),
@@ -437,6 +462,8 @@ export function apply(ctx) {
       offShown()
       offSafe()
       stopSafe()
+      setPinnedPicture(pictureOwner, undefined)
+      disposePictureCache()
       look.remove()
       userSheet.remove()
       offTheme()
@@ -479,25 +506,44 @@ export function apply(ctx) {
     openReview = changes => scope.sidebarRight.openResource(`dsh-resource://changes-review/session/${encodeURIComponent(changes.sessionId)}/${changes.seq}/${changes.turn}`)
     scope.effect(() => () => { openReview = undefined }, 'ds-bot: change review opener')
   })
+  // Navigation and review polling are singletons for this plugin instance: a newer click
+  // cancels the older timer, and plugin disposal leaves neither one running.
+  let cancelMessageJump = null
+  ctx.effect(() => () => {
+    cancelMessageJump?.()
+    cancelMessageJump = null
+  }, 'ds-bot: message jump')
+  let changesReviewTimer = 0
+  const cancelChangesReview = () => {
+    if (changesReviewTimer !== 0) clearInterval(changesReviewTimer)
+    changesReviewTimer = 0
+  }
+  ctx.effect(() => cancelChangesReview, 'ds-bot: changes review')
   // The one jump into the review: DSH's tab belongs to the Session the shell shows, so the
   // member's Session opens first, and the tab is asked for once its column is mounted.
   // Keeping it here means a future review that can stay in the group replaces one function.
   const openChangesReview = (changes, tries = 60) => {
+    cancelChangesReview()
     actions.openSession(changes.sessionId)
     let left = tries
+    const finish = (timer) => {
+      if (changesReviewTimer === timer) changesReviewTimer = 0
+      clearInterval(timer)
+    }
     const timer = setInterval(() => {
       if (mainView() === changes.sessionId) {
         try {
           openReview(changes)
-          clearInterval(timer)
+          finish(timer)
           return
         } catch { /* the Session's column is still mounting */ }
       }
       if ((left -= 1) <= 0) {
-        clearInterval(timer)
+        finish(timer)
         actions.notice(t('This window cannot open the change review'))
       }
     }, 100)
+    changesReviewTimer = timer
   }
 
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
@@ -629,12 +675,17 @@ export function apply(ctx) {
       show(target)
       const jump = messageJumpTarget(id, message)
       const seq = nav.actions.navSeq()
-      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq())
+      cancelMessageJump?.()
+      cancelMessageJump = jump && target === id
+        ? jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq())
+        : null
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.
     openAgentSession: (sessionId) => {
       nav.bumpNavSeq()
+      cancelMessageJump?.()
+      cancelMessageJump = null
       const fromInbox = ui.getSnapshot().inbox === true
       ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
       setPlain(true)
@@ -683,6 +734,16 @@ export function apply(ctx) {
       else if (roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
     },
     renameAgentSession: (agentId, sessionId, title) => after(call('agent-rename', { agentId, sessionId, title })),
+    forkSession: async (sessionId, options = {}) => {
+      const atSeq = Number.isInteger(options?.atSeq) ? options.atSeq : options?.seq
+      const res = await after(call('session-fork', {
+        sessionId,
+        ...(Number.isInteger(atSeq) && atSeq > 0 ? { atSeq } : {}),
+      }))
+      const forkedId = res?.sessionId
+      if (typeof forkedId === 'string' && forkedId !== '') actions.openAgentSession(forkedId)
+      return forkedId
+    },
     // Removing the Agent archives every Session it owns; one of them may fill the
     // main view, and it must not stay there wearing the Bot surface afterwards.
     removeAgent: async (agentId) => {
@@ -791,6 +852,7 @@ export function apply(ctx) {
   // injects them (the session facade and the conversation service).
   const queueFace = (sessionId) => ({
     ...face(),
+    hooks: { roster, sessionQueues },
     updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
@@ -929,7 +991,14 @@ export function apply(ctx) {
     scope.effect(() => {
       let open = rightColumnOpen(document)
       // Long enough for a fullscreen panel's slide, which reports only once it ends.
-      const switchWindow = createSwitchWindow(done => setTimeout(done, 400))
+      let switchTimer = 0
+      const switchWindow = createSwitchWindow((done) => {
+        clearTimeout(switchTimer)
+        switchTimer = setTimeout(() => {
+          switchTimer = 0
+          done()
+        }, 400)
+      })
       const collapseColumn = () => {
         try {
           if (callServiceMethod(scope, 'sidebarRight', 'isExpanded')) callServiceMethod(scope, 'sidebarRight', 'toggleExpanded')
@@ -970,7 +1039,7 @@ export function apply(ctx) {
         if (next && !drawer && drawerOpened(rightColumnOpen(document)) === 'collapse-column') collapseColumn()
         drawer = next
       })
-      return () => { observer.disconnect(); releaseDirectMounted(); mountedFiber.dispose(); offUi() }
+      return () => { clearTimeout(switchTimer); observer.disconnect(); releaseDirectMounted(); mountedFiber.dispose(); offUi() }
     }, 'ds-bot: one right panel')
   })
 
@@ -981,7 +1050,7 @@ export function apply(ctx) {
   const shadow = (name, options, component) => ctx.slots.inject(name, () => ctx.slots.register({
     name, ...options, ...(options.priority === undefined ? {} : { priority: freePriority(ctx.slots.entries(name), options) }),
   }, component))
-  const installHeader = () => ctx.slots.inject('conversation.session.header', () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning }), HeaderPill, BOT_PRIORITY))
+  const installHeader = () => ctx.slots.inject('conversation.session.header', () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), HeaderPill, BOT_PRIORITY))
 
   // The "@" menu's Bot group and the chats "+" references. The composer's controller
   // for a Session is the shell's own, so the chats open at its caret.
@@ -1045,7 +1114,7 @@ export function apply(ctx) {
   // so a surface change withdraws the whole group and the outlets re-render.
   // The shell group's sheets. Strip and panel styles also serve the side-chat tabs, which need no bridge.
   const SHELL_SHEETS = [
-    [SHELL_CSS, 'shell'],
+    [UI_CSS + SHELL_CSS, 'shell'],
     [DSH_SHELL_CSS, 'dsh-shell'],
     [SIDEBAR_CSS, 'sidebar'],
     [INBOX_CSS, 'inbox'],
@@ -1062,11 +1131,11 @@ export function apply(ctx) {
     [ABOUT_CSS, 'about'],
     [MEMBER_CSS, 'members'],
     [TASK_CSS, 'tasks'],
+    [DELEGATIONS_CSS, 'delegations'],
     [PASTE_CSS + DSH_PASTE_CSS, 'paste'],
     [OPENING_CSS, 'opening'],
     [IM_CSS, 'im'],
     [GOAL_CSS, 'goal'],
-    [TASKS_CSS, 'tasks'],
     [USER_MESSAGE_CSS, 'user-messages'],
     [WIDGET_CSS, 'widgets'],
     [CHANGES_CSS, 'changes'],
@@ -1201,7 +1270,7 @@ export function apply(ctx) {
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).
-    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, QueueDock),
+    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock),
   ]
   // The return button belongs to neither group: it renders only in Agent mode.
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, 'return'), 'ds-bot: return styles')

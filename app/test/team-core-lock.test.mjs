@@ -649,6 +649,31 @@ test('behavior lock: both plugin and desktop faces hydrate roster, memoryNews, u
   }
 })
 
+test('desktop shows a takeover notice only for a live hand-over after loading', async () => {
+  const initial = Promise.withResolvers()
+  const d = await bootDesktop({ callHandler: async endpoint => endpoint === 'state' ? initial.promise : {} })
+  const stop = d.team.start()
+  try {
+    d.emitFeed('team-lock-takeover', {})
+    assert.equal(d.team.snapshots.ui().toast, null)
+    initial.resolve(makeRealHostState())
+    await tick()
+    d.emitFeed('hello', { resumed: false })
+    d.emitFeed('revision', {})
+    await tick()
+    assert.equal(d.team.snapshots.ui().toast, null)
+    d.emitFeed('team-lock-takeover', {})
+    assert.equal(d.team.snapshots.ui().toast?.text, 'This window now saves changes to the team.')
+    d.team.actions.dismissToast()
+    d.emitFeed('hello', { resumed: true })
+    d.emitFeed('revision', {})
+    await tick()
+    assert.equal(d.team.snapshots.ui().toast, null)
+  } finally {
+    stop()
+  }
+})
+
 test('behavior lock: out-of-order pull responses never overwrite newer revision and deleting a bot prunes drafts and failed sends', async () => {
   const firstPull = Promise.withResolvers()
   const secondPull = Promise.withResolvers()

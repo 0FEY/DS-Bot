@@ -30,9 +30,12 @@ const entryCode = `
   export { buildSessionRows } from './ui/src/session-transcript.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback.js'
   export { FilePreview } from './ui/src/file-preview.js'
+  export { resolveMarkdownImagePath } from './ui/src/markdown-image.js'
   export { WorkspacePaneBody, normalizeRevealPath } from './ui/src/right-panel.js'
   export { createTeam } from './ui/src/team.js'
   export { ChatRows } from '../ds-bot/src/client/cells.js'
+  export { BtwCardView } from '../ds-bot/src/client/btw.js'
+  export { SideChatView } from '../ds-bot/src/client/side-chat.js'
   export { hasEscapeLayer } from '../ds-bot/src/client/overlay-hooks.js'
   export { QueueDock } from '../ds-bot/src/client/queue-dock.js'
 `
@@ -161,9 +164,12 @@ const {
   buildSessionRows,
   feedbackErrorMessage,
   FilePreview,
+  resolveMarkdownImagePath,
   WorkspacePaneBody,
   normalizeRevealPath,
   ChatRows,
+  BtwCardView,
+  SideChatView,
   hasEscapeLayer,
   QueueDock,
 } = mod.exports
@@ -225,10 +231,10 @@ test('expanding a desktop group post links an attachment-only mention under the 
   }
 })
 
-test('primitives exports projectUserText, FileTypeIcon, and JsonBlock to prevent Vite warnings', () => {
+test('primitives exports projectUserText, FileTypeIcon, and real JsonBlock to prevent Vite warnings', () => {
   assert.equal(projectUserText, undefined)
   assert.equal(FileTypeIcon, undefined)
-  assert.equal(JsonBlock, undefined)
+  assert.equal(typeof JsonBlock, 'function')
 })
 
 test('UserRow masks credentials in Bot chat and Classic session, supports per-secret reveal, and Copy keeps mask unless revealed', async () => {
@@ -684,11 +690,12 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
   const paths = ['sample.png', '/repo/sample.png', 'file:///repo/sample%20image.png', '../outside.png', 'C:%5Cwork%5Cplot.png', '%5C%5Cserver%5Cshare%5Cplot.png']
   const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
   const requests = []
+  let allowOutside = false
   const previousCall = sandbox.__testCall
   sandbox.__testCall = async (endpoint, body) => {
     if (endpoint !== 'markdown-image') return {}
     requests.push(plain(body))
-    if (body.path === '../outside.png') throw new Error('Image outside workspace')
+    if (body.path === '../outside.png' && !allowOutside) throw new Error('Image outside workspace')
     return { mime: 'image/png', bytes }
   }
   const text = [
@@ -713,14 +720,13 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
   }))
   try {
     await flush()
-    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', path })))
+    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', botId: 'b1', path })))
     const sources = Object.fromEntries(Array.from(view.host.querySelectorAll('img'))
       .map(img => [img.getAttribute('alt'), img.getAttribute('src')]))
     assert.deepEqual(sources, {
       'Local 0': `data:image/png;base64,${bytes}`,
       'Local 1': `data:image/png;base64,${bytes}`,
       'Local 2': `data:image/png;base64,${bytes}`,
-      'Local 3': null,
       'Local 4': `data:image/png;base64,${bytes}`,
       'Local 5': `data:image/png;base64,${bytes}`,
       Remote: 'https://example.com/sample.png',
@@ -734,11 +740,26 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
     for (const alt of ['Local 0', 'Remote']) {
       assert.equal(imgByAlt(alt).parentNode.getAttribute('class'), 'dsb-md-img-btn', `${alt} is wrapped in a zoom button`)
     }
-    assert.equal(imgByAlt('Local 3').parentNode.getAttribute('class'), null, 'an image that failed to load is not zoomable')
+    // Failed local image renders a clean retryable fallback instead of a broken <img>.
+    const fallbacks = () => Array.from(view.host.querySelectorAll('.dsb-md-img-fallback'))
+    const fallbackLabelOf = el => el?.querySelector('.dsb-md-img-fallback-main')?.getAttribute('aria-label')
+    const localFail = fallbacks().find(el => fallbackLabelOf(el) === 'Local 3')
+    assert.ok(localFail, 'failed local image renders a clean fallback placeholder')
+    assert.match(localFail.getAttribute('class') ?? '', /\bis-error\b/)
+    assert.equal(imgByAlt('Local 3'), undefined, 'failed local image does not leave a bare broken <img>')
+    const retryBtn = localFail.querySelector('.dsb-md-img-retry')
+    assert.ok(retryBtn, 'failed local image offers a Retry button')
+    assert.equal(retryBtn.parentNode.getAttribute('role'), null, 'Retry button is not nested inside role="img"')
+    allowOutside = true
+    await React.act(async () => { clickEl(retryBtn) })
+    await flush()
+    assert.equal(imgByAlt('Local 3')?.getAttribute('src'), `data:image/png;base64,${bytes}`, 'Retry reloads a recovered local image')
     assert.equal(imgByAlt('Linked').parentNode.tagName, 'A', 'an image inside a link keeps the link click')
-    // A remote image that fails to load is no longer zoomable.
+    // A remote image that fails to load degrades to a clean fallback and is no longer zoomable.
     await React.act(async () => { imgByAlt('Remote').dispatchEvent(new Event('error')) })
-    assert.equal(imgByAlt('Remote').parentNode.getAttribute('class'), null, 'a remote image that failed to load is not zoomable')
+    assert.equal(imgByAlt('Remote'), undefined, 'a remote image that failed to load leaves no bare broken <img>')
+    const remoteFail = fallbacks().find(el => fallbackLabelOf(el) === 'Remote')
+    assert.ok(remoteFail && /\bis-error\b/.test(remoteFail.getAttribute('class') ?? ''), 'a remote image that failed to load degrades to an error fallback')
     assert.equal(document.querySelector('.dsb-lightbox'), null)
     await React.act(async () => { clickEl(imgByAlt('Local 0').parentNode) })
     const box = document.querySelector('.dsb-lightbox')
@@ -765,21 +786,165 @@ test('desktop Bot replies in earlier parts resolve Markdown images in the origin
   const bot = { id: 'b1', name: 'Chief', sessionId, parts: [partSessionId] }
   const roster = { bots: [bot], byId: { b1: bot, [sessionId]: bot }, rooms: [], roomsById: {}, prefs: {} }
   const log = { header: { cwd: '/repo' }, events: [], writing: null }
-  const view = mountDom(React.createElement(SessionTranscript, {
-    log, sessionId, bot, roster,
-    actions: {
-      earlier: async () => ({
-        items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
-        partIndex: 0, cursor: null,
-      }),
+  for (const classic of [false, true]) {
+    requests.length = 0
+    const view = mountDom(React.createElement(SessionTranscript, {
+      log, sessionId, bot, roster, classic,
+      actions: {
+        earlier: async () => ({
+          items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
+          partIndex: 0, cursor: null,
+        }),
+      },
+    }))
+    try {
+      await flush()
+      assert.deepEqual(requests, [{ sessionId: partSessionId, botId: 'b1', path: 'sample.png' }])
+      assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+    } finally {
+      view.unmount()
+    }
+  }
+  sandbox.__testCall = previousCall
+})
+
+test('group chat posts, Markdown file previews, and unattached Markdown resolve or cleanly fall back for local images', async () => {
+  const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
+  const requests = []
+  const previousCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'markdown-image') return {}
+    requests.push(plain(body))
+    return { mime: 'image/png', bytes }
+  }
+  const writer = { id: 'b2', name: 'Writer', color: 'blue' }
+  const room = { id: 'room-1', name: 'Design', sessionId: 'room-s2', members: ['b2'] }
+  const roster = { bots: [writer], byId: { b2: writer }, rooms: [room], roomsById: { 'room-1': room }, prefs: {} }
+  const groupView = mountDom(React.createElement(ChatRows, {
+    sessionId: 'room-1',
+    roster,
+    actions: { openSession() {}, openFile() {} },
+    items: [
+      { kind: 'post', id: 1, sessionId: 'room-s1', botId: 'b2', text: '![Old chart](./old.png)', time: 1000 },
+      { kind: 'post', id: 2, botId: 'b2', text: '![Live chart](file:///repo/live.png)', time: 2000 },
+    ],
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [
+      { sessionId: 'room-s1', botId: 'b2', path: './old.png' },
+      { sessionId: 'room-1', botId: 'b2', path: 'file:///repo/live.png' },
+    ])
+    const imgs = Array.from(groupView.host.querySelectorAll('img'))
+    assert.deepEqual(
+      imgs.map(img => [img.getAttribute('alt'), img.getAttribute('src')]),
+      [
+        ['Old chart', `data:image/png;base64,${bytes}`],
+        ['Live chart', `data:image/png;base64,${bytes}`],
+      ],
+    )
+    assert.equal(imgs[0].parentNode.getAttribute('class'), 'dsb-md-img-btn')
+  } finally {
+    groupView.unmount()
+  }
+
+  requests.length = 0
+  const pvView = mountDom(React.createElement(FilePreview, {
+    sessionId: 's1',
+    file: {
+      kind: 'markdown',
+      path: 'docs/guide/readme.md',
+      name: 'readme.md',
+      text: '![Rel](./img/chart.png)\n\n![Up](../shared.png)\n\n![Abs](/repo/root.png)',
     },
   }))
   try {
     await flush()
-    assert.deepEqual(requests, [{ sessionId: partSessionId, path: 'sample.png' }])
-    assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+    assert.deepEqual(requests, [
+      { sessionId: 's1', path: 'docs/guide/img/chart.png' },
+      { sessionId: 's1', path: 'docs/shared.png' },
+      { sessionId: 's1', path: '/repo/root.png' },
+    ])
+    assert.equal(pvView.host.querySelectorAll('img').length, 3)
   } finally {
-    view.unmount()
+    pvView.unmount()
+  }
+
+  requests.length = 0
+  const detachedView = mountDom(React.createElement(MarkdownText, { text: '![Detached](./orphan.png)' }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [])
+    assert.equal(detachedView.host.querySelector('img'), null, 'detached local image never renders a 404 broken <img>')
+    const detachedFallback = detachedView.host.querySelector('.dsb-md-img-fallback')
+    assert.equal(detachedFallback?.querySelector('.dsb-md-img-fallback-main')?.getAttribute('aria-label'), 'Detached')
+    assert.match(detachedFallback?.getAttribute('class') ?? '', /\bis-error\b/)
+  } finally {
+    detachedView.unmount()
+  }
+
+  // resolveMarkdownImagePath encodes filesystem baseDir segments (keeping `#`/`?`/`%` intact),
+  // preserves URI-encoded target paths without double-decoding, and keeps POSIX/Windows roots.
+  assert.equal(resolveMarkdownImagePath('./img/plot%231.png', 'docs/guide'), 'docs/guide/img/plot%231.png')
+  assert.equal(resolveMarkdownImagePath('./plot%252fmini.png?v=1', 'docs'), 'docs/plot%252fmini.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs#team'), 'docs%23team/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs?team'), 'docs%3Fteam/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '100%25'), '100%2525/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '/'), '/img.png')
+  assert.equal(resolveMarkdownImagePath('./img/chart.png', '/repo/docs/guide'), '/repo/docs/guide/img/chart.png')
+  assert.equal(resolveMarkdownImagePath('../shared.png', 'C:/C#/docs/guide'), 'C:/C%23/docs/shared.png')
+  assert.equal(resolveMarkdownImagePath('../../../../root.png', 'C:/repo/docs'), 'C:/root.png')
+
+  // Cross-session Markdown preview in WorkspacePaneBody uses entry.sessionId rather than the panel sessionId.
+  requests.length = 0
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-read') {
+      return { kind: 'markdown', path: 'docs/note.md', name: 'note.md', text: '![Cross](./pic%231.png)', size: 22 }
+    }
+    if (endpoint === 'markdown-image') {
+      requests.push(plain(body))
+      return { mime: 'image/png', bytes }
+    }
+    return {}
+  }
+  const crossView = mountDom(React.createElement(WorkspacePaneBody, {
+    sessionId: 'panel-session',
+    panel: { tabs: ['preview'], tab: 'preview', file: 'docs/note.md', fileSessionId: 'entry-session' },
+    team: { actions: { openFile() {}, revealFolder() {}, closeWorkspaceTab() {} }, chat: { on: () => () => {} } },
+    visible: true,
+  }))
+  try {
+    await flush(30)
+    assert.deepEqual(requests, [{ sessionId: 'entry-session', path: 'docs/pic%231.png' }])
+    assert.equal(crossView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+  } finally {
+    crossView.unmount()
+  }
+
+  // BtwCardView and SideChatView forward their sessionId so local Markdown images resolve.
+  requests.length = 0
+  const btwView = mountDom(React.createElement(BtwCardView, {
+    sessionId: 's-current',
+    card: { id: 'c1', partId: 's-part', status: 'answered', question: 'q', answer: '![Aside](aside.png)' },
+    actions: { deleteBtw: async () => ({ deleted: false }), reportError() {} },
+  }))
+  const sideView = mountDom(React.createElement(SideChatView, {
+    subject: 's-side',
+    chat: { id: 'sc1', entries: [{ id: 'e1', status: 'answered', question: 'q', answer: '![Side](side.png)' }] },
+    roster: { prefs: {} },
+    actions: {},
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [
+      { sessionId: 's-part', path: 'aside.png' },
+      { sessionId: 's-side', path: 'side.png' },
+    ])
+    assert.equal(btwView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+    assert.equal(sideView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+  } finally {
+    btwView.unmount()
+    sideView.unmount()
     sandbox.__testCall = previousCall
   }
 })
@@ -1104,7 +1269,7 @@ test('WorkspacePaneBody reveals folders in FileTree (including when workspace-re
   }))
   try {
     await flush(30)
-    assert.deepEqual(plain(revealed), [{ path: 'app/ui', sessionId: 'b1' }])
+    assert.deepEqual(plain(revealed), [{ path: '/repo/app/ui', sessionId: 'b1' }])
     assert.deepEqual(plain(closed), ['preview'])
   } finally {
     dirView.unmount()
@@ -1238,8 +1403,9 @@ test('every t() key in app/ui/src exists across all supported locales and previo
 test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, single-tilde disabled, and math/table copy serialization', async () => {
   await ensureKatex()
 
-  // 1. Desktop CJK strong matches upstream DSH `cjkFriendlyStrong` (close-side punctuation rule),
-  //    single-tilde is disabled while double-tilde stays, and non-prose contexts suffer zero leaks.
+  // 1. Desktop CJK strong handles both closing-side (matching upstream DSH `cjkFriendlyStrong`)
+  //    and opening-side CJK punctuation (`预算先写**「待报价」**，`, `WWST**「认证」**API`),
+  //    while keeping pure ASCII CommonMark, single-tilde disabled, and non-prose contexts leak-free.
   const collectStrongText = (mdast) => {
     const out = []
     const plain = n => (n.value ?? (Array.isArray(n.children) ? n.children.map(plain).join('') : ''))
@@ -1257,7 +1423,6 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     '中文**重要！**后续',
     '中文**步骤（一）**说明',
     '前缀 **「含`code`标题」**后续',
-    '这是**“重要”**内容',
     '\\*\\*重要！\\*\\*后续',
     '[x](https://example.com "中文**重要！**后续")',
     '[x](<https://example.com/中文**重要！**后续>)',
@@ -1285,8 +1450,46 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     }
   }
 
+  // Opening-side and bidirectional CJK punctuation strong cases (beyond upstream close-only),
+  // plus negative matrix for non-opening punctuation (`@`, `#`, `/`, `-`, `%`, `&`) and pure ASCII.
+  const bidirectionalSamples = [
+    { md: '预算先写**「三星 Find 接入与认证：待报价」**，三星自家', strong: ['「三星 Find 接入与认证：待报价」'], em: [], literalStars: false },
+    { md: '主张写**「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」**。', strong: ['「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」'], em: [], literalStars: false },
+    { md: '这是**“重要”**内容', strong: ['“重要”'], em: [], literalStars: false },
+    { md: '支持**（可选）**功能与**(括号)**说明', strong: ['（可选）', '(括号)'], em: [], literalStars: false },
+    { md: '中文**"引号"**后面', strong: ['"引号"'], em: [], literalStars: false },
+    { md: '运行**`npm test`**验证与中文**`code`**后续', strong: ['npm test', 'code'], em: [], literalStars: false },
+    { md: '中文**[链接](https://example.com)**后续', strong: ['链接'], em: [], literalStars: false },
+    { md: 'WWST**「认证」**API 和 2026**（草案）**v2', strong: ['「认证」', '（草案）'], em: [], literalStars: false },
+    { md: '**中文**「补充」**更多**', strong: ['中文', '更多'], em: [], literalStars: false },
+    { md: '*一**中文**，后面*', strong: ['中文'], em: ['一中文，后面'], literalStars: false },
+    { md: '中文**@mention**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**#tag**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**/tmp**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**-flag**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**%s**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**&foo**后续', strong: [], em: [], literalStars: true },
+    { md: 'foo**(bar)**baz', strong: [], em: [], literalStars: true },
+    { md: '**foo(bar)**baz', strong: [], em: [], literalStars: true },
+  ]
+  for (const { md: sample, strong: expectedStrongs, em: expectedEms, literalStars } of bidirectionalSamples) {
+    const sampleView = mountDom(React.createElement(MarkdownText, {
+      text: sample,
+      labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+    }))
+    try {
+      const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      const actualEms = Array.from(sampleView.host.querySelectorAll('em')).map(el => el.textContent)
+      assert.deepEqual(actualStrongs, expectedStrongs, `bidirectional CJK strong for: ${sample}`)
+      assert.deepEqual(actualEms, expectedEms, `no accidental <em> for: ${sample}`)
+      assert.equal(sampleView.host.textContent.includes('**'), literalStars, `literal ** expectation for: ${sample}`)
+    } finally {
+      sampleView.unmount()
+    }
+  }
+
   const md = [
-    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及这是**“字面”**内容和\\*\\*重要！\\*\\*后续。',
+    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及预算先写**「待报价」**，还有\\*\\*重要！\\*\\*后续。',
     '',
     '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
     '',
@@ -1319,8 +1522,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
   try {
     await flush()
     const strongs = Array.from(view.host.querySelectorAll('strong')).map(el => el.textContent)
-    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」'])
-    assert.ok(view.host.textContent.includes('这是**“字面”**内容'), 'opening-side-only CJK strong stays literal to match DSH plugin')
+    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」', '「待报价」'])
     assert.ok(view.host.textContent.includes('**重要！**后续'), 'escaped asterisks stay literal')
     const dels = Array.from(view.host.querySelectorAll('del')).map(el => el.textContent)
     assert.deepEqual(dels, ['已删除'], 'single ~ never triggers strikethrough while ~~ still works')
@@ -1331,7 +1533,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
     const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
     assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
-    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是**「y」**')
+    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是「y」')
     assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
 
     // 2. Copy selection restores `$...$` and `$$...$$` for math nodes, returns null for plain text.

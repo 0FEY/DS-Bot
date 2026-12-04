@@ -43,6 +43,7 @@ export class BotViews {
   #dormant = new Map()
   #tokens = new Map()
   #clients = new Map()
+  #drainingClients = new Map()
   #server
   #wss
   #address
@@ -170,7 +171,7 @@ export class BotViews {
       fallbackTitle: dormant?.title ?? '',
       sessions: new Map(), sessionMaps: new Map(), downloads: new Map(),
       downloadPath: this.#downloadPaths.get(botId), mainFrameId: undefined,
-      debuggerWired: false, debuggerAttached: false,
+      debuggerWired: false, debuggerAttached: false, pendingNativeDetaches: 0,
       initialLoading: false, rawInitialLoad: Promise.resolve(), initialLoad: Promise.resolve(),
       busy: 0,
       lastUsedAt: Date.now(), lastUsedSeq: ++this.#useSeq,
@@ -436,6 +437,18 @@ export class BotViews {
   }
 
   async forget(botId) {
+    for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
+    const clients = new Set([
+      ...(this.#clients.get(botId) ?? []),
+      ...(this.#drainingClients.get(botId) ?? []),
+    ])
+    for (const client of clients) {
+      void client.end?.()
+      try { client.socket.close() } catch {}
+      try { client.socket.terminate?.() } catch {}
+    }
+    this.#clients.delete(botId)
+    this.#drainingClients.delete(botId)
     for (const entry of [...this.#views.values()]) if (entry.botId === botId) await this.close(botId, entry.tabId)
     for (const [tabId, dormant] of [...this.#dormant]) {
       if (dormant.botId === botId) {
@@ -443,13 +456,6 @@ export class BotViews {
         this.#onChange({ type: 'closed', botId, tabId })
       }
     }
-    const clients = [...(this.#clients.get(botId) ?? [])]
-    for (const client of clients) {
-      try { client.socket.close() } catch {}
-      try { client.socket.terminate?.() } catch {}
-    }
-    this.#clients.delete(botId)
-    for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
     this.#downloadPaths.delete(botId)
     this.#downloadRoots.delete(botId)
     this.#held.delete(botId)
@@ -559,17 +565,20 @@ export class BotViews {
       this.#releaseDebugger(entry)
       if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close({ waitForBeforeUnload: false })
     }
-    for (const clients of this.#clients.values()) {
-      for (const client of clients) {
-        try { client.socket.close() } catch {}
-        try { client.socket.terminate?.() } catch {}
-      }
+    const allClients = new Set()
+    for (const clients of this.#clients.values()) for (const client of clients) allClients.add(client)
+    for (const clients of this.#drainingClients.values()) for (const client of clients) allClients.add(client)
+    for (const client of allClients) {
+      void client.end?.()
+      try { client.socket.close() } catch {}
+      try { client.socket.terminate?.() } catch {}
     }
     this.#views.clear()
     this.#dormant.clear()
     this.#waiting.clear()
     this.#tokens.clear()
     this.#clients.clear()
+    this.#drainingClients.clear()
     this.#wss.close()
     this.#server.close()
   }
@@ -582,15 +591,22 @@ export class BotViews {
     this.#held.add(botId)
     for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
     const clients = [...(this.#clients.get(botId) ?? [])]
+    const endings = []
+    for (const client of clients) endings.push(client.end?.({ detachNative: true }))
+    await Promise.all(endings)
     for (const client of clients) {
-      for (const route of client.sessions.values()) {
-        if (!route.nativeId) continue
-        await route.entry.view.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: route.nativeId }).catch(() => {})
-      }
-      client.socket.close()
-      client.socket.terminate()
+      try { client.socket.close() } catch {}
+      try { client.socket.terminate?.() } catch {}
+      this.#dropDrainingClient(botId, client)
     }
     return true
+  }
+
+  #dropDrainingClient(botId, clientState) {
+    const draining = this.#drainingClients.get(botId)
+    if (draining === undefined) return
+    draining.delete(clientState)
+    if (draining.size === 0) this.#drainingClients.delete(botId)
   }
 
   #touch(entry) {
@@ -839,6 +855,7 @@ export class BotViews {
       entry.mainFrameId = undefined
       return
     }
+    if (entry.pendingNativeDetaches > 0) return
     const debuggerApi = contents.debugger
     if (entry.debuggerAttached || debuggerApi.isAttached?.() === true) {
       try { debuggerApi.detach?.() } catch {}
@@ -889,13 +906,83 @@ export class BotViews {
 
   #connect(socket, botId) {
     const sessions = new Map()
-    const clientState = { socket, botId, autoAttach: false, discover: false, attach: undefined, sessions }
+    const clientState = { socket, botId, autoAttach: false, discover: false, attach: undefined, sessions, closed: false, end: undefined }
     const clients = this.#clients.get(botId) ?? new Set()
     clients.add(clientState)
     this.#clients.set(botId, clients)
     const targets = () => [...this.#views.values()].filter(entry => entry.botId === botId)
     const info = entry => this.#targetInfo(entry)
+    const isActive = () => clientState.closed !== true && this.#disposed !== true && socket.readyState === 1
+    const publishDetached = entry => {
+      if (this.#views.get(entry.tabId) === entry && !entry.view.webContents.isDestroyed()) {
+        this.#onChange({ type: 'changed', ...this.#state(entry) })
+      }
+    }
+    const dropEntrySessions = (entry, { releaseDebugger = true } = {}) => {
+      const had = entry.sessions.delete(socket)
+      entry.sessionMaps.delete(socket)
+      let removed = had
+      for (const [sessionId, route] of [...sessions]) {
+        if (route.entry === entry) {
+          sessions.delete(sessionId)
+          removed = true
+        }
+      }
+      if (removed && releaseDebugger) this.#releaseDebugger(entry)
+      if (had) publishDetached(entry)
+    }
+    const detachNativeRoute = async route => {
+      route.entry.pendingNativeDetaches += 1
+      try {
+        await route.entry.view.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: route.nativeId })
+      } catch {} finally {
+        route.entry.pendingNativeDetaches = Math.max(0, route.entry.pendingNativeDetaches - 1)
+        this.#releaseDebugger(route.entry)
+      }
+    }
+    const detachNativeSessions = routes => Promise.all(routes.map(route => detachNativeRoute(route))).then(() => {})
+    const pending = []
+    let draining = false
+    let ending
+    const end = ({ detachNative = false } = {}) => {
+      if (ending) return ending
+      clientState.closed = true
+      pending.length = 0
+      const nativeRoutes = new Map()
+      const affected = new Set()
+      for (const route of sessions.values()) {
+        if (route?.entry) affected.add(route.entry)
+        if (detachNative && route?.nativeId && !nativeRoutes.has(route.nativeId)) nativeRoutes.set(route.nativeId, route)
+      }
+      for (const entry of this.#views.values()) {
+        if (entry.botId === botId && entry.sessions.has(socket)) affected.add(entry)
+      }
+      const affectedEntries = [...affected]
+      const deferRelease = detachNative && nativeRoutes.size > 0
+      if (deferRelease) {
+        ending = detachNativeSessions([...nativeRoutes.values()]).finally(() => {
+          for (const entry of affectedEntries) this.#releaseDebugger(entry)
+        })
+      } else {
+        ending = Promise.resolve()
+      }
+      for (const entry of affectedEntries) dropEntrySessions(entry, { releaseDebugger: !deferRelease })
+      sessions.clear()
+      clients.delete(clientState)
+      if (clients.size === 0 && this.#clients.get(botId) === clients) this.#clients.delete(botId)
+      // Keep open sockets visible to concurrent forget()/dispose() while hold() awaits
+      // native child detaches, so they can be closed immediately without waiting.
+      if (socket.readyState !== 3) {
+        const drainingSet = this.#drainingClients.get(botId) ?? new Set()
+        drainingSet.add(clientState)
+        this.#drainingClients.set(botId, drainingSet)
+        socket.once('close', () => this.#dropDrainingClient(botId, clientState))
+      }
+      return ending
+    }
+    clientState.end = end
     const attach = entry => {
+      if (!isActive() || entry === undefined || this.#views.get(entry.tabId) !== entry || entry.view.webContents.isDestroyed()) return undefined
       const existing = entry.sessions.get(socket)
       if (existing) return existing
       this.#touch(entry)
@@ -906,22 +993,27 @@ export class BotViews {
       entry.sessionMaps.set(socket, sessions)
       this.#send(socket, { method: 'Target.attachedToTarget', params: { sessionId, targetInfo: info(entry), waitingForDebugger: false } })
       this.#onChange({ type: 'changed', ...this.#state(entry) })
+      if (!isActive()) {
+        dropEntrySessions(entry)
+        return undefined
+      }
       return sessionId
     }
     clientState.attach = attach
-    let commandQueue = Promise.resolve()
-    socket.on('message', raw => {
-      commandQueue = commandQueue.then(async () => {
-        let request
-        try { request = JSON.parse(raw.toString()) } catch { return }
-        const { id, method, params = {}, sessionId } = request
-        const reply = result => {
-          this.#send(socket, { id, result, ...(sessionId ? { sessionId } : {}) })
-        }
-        const fail = error => {
-          this.#send(socket, { id, error: { code: -32000, message: String(error?.message ?? error) }, ...(sessionId ? { sessionId } : {}) })
-        }
-        try {
+    const handleMessage = async raw => {
+      if (!isActive()) return
+      let request
+      try { request = JSON.parse(raw.toString()) } catch { return }
+      const { id, method, params = {}, sessionId } = request
+      const reply = result => {
+        if (!isActive()) return
+        this.#send(socket, { id, result, ...(sessionId ? { sessionId } : {}) })
+      }
+      const fail = error => {
+        if (!isActive()) return
+        this.#send(socket, { id, error: { code: -32000, message: String(error?.message ?? error) }, ...(sessionId ? { sessionId } : {}) })
+      }
+      try {
         if (method === 'Browser.getVersion') { reply({ protocolVersion: '1.3', product: `Chrome/${process.versions.chrome}`, userAgent: `Electron/${process.versions.electron} Chrome/${process.versions.chrome}`, jsVersion: process.versions.v8 }); return }
         if (method === 'Browser.setDownloadBehavior') {
           const allowsDownloads = params.behavior === 'allow' || params.behavior === 'allowAndName'
@@ -950,6 +1042,7 @@ export class BotViews {
         if (method === 'Target.attachToTarget') {
           const entry = this.#owned(botId, params.targetId)
           const attached = attach(entry)
+          if (attached === undefined) return
           this.#send(socket, { id, result: { sessionId: attached } })
           return
         }
@@ -967,16 +1060,10 @@ export class BotViews {
           const route = sessions.get(params.sessionId)
           if (route) {
             if (route.nativeId) {
-              await route.entry.view.webContents.debugger.sendCommand('Target.detachFromTarget', { sessionId: route.nativeId }).catch(() => {})
+              await detachNativeRoute(route)
               sessions.delete(params.sessionId)
             } else {
-              route.entry.sessions.delete(socket)
-              route.entry.sessionMaps.delete(socket)
-              for (const [sid, candidate] of [...sessions]) {
-                if (candidate.entry === route.entry) sessions.delete(sid)
-              }
-              this.#releaseDebugger(route.entry)
-              if (!route.entry.view.webContents.isDestroyed()) this.#onChange({ type: 'changed', ...this.#state(route.entry) })
+              dropEntrySessions(route.entry)
             }
           }
           reply({}); return
@@ -997,27 +1084,31 @@ export class BotViews {
           const nativeParams = { ...params }
           if (nativeParams.frameId === route.entry.tabId) nativeParams.frameId = route.entry.mainFrameId
           const result = await route.entry.view.webContents.debugger.sendCommand(method, nativeParams, route.nativeId)
+          if (!isActive() || sessions.get(sessionId) !== route) return
           reply(this.#framePayload(route.entry, method, result))
           return
         }
         if (['Browser.getBrowserCommandLine', 'Browser.getWindowForTarget', 'Target.setDiscoverTargets'].includes(method)) { reply({}); return }
         throw new Error(`Unsupported CDP method: ${method}`)
-        } catch (error) { fail(error) }
-      })
-    })
-    socket.on('close', () => {
-      for (const entry of targets()) {
-        const had = entry.sessions.delete(socket)
-        entry.sessionMaps.delete(socket)
-        if (had) {
-          this.#releaseDebugger(entry)
-          if (!entry.view.webContents.isDestroyed()) this.#onChange({ type: 'changed', ...this.#state(entry) })
+      } catch (error) { fail(error) }
+    }
+    const drain = async () => {
+      if (draining) return
+      draining = true
+      try {
+        while (isActive() && pending.length > 0) {
+          try { await handleMessage(pending.shift()) } catch {}
         }
+      } catch {} finally {
+        draining = false
       }
-      sessions.clear()
-      clients.delete(clientState)
-      if (clients.size === 0) this.#clients.delete(botId)
+    }
+    socket.on('message', raw => {
+      if (!isActive()) return
+      pending.push(raw)
+      void drain()
     })
+    socket.on('close', () => { void end() })
   }
 
   #targetInfo(entry) {

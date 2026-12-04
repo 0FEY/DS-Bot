@@ -10,11 +10,12 @@ import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/sec
 import { call } from './api.js'
 import { BotMark } from './mark.js'
 import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon } from './icons.js'
-import { dateLocale, t } from './i18n.js'
+import { t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
-import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
-import { clockLabel, messageClock } from './text.js'
+import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from './overlay-hooks.js'
+import { messagePopupRoot } from './popup-ownership.js'
+import { clockLabel, clockTime, messageClock } from './text.js'
 import { messageAnchor } from './message-jump.js'
 import { useFold } from './fold.js'
 
@@ -203,8 +204,12 @@ function loadEarlierImage(sessionId, attachmentId, preview = true) {
   return promise
 }
 
-function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, onClose }) {
+function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, alt, onClose }) {
   const [fullSrc, setFullSrc] = useState(null)
+  const open = popupRoot !== null
+  const dialog = useRef(null)
+  const closeButton = useRef(null)
+  useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton })
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
   useEffect(() => {
     if (!open || !sessionId || !attachmentId) {
@@ -217,9 +222,10 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
     })
     return () => { alive = false }
   }, [open, sessionId, attachmentId])
-  if (!open || typeof document === 'undefined' || !document.body) return null
+  if (!open || !popupRoot) return null
   const shown = fullSrc || previewSrc
   return createPortal(h('div', {
+    ref: dialog,
     className: 'bt-lightbox',
     role: 'dialog',
     'aria-modal': true,
@@ -227,6 +233,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
     onClick: (event) => { if (event.target === event.currentTarget) onClose() },
   },
   h('button', {
+    ref: closeButton,
     type: 'button',
     className: 'bt-lightbox-close',
     'aria-label': t('Close'),
@@ -235,7 +242,7 @@ function EarlierImageLightbox({ open, previewSrc, sessionId, attachmentId, alt, 
   }, h(CloseIcon)),
   h('figure', { className: 'bt-lightbox-fig' },
     h('img', { className: 'bt-lightbox-img', src: shown, alt }),
-    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), document.body)
+    alt ? h('figcaption', { className: 'bt-lightbox-cap' }, alt) : null)), popupRoot)
 }
 
 function EarlierUserImage({ sessionId, attachment }) {
@@ -243,7 +250,7 @@ function EarlierUserImage({ sessionId, attachment }) {
   const attachmentId = attachment?.attachmentId
   const cacheKey = sessionId && attachmentId ? `${sessionId}:${attachmentId}:p` : undefined
   const [src, setSrc] = useState(() => (cacheKey ? lruGet(earlierImageCache, cacheKey) ?? null : null))
-  const [zoomed, setZoomed] = useState(false)
+  const [popupRoot, setPopupRoot] = useState(null)
 
   useEffect(() => {
     if (!sessionId || !attachmentId) return undefined
@@ -267,9 +274,9 @@ function EarlierUserImage({ sessionId, attachment }) {
       className: 'bt-uimg-btn',
       title: name,
       'aria-label': name,
-      onClick: () => setZoomed(true),
+      onClick: event => setPopupRoot(messagePopupRoot(event.currentTarget)),
     }, h('img', { className: 'bt-uimg', src, alt: name, loading: 'lazy' })),
-    h(EarlierImageLightbox, { open: zoomed, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setZoomed(false) }))
+    h(EarlierImageLightbox, { popupRoot, previewSrc: src, sessionId, attachmentId, alt: name, onClose: () => setPopupRoot(null) }))
 }
 
 // Rich attachment cards for earlier-part user messages in plugin mode, matching
@@ -371,7 +378,7 @@ function CopyButton({ text }) {
   return h('button', { type: 'button', className: 'bt-tool', 'aria-label': copied ? t('Copied') : t('Copy'), title: copied ? t('Copied') : t('Copy'), onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon))
 }
 
-const clock = time => (typeof time === 'number' ? new Date(time).toLocaleTimeString(dateLocale(), { hour: 'numeric', minute: '2-digit' }) : undefined)
+const clock = time => (typeof time === 'number' ? clockTime(time) : undefined)
 
 // A message that came in over IM or the local API names its source: "via Telegram" or "via API · <Token>".
 export const viaOf = (source, roster) => {

@@ -11,6 +11,7 @@ import { install as installContextRuntime } from '../src/host/context-runtime.js
 import { install as installGroups } from '../src/host/groups.js'
 import { install as installParts } from '../src/host/parts.js'
 import { install as installPrompt } from '../src/host/prompt.js'
+import { redactor } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 
 function makeMockCtx() {
@@ -214,6 +215,9 @@ test('read_own_chat structured archive: overview, tool/file/error search, browse
     ledger: { importer() {}, append() {}, tail() { return [] }, read() { return [] }, after() { return [] }, records() { return [] }, lastSeq() { return 0 } },
     warn() {},
     redactSecrets: text => String(text).replace(/TOKEN_SECRET_42/g, '[REDACTED]'),
+    groupVaultMask: id => id === 'grp-r1-1'
+      ? redactor([], { anonymous: true, metadata: [{ name: 'PRIVATE_KEY', purpose: 'private vault purpose' }] })
+      : undefined,
     pickRoom(ref, self) {
       const room = Object.values(rt.state.rooms).find(r => r.id === ref || r.name === ref)
       if (!room) return { error: `Unknown group "${ref}".` }
@@ -243,6 +247,21 @@ test('read_own_chat structured archive: overview, tool/file/error search, browse
   assert.doesNotMatch(overview, /b2-task/, 'other Bot tasks must never appear')
   assert.match(overview, /"CoreTeam" \(1 part\)/)
 
+  sessionEvents.get('grp-r1-1').push(
+    { seq: 2, time: 202, type: 'tool/call', data: { callId: 'vault-call', name: 'vault_shell', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose' }) } },
+    { seq: 3, time: 203, type: 'tool/result', data: { message: { toolCallId: 'vault-call', ok: true, content: [{ type: 'text', text: '[secret]' }] } } },
+    { seq: 4, time: 204, type: 'tool/call', data: { callId: 'native-call', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose' }) } },
+    { seq: 5, time: 205, type: 'tool/result', data: { message: { toolCallId: 'native-call', ok: false, content: [{ type: 'text', text: 'Use vault_shell in the foreground.' }] } } },
+  )
+  const vault = await readOwnChat.execute({ call_id: 'vault-call', group: 'CoreTeam' }, dmExec)
+  assert.match(vault, /vault_shell/)
+  assert.match(vault, /\[secret\]/)
+  assert.doesNotMatch(vault, /PRIVATE_KEY|private vault purpose/)
+  const native = await readOwnChat.execute({ call_id: 'native-call', group: 'CoreTeam' }, dmExec)
+  assert.match(native, /bash \(native-call, error\) · echo \$\[secret\]/)
+  assert.match(native, /Use vault_shell in the foreground\./)
+  assert.doesNotMatch(native, /PRIVATE_KEY|private vault purpose/)
+
   // 2) Tool search by Chinese/English query, tool name, normalized file path, and only_errors — with redaction.
   const byChineseTool = await readOwnChat.execute({ view: 'tools', query: '令牌校验' }, dmExec)
   assert.match(byChineseTool, /read_file\(src\\auth\\middleware\.js\) -> ok \[call_id: call-read-auth\]/)
@@ -262,7 +281,7 @@ test('read_own_chat structured archive: overview, tool/file/error search, browse
   const combined = await readOwnChat.execute({ query: 'retry', scope: 'all' }, dmExec)
   assert.match(combined, /Messages \(exact, oldest first\):/)
   assert.match(combined, /Patched retry backoff/)
-  assert.match(combined, /Tool calls \(oldest first; pass call_id for full output\):/)
+  assert.match(combined, /Tool calls \(oldest first; pass call_id and around to read the matching output\):/)
   assert.match(combined, /call-edit-retry/)
 
   // 4) Default message search miss still starts with canonical prefix and hints matching tool calls.
@@ -789,4 +808,290 @@ test('Round 2 regressions: explicit task inheritedSegments with throughSeq, incl
   assert.equal(fallbackBrowse.lines.length, 1)
   assert.equal(fallbackBrowse.firstSeq, 3)
   assert.equal(fallbackBrowse.hasEarlier, true)
+})
+
+test('Follow-up review regressions: PTC subcalls, read_own_chat self-exclusion, group file lookup privacy, empty part nav, combined limit, and log fallback parity', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-2717-fu-'))
+  const ctx = makeMockCtx()
+  t.after(async () => {
+    await ctx.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  // Seed a v6 database with existing messages to verify v6 -> v7 upgrades in place without wiping messages.
+  const preDb = new DatabaseSync(join(home, 'chat-index.sqlite'))
+  preDb.exec(`
+    CREATE TABLE messages (id INTEGER PRIMARY KEY, text, session, seq, time, who);
+    CREATE INDEX messages_session_seq ON messages (session, seq);
+    CREATE INDEX messages_session_time ON messages (session, time DESC);
+    CREATE VIRTUAL TABLE lines USING fts5(text, session UNINDEXED, seq UNINDEXED, time UNINDEXED, who UNINDEXED, content = 'messages', content_rowid = 'id', tokenize = 'trigram');
+    CREATE TABLE tool_calls (session TEXT NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', PRIMARY KEY (session, call_id));
+    CREATE TABLE tool_outputs (id INTEGER PRIMARY KEY, session TEXT NOT NULL, seq INTEGER NOT NULL, call_id TEXT NOT NULL, time INTEGER NOT NULL, name TEXT NOT NULL, ok INTEGER NOT NULL, args TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, UNIQUE (session, seq));
+    CREATE VIRTUAL TABLE tool_lines USING fts5(name, args, files, text, session UNINDEXED, seq UNINDEXED, call_id UNINDEXED, time UNINDEXED, ok UNINDEXED, content = 'tool_outputs', content_rowid = 'id', tokenize = 'trigram');
+    CREATE TABLE tool_marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, sealed INTEGER NOT NULL);
+    CREATE TABLE marks (session TEXT PRIMARY KEY, through INTEGER NOT NULL, keep INTEGER NOT NULL, sealed INTEGER NOT NULL, turn INTEGER NOT NULL);
+    INSERT INTO messages (text, session, seq, time, who) VALUES ('Preserved v6 message', 'dm-p1', 1, 10, 'user');
+    INSERT INTO lines (rowid, text, session, seq, time, who) VALUES (1, 'Preserved v6 message', 'dm-p1', 1, 10, 'user');
+    INSERT INTO marks VALUES ('dm-p1', 10, 1, 1, 0);
+    PRAGMA user_version = 6;
+  `)
+  preDb.close()
+
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    bots: {
+      b1: {
+        id: 'b1',
+        name: 'Builder',
+        sessionId: 'dm-p2',
+        createdAt: 1,
+        segments: [{ sessionId: 'dm-p1', endedAt: 100 }],
+        tasks: [{ id: 'task-secret-id', title: 'Private task', status: 'done', startedAt: 10, endedAt: 20, sessionId: 'task-s1', segments: [] }],
+      },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Ops', members: ['b1'], mode: 'admin', admin: 'b1', named: true, createdAt: 1, sessions: { b1: 'g-1' }, segments: {}, log: [], seq: 0, seen: {} },
+    },
+    exchanges: [],
+    prefs: {},
+  }))
+
+  const sessionEvents = new Map([
+    ['dm-p1', [
+      { seq: 0, time: 10, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, time: 11, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Update notes.md for release deploy' }] } },
+      // Real file edit
+      { seq: 2, time: 12, type: 'tool/call', data: { callId: 'c-edit', name: 'edit_file', arguments: JSON.stringify({ path: 'docs/notes.md' }) } },
+      { seq: 3, time: 13, type: 'tool/result', data: { message: { toolCallId: 'c-edit', ok: true, content: [{ type: 'text', text: 'Edited docs/notes.md for release deploy' }] } } },
+      // Programmatic run_code subcall (PTC) that fails on src/deploy.js
+      { seq: 4, time: 14, type: 'tool/ptc-dispatch-start', data: { subCallId: 'ptc-sub-1', name: 'edit_file', arguments: JSON.stringify({ path: 'src/deploy.js' }) } },
+      { seq: 5, time: 15, type: 'tool/ptc-dispatch', data: { subCallId: 'ptc-sub-1', name: 'edit_file', isError: true, error: 'PTC_PATCH_CONFLICT on src/deploy.js' } },
+      // Subsequent read_own_chat lookup for notes.md — must NOT pollute file history or tool counts!
+      { seq: 6, time: 16, type: 'tool/call', data: { callId: 'c-lookup-self', name: 'read_own_chat', arguments: JSON.stringify({ file: 'notes.md', query: 'release' }) } },
+      { seq: 7, time: 17, type: 'tool/result', data: { message: { toolCallId: 'c-lookup-self', ok: true, content: [{ type: 'text', text: 'Your own chat, tool calls: edit_file(docs/notes.md) release' }] } } },
+      { seq: 8, time: 18, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done with release deploy.' }] } } },
+    ]],
+    // Fresh empty rollover part 2 (only the asking turn).
+    ['dm-p2', [
+      { seq: 0, time: 200, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, time: 201, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Check earlier part' }] } },
+    ]],
+    ['g-1', []],
+    ['task-s1', []],
+  ])
+
+  ctx.sessionController = {
+    async page({ address, throughSeq, beforeSeq }) {
+      const all = sessionEvents.get(address.sessionId) ?? []
+      const filtered = all.filter(ev => (throughSeq === undefined || ev.seq <= throughSeq) && (beforeSeq === undefined || ev.seq < beforeSeq))
+      return { records: filtered.map(event => ({ event })), hasMore: false, cursor: filtered.at(-1)?.seq }
+    },
+  }
+  const rt = {
+    ctx,
+    home,
+    statePath: join(home, 'state.json'),
+    config: {},
+    teamTools: [],
+    roomProgress: new Map(),
+    ledger: { importer() {}, append() {}, tail() { return [] }, read() { return [] }, after() { return [] }, records() { return [] }, lastSeq() { return 0 } },
+    warn() {},
+    pickRoom(ref, self) {
+      const room = Object.values(rt.state.rooms).find(r => r.id === ref || r.name === ref)
+      if (!room) return { error: `Unknown group "${ref}".` }
+      if (!room.members.includes(self)) return { error: `You are not in "${room.name}".` }
+      return { room }
+    },
+  }
+  installStore(rt)
+  installContextRuntime(rt)
+  installChatIndex(rt)
+  installParts(rt)
+  installGroups(rt)
+  await rt.load()
+
+  const readOwnChat = rt.teamTools.find(tool => tool.name === 'read_own_chat')
+  const dmExec = { agent: { id: 'dm-p2' } }
+  const grpExec = { agent: { id: 'g-1' } }
+
+  // 1) P1-1: `read_own_chat({ file: "notes.md", limit: 1 })` returns the real `edit_file`, NOT the prior `read_own_chat` call,
+  //    and `overview` counts only real tools (2 tools: c-edit + ptc-sub-1, 1 error), while explicit `call_id` recall still works.
+  const fileHit = await readOwnChat.execute({ file: 'notes.md', limit: 1 }, dmExec)
+  assert.match(fileHit, /edit_file\(docs\/notes\.md\) -> ok \[call_id: c-edit\]/)
+  assert.doesNotMatch(fileHit, /c-lookup-self/)
+  const overview = await readOwnChat.execute({ view: 'overview' }, dmExec)
+  assert.match(overview, /part 1 .* · 1 msg, 2 tools \(1 err\)/)
+  const selfRecall = await readOwnChat.execute({ call_id: 'c-lookup-self' }, dmExec)
+  assert.match(selfRecall, /read_own_chat \(c-lookup-self, ok\)/)
+
+  // Verify v6 -> v7 in-place upgrade preserved existing `messages` row and bumped user_version to 7.
+  const dbCheck = new DatabaseSync(join(home, 'chat-index.sqlite'))
+  try {
+    assert.equal(dbCheck.prepare('PRAGMA user_version').get().user_version, 7)
+    const msgRow = dbCheck.prepare('SELECT text FROM messages WHERE session = ? AND seq = 1').get('dm-p1')
+    assert.equal(msgRow?.text, 'Preserved v6 message')
+  } finally {
+    dbCheck.close()
+  }
+
+  // 2) P1-3: Programmatic `run_code` PTC subcall (`subCallId` + `tool/ptc-dispatch`) is searchable by tool/file/errors and recallable by call_id.
+  const ptcErr = await readOwnChat.execute({ tool: 'edit_file', only_errors: true }, dmExec)
+  assert.match(ptcErr, /edit_file\(src\/deploy\.js\) -> error \[call_id: ptc-sub-1\]/)
+  assert.match(ptcErr, /PTC_PATCH_CONFLICT/)
+  const ptcRecall = await readOwnChat.execute({ call_id: 'ptc-sub-1' }, dmExec)
+  assert.match(ptcRecall, /edit_file \(ptc-sub-1, error\)/)
+  assert.match(ptcRecall, /PTC_PATCH_CONFLICT on src\/deploy\.js/)
+
+  // 3) P1-2: Cross-boundary group lookup by `file` or `task` never leaks private file path or internal task id in group transcript.
+  await readOwnChat.execute({ file: '/workspace/private-plan.md' }, grpExec)
+  await readOwnChat.execute({ task: 'task-secret-id' }, grpExec)
+  const lookupTexts = rt.state.rooms.r1.log.filter(row => row.kind === 'lookup').map(row => row.text)
+  assert.deepEqual(lookupTexts, ['file', 'task'])
+  assert.equal(lookupTexts.some(text => text.includes('private-plan') || text.includes('task-secret-id')), false)
+
+  // P1-1 convergence: substring `tool: "read"` (targeting read_file) must NEVER leak `read_own_chat`.
+  const toolReadOnly = await readOwnChat.execute({ tool: 'read', file: 'notes.md', limit: 5 }, dmExec)
+  assert.doesNotMatch(toolReadOnly, /c-lookup-self/)
+  const toolExactArchive = await readOwnChat.execute({ tool: 'read_own_chat', limit: 5 }, dmExec)
+  assert.match(toolExactArchive, /c-lookup-self/)
+
+  // 4) P2-1 & reciprocal cursor: empty fresh rollover part 2 jumps to part 1, while out-of-range
+  //    cursors on non-empty part 1 stay inside part 1 with reciprocal cursors.
+  const emptyBrowse = await readOwnChat.execute({ view: 'browse' }, dmExec)
+  assert.match(emptyBrowse, /No messages in your own chat part 2 for that range\./)
+  assert.match(emptyBrowse, /Next page: pass view: "browse", part: 1 \(earlier part\)/)
+  const pastTailBrowse = await readOwnChat.execute({ view: 'browse', part: 1, after_seq: 99 }, dmExec)
+  assert.match(pastTailBrowse, /part: 1, before_seq: 100/)
+  const beforeHeadBrowse = await readOwnChat.execute({ view: 'browse', part: 1, before_seq: 1 }, dmExec)
+  assert.match(beforeHeadBrowse, /part: 1, after_seq: 0/)
+
+  // 5) P2-2: Combined search (`scope: "all"`) strictly obeys total `limit` and includes `and around` hint.
+  const combinedOne = await readOwnChat.execute({ query: 'Preserved', scope: 'all', limit: 1 }, dmExec)
+  const combinedMatches = combinedOne.match(/\[part \d+ #\d+/g) ?? []
+  assert.equal(combinedMatches.length, 1)
+  const combinedTwo = await readOwnChat.execute({ query: 'deploy', scope: 'all', limit: 2 }, dmExec)
+  assert.match(combinedTwo, /pass call_id and around to read the matching output/)
+  assert.ok(((combinedTwo.match(/\[part \d+ #\d+/g) ?? []).length) <= 2)
+
+  // 6) P2-3: No-SQLite fallback parity: cursor-aware backward `scanBrowsePart` past HISTORY_SCAN_PAGES
+  //    and partial/OR + CJK bigram fallback in `scanToolCalls` (with PTC subcalls + read_own_chat exclusion).
+  const homeNoDb = mkdtempSync(join(tmpdir(), 'ds-bot-2717-nosql-'))
+  const ctx2 = makeMockCtx()
+  t.after(async () => {
+    await ctx2.dispose()
+    rmSync(homeNoDb, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+  mkdirSync(join(homeNoDb, 'chat-index.sqlite'), { recursive: true })
+  writeFileSync(join(homeNoDb, 'state.json'), JSON.stringify({
+    version: 1,
+    revision: 1,
+    bots: { b1: { id: 'b1', name: 'Builder', sessionId: 'big-s1', createdAt: 1, segments: [] } },
+    rooms: {},
+    exchanges: [],
+    prefs: {},
+  }))
+  const bigEvents = [
+    { seq: 0, time: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, time: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'OLDEST_HISTORY_ENTRY' }] } },
+    { seq: 2, time: 3, type: 'tool/ptc-dispatch-start', data: { subCallId: 'ptc-fallback', name: 'bash', arguments: JSON.stringify({ command: 'deploy' }) } },
+    { seq: 3, time: 4, type: 'tool/ptc-dispatch', data: { subCallId: 'ptc-fallback', name: 'bash', isError: true, error: 'BUILD_ONLY_TOKEN 历史记录归档', arguments: JSON.stringify({ command: 'deploy', path: 'scripts/deploy.sh' }) } },
+    // PTC completion with error: null, string content, and completion-only arguments (no start event in window)
+    { seq: 4, time: 5, type: 'tool/ptc-dispatch', data: { subCallId: 'ptc-ok-str', name: 'read_file', error: null, content: 'STRING_CONTENT_OK', arguments: JSON.stringify({ path: 'src/completion-only.js' }) } },
+    { seq: 5, time: 6, type: 'tool/call', data: { callId: 'c-self-2', name: 'read_own_chat', arguments: JSON.stringify({ file: 'deploy' }) } },
+    { seq: 6, time: 7, type: 'tool/result', data: { message: { toolCallId: 'c-self-2', ok: true, content: [{ type: 'text', text: 'BUILD_ONLY_TOKEN' }] } } },
+  ]
+  // Append enough turns to exceed HISTORY_SCAN_PAGES when paging 2 events per page.
+  for (let i = 0; i < 30; i += 1) {
+    const base = 10 + i * 2
+    bigEvents.push({ seq: base, time: base, type: 'turn/start', data: { turn: i + 2 } })
+    bigEvents.push({ seq: base + 1, time: base + 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: i === 29 ? 'Filler message #29 CAP_BOTH_HIT' : `Filler message #${i}` }] } })
+  }
+  bigEvents.push(
+    { seq: 80, time: 80, type: 'tool/ptc-dispatch', data: { subCallId: 'ptc-cap-1', name: 'bash', content: 'CAP_BOTH_HIT tool 1' } },
+    { seq: 81, time: 81, type: 'tool/ptc-dispatch', data: { subCallId: 'ptc-cap-2', name: 'bash', content: 'CAP_BOTH_HIT tool 2' } },
+  )
+  const tailSeq = bigEvents.at(-1).seq
+  ctx2.sessionController = {
+    async page({ throughSeq, beforeSeq, maxMessages }) {
+      // Faithfully enforce DSH's `throughSeq <= observation.cursor` guard.
+      if (throughSeq !== undefined && throughSeq > tailSeq) {
+        throw Object.assign(new Error(`throughSeq ${throughSeq} exceeds cursor ${tailSeq}`), { code: 'gateway/bad-request' })
+      }
+      const filtered = bigEvents.filter(ev => (throughSeq === undefined || ev.seq <= throughSeq) && (beforeSeq === undefined || ev.seq < beforeSeq))
+      const pageSize = Math.min(maxMessages ?? 2, 2)
+      const slice = filtered.slice(-pageSize)
+      return { records: slice.map(event => ({ event })), hasMore: filtered.length > slice.length, cursor: filtered.at(-1)?.seq }
+    },
+  }
+  const rt2 = {
+    ctx: ctx2,
+    home: homeNoDb,
+    statePath: join(homeNoDb, 'state.json'),
+    config: {},
+    teamTools: [],
+    roomProgress: new Map(),
+    ledger: { importer() {}, append() {}, tail() { return [] }, read() { return [] }, after() { return [] }, records() { return [] }, lastSeq() { return 0 } },
+    warn() {},
+    pickRoom() { return { error: 'no rooms' } },
+  }
+  installStore(rt2)
+  installContextRuntime(rt2)
+  installChatIndex(rt2)
+  installParts(rt2)
+  installGroups(rt2)
+  await rt2.load()
+
+  // Future beforeSeq (> tailSeq) clamps cleanly to real cursor instead of failing DSH gateway/bad-request.
+  const futureBefore = await rt2.browseOwnChat('b1', { partNumber: 1, beforeSeq: 9999, limit: 3 })
+  assert.equal(futureBefore.failed, false)
+  assert.equal(futureBefore.failedParts.length, 0)
+  assert.equal(futureBefore.lines.length, 3)
+
+  // Cursor-aware backward browse reaches OLDEST_HISTORY_ENTRY at seq 1 when paging from beforeSeq: 10.
+  const olderBrowse = await rt2.browseOwnChat('b1', { partNumber: 1, beforeSeq: 10, limit: 5, includeTools: true })
+  assert.ok(olderBrowse.lines.some(line => line.includes('OLDEST_HISTORY_ENTRY')))
+  assert.ok(olderBrowse.lines.some(line => line.includes('ptc-fallback')))
+  assert.ok(olderBrowse.lines.some(line => line.includes('read_file(src/completion-only.js) -> ok [call_id: ptc-ok-str]')))
+  assert.equal(olderBrowse.lines.some(line => line.includes('c-self-2')), false)
+
+  // Capped no-SQLite combined search with `limit: 2` (1 msg hit + cap notice + 2 tool hits)
+  // never lets the cap notice consume the message result slot.
+  const readOwnChatNoDb = rt2.teamTools.find(tool => tool.name === 'read_own_chat')
+  const cappedCombined = await readOwnChatNoDb.execute({ query: 'CAP_BOTH_HIT', scope: 'all', limit: 2 }, { agent: { id: 'big-s1' } })
+  assert.match(cappedCombined, /Filler message #29 CAP_BOTH_HIT/)
+  assert.match(cappedCombined, /\(Older messages were not searched\.\)/)
+  assert.match(cappedCombined, /ptc-cap-2/)
+  assert.doesNotMatch(cappedCombined, /ptc-cap-1/)
+
+  // Log-only `scanToolCalls` finds partial OR match and sets `every: false` (and skips read_own_chat).
+  // Re-wire mock with larger page size so seq 3 is within scan window for tool search.
+  ctx2.sessionController = {
+    async page({ throughSeq, beforeSeq }) {
+      const filtered = bigEvents.filter(ev => (throughSeq === undefined || ev.seq <= throughSeq) && (beforeSeq === undefined || ev.seq < beforeSeq))
+      return { records: filtered.map(event => ({ event })), hasMore: false, cursor: filtered.at(-1)?.seq }
+    },
+  }
+  const partialTools = await rt2.searchToolsOwnChat('b1', { query: 'BUILD_ONLY_TOKEN NONEXISTENT_WORD' })
+  assert.equal(partialTools.every, false)
+  assert.equal(partialTools.lines.length, 1)
+  assert.match(partialTools.lines[0], /ptc-fallback/)
+  assert.doesNotMatch(partialTools.lines[0], /c-self-2/)
+
+  // Completion-only PTC arguments (without start event) are still matched by `file` filter and `tool: "read"` skips read_own_chat.
+  const ptcCompletionFile = await rt2.searchToolsOwnChat('b1', { tool: 'read', file: 'completion-only.js' })
+  assert.equal(ptcCompletionFile.lines.length, 1)
+  assert.match(ptcCompletionFile.lines[0], /ptc-ok-str/)
+  assert.match(ptcCompletionFile.lines[0], /STRING_CONTENT_OK/)
+
+  const cjkFallback = await rt2.searchToolsOwnChat('b1', { query: '历史归档查询词' })
+  assert.equal(cjkFallback.every, false)
+  assert.equal(cjkFallback.lines.length, 1)
+  assert.match(cjkFallback.lines[0], /ptc-fallback/)
+
+  const ptcRecallNoDb = await rt2.recallToolOutput('b1', 'ptc-fallback')
+  assert.equal(ptcRecallNoDb.found, true)
+  assert.equal(ptcRecallNoDb.name, 'bash')
+  assert.equal(ptcRecallNoDb.ok, false)
+  assert.match(ptcRecallNoDb.text, /BUILD_ONLY_TOKEN/)
 })
