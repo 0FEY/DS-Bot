@@ -458,10 +458,10 @@ export function installReview(rt, memory) {
     if (typeof config.memoryReviewRetryMs === 'number' && config.memoryReviewRetryMs >= 0) return config.memoryReviewRetryMs
     return REVIEW_RETRY_BACKOFF_MS[Math.min(count - 1, REVIEW_RETRY_BACKOFF_MS.length - 1)]
   }
-  /** @type {Map<string, {through: number | undefined, count: number, until: number}>} */
+  /** @type {Map<string, {since: number | undefined, through: number | undefined, count: number, until: number}>} */
   const reviewFailures = new Map()
-  /** @type {WeakMap<object, number>} */
-  const failureThrough = new WeakMap()
+  /** @type {WeakMap<object, {since: number | undefined, through: number | undefined}>} */
+  const failureMeta = new WeakMap()
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const retryTimers = new Map()
   const clearFailure = (key) => {
@@ -472,12 +472,19 @@ export function installReview(rt, memory) {
       retryTimers.delete(key)
     }
   }
-  function noteFailure(key, through, seen) {
+  function noteFailure(key, meta, seen) {
     const prior = reviewFailures.get(key)
-    const sameBatch = prior !== undefined && (through === undefined || prior.through === undefined || through <= prior.through)
-    const count = sameBatch ? prior.count + 1 : 1
+    // Failure continuity keys on the stuck cursor position `since`, never on the
+    // batch's far end: new messages arriving while the cursor cannot move must
+    // neither reset the count nor bypass the backoff cooldown.
+    const sameCursor = prior !== undefined && prior.since === meta?.since
+    const count = sameCursor ? prior.count + 1 : 1
+    const priorThrough = sameCursor ? prior.through : undefined
+    const through = meta?.through === undefined ? priorThrough
+      : priorThrough === undefined ? meta.through
+        : Math.max(meta.through, priorThrough)
     const waitMs = retryBackoffFor(count)
-    reviewFailures.set(key, { through: through ?? prior?.through, count, until: Date.now() + waitMs })
+    reviewFailures.set(key, { since: meta?.since, through, count, until: Date.now() + waitMs })
     const existing = retryTimers.get(key)
     if (existing !== undefined) {
       clearTimeout(existing)
@@ -567,8 +574,15 @@ export function installReview(rt, memory) {
     // The cursor only moves forward.
     if (batch.through === undefined || (since !== undefined && batch.through <= since)) return
     const priorFail = reviewFailures.get(key)
-    if (priorFail !== undefined && priorFail.through !== undefined && batch.through <= priorFail.through && (Date.now() < priorFail.until || priorFail.count >= retryMax)) {
-      return
+    if (priorFail !== undefined && priorFail.since === since) {
+      // A stuck batch never bypasses an active backoff cooldown, however many new
+      // messages arrive meanwhile: the cooldown is what bounds the model cost.
+      if (Date.now() < priorFail.until) return
+      // Once retries are exhausted, an unchanged batch is never read again on its
+      // own. New messages past the failed far end may probe once the cooldown has
+      // expired; a probe that fails keeps count at retryMax, so no retry timer is
+      // re-armed and the next probe waits out the backoff again.
+      if (priorFail.count >= retryMax && priorFail.through !== undefined && batch.through <= priorFail.through) return
     }
     // A backlog past the text limit is read in passes, oldest first, so the cursor
     // only passes lines the model has seen.
@@ -584,8 +598,11 @@ export function installReview(rt, memory) {
       baseSince = read[0].seq - 1
       const map = await cursorsAsync()
       if (interrupted()) return
+      // The in-memory cursor only moves once the write lands: a failed write must
+      // not leave the cache ahead of the disk, or retries would read a cursor that
+      // skips the very batch whose write failed.
+      await writeText(cursorsPath, JSON.stringify({ ...map, [key]: baseSince }))
       map[key] = baseSince
-      await writeText(cursorsPath, JSON.stringify(map))
     }
     // Only the user's words are kept, so lines without any need no model call.
     if (read.some(line => line.who === 'user')) {
@@ -619,10 +636,9 @@ export function installReview(rt, memory) {
         // batch: keep the cursor intact and back off before retrying a bounded number of times.
         if (parsed === undefined) {
           rt.warn('ds-bot: memory review of %s got no list of changes from the model: %s', name, clip((mask?.(reply) ?? reply).replace(/\s+/g, ' '), 120))
-          noteFailure(key, batch.through, retrySeen)
+          noteFailure(key, { since: baseSince, through: batch.through }, retrySeen)
           return
         }
-        clearFailure(key)
         const { changes, leftOut } = parsed
         for (const change of leftOut) {
           const whole = JSON.stringify(change)
@@ -646,19 +662,26 @@ export function installReview(rt, memory) {
           overflowed.delete(key)
         }
       } catch (error) {
-        if (error !== null && typeof error === 'object') failureThrough.set(error, batch.through)
+        if (error !== null && typeof error === 'object') failureMeta.set(error, { since: baseSince, through: batch.through })
         throw error
       }
-    } else {
-      clearFailure(key)
     }
     const map = await cursorsAsync()
     if (interrupted()) return
     const now = map[key]
     if (through !== undefined && (now === undefined || through > now)) {
+      try {
+        await writeText(cursorsPath, JSON.stringify({ ...map, [key]: through }))
+      } catch (error) {
+        if (error !== null && typeof error === 'object') failureMeta.set(error, { since: baseSince, through: batch.through })
+        throw error
+      }
       map[key] = through
-      await writeText(cursorsPath, JSON.stringify(map))
     }
+    // The failure state clears only once the batch is durably applied AND the
+    // cursor is persisted: clearing it earlier would let a failing write restart
+    // the retry count from scratch on every pass, looping the model call forever.
+    clearFailure(key)
     if (again) next()
   }
   /** @type {Map<string, {since: number | undefined, passes: number}>} */
@@ -716,9 +739,9 @@ export function installReview(rt, memory) {
       } catch (error) {
         if (signal.aborted || !reviewOn()) return
         rt.warn('ds-bot: memory review of %s failed: %s', waited?.key ?? seen.key, error?.message ?? error)
-        const failedAt = error !== null && typeof error === 'object' ? failureThrough.get(error) : undefined
+        const meta = error !== null && typeof error === 'object' ? failureMeta.get(error) : undefined
         const fallbackAt = waited.roomId !== undefined ? rt.roomOf(waited.roomId)?.seq : undefined
-        noteFailure(waited.key, failedAt ?? fallbackAt, waited)
+        noteFailure(waited.key, { since: meta?.since ?? cursorsNow()[waited.key], through: meta?.through ?? fallbackAt }, waited)
       } finally {
         reviewsRunning -= 1
       }
