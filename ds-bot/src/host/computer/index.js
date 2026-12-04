@@ -355,7 +355,9 @@ export function install(rt) {
     for (const key of revokeKeysOf(app)) {
       if ((pendingRevokes.get(appEpochKey(botId, key)) ?? 0) > 0) return true
     }
-    if (!hasStableIdentity(app) || app?.tentative === true) {
+    if (!hasStableIdentity(app)) {
+      const rawName = nonEmpty(app?.name)
+      if (rawName !== undefined && (pendingRevokes.get(appEpochKey(botId, rawName)) ?? 0) > 0) return true
       const nameKey = normName(app?.name)
       if (nameKey !== '' && (pendingRevokes.get(appEpochKey(botId, `selector:${nameKey}`)) ?? 0) > 0) return true
     }
@@ -1630,8 +1632,8 @@ export function install(rt) {
     if (levelReason !== undefined) return { reason: levelReason }
     const currentBot = rt.botOf(botId)
     if (call.provider === 'cua' && app !== undefined && app.tentative === true && levelOf(currentBot) !== 'full') {
-      const selectorProbe = { key: app.key, name: app.name, id: nonEmpty(app.name), path: nonEmpty(app.name), tentative: true }
-      if (isAppRevoking(botId, selectorProbe)) {
+      const epochProbe = { key: app.key, id: nonEmpty(app.name) }
+      if (isAppRevoking(botId, app) || (gateRevokeEpochs !== undefined && revokeEpochAdvanced(botId, epochProbe, gateRevokeEpochs))) {
         return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
       }
     }
@@ -1690,7 +1692,10 @@ export function install(rt) {
     }
     const gateStopEpoch = botStopEpochOf(bot.id)
     const gateTakeoverEpoch = botTakeoverEpochOf(bot.id)
-    const gateRevokeEpochs = app !== undefined ? captureRevokeEpochs(bot.id, app) : undefined
+    const gateRevokeTarget = call.provider === 'cua' && app !== undefined && app.tentative === true
+      ? { key: app.key, id: nonEmpty(app.name) }
+      : app
+    const gateRevokeEpochs = gateRevokeTarget !== undefined ? captureRevokeEpochs(bot.id, gateRevokeTarget) : undefined
     const gateAbort = new AbortController()
     const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false }
     const previousSignal = exec.signal
@@ -1715,8 +1720,7 @@ export function install(rt) {
       let handoffConsent
       // Every refusal is decided before a lease is taken.
       if (call.provider === 'cua' && app !== undefined && app.tentative === true && level !== 'full') {
-        const selectorProbe = { key: app.key, name: app.name, id: nonEmpty(app.name), path: nonEmpty(app.name), tentative: true }
-        if (isAppRevoking(bot.id, selectorProbe)) {
+        if (isAppRevoking(bot.id, app)) {
           return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         }
       }
@@ -1954,6 +1958,9 @@ export function install(rt) {
           trackCtl.waitingFor = 'user-idle'
           return trackRefuse('The user is using the computer right now, so foreground actions wait. Try again later, or wait until they let you continue.')
         }
+      }
+      if (approved.activeAppKey !== undefined && approved.activeAppKey !== app?.key) {
+        releaseCallLeases(botId, { activeAppKey: approved.activeAppKey })
       }
       if (call.kind !== 'observe' && app !== undefined) {
         leases.takeApp(app.key, botId, sessionId)
@@ -2399,6 +2406,7 @@ export function install(rt) {
       grantPath = nonEmpty(grant?.path) ?? nonEmpty(grant?.executablePath)
       wanted = normName(grant?.name ?? appKey)
       const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
+      if (wanted !== '') aliases.add(`selector:${wanted}`)
       recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
       markRevokeEpoch(botId, aliases)
       // A "This time" must not outlive the revoke, in any of this Bot's Sessions.

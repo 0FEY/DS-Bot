@@ -1251,3 +1251,60 @@ test('macOS getApp refuses before native execution if revoke starts during ask, 
     save.restore()
   }
 })
+
+test('completed revoke during getApp ask refuses before provider, app key upgrade releases old lease, and same-name launch_app with distinct bundle_id passes', async (t) => {
+  // Part 1: revoke-app COMPLETES (clearing pendingRevokes) while getApp waits on `ask`; computerTrack still refuses via revokeEpochAdvanced!
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-getapp-done-rev', token: Symbol('tGetAppDone') }
+    assert.equal((await gate(exec, async () => ({ kind: 'ask' }))).kind, 'ask')
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+
+    let providerCalled = false
+    const res = await track(exec, async () => { providerCalled = true; return { isError: false, value: { appHandle: 'h-late', name: 'Notes', bundleId: 'com.apple.Notes' } } })
+    assert.equal(providerCalled, false, 'completed revoke must block getApp before native provider runs')
+    assert.equal(res.isError, true)
+    assert.match(res.content[0]?.text ?? '', /no longer has access/)
+  }
+
+  // Part 2: app key for pid 60 upgrades from path to bundleId between gate and computerTrack; old path lease is released.
+  {
+    const { ctx, rt, gate } = await boot(t, { level: 'full' })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-upgrade-key', token: Symbol('tUpKey') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Notes.app'), true)
+
+    // list_windows refreshes pid 60 with a stable bundle_id so its key changes from path -> com.apple.Notes.
+    await track(
+      { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-list-upgrade' },
+      async () => ({ isError: false, structuredContent: { windows: [{ window_id: 1, pid: 60, name: 'Notes', bundle_id: 'com.apple.Notes', path: '/Applications/Notes.app' }] } }),
+    )
+    assert.equal((await track(exec, async () => ({ isError: false, content: [] }))).isError, false)
+    assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Notes.app'), false, 'old path lease must be released on key upgrade')
+    assert.equal(rt.computerLive().leases.some(l => l.appKey === 'com.apple.Notes'), true, 'new bundleId lease must be held')
+  }
+
+  // Part 3: launch_app with explicit distinct bundle_id sharing display name "Notes" is not blocked by revoking com.example.notesA.
+  {
+    const grantA = { name: 'Notes', id: 'com.example.notesA', grantedAt: 1 }
+    const grantB = { name: 'Notes', id: 'com.example.notesB', grantedAt: 1 }
+    const { rt, gate } = await boot(t, { level: 'background', apps: { 'com.example.notesA': grantA, 'com.example.notesB': grantB } })
+    const save = controlTransactionalSaves(rt)
+    const revokingA = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.example.notesA' })
+    await save.started
+
+    const decision = await gate(
+      { name: 'cua_driver_native__launch_app', arguments: { name: 'Notes', bundle_id: 'com.example.notesB' }, agent: { id: 'w1' }, callId: 'c-launch-b', token: Symbol('tLaunchB') },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(decision.kind, 'allow', 'launch_app with explicit distinct bundle_id must not be blocked by revoking same-name app A')
+
+    save.release()
+    assert.equal(await revokingA, true)
+    save.restore()
+  }
+})
