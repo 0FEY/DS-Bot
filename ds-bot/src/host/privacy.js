@@ -1674,7 +1674,7 @@ function joinCodeSegments(segments, isResolve) {
 }
 
 const JS_REGEX_PREFIX_CHARS = new Set(['(', '[', '{', '}', ',', ':', '=', ';', '?', '!', '&', '|', '<', '>', '*', '%', '^', '~'])
-const JS_REGEX_PREFIX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'export', 'default'])
+const JS_REGEX_PREFIX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'export', 'default'])
 const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with'])
 
 // Single-pass O(n) tokenizer for codePathCandidates — never rescans unclosed delimiters.
@@ -1688,15 +1688,19 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
   let line = 1
   let noMoreJsBlockClose = false
   let noMorePwshBlockClose = false
+  let noRegexCloseLine = -1
+  let noBracketCloseLine = -1
   const push = (kind, value, startLine, extra) => {
     const token = extra === undefined ? { kind, value } : { kind, value, ...extra }
     if (lines) token.line = startLine
     if (jsComments) {
       if (kind === 'punct' && value === '(') {
         const prev = tokens[tokens.length - 1]
-        parenControlStack.push(prev?.kind === 'id' && JS_CONTROL_PAREN_KEYWORDS.has(prev.value))
+        const beforePrev = tokens[tokens.length - 2]?.value
+        const isControl = beforePrev !== '.' && beforePrev !== '#' && prev?.kind === 'id' && JS_CONTROL_PAREN_KEYWORDS.has(prev.value)
+        parenControlStack.push(isControl ? prev.value : '')
       } else if (kind === 'punct' && value === ')') {
-        token._controlClose = parenControlStack.pop() === true
+        token._controlClose = Boolean(parenControlStack.pop())
       }
     }
     tokens.push(token)
@@ -1704,7 +1708,12 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
   const canStartJsRegex = () => {
     const prev = tokens[tokens.length - 1]
     if (prev === undefined) return true
-    if (prev.kind === 'id') return JS_REGEX_PREFIX_KEYWORDS.has(prev.value)
+    if (prev.kind === 'id') {
+      const beforePrev = tokens[tokens.length - 2]?.value
+      if (beforePrev === '.' || beforePrev === '#') return false
+      if (prev.value === 'of') return parenControlStack[parenControlStack.length - 1] === 'for'
+      return JS_REGEX_PREFIX_KEYWORDS.has(prev.value)
+    }
     if (prev.kind === 'str') return false
     if (prev.value === ')') return prev._controlClose === true
     if (prev.value === '+' || prev.value === '-') {
@@ -1739,7 +1748,12 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
           i += 2
           continue
         }
-        if (isBreak(sc)) break
+        if (sc === '\r' || sc === '\n') break
+        if (jsComments && (sc === '\u2028' || sc === '\u2029')) {
+          line += 1
+          i += 1
+          continue
+        }
         if (sc === ch) {
           closed = true
           i += 1
@@ -1785,7 +1799,7 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
           }
           noMoreJsBlockClose = true
         }
-      } else if (canStartJsRegex()) {
+      } else if (line !== noRegexCloseLine && canStartJsRegex()) {
         let j = i + 1
         let inClass = false
         let closedRegex = false
@@ -1796,7 +1810,11 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
             j += 2
             continue
           }
-          if (rc === '[') {
+          if (rc === '[' && !inClass) {
+            if (line === noBracketCloseLine) {
+              inClass = true
+              break
+            }
             inClass = true
           } else if (rc === ']' && inClass) {
             inClass = false
@@ -1813,6 +1831,8 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
           i = j
           continue
         }
+        if (inClass) noBracketCloseLine = line
+        else noRegexCloseLine = line
       }
     }
     if ((comments === 'hash' || comments === 'pwsh') && ch === '#') {
