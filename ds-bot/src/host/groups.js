@@ -974,6 +974,7 @@ export function install(rt) {
   rt.roomFolderNotice = roomFolderNotice
 
   async function groupSessionFor(room, member) {
+    if (rt.deletingRooms?.has(room.id)) return undefined
     room.sessions ??= {}
     const known = room.sessions[member.id]
     if (known !== undefined) {
@@ -982,7 +983,7 @@ export function install(rt) {
     }
     const dir = rt.workDirOf({ botId: member.id, roomId: room.id })
     const id = await rt.createSession(`${member.name} · ${room.name}`, { dir, bot: member })
-    const gone = rt.roomOf(room.id) !== room || !room.members.includes(member.id) || rt.botOf(member.id) === undefined
+    const gone = rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(member.id) || rt.botOf(member.id) === undefined
     if (gone || room.sessions?.[member.id] !== undefined) {
       void ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
         .catch(error => rt.warn('ds-bot: unused group Session of %s in %s not archived: %s', member.name, room.name, error))
@@ -4752,8 +4753,14 @@ export function install(rt) {
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
     async execute(_args, exec) {
       await rt.load()
-      const room = rt.roomOf(exec.agent?.id)
-      if (room === undefined) return JSON.stringify({ error: 'Not a group chat' })
+      let room = rt.roomOf(exec.agent?.id)
+      if (room === undefined) {
+        const past = rt.pastOwners?.get(exec.agent?.id)
+        if (past !== undefined && past.botId === undefined && past.roomId !== undefined) {
+          room = rt.roomOf(past.roomId)
+        }
+      }
+      if (room === undefined || rt.deletingRooms?.has(room.id)) return JSON.stringify({ error: 'Not a group chat' })
       ensureRoomLog(room)
       const queued = rt.roomInbox.get(room.id) ?? []
       rt.roomInbox.delete(room.id)
