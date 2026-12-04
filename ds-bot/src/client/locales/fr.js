@@ -3156,6 +3156,8 @@ export const FR = {
   "Handed you its browser": "Vous a passé son navigateur",
   "The model failed ({code} {status})": "Le modèle a échoué ({code} {status})",
   "The model failed ({code})": "Le modèle a échoué ({code})",
+  "Needs fix": "À corriger",
+  "Open chat": "Ouvrir le chat",
   "Choose a model to start": "Choisissez un modèle pour commencer",
   "Hand-off to {name} paused": "Travail confié à {name} en pause",
   "Hand-off paused": "Travail confié en pause",

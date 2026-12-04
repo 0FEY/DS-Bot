@@ -3156,6 +3156,8 @@ export const JA = {
   "Handed you its browser": "ブラウザーの操作を引き継ぎました",
   "The model failed ({code} {status})": "モデルでエラーが発生しました（{code} {status}）",
   "The model failed ({code})": "モデルでエラーが発生しました（{code}）",
+  "Needs fix": "要修正",
+  "Open chat": "チャットを開く",
   "Choose a model to start": "開始するにはモデルを選んでください",
   "Hand-off to {name} paused": "{name} への依頼を一時停止しました",
   "Hand-off paused": "依頼を一時停止しました",

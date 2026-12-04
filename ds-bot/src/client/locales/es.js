@@ -3190,6 +3190,8 @@ export const ES = {
   "Handed you its browser": "Te ha pasado su navegador",
   "The model failed ({code} {status})": "El modelo falló ({code} {status})",
   "The model failed ({code})": "El modelo falló ({code})",
+  "Needs fix": "Requiere corrección",
+  "Open chat": "Abrir chat",
   "Choose a model to start": "Elige un modelo para empezar",
   "Hand-off to {name} paused": "Encargo a {name} en pausa",
   "Hand-off paused": "Encargo en pausa",
