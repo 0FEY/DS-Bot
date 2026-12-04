@@ -51,7 +51,9 @@ test('settings palette indexes Notifications and Permissions under General -> Ad
   const notifZh = searchHits('通知', { roster })
   assert.ok(notifZh.some(hit => hit.id === 'notifications' && hit.page === 'general' && hit.expandAdvanced === true))
   const perm = searchHits('permission', { roster })
-  assert.ok(perm.some(hit => hit.id === 'permission' && hit.page === 'general' && hit.expandAdvanced === true))
+  assert.ok(perm.some(hit => hit.id === 'permission' && hit.label === 'Default permissions' && hit.page === 'general' && hit.expandAdvanced === true))
+  const permZh = searchHits('默认权限', { roster })
+  assert.ok(permZh.some(hit => hit.id === 'permission' && hit.page === 'general' && hit.expandAdvanced === true))
 })
 
 test('agent-preset falls back to localized names & descriptions instead of raw IDs when host namespace is absent', () => {

@@ -2902,6 +2902,7 @@ export const DE = {
   "Allow model selection": "Modellauswahl zulassen",
   "Default provider": "Standardanbieter",
   "Default preset": "Standardvoreinstellung",
+  "Default permissions": "Standardberechtigungen",
   "Reasoning effort": "Denkaufwand",
   "Target language": "Zielsprache",
   "Max turns": "Max. Runden",

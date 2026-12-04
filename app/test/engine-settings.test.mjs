@@ -2786,8 +2786,8 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   await new Promise(resolve => setTimeout(resolve, 25))
   let permTree = permHarness.render({ readOnly: false })
   const pickPerm = (label) => {
-    const trigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default preset')[0]
-    assert.ok(trigger, 'Default preset select trigger renders')
+    const trigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default permissions')[0]
+    assert.ok(trigger, 'Default permissions select trigger renders')
     if (trigger.props.ref) {
       trigger.props.ref.current = { getBoundingClientRect: () => ({ left: 400, right: 620, top: 180, bottom: 212, width: 220, height: 32 }), focus() {} }
     }

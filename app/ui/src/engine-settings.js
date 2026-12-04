@@ -4401,7 +4401,7 @@ export function DefaultPermissionPresetItem({ readOnly = false }) {
   }
 
   return h('div', { className: 'dsb-engine-field-wrap', 'data-permission-default-preset': '' },
-    h(EngineRow, { label: t('Default preset') },
+    h(EngineRow, { label: t('Default permissions') },
       h('div', { className: 'dsb-engine-inline' },
         overridden && !disabled ? h('button', {
           type: 'button',
@@ -4409,7 +4409,7 @@ export function DefaultPermissionPresetItem({ readOnly = false }) {
           onClick: () => { setPendingDanger(null); void mutateField(descriptor, { op: 'unset', path: ['defaultPreset'] }) },
         }, t('Reset')) : null,
         h(SelectMenu, {
-          'aria-label': t('Default preset'),
+          'aria-label': t('Default permissions'),
           value: current,
           disabled,
           options,
