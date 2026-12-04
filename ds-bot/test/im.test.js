@@ -4510,7 +4510,10 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
     return origSave(...args)
   }
   const promptsBeforeWx = s.prompts.length
-  await dm(s, 'u1', 'weixin retryable text', { messageId: 'wx-retry-1' })
+  // The failed delivery now rejects all the way back to the platform adapter:
+  // silently swallowing it was exactly what let polling adapters advance their
+  // cursor past a message nobody received.
+  await assert.rejects(dm(s, 'u1', 'weixin retryable text', { messageId: 'wx-retry-1' }), /disk full during rememberWeixinRequest/)
   assert.equal(s.prompts.length, promptsBeforeWx, 'failed rememberWeixinRequest must not prompt')
   await dm(s, 'u1', 'weixin retryable text', { messageId: 'wx-retry-1' })
   one.platform = origPlatform
@@ -4655,7 +4658,9 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   await sRestart.rt.save()
   await waitFor(() => sRestart.fake.sent.some(entry => entry.text?.includes('Confirm rebound?')), { label: 'rebound question card must be sent to IM' })
   const promptsBeforeCorruptRebound = sRestart.prompts.length
-  await dm(sRestart, 'u1', '1', { messageId: 'maybe-rebound-redelivery-1' })
+  // The admission precheck fails closed with a thrown corrupt-archive error, and
+  // that failure now reaches the platform adapter instead of being swallowed.
+  await assert.rejects(dm(sRestart, 'u1', '1', { messageId: 'maybe-rebound-redelivery-1' }), /not found in surface/)
   assert.equal(sRestart.rt.state.questions['a-moved-fg']?.id, 'q-rebound-corrupt', 'question card must remain unanswered when former binding history is corrupt')
   assert.equal(sRestart.prompts.length, promptsBeforeCorruptRebound, 'failed precheck must not fall through to sendUser')
   delete sRestart.rt.state.questions['a-moved-fg']
@@ -4670,7 +4675,7 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   sRestart.rt.state.questions['a-moved-fg'] = { id: 'q-implicit-rebound-corrupt', question: 'Confirm implicit?', options: [{ label: 'Yes' }, { label: 'No' }] }
   await sRestart.rt.save()
   await waitFor(() => sRestart.fake.sent.some(entry => entry.text?.includes('Confirm implicit?')), { label: 'implicit rebound question card must be sent to IM' })
-  await dm(sRestart, 'u1', '1', { messageId: 'maybe-implicit-rebound-1' })
+  await assert.rejects(dm(sRestart, 'u1', '1', { messageId: 'maybe-implicit-rebound-1' }), /not found in surface/)
   assert.equal(sRestart.rt.state.questions['a-moved-fg']?.id, 'q-implicit-rebound-corrupt', 'implicit direct-chat rebind via conn.botId must fail closed when former default Bot is corrupt')
   delete sRestart.rt.state.questions['a-moved-fg']
   sRestart.ctx.get = origGetR

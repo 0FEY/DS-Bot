@@ -218,8 +218,23 @@ export default {
           }
           const updates = await call('getUpdates', { offset: env.runtime.get().offset ?? 0, timeout: POLL_TIMEOUT, allowed_updates: UPDATES }, { timeout: (POLL_TIMEOUT + 15) * 1000 })
           for (const update of Array.isArray(updates) ? updates : []) {
+            if (stopped) return
+            // The offset moves only past an update that was delivered: a failure
+            // throws out of the batch into the retry backoff, and the next poll
+            // re-reads this update (and everything behind it) from the unadvanced
+            // offset. Updates the batch already handled sit behind the recorded
+            // offset and are not fetched again. An update the handler ignores
+            // (no message, no callback) resolves like any other, so an
+            // unsupported update can never block the queue forever.
+            try {
+              await onUpdate(update)
+            } catch (error) {
+              if (error?.stopped === true || stopped) return
+              env.log?.warn?.('ds-bot im: telegram update failed, will retry: %s', reason(error))
+              throw error
+            }
+            if (stopped) return
             if (typeof update.update_id === 'number') env.runtime.set({ offset: update.update_id + 1 })
-            await onUpdate(update).catch(error => env.log?.warn?.('ds-bot im: telegram update failed: %s', reason(error)))
           }
           attempt = 0
           handlers.onStatus({ state: 'ready' })

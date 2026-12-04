@@ -391,16 +391,39 @@ export default {
             await sleep(nextRetryWait(), stopping.signal)
             continue
           }
-          pollAttempt = 0
           clearTransient()
           handlers.onStatus({ state: 'ready' })
           const pollCursor = runtime().cursor ?? ''
           const msgs = answer.msgs ?? []
+          let deliveredAll = true
           for (let msgIndex = 0; msgIndex < msgs.length; msgIndex += 1) {
             if (stopped || generation !== gen) return
-            await deliver(msgs[msgIndex], msgIndex, pollCursor).catch(error => env.log?.warn?.('ds-bot im: weixin message failed: %s', error?.message ?? error))
+            try {
+              await deliver(msgs[msgIndex], msgIndex, pollCursor)
+            } catch (error) {
+              if (stopping.signal.aborted || stopped || generation !== gen) return
+              // A message the host refused is NOT delivered, so the cursor must
+              // not move past it: the batch is re-polled from the unadvanced
+              // cursor and the messages that already landed are dropped by the
+              // host's deduplication (seenInbound + the deterministic messageId
+              // derived from pollCursor and index). Parsing itself cannot throw
+              // — unknown item types and malformed media are skipped inside
+              // `deliver` — so only a real delivery failure ever takes this
+              // branch, and retrying it can never spin on a poison payload.
+              warnTransient(`deliver:${String(error?.message ?? error)}`, `ds-bot im: weixin message failed, will retry: ${String(error?.message ?? error)}`)
+              deliveredAll = false
+              break
+            }
           }
           if (stopped || generation !== gen) return
+          if (!deliveredAll) {
+            // The backoff counts consecutive delivery failures: it is only reset
+            // once a batch was fully delivered, so a host that keeps refusing
+            // waits longer and longer instead of re-polling in a tight loop.
+            await sleep(nextRetryWait(), stopping.signal)
+            continue
+          }
+          pollAttempt = 0
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
             setRuntime({ cursor: nextCursor })

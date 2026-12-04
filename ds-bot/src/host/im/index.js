@@ -327,7 +327,22 @@ export function install(rt) {
     return true
   }
   const isLegacyPrivacyCard = cardKey => cardKey.startsWith('a:') && rt.isPrivacyApproval?.(cardKey.slice(2)) === true
-  const runtimeOf = async (id) => {
+  // One load per connection at a time: without it, `start()` and a concurrent
+  // card dispatch each read the file and build their own held object, and the
+  // loser's writes (offset, cursor, context tokens) never reach disk again.
+  const runtimeLoads = new Map() // id → Promise<held>
+  const runtimeOf = (id) => {
+    const held = runtimes.get(id)
+    if (held !== undefined) return Promise.resolve(held)
+    const loading = runtimeLoads.get(id)
+    if (loading !== undefined) return loading
+    const load = loadRuntime(id)
+    runtimeLoads.set(id, load)
+    const cleanup = () => { if (runtimeLoads.get(id) === load) runtimeLoads.delete(id) }
+    load.then(cleanup, cleanup)
+    return load
+  }
+  const loadRuntime = async (id) => {
     let held = runtimes.get(id)
     if (held !== undefined) return held
     let data
@@ -380,6 +395,9 @@ export function install(rt) {
     if (!hasLegacyCutoff || !hasPrivacyScrub || scrubbedLegacyPrivacy) await writeRuntime(id)
     return held
   }
+  // A connection deleted from state no longer owns a runtime file: nothing a
+  // queued write still carries may resurrect it after `im-remove`.
+  const runtimeOwnsFile = id => connections()[id] !== undefined
   const DISPOSE_DRAIN_MS = 2_000
   let runtimeWritesClosed = false
   const scheduleWrite = (id) => {
@@ -404,6 +422,7 @@ export function install(rt) {
   }
   const persistRuntime = async (id, held, { force = false } = {}) => {
     if (!force && runtimeWritesClosed) return
+    if (!runtimeOwnsFile(id)) return
     await mkdir(imDir, { recursive: true })
     const temp = join(imDir, `${id}.${process.pid}.tmp`)
     // `sent` only exists for platforms that can quote (weixin): a runtime file
@@ -2269,13 +2288,28 @@ export function install(rt) {
     try {
       const env = await envFor(conn)
       const handle = adapter.connect(fieldsOf(conn), env, {
+        // A failed delivery is logged AND rethrown: the platform adapter owns
+        // whether it can retry (Telegram re-polls the update, WeChat re-reads
+        // the cursor) and must never believe a dropped message landed. Swallowing
+        // the error here used to resolve `undefined`, so adapters advanced their
+        // cursors past messages nobody ever received. Push adapters (slack,
+        // discord, feishu, dingtalk, wecom, qq) already catch at their socket
+        // dispatch boundary, so no rethrown rejection escapes unhandled.
         onMessage: (msg) => {
           const current = fresh(conn.id)
-          return current === undefined ? undefined : trackOutbound(onMessage(current)(msg).catch(error => rt.warn('ds-bot: im message failed: %s', error)))
+          if (current === undefined) return undefined
+          return trackOutbound(onMessage(current)(msg).catch((error) => {
+            rt.warn('ds-bot: im message failed: %s', error)
+            throw error
+          }))
         },
         onAction: (action) => {
           const current = fresh(conn.id)
-          return current === undefined ? undefined : trackOutbound(onAction(current)(action).catch(error => rt.warn('ds-bot: im action failed: %s', error)))
+          if (current === undefined) return undefined
+          return trackOutbound(onAction(current)(action).catch((error) => {
+            rt.warn('ds-bot: im action failed: %s', error)
+            throw error
+          }))
         },
         onStatus: onStatus(conn.id),
       })
@@ -2513,7 +2547,25 @@ export function install(rt) {
       sendStatuses.delete(id)
       for (const entry of pendingSends.get(id)?.values() ?? []) entry.resolve()
       pendingSends.delete(id)
-      runtimes.delete(id)
+      // Settle the runtime file before it goes away: a load still in flight must
+      // finish, the debounced save is cancelled, and whatever write is already
+      // queued has to land (or be skipped) before `rm` — otherwise the file a
+      // removed connection wrote last resurrects on disk after its deletion.
+      while (runtimeLoads.has(id)) await runtimeLoads.get(id).catch(() => {})
+      const held = runtimes.get(id)
+      if (held !== undefined) {
+        if (held.timer !== undefined) {
+          clearTimeout(held.timer)
+          held.timer = undefined
+        }
+        runtimes.delete(id)
+        for (;;) {
+          const pending = held.write
+          if (pending === undefined) break
+          await pending.catch(() => {})
+          if (held.write === pending) break
+        }
+      }
       await rm(join(imDir, `${id}.json`), { force: true }).catch(() => {})
       await rt.save()
       return true
