@@ -82,6 +82,7 @@ const keepLoadedMcp = process.argv.includes('--keep-loaded-mcp')
 const noSessionClose = process.argv.includes('--no-session-close')
 const failSessionClose = process.argv.includes('--fail-session-close')
 const delaySessionCloseMs = Number(process.argv.find(arg => arg.startsWith('--delay-session-close='))?.split('=')[1] ?? 0)
+const delayLoadMs = Number(process.argv.find(arg => arg.startsWith('--delay-load='))?.split('=')[1] ?? 0)
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
@@ -635,12 +636,14 @@ process.stdin.on('data', (chunk) => {
           session.mcp = undefined
         }
         saveSaved()
-        reply(id, {
+        const loadResult = {
           sessionId: params.sessionId,
           ...(loadThoughtLevel ? {
             configOptions: [{ id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: session.thoughtLevel, options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] }],
           } : {}),
-        })
+        }
+        if (delayLoadMs > 0) setTimeout(() => reply(id, loadResult), delayLoadMs)
+        else reply(id, loadResult)
         break
       }
       case 'session/set_config_option':
