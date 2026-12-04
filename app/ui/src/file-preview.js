@@ -7,10 +7,11 @@ import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, u
 import { createPortal } from 'react-dom'
 import { fileSizeText, MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronDownIcon, CopyIcon, DownloadIcon, FileIcon, FolderIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, CopyIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon } from '../../../ds-bot/src/client/icons.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { Switch } from '../../../ds-bot/src/client/ui/controls.js'
+import { PopoverMenu, useAnchoredMenu } from '../../../ds-bot/src/client/ui/popover.js'
 import { renderTokenList, useHighlightedLines } from './code-highlight.js'
 import { prepareHtmlPreview } from './html-preview.js'
 
@@ -43,6 +44,24 @@ const PlusSmallIcon = () => h('svg', {
   width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
   strokeWidth: 1.7, strokeLinecap: 'round', 'aria-hidden': true,
 }, h('path', { d: 'M10 4.5v11M4.5 10h11' }))
+
+const AudioIcon = () => h('svg', {
+  width: 18, height: 18, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+},
+h('path', { d: 'M8 14.5V5.5l8-1.5v9' }),
+h('circle', { cx: 6, cy: 14.5, r: 2 }),
+h('circle', { cx: 14, cy: 13, r: 2 }))
+
+export function formatMediaDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return ''
+  const total = Math.floor(seconds)
+  const hrs = Math.floor(total / 3600)
+  const mins = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  const pad = n => String(n).padStart(2, '0')
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`
+}
 
 const RefreshSmallIcon = () => h('svg', {
   width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor',
@@ -1172,9 +1191,6 @@ function PdfPreview({ file }) {
   const blobUrl = useBlobUrl(file.base64, file.mime || 'application/pdf')
   const [zoom, setZoom] = useState(null)
   useEffect(() => { setZoom(null) }, [file?.path, file?.base64])
-  const downloadName = file.convertedFrom
-    ? `${file.name.replace(/\.[^.]+$/, '')}.pdf`
-    : file.name
   const isScaled = zoom !== null && zoom !== 100
   const scale = isScaled ? zoom / 100 : 1
   const canvasStyle = isScaled
@@ -1191,10 +1207,7 @@ function PdfPreview({ file }) {
   return h('div', { className: 'dsb-pv-pdf-wrap' },
     h('div', { className: 'dsb-pv-banner dsb-pv-pdf-bar' },
       h('div', { className: 'dsb-pv-pdf-left' },
-        file.convertedFrom ? h('span', null, t('Converted from {ext}', { ext: file.convertedFrom.toUpperCase() })) : null,
-        file.convertedFrom && blobUrl
-          ? h('a', { className: 'bt-soft bt-soft-sm', href: blobUrl, download: downloadName }, h(DownloadIcon), t('Save'))
-          : null),
+        file.convertedFrom ? h('span', null, t('Converted from {ext}', { ext: file.convertedFrom.toUpperCase() })) : null),
       blobUrl ? h(ZoomControls, { zoom, steps: PDF_ZOOM_STEPS, onChange: setZoom, allowFit: true, fitLabel: t('Fit to width') }) : null),
     blobUrl
       ? h('div', { className: isScaled ? 'dsb-pv-pdf-stage is-zoomed' : 'dsb-pv-pdf-stage', 'data-zoom': zoom === null ? 'fit' : String(zoom) },
@@ -1271,22 +1284,6 @@ function ImagePreview({ file }) {
     copyTimer.current = setTimeout(() => { copyTimer.current = 0; setCopyState('idle') }, ok ? 1200 : 1800)
   }
 
-  const saveImage = async () => {
-    const bridge = typeof window !== 'undefined' ? window.dsBotApp : null
-    if (typeof bridge?.saveImage === 'function' && file.base64) {
-      try {
-        await bridge.saveImage(file.base64, file.name || 'image.png')
-        return
-      } catch { /* fall through to browser download */ }
-    }
-    if (typeof document !== 'undefined' && src) {
-      const link = document.createElement('a')
-      link.href = src
-      link.download = file.name || 'image.png'
-      link.click()
-    }
-  }
-
   const copyLabel = copyState === 'copied'
     ? t('Copied')
     : copyState === 'error'
@@ -1309,12 +1306,7 @@ function ImagePreview({ file }) {
           className: 'bt-soft bt-soft-sm',
           'data-copy-state': copyState,
           onClick: () => { void copyImage() },
-        }, copyState === 'copied' ? h(CheckIcon) : h(CopyIcon), copyLabel) : null,
-        h('button', {
-          type: 'button',
-          className: 'bt-soft bt-soft-sm',
-          onClick: () => { void saveImage() },
-        }, h(DownloadIcon), t('Save as…')))),
+        }, copyState === 'copied' ? h(CheckIcon) : h(CopyIcon), copyLabel) : null)),
     h('div', {
       ref: wrapRef,
       className: zoom === null ? 'dsb-pv-image-wrap' : 'dsb-pv-image-wrap is-zoomed',
@@ -1331,6 +1323,143 @@ function ImagePreview({ file }) {
         if (w > 0 && ht > 0) setNatural({ w, h: ht })
       },
     })))
+}
+
+function MediaFallback({ file, canOpenApp, onOpen, onRevealInFolder, onRetry = null }) {
+  return h('div', { className: 'dsb-pv-fallback' },
+    h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(file.kind === 'audio' ? AudioIcon : FileIcon)),
+    h('strong', null, file.name),
+    h('span', { className: 'dsb-pv-note' }, t('Media format cannot be played in preview')),
+    (typeof onRetry === 'function' || canOpenApp || typeof onRevealInFolder === 'function')
+      ? h('div', { className: 'dsb-pv-fallback-actions' },
+        typeof onRetry === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRetry }, t('Retry')) : null,
+        canOpenApp ? h('button', { type: 'button', className: 'bt-soft', onClick: onOpen }, h(OpenExternalSmallIcon), t('Open in app')) : null,
+        typeof onRevealInFolder === 'function' ? h('button', { type: 'button', className: 'bt-soft', onClick: onRevealInFolder }, h(FolderIcon), t('Show in folder')) : null)
+      : null)
+}
+
+function useMediaErrorRecovery(fileKey, src, onReload) {
+  const [failedSrc, setFailedSrc] = useState('')
+  const [retryNonce, setRetryNonce] = useState(0)
+  const latestSrcRef = useRef(src)
+  latestSrcRef.current = src
+  const autoRetriedKeyRef = useRef('')
+  const recoveringRef = useRef(false)
+
+  const onLoaded = () => {
+    autoRetriedKeyRef.current = ''
+  }
+
+  const onError = () => {
+    if (!src) return
+    if (typeof onReload !== 'function' || autoRetriedKeyRef.current === fileKey || recoveringRef.current) {
+      setFailedSrc(src)
+      return
+    }
+    autoRetriedKeyRef.current = fileKey
+    recoveringRef.current = true
+    Promise.resolve()
+      .then(() => onReload())
+      .catch(() => {})
+      .finally(() => {
+        recoveringRef.current = false
+        if (latestSrcRef.current === src) {
+          setFailedSrc(src)
+        }
+      })
+  }
+
+  const onRetry = typeof onReload === 'function'
+    ? () => {
+        autoRetriedKeyRef.current = fileKey
+        setFailedSrc('')
+        setRetryNonce(n => n + 1)
+        void Promise.resolve().then(() => onReload()).catch(() => {})
+      }
+    : null
+
+  return { failed: failedSrc === src, mediaKey: `${src}:${retryNonce}`, onLoaded, onError, onRetry }
+}
+
+function VideoPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = null }) {
+  const [meta, setMeta] = useState({ src: '', w: 0, h: 0, duration: '' })
+  const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const fileKey = `${file?.root || ''}:${file?.path || file?.name || ''}`
+  const { failed, mediaKey, onLoaded, onError, onRetry } = useMediaErrorRecovery(fileKey, src, onReload)
+
+  if (!src || failed) {
+    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder, onRetry })
+  }
+
+  const activeMeta = meta.src === src ? meta : { w: 0, h: 0, duration: '' }
+  const infoParts = []
+  if (activeMeta.w > 0 && activeMeta.h > 0) infoParts.push(`${activeMeta.w} × ${activeMeta.h}`)
+  if (activeMeta.duration) infoParts.push(activeMeta.duration)
+
+  return h('div', { className: 'dsb-pv-media-shell' },
+    h('div', { className: 'dsb-pv-video-wrap' },
+      h('div', { className: 'dsb-pv-video-stage' },
+        h('video', {
+          key: mediaKey,
+          className: 'dsb-pv-video',
+          src,
+          controls: true,
+          playsInline: true,
+          preload: 'metadata',
+          'aria-label': file.name,
+          onLoadedMetadata: (event) => {
+            onLoaded()
+            const el = event.currentTarget
+            setMeta({
+              src,
+              w: el?.videoWidth ?? 0,
+              h: el?.videoHeight ?? 0,
+              duration: formatMediaDuration(el?.duration),
+            })
+          },
+          onError,
+        }),
+        infoParts.length > 0
+          ? h('div', { className: 'dsb-pv-media-caption' }, infoParts.join(' · '))
+          : null)))
+}
+
+function AudioPreview({ file, canOpenApp, onOpen, onRevealInFolder, onReload = null }) {
+  const [durationState, setDurationState] = useState({ src: '', duration: '' })
+  const src = typeof file?.mediaUrl === 'string' ? file.mediaUrl : ''
+  const fileKey = `${file?.root || ''}:${file?.path || file?.name || ''}`
+  const { failed, mediaKey, onLoaded, onError, onRetry } = useMediaErrorRecovery(fileKey, src, onReload)
+
+  if (!src || failed) {
+    return h(MediaFallback, { file, canOpenApp, onOpen, onRevealInFolder, onRetry })
+  }
+
+  const duration = durationState.src === src ? durationState.duration : ''
+  const metaParts = []
+  if (file.ext) metaParts.push(file.ext.slice(1).toUpperCase())
+  if (duration) metaParts.push(duration)
+  if (Number.isFinite(file.size)) metaParts.push(fileSizeText(file.size))
+
+  return h('div', { className: 'dsb-pv-audio-wrap' },
+    h('div', { className: 'dsb-pv-audio-card' },
+      h('div', { className: 'dsb-pv-audio-head' },
+        h('span', { className: 'dsb-pv-fallback-ico', 'aria-hidden': true }, h(AudioIcon)),
+        h('div', { className: 'dsb-pv-audio-copy' },
+          h('strong', { className: 'dsb-pv-audio-name', title: file.name }, file.name),
+          metaParts.length > 0 ? h('span', { className: 'dsb-pv-audio-meta' }, metaParts.join(' · ')) : null)),
+      h('audio', {
+        key: mediaKey,
+        className: 'dsb-pv-audio',
+        src,
+        controls: true,
+        preload: 'metadata',
+        'aria-label': file.name,
+        onLoadedMetadata: (event) => {
+          onLoaded()
+          setDurationState({ src, duration: formatMediaDuration(event.currentTarget?.duration) })
+        },
+        onError,
+      })))
 }
 
 export function HtmlPreviewNotice({ interactive = false } = {}) {
@@ -1354,11 +1483,57 @@ export function HtmlPreviewFrame({ html, title, interactive = false }) {
     }))
 }
 
+async function downloadPreviewFile(file) {
+  if (!file) return
+  const triggerAnchor = (href, filename, revoke = false) => {
+    if (typeof document === 'undefined' || !href) return
+    const link = document.createElement('a')
+    link.href = href
+    link.download = filename
+    link.click()
+    if (revoke && typeof URL?.revokeObjectURL === 'function') {
+      setTimeout(() => { URL.revokeObjectURL(href) }, 1000)
+    }
+  }
+  if ((file.kind === 'image' || file.kind === 'svg') && file.base64) {
+    const filename = file.name || 'image.png'
+    const bridge = typeof window !== 'undefined' ? window.dsBotApp : null
+    if (typeof bridge?.saveImage === 'function') {
+      try {
+        await bridge.saveImage(file.base64, filename)
+        return
+      } catch { /* fall through to browser download */ }
+    }
+    const blobUrl = base64ToBlobUrl(file.base64, file.mime)
+    if (blobUrl) {
+      triggerAnchor(blobUrl, filename, true)
+      return
+    }
+    triggerAnchor(`data:${file.mime || 'application/octet-stream'};base64,${file.base64}`, filename, false)
+    return
+  }
+  if (file.kind === 'pdf' && file.base64) {
+    const filename = file.convertedFrom
+      ? `${(file.name || 'document').replace(/\.[^.]+$/, '')}.pdf`
+      : (file.name || 'document.pdf')
+    const blobUrl = base64ToBlobUrl(file.base64, file.mime || 'application/pdf')
+    if (blobUrl) triggerAnchor(blobUrl, filename, true)
+    return
+  }
+  if (typeof file.text === 'string' && file.hasMore !== true && file.truncated !== true && typeof URL?.createObjectURL === 'function') {
+    try {
+      const blobUrl = URL.createObjectURL(new Blob([file.text], { type: file.mime || 'text/plain;charset=utf-8' }))
+      triggerAnchor(blobUrl, file.name || 'file.txt', true)
+    } catch { /* ignore blob failures in restricted environments */ }
+  }
+}
+
 /**
  * Multi-format workspace file preview component.
  */
 export function FilePreview({
   sessionId = null,
+  botId = null,
   file,
   line = null,
   endLine = null,
@@ -1384,9 +1559,10 @@ export function FilePreview({
   const [wordWrap, setWordWrap] = useState(readSavedWrap)
   const [copied, setCopied] = useState(false)
   const [interactiveHtml, setInteractiveHtml] = useState(false)
-  const [appMenuOpen, setAppMenuOpen] = useState(false)
   const copyTimerRef = useRef(0)
-  const appMenuRef = useRef(null)
+  const moreMenu = useAnchoredMenu(216, 'right')
+  const closeMoreMenuRef = useRef(moreMenu.close)
+  closeMoreMenuRef.current = moreMenu.close
   const htmlPreview = useMemo(
     () => (file?.kind === 'html' ? prepareHtmlPreview(file.text, { interactive: interactiveHtml }) : null),
     [file?.kind, file?.text, interactiveHtml],
@@ -1395,12 +1571,11 @@ export function FilePreview({
   useEffect(() => {
     setMode(Number.isInteger(line) && line > 0 && (file?.kind === 'markdown' || file?.kind === 'html' || file?.kind === 'table' || file?.kind === 'svg') ? 'source' : 'preview')
     setCopied(false)
-    setAppMenuOpen(false)
-  }, [file?.path, file?.kind, line])
-  useEffect(() => { setInteractiveHtml(false) }, [file?.path])
+    closeMoreMenuRef.current()
+  }, [file?.root, file?.path, file?.kind, line, sessionId, botId])
+  useEffect(() => { setInteractiveHtml(false) }, [file?.root, file?.path, sessionId, botId])
   useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current) }, [])
 
-  const closeAppMenu = useCallback(() => setAppMenuOpen(false), [])
   const defaultApp = openApps.find(app => app.id === defaultAppId) ?? openApps[0] ?? null
   const canOpenApp = (openApps.length > 0 && typeof onOpenInApp === 'function') || typeof onOpenInDefaultApp === 'function'
   const triggerPrimaryOpen = () => {
@@ -1445,15 +1620,29 @@ export function FilePreview({
       return next
     })
   }
-  const openHtmlInBrowser = typeof onOpenInDefaultApp === 'function'
-    ? () => { onOpenInDefaultApp() }
-    : null
+
+  const hasMoreText = (file.hasMore === true || file.truncated === true) && typeof file.text === 'string'
+  const loadedBytes = Number.isFinite(file.nextOffset) ? file.nextOffset : null
+  const totalBytes = Number.isFinite(file.totalBytes) ? file.totalBytes : (Number.isFinite(file.size) ? file.size : null)
+
+  const canOpenHtmlInBrowser = file.kind === 'html' && mode === 'preview' && typeof onOpenInDefaultApp === 'function'
+  const hasAppListOpen = openApps.length > 0 && typeof onOpenInApp === 'function'
+  const isMediaStreamDownload = (file.kind === 'video' || file.kind === 'audio')
+    && typeof file.mediaUrl === 'string'
+    && file.mediaUrl.length > 0
+  const canBlobDownload = ((file.kind === 'image' || file.kind === 'svg' || file.kind === 'pdf') && Boolean(file.base64))
+    || (typeof file.text === 'string' && !hasMoreText)
+  const canDownload = isMediaStreamDownload || canBlobDownload
+  const hasAutoRefresh = typeof onToggleAutoRefresh === 'function'
+  const hasMoreMenu = canOpenApp || canDownload || hasAutoRefresh
+  const hasTopMenuActions = canOpenApp || canDownload
 
   const badge = file.convertedFrom ? file.convertedFrom.slice(1).toUpperCase()
     : file.kind === 'spreadsheet' ? (file.ext ? file.ext.slice(1).toUpperCase() : 'XLSX')
-      : file.language && file.language !== 'text' ? file.language.toUpperCase()
-        : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
-          : file.kind.toUpperCase()
+      : (file.kind === 'video' || file.kind === 'audio') ? (file.ext ? file.ext.slice(1).toUpperCase() : file.kind.toUpperCase())
+        : file.language && file.language !== 'text' ? file.language.toUpperCase()
+          : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
+            : file.kind.toUpperCase()
 
   const markdownBaseDir = (() => {
     const rawPath = typeof file?.path === 'string' ? file.path.replace(/\\/g, '/') : ''
@@ -1473,6 +1662,7 @@ export function FilePreview({
           path: resolved,
           ...(file.root && !baseObj.root ? { root: file.root } : {}),
           ...(sessionId && !baseObj.sessionId ? { sessionId } : {}),
+          ...(botId && !baseObj.botId ? { botId } : {}),
         })
       }
     : undefined
@@ -1491,10 +1681,6 @@ export function FilePreview({
         })
       }
     : undefined
-
-  const hasMoreText = (file.hasMore === true || file.truncated === true) && typeof file.text === 'string'
-  const loadedBytes = Number.isFinite(file.nextOffset) ? file.nextOffset : null
-  const totalBytes = Number.isFinite(file.totalBytes) ? file.totalBytes : (Number.isFinite(file.size) ? file.size : null)
 
   return h('div', { className: 'dsb-pv' },
     h('div', { className: 'dsb-pv-bar' },
@@ -1522,12 +1708,6 @@ export function FilePreview({
         title: interactiveHtml ? t('Disable interactive scripts') : t('Enable interactive scripts'),
         onClick: () => setInteractiveHtml(v => !v),
       }, t('Interactive')) : null,
-      file.kind === 'html' && mode === 'preview' && openHtmlInBrowser ? h('button', {
-        type: 'button',
-        className: 'bt-soft bt-soft-sm dsb-pv-open-browser-btn',
-        title: t('Open in browser'),
-        onClick: openHtmlInBrowser,
-      }, h(OpenExternalSmallIcon), t('Open in browser')) : null,
       isCodeView ? h('button', {
         type: 'button',
         className: 'bt-icon-btn dsb-pv-wrap-btn',
@@ -1536,68 +1716,130 @@ export function FilePreview({
         title: t('Wrap lines'),
         onClick: toggleWrap,
       }, h(WrapIcon)) : null,
-      onToggleAutoRefresh ? h('label', { className: 'dsb-pv-auto' },
-        h('span', { className: 'dsb-pv-auto-label' }, t('Auto-refresh')),
-        h(Switch, {
-          on: autoRefresh,
-          label: t('Auto-refresh'),
-          onChange: onToggleAutoRefresh,
-        })) : null,
-      onReload ? h('button', {
-        type: 'button',
-        className: 'bt-icon-btn dsb-pv-reload-ico',
-        'aria-label': t('Reload'),
-        title: t('Reload'),
-        disabled: loading === true,
-        onClick: onReload,
-      }, h(RefreshSmallIcon)) : null,
-      defaultApp && typeof onOpenInApp === 'function'
-        ? h('div', { className: 'dsb-ft-openapp dsb-pv-openapp' },
-          h('button', {
-            type: 'button',
-            className: 'bt-soft bt-soft-sm dsb-ft-openapp-btn',
-            title: t('Open in {app}', { app: defaultApp.name }),
-            onClick: () => onOpenInApp(defaultApp.id),
-          }, h(OpenExternalSmallIcon), h('span', { className: 'dsb-ft-openapp-label' }, defaultApp.name)),
-          openApps.length > 1 ? h('button', {
-            ref: appMenuRef,
-            type: 'button',
-            className: 'bt-icon-btn dsb-ft-openapp-caret',
-            'aria-label': t('Open in app'),
-            'aria-haspopup': 'menu',
-            'aria-expanded': appMenuOpen,
-            title: t('Open in app'),
-            onClick: () => setAppMenuOpen(v => !v),
-          }, h(ChevronDownIcon)) : null,
-          h(OpenInAppMenu, {
-            open: appMenuOpen && openApps.length > 1,
-            anchorRef: appMenuRef,
-            apps: openApps,
-            defaultAppId: defaultApp.id,
-            onSelect: (appId) => { setAppMenuOpen(false); onOpenInApp(appId) },
-            onClose: closeAppMenu,
-          }))
-        : (typeof onOpenInDefaultApp === 'function' ? h('button', {
-          type: 'button',
-          className: 'bt-icon-btn dsb-pv-open-default',
-          'aria-label': t('Open in app'),
-          title: t('Open in app'),
-          onClick: onOpenInDefaultApp,
-        }, h(OpenExternalSmallIcon)) : null),
-      typeof onRevealInFolder === 'function' ? h('button', {
-        type: 'button',
-        className: 'bt-icon-btn dsb-pv-reveal-btn',
-        'aria-label': t('Show in folder'),
-        title: t('Show in folder'),
-        onClick: onRevealInFolder,
-      }, h(FolderIcon)) : null,
       canCopyText ? h('button', {
         type: 'button',
         className: 'bt-icon-btn dsb-pv-copy',
         'aria-label': copied ? t('Copied') : t('Copy'),
         title: copied ? t('Copied') : t('Copy'),
         onClick: copy,
-      }, copied ? h(CheckIcon) : h(CopyIcon)) : null),
+      }, copied ? h(CheckIcon) : h(CopyIcon)) : null,
+      (onReload || typeof onRevealInFolder === 'function' || hasMoreMenu)
+        ? h('div', { className: 'dsb-pv-actions' },
+          onReload ? h('button', {
+            type: 'button',
+            className: 'bt-icon-btn dsb-pv-reload-ico',
+            'aria-label': t('Reload'),
+            title: t('Reload'),
+            disabled: loading === true,
+            onClick: onReload,
+          }, h(RefreshSmallIcon)) : null,
+          typeof onRevealInFolder === 'function' ? h('button', {
+            type: 'button',
+            className: 'bt-icon-btn dsb-pv-reveal-btn',
+            'aria-label': t('Show in folder'),
+            title: t('Show in folder'),
+            onClick: onRevealInFolder,
+          }, h(FolderIcon)) : null,
+          hasMoreMenu ? h('button', {
+            ref: moreMenu.button,
+            type: 'button',
+            className: 'bt-icon-btn dsb-pv-more-btn',
+            'aria-label': t('More'),
+            'aria-haspopup': 'menu',
+            'aria-expanded': moreMenu.isOpen,
+            title: t('More'),
+            onClick: () => { if (moreMenu.isOpen) moreMenu.close(); else moreMenu.open() },
+          },
+          h(DotsIcon),
+          autoRefresh ? h('span', { className: 'dsb-pv-more-dot', 'aria-hidden': true }) : null) : null)
+        : null),
+    hasMoreMenu ? h(PopoverMenu, {
+      menuRef: moreMenu.menu,
+      place: moreMenu.shownPlace,
+      leaving: moreMenu.leaving,
+      label: t('More'),
+      className: 'dsb-pv-more-menu',
+    },
+    canOpenHtmlInBrowser ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'bt-menu-item',
+      onClick: () => { moreMenu.close(); onOpenInDefaultApp() },
+    },
+    h(OpenExternalSmallIcon),
+    h('span', { className: 'bt-menu-label' }, t('Open in browser'))) : null,
+    hasAppListOpen
+      ? (openApps.length > 1
+        ? h('div', { className: 'dsb-pv-menu-group', role: 'group', 'aria-label': t('Open in app') },
+          h('div', { className: 'bt-menu-sub-head' }, t('Open in app')),
+          openApps.map(app => h('button', {
+            key: app.id,
+            type: 'button',
+            role: 'menuitem',
+            className: 'bt-menu-item',
+            'data-app-id': app.id,
+            onClick: () => { moreMenu.close(); onOpenInApp(app.id) },
+          },
+          h(OpenExternalSmallIcon),
+          h('span', { className: 'bt-menu-label' }, app.name),
+          app.id === defaultApp?.id ? h('span', { className: 'bt-menu-check', 'aria-hidden': true }, h(CheckIcon)) : null)))
+        : (defaultApp
+          ? h('button', {
+            type: 'button',
+            role: 'menuitem',
+            className: 'bt-menu-item',
+            'data-app-id': defaultApp.id,
+            onClick: () => { moreMenu.close(); onOpenInApp(defaultApp.id) },
+          },
+          h(OpenExternalSmallIcon),
+          h('span', { className: 'bt-menu-label' }, t('Open in {app}', { app: defaultApp.name })))
+          : null))
+      : (!canOpenHtmlInBrowser && typeof onOpenInDefaultApp === 'function'
+        ? h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'bt-menu-item',
+          onClick: () => { moreMenu.close(); onOpenInDefaultApp() },
+        },
+        h(OpenExternalSmallIcon),
+        h('span', { className: 'bt-menu-label' }, t('Open in app')))
+        : null),
+    canDownload
+      ? (isMediaStreamDownload
+        ? h('a', {
+          role: 'menuitem',
+          className: 'bt-menu-item',
+          href: file.mediaUrl,
+          download: file.name || file.kind,
+          onClick: () => { moreMenu.close() },
+        },
+        h(DownloadIcon),
+        h('span', { className: 'bt-menu-label' }, t('Download')))
+        : h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'bt-menu-item',
+          onClick: () => { moreMenu.close(); void downloadPreviewFile(file) },
+        },
+        h(DownloadIcon),
+        h('span', { className: 'bt-menu-label' }, t('Download'))))
+      : null,
+    hasAutoRefresh && hasTopMenuActions ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
+    hasAutoRefresh ? h('div', {
+      className: 'dsb-pv-menu-switch',
+      onClick: (event) => {
+        if (event.target?.closest?.('button')) return
+        onToggleAutoRefresh(!autoRefresh)
+      },
+    },
+    h(RefreshSmallIcon),
+    h('span', { className: 'bt-menu-label' }, t('Auto-refresh')),
+    h(Switch, {
+      className: 'dsb-pv-menu-toggle',
+      on: autoRefresh,
+      label: t('Auto-refresh'),
+      onChange: onToggleAutoRefresh,
+    })) : null) : null,
     updated && onReload ? h('div', { className: 'dsb-pv-banner dsb-pv-updated', role: 'status' },
       h('button', {
         type: 'button',
@@ -1641,8 +1883,12 @@ export function FilePreview({
               ? (mode === 'source' || !file.base64 ? h(CodeLines, { text: file.text, language: 'xml', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name }) : h(ImagePreview, { file }))
               : file.kind === 'image'
                 ? h(ImagePreview, { file })
-                : file.kind === 'pdf'
-                  ? h(PdfPreview, { file })
+                : file.kind === 'video'
+                  ? h(VideoPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
+                  : file.kind === 'audio'
+                    ? h(AudioPreview, { file, canOpenApp, onOpen: triggerPrimaryOpen, onRevealInFolder, onReload })
+                    : file.kind === 'pdf'
+                      ? h(PdfPreview, { file })
                   : file.kind === 'code' || file.kind === 'text'
                     ? h(CodeLines, { text: file.text, language: file.language || '', targetLine: line, targetEndLine: endLine, lineNonce, wordWrap, fileKey: file.path || file.name })
                     : h('div', { className: 'dsb-pv-fallback' },
