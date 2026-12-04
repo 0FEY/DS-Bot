@@ -49037,12 +49037,16 @@ function startModel(roster) {
   const usable = modelsFor(roster.models).filter((model) => model.needsKey !== true);
   return (usable.find((model) => model.ref === roster.prefs?.defaultBotModel) ?? usable.find((model) => model.ref === roster.defaultModel) ?? usable[0])?.ref ?? "";
 }
-function createPayload({ name, look, image, model, effort, brief, agentPreset, ownLook = false, sectionId }) {
+function createPayload({ name, look, image, model, effort, brief, role, instructions, agentPreset, ownLook = false, sectionId }) {
   const badge = !image && !ownLook && isLocalRoute(model) ? agentAvatar(String(model).split("/")[0]) : void 0;
   const payload = { name, color: look.color, avatar: image ? { shape: look.shape, image } : badge !== void 0 ? { shape: look.shape, image: badge.image } : { shape: look.shape } };
   if (model) payload.model = model;
   if (effort !== void 0) payload.effort = effort;
   if (brief) payload.brief = brief;
+  const cleanRole = String(role ?? "").trim();
+  if (cleanRole) payload.role = cleanRole;
+  const cleanInstructions = String(instructions ?? "").trim();
+  if (cleanInstructions) payload.instructions = cleanInstructions;
   if (agentPreset !== void 0) payload.agentPreset = agentPreset;
   if (sectionId) payload.sectionId = sectionId;
   return payload;
@@ -65285,6 +65289,8 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const portalRef = inline ? void 0 : dialogRef;
   const localAgents = useLocalAgents(mode === "local");
   const [reading, readModels] = useAgentModels(actions);
+  const [role, setRole] = (0, import_react66.useState)("");
+  const [instructions, setInstructions] = (0, import_react66.useState)("");
   const local = mode === "local";
   const chosen = local ? agentModel : model;
   const chosenEffort = local ? agentEffort : effort;
@@ -65299,11 +65305,17 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
     setError("");
     setBusy(true);
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? void 0 : pickedPreset, ownLook, sectionId: start?.sectionId }));
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role: inline ? role : void 0, instructions: inline ? instructions : void 0, agentPreset: local ? void 0 : pickedPreset, ownLook, sectionId: start?.sectionId }));
       onCreated(bot);
     } catch (failure) {
       setError(failure?.message ?? String(failure));
       setBusy(false);
+    }
+  };
+  const createOnEnter = (event) => {
+    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      void create();
     }
   };
   const upload = (file) => {
@@ -65392,15 +65404,23 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
         maxLength: 40,
         "aria-label": t("Name"),
         onChange: (event) => setName(event.target.value),
-        onKeyDown: (event) => {
-          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            void create();
-          }
-        }
+        onKeyDown: createOnEnter
       }),
       problem ? (0, import_react66.createElement)("span", { className: "bt-note bt-danger" }, hostText(problem)) : clash ? (0, import_react66.createElement)("span", { className: "bt-note bt-danger" }, t("A Bot named {name} already exists", { name: finalName })) : null
     ),
+    // Only the Settings entry asks what the Bot does; New chat keeps its short form.
+    inline ? (0, import_react66.createElement)(
+      "label",
+      { className: "bt-field" },
+      (0, import_react66.createElement)("span", { className: "bt-field-label" }, t("Label")),
+      (0, import_react66.createElement)("input", { className: "bt-input", value: role, placeholder: t("Research, admin…"), maxLength: 24, "aria-label": t("Label"), onChange: (event) => setRole(event.target.value), onKeyDown: createOnEnter })
+    ) : null,
+    inline ? (0, import_react66.createElement)(
+      "label",
+      { className: "bt-field" },
+      (0, import_react66.createElement)("span", { className: "bt-field-label" }, t("Instructions")),
+      (0, import_react66.createElement)("textarea", { className: "bt-input bt-input-area", value: instructions, placeholder: t("What this Bot is responsible for…"), "aria-label": t("Instructions"), onChange: (event) => setInstructions(event.target.value) })
+    ) : null,
     local ? (0, import_react66.createElement)(
       "div",
       { className: "bt-field" },
