@@ -2214,3 +2214,299 @@ for (const closeMode of ['no-session-close', 'fail-session-close', 'caps-close']
     assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
   })
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for Cursor GPT-6.2 Sol Review R5 (P1-1, P1-2)
+// ---------------------------------------------------------------------------
+
+test('R5 P1-1a: explicit closeSession() aborts shared maintain() stuck in cwd resolution and releases session barrier', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r5-p1-1a-')))
+  const recordFile = join(cwd, 'rpc.jsonl')
+  const records = {}
+  let holdCwd = false
+  let cwdEntered
+  let releaseCwd
+  const cwdPaused = new Promise((resolve) => { cwdEntered = resolve })
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async (sessionId) => {
+      if (holdCwd && sessionId === 'a') {
+        holdCwd = false
+        cwdEntered()
+        await new Promise((resolve) => { releaseCwd = resolve })
+      }
+      return cwd
+    },
+    acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+  })
+  t.after(async () => {
+    releaseCwd?.()
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const useTool = async (id, messages, replyId, result) => {
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const reply = toolResult(replyId, call.calls[0].id, result)
+    const answer = await send(id, [...messages, reply])
+    assert.equal(answer.text, `tool said: ${result}`)
+    return [...messages, reply]
+  }
+  const readRpcs = () => {
+    try {
+      return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    } catch {
+      return []
+    }
+  }
+
+  const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'initial A')
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const sharedEngine = liveA.engine
+  const sharedPid = sharedEngine.child.pid
+  await adapter.closeLive(liveA, { idle: true })
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+  let isolatedSpawns = 0
+  const origSpawnIsolated = sharedEngine.spawnIsolatedWorker.bind(sharedEngine)
+  sharedEngine.spawnIsolatedWorker = (...args) => {
+    isolatedSpawns += 1
+    return origSpawnIsolated(...args)
+  }
+
+  holdCwd = true
+  const rpcStart = readRpcs().length
+  const notePromise = adapter.note('a', 'stuck in cwd resolution', AbortSignal.timeout(10_000))
+  const noteRejected = assert.rejects(notePromise, { code: 'LOCAL_AGENT_EXIT' })
+  await cwdPaused
+
+  await adapter.closeSession('a')
+  await noteRejected
+  assert.equal(adapter.maintainingSessions.has('a'), false, 'cancelled shared maintenance must release session barrier immediately')
+  assert.equal(isolatedSpawns, 0, 'cancelled shared maintenance must not spawn isolated worker')
+
+  const rpcsDuringCancel = readRpcs().slice(rpcStart)
+  assert.equal(rpcsDuringCancel.filter(entry => entry.method === 'session/load').length, 0)
+  assert.equal(rpcsDuringCancel.filter(entry => entry.method === 'session/prompt').length, 0)
+
+  // Reopen immediately while the old cwdFor promise is still unresolved: must not block on the dead barrier.
+  await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'after-cwd-cancel')
+  assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+  assert.equal(adapter.live.get('b')?.engine.child.pid, sharedPid)
+  releaseCwd?.()
+})
+
+for (const closeKind of ['closeSession', 'closeRoute', 'dispose']) {
+  test(`R5 P1-1b: explicit ${closeKind}() during shared maintain() note() holdMode rejects cleanly, never resolves "", and never sends session/prompt`, async (t) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), `dsb-r5-p1-1b-${closeKind}-`)))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    await send('a', [user('m1', 'hello A')])
+    await send('b', [user('m1', 'keep warm B')])
+
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const sharedPid = sharedEngine.child.pid
+
+    // Pause acp.prompt() right at holdMode() before session/prompt is written to stdin.
+    let holdEntered
+    let releaseHold
+    const holdPaused = new Promise((resolve) => { holdEntered = resolve })
+    const origHoldMode = sharedEngine.holdMode.bind(sharedEngine)
+    let intercepted = false
+    sharedEngine.holdMode = async (session, signal) => {
+      if (!intercepted && session?.dshSessionId === 'a') {
+        intercepted = true
+        holdEntered()
+        await new Promise((resolve) => { releaseHold = resolve })
+      }
+      return origHoldMode(session, signal)
+    }
+
+    const rpcStart = readRpcs().length
+    const notePromise = adapter.note('a', 'must not reach cli', AbortSignal.timeout(10_000))
+    const noteRejected = assert.rejects(
+      notePromise,
+      { code: closeKind === 'dispose' ? 'NO_ADAPTER' : 'LOCAL_AGENT_EXIT' },
+    )
+    await holdPaused
+
+    if (closeKind === 'closeSession') {
+      await adapter.closeSession('a')
+    } else if (closeKind === 'closeRoute') {
+      await adapter.closeRoute('local-acp-fake')
+    } else {
+      await adapter.dispose()
+    }
+
+    await noteRejected
+
+    // Resume holdMode() after close completed and confirm acp.prompt() still refuses to send session/prompt.
+    releaseHold()
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    const promptsSent = readRpcs().slice(rpcStart).filter(entry => entry.method === 'session/prompt')
+    assert.equal(promptsSent.length, 0, `${closeKind}() must never allow cancelled shared note() to send session/prompt`)
+
+    if (closeKind === 'closeSession') {
+      assert.equal(adapter.live.get('b')?.engine.child.pid, sharedPid)
+    }
+  })
+}
+
+for (const claimMode of ['sync-handoff', 'deferred-without-callback']) {
+  test(`R5 P1-2: interleaving claimRetainedMcp + closeSession() + reopen waits for old session/close before new session/load (${claimMode})`, async (t) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), `dsb-r5-p1-2-${claimMode}-`)))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'initial A')
+    await send('b', [user('m1', 'keep warm B')])
+
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const sharedPid = sharedEngine.child.pid
+    const savedCliId = records.a.cliSessionId
+    const mcpA = liveA.mcp
+
+    await adapter.closeLive(liveA, { idle: true })
+    assert.equal(mcpA.server.listening, true)
+    assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+    // Delay the session/close RPC reply so any unload-barrier bypass lets reopen's
+    // session/load race ahead of session/close deterministically.
+    const peer = sharedEngine.peer
+    const origRequest = peer.request.bind(peer)
+    let closeEntered
+    let releaseClose
+    const closeInFlight = new Promise((resolve) => { closeEntered = resolve })
+    let closeDelayed = false
+    let closeReplyDone = false
+    let loadObservedWhileCloseInFlight = false
+    peer.request = (method, params, opts) => {
+      if (method === 'session/load' && params?.sessionId === savedCliId && closeDelayed && !closeReplyDone) {
+        loadObservedWhileCloseInFlight = true
+      }
+      if (!closeDelayed && method === 'session/close' && params?.sessionId === savedCliId) {
+        closeDelayed = true
+        closeEntered()
+        return new Promise((resolve, reject) => {
+          releaseClose = () => {
+            origRequest(method, params, opts).then(
+              (result) => { closeReplyDone = true; resolve(result) },
+              (error) => { closeReplyDone = true; reject(error) },
+            )
+          }
+        })
+      }
+      return origRequest(method, params, opts)
+    }
+
+    // Pause right after claimRetainedMcp deletes the entry from retainedMcps.
+    const origClaim = sharedEngine.claimRetainedMcp.bind(sharedEngine)
+    let claimDeleted
+    let releaseClaim
+    const claimPaused = new Promise((resolve) => { claimDeleted = resolve })
+    let claimIntercepted = false
+    sharedEngine.claimRetainedMcp = async (dshSessionId, opts) => {
+      if (!claimIntercepted && String(dshSessionId) === 'a') {
+        claimIntercepted = true
+        const passOpts = claimMode === 'deferred-without-callback'
+          ? { cwd: opts?.cwd, cliSessionId: opts?.cliSessionId, canClaim: opts?.canClaim }
+          : opts
+        const res = await origClaim(dshSessionId, passOpts)
+        assert.equal(sharedEngine.retainedMcps.has('a'), false, 'retained entry should already be removed')
+        claimDeleted()
+        await new Promise((resolve) => { releaseClaim = resolve })
+        return res
+      }
+      return origClaim(dshSessionId, opts)
+    }
+
+    const rpcStart = readRpcs().length
+    const abortedTurn = send('a', [...hA1, user('m3', 'call-tool')])
+    await claimPaused
+
+    let closeSettled = false
+    const closing = adapter.closeSession('a').then(() => { closeSettled = true })
+    const abortedTurnCheck = assert.rejects(abortedTurn, { code: 'LOCAL_AGENT_EXIT' })
+    releaseClaim()
+
+    await closeInFlight
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(closeSettled, false, 'closeSession() must wait for in-flight claim session/close to finish')
+
+    // Concurrently reopen while session/close is still in flight; it must block behind the unload barrier.
+    const reopenedTurn = useTool('a', [...hA1, user('m4', 'call-tool')], 'm5', 'after-claim-close-reopen')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(loadObservedWhileCloseInFlight, false, 'new session/load must never race ahead of in-flight session/close')
+    assert.equal(closeSettled, false)
+
+    releaseClose()
+    await closing
+    await abortedTurnCheck
+    await reopenedTurn
+
+    assert.equal(loadObservedWhileCloseInFlight, false)
+    assert.equal(mcpA.server.listening, false, 'old claimed MCP must be closed after confirmed unload')
+    assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+    assert.notEqual(adapter.live.get('a')?.mcp, mcpA)
+    assert.equal(adapter.live.get('b')?.engine.child.pid, sharedPid)
+
+    const sessionRpcs = readRpcs().slice(rpcStart).filter(entry => entry.pid === sharedPid && entry.params?.sessionId === savedCliId)
+    const closeIdx = sessionRpcs.findIndex(entry => entry.method === 'session/close')
+    const loadIdx = sessionRpcs.findIndex(entry => entry.method === 'session/load')
+    assert.notEqual(closeIdx, -1, 'expected session/close RPC to be sent')
+    assert.notEqual(loadIdx, -1, 'expected reopen session/load RPC to be sent')
+    assert.ok(closeIdx < loadIdx, `expected session/close (${closeIdx}) strictly before session/load (${loadIdx})`)
+  })
+}

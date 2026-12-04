@@ -74,7 +74,9 @@ export class AcpEngine {
     this.starting = undefined
     this.sessions = new Map()
     this.retainedMcps = new Map()
+    this.inFlightClaimCloses = new Map()
     this.sessionGenerations = new WeakMap()
+    this.closingUnloads = new WeakMap()
     this.caps = {}
     // What the CLI listed: its modes, config options and model variants. None of it
     // is per-process state — every worker of a cwdPerProcess engine runs the same
@@ -218,6 +220,58 @@ export class AcpEngine {
   isSessionPeerCurrent(session) {
     if (this.peer === undefined || this.peer.closeError !== undefined) return false
     return session?._peer === undefined || session._peer === this.peer
+  }
+
+  trackUnload(peer, cliSessionId, promise) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return promise
+    let bySession = this.closingUnloads.get(peer)
+    if (bySession === undefined) {
+      bySession = new Map()
+      this.closingUnloads.set(peer, bySession)
+    }
+    let set = bySession.get(cliSessionId)
+    if (set === undefined) {
+      set = new Set()
+      bySession.set(cliSessionId, set)
+    }
+    set.add(promise)
+    return promise.finally(() => {
+      set.delete(promise)
+      if (set.size === 0 && bySession.get(cliSessionId) === set) bySession.delete(cliSessionId)
+    })
+  }
+
+  async waitForUnload(peer, cliSessionId) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return
+    for (;;) {
+      const set = this.closingUnloads.get(peer)?.get(cliSessionId)
+      if (set === undefined || set.size === 0) return
+      await Promise.allSettled(set)
+    }
+  }
+
+  trackClaimClose(dshSessionId, promise) {
+    if (dshSessionId === undefined) return promise
+    const key = String(dshSessionId)
+    let set = this.inFlightClaimCloses.get(key)
+    if (set === undefined) {
+      set = new Set()
+      this.inFlightClaimCloses.set(key, set)
+    }
+    set.add(promise)
+    return promise.finally(() => {
+      set.delete(promise)
+      if (set.size === 0 && this.inFlightClaimCloses.get(key) === set) this.inFlightClaimCloses.delete(key)
+    })
+  }
+
+  async waitForClaimCloses(dshSessionId) {
+    const key = String(dshSessionId)
+    for (;;) {
+      const set = this.inFlightClaimCloses.get(key)
+      if (set === undefined || set.size === 0) return
+      await Promise.allSettled(set)
+    }
   }
 
   retireRetainedForSession(peer, cliSessionId, generation) {
@@ -849,9 +903,17 @@ export class AcpEngine {
     const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
     const peer = expectedPeer ?? await this.ensure()
     checkPinned()
-    const session = this.sessionFor(dshSessionId)
-    session._peer = peer
+    let session
     try {
+      if (resumeId !== undefined) {
+        await this.waitForUnload(peer, resumeId)
+        checkPinned()
+        if (this.retired || peer.closeError !== undefined || (this.peer !== undefined && this.peer !== peer)) {
+          throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
+        }
+      }
+      session = this.sessionFor(dshSessionId)
+      session._peer = peer
       const readConfigOrder = captureConfigOrder(session)
       let reply
       let loaded = false
@@ -950,7 +1012,11 @@ export class AcpEngine {
         let closed = false
         if (this.caps.close && this.peer === peer && peer.closeError === undefined
           && this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) {
-          closed = await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 }).then(() => true, () => false)
+          closed = await this.trackUnload(
+            peer,
+            session.acpSessionId,
+            peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 }).then(() => true, () => false),
+          )
         }
         if (closed) {
           this.retireRetainedForSession(peer, session.acpSessionId, session._generation)
@@ -994,7 +1060,7 @@ export class AcpEngine {
       checkPinned()
       return session
     } catch (error) {
-      if (this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      if (session !== undefined && this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
       if (expectedPeer === undefined && expectedRetainedEntry === undefined && hadWarmPeer && this.peer === undefined && !this.retired && openArgs._retriedDeadPeer !== true && error?.code === 'LOCAL_AGENT_EXIT') {
         return this.open(dshSessionId, { ...openArgs, _retriedDeadPeer: true })
       }
@@ -1002,7 +1068,7 @@ export class AcpEngine {
     }
   }
 
-  async setOption(session, category, value, { strict = false } = {}) {
+  async setOption(session, category, value, { strict = false, signal } = {}) {
     // The generation is captured synchronously, before the first yield point:
     // even a notification processed while this call was still awaiting its peer
     // is semantically newer than the reply this request will bring back.
@@ -1015,15 +1081,17 @@ export class AcpEngine {
     // (#2564).
     const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict })
+    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict, signal })
+    signal?.throwIfAborted()
     if (this.retired) {
       throw Object.assign(new Error(`${this.engine.name} worker is closed`), { code: 'LOCAL_AGENT_EXIT' })
     }
-    if (session?.dead === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== this.peer)) {
+    if (session?.dead === true || session?._aborted === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== this.peer)) {
       throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
     }
     const peer = await this.ensure()
-    if (session?.dead === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== peer)) {
+    signal?.throwIfAborted()
+    if (session?.dead === true || session?._aborted === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== peer)) {
       throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
     }
     // A bare acknowledgement counts only if no mode notice came since this request went out.
@@ -1033,12 +1101,12 @@ export class AcpEngine {
     const onReply = onReplySince()
     const option = configOptionsOf(session.configOptions ?? [], category)
     if (category === 'model' && option === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0) {
-      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply })
+      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply, signal })
       return
     }
     try {
       const configId = option?.id ?? category
-      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply })
+      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply, signal })
       if (Array.isArray(reply?.configOptions)) {
         // A late reply whose request predates a newer complete config
         // notification for this same session must overwrite neither the
@@ -1081,23 +1149,26 @@ export class AcpEngine {
       }
       return reply
     } catch (error) {
+      if (signal?.aborted || session?._aborted === true) throw error
       // Agents from before configOptions take model or mode via the legacy request.
       if (category === 'model' && option === undefined && !this.hasModelConfig) {
-        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply })
+        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply, signal })
         return
       }
       if (category !== 'mode') throw error
-      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000, onReply: onReplySince() }).catch((modeError) => { if (strict) throw modeError })
+      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000, onReply: onReplySince(), signal }).catch((modeError) => { if (strict) throw modeError })
     }
   }
 
   // The CLI may switch its own mode mid-session: a Session that requires one gets it
   // back before every prompt; the send site checks it held.
-  async holdMode(session) {
+  async holdMode(session, signal) {
     for (let attempt = 0; attempt < 2 && !this.modeHeld(session); attempt++) {
+      signal?.throwIfAborted()
+      if (this.retired || session?.dead === true || session?._aborted === true) break
       const mode = acpMode(session.requiredPreset(), session.modes, this.engine.modes)
       if (mode === undefined) break
-      await this.setOption(session, 'mode', mode, { strict: true }).catch(() => {})
+      await this.setOption(session, 'mode', mode, { strict: true, signal }).catch(() => {})
     }
   }
 
@@ -1164,25 +1235,31 @@ export class AcpEngine {
   async prompt(session, blocks, { signal, effort, onProgress } = {}) {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, onProgress })
+    const checkSessionActive = (expectedPeer) => {
+      signal?.throwIfAborted()
+      if (this.retired) {
+        throw Object.assign(new Error(`${this.engine.name} worker is closed`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+      if (session?.dead === true
+        || session?._aborted === true
+        || session?._peer?.closeError !== undefined
+        || (expectedPeer !== undefined && session?._peer !== undefined && session._peer !== expectedPeer)
+        || (this.peer !== undefined && session?._peer !== undefined && session._peer !== this.peer)) {
+        throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+    }
     // ACP notices have no turn id. Give cancellation a bounded grace period
     // before accepting notices for another prompt on the same session.
     await this.waitForPrompt(session, signal)
-    signal?.throwIfAborted()
-    if (this.retired) {
-      throw Object.assign(new Error(`${this.engine.name} worker is closed`), { code: 'LOCAL_AGENT_EXIT' })
-    }
-    if (session?.dead === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== this.peer)) {
-      throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
-    }
+    checkSessionActive()
     const peer = await this.ensure()
-    if (session?.dead === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== peer)) {
-      throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
-    }
+    checkSessionActive(peer)
     if (configOptionsOf(session.configOptions ?? [], 'thought_level') !== undefined || session.defaultEffort !== undefined || session.effort !== undefined) {
       const current = session.effort ?? session.defaultEffort
       const target = effort ?? session.defaultEffort
       if (target !== undefined && target !== current) {
-        const applied = await this.setOption(session, 'thought_level', target).then(() => true, () => false)
+        const applied = await this.setOption(session, 'thought_level', target, { signal }).then(() => true, () => false)
+        checkSessionActive(peer)
         if (applied) {
           session.effort = effort !== undefined && effort !== session.defaultEffort ? effort : undefined
           this.setSessionEffort(session.acpSessionId, session.effort)
@@ -1194,8 +1271,8 @@ export class AcpEngine {
         session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: undefined })
       }
     }
-    await this.holdMode(session)
-    signal?.throwIfAborted()
+    await this.holdMode(session, signal)
+    checkSessionActive(peer)
     // Checked here, with nothing awaited before the send: the mode is the one it goes out in.
     if (!this.modeHeld(session)) throw modeRefused(this.engine.name, session.requiredPreset())
     const turn = session.promptTurn = {
@@ -1263,13 +1340,13 @@ export class AcpEngine {
 
   // The agent's own compaction, through the command it lists for it. False when it
   // lists none: it then condenses only on its own.
-  compact(session) {
+  compact(session, { signal } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.compact(session)
+    if (worker !== undefined && worker !== this) return worker.compact(session, { signal })
     // A loaded session may list nothing again: what this CLI listed last stands in.
     const listed = this.commands.get(session.acpSessionId) ?? [...this.commands.values()].at(-1) ?? this.catalog.commands ?? []
     if (!listed.includes('compact')) return false
-    this.prompt(session, [{ type: 'text', text: '/compact' }], {}).catch(() => {})
+    this.prompt(session, [{ type: 'text', text: '/compact' }], { signal }).catch(() => {})
     return true
   }
 
@@ -1294,22 +1371,26 @@ export class AcpEngine {
     const peer = session._peer ?? this.peer
     if (!this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) return false
     if (!this.caps.close) return false
-    try {
-      await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 })
-      if (peer === this.peer && this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) {
-        this.commands.delete(session.acpSessionId)
-        this.sessionEfforts.delete(session.acpSessionId)
-        this.retireRetainedForSession(peer, session.acpSessionId, session._generation)
+    const run = (async () => {
+      try {
+        await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 })
+        if (peer === this.peer && this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) {
+          this.commands.delete(session.acpSessionId)
+          this.sessionEfforts.delete(session.acpSessionId)
+          this.retireRetainedForSession(peer, session.acpSessionId, session._generation)
+        }
+        return true
+      } catch {
+        return peer !== this.peer || peer.closeError !== undefined
       }
-      return true
-    } catch {
-      return peer !== this.peer || peer.closeError !== undefined
-    }
+    })()
+    return this.trackUnload(peer, session.acpSessionId, run)
   }
 
   abortSession(session) {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.abortSession(session); return }
+    if (session !== undefined) session._aborted = true
     const turn = session?.promptTurn
     if (turn !== undefined) {
       turn.cancelled = true
@@ -1342,6 +1423,7 @@ export class AcpEngine {
     }
     const session = this.sessions.get(dshSessionId)
     if (expectedSession !== undefined && session !== expectedSession) return
+    if (session !== undefined) session._aborted = true
     const turn = session?.promptTurn
     if (turn !== undefined) {
       turn.cancelled = true
@@ -1388,7 +1470,7 @@ export class AcpEngine {
     return true
   }
 
-  async claimRetainedMcp(dshSessionId, { cwd, cliSessionId, canClaim } = {}) {
+  async claimRetainedMcp(dshSessionId, { cwd, cliSessionId, canClaim, onClaimed } = {}) {
     if (this.engine.sessionPerProcess) return undefined
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
@@ -1400,7 +1482,11 @@ export class AcpEngine {
       )
       if (canClaim?.() === false) return undefined
       if (target === undefined || target.retired) return undefined
-      return target.claimRetainedMcp(key, { cliSessionId, canClaim })
+      return target.claimRetainedMcp(key, { cliSessionId, canClaim, onClaimed })
+    }
+    if (this.inFlightClaimCloses.has(key)) {
+      await this.waitForClaimCloses(key)
+      if (canClaim?.() === false) return undefined
     }
     let entry = this.retainedMcps.get(key)
     if (entry?.closing !== undefined) {
@@ -1413,8 +1499,19 @@ export class AcpEngine {
     const validClaimId = typeof cliSessionId === 'string' && cliSessionId !== ''
     const cliCompatible = validStoredId && validClaimId && entry.cliSessionId === cliSessionId
     if (entry.peer === this.peer && this.peer?.closeError === undefined && entry.mcp?.server?.listening === true && entry.mcp.closed !== true && cliCompatible) {
+      if (canClaim?.() === false) return undefined
+      const claimed = {
+        dshSessionId: key,
+        mcp: entry.mcp,
+        servedToolSig: entry.servedToolSig,
+        peer: entry.peer,
+        cliSessionId: entry.cliSessionId,
+        worker: this,
+        generation: entry.generation,
+      }
       this.retainedMcps.delete(key)
-      return { mcp: entry.mcp, servedToolSig: entry.servedToolSig, peer: entry.peer, cliSessionId: entry.cliSessionId, worker: this, generation: entry.generation }
+      onClaimed?.(claimed)
+      return claimed
     }
     if (entry.peer === this.peer && this.peer?.closeError === undefined && validStoredId && entry.mcp?.server?.listening === true && entry.mcp.closed !== true) {
       await this.closeRetainedSession(key)
@@ -1450,17 +1547,20 @@ export class AcpEngine {
     if (target.retired || peer === undefined || target.peer !== peer || peer.closeError !== undefined) return true
     if (!target.isSessionGenerationCurrent(peer, cliSessionId, generation)) return false
     if (!target.caps.close || typeof cliSessionId !== 'string' || cliSessionId === '') return false
-    try {
-      await peer.request('session/close', { sessionId: cliSessionId }, { timeout: 15_000 })
-      if (peer === target.peer && target.isSessionGenerationCurrent(peer, cliSessionId, generation)) {
-        target.commands.delete(cliSessionId)
-        target.sessionEfforts.delete(cliSessionId)
-        target.retireRetainedForSession(peer, cliSessionId, generation)
+    const run = (async () => {
+      try {
+        await peer.request('session/close', { sessionId: cliSessionId }, { timeout: 15_000 })
+        if (peer === target.peer && target.isSessionGenerationCurrent(peer, cliSessionId, generation)) {
+          target.commands.delete(cliSessionId)
+          target.sessionEfforts.delete(cliSessionId)
+          target.retireRetainedForSession(peer, cliSessionId, generation)
+        }
+        return true
+      } catch {
+        return peer !== target.peer || peer.closeError !== undefined
       }
-      return true
-    } catch {
-      return peer !== target.peer || peer.closeError !== undefined
-    }
+    })()
+    return target.trackClaimClose(claimed.dshSessionId, target.trackUnload(peer, cliSessionId, run))
   }
 
   retainedMcpEntry(dshSessionId, { cwd, cliSessionId } = {}) {
@@ -1497,6 +1597,9 @@ export class AcpEngine {
     if (this.engine.cwdPerProcess) {
       const results = await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key, { alreadyUnloaded })))
       return results.every(Boolean)
+    }
+    if (this.inFlightClaimCloses.has(key)) {
+      await this.waitForClaimCloses(key)
     }
     const entry = this.retainedMcps.get(key)
     if (entry === undefined) return true
@@ -1536,11 +1639,12 @@ export class AcpEngine {
         return true
       }
       return false
-    })().finally(() => {
-      if (entry.closing === run) entry.closing = undefined
+    })()
+    const tracked = this.trackUnload(peer, entry.cliSessionId, run).finally(() => {
+      if (entry.closing === tracked) entry.closing = undefined
     })
-    entry.closing = run
-    return run
+    entry.closing = tracked
+    return tracked
   }
 
   async close({ forceKillAfterMs } = {}) {
