@@ -1635,9 +1635,12 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
           },
           beforeCommit: () => {
             beforeCommitCalled += 1
-            // Trigger global disable right inside real store.js's beforeCommit (AFTER stage + tmp write, BEFORE renameSync)!
-            disabling = rt.computerEndpoint('set-enabled', { enabled: false })
-            askStillOpenInBeforeCommit = Object.hasOwn(rt.computerLive().asks, ask.id)
+            // Trigger global disable on the 2nd beforeCommit call inside real store.js
+            // (AFTER stage() + writeFile(temp), right BEFORE replaceFile(temp, statePath))!
+            if (beforeCommitCalled === 2) {
+              disabling = rt.computerEndpoint('set-enabled', { enabled: false })
+              askStillOpenInBeforeCommit = Object.hasOwn(rt.computerLive().asks, ask.id)
+            }
             return opts.beforeCommit()
           },
         })
@@ -1647,15 +1650,48 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
     try {
       const answered = await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
       assert.equal(stageCalled, 1, 'real store.js must run stage() once and succeed')
-      assert.equal(beforeCommitCalled, 1, 'real store.js must reach beforeCommit() after tmp write')
-      assert.equal(askStillOpenInBeforeCommit, true, 'ask card must still be open inside beforeCommit so veto comes from globalOffEpoch')
-      assert.equal(answered, false, 'real store.js beforeCommit must veto Full approval save on globalOffEpoch')
+      assert.equal(beforeCommitCalled, 2, 'real store.js must reach the post-temp-write beforeCommit()')
+      assert.equal(askStillOpenInBeforeCommit, true, 'ask card must still be open inside post-temp-write beforeCommit')
+      assert.equal(answered, false, 'real store.js post-temp-write beforeCommit must veto Full approval save on globalOffEpoch')
       assert.equal(rt.botOf('w1').computer?.level, 'background', 'Bot must not remain Full in memory after vetoed save')
       const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
       assert.equal(onDisk.bots.w1.computer?.level, 'background', 'Bot must not be persisted as Full on real state.json disk')
 
       await disabling
       await pending
+    } finally {
+      rt.save = realSave
+    }
+  }
+
+  // Part 2b (R21 P2-2): Isolate globalOffEpoch independently of pendingGlobalDisableCount & enabled():
+  // set-enabled(false) + set-enabled(true) complete during paused recordGrant -> globalOffEpoch alone vetoes the grant.
+  {
+    const { home, rt, gate } = await boot(t, { level: 'background' })
+    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-always-global-toggle' })
+    const realSave = rt.save
+    const started = deferred()
+    const release = deferred()
+    let pausedFirst = false
+    rt.save = async (opts = {}) => {
+      if (!pausedFirst && typeof opts.stage === 'function') {
+        pausedFirst = true
+        started.resolve()
+        await release.promise
+      }
+      return realSave.call(rt, opts)
+    }
+    try {
+      assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+      await started.promise
+      assert.equal((await rt.computerEndpoint('set-enabled', { enabled: false })).enabled, false)
+      assert.equal((await rt.computerEndpoint('set-enabled', { enabled: true })).enabled, true)
+      release.resolve()
+      const outcome = await pending
+      assert.equal(outcome.kind, 'deny')
+      assert.equal(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined, 'globalOffEpoch alone must veto Always grant after global off/on')
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.bots.w1.computer?.apps?.['/Applications/Notes.app'], undefined, 'globalOffEpoch alone must prevent writing Always grant to disk')
     } finally {
       rt.save = realSave
     }
@@ -2002,5 +2038,146 @@ test('R19: path selector keeps name revoke match, distinct-bundleId Full card su
       return { isError: false, value: { appHandle: 'h-leg-2', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
     })
     assert.equal(abortedLeg2, true, 'legacy DSH path consent must synchronously abort on post-consent bundleId-only revoke')
+  }
+})
+
+test('R21: legacy path-only revoke vetoes bundleId Full card, revoke consent race aborts without poisoning DSH deny cache, and distinct-path/bundleId apps stay isolated', async (t) => {
+  // P1-1: Path-only grant revoked while legacy getApp(bundleId) has an open ask card must veto Full persistence.
+  {
+    const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'Notes', path: notesPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyQuestion = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: `Application: ${notesPath}\nTask access applies to the selected application instance for this task.`,
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r21-p1-1', token: Symbol('tR21P11') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const flightTask = track(exec, async () => {
+      await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, signal: exec.signal, questions: [legacyQuestion] }, async () => ({ answers: [] }))
+      return { isError: true, error: { message: 'denied' } }
+    })
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath }), true)
+    // Wait for abort to settle or try answering Full directly if card is still open.
+    const answered = await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
+    assert.equal(answered, false, 'revoking path-only grant must veto Full approval on bundleId-selected legacy card')
+    assert.equal(rt.botOf('w1').computer?.level, 'background')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.level, 'background')
+    await flightTask
+  }
+
+  // P1-2: Un-aborted PID getApp hitting revoke race in computerConsent aborts exec.signal BEFORE returning
+  // so real DSH (@deepseek-ai/dsh-cua) hits signal.throwIfAborted() before decide('deny'), leaving the
+  // session clean for a subsequent re-approval in the same Session.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    // Mirror real @deepseek-ai/dsh-cua/lib/index.js lines 785-833 select() contract.
+    const dshSessionDecisions = new Map()
+    const runDshSelect = async (exec, identity) => {
+      if (dshSessionDecisions.get(identity.id) === 'deny') {
+        throw new Error(`APP_ACCESS_DENIED: The user denied access to ${identity.name}. Do not retry`)
+      }
+      const result = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        signal: exec.signal,
+        questions: [{ id: 'cua-app-access', intent: { subject: { name: identity.name } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+      }, async () => ({ answers: [] }))
+      // Real DSH line 824: signal.throwIfAborted() runs BEFORE checking answer or calling decide('deny').
+      exec.signal?.throwIfAborted()
+      const chosen = result?.answers?.[0]?.selected?.[0]
+      if (chosen === 'Allow for this session') {
+        dshSessionDecisions.set(identity.id, 'allow')
+        return { isError: false, value: { appHandle: `h-${exec.callId}`, name: identity.name, bundleId: identity.id, running: true } }
+      }
+      dshSessionDecisions.set(identity.id, 'deny')
+      return { isError: true, error: { code: 'APP_ACCESS_DENIED', message: `APP_ACCESS_DENIED: The user denied access to ${identity.name}. Do not retry` } }
+    }
+
+    // Call 1: PID selector '44' hits revoke race in computerConsent -> must abort signal without caching 'deny'.
+    const exec1 = { name: 'cua', arguments: { method: 'getApp', params: { selector: '44' } }, agent: { id: 'w1' }, callId: 'c-r21-p1-2-a', token: Symbol('tR21P12a') }
+    assert.equal((await gate(exec1, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let abortedBeforeReturn = false
+    const res1 = await track(exec1, async () => {
+      assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+      assert.equal(exec1.signal?.aborted, false, 'precondition: PID 44 was not aborted by revokeApp')
+      try {
+        return await runDshSelect(exec1, { id: 'com.apple.Notes', name: 'Notes' })
+      } catch (error) {
+        abortedBeforeReturn = exec1.signal?.aborted === true
+        throw error
+      }
+    })
+    assert.equal(abortedBeforeReturn, true, 'revoke race in computerConsent must abort exec.signal before DSH processes Deny')
+    assert.equal(dshSessionDecisions.get('com.apple.Notes'), undefined, 'revoke race must NOT poison DSH session deny cache')
+    assert.equal(res1.isError, true)
+
+    // Call 2: Re-request Notes in the exact same Session -> opens ask card and succeeds when user clicks Once!
+    const exec2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-r21-p1-2-b', token: Symbol('tR21P12b') }
+    assert.equal((await gate(exec2, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const call2Task = track(exec2, async () => runDshSelect(exec2, { id: 'com.apple.Notes', name: 'Notes' }))
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask2 = Object.values(rt.computerLive().asks)[0]
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'once' }), true)
+    const res2 = await call2Task
+    assert.equal(res2.isError, false, 're-request after revoke race must succeed in the same Session')
+    assert.equal(res2.value?.appHandle, 'h-c-r21-p1-2-b')
+  }
+
+  // P2-1a: Two same-name apps with DIFFERENT known paths: revoking NotesA does NOT cancel/veto legacy NotesB.
+  {
+    const pathA = '/Applications/NotesA.app/Contents/MacOS/Notes'
+    const pathB = '/Applications/NotesB.app/Contents/MacOS/Notes'
+    const grantA = { name: 'Notes', path: pathA, grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { [pathA]: grantA } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyB = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: `Application: ${pathB}\nTask access applies to the selected application instance for this task.`,
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const execB = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/Applications/NotesB.app' } }, agent: { id: 'w1' }, callId: 'c-r21-p2-1a', token: Symbol('tR21P21a') }
+    assert.equal((await gate(execB, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const taskB = track(execB, async () => {
+      const ans = await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, signal: execB.signal, questions: [legacyB] }, async () => ({ answers: [] }))
+      assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this task')
+      return { isError: false, value: { appHandle: 'h-notes-b', name: 'Notes', executablePath: pathB, running: true } }
+    })
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const askB = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: pathA }), true)
+    assert.equal(execB.signal?.aborted, false, 'revoking NotesA at different path must not abort NotesB')
+    assert.equal(await rt.computerEndpoint('app-answer', { id: askB.id, answer: 'once' }), true)
+    const resB = await taskB
+    assert.equal(resB.isError, false, 'NotesB at different path must survive revoking NotesA')
+  }
+
+  // P2-1b: Explicit distinct bundleId getApp('com.example.Calendar') is NOT blocked by revoking com.apple.Notes between gate and track.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+    const execCal = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.example.Calendar' } }, agent: { id: 'w1' }, callId: 'c-r21-p2-1b', token: Symbol('tR21P21b') }
+    assert.equal((await gate(execCal, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+    const resCal = await track(execCal, async () => ({ isError: false, value: { appHandle: 'h-cal', name: 'Calendar', bundleId: 'com.example.Calendar', running: true } }))
+    assert.equal(resCal.isError, false, 'explicit distinct bundleId getApp must not be blocked by revoking unrelated bundleId')
   }
 })
