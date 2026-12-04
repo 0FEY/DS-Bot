@@ -1104,6 +1104,74 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.notEqual(onDisk.rooms?.r1, undefined, 'room must stay on disk after lease continuity break')
     assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
   }
+
+  // 6. R5 P1-2: A new member Session published onto `room.sessions` AFTER `stage` and
+  //    DURING `state.json` temp-file write must be caught by `beforeCommit` BEFORE
+  //    synchronous `renameSync` commits deletion. When archiving that late Session fails
+  //    with EIO, `deleteRoom` rejects with `r1` intact in memory & on disk and retry works.
+  {
+    const { stop, home, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before late member session\n')
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failLate = true
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      if (sid === 'gm-late' && failLate) throw Object.assign(new Error('EIO: gm-late archive failed'), { code: 'EIO' })
+      return realArchive(sid, opts)
+    }
+    const realWriteFile = fsp.writeFile
+    let injectedLate = false
+    fsp.writeFile = async (file, ...rest) => {
+      const out = await realWriteFile(file, ...rest)
+      if (!injectedLate && String(file).startsWith(join(home, 'state.json'))) {
+        injectedLate = true
+        // Simulate a late member Session published during state.json writeFile.
+        rt.state.rooms.r1.sessions.lateMember = 'gm-late'
+      }
+      return out
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    await assert.rejects(rt.deleteRoom('r1'), /EIO: gm-late archive failed/)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory when late member Session fails to archive')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when late member Session fails to archive')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
+    failLate = false
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+    assert.ok(archived.some(([sid]) => sid === 'gm-late'))
+  }
+
+  // 7. R5 P1-3: Lease-fenced `deleteRoom` commits via synchronous `renameSync` right
+  //    after `ensureLock()`, never queuing an async `fsp.rename` onto libuv's threadpool
+  //    where a same-process lock delete + reclaim could interleave before rename(2).
+  {
+    const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const origRename = fsp.rename
+    let asyncRenameCalled = false
+    fsp.rename = async (...args) => {
+      asyncRenameCalled = true
+      return origRename(...args)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fsp.rename = origRename
+      syncBuiltinESMExports()
+    })
+    await rt.deleteRoom('r1')
+    assert.equal(asyncRenameCalled, false, 'lease-fenced deleteRoom must commit via synchronous renameSync without async threadpool gap')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.rooms?.r1, undefined)
+  }
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {

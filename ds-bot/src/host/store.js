@@ -1193,7 +1193,7 @@ export function install(rt) {
   )
 
   let queued
-  const save = ({ required = false, stage, commit, lease } = {}) => {
+  const save = ({ required = false, stage, commit, lease, beforeCommit } = {}) => {
     if (stopped) return required || lease !== undefined ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
     if (lease !== undefined) {
       try { assertTeamWriteLease(lease) } catch (error) { return Promise.reject(error) }
@@ -1220,11 +1220,12 @@ export function install(rt) {
     }
     // Transactional saves serialize on `writing` with their own dedicated write step,
     // never joining or letting concurrent `save()` calls coalesce onto uncommitted state.
-    if (typeof stage === 'function' || typeof commit === 'function' || lease !== undefined) {
+    if (typeof stage === 'function' || typeof commit === 'function' || lease !== undefined || typeof beforeCommit === 'function') {
       queued = undefined
       const job = queueWrite({
         stage,
         commit,
+        beforeCommit,
         expectedEpoch: required ? epoch : undefined,
         expectedSerial: required && !lockBroken ? serial : undefined,
         lease,
@@ -1246,7 +1247,7 @@ export function install(rt) {
       return queued.then(settle)
     })
   }
-  const queueWrite = ({ stage, commit, expectedEpoch, expectedSerial, lease } = {}) => {
+  const queueWrite = ({ stage, commit, beforeCommit, expectedEpoch, expectedSerial, lease } = {}) => {
     const run = writing.then(async () => {
       if (queued === job) queued = undefined
       // Re-check writability once the queued write runs: an adopt queued before
@@ -1295,6 +1296,7 @@ export function install(rt) {
           if (expectedSerial !== undefined && !lockBroken && lockLeaseSerial !== expectedSerial) {
             throw leaseLockLostError()
           }
+          if (typeof beforeCommit === 'function') beforeCommit()
           if (lockBroken) return
           const owned = ownsLock()
           // An outside edit under this host's lock goes through the adopt step
@@ -1315,7 +1317,7 @@ export function install(rt) {
         // as an empty team (#2238).
         await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
         ensureLock()
-        await replaceFile(temp, statePath, ensureLock)
+        await replaceFile(temp, statePath, ensureLock, { sync: lease !== undefined || typeof beforeCommit === 'function' })
         if (typeof stage === 'function' || typeof commit === 'function') {
           state.revision += 1
           if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)

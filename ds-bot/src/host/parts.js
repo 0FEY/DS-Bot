@@ -4151,8 +4151,10 @@ export function install(rt) {
       const current = bot === undefined ? rt.sessionOfRoom(room)
         : room !== undefined ? room.sessions?.[bot.id]
           : thread === undefined ? rt.chatOf(bot.id) : threadCurrent(bot, agent.id)
-      const gone = bot === undefined ? rt.roomOf(room.id) !== room
-        : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || !effectiveRoom.members.includes(bot.id)))
+      const gone = bot === undefined
+        ? (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) === true)
+        : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined
+          && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || rt.deletingRooms?.has(effectiveRoom.id) === true || !effectiveRoom.members.includes(bot.id)))
       return gone || current !== agent.id
     }
     const archiveUnusedFresh = async () => {

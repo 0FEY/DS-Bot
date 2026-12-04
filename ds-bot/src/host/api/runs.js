@@ -664,6 +664,18 @@ export function createRunCoordinator(rt, auth) {
       .trim()
   }
 
+  function extractJsonRelayError(data) {
+    const text = extractEventTextBlocks(data?.message?.content) || extractEventTextBlocks(data?.content)
+    if (text === '' || text[0] !== '{') return undefined
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && parsed.error.trim() !== '') {
+        return { code: 'bot/turn-failed', message: parsed.error.trim() }
+      }
+    } catch { /* non-JSON output */ }
+    return undefined
+  }
+
   function relayFailureFromEvent(data) {
     const raw = data?.error ?? data?.message?.error
     if (raw && typeof raw === 'object') {
@@ -1506,8 +1518,10 @@ export function createRunCoordinator(rt, auth) {
         } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch' || event.type === 'turn/end') {
           tracker.roomHeardActivity = true
           if (promptOrchestrator && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay') {
-            if (event.data?.isError === true || event.data?.ok === false || event.data?.error != null) {
-              tracker.relayFailure = relayFailureFromEvent(event.data)
+            const payloadError = extractJsonRelayError(event.data)
+            if (event.data?.isError === true || event.data?.ok === false || event.data?.error != null || payloadError !== undefined) {
+              tracker.relayFailure = payloadError ?? relayFailureFromEvent(event.data)
+              tracker.relaySeen = false
             } else {
               tracker.relaySeen = true
               tracker.relayFailure = undefined
@@ -1521,8 +1535,9 @@ export function createRunCoordinator(rt, auth) {
               || event.data?.error != null
               || event.data?.message?.error != null
             if (toolName === 'group_relay' || (callId !== undefined && tracker.relayCallIds?.has(callId))) {
-              if (isError) {
-                tracker.relayFailure = relayFailureFromEvent(event.data)
+              const payloadError = isError ? undefined : extractJsonRelayError(event.data)
+              if (isError || payloadError !== undefined) {
+                tracker.relayFailure = payloadError ?? relayFailureFromEvent(event.data)
                 tracker.relaySeen = false
               } else {
                 tracker.relaySeen = true

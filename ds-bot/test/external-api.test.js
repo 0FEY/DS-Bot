@@ -2604,6 +2604,7 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
   {
     let finishIntermediateTurn
     let inboxBeforeIntermediateRelay = -1
+    let relayResultJson
     const h = createHarness(undefined, {
       onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
         const room = rt.roomOf(sessionId)
@@ -2623,7 +2624,7 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
           inboxBeforeIntermediateRelay = (rt.roomInbox.get('r1') ?? []).length
           const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
           const agent = h.agents.get('r1-part2')
-          await relay.execute({ roundId: 'round-mid-part' }, { agent, callId: 'c_mid_part', concludeTurn: () => {} })
+          relayResultJson = JSON.parse(await relay.execute({ roundId: 'round-mid-part' }, { agent, callId: 'c_mid_part', concludeTurn: () => {} }))
           emitSessionEvent('r1-part2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
         }
       },
@@ -2643,6 +2644,9 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
     assert.equal(mid.status, 'running', JSON.stringify(mid))
     await finishIntermediateTurn()
     assert.equal(inboxBeforeIntermediateRelay, 1, 'prompt must stay in inbox while intermediate part is live')
+    assert.equal(relayResultJson?.error, undefined, `intermediate part group_relay must deliver, got ${JSON.stringify(relayResultJson)}`)
+    assert.ok(typeof relayResultJson?.anchor === 'string' && relayResultJson.anchor.length > 0)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'group_relay must drain the room inbox')
     let settled
     for (let i = 0; i < 100; i += 1) {
       settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
@@ -2650,6 +2654,43 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
       await delay(15)
     }
     assert.equal(settled.status, 'completed', JSON.stringify(settled))
+    assert.ok(h.rt.roomOf('r1').log.some(line => line.who === 'User' && String(line.text ?? '').includes('Consecutive switch test')), 'delivered prompt must appear in room.log')
+  }
+
+  // 3b. R5 P1-1: If `group_relay` returns a JSON `{ "error": "..." }` payload without
+  //     setting `isError: true` and leaves the prompt unconsumed in `rt.roomInbox`,
+  //     normal `turn/end(completed)` MUST still settle as `failed` with that error.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_json_err', name: 'group_relay' } })
+        emitSessionEvent(sessionId, {
+          type: 'tool/result', seq: nextSeq(), time: Date.now(),
+          data: { message: { source: { callId: 'rel_json_err' }, isError: false, content: [{ type: 'text', text: JSON.stringify({ error: 'Not a group chat' }) }] } },
+        })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerJsonErr', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'JSON error relay test', wait: 0 }),
+    })
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /Not a group chat/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
   }
 
   // 4. R4 P1-2: Outer `run_code` fails BEFORE issuing any `group_relay` sub-call, leaving

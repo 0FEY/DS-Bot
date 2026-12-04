@@ -1622,16 +1622,18 @@ export function install(rt) {
       if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
       committedSids = collectRoomSessionIds()
       try {
+        const assertNoUnarchivedRoomSessions = () => {
+          const currentSids = collectRoomSessionIds()
+          for (const sid of currentSids) {
+            if (!archiveIds.has(sid)) throw retryStageError
+          }
+          return currentSids
+        }
         await rt.save({
           required: true,
           lease: writeLease,
-          stage: () => {
-            const currentSids = collectRoomSessionIds()
-            for (const sid of currentSids) {
-              if (!archiveIds.has(sid)) throw retryStageError
-            }
-            return stageDelete(currentSids)
-          },
+          beforeCommit: assertNoUnarchivedRoomSessions,
+          stage: () => stageDelete(assertNoUnarchivedRoomSessions()),
           commit: () => {
             committed = true
             removeRoomFromState(committedSids)
