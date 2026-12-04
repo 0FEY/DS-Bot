@@ -2462,3 +2462,93 @@ test('R24: fallback card preserves selector path for different-name revoke, and 
     }
   }
 })
+
+test('R25: legacy consent path vetoes bundleId-only Always save on different-name path revoke, and native bundleId card stays isolated on shared path', async (t) => {
+  // P1-1: Legacy DSH consent selected by name reports path in flightConsent.path; getApp returns bundleId-only
+  // with different display name than old path-only grant -> revoking that path during Always save vetoes persistence.
+  {
+    const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'OldNotesLabel', path: notesPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyQuestion = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Apple Notes?',
+      detail: `Application: ${notesPath}\nTask access applies to the selected application instance for this task.`,
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Apple Notes' } }, agent: { id: 'w1' }, callId: 'c-r25-p1-1', token: Symbol('tR25P11') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const realSave = rt.save
+    const saveStarted = deferred()
+    const saveRelease = deferred()
+    let pausedAlways = false
+    rt.save = async (opts = {}) => {
+      if (!pausedAlways && typeof opts.stage === 'function') {
+        pausedAlways = true
+        saveStarted.resolve()
+        await saveRelease.promise
+      }
+      return realSave.call(rt, opts)
+    }
+    try {
+      const task = track(exec, async () => {
+        const ans = await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, signal: exec.signal, questions: [legacyQuestion] }, async () => ({ answers: [] }))
+        assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this task')
+        return { isError: false, value: { appHandle: 'h-r25-leg', name: 'Apple Notes', bundleId: 'com.apple.Notes', running: true } }
+      })
+      await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+      const ask = Object.values(rt.computerLive().asks)[0]
+      assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+      await saveStarted.promise
+
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath })
+      await tick()
+      saveRelease.resolve()
+      assert.equal(await revoking, true)
+      const res = await task
+      assert.equal(res.isError, true)
+      assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined, 'legacy flightConsent.path must veto bundleId Always persistence on path-only revoke')
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.bots.w1.computer?.apps?.['com.apple.Notes'], undefined)
+    } finally {
+      rt.save = realSave
+    }
+  }
+
+  // P1-2: Native consent with resolved bundleId com.example.AppA selected by shared path /shared/bin
+  // must NOT be aborted when distinct-bundleId com.example.AppB sharing /shared/bin is revoked.
+  {
+    const sharedPath = '/Applications/SharedHost.app/Contents/MacOS/SharedHost'
+    const grantB = { name: 'AppB', id: 'com.example.AppB', path: sharedPath, grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.example.AppB': grantB } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    const execA = { name: 'cua', arguments: { method: 'getApp', params: { selector: sharedPath } }, agent: { id: 'w1' }, callId: 'c-r25-p1-2', token: Symbol('tR25P12') }
+    assert.equal((await gate(execA, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const taskA = track(execA, async () => {
+      const ans = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        signal: execA.signal,
+        questions: [{
+          id: 'cua-app-access',
+          intent: { subject: { name: 'AppA', id: 'com.example.AppA', executablePath: sharedPath } },
+          options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+        }],
+      }, async () => ({ answers: [] }))
+      assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this session')
+      return { isError: false, value: { appHandle: 'h-r25-a', name: 'AppA', bundleId: 'com.example.AppA', executablePath: sharedPath, running: true } }
+    })
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const askA = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.example.AppB' }), true)
+    assert.equal(execA.signal?.aborted, false, 'revoking distinct-bundleId AppB on shared path must NOT abort resolved bundleId AppA')
+    assert.equal(await rt.computerEndpoint('app-answer', { id: askA.id, answer: 'once' }), true)
+    const resA = await taskA
+    assert.equal(resA.isError, false)
+  }
+})

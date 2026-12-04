@@ -397,7 +397,10 @@ export function install(rt) {
   const revokeKeysOf = (app) => {
     const id = nonEmpty(app?.id)
     const rawPath = nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
-    const selPath = nonEmpty(app?.selectorPath)
+    const selPaths = [
+      nonEmpty(app?.selectorPath),
+      ...(Array.isArray(app?.selectorPaths) ? app.selectorPaths.map(nonEmpty) : []),
+    ].filter(p => p !== undefined)
     const path = id === undefined ? rawPath : undefined
     const nameKey = !hasStableIdentity(app) ? normName(app?.name) : ''
     const matchNoPathNameKey = app?.matchName === true ? normName(app?.name) : ''
@@ -406,9 +409,16 @@ export function install(rt) {
     const rawPathKey = rawPath !== undefined ? normName(rawPath) : ''
     const rawBundle = rawPath !== undefined ? rawPath.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
     const rawBundleKey = rawBundle !== undefined ? normName(rawBundle) : ''
-    const selPathKey = selPath !== undefined ? normName(selPath) : ''
-    const selBundle = selPath !== undefined ? selPath.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
-    const selBundleKey = selBundle !== undefined ? normName(selBundle) : ''
+    const extraPathKeys = []
+    for (const selPath of selPaths) {
+      const selPathKey = normName(selPath)
+      const selBundle = selPath.match(/^(.*\.app)(?:\/|$)/i)?.[1]
+      const selBundleKey = selBundle !== undefined ? normName(selBundle) : ''
+      if (selPathKey !== '') extraPathKeys.push(`pathonly:${selPathKey}`)
+      if (selBundleKey !== '') extraPathKeys.push(`pathonly:${selBundleKey}`)
+      if (id === undefined && selPathKey !== '') extraPathKeys.push(`selector:${selPathKey}`)
+      if (id === undefined && selBundleKey !== '') extraPathKeys.push(`selector:${selBundleKey}`)
+    }
     return [...new Set([
       nonEmpty(app?.key),
       id,
@@ -416,10 +426,7 @@ export function install(rt) {
       pathKey !== '' ? `selector:${pathKey}` : undefined,
       rawPathKey !== '' ? `pathonly:${rawPathKey}` : undefined,
       rawBundleKey !== '' ? `pathonly:${rawBundleKey}` : undefined,
-      selPathKey !== '' ? `pathonly:${selPathKey}` : undefined,
-      selBundleKey !== '' ? `pathonly:${selBundleKey}` : undefined,
-      (id === undefined && selPathKey !== '') ? `selector:${selPathKey}` : undefined,
-      (id === undefined && selBundleKey !== '') ? `selector:${selBundleKey}` : undefined,
+      ...extraPathKeys,
       nameKey !== '' ? `selector:${nameKey}` : undefined,
       matchNoPathNameKey !== '' ? `nopath-name:${matchNoPathNameKey}` : undefined,
       matchNoIdNameKey !== '' ? `noid-name:${matchNoIdNameKey}` : undefined,
@@ -1061,12 +1068,14 @@ export function install(rt) {
     const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
       ? flight.selector
       : undefined
+    const fallbackPaths = [nonEmpty(flightConsent?.path), selectorPath].filter(p => p !== undefined)
+    const extraPathsField = app.path === undefined && fallbackPaths.length > 0 ? { selectorPaths: fallbackPaths } : {}
     const revokeAppSubject = (app.id !== undefined && app.path === undefined && normName(app.name) !== '')
-      ? { ...app, matchNoIdName: true, ...(selectorPath !== undefined ? { selectorPath } : {}) }
+      ? { ...app, matchNoIdName: true, ...extraPathsField }
       : (app.id === undefined && app.path !== undefined && normName(app.name) !== '')
         ? { ...app, matchName: true }
-        : (app.path === undefined && selectorPath !== undefined)
-          ? { ...app, selectorPath }
+        : (app.path === undefined && fallbackPaths.length > 0)
+          ? { ...app, ...extraPathsField }
           : app
     if (flight !== undefined && hasStableIdentity(revokeAppSubject)) {
       flight.appKeys.clear()
@@ -1646,7 +1655,7 @@ export function install(rt) {
       if (hasStableIdentity(revokeAppSubject)) flight.appKeys.clear()
       for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
       if (selectorId !== undefined) flight.appKeys.add(`selector:${normName(selectorId)}`)
-      if (selectorPath !== undefined) flight.appKeys.add(`selector:${normName(selectorPath)}`)
+      if (selectorPath !== undefined && nonEmpty(revokeAppSubject.id) === undefined) flight.appKeys.add(`selector:${normName(selectorPath)}`)
     }
     if (isAppRevoking(bot.id, revokeAppSubject)) return cancelConsent(`${bot.name} no longer has access to ${app.name}.`)
     if (flight?.sessionId === sessionId
