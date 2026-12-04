@@ -1389,7 +1389,13 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
   {
     const first = start(TEAM_WITH_ROOM_PARTS, { keepHome: true })
     const home = first.home
-    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    let restarted
+    let firstStopped = false
+    t.after(async () => {
+      if (!firstStopped) try { await first.stop() } catch {}
+      if (restarted) try { await restarted.stop() } catch {}
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
     await rt.load()
     first.archived.length = 0
     const realArchive = first.ctx.workspaceRegistry.archiveSession
@@ -1418,10 +1424,10 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain intact after gw1 archive EIO')
     assert.equal(first.archived.some(([sid]) => sid === 'gw1'), false)
     await first.stop()
+    firstStopped = true
 
     // Restart a fresh host on the same `home` (loading persisted `state.json` from disk).
-    const restarted = start(undefined, { home, keepHome: true })
-    t.after(restarted.stop)
+    restarted = start(undefined, { home, keepHome: true })
     await rt.load()
     assert.ok(rt.state.rooms.r1?.pendingArchiveSessions?.includes('gw1'),
       'persisted room.pendingArchiveSessions must survive host restart')

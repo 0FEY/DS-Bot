@@ -39,20 +39,36 @@ function readJson(path, fallback) {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return fallback }
 }
 
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+function renameSyncWithRetry(temp, target, { attempts = 5 } = {}) {
+  let lastError
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      renameSync(temp, target)
+      return
+    } catch (error) {
+      lastError = error
+      if (!RENAME_RETRY_CODES.has(error?.code) || i === attempts - 1) throw error
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, 25 * (i + 1))
+    }
+  }
+  throw lastError
+}
+
 function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
   try {
     writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temp, 0o600) } catch { /* windows */ }
-    renameSync(temp, path)
+    renameSyncWithRetry(temp, path)
   } finally {
     // Never strand a temp file next to the token store when the rename fails.
     try { if (existsSync(temp)) rmSync(temp, { force: true }) } catch { /* best-effort */ }
   }
 }
-
-const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 
 // Windows antivirus/search indexing transiently locks freshly written files;
 // retry the atomic rename a few times before giving up.
