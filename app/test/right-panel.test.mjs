@@ -71,6 +71,7 @@ const entryCode = `
   export { createSlotRegistry, RIGHT_PANE_TAB_SLOT } from './ui/src/slots.js'
   export { createTeam } from './ui/src/team.js'
   export { FolderMenu } from '../ds-bot/src/client/folder-menu.js'
+  export { stepMenuFocus } from '../ds-bot/src/client/motion.js'
 `
 
 const { outputFiles } = await build({
@@ -255,6 +256,7 @@ const {
   RIGHT_PANE_TAB_SLOT,
   createTeam,
   FolderMenu,
+  stepMenuFocus,
 } = mod.exports
 
 const makeHostEl = (tag) => {
@@ -267,6 +269,8 @@ const makeHostEl = (tag) => {
     clientWidth: 240,
     scrollLeft: 0,
     listeners,
+    contains: () => false,
+    focus() {},
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, new Set())
       listeners.get(type).add(fn)
@@ -349,6 +353,16 @@ const textOf = (node) => {
 }
 const plain = v => JSON.parse(JSON.stringify(v))
 const tick = () => new Promise(resolve => setImmediate(resolve))
+const openPreviewMore = (inst, tree, props) => {
+  const moreBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'More')[0]
+  assert.ok(moreBtn, 'FilePreview must render More popover button')
+  if (moreBtn.props?.ref?.current) {
+    moreBtn.props.ref.current.getBoundingClientRect = () => ({ left: 320, top: 48, right: 348, bottom: 76, width: 28, height: 28 })
+  }
+  moreBtn.props.onClick()
+  inst.render(props)
+  return inst.render(props)
+}
 
 test('parseDelimitedTable handles quoted commas, escaped quotes, empty records, CRLF, TSV, and exact row caps', () => {
   const csv = '\uFEFF"Name","Note"\r\n"Alice, Jr.","Says ""hi"""\r\nBob,Plain\r\n'
@@ -1328,13 +1342,17 @@ test('WorkspaceTerminal closes sub-tabs reliably on rapid/concurrent clicks, pre
     assert.deepEqual(plain(sandbox.__copied), ['copied-line'])
     assert.equal(t1.hasSelection(), false)
     assert.equal(handler({ type: 'keydown', metaKey: true, key: 'v', code: 'KeyV' }), false)
+    assert.equal(handler({ type: 'keydown', metaKey: true, key: 'w', code: 'KeyW' }), false)
+    assert.equal(handler({ type: 'keydown', metaKey: true, key: 'r', code: 'KeyR' }), false)
     assert.equal(handler({ type: 'keydown', metaKey: true, key: 'k', code: 'KeyK' }), false)
     assert.equal(handler({ type: 'keydown', metaKey: true, key: ',', code: 'Comma' }), false)
     assert.equal(handler({ type: 'keydown', metaKey: true, shiftKey: true, key: 'M', code: 'KeyM' }), false)
     assert.equal(handler({ type: 'keydown', ctrlKey: true, key: '`', code: 'Backquote' }), false)
     assert.equal(handler({ type: 'keydown', ctrlKey: true, key: 'c', code: 'KeyC' }), true)
     assert.equal(handler({ type: 'keydown', ctrlKey: true, key: 'd', code: 'KeyD' }), true)
-    // Non-Mac terminal handler bubbles custom F12 / Ctrl+` / Ctrl+Shift+M while preserving Ctrl+C/D/L for PTY,
+    assert.equal(handler({ type: 'keydown', ctrlKey: true, key: 'w', code: 'KeyW' }), true)
+    assert.equal(handler({ type: 'keydown', ctrlKey: true, key: 'r', code: 'KeyR' }), true)
+    // Non-Mac terminal handler bubbles custom F12 / Ctrl+` / Ctrl+Shift+M while preserving Ctrl+C/D/L/W/R for PTY,
     // and mirrors live capabilities so Bot-only bindings pass through to PTY in Classic Agent mode.
     const winHandler = createTerminalKeyHandler(t1, {
       mac: false,
@@ -1350,6 +1368,8 @@ test('WorkspaceTerminal closes sub-tabs reliably on rapid/concurrent clicks, pre
     assert.equal(winHandler({ type: 'keydown', ctrlKey: true, shiftKey: true, key: 'M', code: 'KeyM' }), false)
     assert.equal(winHandler({ type: 'keydown', ctrlKey: true, key: 'c', code: 'KeyC' }), true)
     assert.equal(winHandler({ type: 'keydown', ctrlKey: true, key: 'l', code: 'KeyL' }), true)
+    assert.equal(winHandler({ type: 'keydown', ctrlKey: true, key: 'w', code: 'KeyW' }), true)
+    assert.equal(winHandler({ type: 'keydown', ctrlKey: true, key: 'r', code: 'KeyR' }), true)
 
     // Direct unit check on local line editor Ctrl+C/Ctrl+D/Ctrl+L and theme reader fallback.
     const sent = []
@@ -2134,8 +2154,9 @@ test('FilePreview virtualizes large code files, toggles word wrap, zooms images 
     reloadBtn.props.onClick()
     assert.equal(reloadClicks, 1)
 
+    tree = openPreviewMore(codeView, tree)
     const autoSwitch = all(tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Auto-refresh')[0]
-    assert.ok(autoSwitch, 'renders Auto-refresh switch')
+    assert.ok(autoSwitch, 'renders Auto-refresh switch inside More popover')
     assert.equal(autoSwitch.props['aria-checked'], false)
     autoSwitch.props.onClick()
     assert.equal(autoToggleClicks, 1)
@@ -2261,7 +2282,8 @@ test('Multi-preview tabs stay open side-by-side, follow workspace-changed live u
       tree = body.render({ sessionId: 'b1', panel: rp, team, registry: reg, visible: true })
       assert.match(textOf(tree), /\/\/ a-v2/)
 
-      // Turning on Auto-refresh reloads automatically on the next workspace-changed without needing manual click.
+      // Turning on Auto-refresh via More popover reloads automatically on the next workspace-changed without needing manual click.
+      tree = openPreviewMore(body, tree, { sessionId: 'b1', panel: rp, team, registry: reg, visible: true })
       const autoSwitch = all(tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Auto-refresh')[0]
       autoSwitch.props.onClick()
       body.render({ sessionId: 'b1', panel: rp, team, registry: reg, visible: true })
@@ -2518,7 +2540,8 @@ test('Absolute chat file links use canonical workspace-relative paths for worksp
       const reloadBtn = all(tree, n => n.type === 'button' && /Updated · Reload/.test(textOf(n)))[0]
       assert.ok(reloadBtn, 'absolute chat link preview must show Updated · Reload on matching workspace-changed')
 
-      // Enable Auto-refresh -> next workspace-changed automatically reloads v3.
+      // Enable Auto-refresh via More popover -> next workspace-changed automatically reloads v3.
+      tree = openPreviewMore(body, tree)
       const autoSwitch = all(tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Auto-refresh')[0]
       autoSwitch.props.onClick()
       body.render()
@@ -2623,7 +2646,8 @@ test('Active preview renews workspace-watch and detects edits on unresumed hello
       assert.ok(watchCalls.length > watchesBeforeHello, 'unresumed hello must re-register preview workspace-watch')
       assert.ok(all(tree, n => n.type === 'button' && /Updated · Reload/.test(textOf(n))).length === 1, 'unresumed hello must detect file change during disconnect')
 
-      // Enable Auto-refresh and simulate another unresumed hello with version 3 -> reloads automatically!
+      // Enable Auto-refresh via More popover and simulate another unresumed hello with version 3 -> reloads automatically!
+      tree = openPreviewMore(body, tree)
       const autoSwitch = all(tree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Auto-refresh')[0]
       autoSwitch.props.onClick()
       body.render()
@@ -3455,17 +3479,19 @@ test('FileTree Open-in-App & drag-out, ImagePreview copy/save, Excel hints, and 
       treeInst.unmount()
     }
 
-    // 2. ImagePreview Copy image and Save as buttons call dsBotApp bridge.
+    // 2. ImagePreview Copy image and More -> Download call dsBotApp bridge.
     const imgInst = mount(FilePreview, {
       file: { kind: 'image', name: 'chart.png', path: 'assets/chart.png', size: 16, mime: 'image/png', base64: 'iVBORw0KGgo=' },
     })
     try {
-      const tree = imgInst.render()
+      let tree = imgInst.render()
       const copyBtn = all(tree, n => n.type === 'button' && /Copy image/.test(textOf(n)))[0]
-      const saveBtn = all(tree, n => n.type === 'button' && /Save as/.test(textOf(n)))[0]
-      assert.ok(copyBtn && saveBtn)
+      assert.ok(copyBtn)
       copyBtn.props.onClick()
-      saveBtn.props.onClick()
+      tree = openPreviewMore(imgInst, tree)
+      const downloadBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Download/.test(textOf(n)))[0]
+      assert.ok(downloadBtn, 'Download item renders in More popover for images')
+      downloadBtn.props.onClick()
       await tick()
       assert.equal(copiedImgs.length, 1)
       assert.equal(copiedImgs[0].b64, 'iVBORw0KGgo=')
@@ -3649,9 +3675,10 @@ test('OpenInAppMenu uses portal clamping and ESCAPE_PRIORITY.MENU, context menu 
       file: { kind: 'svg', name: 'icon.svg', path: 'icon.svg', size: 24, mime: 'image/svg+xml', text: '<svg/>', base64: 'PHN2Zy8+' },
     })
     try {
-      const tree = svgImg.render()
+      let tree = svgImg.render()
       assert.equal(all(tree, n => n.type === 'button' && /Copy image/.test(textOf(n))).length, 0, 'SVG preview must hide unsupported Copy image button')
-      assert.equal(all(tree, n => n.type === 'button' && /Save as/.test(textOf(n))).length, 1, 'SVG preview keeps Save as…')
+      tree = openPreviewMore(svgImg, tree)
+      assert.equal(all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Download/.test(textOf(n))).length, 1, 'SVG preview keeps Download inside More popover')
     } finally {
       svgImg.unmount()
     }
@@ -4213,7 +4240,7 @@ test('FilePreview supports Reload, Open in App / Reveal in Folder toolbar & unpr
     onRevealInFolder: () => { revealCalls += 1 },
   })
   try {
-    const tree = codeView.render()
+    let tree = codeView.render()
     const highlighted = all(tree, n => n.type === 'tr' && n.props?.['data-target-line'] === '')
     assert.equal(highlighted.length, 3, 'lines 2, 3, and 4 must all be highlighted')
     const reloadBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Reload')[0]
@@ -4221,11 +4248,12 @@ test('FilePreview supports Reload, Open in App / Reveal in Folder toolbar & unpr
     reloadBtn.props.onClick()
     assert.equal(reloadCalls, 1)
     const revealBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Show in folder')[0]
-    assert.ok(revealBtn)
+    assert.ok(revealBtn, 'Show in folder stays standalone in FilePreview header')
     revealBtn.props.onClick()
     assert.equal(revealCalls, 1)
-    const openBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Open in app')[0]
-    assert.ok(openBtn)
+    tree = openPreviewMore(codeView, tree)
+    const openBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && textOf(n).includes('Open in app'))[0]
+    assert.ok(openBtn, 'Open in app lives inside More popover')
     openBtn.props.onClick()
     assert.equal(openDefaultCalls, 1)
     const loadMoreBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Load more'))[0]
@@ -4314,8 +4342,9 @@ test('FilePreview supports Reload, Open in App / Reveal in Folder toolbar & unpr
     tree = htmlView.render()
     assert.equal(all(tree, n => n.type === 'button' && textOf(n).includes('Interactive'))[0].props['aria-pressed'], true)
     assert.match(textOf(tree), /Interactive mode enabled/)
-    const openBrowserBtn = all(tree, n => n.type === 'button' && textOf(n).includes('Open in browser'))[0]
-    assert.ok(openBrowserBtn)
+    tree = openPreviewMore(htmlView, tree)
+    const openBrowserBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && textOf(n).includes('Open in browser'))[0]
+    assert.ok(openBrowserBtn, 'Open in browser lives inside More popover for HTML preview')
     openBrowserBtn.props.onClick()
     assert.equal(htmlOpened, 1)
   } finally {
@@ -4668,5 +4697,460 @@ test('FolderMenu auto-uses browseView on Web Remote clients (without window.dsBo
   } finally {
     view.unmount()
     if (prevApp !== undefined) sandbox.window.dsBotApp = prevApp
+  }
+})
+
+test('FilePreview renders video and audio players with metadata and falls back to OS open actions on codec errors', () => {
+  let openCount = 0
+  let revealCount = 0
+  let autoToggleCount = 0
+  const videoFile = {
+    kind: 'video',
+    name: 'clip.mp4',
+    path: '02_brand/03_video/clip.mp4',
+    ext: '.mp4',
+    mime: 'video/mp4',
+    size: 4_200_000,
+    mediaUrl: 'api/bot/workspace-media?token=vid-1',
+  }
+  const view = mount(FilePreview, {
+    file: videoFile,
+    loading: false,
+    error: '',
+    autoRefresh: false,
+    onToggleAutoRefresh: () => { autoToggleCount += 1 },
+    onOpenInDefaultApp: () => { openCount += 1 },
+    onRevealInFolder: () => { revealCount += 1 },
+  })
+  try {
+    let tree = view.render()
+    assert.match(textOf(tree), /MP4/)
+    // Header keeps Show in folder standalone and moves Open in app, Download, and Auto-refresh into More popover without a redundant media bar.
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('dsb-pv-media-bar')).length, 0, 'video preview must not render a second top bar')
+    const revealStandalone = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Show in folder')[0]
+    assert.ok(revealStandalone, 'Show in folder button must stay standalone in header')
+    assert.equal(all(tree, n => n.props?.role === 'switch' && n.props?.['aria-label'] === 'Auto-refresh').length, 0, 'Auto-refresh stays inside More popover when closed')
+    const menuTree = openPreviewMore(view, tree)
+    const menuOpenBtn = all(menuTree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Open in app/.test(textOf(n)))[0]
+    const menuDownloadLink = all(menuTree, n => n.type === 'a' && n.props?.role === 'menuitem' && /Download/.test(textOf(n)))[0]
+    const menuAutoSwitch = all(menuTree, n => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'Auto-refresh')[0]
+    assert.ok(menuOpenBtn && menuDownloadLink && menuAutoSwitch, 'More popover groups Open in app, Download, and Auto-refresh')
+    assert.equal(menuDownloadLink.props.href, videoFile.mediaUrl)
+    assert.equal(menuDownloadLink.props.download, videoFile.name)
+    menuAutoSwitch.props.onClick()
+    assert.equal(autoToggleCount, 1)
+    const videoEl = all(tree, n => n.type === 'video')[0]
+    assert.ok(videoEl, 'video preview must render a native <video> element')
+    assert.equal(videoEl.props.src, videoFile.mediaUrl)
+    assert.equal(videoEl.props.controls, true)
+    assert.equal(videoEl.props.playsInline, true)
+
+    // Loaded metadata displays dimensions and formatted duration as a subtle caption under the video.
+    videoEl.props.onLoadedMetadata({ currentTarget: { videoWidth: 1920, videoHeight: 1080, duration: 75 } })
+    tree = view.render()
+    assert.match(textOf(tree), /1920 × 1080 · 1:15/)
+    assert.equal(all(tree, n => n.props?.className === 'dsb-pv-media-caption').length, 1)
+
+    // Codec error swaps cleanly to fallback with Open in app / Show in folder actions.
+    all(tree, n => n.type === 'video')[0].props.onError()
+    tree = view.render()
+    assert.equal(all(tree, n => n.type === 'video').length, 0)
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+    const fallbackOpen = all(tree, n => n.type === 'button' && /Open in app/.test(textOf(n)))[0]
+    const fallbackReveal = all(tree, n => n.type === 'button' && /Show in folder/.test(textOf(n)))[0]
+    assert.ok(fallbackOpen && fallbackReveal)
+    fallbackOpen.props.onClick()
+    fallbackReveal.props.onClick()
+    assert.equal(openCount, 1)
+    assert.equal(revealCount, 1)
+
+    // Audio preview renders native <audio> with MP3 badge and duration.
+    const audioFile = {
+      kind: 'audio',
+      name: 'memo.mp3',
+      path: 'audio/memo.mp3',
+      ext: '.mp3',
+      mime: 'audio/mpeg',
+      size: 512_000,
+      mediaUrl: 'api/bot/workspace-media?token=aud-1',
+    }
+    tree = view.render({ file: audioFile, loading: false, error: '' })
+    assert.match(textOf(tree), /MP3/)
+    const audioEl = all(tree, n => n.type === 'audio')[0]
+    assert.ok(audioEl, 'audio preview must render a native <audio> element')
+    assert.equal(audioEl.props.src, audioFile.mediaUrl)
+    audioEl.props.onLoadedMetadata({ currentTarget: { duration: 125 } })
+    tree = view.render({ file: audioFile, loading: false, error: '' })
+    assert.match(textOf(tree), /2:05/)
+  } finally {
+    view.unmount()
+  }
+})
+
+test('WorkspacePaneBody forwards group member botId and auto-reloads errored previews when folder scope changes', async () => {
+  const reads = []
+  let roomWorkDir = ''
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-read') {
+      reads.push(body)
+      if (!roomWorkDir) {
+        throw Object.assign(new Error('Path is outside the active workspace'), { code: 'bot/refused' })
+      }
+      return {
+        kind: 'video',
+        name: 'clip.mp4',
+        path: '02_brand/03_video/clip.mp4',
+        ext: '.mp4',
+        mime: 'video/mp4',
+        size: 1024,
+        root: roomWorkDir,
+        mediaUrl: 'api/bot/workspace-media?token=reloaded',
+      }
+    }
+    return {}
+  }
+
+  const makeRoster = () => ({
+    roomsById: { r1: { id: 'r1', name: 'design-dept', sessionId: 'r1', members: ['b1'], workDir: roomWorkDir || undefined } },
+    rooms: [{ id: 'r1', name: 'design-dept', sessionId: 'r1', members: ['b1'], workDir: roomWorkDir || undefined }],
+    byId: { b1: { id: 'b1', name: 'CBO', sessionId: 'b1' } },
+    bots: [{ id: 'b1', name: 'CBO', sessionId: 'b1' }],
+  })
+  const baseTeam = createTeam()
+  const team = {
+    ...baseTeam,
+    useRoster: (selector = s => s) => selector(makeRoster()),
+  }
+
+  baseTeam.actions.openFile({ path: '/projects/design-assets/02_brand/03_video/clip.mp4', sessionId: 'r1', botId: 'b1' })
+  const uiProbe = mount(() => ({ type: 'probe', props: baseTeam.hooks.useUi(s => s.rightPanel) }), {})
+  const panel = uiProbe.render().props
+  const body = mount(WorkspacePaneBody, { sessionId: 'r1', panel, team, visible: true })
+  try {
+    body.render()
+    await tick()
+    let tree = body.render()
+    assert.equal(reads.length, 1)
+    assert.equal(reads[0].sessionId, 'r1')
+    assert.equal(reads[0].botId, 'b1')
+    assert.match(textOf(tree), /Path is outside the active workspace/)
+
+    // User updates room.workDir -> folderScopeKey changes -> errored preview reloads automatically.
+    roomWorkDir = '/projects/design-assets'
+    body.render()
+    await tick()
+    tree = body.render()
+    assert.equal(reads.length, 2)
+    assert.equal(all(tree, n => n.type === 'video').length, 1)
+  } finally {
+    body.unmount()
+    uiProbe.unmount()
+  }
+})
+
+test('VideoPreview switches cleanly from errored clip without stale fallback flash, and WorkspacePaneBody forwards botId to watch/openInApp and keeps sibling member tabs distinct', async () => {
+  // 1. VideoPreview switching from failed src to valid src never flashes stale fallback on first render.
+  const badFile = { kind: 'video', name: 'bad.mov', path: 'bad.mov', ext: '.mov', size: 100, mediaUrl: 'api/bot/workspace-media?token=bad' }
+  const goodFile = { kind: 'video', name: 'good.mp4', path: 'good.mp4', ext: '.mp4', size: 200, mediaUrl: 'api/bot/workspace-media?token=good' }
+  const vp = mount(FilePreview, { file: badFile, loading: false, error: '', onOpenInDefaultApp: () => {} })
+  try {
+    let tree = vp.render()
+    const badVideo = all(tree, n => n.type === 'video')[0]
+    badVideo.props.onError()
+    tree = vp.render()
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+
+    // Switch immediately to a valid video: first render already renders <video> without flashing fallback.
+    tree = vp.render({ file: goodFile, loading: false, error: '', onOpenInDefaultApp: () => {} })
+    assert.equal(all(tree, n => n.type === 'video').length, 1)
+    assert.doesNotMatch(textOf(tree), /Media format cannot be played in preview/)
+  } finally {
+    vp.unmount()
+  }
+
+  // 1b. Media error with onReload recovers once per logical file (even when each reload mints a new token),
+  //     and manual Retry performs a single reload without triggering a duplicate automatic reload.
+  let reloadCount = 0
+  let currentClip = { kind: 'video', name: 'expired.mp4', path: 'expired.mp4', root: '/work/b1', ext: '.mp4', size: 200, mediaUrl: 'api/bot/workspace-media?token=t0' }
+  const recoverVp = mount(FilePreview, {
+    file: currentClip,
+    loading: false,
+    error: '',
+    onOpenInDefaultApp: () => {},
+    onReload: async () => {
+      reloadCount += 1
+      currentClip = { ...currentClip, mediaUrl: `api/bot/workspace-media?token=t${reloadCount}` }
+      recoverVp.render({ file: currentClip, loading: false, error: '', onOpenInDefaultApp: () => {}, onReload: recoverVp.props.onReload })
+    },
+  })
+  try {
+    let tree = recoverVp.render()
+    // First error on t0 triggers one automatic recovery to t1.
+    all(tree, n => n.type === 'video')[0].props.onError()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 1)
+    assert.equal(all(tree, n => n.type === 'video')[0].props.src, 'api/bot/workspace-media?token=t1')
+
+    // Second error on t1 (even though reload would mint t2) stops immediately and shows fallback (no loop).
+    all(tree, n => n.type === 'video')[0].props.onError()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 1, 'must not loop automatically even when a growing file mints fresh tokens')
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+
+    // Explicit user Retry performs one reload (t2); if t2 also fails, returns to fallback with no extra reload.
+    const retryBtn = all(tree, n => n.type === 'button' && /Retry/.test(textOf(n)))[0]
+    assert.ok(retryBtn, 'MediaFallback renders explicit Retry button')
+    retryBtn.props.onClick()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 2)
+    assert.equal(all(tree, n => n.type === 'video')[0].props.src, 'api/bot/workspace-media?token=t2')
+    all(tree, n => n.type === 'video')[0].props.onError()
+    await tick()
+    tree = recoverVp.render()
+    assert.equal(reloadCount, 2, 'error after manual Retry must not trigger a duplicate automatic reload')
+    assert.match(textOf(tree), /Media format cannot be played in preview/)
+  } finally {
+    recoverVp.unmount()
+  }
+
+  // 2. Two different members in a room without room.workDir opening relative `README.md` get distinct tabs,
+  //    and workspace-watch / Electron openInApp forward `botId`.
+  const watchCalls = []
+  const openInAppListCalls = []
+  const openInAppOpenCalls = []
+  const prevDsBotApp = sandbox.window.dsBotApp
+  const prevCall = sandbox.__testCall
+  sandbox.window.dsBotApp = {
+    openInApp: {
+      list: async (target) => {
+        openInAppListCalls.push(target)
+        return { apps: [{ id: 'editor', name: 'Editor', category: 'editor' }], defaultId: 'editor' }
+      },
+      open: async (appId, target) => {
+        openInAppOpenCalls.push({ appId, target })
+        return { ok: true, defaultId: appId }
+      },
+    },
+  }
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-watch') {
+      watchCalls.push(body)
+      return { watchId: 'w-1', root: body.root || '/work/b2' }
+    }
+    if (endpoint === 'workspace-unwatch') {
+      return { ok: true }
+    }
+    if (endpoint === 'workspace-read') {
+      const root = body.botId === 'b2' ? '/work/b2' : '/work/b1'
+      return {
+        kind: 'markdown',
+        name: 'README.md',
+        path: 'README.md',
+        root,
+        size: 12,
+        text: `# ${body.botId}`,
+      }
+    }
+    return {}
+  }
+  const rosterSnap = {
+    roomsById: { r1: { id: 'r1', name: 'shared', sessionId: 'r1', members: ['b1', 'b2'], workDir: '' } },
+    rooms: [{ id: 'r1', name: 'shared', sessionId: 'r1', members: ['b1', 'b2'], workDir: '' }],
+    byId: {
+      b1: { id: 'b1', name: 'Bot1', sessionId: 'b1', workDir: '/work/b1' },
+      b2: { id: 'b2', name: 'Bot2', sessionId: 'b2', workDir: '/work/b2' },
+    },
+    bots: [
+      { id: 'b1', name: 'Bot1', sessionId: 'b1', workDir: '/work/b1' },
+      { id: 'b2', name: 'Bot2', sessionId: 'b2', workDir: '/work/b2' },
+    ],
+  }
+  const baseTeam = createTeam()
+  const team = {
+    ...baseTeam,
+    useRoster: (selector = s => s) => selector(rosterSnap),
+  }
+  const uiProbe = mount(() => ({ type: 'probe', props: baseTeam.hooks.useUi(s => s.rightPanel) }), {})
+  let body = null
+  try {
+    baseTeam.actions.openFile({ path: 'README.md', sessionId: 'r1', botId: 'b1' })
+    baseTeam.actions.openFile({ path: 'README.md', sessionId: 'r1', botId: 'b2' })
+    const panel = uiProbe.render().props
+    const previewTabs = Object.values(panel?.previews ?? {})
+    assert.equal(previewTabs.length, 2, 'relative README.md from different members must create two separate tabs')
+    assert.deepEqual(previewTabs.map(p => p.botId).sort(), ['b1', 'b2'])
+
+    body = mount(WorkspacePaneBody, { sessionId: 'r1', panel, team, visible: true })
+    body.render()
+    await tick()
+    body.render()
+    await tick()
+    assert.ok(watchCalls.some(c => c.botId === 'b2'), 'workspace-watch must forward activePreview.botId')
+    assert.ok(openInAppListCalls.some(c => c.botId === 'b2'), 'openInApp.list must forward activePreview.botId')
+  } finally {
+    body?.unmount()
+    uiProbe.unmount()
+    sandbox.__testCall = prevCall
+    sandbox.window.dsBotApp = prevDsBotApp
+  }
+})
+
+test('FilePreview More popover keeps HTML Open in browser alongside openApps, blocks truncated text download, supports PDF/text blob downloads, steps keyboard focus across button/anchor/switch, avoids switch double-toggle, and closes on logical file switch', async () => {
+  // 1. HTML preview with both openApps and onOpenInDefaultApp keeps Open in browser AND editor list.
+  const openedApps = []
+  let browserOpens = 0
+  const htmlView = mount(FilePreview, {
+    file: { kind: 'html', name: 'demo.html', path: 'demo.html', root: '/proj-a', size: 64, text: '<p>Hi</p>' },
+    openApps: [
+      { id: 'cursor', name: 'Cursor' },
+      { id: 'vscode', name: 'VS Code' },
+    ],
+    defaultAppId: 'cursor',
+    onOpenInApp: appId => openedApps.push(appId),
+    onOpenInDefaultApp: () => { browserOpens += 1 },
+  })
+  try {
+    let tree = htmlView.render()
+    tree = openPreviewMore(htmlView, tree)
+    const browserBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Open in browser/.test(textOf(n)))[0]
+    const cursorBtn = all(tree, n => n.type === 'button' && n.props?.['data-app-id'] === 'cursor')[0]
+    const vscodeBtn = all(tree, n => n.type === 'button' && n.props?.['data-app-id'] === 'vscode')[0]
+    assert.ok(browserBtn, 'Open in browser must still appear for HTML preview when openApps is non-empty')
+    assert.ok(cursorBtn && vscodeBtn, 'editor list must also appear alongside Open in browser')
+    browserBtn.props.onClick()
+    assert.equal(browserOpens, 1)
+    tree = openPreviewMore(htmlView, htmlView.render())
+    all(tree, n => n.type === 'button' && n.props?.['data-app-id'] === 'vscode')[0].props.onClick()
+    assert.deepEqual(openedApps, ['vscode'])
+  } finally {
+    htmlView.unmount()
+  }
+
+  // 2. Truncated large text files must NOT offer lossy Download; complete text files download & revoke Blob URL.
+  const truncView = mount(FilePreview, {
+    file: { kind: 'code', language: 'text', name: 'huge.log', path: 'huge.log', size: 5_000_000, text: 'partial', truncated: true, hasMore: true },
+    onOpenInDefaultApp: () => {},
+  })
+  try {
+    let tree = truncView.render()
+    tree = openPreviewMore(truncView, tree)
+    assert.equal(all(tree, n => n.props?.role === 'menuitem' && /Download/.test(textOf(n))).length, 0, 'truncated text preview must hide Download')
+  } finally {
+    truncView.unmount()
+  }
+
+  // 3. PDF convertedFrom download uses .pdf extension and revokes temporary Blob URL on timer.
+  const prevCreateEl = sandbox.document.createElement
+  const prevSetTimeout = sandbox.setTimeout
+  const clickedLinks = []
+  const timers = []
+  createdUrls.length = 0
+  revokedUrls.length = 0
+  sandbox.document.createElement = (tag) => {
+    if (tag === 'a') {
+      const link = { href: '', download: '', click() { clickedLinks.push({ href: this.href, download: this.download }) } }
+      return link
+    }
+    return prevCreateEl?.(tag)
+  }
+  sandbox.setTimeout = (fn) => { timers.push(fn); return timers.length }
+  const pdfView = mount(FilePreview, {
+    file: { kind: 'pdf', convertedFrom: '.docx', name: 'report.docx', path: 'docs/report.docx', size: 1024, mime: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64') },
+  })
+  try {
+    pdfView.render()
+    let tree = pdfView.render()
+    tree = openPreviewMore(pdfView, tree)
+    const dlBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Download/.test(textOf(n)))[0]
+    assert.ok(dlBtn)
+    dlBtn.props.onClick()
+    await tick()
+    assert.equal(clickedLinks.length, 1)
+    assert.equal(clickedLinks[0].download, 'report.pdf')
+    assert.ok(clickedLinks[0].href.startsWith('blob:test/'))
+    for (const fn of timers.splice(0)) fn()
+    assert.ok(revokedUrls.includes(clickedLinks[0].href), 'temporary download Blob URL must be revoked')
+  } finally {
+    pdfView.unmount()
+    sandbox.document.createElement = prevCreateEl
+    sandbox.setTimeout = prevSetTimeout
+  }
+
+  // 4. Switch row click vs inner Switch button click never double-toggles.
+  const toggleCalls = []
+  const swView = mount(FilePreview, {
+    file: { kind: 'video', name: 'clip.mp4', path: 'clip.mp4', root: '/proj-a', ext: '.mp4', size: 100, mediaUrl: 'api/bot/workspace-media?token=t1' },
+    sessionId: 's1',
+    botId: 'b1',
+    autoRefresh: false,
+    onToggleAutoRefresh: next => toggleCalls.push(next),
+  })
+  try {
+    let tree = swView.render()
+    tree = openPreviewMore(swView, tree)
+    const row = all(tree, n => n.props?.className === 'dsb-pv-menu-switch')[0]
+    const swBtn = all(tree, n => n.type === 'button' && n.props?.role === 'switch')[0]
+    assert.ok(row && swBtn)
+    // Clicking the switch button itself triggers onChange once and row ignores clicks originating from button.
+    swBtn.props.onClick()
+    row.props.onClick({ target: { closest: sel => (sel === 'button' ? swBtn : null) } })
+    assert.deepEqual(toggleCalls, [true], 'clicking Switch button must not double-toggle via row handler')
+    // Clicking row text outside button toggles cleanly.
+    row.props.onClick({ target: { closest: () => null } })
+    assert.deepEqual(toggleCalls, [true, true])
+
+    // 5. Switching to the same relative path under a different root/session/bot closes the More menu.
+    tree = swView.render({
+      file: { kind: 'video', name: 'clip.mp4', path: 'clip.mp4', root: '/proj-b', ext: '.mp4', size: 100, mediaUrl: 'api/bot/workspace-media?token=t2' },
+      sessionId: 's1',
+      botId: 'b1',
+      autoRefresh: false,
+      onToggleAutoRefresh: next => toggleCalls.push(next),
+    })
+    tree = swView.render({
+      file: { kind: 'video', name: 'clip.mp4', path: 'clip.mp4', root: '/proj-b', ext: '.mp4', size: 100, mediaUrl: 'api/bot/workspace-media?token=t2' },
+      sessionId: 's1',
+      botId: 'b1',
+      autoRefresh: false,
+      onToggleAutoRefresh: next => toggleCalls.push(next),
+    })
+    const moreBtnAfter = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'More')[0]
+    assert.equal(moreBtnAfter.props['aria-expanded'], false, 'More popover must close when logical file root changes even for identical relative path')
+  } finally {
+    swView.unmount()
+  }
+
+  // 6. stepMenuFocus traverses button menuitems, anchor menuitems, and switch buttons on Arrow/Home/End.
+  const focused = []
+  const mkItem = id => ({ id, focus() { focused.push(id); sandbox.document.activeElement = this } })
+  const itemBtn = mkItem('open-btn')
+  const itemLink = mkItem('download-link')
+  const itemSwitch = mkItem('auto-switch')
+  let lastSelector = ''
+  const fakeMenu = {
+    querySelectorAll(sel) {
+      lastSelector = sel
+      return [itemBtn, itemLink, itemSwitch]
+    },
+  }
+  const fakeTrigger = { id: 'trigger' }
+  const prevActive = sandbox.document.activeElement
+  try {
+    sandbox.document.activeElement = fakeTrigger
+    const keyEvt = key => ({ key, prevented: false, stopped: false, preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true } })
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowDown'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowDown'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowDown'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('Home'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('End'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowUp'), fakeTrigger), true)
+    assert.deepEqual(focused, ['open-btn', 'download-link', 'auto-switch', 'open-btn', 'auto-switch', 'download-link'])
+    assert.match(lastSelector, /a\[role\^="menuitem"\]/)
+    assert.match(lastSelector, /button\[role="switch"\]/)
+  } finally {
+    sandbox.document.activeElement = prevActive
   }
 })

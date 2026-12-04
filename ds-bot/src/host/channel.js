@@ -1921,6 +1921,9 @@ export function install(rt) {
           if (endpoint.startsWith('engine-feedback-')) return ok(await rt.feedbackEndpoint(endpoint.slice('engine-feedback-'.length), body, signal))
           if (endpoint.startsWith('engine-')) return ok(await rt.engineEndpoint(endpoint.slice('engine-'.length), body, signal, meta))
           if (endpoint.startsWith('computer-')) {
+            if (remote && endpoint === 'computer-app-answer' && body?.answer === 'full') {
+              return fail('Full access is available on the computer', 'bot/refused')
+            }
             await rt.load()
             return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
           }
@@ -2788,6 +2791,14 @@ export function install(rt) {
       requestBody: 'streaming',
       fetch: handleBinaryUpload,
     })
+    const stopMediaRoute = typeof rt.workspaceMediaRequest === 'function'
+      ? ctx.connection.fetch.register({
+        path: `${ROUTE}/workspace-media`,
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: rt.workspaceMediaRequest,
+      })
+      : null
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -2809,6 +2820,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopMediaRoute?.()
       stopUploadRoute?.()
       return rt.terminalDispose?.()
     }

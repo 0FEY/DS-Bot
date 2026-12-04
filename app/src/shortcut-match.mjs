@@ -36,3 +36,27 @@ export function matchForwardedShortcut(input, bindings, platform = process.platf
   }
   return null
 }
+
+function matchesSurfaceLetter(input, letter, fallbackCode) {
+  const key = typeof input.key === 'string' ? input.key.toLowerCase() : ''
+  if (/^[a-z]$/.test(key)) return key === letter
+  return input.code === fallbackCode
+}
+
+/**
+ * Matches non-macOS Ctrl+W / Ctrl+R inside a focused Bot browser WebContentsView so the host
+ * window can close or reload the active browser tab when no native application menu exists.
+ * macOS routes Cmd+W / Cmd+R through the native File/View menu items to avoid double triggers.
+ * Uses layout-aware ASCII key matching (preventing AZERTY Ctrl+Z from closing tabs) with
+ * physical code fallback for non-Latin keyboard layouts.
+ * @returns {'close-active' | 'reload-active' | null}
+ */
+export function matchBrowserViewSurfaceAction(input, platform = process.platform) {
+  if (platform === 'darwin') return null
+  if (!input || input.type !== 'keyDown' || input.isComposing || input.isAutoRepeat) return null
+  if (isAltGrInput(input, platform)) return null
+  if (!input.control || input.meta || input.alt || input.shift) return null
+  if (matchesSurfaceLetter(input, 'w', 'KeyW')) return 'close-active'
+  if (matchesSurfaceLetter(input, 'r', 'KeyR')) return 'reload-active'
+  return null
+}

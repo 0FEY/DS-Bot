@@ -181,6 +181,7 @@ export function createTerminalKeyHandler(term, { mac = isMacPlatform(), copy = w
         return false
       }
       if (key === 'v' || code === 'KeyV') return false
+      if (key === 'w' || code === 'KeyW' || key === 'r' || code === 'KeyR') return false
     }
     if (!mac && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
       if ((key === 'c' || code === 'KeyC') && term.hasSelection?.()) {
@@ -191,6 +192,7 @@ export function createTerminalKeyHandler(term, { mac = isMacPlatform(), copy = w
         return false
       }
       if (key === 'v' || code === 'KeyV') return false
+      if (key === 'w' || code === 'KeyW' || key === 'r' || code === 'KeyR') return false
     }
     // Let active global shortcuts (including custom bindings, F1–F12, and allowInTerminal
     // commands like Ctrl+`) bubble to the window dispatcher using the same live mode,
@@ -638,6 +640,7 @@ export function WorkspaceTerminal({
   active: paneVisible = true,
   focusNonce: externalFocusNonce = 0,
   onConsumeFocusNonce = null,
+  closeActiveRef = null,
 }) {
   const [state, setState] = useState({ terms: [], activeId: null })
   const [opening, setOpening] = useState(false)
@@ -685,6 +688,8 @@ export function WorkspaceTerminal({
   const { terms, activeId } = state
   const termsRef = useRef(terms)
   termsRef.current = terms
+  const activeIdRef = useRef(activeId)
+  activeIdRef.current = activeId
 
   useEffect(() => {
     mountedRef.current = true
@@ -1162,6 +1167,23 @@ export function WorkspaceTerminal({
     setFocusRequest(prev => ({ nonce: prev.nonce + 1, targetId: id }))
     setState(current => (current.activeId === id ? current : { ...current, activeId: id }))
   }, [])
+
+  useEffect(() => {
+    if (!closeActiveRef || !paneVisible) return undefined
+    const closeActive = () => {
+      const activeSid = sessionIdRef.current
+      const currentTerms = termsRef.current.filter(item => !activeSid || !item.sessionId || item.sessionId === activeSid)
+      if (currentTerms.length === 0) return 'empty'
+      const target = currentTerms.find(item => item.id === activeIdRef.current) ?? currentTerms[0]
+      if (!target) return 'empty'
+      void closeTerm(target.id)
+      return currentTerms.length > 1 ? 'closed-subtab' : 'closed-last'
+    }
+    closeActiveRef.current = closeActive
+    return () => {
+      if (closeActiveRef.current === closeActive) closeActiveRef.current = null
+    }
+  }, [closeActiveRef, paneVisible, closeTerm])
 
   const startRename = useCallback((term) => {
     if (readOnly || !term) return

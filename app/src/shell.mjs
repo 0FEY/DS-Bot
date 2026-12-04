@@ -20,6 +20,8 @@ export const SHELL_TEXT = {
     fallback: 'The system tray is not available, so DS Bot cannot stay in the background. Do you want to end it?',
     cancel: 'Cancel',
     stopAll: 'Stop all',
+    menuClose: 'Close',
+    menuReload: 'Reload',
   },
   zh: {
     tooltip: 'DS Bot',
@@ -35,6 +37,8 @@ export const SHELL_TEXT = {
     fallback: '系统托盘不可用，DS Bot 不能留在后台。要结束它吗？',
     cancel: '取消',
     stopAll: '全部停止',
+    menuClose: '关闭',
+    menuReload: '重新加载',
   },
   'zh-TW': {
     tooltip: 'DS Bot',
@@ -50,6 +54,8 @@ export const SHELL_TEXT = {
     fallback: '系統匣不可用，DS Bot 不能留在背景。要結束它嗎？',
     cancel: '取消',
     stopAll: '全部停止',
+    menuClose: '關閉',
+    menuReload: '重新載入',
   },
   ja: {
     tooltip: 'DS Bot',
@@ -65,6 +71,8 @@ export const SHELL_TEXT = {
     fallback: 'システムトレイが利用できないため、DS Bot をバックグラウンドに残せません。終了しますか？',
     cancel: 'キャンセル',
     stopAll: 'すべて停止',
+    menuClose: '閉じる',
+    menuReload: '再読み込み',
   },
   ko: {
     tooltip: 'DS Bot',
@@ -80,6 +88,8 @@ export const SHELL_TEXT = {
     fallback: '시스템 트레이를 사용할 수 없어 DS Bot을 백그라운드에 유지할 수 없습니다. 종료할까요?',
     cancel: '취소',
     stopAll: '모두 중지',
+    menuClose: '닫기',
+    menuReload: '새로 고침',
   },
   es: {
     tooltip: 'DS Bot',
@@ -95,6 +105,8 @@ export const SHELL_TEXT = {
     fallback: 'La bandeja del sistema no está disponible, por lo que DS Bot no puede permanecer en segundo plano. ¿Quieres cerrarlo?',
     cancel: 'Cancelar',
     stopAll: 'Detener todo',
+    menuClose: 'Cerrar',
+    menuReload: 'Recargar',
   },
   fr: {
     tooltip: 'DS Bot',
@@ -110,6 +122,8 @@ export const SHELL_TEXT = {
     fallback: 'La barre d’état système n’est pas disponible, DS Bot ne peut donc pas rester en arrière-plan. Voulez-vous l’arrêter ?',
     cancel: 'Annuler',
     stopAll: 'Tout arrêter',
+    menuClose: 'Fermer',
+    menuReload: 'Recharger',
   },
   de: {
     tooltip: 'DS Bot',
@@ -125,6 +139,8 @@ export const SHELL_TEXT = {
     fallback: 'Der Systembereich ist nicht verfügbar, daher kann DS Bot nicht im Hintergrund bleiben. Möchtest du es beenden?',
     cancel: 'Abbrechen',
     stopAll: 'Alle stoppen',
+    menuClose: 'Schließen',
+    menuReload: 'Neu laden',
   },
 }
 
