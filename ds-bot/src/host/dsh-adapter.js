@@ -2692,12 +2692,14 @@ export function install(rt) {
 
       let status
       try {
-        status = await boundedDispatchStage(
-          Promise.resolve().then(() => queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })),
-          'delivery status check',
-          sessionId,
-          activationTimeoutMs(),
-        )
+        status = sendAttempted !== true
+          ? { status: 'not_found' }
+          : await boundedDispatchStage(
+            Promise.resolve().then(() => queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })),
+            'delivery status check',
+            sessionId,
+            activationTimeoutMs(),
+          )
       } catch (statusError) {
         if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)
