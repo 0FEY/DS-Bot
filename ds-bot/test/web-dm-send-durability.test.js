@@ -1479,3 +1479,89 @@ test('Issue #3078: findAdmittedForSend cold retry never marks a retired part wit
   assert.equal(retry.body.error.code, 'bot/unavailable')
   assert.equal(retry.body.error.details.requestId, strandedRequestId)
 })
+
+test('Issue #3078: same-host retry with same requestId never acks ok:true from an inbox-only durable cache after part switch retires oldSid', async (t) => {
+  // Reproduces Codex R1 P1: confirmSessionFlushed() caches inbox-only evidence as
+  // durable while oldSid is still active, then a part switch retires oldSid without
+  // delivering the message to replacementSid. A same-host retry with the same requestId
+  // must re-check supersession on the cached inbox-only entry and fail closed until
+  // replacementSid actually receives & flushes it.
+  const host = await createRealDshWebHost(t)
+  const state1 = await host.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const oldSid = chief.sessionId
+  const reqId = `cached-inbox-retire-${randomUUID()}`
+  const body = `CACHED-INBOX-RETIRE-${randomUUID()}`
+
+  // Append an inbox-only message on active oldSid and prove flush BEFORE switch.
+  const { agent: oldAgent } = await host.root.sessionController.resolveAgent(oldSid)
+  oldAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  assert.equal(
+    await host.rt.confirmSessionFlushed(oldSid, reqId),
+    true,
+    'inbox-only flush while oldSid is still active caches durable proof on oldSid',
+  )
+  // Sanity: while oldSid is still active, cache reports durable: true.
+  const preSwitch = await host.rt.findAdmittedForSend({ ref: chief.id, sessionId: oldSid, requestId: reqId, callerSupplied: true })
+  assert.equal(preSwitch.admitted, true)
+  assert.equal(preSwitch.durable, true)
+
+  // Now switch parts while simulating a failed forward() onto the replacement part:
+  // once oldSid is committed to pastOwners, reject resolveAgent for the successor so
+  // forward() throws and replacementSid never receives reqId.
+  const origResolveAgent = host.rt.resolveAgent
+  let forwardFailed = false
+  host.rt.resolveAgent = async (sid, ...rest) => {
+    if (sid !== oldSid && host.rt.pastOwners.has(oldSid)) {
+      forwardFailed = true
+      throw new Error('simulated forward failure')
+    }
+    return origResolveAgent.call(host.rt, sid, ...rest)
+  }
+  try {
+    await host.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+  } catch {}
+  assert.equal(forwardFailed, true, 'fixture check: forward onto replacementSid must have been intercepted')
+  assert.equal(host.rt.pastOwners.has(oldSid), true, 'fixture check: oldSid must be retired in pastOwners')
+  const stateAfter = await host.postBot('state', {})
+  const replacementSid = stateAfter.body.value.bots.find(b => b.id === chief.id)?.sessionId
+  assert.ok(replacementSid && replacementSid !== oldSid)
+  const replEvents = host.root.sessions.get(replacementSid)?.snapshotEvents?.() ?? []
+  assert.equal(
+    replEvents.some(ev => JSON.stringify(ev).includes(reqId)),
+    false,
+    'fixture check: replacementSid must not have reqId after simulated forward failure',
+  )
+
+  // Same-host retry MUST NOT treat the cached inbox-only oldSid proof as durable!
+  // Keep forward() failing while testing the retry so parts.js's background retry
+  // timer cannot deliver to replacementSid before the retry fails closed.
+  const postSwitch = await host.rt.findAdmittedForSend({ ref: chief.id, sessionId: replacementSid, requestId: reqId, callerSupplied: true })
+  assert.equal(postSwitch.admitted, true)
+  assert.equal(postSwitch.durable, false, 'cached inbox-only proof on a now-retired part must be downgraded to durable:false')
+
+  let retryFail
+  try {
+    retryFail = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
+  } finally {
+    host.rt.resolveAgent = origResolveAgent
+  }
+  assert.equal(retryFail.status, 200)
+  assert.equal(retryFail.body.ok, false, 'retry with same requestId must fail closed when replacementSid lacks the message')
+  assert.equal(retryFail.body.error.code, 'bot/unavailable')
+  assert.equal(retryFail.body.error.details.requestId, reqId)
+
+  // Once replacementSid actually receives & flushes reqId, retry succeeds cleanly.
+  const { agent: newAgent } = await host.root.sessionController.resolveAgent(replacementSid)
+  newAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  assert.equal(await host.rt.confirmSessionFlushed(replacementSid, reqId), true)
+  const retryOk = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
+  assert.deepEqual(retryOk.body, { ok: true, value: true })
+})

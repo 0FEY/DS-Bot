@@ -2253,7 +2253,7 @@ export function install(rt) {
         if (read?.status === 'ok' && read.persisted === true) {
           const disk = eventsHaveRequestState(read.events, confirmedRequestId)
           if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
-            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true })
+            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
             return true
           }
           return false
@@ -2273,7 +2273,7 @@ export function install(rt) {
           if (recheck?.status === 'ok' && recheck.persisted === true) {
             const disk = eventsHaveRequestState(recheck.events, confirmedRequestId)
             if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
-              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true })
+              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
               return true
             }
           }
@@ -2306,6 +2306,8 @@ export function install(rt) {
       if (!sessionRequestState(deliveredSid, confirmedRequestId).live && await confirmPersistedCold(deliveredSid)) {
         return { durable: true, requestId: confirmedRequestId }
       }
+    } else if (!initialDeliveredState.live && await confirmPersistedCold(deliveredSid)) {
+      return { durable: true, requestId: confirmedRequestId }
     }
 
     // 2. Part-switch / foreground handoff fallback: confirm only a replacement part of the

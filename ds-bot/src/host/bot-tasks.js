@@ -27,7 +27,7 @@ export function install(rt) {
   const { ctx, state } = rt
   let disposed = false
   const admittedRpcIds = new Map() // sessionId -> Set<rpcId>
-  const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable }>
+  const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable, durableSessionId, userMessage }>
   const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
 
   ctx.effect?.(() => () => {
@@ -89,7 +89,7 @@ export function install(rt) {
     if (set.size > 400) set.delete(set.values().next().value)
   }
 
-  const noteLogicalAdmittedRpc = (sessionId, rpcId, { durable = false } = {}) => {
+  const noteLogicalAdmittedRpc = (sessionId, rpcId, { durable = false, userMessage = false } = {}) => {
     if (rpcId === undefined) return
     const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId))
     if (ownerKey === undefined) return
@@ -100,9 +100,24 @@ export function install(rt) {
     }
     const prev = logical.get(rpcId)
     logical.delete(rpcId)
+    let nextDurable = prev?.durable === true
+    let nextDurableSessionId = prev?.durableSessionId
+    let nextUserMessage = prev?.userMessage === true
+    if (prev?.durable === true && prev?.userMessage === true) {
+      // An append-only user/message durability proof stays permanently valid across switches.
+      nextDurable = true
+      nextUserMessage = true
+      nextDurableSessionId = prev.durableSessionId ?? prev.sessionId
+    } else if (durable === true) {
+      nextDurable = true
+      nextDurableSessionId = sessionId ?? prev?.durableSessionId ?? prev?.sessionId
+      nextUserMessage = userMessage === true
+    }
     logical.set(rpcId, {
       sessionId: sessionId ?? prev?.sessionId,
-      durable: prev?.durable === true || durable === true,
+      durable: nextDurable,
+      durableSessionId: nextDurableSessionId,
+      userMessage: nextUserMessage,
     })
     if (logical.size > 400) logical.delete(logical.keys().next().value)
   }
@@ -338,7 +353,7 @@ export function install(rt) {
         const beforeLen = before.length
         if ((await ctx.sessions.flush(session)) !== true) return false
         if (hadUserMessageBeforeFlush) {
-          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: true })
           return true
         }
         const after = session.snapshotEvents?.() ?? []
@@ -346,7 +361,7 @@ export function install(rt) {
           || after.slice(beforeLen).some(ev => ev?.type === 'agent/inbox/spliced')
         if (!spliceMutatedDuringFlush && !hasUserMessageIn(after) && collectAdmittedIdsFromEvents(after).has(requestId)) {
           if (supersededWithInboxOnlyEvidence()) return false
-          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: false })
           return true
         }
       }
@@ -369,27 +384,28 @@ export function install(rt) {
     if (requestId === undefined) return { admitted: false }
     const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
     const ownerKey = ownerKeyOf(owner)
+    const hitResult = (hit, key) => {
+      const sid = hit.durableSessionId ?? hit.sessionId ?? findLiveAdmittedSession(requestId, key)
+      // A cached inbox-only durability proof is only valid while its owning part
+      // has not been superseded by a part switch; once retired, force re-confirmation
+      // on the replacement part instead of returning a stale `durable: true`.
+      const durable = hit.durable === true
+        && (hit.userMessage === true || (typeof sid === 'string' && !isSupersededPart(sid)))
+      return {
+        admitted: true,
+        sessionId: sid,
+        durable,
+      }
+    }
     if (ownerKey !== undefined) {
       const hit = admittedLogicalRpcIds.get(ownerKey)?.get(requestId)
-      if (hit !== undefined) {
-        return {
-          admitted: true,
-          sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId, ownerKey),
-          durable: hit.durable === true,
-        }
-      }
+      if (hit !== undefined) return hitResult(hit, ownerKey)
     }
     const isImRequest = typeof requestId === 'string' && requestId.startsWith('im:')
     if (isImRequest && !targetOnly) {
       for (const map of admittedLogicalRpcIds.values()) {
         const hit = map.get(requestId)
-        if (hit !== undefined) {
-          return {
-            admitted: true,
-            sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId),
-            durable: hit.durable === true,
-          }
-        }
+        if (hit !== undefined) return hitResult(hit, undefined)
       }
     }
     if (Array.isArray(refs) && refs.length > 0) {
@@ -397,13 +413,7 @@ export function install(rt) {
         const extraKey = ownerKeyOf(logicalOwnerOf(extraRef))
         if (extraKey === undefined) continue
         const hit = admittedLogicalRpcIds.get(extraKey)?.get(requestId)
-        if (hit !== undefined) {
-          return {
-            admitted: true,
-            sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId, extraKey),
-            durable: hit.durable === true,
-          }
-        }
+        if (hit !== undefined) return hitResult(hit, extraKey)
       }
     }
 
@@ -497,8 +507,9 @@ export function install(rt) {
       if (cached !== undefined) {
         const cachedEntry = cached.get(requestId)
         if (cachedEntry !== undefined) {
-          const durable = durableOnColdPart(sid, cachedEntry.userMessage === true)
-          noteAdmittedRpc(sid, requestId, { durable })
+          const userMessage = cachedEntry.userMessage === true
+          const durable = durableOnColdPart(sid, userMessage)
+          noteAdmittedRpc(sid, requestId, { durable, userMessage })
           return { admitted: true, sessionId: sid, durable }
         }
         continue
@@ -521,8 +532,9 @@ export function install(rt) {
         }
       }
       if (foundIds.has(requestId)) {
-        const durable = isPersisted && durableOnColdPart(sid, classified.userMessages.has(requestId))
-        noteAdmittedRpc(sid, requestId, { durable })
+        const userMessage = classified.userMessages.has(requestId)
+        const durable = isPersisted && durableOnColdPart(sid, userMessage)
+        noteAdmittedRpc(sid, requestId, { durable, userMessage })
         return { admitted: true, sessionId: sid, durable }
       }
       if (!isPersisted || read.status === 'not_found') {
