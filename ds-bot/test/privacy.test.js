@@ -1995,6 +1995,9 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js function body independent strings', 'function f() {\n  "api-"\n  "tokens.json"\n}\nreturn f()'],
     ['js function body reassigned arithmetic', 'function f() {\n  let x = "api-"\n  x = 1\n  return x + 2\n}\nreturn f()'],
     ['js function body zero-indent comment before reassignment', 'function f() {\n  let x = "api-"\n// Reset counter\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body zero-indent comment with closing brace', 'function f() {\n  let x = "api-"\n// The display ends with }\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body aligned comment ending with comma', 'function f() {\n  let x = "api-"\n  // Reset counter,\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body block comment with brace and comma', 'function f() {\n  let x = "api-"\n  /* ends with }, */\n  x = 1\n  return x + 2\n}\nreturn f()'],
     ['js function body zero-indent statement before reassignment', 'function f() {\n  let x = "api-"\nconst ok = 0\n  x = 1\n  return x + 2\n}\nreturn f()'],
     ['js callback body independent strings', '[1].map(() => {\n  "api-"\n  "schema.txt"\n})'],
     ['js callback body reassigned arithmetic', '[1].map(() => {\n  let x = "api-"\n  x = 1\n  return x + 2\n})'],
@@ -2011,6 +2014,7 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js nested sibling else branch reassignment keeps deeper if branch api- taint', 'let x\nif (Math.random() > 0.5) {\n  if (true) {\n    x = "api-"\n  }\n} else {\n  x = 1\n}\nreturn x + "tokens.json"'],
     ['js callback multiline concatenation stays blocked', '[1].map(() => {\n  return "api-" +\n    "tokens.json"\n})'],
     ['js callback multiline array join stays blocked', '[1].map(() => {\n  return [\n    "api-",\n    "tokens.json"\n  ].join("")\n})'],
+    ['js class private field api- taint stays blocked', 'class A {\n  #x = "api-"\n  m() {\n    return this.#x + "tokens.json"\n  }\n}\nreturn new A().m()'],
   ]) {
     await t.test(label, async () => {
       const res = await run('run_code', { code }, 'b', agent)
@@ -2048,7 +2052,11 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['python newline assignments', 'python3 -c "x=\'api-\'\ny=\'tokens.json\'"'],
     ['python reassigned arithmetic', 'python3 -c "x=\'api-\'; x=1; y=x+2"'],
     ['python function zero-indent comment before reassignment', 'python3 -c "def f():\n    x = \'api-\'\n# Reset counter\n    x = 1\n    return x + 2\nprint(f())"'],
+    ['python function zero-indent comment with closing brace', 'python3 -c "def f():\n    x = \'api-\'\n# The display ends with }\n    x = 1\n    return x + 2\nprint(f())"'],
+    ['python function aligned comment ending with comma', 'python3 -c "def f():\n    x = \'api-\'\n    # Reset counter,\n    x = 1\n    return x + 2\nprint(f())"'],
     ['node -e function zero-indent comment before reassignment', 'node -e "function f() {\n  let x = \'api-\'\n// Reset counter\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+    ['node -e function zero-indent comment with closing brace', 'node -e "function f() {\n  let x = \'api-\'\n// The display ends with }\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+    ['node -e function aligned comment ending with comma', 'node -e "function f() {\n  let x = \'api-\'\n  // Reset counter,\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
     ['node -e function zero-indent statement before reassignment', 'node -e "function f() {\n  let x = \'api-\'\nconst ok = 0\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
   ]) {
     await t.test(label, async () => {

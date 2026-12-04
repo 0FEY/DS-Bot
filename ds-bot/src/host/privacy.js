@@ -184,9 +184,10 @@ export function referencesApiFile(text, { powerShell = false } = {}) {
   return false
 }
 
-function referencesApiFileInCode(code, { powerShell = false } = {}) {
+function referencesApiFileInCode(code, { powerShell = false, comments = undefined } = {}) {
   if (typeof code !== 'string' || code === '' || !/api-/i.test(code)) return false
-  const tokens = scanCodeTokens(code, undefined, { lines: true })
+  const commentStyle = comments ?? (powerShell ? 'pwsh' : undefined)
+  const tokens = scanCodeTokens(code, undefined, { lines: true, comments: commentStyle })
   const len = tokens.length
   if (len === 0) return false
   const closeForOpen = new Int32Array(len).fill(-1)
@@ -392,12 +393,6 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
     if (indexes === undefined) continue
     const firstTok = tokens[indexes[0]]
     const lastTok = tokens[indexes[indexes.length - 1]]
-    const firstBlockPath = blockPathAt[indexes[0]]
-    const isSlashComment = firstTok?.value === '/'
-      && tokens[indexes[1]]?.value === '/'
-      && tokens[indexes[1]]?.line === firstTok.line
-    const isPythonComment = firstBlockPath.length === 1 && firstTok?.value === '#'
-    if (isSlashComment || isPythonComment) continue
     const stmtConditional = nextStmtConditional
     const stmtIndent = lineIndents[firstTok.line] ?? 0
     while (indentStack.length > 1 && indentStack[indentStack.length - 1].indent > stmtIndent) {
@@ -1679,7 +1674,7 @@ function joinCodeSegments(segments, isResolve) {
 }
 
 // Single-pass O(n) tokenizer for codePathCandidates — never rescans unclosed delimiters.
-function scanCodeTokens(text, vars, { lines = false } = {}) {
+function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}) {
   const tokens = []
   const len = text.length
   let i = 0
@@ -1719,6 +1714,42 @@ function scanCodeTokens(text, vars, { lines = false } = {}) {
       if (closed) {
         const unquoted = unquoteCodeLiteralWithMeta(text.slice(start, i), vars)
         if (unquoted !== undefined) push('str', unquoted.value, startLine, { hasHome: unquoted.hasHome })
+      }
+      continue
+    }
+    if (comments === 'js' && ch === '/' && text[i - 1] !== '\\') {
+      if (text[i + 1] === '/') {
+        i += 2
+        while (i < len && text[i] !== '\n') i += 1
+        continue
+      }
+      if (text[i + 1] === '*') {
+        i += 2
+        while (i < len) {
+          if (text[i] === '*' && text[i + 1] === '/') {
+            i += 2
+            break
+          }
+          if (text[i] === '\n') line += 1
+          i += 1
+        }
+        continue
+      }
+    }
+    if ((comments === 'hash' || comments === 'pwsh') && ch === '#') {
+      i += 1
+      while (i < len && text[i] !== '\n') i += 1
+      continue
+    }
+    if (comments === 'pwsh' && ch === '<' && text[i + 1] === '#') {
+      i += 2
+      while (i < len) {
+        if (text[i] === '#' && text[i + 1] === '>') {
+          i += 2
+          break
+        }
+        if (text[i] === '\n') line += 1
+        i += 1
       }
       continue
     }
@@ -3034,7 +3065,12 @@ function extractInlineInterpreterScripts(tokens) {
       }
     }
   }
-  return scripts.map(script => ({ text: script, powerShell }))
+  const comments = (cmd === 'node' || cmd === 'nodejs' || cmd === 'deno' || cmd === 'bun')
+    ? 'js'
+    : (powerShell
+      ? 'pwsh'
+      : (/^python|^py$/i.test(cmd) || cmd === 'ruby' || cmd === 'perl' ? 'hash' : undefined))
+  return scripts.map(script => ({ text: script, powerShell, comments }))
 }
 
 const ALWAYS_RECURSIVE_CMDS = new Set(['rg', 'ag', 'ack', 'fd', 'fdfind', 'find', 'tree', 'du', 'tar', 'rsync'])
@@ -5923,9 +5959,11 @@ export function install(rt) {
         initialLocalVars,
         isCode: name === 'run_code',
       })
-      const scriptTexts = name === 'run_code' || name === 'pwsh' ? [{ text: rawText, powerShell: name === 'pwsh' }] : cache.getInlineScripts(rawText)
+      const scriptTexts = name === 'run_code'
+        ? [{ text: rawText, powerShell: false, comments: 'js' }]
+        : (name === 'pwsh' ? [{ text: rawText, powerShell: true, comments: 'pwsh' }] : cache.getInlineScripts(rawText))
       const mentionsApiFile = flats.some(flat => referencesApiFile(flat, { powerShell: name === 'pwsh' }))
-        || scriptTexts.some(script => referencesApiFileInCode(script.text, { powerShell: script.powerShell }))
+        || scriptTexts.some(script => referencesApiFileInCode(script.text, { powerShell: script.powerShell, comments: script.comments }))
       if (name !== 'run_code' && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
       for (const file of [...protectedSet.files, ...protectedSet.filePrefixes, ...protectedSet.dirs]) {
         const spelled = asShell(file)
