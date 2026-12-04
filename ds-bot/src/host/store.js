@@ -413,7 +413,7 @@ export function install(rt) {
       return ''
     }
   }
-  const lock = homeLock(join(home, 'state.lock'))
+  const lock = homeLock(join(home, 'state.lock'), { onWarn: warn })
   const ownsLock = () => {
     const owned = lock.owns()
     if (!owned) lockOwned = false
