@@ -241,61 +241,100 @@ export default {
       setRuntime({ contextTokens: next })
     }
 
+    // Media downloads that can succeed on a second attempt must retry the whole
+    // batch before the cursor moves past the message they belong to; only
+    // permanent failures (untrusted, missing key, 4xx, oversize) skip the media.
+    const transientMediaError = (kind) => Object.assign(new Error(`weixin ${kind} media download failed transiently`), { transientMedia: true })
+    const downloadForRetry = async (kind, media, aeskey, limit) => {
+      try {
+        return await downloadMedia(media, aeskey, limit, env, stopping.signal, mediaTrustBases)
+      } catch (error) {
+        if (stopping.signal.aborted) throw error
+        // A permanent refusal (a redirect the policy never follows) degrades to
+        // stripped media like any other permanent failure; anything else —
+        // network drops, timeouts, 429/5xx — retries the batch with the cursor held.
+        const template = kind === 'image' ? 'ds-bot im: weixin image download failed: %s' : 'ds-bot im: weixin file download failed: %s'
+        if (error?.permanent === true) {
+          if (!stopping.signal.aborted) env.log?.warn?.(template, error?.message ?? error)
+          return undefined
+        }
+        if (!stopping.signal.aborted) env.log?.warn?.(template, `${error?.message ?? error} — will retry`)
+        throw transientMediaError(kind)
+      }
+    }
+
+    // Messages this adapter already delivered to the host at least once (memory
+    // only): a batch retry re-delivers them for the host's durable dedupe, but
+    // their context token must not be re-published over the newer token of a
+    // message that landed after them.
+    const deliveredMsgIds = new Set()
+    const noteDeliveredMsg = (id) => {
+      deliveredMsgIds.add(id)
+      if (deliveredMsgIds.size > 1000) deliveredMsgIds.delete(deliveredMsgIds.values().next().value)
+    }
+
+    // Delivers one polled message to the host. Returns the context token the
+    // batch may publish once EVERY message landed, so a mid-batch failure and
+    // its retry can never regress a newer token with an older one — tokens are
+    // published newest-in-batch-order only with the cursor that covers them.
     const deliver = async (msg, msgIndex = 0, pollCursor = '') => {
+      if (msg === null || typeof msg !== 'object') return undefined
       const userId = String(msg.from_user_id ?? '')
-      if (userId === '') return
-      remember(userId, msg.context_token)
+      if (userId === '') return undefined
+      // A malformed frame shape (item_list that is not an array, or non-object
+      // items in it) is skipped piecewise rather than thrown: one corrupt item
+      // must never wedge the whole batch behind it.
+      const items = Array.isArray(msg.item_list) ? msg.item_list.filter(item => item !== null && typeof item === 'object') : []
+      const joinedText = []
+      for (const item of items) {
+        if (item.type === 1 && item.text_item?.text !== undefined) joinedText.push(String(item.text_item.text))
+        // Voice items carry their transcript in voice_item.text.
+        else if (item.type === 3 && item.voice_item?.text !== undefined) joinedText.push(String(item.voice_item.text))
+      }
+      const text = joinedText.join('\n').trim()
+      const rawItems = items.map(item => [
+        item.type ?? 0,
+        item.text_item?.text ?? item.voice_item?.text ?? '',
+        item.image_item?.media?.encrypt_query_param ?? item.image_item?.media?.file_id ?? item.image_item?.aeskey ?? '',
+        item.file_item?.file_name ?? '',
+        item.file_item?.media?.encrypt_query_param ?? item.file_item?.media?.file_id ?? item.file_item?.aeskey ?? '',
+      ])
+      const explicitId = [msg.client_id, msg.message_id, msg.msg_id, msg.msgid, msg.seq]
+        .find(value => (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value)))
+      const messageId = explicitId !== undefined
+        ? String(explicitId)
+        : `wx:${createHash('sha256').update(JSON.stringify([userId, pollCursor, msgIndex, msg.create_time ?? msg.timestamp ?? '', text, rawItems])).digest('hex').slice(0, 24)}`
       const images = []
       const files = []
-      const texts = []
-      for (const item of msg.item_list ?? []) {
-        if (item.type === 1 && item.text_item?.text !== undefined) texts.push(String(item.text_item.text))
-        // Voice items carry their transcript in voice_item.text.
-        else if (item.type === 3 && item.voice_item?.text !== undefined) texts.push(String(item.voice_item.text))
-        else if (item.type === 2 && item.image_item?.media !== undefined) {
-          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
-            if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin image download failed: %s', error?.message ?? error)
-            return undefined
-          })
-          if (stopping.signal.aborted) return
+      for (const item of items) {
+        if (item.type === 2 && item.image_item?.media !== undefined) {
+          const bytes = await downloadForRetry('image', item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT)
+          if (stopping.signal.aborted) return undefined
           if (bytes !== undefined && bytes.length > 0) {
             const mediaType = detectImageMediaType(bytes)
             if (mediaType !== undefined) images.push({ mediaType, data: bytes.toString('base64') })
             else files.push({ name: 'image', data: bytes })
           }
-        }
-        else if (item.type === 4 && item.file_item !== undefined) {
+        } else if (item.type === 4 && item.file_item !== undefined) {
           const name = String(item.file_item.file_name ?? 'file')
           const bytes = item.file_item.media === undefined
             ? undefined
-            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
-              if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin file download failed: %s', error?.message ?? error)
-              return undefined
-            })
-          if (stopping.signal.aborted) return
+            : await downloadForRetry('file', item.file_item.media, item.file_item.aeskey, FILE_LIMIT)
+          if (stopping.signal.aborted) return undefined
           if (bytes !== undefined && bytes.length > 0) files.push({ name, data: bytes })
         }
       }
-      const explicitId = [msg.client_id, msg.message_id, msg.msg_id, msg.msgid, msg.seq]
-        .find(value => (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value)))
-      const joinedText = texts.join('\n').trim()
-      const rawItems = (msg.item_list ?? []).map(item => [
-        item?.type ?? 0,
-        item?.text_item?.text ?? item?.voice_item?.text ?? '',
-        item?.image_item?.media?.encrypt_query_param ?? item?.image_item?.media?.file_id ?? item?.image_item?.aeskey ?? '',
-        item?.file_item?.file_name ?? '',
-        item?.file_item?.media?.encrypt_query_param ?? item?.file_item?.media?.file_id ?? item?.file_item?.aeskey ?? '',
-      ])
-      const messageId = explicitId !== undefined
-        ? String(explicitId)
-        : `wx:${createHash('sha256').update(JSON.stringify([userId, pollCursor, msgIndex, msg.create_time ?? msg.timestamp ?? '', joinedText, rawItems])).digest('hex').slice(0, 24)}`
       await handlers.onMessage({
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
-        text: joinedText, images, files,
+        text, images, files,
         mentioned: false, messageId,
         quote: quotedOf(msg),
       })
+      if (deliveredMsgIds.has(messageId)) return undefined
+      noteDeliveredMsg(messageId)
+      const token = msg.context_token
+      return typeof token === 'string' && token !== '' ? { userId, token } : undefined
     }
 
     const poll = async () => {
@@ -391,15 +430,25 @@ export default {
             await sleep(nextRetryWait(), stopping.signal)
             continue
           }
-          clearTransient()
           handlers.onStatus({ state: 'ready' })
           const pollCursor = runtime().cursor ?? ''
+          // A poll answer whose msgs field is not an array (or is absent while a
+          // next cursor is offered) is a malformed transport frame: treating it
+          // as an empty batch would advance the cursor past messages the frame
+          // may actually carry but this client could not read.
+          if (answer.msgs !== undefined && !Array.isArray(answer.msgs)) {
+            warnTransient('malformed-msgs', 'ds-bot im: weixin getupdates answered a malformed message list')
+            await sleep(nextRetryWait(), stopping.signal)
+            continue
+          }
           const msgs = answer.msgs ?? []
           let deliveredAll = true
+          const batchTokens = []
           for (let msgIndex = 0; msgIndex < msgs.length; msgIndex += 1) {
             if (stopped || generation !== gen) return
             try {
-              await deliver(msgs[msgIndex], msgIndex, pollCursor)
+              const token = await deliver(msgs[msgIndex], msgIndex, pollCursor)
+              if (token !== undefined) batchTokens.push(token)
             } catch (error) {
               if (stopping.signal.aborted || stopped || generation !== gen) return
               // A message the host refused is NOT delivered, so the cursor must
@@ -409,7 +458,15 @@ export default {
               // derived from pollCursor and index). Parsing itself cannot throw
               // — unknown item types and malformed media are skipped inside
               // `deliver` — so only a real delivery failure ever takes this
-              // branch, and retrying it can never spin on a poison payload.
+              // branch, and retrying it can never spin on a poison payload. A
+              // failure the host marks permanent — one the identical message can
+              // never survive, like a corrupt target session — is logged and
+              // stepped past instead of head-of-line blocking every later
+              // message forever.
+              if (error?.permanent === true) {
+                env.log?.warn?.('ds-bot im: weixin message can never be delivered, skipping: %s', String(error?.message ?? error))
+                continue
+              }
               warnTransient(`deliver:${String(error?.message ?? error)}`, `ds-bot im: weixin message failed, will retry: ${String(error?.message ?? error)}`)
               deliveredAll = false
               break
@@ -423,7 +480,17 @@ export default {
             await sleep(nextRetryWait(), stopping.signal)
             continue
           }
+          // Delivery is fully done only now: the error summary and counter are
+          // cleared here, not at the bare HTTP 200 — a poll that answered fine
+          // but could not deliver is still an outstanding failure.
+          clearTransient()
           pollAttempt = 0
+          // Context tokens publish in batch order together with the cursor that
+          // covers them, so a retried batch can never regress a newer token with
+          // an older message's one.
+          const merged = {}
+          for (const { userId, token } of batchTokens) merged[userId] = token
+          for (const [userId, token] of Object.entries(merged)) remember(userId, token)
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
             setRuntime({ cursor: nextCursor })
@@ -691,7 +758,7 @@ const quotedOf = (msg) => {
   const ids = []
   let text = ''
   addId(ids, msg.referenced_msg_id)
-  for (const item of msg.item_list ?? []) {
+  for (const item of Array.isArray(msg.item_list) ? msg.item_list : []) {
     const ref = item?.ref_msg
     if (ref === undefined || ref === null) continue
     addId(ids, ref.message_item?.msg_id)
@@ -844,13 +911,39 @@ async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases)
     env.log?.warn?.('ds-bot im: weixin media missing valid AES key, skipped')
     return undefined
   }
-  const response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
+  let response
+  try {
+    response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    // Redirects are refused outright by policy: a redirect refusal is not a
+    // transient failure — retrying can never succeed — so the media is dropped
+    // permanently instead of looping the batch forever.
+    if (/redirect/i.test(String(error?.cause?.message ?? error?.message ?? ''))) {
+      throw Object.assign(new Error('redirect refused', { cause: error }), { permanent: true })
+    }
+    // A network failure fetching media is transient: the same URL works once
+    // the network recovers, so the batch must hold the cursor and retry rather
+    // than deliver the message permanently stripped of its media.
+    throw Object.assign(new Error(`weixin media download failed: ${error?.cause?.code ?? error?.cause?.message ?? error?.message ?? error}`), { cause: error, transientMedia: true })
+  }
   if (!response.ok) {
     await discardBody(response)
+    // 4xx means this copy of the media is gone for good; 429/5xx can succeed on
+    // a retry, so they fail the batch instead of stripping the media.
+    if (response.status === 429 || response.status >= 500) {
+      throw Object.assign(new Error(`weixin media download answered ${response.status}`), { status: response.status, transientMedia: true })
+    }
     env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)
     return undefined
   }
-  const got = await readCappedBytes(response, limit)
+  let got
+  try {
+    got = await readCappedBytes(response, limit)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw Object.assign(new Error(`weixin media download broke off: ${error?.message ?? error}`), { cause: error, transientMedia: true })
+  }
   if (got.overLimit) {
     env.log?.warn?.('ds-bot im: weixin media over %d byte cap, skipped', limit)
     return undefined

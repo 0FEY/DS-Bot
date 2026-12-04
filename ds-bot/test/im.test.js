@@ -119,12 +119,27 @@ async function start({ platform = 'telegram', adapter, seed, home, services = {}
     llm: { listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
-      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      prompt: async (request) => {
+        prompts.push(request)
+        // Record the admission on the receiving session the way a live DSH
+        // Session exposes it, so the real confirmSessionFlushed / admission
+        // dedupe machinery can verify durability exactly like in production.
+        const session = agentOf(request.sessionId).session
+        if (!Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session.promptEvents.push({ type: 'user/message', data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
+        return { ok: true }
+      },
       resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
     },
-    sessions: { flush: async () => {} },
+    sessions: { flush: async () => true },
   })
+  // The real admission/durability helpers reach the live agents through this service.
+  const ctxGet = ctx.get
+  ctx.get = name => (name === 'agents' ? agents : ctxGet(name))
   const fake = adapter ?? fakeAdapter()
   const real = adapters[platform]
   adapters[platform] = fake
@@ -4523,8 +4538,8 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
 
   // 5) Redelivered ordinary numeric message "1" must NOT answer a newly opened question card,
   //    EVEN when `conn.seenInbound` is missing after a crash/restart and only DSH retains the prompt!
-  const origConfirm = s.rt.confirmSessionFlushed
-  s.rt.confirmSessionFlushed = async () => true
+  //    The harness now exercises the real confirmSessionFlushed: the recorded session events
+  //    and a flushing session make the first admission durably confirmed.
   await dm(s, 'u1', '1', { messageId: 'num-msg-1' })
   assert.equal(s.prompts.at(-1).content[0].text, '1')
   const numReqId = s.prompts.at(-1).requestId
@@ -4609,7 +4624,14 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
     // S1 ('a') fails to flush (returns false); S2 ('a-moved-fg') would return true!
     return session.id === 'a-moved-fg'
   }
-  await dm(sRestart, 'u1', 'unflushed prompt on S1', { messageId: 'unflushed-s1-1' })
+  // The admission is inside DSH but can never be confirmed durable while S1 fails
+  // its flush: the delivery rejects retryably so a polling adapter holds its
+  // cursor instead of confirming past a message a crash could still lose.
+  await assert.rejects(
+    dm(sRestart, 'u1', 'unflushed prompt on S1', { messageId: 'unflushed-s1-1' }),
+    error => error?.durable === false,
+    'an admitted-but-unflushed message must reject retryably, never resolve as success',
+  )
   assert.deepEqual(flushedSessions, ['a'], 'confirmSessionFlushed must flush exact receiving session S1 ("a"), NEVER moved foreground S2')
   assert.equal(oneR.seenInbound?.includes(`${one.id}:dm-u1:unflushed-s1-1`), false, 'unflushed S1 must NOT persist seenInbound even though S2 flushes true')
   sRestart.ctx.sessionController.prompt = origPromptR
@@ -4679,7 +4701,6 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   assert.equal(sRestart.rt.state.questions['a-moved-fg']?.id, 'q-implicit-rebound-corrupt', 'implicit direct-chat rebind via conn.botId must fail closed when former default Bot is corrupt')
   delete sRestart.rt.state.questions['a-moved-fg']
   sRestart.ctx.get = origGetR
-  s.rt.confirmSessionFlushed = origConfirm
 })
 
 
