@@ -77,19 +77,23 @@ test('rt-contract AST scanner handles assignments, Object.assign, spreads, defin
   const sample = scanSourceRtUsage('src/host/sample.js', `
     export function install(rt, cond) {
       const { alpha, beta } = rt
+      let gamma
+      ;({ gamma } = rt)
       rt.direct = 1
       rt['staticWrite'] = 2
       rt.compound += 2
       rt.optionalRead?.()
       rt['staticRead']()
       rt[cond ? 'branchA' : 'branchB']()
+      Reflect.getOwnPropertyDescriptor(rt, 'descRead')
+      Reflect.deleteProperty(rt, 'delRead')
       Object.assign(rt, {
         assigned: true,
         ...(typeof rt.condProvided === 'function' ? {} : { condProvided: () => {} }),
       })
       Object.defineProperty(rt, 'definedProp', { get() { return 1 } })
       Object.defineProperties(rt, { definedPropsA: { value: 1 } })
-      return alpha + beta
+      return alpha + beta + gamma
     }
   `)
   assert.deepEqual(sample.dynamicAccesses, [])
@@ -99,7 +103,7 @@ test('rt-contract AST scanner handles assignments, Object.assign, spreads, defin
   )
   assert.deepEqual(
     [...sample.consumed].sort(),
-    ['alpha', 'beta', 'branchA', 'branchB', 'compound', 'condProvided', 'optionalRead', 'staticRead'],
+    ['alpha', 'beta', 'branchA', 'branchB', 'compound', 'condProvided', 'delRead', 'descRead', 'gamma', 'optionalRead', 'staticRead'],
   )
 })
 
@@ -107,21 +111,35 @@ test('rt-contract AST scanner fails closed on non-static dynamic rt accesses', (
   const sample = scanSourceRtUsage('src/host/dynamic.js', `
     export function install(rt, key, extra) {
       const { ...rest } = rt
+      let a, b
+      ;({ [key]: a } = rt)
+      ;({ ...b } = rt)
+      const spreadCopy = { ...rt }
+      const assignCopy = Object.assign({}, rt)
       rt[key]()
       rt[key] = 1
       Object.assign(rt, extra)
       Object.defineProperty(rt, key, { value: 1 })
       Object.defineProperties(rt, extra)
-      return rest
+      Reflect.deleteProperty(rt, key)
+      Reflect.getOwnPropertyDescriptor(rt, key)
+      Reflect.ownKeys(rt)
+      return [rest, a, b, spreadCopy, assignCopy]
     }
   `)
-  assert.equal(sample.dynamicAccesses.length, 6)
+  assert.equal(sample.dynamicAccesses.length, 13)
   assert.ok(sample.dynamicAccesses.some(m => m.includes('rest destructuring')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('dynamic destructuring key')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('whole-object spread copy')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('whole-object Object.assign copy')))
   assert.ok(sample.dynamicAccesses.some(m => m.includes('dynamic computed read')))
   assert.ok(sample.dynamicAccesses.some(m => m.includes('dynamic computed write')))
   assert.ok(sample.dynamicAccesses.some(m => m.includes('Object.assign(rt, ...)')))
   assert.ok(sample.dynamicAccesses.some(m => m.includes('Object.defineProperty(rt, ...)')))
   assert.ok(sample.dynamicAccesses.some(m => m.includes('Object.defineProperties(rt, ...)')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('Reflect.deleteProperty(rt, ...)')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('Reflect.getOwnPropertyDescriptor(rt, ...)')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('unsupported Reflect.ownKeys(rt, ...)')))
 })
 
 test('rt-contract evaluator rejects Object.prototype member names instead of leaking inherited properties', () => {

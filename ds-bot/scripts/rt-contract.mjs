@@ -145,10 +145,27 @@ function hasOwn(obj, key) {
   return obj !== null && obj !== undefined && Object.hasOwn(obj, key)
 }
 
+function scanRtObjectPattern(pattern, consumed, dynamicAccesses, relPath) {
+  for (const prop of pattern.properties) {
+    if (prop.type === 'RestElement') {
+      dynamicAccesses.push(`${locString(relPath, prop)}: rest destructuring on rt`)
+      continue
+    }
+    const names = propKeyNames(prop)
+    if (names !== null) {
+      for (const name of names) consumed.add(name)
+    } else {
+      dynamicAccesses.push(`${locString(relPath, prop)}: dynamic destructuring key on rt`)
+    }
+  }
+}
+
 /**
  * Extract all `rt.*` provided and consumed member names from one source string.
  * Fails closed on dynamic `rt[expr]` accesses, non-static `Object.assign(rt, expr)`,
- * `Object.defineProperty(rt, expr, ...)`, `Object.defineProperties(rt, expr)`, and `const { ...rest } = rt`.
+ * `Object.defineProperty(rt, expr, ...)`, `Object.defineProperties(rt, expr)`,
+ * `Reflect.*(rt, ...)`, destructuring rest/dynamic keys (declaration or assignment),
+ * and whole-object copies (`{ ...rt }`, `Object.assign(target, rt)`).
  * @param {string} relPath - POSIX path relative to `ds-bot/` (e.g. `src/host/store.js`).
  * @param {string} source
  * @param {string} [pluginDir]
@@ -166,21 +183,14 @@ export function scanSourceRtUsage(relPath, source, pluginDir = PLUGIN_ROOT) {
         collectObjectKeys(node.init, provided, dynamicAccesses, relPath, 'const rt = {...}')
       }
       if (node.id?.type === 'ObjectPattern' && node.init?.type === 'Identifier' && node.init.name === 'rt') {
-        for (const prop of node.id.properties) {
-          if (prop.type === 'RestElement') {
-            dynamicAccesses.push(`${locString(relPath, prop)}: rest destructuring on rt`)
-            continue
-          }
-          const names = propKeyNames(prop)
-          if (names !== null) {
-            for (const name of names) consumed.add(name)
-          } else {
-            dynamicAccesses.push(`${locString(relPath, prop)}: dynamic destructuring key on rt`)
-          }
-        }
+        scanRtObjectPattern(node.id, consumed, dynamicAccesses, relPath)
       }
     },
     AssignmentExpression(node) {
+      if (node.left?.type === 'ObjectPattern' && node.right?.type === 'Identifier' && node.right.name === 'rt') {
+        scanRtObjectPattern(node.left, consumed, dynamicAccesses, relPath)
+        return
+      }
       if (node.left?.type !== 'MemberExpression' || node.left.object?.type !== 'Identifier' || node.left.object.name !== 'rt') return
       if (!node.left.computed) {
         if (node.left.property?.type === 'Identifier') provided.add(node.left.property.name)
@@ -193,16 +203,33 @@ export function scanSourceRtUsage(relPath, source, pluginDir = PLUGIN_ROOT) {
         dynamicAccesses.push(`${locString(relPath, node.left)}: dynamic computed write on rt`)
       }
     },
+    ObjectExpression(node) {
+      for (const prop of node.properties) {
+        if (prop.type === 'SpreadElement' && prop.argument?.type === 'Identifier' && prop.argument.name === 'rt') {
+          dynamicAccesses.push(`${locString(relPath, prop)}: whole-object spread copy of rt`)
+        }
+      }
+    },
     CallExpression(node) {
       if (node.callee?.type !== 'MemberExpression' || node.callee.computed) return
       const objName = node.callee.object?.type === 'Identifier' ? node.callee.object.name : null
       const method = node.callee.property?.type === 'Identifier' ? node.callee.property.name : null
       const target = node.arguments[0]
+
+      if (objName === 'Object' && method === 'assign') {
+        for (const arg of node.arguments.slice(1)) {
+          if (arg?.type === 'Identifier' && arg.name === 'rt') {
+            dynamicAccesses.push(`${locString(relPath, arg)}: whole-object Object.assign copy from rt`)
+          }
+        }
+      }
+
       if (target?.type !== 'Identifier' || target.name !== 'rt') return
 
       if (objName === 'Object') {
         if (method === 'assign') {
           for (const arg of node.arguments.slice(1)) {
+            if (arg?.type === 'Identifier' && arg.name === 'rt') continue
             collectObjectKeys(arg, provided, dynamicAccesses, relPath, 'Object.assign(rt, ...)')
           }
         } else if (method === 'defineProperty') {
@@ -214,9 +241,16 @@ export function scanSourceRtUsage(relPath, source, pluginDir = PLUGIN_ROOT) {
           }
         } else if (method === 'defineProperties') {
           collectObjectKeys(node.arguments[1], provided, dynamicAccesses, relPath, 'Object.defineProperties(rt, ...)')
+        } else if (method === 'getOwnPropertyDescriptor') {
+          const keys = extractStaticStringKeys(node.arguments[1])
+          if (keys !== null) {
+            for (const key of keys) consumed.add(key)
+          } else {
+            dynamicAccesses.push(`${locString(relPath, node)}: dynamic key in Object.getOwnPropertyDescriptor(rt, ...)`)
+          }
         }
       } else if (objName === 'Reflect') {
-        if (method === 'get' || method === 'has') {
+        if (method === 'get' || method === 'has' || method === 'getOwnPropertyDescriptor' || method === 'deleteProperty') {
           const keys = extractStaticStringKeys(node.arguments[1])
           if (keys !== null) {
             for (const key of keys) consumed.add(key)
@@ -230,6 +264,8 @@ export function scanSourceRtUsage(relPath, source, pluginDir = PLUGIN_ROOT) {
           } else {
             dynamicAccesses.push(`${locString(relPath, node)}: dynamic key in Reflect.${method}(rt, ...)`)
           }
+        } else {
+          dynamicAccesses.push(`${locString(relPath, node)}: unsupported Reflect.${method ?? '?'}(rt, ...) access`)
         }
       }
     },
