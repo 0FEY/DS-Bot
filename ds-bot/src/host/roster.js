@@ -539,6 +539,12 @@ export function install(rt) {
   // from state.bots; while it is on its way out, no group or Bot change treats it as
   // alive, and a second deleteBot does not start.
   const deleting = new Set()
+  // Rooms on their way out of state.rooms. While a room is here, store.js's
+  // restoreCurrent() must not un-archive its Sessions: deleteRoom archives them BEFORE
+  // the room record leaves the state, and a concurrent save() — which re-indexes the
+  // still-present room — would otherwise resurrect them mid-deletion. The post-delete
+  // re-archive pass below finishes the job once restoreCurrent() can no longer fire.
+  const deletingRooms = new Set()
   const botDeleteHooks = []
   const liveBot = id => (deleting.has(id) ? undefined : rt.botOf(id))
   const isHeld = (kind, name) => held[kind].has(normalize(name))
@@ -1480,8 +1486,27 @@ export function install(rt) {
   async function deleteRoom(id) {
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
-    // Before the group's Sessions leave the state, which the archive reads.
-    const archived = rt.archiveGroupMemory(room)
+    if (deletingRooms.has(room.id)) throw new Error('Unknown group chat')
+    deletingRooms.add(room.id)
+    try {
+      return await deleteRoomInner(room)
+    } finally {
+      deletingRooms.delete(room.id)
+    }
+  }
+
+  async function deleteRoomInner(room) {
+    // The group's memory is archived ONLY after the room record is durably deleted
+    // (see below): moving it first would orphan a live group whose archive of a part
+    // or segment fails — the room would stay in the state for retry while its memory
+    // already sits in the archive. What the archive needs of the room is captured
+    // here, before dropGroupSession empties the records.
+    const roomForMemory = {
+      ...room,
+      parts: [...(room.parts ?? [])],
+      sessions: { ...room.sessions },
+      segments: Object.fromEntries(Object.entries(room.segments ?? {}).map(([botId, segments]) => [botId, [...(segments ?? [])]])),
+    }
     // Settle pending roomReports with their rich deletion notice BEFORE sweeping remaining
     // coordination works so `forgetRoomReports` still finds every open report.
     await rt.forgetRoomReports?.(room).catch(error => rt.warn('ds-bot: settling reports of deleted group %s failed: %s', room.name, error))
@@ -1489,32 +1514,51 @@ export function install(rt) {
     await stopCoordWorks({ roomId: room.id, reason: `Group "${room.name}" was deleted before it finished.`, by: 'roster:deleteRoom' })
     await rt.stopRoomTasks?.(room.id, 'group deleted')
       .catch(error => rt.warn('ds-bot: stopping tasks of deleted group %s failed: %s', room.name, error))
-    // The members' earlier group segments, captured before dropGroupSession empties the
-    // record: they are archived below like the group's own parts, since a segment move
-    // can leave armed tasks on the old Session, which otherwise stays armed and invisible.
-    const memberSegments = Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId).filter(Boolean)
-    const partIds = (room.parts ?? []).map(segment => segment?.sessionId).filter(Boolean)
-    const memberSessions = Object.values(room.sessions ?? {}).filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
-    const roomSessions = new Set([rt.sessionOfRoom(room), ...partIds].filter(Boolean))
-    // Archive every Session of the group — its current one, every earlier part, the
-    // members' current group Sessions and their earlier segments — BEFORE anything is
-    // deleted from the state. Archiving with stopActivity drops the armed scheduled
-    // tasks a part move can leave on an old Session; doing it only after the room record
-    // is gone (or worse, swallowing its failure) orphans those tasks forever: they keep
-    // firing into a group nothing can delete anymore, because a retried deleteRoom would
-    // report the group unknown. A Session already gone from DSH resolves as archived
-    // (the delete stays idempotent); every other failure rejects the deletion here,
-    // while the room record is still whole, so the caller can retry safely.
+    // Every Session the room record currently names: its current one and earlier parts,
+    // the members' current group Sessions and their earlier segments.
+    const collectRoomSessionIds = () => new Set([
+      rt.sessionOfRoom(room),
+      ...(room.parts ?? []).map(segment => segment?.sessionId),
+      ...Object.values(room.sessions ?? {}),
+      ...Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId),
+    ].filter(sessionId => typeof sessionId === 'string' && sessionId !== ''))
+    // Archive every Session of the group BEFORE anything is deleted from the state,
+    // looping to a fixed point: a concurrent part switch or segment move publishes new
+    // Sessions onto the room record while an archive awaits, and a snapshot taken once
+    // would commit the deletion without ever archiving them. Archiving with
+    // stopActivity drops the armed scheduled tasks a part move can leave on an old
+    // Session; doing it only after the room record is gone (or worse, swallowing its
+    // failure) orphans those tasks forever: they keep firing into a group nothing can
+    // delete anymore, because a retried deleteRoom would report the group unknown. A
+    // Session already gone from DSH resolves as archived (the delete stays idempotent);
+    // every other failure rejects the deletion here, while the room record is still
+    // whole — and its memory still live — so the caller can retry safely. The loop
+    // converges: every pass either archives at least one new Session or ends it, and
+    // parts.js refuses to publish a fresh part once the room record is gone, which is
+    // the synchronous cut the loop exits into.
+    const archiveIds = new Set()
     let archiveFailure
-    for (const sid of new Set([...roomSessions, ...memberSessions, ...memberSegments])) {
-      try {
-        await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
-      } catch (error) {
-        if (error?.name === 'WorkspaceUnknownSessionError') continue
-        archiveFailure ??= error
+    for (;;) {
+      const pending = [...collectRoomSessionIds()].filter(sessionId => !archiveIds.has(sessionId))
+      if (pending.length === 0) break
+      for (const sid of pending) {
+        archiveIds.add(sid)
+        try {
+          await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
+        } catch (error) {
+          if (error?.name === 'WorkspaceUnknownSessionError') continue
+          archiveFailure ??= error
+        }
       }
     }
     if (archiveFailure !== undefined) throw archiveFailure
+    // Final synchronous collection: nothing can publish onto the room between here and
+    // the `delete state.rooms` below, since neither yields — this is the exact set the
+    // deletion covers.
+    const allSessionIds = collectRoomSessionIds()
+    const memberSegments = Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId).filter(Boolean)
+    const partIds = (room.parts ?? []).map(segment => segment?.sessionId).filter(Boolean)
+    const roomSessions = new Set([rt.sessionOfRoom(room), ...partIds].filter(Boolean))
     const noteCleanups = []
     for (const botId of new Set([...Object.keys(room.sessions ?? {}), ...Object.keys(room.segments ?? {})])) {
       rt.forgetSessionChanges?.(room.sessions?.[botId])
@@ -1542,11 +1586,29 @@ export function install(rt) {
       delete state.rooms[room.id]
       rt.roomInbox.delete(room.id)
       rt.dropGroupLines(room.id)
-      await archived
       await Promise.allSettled(noteCleanups)
       const failed = await saveForDelete()
       if (failed === undefined) {
         await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
+      }
+      // The deletion is durable from here (or doomed on every host when `failed` is a
+      // soft save failure whose state no longer holds the room either). Only NOW does
+      // the group's memory move to the archive: any earlier failure above left both
+      // the room record and the live memory untouched for a clean retry.
+      await rt.archiveGroupMemory(roomForMemory)
+      // While the pre-delete archives above awaited, a concurrent save() may have run
+      // restoreCurrent() and un-archived one of these Sessions — the room record was
+      // still in the state, so it looked current. With the record gone, restoreCurrent()
+      // can never resurrect them again (and store.js skips rooms still on their way
+      // out), so this idempotent pass finishes what the race undid. A failure here can
+      // only warn: the room is already deleted, and the next host sweep archives a
+      // still-live leftover.
+      for (const sid of allSessionIds) {
+        await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true }).catch((error) => {
+          if (error?.name !== 'WorkspaceUnknownSessionError') {
+            rt.warn('ds-bot: group chat %s Session %s not re-archived: %s', room.name, sid, error)
+          }
+        })
       }
       // The Sessions were already archived with stopActivity before the room record
       // was deleted, so their armed scheduled tasks are gone and a failed save could
@@ -1802,7 +1864,7 @@ export function install(rt) {
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
     agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
     saveSection, reorderSections, deleteSection,
-    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
+    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom, deletingRooms,
     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, clearSentKickoff, userWrote, userAnswered,
   })

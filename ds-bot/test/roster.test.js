@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -740,6 +740,134 @@ test('a group deletion treats a Session already gone from DSH as archived and st
   assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
   assert.equal(rt.roomOf('r1'), undefined)
   assert.equal(rt.state.rooms.r1, undefined)
+})
+
+test('a concurrent save during group deletion does not un-archive the room\'s current Session, and the deletion re-archives it after the record is gone', async (t) => {
+  // Regression for the restoreCurrent race: deleteRoom archives the room's Sessions
+  // BEFORE the room record leaves the state. A save() that lands in the middle
+  // re-indexes the still-present room, and its restoreCurrent() used to take the just
+  // archived current Session back OUT of the archive — the deletion then finished
+  // with a live, un-archived Session behind. While the room is being deleted,
+  // restoreCurrent() must skip its Sessions, and the post-delete pass archives them
+  // again once the record can never resurrect them.
+  const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  archived.length = 0
+  const archivedSessionIds = []
+  const unarchived = []
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  ctx.workspaceRegistry.archivedSessionIds = archivedSessionIds
+  ctx.workspaceRegistry.unarchiveSession = async (sessionId) => { unarchived.push(sessionId) }
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    await realArchive(sessionId, options)
+    if (!archivedSessionIds.includes(sessionId)) archivedSessionIds.push(sessionId)
+    if (sessionId === 'r3') {
+      // A save unrelated to the deletion lands exactly while the room's current
+      // Session is being archived: restoreCurrent() must not resurrect it.
+      void rt.save().catch(() => {})
+    }
+  }
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  await settle()
+  // restoreCurrent() never took the deleting room's current Session back out — and
+  // the post-delete re-archive pass covered whatever a race could have undone.
+  assert.equal(unarchived.includes('r3'), false, `unarchived: ${JSON.stringify(unarchived)}`)
+  assert.ok(archived.filter(([sessionId]) => sessionId === 'r3').length >= 1)
+})
+
+test('a group deletion archives the part a concurrent switch publishes mid-deletion before the room record leaves', async (t) => {
+  // Regression for the part-switch race: deleteRoom collects the room's Sessions
+  // once, then awaits every archive. A part switch that publishes onto the room
+  // record while an archive awaits adds `r4` as a new part and moves the room onto
+  // `r5` — Sessions the single snapshot never covers, so the deletion used to commit
+  // with them never archived. The archive loop must run to a fixed point: collect
+  // again after every pass until nothing new appears, THEN delete the room record.
+  const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  archived.length = 0
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  let switched = false
+  let r5ArchivedBeforeRoomGone = false
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    if (sessionId === 'r5' && rt.state.rooms.r1 !== undefined) r5ArchivedBeforeRoomGone = true
+    if (sessionId === 'r3' && !switched) {
+      switched = true
+      // What parts.js's publishMove() does when a room part switch commits: the old
+      // current Session becomes a past part and the fresh Session takes over.
+      const room = rt.state.rooms.r1
+      room.parts = [...(room.parts ?? []), { sessionId: 'r3', endedAt: Date.now() }]
+      room.sessionId = 'r5'
+    }
+    return realArchive(sessionId, options)
+  }
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  const archivedIds = new Set(archived.map(([sessionId]) => sessionId))
+  // Every Session — the original set AND the ones the concurrent switch published —
+  // was archived.
+  for (const sessionId of ['r1', 'r2', 'r3', 'r5', 'gm1', 'gw2', 'gw1']) {
+    assert.ok(archivedIds.has(sessionId), `${sessionId} missing from ${JSON.stringify(archived)}`)
+  }
+  // The discriminating bit: the switch-published Sessions were archived BEFORE the
+  // room record left the state, so an archive failure of either one would still have
+  // rejected the deletion — archiving them only after deletion (what the single
+  // snapshot pass plus the post-delete sweep would do) commits the deletion first
+  // and can never refuse it.
+  assert.equal(r5ArchivedBeforeRoomGone, true)
+})
+
+test('a group deletion that fails while archiving leaves the live group memory untouched, and the retry archives it only after the room is durably gone', async (t) => {
+  // Regression for the early memory archive: the deletion used to move the group's
+  // memory into the archive BEFORE archiving its Sessions. An archive I/O failure
+  // then rejected the deletion with the room record still in the state — while its
+  // live memory already sat in the archive, gone for the room's retry. The memory
+  // must move only after the room record is durably deleted.
+  const { call, stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  const memoryDir = join(home, 'memory', 'groups', 'r1')
+  mkdirSync(memoryDir, { recursive: true })
+  writeFileSync(join(memoryDir, 'MEMORY.md'), '# Ops memory\n')
+  // Ordering probe, independent of the memory write queue's timing: when exactly is
+  // the memory archive STARTED relative to the room record leaving the state?
+  const realGroupMemory = rt.archiveGroupMemory
+  const memoryArchiveStartedWithRoomAlive = []
+  rt.archiveGroupMemory = (roomArg) => {
+    memoryArchiveStartedWithRoomAlive.push(rt.state.rooms.r1 !== undefined)
+    return realGroupMemory(roomArg)
+  }
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  const arm = (broken) => {
+    ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+      if (broken && sessionId === 'gw1') throw new Error('EIO: archive write failed')
+      return realArchive(sessionId, options)
+    }
+  }
+  arm(true)
+  await assert.rejects(rt.deleteRoom('r1'), /EIO: archive write failed/)
+  assert.notEqual(rt.roomOf('r1'), undefined)
+  // The room is still whole AND its memory never even began to move: a retry sees
+  // both intact. Before the fix the archive STARTED while the room record was alive
+  // (its queued rename then landed behind the failure, stranding the retried room
+  // without live memory).
+  assert.deepEqual(memoryArchiveStartedWithRoomAlive, [], 'the memory archive must not start for a failed deletion')
+  // Give any stray queued memory write the chance to land: nothing may move.
+  await settle()
+  assert.ok(existsSync(join(memoryDir, 'MEMORY.md')), 'the live group memory must survive the failed deletion')
+  const archiveEntries = () => (existsSync(join(home, 'memory', 'archive'))
+    ? readdirSync(join(home, 'memory', 'archive')) : [])
+  assert.equal(archiveEntries().some(entry => entry.startsWith('group-r1')), false)
+  arm(false)
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  // The memory archive started only once, and only after the room record was gone.
+  assert.deepEqual(memoryArchiveStartedWithRoomAlive, [false])
+  // With the deletion durable, the memory archive finally runs.
+  await until(() => archiveEntries().some(entry => entry.startsWith('group-r1')))
+  assert.equal(existsSync(memoryDir), false)
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {

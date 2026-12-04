@@ -1441,8 +1441,26 @@ export function install(rt) {
     }
     const held = [...chatOwners.keys(), ...groupOwners.keys(), ...roomOwners.keys()].filter(id => archived.has(id))
     if (held.length === 0) return
+    // A room deleteRoom() is carrying out archives its Sessions BEFORE the room record
+    // leaves the state, so an overlapping save() indexes the still-present room and
+    // would resurrect every Session it just archived — deletion then finishes with a
+    // live, un-archived Session behind. Sessions of a room on its way out stay down:
+    // deleteRoom re-archives them once the record is gone (and this lookup can no
+    // longer fire), and if the deletion itself fails, the room leaves the deleting set
+    // and the next save takes the Sessions back out for the retry.
+    const deletingRooms = rt.deletingRooms
+    const belongsToDeletingRoom = deletingRooms instanceof Set && deletingRooms.size > 0
+      ? (sessionId) => {
+        const direct = roomOwners.get(sessionId)
+        if (direct !== undefined && deletingRooms.has(direct)) return true
+        const owner = groupOwners.get(sessionId)
+        return owner?.roomId !== undefined && deletingRooms.has(owner.roomId)
+      }
+      : () => false
+    const restorable = held.filter(sessionId => !belongsToDeletingRoom(sessionId))
+    if (restorable.length === 0) return
     restoring = (async () => {
-      for (const sessionId of held) {
+      for (const sessionId of restorable) {
         await registry.unarchiveSession(sessionId)
           .then(() => warn('ds-bot: current Session %s was archived in DSH; taken back out', sessionId))
           .catch(error => warn('ds-bot: current Session %s is archived in DSH and could not be taken out: %s', sessionId, error))

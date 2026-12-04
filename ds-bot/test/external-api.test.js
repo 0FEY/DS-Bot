@@ -2258,6 +2258,159 @@ test('a group run whose orchestrator turn fails before group_relay fails with th
   assert.equal(settled.status, 'completed', JSON.stringify(settled))
 })
 
+test('a late error of a historical member Session never fails the active group run or drops its inbox post', { timeout: 10_000 }, async (t) => {
+  // Regression for false error attribution: the member b2's earlier group segment
+  // g_b2_old is archived and lives in `rt.pastOwners` as `{ botId, roomId }`. When its
+  // belated `turn/end(error)` arrives during an active API Run, the session-level
+  // fallback in the run coordinator resolves it to this room — but it is MEMBER work,
+  // never the orchestrator: the Run must stay `running`, its own room-inbox post must
+  // NOT be withdrawn, and the Run settles normally when the orchestrator turn ends.
+  const h = createHarness({
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', name: 'Analyst', role: 'Research', instructions: '', createdAt: 2 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1', name: 'Core Team', named: true, members: ['b1', 'b2'], admin: 'b1', mode: 'everyone',
+        sessions: { b1: 'g_b1', b2: 'g_b2' }, segments: { b2: [{ sessionId: 'g_b2_old', endedAt: 5 }] },
+        log: [], seq: 0, createdAt: 3,
+      },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    revision: 1,
+  }, {
+    onPrompt() {
+      // The orchestrator turn stays live: the test drives its end by hand after the
+      // member segment's late error landed.
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const getRun = runId => fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(res => res.json())
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (await check()) return
+      await delay(15)
+    }
+    throw new Error('the condition did not hold in time')
+  }
+
+  // The regression premise: the historical member segment resolves through pastOwners
+  // as a MEMBER entry of this room — never as the room orchestrator.
+  assert.deepEqual(h.rt.pastOwners.get('g_b2_old'), { botId: 'b2', roomId: 'r1' })
+  assert.equal(h.rt.roomOf('g_b2_old'), undefined)
+
+  const firstRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Live request', wait: 0 }),
+  })
+  assert.equal(firstRes.status, 202)
+  const first = await firstRes.json()
+  assert.equal(first.status, 'running')
+  // The Run's prompt sits in the room inbox, unconsumed — the orchestrator turn has
+  // not relayed yet.
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 1)
+
+  // The historical MEMBER segment's turn ends with a late error while the Run is
+  // active. Before the fix this exact event marked the Run `failed` and purged its
+  // orphaned inbox post, because the fallback treated the member segment as the room.
+  h.emitSessionEvent('g_b2_old', {
+    type: 'turn/end', seq: 700, time: Date.now(),
+    data: { turn: 3, reason: { kind: 'error', error: { code: 'SERVER', message: 'stale member turn exploded' } } },
+  })
+  await delay(80)
+  assert.equal((await getRun(first.runId)).status, 'running', 'the member error must not fail the Run')
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 1, 'the Run\'s inbox post must not be withdrawn')
+  assert.ok((h.rt.roomInbox.get('r1') ?? []).some(post => String(post.text ?? '').includes('Live request')))
+
+  // The orchestrator turn ends cleanly (without relaying): the Run settles normally
+  // and only NOW is its own orphaned post withdrawn with the Run.
+  h.rt.logRoom(h.rt.roomOf('r1'), { who: 'Chief', botId: 'b1', text: 'Chief answered directly' })
+  h.emitSessionEvent('r1', { type: 'turn/end', seq: 710, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  await until(async () => (await getRun(first.runId)).status === 'completed')
+  const settled = await getRun(first.runId)
+  assert.equal(settled.output.text, 'Chief: Chief answered directly')
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+})
+
+test('a group run relayed through run_code\'s programmatic dispatch is not failed by the orchestrator error after it', { timeout: 10_000 }, async (t) => {
+  // Regression for the PTC relay blind spot: when the orchestrator relays inside
+  // `run_code` (programmatic tool calling), the session log carries
+  // `tool/ptc-dispatch-start` / `tool/ptc-dispatch` for `group_relay` — never a direct
+  // `tool/call`. A relay unseen that way left relaySeen false, so an orchestrator
+  // `turn/end(error)` AFTER the relay had already consumed the prompt and started
+  // member work falsely failed the Run pre-relay. The run must treat the PTC dispatch
+  // — and independently, the consumed inbox post and the live round — as proof the
+  // prompt already reached the pipeline, and settle with the round's replies.
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      // The programmatic dispatch of `group_relay` inside run_code: no direct
+      // `tool/call` for it exists. The real tool drains `rt.roomInbox` and opens the
+      // round synchronously, exactly like the direct call does.
+      emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch-start', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_rel_1', name: 'group_relay' } })
+      const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+      const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+      await relay.execute({ roundId: 'round-ptc' }, { agent, callId: 'ptc_rel_1', concludeTurn: () => {} })
+      emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_rel_1', name: 'group_relay', content: '{"from":1,"anchor":"a"}' } })
+      // The orchestrator turn itself dies right after the relay ran (the provider
+      // error hits the run_code step): the prompt is already with the members, so
+      // this error must NOT fail the Run pre-relay.
+      emitSessionEvent(sessionId, {
+        type: 'turn/end', seq: nextSeq(), time: Date.now(),
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', message: 'run_code blew up after relaying' } } },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const getRun = runId => fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(res => res.json())
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (await check()) return
+      await delay(15)
+    }
+    throw new Error('the condition did not hold in time')
+  }
+
+  const firstRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Relayed through run_code', wait: 0 }),
+  })
+  assert.equal(firstRes.status, 202)
+  const first = await firstRes.json()
+  // The PTC relay consumed the prompt: the inbox is empty and the round is open —
+  // but the orchestrator turn ended in error. Before the fix the Run already read
+  // `failed` here; now it must keep tracking the round.
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'the relay drained the prompt')
+  await delay(80)
+  const mid = await getRun(first.runId)
+  assert.notEqual(mid.status, 'failed', JSON.stringify(mid))
+  assert.ok(mid.status === 'running' || mid.status === 'completed', JSON.stringify(mid))
+
+  // Member work finishes the round and the Run settles normally with its replies.
+  await until(async () => {
+    const run = await getRun(first.runId)
+    return run.status === 'completed' || run.status === 'failed' || run.status === 'stopped'
+  })
+  const settled = await getRun(first.runId)
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  assert.ok(settled.output.text.length > 0, 'the round\'s replies are the Run\'s output')
+})
+
 test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {
   // Regression test for the run.error leak: a turn failure whose message
   // carries the corrupt-session recovery guidance (absolute session-log paths

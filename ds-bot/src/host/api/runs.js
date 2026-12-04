@@ -573,6 +573,70 @@ export function createRunCoordinator(rt, auth) {
   // A group can have unrelated work while this Run's prompt is queued. Only the
   // matching user/message starts attribution, even after submission to DSH.
   const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
+
+  // Pre-relay orchestrator error attribution. A group Run fails with a pre-relay
+  // orchestrator error ONLY when the errored turn is the very turn that consumed this
+  // Run's prompt (or its post-switch continuation): any other error leaves the prompt
+  // and the round pipeline untouched, and blaming it would withdraw a prompt that is
+  // still on its way to the members.
+  //
+  // Orchestrator vs member: `rt.roomOf` resolves only the room's CURRENT part, so the
+  // session-level fallback in `handleSessionEvent` also reaches historical MEMBER
+  // segments — `rt.pastOwners` entries carry `{ botId }` for member Sessions — whose
+  // late `turn/end(error)` must NEVER fail the Run: they are member work, handled by
+  // the separate member block, and the round pipeline absorbs member failures itself.
+  const isGroupOrchestratorSid = (tracker, room, sid) => {
+    if (room === undefined || sid === undefined) return false
+    // Current or historical MEMBER Sessions never orchestrate a round.
+    if (rt.groupOwners.has(sid)) return false
+    if (rt.pastOwners?.get(sid)?.botId !== undefined) return false
+    if (sid === tracker.run.sessionId) return true
+    if (rt.sessionOfRoom?.(room) === sid) return true
+    // A rotated-out room part carries `{ roomId }` without a `botId` in pastOwners.
+    const past = rt.pastOwners?.get(sid)
+    return past !== undefined && past.botId === undefined && past.roomId === room.id
+  }
+
+  // Only the prompt-consuming turn and its continuations own the prompt. Dispatch
+  // requires an idle orchestrator Session, so the turn live at admission IS the
+  // consuming turn: on the admission Session its number never decreases, and a turn
+  // below it started before the prompt existed. On any other (rotated) orchestrator
+  // part, a turn that was already running when the prompt was admitted predates it —
+  // its late error must not fail the Run — while a turn that STARTED after admission
+  // is the continuation the part switch resumed the prompt into.
+  const orchestratorTurnOwnsPrompt = (tracker, sid, turnInfo, eventTurn) => {
+    if (sid === tracker.run.sessionId) {
+      if (!Number.isInteger(tracker.promptTurnNumber)) return true
+      return !Number.isInteger(eventTurn) || eventTurn >= tracker.promptTurnNumber
+    }
+    if (!Number.isInteger(eventTurn)) return false
+    return turnInfo !== undefined && turnInfo.number === eventTurn
+      && Number.isFinite(turnInfo.startedAt)
+      && Number.isFinite(tracker.admittedAtMs)
+      && turnInfo.startedAt >= tracker.admittedAtMs
+  }
+
+  // An error before the relay fails the Run only while the prompt can still be an
+  // orphan. `relaySeen` covers the direct `tool/call` and the programmatic
+  // `run_code` dispatch (`tool/ptc-dispatch-start`); when even those events are
+  // missed, the relay's own side effects are the evidence: it drains `rt.roomInbox`
+  // synchronously and opens the round, so a consumed inbox post or any round/member
+  // activity proves the prompt already reached the pipeline.
+  function hasRelayEvidence(tracker, room) {
+    if (tracker.relaySeen === true) return true
+    // The relay drains `rt.roomInbox` synchronously when it runs, and a consumed post
+    // never returns: the Run's own captured entry missing from the inbox is durable
+    // proof, even after the round has fully closed. (`tracker.roomHeardActivity` is
+    // NOT evidence: the errored orchestrator turn/end itself sets it in this very
+    // branch, which would make every pre-relay error look post-relay.)
+    if (Array.isArray(tracker.inboxKeys) && tracker.inboxKeys.length > 0) {
+      const posts = rt.roomInbox.get(tracker.run.target.id) ?? []
+      if (tracker.inboxKeys.every(entry => entry.post !== undefined && !posts.includes(entry.post))) return true
+    }
+    if (rt.roomActive?.(tracker.run.target.id) === true) return true
+    if (room !== undefined && (rt.workingInRoom?.(room)?.length ?? 0) > 0) return true
+    return false
+  }
   const groupSecretForAction = ({ run }) => {
     const action = run.pendingAction
     if (run.target.kind !== 'group' || action?.kind !== 'secret') return undefined
@@ -1214,7 +1278,7 @@ export function createRunCoordinator(rt, auth) {
   function handleSessionEvent(session, event) {
     const sid = session?.id
     if (!sid || !event) return
-    if (event.type === 'turn/start') sessionTurns.set(session, { number: event.data.turn })
+    if (event.type === 'turn/start') sessionTurns.set(session, { number: event.data.turn, startedAt: event.time ?? Date.now() })
     const turn = sessionTurns.get(session)
     if (event.type === 'turn/end' && event.data?.turn === turn?.number) sessionTurns.delete(session)
 
@@ -1255,6 +1319,14 @@ export function createRunCoordinator(rt, auth) {
                 .find(post => post.eventSession === sid && post.eventSeq === event.seq)
               tracker.inboxKeys = [...(tracker.inboxKeys ?? []), { key: inboxKey, post: queuedPost }]
             }
+            // The turn live at admission is the one consuming this prompt: dispatch
+            // only happens on an idle orchestrator Session, and the prompt's own
+            // turn/start precedes its user/message in the session log. Recording its
+            // number and start time lets a pre-relay `turn/end(error)` be attributed
+            // to exactly this turn (or its post-switch continuation) — never to a
+            // stale pre-admission turn still draining on a rotated-out part.
+            tracker.admittedAtMs = Number.isFinite(event.time) ? event.time : Date.now()
+            if (tracker.promptTurnNumber === undefined && turn !== undefined) tracker.promptTurnNumber = turn.number
             tracker.priorGroupSecretIds ??= new Set(Array.from(pendingGroupSecrets(tracker.run.target.id), ({ request }) => request.id))
             tracker.run.status = 'running'
             tracker.run.startedAtMs ??= Date.now()
@@ -1322,22 +1394,41 @@ export function createRunCoordinator(rt, auth) {
       if (event.type === 'turn/end' || event.type === 'tool/result') tryPendingGroupLaunches(eventRoom.id)
       const groupTrackers = activeGroupTrackers(eventRoom.id)
       for (const tracker of groupTrackers) {
-        if (event.type === 'tool/call') {
+        // Orchestrator-only facts: a `group_relay` tool call belongs to the room
+        // orchestrator Session, which also owns the pre-relay error attribution.
+        // The session-level fallback above can hand this block events of historical
+        // MEMBER segments (a `pastOwners` entry with a `botId`): their turns are
+        // round member work, so they still drive activity and the settle check but
+        // must never fail the Run.
+        const orchestratorEvent = isGroupOrchestratorSid(tracker, eventRoom, sid)
+        if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
           tracker.roomHeardActivity = true
           // Once `group_relay` starts on the orchestrator session it drains the room
           // inbox synchronously, so a tracker admitted by then owns no orphan anymore:
           // the round pipeline takes over and an orchestrator error past this point
-          // must not fail the Run.
-          if (event.data?.name === 'group_relay') tracker.relaySeen = true
+          // must not fail the Run. Called inside `run_code` the relay reaches the log
+          // as a programmatic `tool/ptc-dispatch-start` — there is no `tool/call` for
+          // it — so both event shapes count.
+          if (orchestratorEvent && event.data?.name === 'group_relay') tracker.relaySeen = true
           syncRoomLines(tracker)
-        } else if (event.type === 'tool/result' || event.type === 'turn/end') {
+        } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch' || event.type === 'turn/end') {
           tracker.roomHeardActivity = true
+          // A completed programmatic dispatch the start event missed still proves the
+          // relay ran (the inbox drain inside it is synchronous).
+          if (orchestratorEvent && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay') tracker.relaySeen = true
           syncRoomLines(tracker)
           // An orchestrator turn that FAILS before its `group_relay` never delivers the
           // Run's prompt: it stays an orphan in `rt.roomInbox` and no retry re-reads it.
           // Reporting `completed` with empty output would lie, so the Run fails with the
-          // turn's error instead, and `finishRun` withdraws the orphaned post.
-          if (event.type === 'turn/end' && event.data?.reason?.kind === 'error' && tracker.relaySeen !== true) {
+          // turn's error instead, and `finishRun` withdraws the orphaned post. Only the
+          // prompt-consuming turn (or its continuation) owns that blame: a stale
+          // pre-admission turn ending late on a rotated-out part, or any member Session
+          // error, leaves the prompt's own pipeline untouched. And once relay evidence
+          // exists — a seen dispatch, the drained inbox, or live round/member work — the
+          // prompt is already consumed and the error belongs to post-relay processing,
+          // which the round pipeline reports on its own.
+          if (event.type === 'turn/end' && event.data?.reason?.kind === 'error' && orchestratorEvent
+            && orchestratorTurnOwnsPrompt(tracker, sid, turn, event.data?.turn) && !hasRelayEvidence(tracker, eventRoom)) {
             const fail = turnFailure(event.data.reason.error)
             finishRun(tracker, 'failed', { error: { code: fail.code ?? 'bot/turn-failed', message: fail.message || 'The group turn failed before relaying the message' } })
             continue
