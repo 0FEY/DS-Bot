@@ -387,6 +387,7 @@ export function createTeam() {
             endLine: Number.isInteger(meta.endLine) && meta.endLine > 0 ? meta.endLine : null,
             lineNonce: 0,
             sessionId: typeof meta.sessionId === 'string' && meta.sessionId !== '' ? meta.sessionId : null,
+            botId: typeof meta.botId === 'string' && meta.botId !== '' ? meta.botId : null,
             root: typeof meta.root === 'string' && meta.root !== '' ? meta.root : null,
             fallback: null,
           }
@@ -437,6 +438,7 @@ export function createTeam() {
         endLine: Number.isInteger(entry.endLine) && entry.endLine > 0 ? entry.endLine : null,
         lineNonce: 0,
         sessionId: typeof entry.sessionId === 'string' && entry.sessionId !== '' ? entry.sessionId : null,
+        botId: typeof entry.botId === 'string' && entry.botId !== '' ? entry.botId : null,
         root: typeof entry.root === 'string' && entry.root !== '' ? entry.root : null,
         fallback: null,
       }
@@ -1050,6 +1052,7 @@ export function createTeam() {
       const target = typeof path === 'string' ? path : (typeof path?.path === 'string' ? path.path : '')
       if (target === '') return
       const fileSessionId = typeof path?.sessionId === 'string' && path.sessionId !== '' ? path.sessionId : null
+      const fileBotId = typeof path?.botId === 'string' && path.botId !== '' ? path.botId : null
       const isDir = path?.isDir === true || (/[\\/]$/.test(target) && target !== '/' && !/^[A-Za-z]:[\\/]$/.test(target))
       if (isDir) {
         actions.revealFolder({ path: target, sessionId: fileSessionId })
@@ -1065,9 +1068,24 @@ export function createTeam() {
       const targetIsAbs = normTarget.startsWith('/') || /^[a-z]:\//.test(normTarget)
       const activeSid = fileSessionId ?? currentPanel?.sessionId ?? ui.getSnapshot().subject ?? null
       const rosterSnap = roster.getSnapshot?.() ?? null
-      const primaryRoot = activeSid
-        ? (rosterSnap?.roomsById?.[activeSid]?.workDir || rosterSnap?.byId?.[activeSid]?.workDir || null)
-        : null
+      const resolvePrimaryRootFor = (sid, botId) => {
+        if (!sid || !rosterSnap) return null
+        const room = rosterSnap.roomsById?.[sid]
+          ?? (rosterSnap.rooms ?? []).find(item => item.id === sid || item.sessionId === sid || (item.parts ?? []).includes(sid))
+          ?? null
+        if (room) {
+          if (room.workDir) return room.workDir
+          if (botId && Array.isArray(room.members) && room.members.includes(botId)) {
+            return rosterSnap.byId?.[botId]?.workDir || null
+          }
+          return null
+        }
+        const bot = rosterSnap.byId?.[sid]
+          ?? (rosterSnap.bots ?? []).find(item => item.id === sid || item.sessionId === sid || (item.parts ?? []).includes(sid))
+          ?? null
+        return bot?.workDir || null
+      }
+      const primaryRoot = resolvePrimaryRootFor(activeSid, fileBotId)
       // Never borrow an arbitrary open preview's root for an unqualified relative chat link:
       // resolve relative links only against an explicit `fileRoot` or the session's primary root.
       const effectiveRoot = fileRoot ?? (targetIsAbs ? null : primaryRoot)
@@ -1076,13 +1094,15 @@ export function createTeam() {
         if (!entry) return false
         const entryNorm = normalizePreviewPosix(entry.path)
         const entryIsAbs = entryNorm.startsWith('/') || /^[a-z]:\//.test(entryNorm)
-        const entryRoot = entry.root ?? (entryIsAbs ? null : primaryRoot)
+        const entryPrimaryRoot = resolvePrimaryRootFor(entry.sessionId ?? activeSid, entry.botId ?? null)
+        const entryRoot = entry.root ?? (entryIsAbs ? null : entryPrimaryRoot)
         // Without a known primary root, do not match an unqualified relative link against an explicit-root tab.
         if (!targetIsAbs && effectiveRoot === null && entryRoot !== null) return false
+        if (!targetIsAbs && effectiveRoot === null && entryRoot === null && (entry.botId ?? null) !== fileBotId) return false
         const entryCanon = canonicalPreviewPath(entry.path, entryRoot)
         return entryCanon !== '' && entryCanon === targetCanon
       })
-      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileSessionId, effectiveRoot)
+      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileBotId ? `${fileSessionId ?? activeSid ?? ''}:${fileBotId}` : fileSessionId, effectiveRoot)
       openWorkspaceTab(tabId, (prev) => {
         const prevEntry = prev.previews?.[tabId] ?? null
         const nextLineNonce = fileLine !== null ? ((prevEntry?.lineNonce ?? 0) + 1) : (prevEntry?.lineNonce ?? 0)
@@ -1095,6 +1115,7 @@ export function createTeam() {
             endLine: fileLine !== null ? fileEndLine : (prevEntry?.endLine ?? null),
             lineNonce: nextLineNonce,
             sessionId: fileSessionId ?? prevEntry?.sessionId ?? null,
+            botId: fileBotId ?? prevEntry?.botId ?? null,
             root: fileRoot ?? (matchedExisting ? (prevEntry?.root ?? null) : null),
             fallback: fileFallback ?? prevEntry?.fallback ?? null,
           },
@@ -1511,6 +1532,7 @@ export function createTeam() {
     surface: () => surface.getSnapshot(),
     status: () => status.getSnapshot(),
     connection: () => connection.getSnapshot(),
+    browserTabs: () => browserTabs.getSnapshot(),
   }
   return { actions, hooks, snapshots, sessionHook, chat, start }
 }

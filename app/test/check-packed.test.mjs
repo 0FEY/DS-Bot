@@ -253,3 +253,35 @@ test('verifyMacMachOUuids reuses collectMacAppExecutables and verifies main + al
   rmSync(join(appPath, 'Contents', 'Frameworks', 'DS Bot Helper (Renderer).app'), { recursive: true, force: true })
   assert.throws(() => verifyMacMachOUuids(mainExe), /missing expected macOS executables.*DS Bot Helper \(Renderer\)/u)
 })
+
+// #3130: a rule that only matches a lazily mounted view cannot be judged on the team first
+// screen. It says so in a comment; the marker keeps that rule out of the browser check while
+// ordinary comments in a rule body stay harmless.
+test('frameRules keeps marked rules out of the page check and leaves ordinary comments alone', async (t) => {
+  const fnSource = source.slice(
+    source.indexOf('const FRAME_SKIP_MARKER'),
+    source.indexOf('\nasync function chat(cdp)'),
+  )
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-check-packed-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, 'src', 'frame.css'), [
+    '/* an ordinary comment above a rule */',
+    '.plain, .also-plain { color: red; }',
+    '.body-comment { /* an ordinary comment inside a body */ color: blue; }',
+    '/* check-packed: skip-frame-check — needs another view */',
+    '.lazy-only { color: green; }',
+    'html:not([data-fullscreen]) .stripped::before { color: pink; }',
+    'body { margin: 0; }',
+  ].join('\n'))
+  const frameRules = runInNewContext(fnSource + '\nframeRules', {
+    readFileSync,
+    join: (...parts) => join(dir, ...parts.slice(1)),
+    root: dir,
+  })
+  const { rules, skipped } = frameRules('frame.css')
+  // The values come from another realm, so compare them as plain data.
+  const plain = value => JSON.parse(JSON.stringify(value))
+  assert.deepEqual(plain(rules), [['.plain', '.also-plain'], ['.body-comment'], ['.stripped']], 'the comment inside a body does not skip the next rule')
+  assert.deepEqual(plain(skipped), [['.lazy-only']], 'the marked rule is reported apart, not checked')
+})

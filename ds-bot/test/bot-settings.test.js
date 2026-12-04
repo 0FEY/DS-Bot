@@ -250,6 +250,81 @@ test('a read-only roster disables the connector switches', () => {
   assert.equal(calls.length, 0)
 })
 
+test('local CLI Bots disable MCP connector switches with a note while keeping Mailbox interactive (#3087)', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => { calls.push([id, patch]); return 'sent' } }
+  const connectors = {
+    connectors: [
+      { id: 'github', name: 'GitHub', state: 'ready', offFor: [] },
+      { id: 'notion', name: 'Notion', state: 'ready', offFor: ['other'] },
+    ],
+    mail: { accounts: [{ id: 'm1', address: 'me@example.com' }], offFor: ['other'] },
+  }
+  const baseRoster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors }
+
+  for (const variant of [
+    { ...bot, model: 'local-codex-cli/default', engine: 'local-codex-cli' },
+    { ...bot, model: 'local-acp-custom/default' },
+    { ...bot, model: 'local-claude-code@work/default' },
+    { ...bot, appliedModel: 'local-codex-cli/default' },
+    { ...bot, engine: 'local-codex-cli' },
+  ]) {
+    calls.length = 0
+    const card = named(walk(BotSettingsForm({ bot: variant, roster: baseRoster, actions, run: value => value })), 'BotConnectors')
+    assert.ok(card, 'BotSettingsForm mounts BotConnectors')
+    const rendered = walk(card.type(card.props))
+    const rows = rendered.filter(node => node.type?.name === 'SwitchRow')
+    assert.deepEqual(
+      rows.map(row => [row.props.label, row.props.on, row.props.disabled]),
+      [['Mailbox', true, false], ['GitHub', false, true], ['Notion', false, true]],
+    )
+    const note = rendered.find(node => node.props?.className === 'bt-set-hint')
+    assert.equal(note?.props?.children?.[0], 'MCP connectors do not reach local agents. Local agents use their own integrations.')
+    // Disabled MCP switches never write offFor.
+    rows[1].props.onChange(true)
+    rows[2].props.onChange(true)
+    assert.equal(calls.length, 0)
+    // Mailbox is bridged via rt.teamTools and stays interactive.
+    rows[0].props.onChange(false)
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['mail', { offFor: ['other', 'b'] }]])
+  }
+
+  // When only Mailbox is connected, no MCP warning note is shown.
+  const mailOnlyCard = named(walk(BotSettingsForm({
+    bot: { ...bot, model: 'local-codex-cli/default', engine: 'local-codex-cli' },
+    roster: { ...baseRoster, connectors: { connectors: [], mail: connectors.mail } },
+    actions,
+    run: value => value,
+  })), 'BotConnectors')
+  const mailOnlyTree = walk(mailOnlyCard.type(mailOnlyCard.props))
+  assert.equal(mailOnlyTree.some(node => node.props?.className === 'bt-set-hint'), false)
+  assert.deepEqual(
+    mailOnlyTree.filter(node => node.type?.name === 'SwitchRow').map(row => [row.props.label, row.props.on, row.props.disabled]),
+    [['Mailbox', true, false]],
+  )
+
+  // Built-in and custom DSH model routes (including names like `local-constructor` that
+  // collide with Object.prototype keys) keep all connectors enabled with no local note.
+  for (const model of ['deepseek/deepseek-chat', 'local-constructor/default', 'local-toString/default']) {
+    calls.length = 0
+    const modelCard = named(walk(BotSettingsForm({
+      bot: { ...bot, model },
+      roster: baseRoster,
+      actions,
+      run: value => value,
+    })), 'BotConnectors')
+    const modelTree = walk(modelCard.type(modelCard.props))
+    assert.equal(modelTree.some(node => node.props?.className === 'bt-set-hint'), false, `${model} must not show local-agent hint`)
+    const modelRows = modelTree.filter(node => node.type?.name === 'SwitchRow')
+    assert.deepEqual(
+      modelRows.map(row => [row.props.label, row.props.on, row.props.disabled]),
+      [['GitHub', true, false], ['Notion', true, false], ['Mailbox', true, false]],
+    )
+    modelRows[0].props.onChange(false)
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['github', { offFor: ['b'] }]])
+  }
+})
+
 // One InlineText with working state, so a test can type into it, press keys and blur it.
 function field(props) {
   const cells = []
