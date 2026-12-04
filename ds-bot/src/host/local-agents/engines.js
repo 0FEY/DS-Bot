@@ -113,6 +113,8 @@ const CLIS = {
     // headroom for Go JSON escaping while exposing deferred tools progressively.
     mcpSchemaBudget: 13_500,
     cwdPerProcess: true,
+    // A shared agy process can route a session's team tool through another bridge.
+    sessionPerProcess: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],

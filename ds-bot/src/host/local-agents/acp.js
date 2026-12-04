@@ -609,7 +609,7 @@ export class AcpEngine {
     const cwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
     // Each new bridge needs a fresh Devin runtime, even when opens overlap.
     const key = this.engine.sessionPerProcess ? Symbol(dshSessionId) : cwd
-    const existing = ephemeral && this.engine.cwdPerProcess ? this.activeWorker() : undefined
+    const existing = ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess ? this.activeWorker() : undefined
     let worker = existing ?? this.workers.get(key)
     if (worker === undefined) {
       worker = this.spawnWorker(this.engine.cwdPerProcess ? cwd : undefined)
@@ -638,7 +638,7 @@ export class AcpEngine {
         ? this.uncommitSession(prevWorker, dshSessionId, { forget: true })
         : undefined
       worker.committed.set(dshSessionId, { session, ephemeral })
-      if (!ephemeral && this.engine.cwdPerProcess) worker.keepWarm = true
+      if (!ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess) worker.keepWarm = true
       session._worker = worker
       this.sessionWorkers.set(dshSessionId, worker)
       this.caps.image = worker.caps.image
@@ -1156,7 +1156,7 @@ export class AcpEngine {
     this.pendingOpens.clear()
     const toClose = new Set(this.probeWorkers)
     this.probeWorkers.clear()
-    for (const worker of [...this.workers.values()]) {
+    for (const worker of this.workers.values()) {
       this.detachWorker(worker)
       toClose.add(worker)
     }
@@ -1594,7 +1594,7 @@ export class AcpEngine {
     const epoch = this.catalogEpoch()
     const fresherModels = modelThoughtOptions => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models }, modelThoughtOptions }, workspace)
     if (this.engine.cwdPerProcess) {
-      const live = this.activeWorker()
+      const live = this.engine.sessionPerProcess ? undefined : this.activeWorker()
       if (live !== undefined) {
         live.inFlight += 1
         try {

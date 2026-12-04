@@ -2696,6 +2696,7 @@ test('antigravity route, badge, avatar, modes, sign-in hint, and env stripping',
   assert.deepEqual(spec.args, ['acp'])
   assert.equal(spec.signIn, 'agy acp --login')
   assert.equal(spec.cwdPerProcess, true)
+  assert.equal(spec.sessionPerProcess, true)
   const listedModes = ['default', 'accept-edits', 'auto', 'plan'].map(id => ({ id }))
   assert.equal(acpMode('read-only', listedModes, spec.modes), 'default')
   assert.equal(acpMode('workspace-write', listedModes, spec.modes), 'accept-edits')
@@ -2846,7 +2847,7 @@ test('acp exposes per-model thought_level efforts, maps Antigravity presets, and
   assert.match(restored.text, /effort: medium/)
 })
 
-test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, and closes probe workers', async (t) => {
+test('Antigravity isolates each ACP session while preserving its cwd and closing probe workers', async (t) => {
   const dirA = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-a-')))
   const dirB = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-b-')))
   const cwds = { sA1: dirA, sA2: dirA, sB: dirB }
@@ -2873,6 +2874,7 @@ test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, a
   const models = await adapter.probeModels('local-antigravity')
   assert.ok(models.length >= 2)
   assert.equal(spawned[0].workers.size, 0)
+  assert.equal(spawned[0].probeWorkers.size, 0)
 
   const outA1 = await collect(adapter.stream(options('sA1', [user('m1', 'show-state')], { provider: 'local-antigravity', model: 'fake-large' })))
   const outB = await collect(adapter.stream(options('sB', [user('m1', 'show-state')], { provider: 'local-antigravity', model: 'fake-large' })))
@@ -2880,7 +2882,86 @@ test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, a
   assert.match(outA1.text, new RegExp(`cwd: ${dirA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(outB.text, new RegExp(`cwd: ${dirB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(outA2.text, new RegExp(`cwd: ${dirA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
-  assert.equal(spawned[0].workers.size, 2)
+  const engine = spawned[0]
+  const a1 = adapter.live.get('sA1')
+  const a2 = adapter.live.get('sA2')
+  const b = adapter.live.get('sB')
+  const workers = [a1, a2, b].map(live => engine.workerOf(live.engineSession))
+  assert.equal(engine.workers.size, 3)
+  assert.equal(new Set(workers.map(worker => worker.child.pid)).size, 3)
+  assert.equal(workers[0].engine.spawnCwd, dirA)
+  assert.equal(workers[1].engine.spawnCwd, dirA)
+  assert.equal(workers[2].engine.spawnCwd, dirB)
+  assert.ok(workers.every(worker => worker.keepWarm === false))
+  assert.notEqual(a1.mcp.url, a2.mcp.url)
+})
+
+test('Antigravity retires per-session and ephemeral workers and reconnects its own bridge', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-isolation-')))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true })
+  })
+  const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
+  const first = [user('m1', 'call-tool')]
+  const [callA, callB] = await Promise.all([send('a', first), send('b', first)])
+  assert.equal(callA.calls[0]?.name, 'message_bot')
+  assert.equal(callB.calls[0]?.name, 'message_bot')
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const engine = a.engine
+  const workerA = engine.workerOf(a.engineSession)
+  const workerB = engine.workerOf(b.engineSession)
+  assert.notEqual(workerA.child.pid, workerB.child.pid)
+  assert.notEqual(a.mcp.url, b.mcp.url)
+  assert.equal(workerA.engine.spawnCwd, cwd)
+  assert.equal(workerB.engine.spawnCwd, cwd)
+  assert.equal(workerA.keepWarm, false)
+  assert.equal(workerB.keepWarm, false)
+  assert.match((await send('a', [...first, toolResult('m2', callA.calls[0].id, 'result A')])).text, /result A/)
+  assert.match((await send('b', [...first, toolResult('m2', callB.calls[0].id, 'result B')])).text, /result B/)
+
+  const side = await engine.open('side', { cwd, ephemeral: true })
+  const sideWorker = engine.workerOf(side)
+  assert.notEqual(sideWorker, workerA)
+  assert.notEqual(sideWorker, workerB)
+  assert.equal(sideWorker.engine.spawnCwd, cwd)
+  const sideChild = sideWorker.child
+  await engine.closeSession(side)
+  assert.equal(engine.workers.size, 2)
+  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(2000) })
+
+  const probes = [workerA, workerB].map(worker => worker.probeOnOwnPeer)
+  for (const worker of [workerA, workerB]) worker.probeOnOwnPeer = () => { throw new Error('probe reused a conversation worker') }
+  try {
+    await engine.listModels({ cwd })
+  } finally {
+    workerA.probeOnOwnPeer = probes[0]
+    workerB.probeOnOwnPeer = probes[1]
+  }
+  assert.equal(engine.workers.size, 2)
+
+  const saved = records.a.cliSessionId
+  const oldUrl = a.mcp.url
+  const childA = workerA.child
+  await adapter.closeLive(a, { idle: true })
+  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(2000) })
+  assert.equal(engine.workers.size, 1)
+  const resumedMessages = [...first, toolResult('m2', callA.calls[0].id, 'result A'), user('m3', 'call-tool')]
+  const again = await send('a', resumedMessages)
+  assert.equal(again.calls[0]?.name, 'message_bot')
+  const nextA = adapter.live.get('a')
+  assert.equal(nextA.engineSession.resumed, true)
+  assert.equal(records.a.cliSessionId, saved)
+  assert.notEqual(nextA.mcp.url, oldUrl)
+  assert.notEqual(engine.workerOf(nextA.engineSession).child.pid, childA.pid)
+  assert.equal(engine.workerOf(b.engineSession), workerB)
+  assert.match((await send('a', [...resumedMessages, toolResult('m4', again.calls[0].id, 'new bridge A')])).text, /new bridge A/)
+  await adapter.closeLive(nextA, { idle: true })
+  await adapter.closeLive(b, { idle: true })
+  assert.equal(engine.workers.size, 0)
 })
 
 test('every built-in CLI in ENGINES has valid metadata, badge, valid ink, avatar, and mode mapping', () => {
