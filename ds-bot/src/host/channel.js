@@ -1915,6 +1915,9 @@ export function install(rt) {
           if (endpoint.startsWith('engine-feedback-')) return ok(await rt.feedbackEndpoint(endpoint.slice('engine-feedback-'.length), body, signal))
           if (endpoint.startsWith('engine-')) return ok(await rt.engineEndpoint(endpoint.slice('engine-'.length), body, signal, meta))
           if (endpoint.startsWith('computer-')) {
+            if (remote && endpoint === 'computer-app-answer' && body?.answer === 'full') {
+              return fail('Full access is available on the computer', 'bot/refused')
+            }
             await rt.load()
             return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
           }
@@ -2145,6 +2148,8 @@ export function install(rt) {
     return candidates
   }
 
+  const activeHandoffWaiters = new Set()
+
   function waitForHandoffSettlement(deliveredSid, requestId, ref, isInFlight, timeoutMs = 5000) {
     return new Promise((resolve) => {
       let settled = false
@@ -2154,6 +2159,7 @@ export function install(rt) {
       const finish = () => {
         if (settled) return
         settled = true
+        activeHandoffWaiters.delete(finish)
         clearTimeout(timer)
         clearInterval(interval)
         offEvent?.()
@@ -2175,10 +2181,13 @@ export function install(rt) {
           if (ev?.type === 'user/message' || ev?.type === 'agent/inbox/spliced' || ev?.type === 'turn/end') check()
         })
       }
+      activeHandoffWaiters.add(finish)
       interval = setInterval(check, 25)
       interval.unref?.()
+      // Keep the bounded timeout timer ref'd while waiting for an active handoff so
+      // in-process callers (and Node 22's test runner) do not exit the event loop early;
+      // dispose clears every waiter immediately so host shutdown never hangs.
       timer = setTimeout(finish, timeoutMs)
-      timer.unref?.()
       check()
     })
   }
@@ -2782,6 +2791,14 @@ export function install(rt) {
       requestBody: 'streaming',
       fetch: handleBinaryUpload,
     })
+    const stopMediaRoute = typeof rt.workspaceMediaRequest === 'function'
+      ? ctx.connection.fetch.register({
+        path: `${ROUTE}/workspace-media`,
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: rt.workspaceMediaRequest,
+      })
+      : null
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -2803,6 +2820,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopMediaRoute?.()
       stopUploadRoute?.()
       return rt.terminalDispose?.()
     }
@@ -2814,6 +2832,7 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
+      for (const finish of [...activeHandoffWaiters]) finish()
       staged.clear()
       stagedFiles.clear()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])

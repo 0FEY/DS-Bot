@@ -1634,8 +1634,11 @@ test('a real caller work that finished does not swallow the hint (#2659)', async
 
   // A later @ for someone it did not call must still reach it, and not into that closed work.
   await lateRound(host, 'gb', 2, '@Chief 我这边收尾了')
-  await settle(() => notesFor('b').length === 1)
-  assert.match(notesFor('b')[0].payload.renderedText, /@Chief/)
+  // A finished caller work can still deliver a note of its own into this inbox, so wait for
+  // the hint itself: a count of one never holds when another note arrives first.
+  const hint = () => notesFor('b').find(note => /@Chief/.test(note.payload?.renderedText ?? ''))
+  await settle(() => hint() !== undefined)
+  assert.match(hint().payload.renderedText, /@Chief/)
   assert.deepEqual(
     (rt.coordDb.listInbox(caller.workId, { unreadOnly: false }) ?? []).filter(message => message.kind === 'note'),
     [],
