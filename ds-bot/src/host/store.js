@@ -1448,25 +1448,32 @@ export function install(rt) {
     // deleteRoom re-archives them once the record is gone (and this lookup can no
     // longer fire), and if the deletion itself fails, the room leaves the deleting set
     // and the next save takes the Sessions back out for the retry.
-    const deletingRooms = rt.deletingRooms
-    const belongsToDeletingRoom = deletingRooms instanceof Set && deletingRooms.size > 0
-      ? (sessionId) => {
+    const isSessionRestorable = (sessionId) => {
+      if (!chatOwners.has(sessionId) && !groupOwners.has(sessionId) && !roomOwners.has(sessionId)) return false
+      const deletingRooms = rt.deletingRooms
+      if (deletingRooms instanceof Set && deletingRooms.size > 0) {
         const direct = roomOwners.get(sessionId)
-        if (direct !== undefined && deletingRooms.has(direct)) return true
+        if (direct !== undefined && deletingRooms.has(direct)) return false
         const owner = groupOwners.get(sessionId)
-        return owner?.roomId !== undefined && deletingRooms.has(owner.roomId)
+        if (owner?.roomId !== undefined && deletingRooms.has(owner.roomId)) return false
       }
-      : () => false
-    const restorable = held.filter(sessionId => !belongsToDeletingRoom(sessionId))
+      return true
+    }
+    const restorable = held.filter(isSessionRestorable)
     if (restorable.length === 0) return
     restoring = (async () => {
       for (const sessionId of restorable) {
+        // Re-check right before each `unarchiveSession` call so a room that entered
+        // `deleteRoom()` (or left `state.rooms`) while earlier items awaited is never
+        // un-archived after deletion starts.
+        if (!isSessionRestorable(sessionId)) continue
         await registry.unarchiveSession(sessionId)
           .then(() => warn('ds-bot: current Session %s was archived in DSH; taken back out', sessionId))
           .catch(error => warn('ds-bot: current Session %s is archived in DSH and could not be taken out: %s', sessionId, error))
       }
     })().finally(() => { restoring = undefined })
   }
+  const waitForRestore = () => restoring ?? Promise.resolve()
   const indexSessions = () => {
     chatOwners.clear()
     taskOwners.clear()
@@ -1658,7 +1665,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, own, onSaved, onAdopted, closeCard,
+    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, waitForRestore, own, onSaved, onAdopted, closeCard,
     readSegmentNote, readSegmentNoteAsync, preloadSegmentNotes, writeSegmentNote, deleteSegmentNotes,
     teamWriteAccess, teamWriteLease, assertTeamWriteLease,
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession, isTeamSession,

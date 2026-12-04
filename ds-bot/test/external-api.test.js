@@ -2411,6 +2411,93 @@ test('a group run relayed through run_code\'s programmatic dispatch is not faile
   assert.ok(settled.output.text.length > 0, 'the round\'s replies are the Run\'s output')
 })
 
+test('R2 P1-1 & P1-2: same-millisecond rotated-part pre-admission turn error never fails new run, and failed PTC group_relay fails run without false completed', { timeout: 10_000 }, async (t) => {
+  // 1. P1-1: An old rotated-out orchestrator part starts a turn in the EXACT same
+  //    millisecond right BEFORE the new run's prompt is admitted on the new part.
+  //    Monotonic event sequencing (`startedSeq > admittedSeq`) must keep the old turn
+  //    out of the new run's error attribution.
+  {
+    const sameMs = Date.now()
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        // Emit late error from pre-admission old part turn (started in same ms BEFORE prompt).
+        emitSessionEvent('r1-old-part', {
+          type: 'turn/end', seq: nextSeq(), time: sameMs,
+          data: { turn: 9, reason: { kind: 'error', error: { code: 'SERVER', message: 'stale old-part error' } } },
+        })
+        // Prompt must still be in roomInbox and survive to be relayed.
+        const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+        const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+        await relay.execute({ roundId: 'round-same-ms' }, { agent, callId: 'c_same_ms', concludeTurn: () => {} })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: sameMs + 1, data: { turn: 1 } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const room = h.rt.roomOf('r1')
+    room.parts = [...(room.parts ?? []), { sessionId: 'r1-old-part', endedAt: sameMs }]
+    h.rt.pastOwners.set('r1-old-part', { roomId: 'r1' })
+    h.ensureSession('r1-old-part')
+    // Start the old part's turn BEFORE the new run's prompt is admitted, with the SAME ms timestamp.
+    h.emitSessionEvent('r1-old-part', { type: 'turn/start', seq: 1, time: sameMs, data: { turn: 9 } })
+
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Same-ms test', wait: 0 }),
+    })
+    assert.equal(res.status, 202)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  }
+
+  // 2. P1-2: A failed PTC `group_relay` dispatch (start + error result, inbox post still
+  //    unconsumed) followed by an orchestrator turn error MUST fail the run with the error
+  //    and withdraw the orphaned inbox post — never report false `completed`.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch-start', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_fail_1', name: 'group_relay' } })
+        emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_fail_1', name: 'group_relay', isError: true, error: 'relay refused' } })
+        emitSessionEvent(sessionId, {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(),
+          data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', message: 'orchestrator failed after failed ptc relay' } } },
+        })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller2', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Failed PTC relay test', wait: 0 }),
+    })
+    assert.equal(res.status, 202)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /orchestrator failed after failed ptc relay/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'orphaned prompt must be withdrawn')
+  }
+})
+
 test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {
   // Regression test for the run.error leak: a turn failure whose message
   // carries the corrupt-session recovery guidance (absolute session-log paths

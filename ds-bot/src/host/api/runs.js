@@ -611,28 +611,27 @@ export function createRunCoordinator(rt, auth) {
     }
     if (!Number.isInteger(eventTurn)) return false
     return turnInfo !== undefined && turnInfo.number === eventTurn
-      && Number.isFinite(turnInfo.startedAt)
-      && Number.isFinite(tracker.admittedAtMs)
-      && turnInfo.startedAt >= tracker.admittedAtMs
+      && Number.isInteger(turnInfo.startedSeq)
+      && Number.isInteger(tracker.admittedSeq)
+      && turnInfo.startedSeq > tracker.admittedSeq
   }
 
   // An error before the relay fails the Run only while the prompt can still be an
-  // orphan. `relaySeen` covers the direct `tool/call` and the programmatic
-  // `run_code` dispatch (`tool/ptc-dispatch-start`); when even those events are
-  // missed, the relay's own side effects are the evidence: it drains `rt.roomInbox`
-  // synchronously and opens the round, so a consumed inbox post or any round/member
-  // activity proves the prompt already reached the pipeline.
+  // orphan. When this Run's own captured room-inbox entry is still sitting unconsumed
+  // in `rt.roomInbox`, the prompt was NEVER relayed (even if a direct or PTC
+  // `group_relay` call was attempted and failed before draining the inbox). Once the
+  // captured entry is drained — or when no entry was captured and a successful relay
+  // / active round / member work was observed — the prompt already entered the round.
   function hasRelayEvidence(tracker, room) {
-    if (tracker.relaySeen === true) return true
-    // The relay drains `rt.roomInbox` synchronously when it runs, and a consumed post
-    // never returns: the Run's own captured entry missing from the inbox is durable
-    // proof, even after the round has fully closed. (`tracker.roomHeardActivity` is
-    // NOT evidence: the errored orchestrator turn/end itself sets it in this very
-    // branch, which would make every pre-relay error look post-relay.)
     if (Array.isArray(tracker.inboxKeys) && tracker.inboxKeys.length > 0) {
       const posts = rt.roomInbox.get(tracker.run.target.id) ?? []
-      if (tracker.inboxKeys.every(entry => entry.post !== undefined && !posts.includes(entry.post))) return true
+      const trackedPosts = tracker.inboxKeys.filter(entry => entry.post !== undefined)
+      if (trackedPosts.length > 0) {
+        if (trackedPosts.some(entry => posts.includes(entry.post))) return false
+        return true
+      }
     }
+    if (tracker.relaySeen === true) return true
     if (rt.roomActive?.(tracker.run.target.id) === true) return true
     if (room !== undefined && (rt.workingInRoom?.(room)?.length ?? 0) > 0) return true
     return false
@@ -1275,10 +1274,11 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  let sessionEventSeq = 0
   function handleSessionEvent(session, event) {
     const sid = session?.id
     if (!sid || !event) return
-    if (event.type === 'turn/start') sessionTurns.set(session, { number: event.data.turn, startedAt: event.time ?? Date.now() })
+    if (event.type === 'turn/start') sessionTurns.set(session, { number: event.data.turn, startedSeq: ++sessionEventSeq })
     const turn = sessionTurns.get(session)
     if (event.type === 'turn/end' && event.data?.turn === turn?.number) sessionTurns.delete(session)
 
@@ -1321,11 +1321,11 @@ export function createRunCoordinator(rt, auth) {
             }
             // The turn live at admission is the one consuming this prompt: dispatch
             // only happens on an idle orchestrator Session, and the prompt's own
-            // turn/start precedes its user/message in the session log. Recording its
-            // number and start time lets a pre-relay `turn/end(error)` be attributed
-            // to exactly this turn (or its post-switch continuation) — never to a
-            // stale pre-admission turn still draining on a rotated-out part.
-            tracker.admittedAtMs = Number.isFinite(event.time) ? event.time : Date.now()
+            // turn/start precedes its user/message in the session log. Recording a
+            // monotonic event sequence number (instead of millisecond wall clock)
+            // ensures a pre-admission turn that started in the exact same millisecond
+            // on a rotated-out part is never mistaken for a post-admission continuation.
+            tracker.admittedSeq = ++sessionEventSeq
             if (tracker.promptTurnNumber === undefined && turn !== undefined) tracker.promptTurnNumber = turn.number
             tracker.priorGroupSecretIds ??= new Set(Array.from(pendingGroupSecrets(tracker.run.target.id), ({ request }) => request.id))
             tracker.run.status = 'running'
@@ -1403,19 +1403,19 @@ export function createRunCoordinator(rt, auth) {
         const orchestratorEvent = isGroupOrchestratorSid(tracker, eventRoom, sid)
         if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
           tracker.roomHeardActivity = true
-          // Once `group_relay` starts on the orchestrator session it drains the room
-          // inbox synchronously, so a tracker admitted by then owns no orphan anymore:
-          // the round pipeline takes over and an orchestrator error past this point
-          // must not fail the Run. Called inside `run_code` the relay reaches the log
-          // as a programmatic `tool/ptc-dispatch-start` — there is no `tool/call` for
-          // it — so both event shapes count.
-          if (orchestratorEvent && event.data?.name === 'group_relay') tracker.relaySeen = true
+          // Direct `tool/call` records relay attempt (still cross-checked against
+          // `rt.roomInbox` in `hasRelayEvidence`); for programmatic `run_code` PTC
+          // dispatches, do NOT mark `relaySeen` on `-start` — wait for a non-error
+          // `tool/ptc-dispatch` completion (or drained inbox evidence).
+          if (orchestratorEvent && event.type === 'tool/call' && event.data?.name === 'group_relay') tracker.relaySeen = true
           syncRoomLines(tracker)
         } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch' || event.type === 'turn/end') {
           tracker.roomHeardActivity = true
-          // A completed programmatic dispatch the start event missed still proves the
-          // relay ran (the inbox drain inside it is synchronous).
-          if (orchestratorEvent && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay') tracker.relaySeen = true
+          // Only a non-error programmatic `group_relay` dispatch proves relay ran.
+          if (orchestratorEvent && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay'
+            && event.data?.isError !== true && event.data?.error === undefined) {
+            tracker.relaySeen = true
+          }
           syncRoomLines(tracker)
           // An orchestrator turn that FAILS before its `group_relay` never delivers the
           // Run's prompt: it stays an orphan in `rt.roomInbox` and no retry re-reads it.

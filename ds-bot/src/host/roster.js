@@ -1590,19 +1590,18 @@ export function install(rt) {
       const failed = await saveForDelete()
       if (failed === undefined) {
         await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
+        // Only archive live group memory AFTER `saveForDelete()` durably committed
+        // the room removal (never on EIO / ELOCKLOST where the room still exists on disk).
+        await rt.archiveGroupMemory(roomForMemory)
       }
-      // The deletion is durable from here (or doomed on every host when `failed` is a
-      // soft save failure whose state no longer holds the room either). Only NOW does
-      // the group's memory move to the archive: any earlier failure above left both
-      // the room record and the live memory untouched for a clean retry.
-      await rt.archiveGroupMemory(roomForMemory)
+      // Drain any `restoreCurrent()` batch that was already in flight before
+      // `deleteRoom()` marked the room deleting, so an already-dispatched
+      // `unarchiveSession` on a serial registry finishes BEFORE our final re-archive.
+      await rt.waitForRestore?.()
       // While the pre-delete archives above awaited, a concurrent save() may have run
       // restoreCurrent() and un-archived one of these Sessions — the room record was
-      // still in the state, so it looked current. With the record gone, restoreCurrent()
-      // can never resurrect them again (and store.js skips rooms still on their way
-      // out), so this idempotent pass finishes what the race undid. A failure here can
-      // only warn: the room is already deleted, and the next host sweep archives a
-      // still-live leftover.
+      // still in the state, so it looked current. With the record gone and any prior
+      // restore batch drained, this idempotent pass finishes what the race undid.
       for (const sid of allSessionIds) {
         await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true }).catch((error) => {
           if (error?.name !== 'WorkspaceUnknownSessionError') {

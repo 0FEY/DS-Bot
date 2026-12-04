@@ -870,6 +870,65 @@ test('a group deletion that fails while archiving leaves the live group memory u
   assert.equal(existsSync(memoryDir), false)
 })
 
+test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived, and EIO during saveForDelete preserves live group memory', async (t) => {
+  // 1. P1-3: A restoreCurrent() batch already queued BEFORE deleteRoom() started (with an
+  //    earlier session awaiting a slow serial registry) must skip r3 on re-check AND
+  //    waitForRestore() drains any already-dispatched unarchiveSession before final re-archive.
+  {
+    const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const archivedSet = new Set(['s1', 'r3'])
+    ctx.workspaceRegistry.archivedSessionIds = archivedSet
+    let releaseFirstUnarchive
+    const firstUnarchiveStarted = new Promise((resolve) => {
+      const realArchive = ctx.workspaceRegistry.archiveSession
+      ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+        await realArchive(sid, opts)
+        archivedSet.add(sid)
+      }
+      ctx.workspaceRegistry.unarchiveSession = async (sid) => {
+        if (sid === 's1') {
+          resolve()
+          await new Promise(r => { releaseFirstUnarchive = r })
+        }
+        archivedSet.delete(sid)
+      }
+    })
+    // Trigger restoreCurrent() BEFORE deleteRoom() enters rt.deletingRooms.
+    await rt.save()
+    await firstUnarchiveStarted
+    const deleting = call('delete-room', { id: 'r1' })
+    releaseFirstUnarchive()
+    assert.equal((await deleting).ok, true)
+    await rt.waitForRestore()
+    assert.equal(archivedSet.has('r3'), true, 'r3 must stay archived even when restoreCurrent() started before deleteRoom()')
+    assert.ok(archived.some(([sid]) => sid === 'r3'))
+  }
+
+  // 2. P1-5: When saveForDelete() fails with EIO, the room still sits on disk and its live
+  //    group memory must NOT be moved to archive.
+  {
+    const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before EIO\n')
+    const origSave = rt.save
+    rt.save = async () => { throw Object.assign(new Error('EIO: disk write error'), { code: 'EIO' }) }
+    try {
+      await assert.rejects(rt.deleteRoom('r1'), /EIO: disk write error/)
+    } finally {
+      rt.save = origSave
+    }
+    await settle()
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact when saveForDelete throws EIO')
+    const archiveEntries = existsSync(join(home, 'memory', 'archive')) ? readdirSync(join(home, 'memory', 'archive')) : []
+    assert.equal(archiveEntries.some(entry => entry.startsWith('group-r1')), false)
+  }
+})
+
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {
   const { call, stop, sent } = start(undefined, { models: ['deepseek-v4-flash'] })
   t.after(stop)
