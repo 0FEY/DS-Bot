@@ -91588,7 +91588,7 @@ ${rules.join("\n")}` : rules.join("\n");
       let landed = false;
       let declared = true;
       try {
-        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === SidebarSeat || entry.component === TeamSidebar || entry.options?.inject === sidebarInject);
+        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === SidebarSeat || entry.component === TeamSidebar || entry.inject === sidebarInject || entry.options?.inject === sidebarInject);
         declared = ctx.slots.spec?.("sidebar.workspaces") !== void 0;
       } catch {
         declared = false;

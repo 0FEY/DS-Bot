@@ -820,8 +820,9 @@ function renderInDom(document, Component, props) {
 }
 
 function buildSlotProps(host, entry, { sessionId = 'bot-main', extra = {} } = {}) {
-  const injected = typeof entry.options.inject === 'function'
-    ? (SESSION_SCOPED_SLOTS.has(entry.options.name) ? entry.options.inject(sessionId) : entry.options.inject())
+  const injectFn = entry.inject ?? entry.options?.inject
+  const injected = typeof injectFn === 'function'
+    ? (SESSION_SCOPED_SLOTS.has(entry.options.name) ? injectFn(sessionId) : injectFn())
     : {}
   const retainInfoSources = new Map()
   const retainInfoOf = (key) => {
@@ -1342,7 +1343,10 @@ test('#2278: wrapped sidebar.workspaces with clobbered actions keeps landOn/open
   // Simulate a third-party workspace-browser plugin (e.g. archive-manager) that intercepts
   // `sidebar.workspaces` registration with a wrapper component and forwards its own `actions`
   // prop (lacking `landOn` and `openSettings`) onto the wrapped sidebar component.
+  // Also expose entries in DSH SlotCore's real shape where `inject` lives at top level
+  // (`entry.inject`) rather than under `entry.options.inject`.
   const origRegister = host.slots.register.bind(host.slots)
+  const origEntries = host.slots.entries.bind(host.slots)
   host.slots.register = (options, component) => {
     if (options.name === 'sidebar.workspaces') {
       const WorkspaceEnhancer = props => h('div', { 'data-third-party-wrapper': 'true' }, h(component, {
@@ -1352,6 +1356,14 @@ test('#2278: wrapped sidebar.workspaces with clobbered actions keeps landOn/open
       return origRegister(options, WorkspaceEnhancer)
     }
     return origRegister(options, component)
+  }
+  host.slots.entries = (name) => {
+    const list = origEntries(name)
+    if (name !== 'sidebar.workspaces') return list
+    return list.map((entry) => {
+      const { inject, ...restOptions } = entry.options ?? {}
+      return { ...entry, options: restOptions, inject: entry.inject ?? inject }
+    })
   }
 
   const container = document.createElement('div')
