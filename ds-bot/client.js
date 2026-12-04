@@ -49,6 +49,9 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
+      "Couldn’t load earlier messages. Please try again.": "无法加载更早的消息，请重试。",
+      "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "搜索在查完历史记录前暂停。向上滚动以继续加载更早的消息。",
+      "This message was not found in the chat history.": "在聊天记录中未找到此消息。",
       "Recent Bots": "最近的 Bot",
       "Open DS Bot": "打开 DS Bot",
       "Settings…": "设置…",
@@ -3827,6 +3830,9 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
+      "Couldn’t load earlier messages. Please try again.": "以前のメッセージを読み込めませんでした。もう一度お試しください。",
+      "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "履歴の最後に達する前に検索を一時停止しました。上にスクロールして以前のメッセージを読み込んでください。",
+      "This message was not found in the chat history.": "チャット履歴にこのメッセージは見つかりませんでした。",
       "Recent Bots": "最近の Bot",
       "Open DS Bot": "DS Bot を開く",
       "Settings…": "設定…",
@@ -8059,6 +8065,9 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
+      "Couldn’t load earlier messages. Please try again.": "이전 메시지를 불러오지 못했습니다. 다시 시도해 주세요.",
+      "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "기록을 끝까지 검색하기 전에 검색이 일시 중지되었습니다. 위로 스크롤하여 이전 메시지를 계속 불러오세요.",
+      "This message was not found in the chat history.": "대화 기록에서 이 메시지를 찾지 못했습니다.",
       "Recent Bots": "최근 Bot",
       "Open DS Bot": "DS Bot 열기",
       "Settings…": "설정…",
@@ -12336,6 +12345,9 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
+      "Couldn’t load earlier messages. Please try again.": "No se pudieron cargar los mensajes anteriores. Inténtalo de nuevo.",
+      "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "La búsqueda se pausó antes de llegar al final del historial. Desplázate hacia arriba para seguir cargando mensajes anteriores.",
+      "This message was not found in the chat history.": "No se encontró este mensaje en el historial del chat.",
       "Recent Bots": "Bots recientes",
       "Open DS Bot": "Abrir DS Bot",
       "Settings…": "Ajustes…",
@@ -16613,6 +16625,9 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
+      "Couldn’t load earlier messages. Please try again.": "Impossible de charger les messages précédents. Réessayez.",
+      "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "La recherche a été interrompue avant la fin de l’historique. Faites défiler vers le haut pour charger les messages précédents.",
+      "This message was not found in the chat history.": "Ce message est introuvable dans l’historique de la discussion.",
       "Recent Bots": "Bots récents",
       "Open DS Bot": "Ouvrir DS Bot",
       "Settings…": "Réglages…",
@@ -20845,6 +20860,9 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
+      "Couldn’t load earlier messages. Please try again.": "Frühere Nachrichten konnten nicht geladen werden. Bitte erneut versuchen.",
+      "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "Die Suche wurde vor dem Ende des Verlaufs angehalten. Scrolle nach oben, um weitere frühere Nachrichten zu laden.",
+      "This message was not found in the chat history.": "Diese Nachricht wurde im Chatverlauf nicht gefunden.",
       "Recent Bots": "Letzte Bots",
       "Open DS Bot": "DS Bot öffnen",
       "Settings…": "Einstellungen…",
@@ -83876,7 +83894,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
       title: bot?.name ?? room2?.name ?? t("Bot"),
       subtitle: snippet,
       avatar: bot ? (0, import_react101.createElement)(BotAvatar, { bot, size: 24, badge: false, live: false }) : (0, import_react101.createElement)(RoomAvatar, { room: room2, roster, size: 24 }),
-      run: () => actions.openSession(id, { turn, snippet, role, ...synthetic ? { synthetic } : {}, ...room2 ? { group: true } : {}, ...messageId ? { messageId } : {} })
+      run: () => actions.openSession(id, { turn, snippet, role, ...synthetic ? { synthetic } : {}, ...room2 ? { group: true, sessionIds: [...new Set([room2.sessionId, room2.id, ...room2.ownParts ?? []].filter(Boolean))] } : {}, ...messageId ? { messageId } : {} })
     };
   });
   if (messages.length) sections.push([t("Messages"), messages]);
@@ -86455,6 +86473,9 @@ function GroupDelegations({ room: room2, roster, actions, useWork }) {
     });
     if (typeof document !== "undefined" && document.querySelector("[data-rightbar-fullscreen]")) {
       actions.closeOverlay?.();
+    }
+    if (typeof document !== "undefined" && document.querySelector(".bt-panel[data-overlay]")) {
+      actions.closePanel?.();
     }
   };
   return (0, import_react110.createElement)(

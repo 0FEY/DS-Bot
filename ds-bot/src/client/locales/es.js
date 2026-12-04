@@ -1,6 +1,9 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  "Couldn’t load earlier messages. Please try again.": "No se pudieron cargar los mensajes anteriores. Inténtalo de nuevo.",
+  "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "La búsqueda se pausó antes de llegar al final del historial. Desplázate hacia arriba para seguir cargando mensajes anteriores.",
+  "This message was not found in the chat history.": "No se encontró este mensaje en el historial del chat.",
   'Recent Bots': 'Bots recientes',
   'Open DS Bot': 'Abrir DS Bot',
   'Settings…': 'Ajustes…',

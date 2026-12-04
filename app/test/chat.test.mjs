@@ -495,7 +495,7 @@ test('a synthetic group message jump pages within the searched part until it fin
       cursors.push(body.cursor?.beforeSeq)
       const older = body.cursor?.beforeSeq === 10
       field.querySelectorAll = () => older && found ? [newer, otherSession, row('line:1')] : [newer, otherSession]
-      const next = body.cursor === undefined ? { part: 1, beforeSeq: 10 } : { part: 0 }
+      const next = body.cursor === undefined ? { part: 1, beforeSeq: 10 } : null
       const id = older ? 'line:1' : 'line:2'
       return { roomId: 'r1', items: older && !found ? [] : [{ id, messageId: id, sessionId: 'r1', kind: 'bot', botId: 'b1', text: snippet }], cursor: next }
     }, ui, {
@@ -515,6 +515,147 @@ test('a synthetic group message jump pages within the searched part until it fin
       room.unmount()
       delete field.querySelectorAll
     }
+  }
+})
+
+test('group jump crosses empty parts and finds a reply anchored to an older part', async () => {
+  const calls = []
+  const notices = []
+  const scrolled = []
+  const target = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1', sessionIds: ['r1', 'old-part'] }
+  const ui = { messageJump: target }
+  const row = {
+    getAttribute: name => ({ 'data-bt-message-session': 'old-part', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:1' })[name],
+    scrollIntoView: () => scrolled.push('line:1'),
+    classList: { add() {}, remove() {} },
+  }
+  field.querySelectorAll = () => []
+  const room = mountRoom(async (_name, body) => {
+    calls.push(body.cursor ?? null)
+    if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 2, beforeSeq: 10 } }
+    if (body.cursor.beforeSeq === 10) return { roomId: 'r1', items: [], cursor: { part: 1 } }
+    if (body.cursor.part === 1) return { roomId: 'r1', items: [], cursor: { part: 0 } }
+    field.querySelectorAll = () => [row]
+    return { roomId: 'r1', items: [{ id: '1', messageId: 'line:1', sessionId: 'old-part', kind: 'bot', botId: 'b1', text: 'Earlier' }], cursor: null }
+  }, ui, {
+    notice: text => notices.push(text),
+    finishMessageJump: jump => { assert.equal(jump, target); ui.messageJump = null },
+  })
+  try {
+    for (let i = 0; i < 12 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+    await tick()
+    await tick()
+    assert.deepEqual(plain(calls), [null, { part: 2, beforeSeq: 10 }, { part: 1 }, { part: 0 }])
+    assert.deepEqual(scrolled, ['line:1'])
+    assert.deepEqual(notices, [])
+    assert.equal(ui.messageJump, null)
+  } finally {
+    room.unmount()
+    delete field.querySelectorAll
+  }
+})
+
+test('group jump reports exhausted history, failed pages, and the 20 page limit distinctly', async () => {
+  for (const scenario of ['missing', 'failed', 'limit', 'stalled']) {
+    const calls = []
+    const notices = []
+    const target = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+    const ui = { messageJump: target }
+    field.querySelectorAll = () => []
+    const room = mountRoom(async (_name, body) => {
+      calls.push(body.cursor ?? null)
+      if (scenario === 'failed' && body.cursor) throw new Error('network')
+      const index = calls.length
+      const cursor = scenario === 'missing' ? null : scenario === 'stalled' ? { part: 0, beforeSeq: 10 } : { part: 0, beforeSeq: 1000 - index }
+      return { roomId: 'r1', items: [], cursor }
+    }, ui, { notice: text => notices.push(text), finishMessageJump: () => { ui.messageJump = null } })
+    try {
+      for (let i = 0; i < 80 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+      assert.equal(ui.messageJump, null, scenario)
+      assert.equal(notices.length, 1, scenario)
+      if (scenario === 'missing') assert.match(notices[0], /not found/)
+      if (scenario === 'failed' || scenario === 'stalled') assert.match(notices[0], /load earlier messages/)
+      if (scenario === 'limit') {
+        assert.match(notices[0], /paused before reaching the end/)
+        assert.equal(calls.length, 21, 'one initial page and at most 20 automatic earlier pages')
+      }
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  }
+})
+
+test('a newer jump or leaving the chat cancels the old jump without a stale notice', async () => {
+  for (const mode of ['replace', 'leave']) {
+    const notices = []
+    const scrolled = []
+    let resolvePage
+    const first = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+    const second = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:2' }
+    const ui = { messageJump: first }
+    field.querySelectorAll = () => []
+    const room = mountRoom(async (_name, body) => {
+      if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 0, beforeSeq: 10 } }
+      return new Promise(resolve => { resolvePage = resolve })
+    }, ui, { notice: text => notices.push(text), finishMessageJump: jump => { if (ui.messageJump === jump) ui.messageJump = null } })
+    try {
+      for (let i = 0; i < 5 && !resolvePage; i += 1) { await tick(); room.rowsOf() }
+      assert.equal(typeof resolvePage, 'function')
+      ui.messageJump = mode === 'replace' ? second : null
+      room.rowsOf()
+      if (mode === 'replace') {
+        field.querySelectorAll = () => [{
+          getAttribute: name => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:2' })[name],
+          scrollIntoView: () => scrolled.push('line:2'), classList: { add() {}, remove() {} },
+        }]
+      }
+      resolvePage({ roomId: 'r1', items: [], cursor: null })
+      for (let i = 0; i < 5 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+      await tick()
+      await tick()
+      assert.deepEqual(notices, [], mode)
+      assert.deepEqual(scrolled, mode === 'replace' ? ['line:2'] : [], mode)
+      assert.equal(ui.messageJump, null)
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  }
+})
+
+test('a failed page requested by an older jump does not fail its replacement', async () => {
+  let rejectOld
+  let loads = 0
+  const notices = [], scrolled = []
+  const first = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+  const second = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:2' }
+  const ui = { messageJump: first }
+  field.querySelectorAll = () => []
+  const room = mountRoom(async (_name, body) => {
+    if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 0, beforeSeq: 10 } }
+    loads += 1
+    if (loads === 1) return new Promise((_resolve, reject) => { rejectOld = reject })
+    field.querySelectorAll = () => [{
+      getAttribute: name => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:2' })[name],
+      scrollIntoView: () => scrolled.push('line:2'), classList: { add() {}, remove() {} },
+    }]
+    return { roomId: 'r1', items: [], cursor: null }
+  }, ui, { notice: text => notices.push(text), finishMessageJump: jump => { if (ui.messageJump === jump) ui.messageJump = null } })
+  try {
+    for (let i = 0; i < 5 && !rejectOld; i += 1) { await tick(); room.rowsOf() }
+    assert.equal(typeof rejectOld, 'function')
+    ui.messageJump = second
+    room.rowsOf()
+    rejectOld(new Error('old request failed'))
+    for (let i = 0; i < 10 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+    await tick(); await tick()
+    assert.deepEqual(notices, [])
+    assert.deepEqual(scrolled, ['line:2'])
+    assert.equal(loads, 2)
+  } finally {
+    room.unmount()
+    delete field.querySelectorAll
   }
 })
 
