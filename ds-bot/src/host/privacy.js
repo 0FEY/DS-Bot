@@ -54,24 +54,42 @@ const GREP_VALUE_FLAGS = new Set([
 ])
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
 const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
+const API_FILE_MAX_LENGTH = Math.max(...API_FILE_NAMES.map(file => file.length))
 
 function referencesApiFile(text) {
   // Shell expansions and string operations can extend or trim a filename. Bare
   // `api-` alone is not such evidence; shell syntax after it may still continue it.
   const protectedName = name => API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))
+  let joinPositions
+  const skipSpace = (start) => {
+    let i = start
+    while (i < text.length && /\s/.test(text[i])) i += 1
+    return i
+  }
+  const hasCompositionAfterQuote = (start) => {
+    const i = skipSpace(start)
+    if (text[i] === '+') return true
+    if (text.slice(i, i + 7).toLowerCase() === '.concat' && text[skipSpace(i + 7)] === '(') return true
+    if (text[i] === '.' && (text[skipSpace(i + 1)] === '\'' || text[skipSpace(i + 1)] === '"')) return true
+    if (text[i] !== ',') return false
+    joinPositions ??= [...text.matchAll(/-join\b/gi)].map(match => match.index)
+    return joinPositions.some(position => position > start)
+  }
   for (const match of text.matchAll(/api-/g)) {
     const at = match.index + match[0].length
-    const direct = /^[\w.-]*/.exec(text.slice(at))[0]
+    const direct = /^[\w.-]*/.exec(text.slice(at, at + API_FILE_MAX_LENGTH + 1))[0]
     if (direct !== '') {
       if (protectedName(`api-${direct}`)) return true
       continue
     }
+    if ((text[at] === '\'' || text[at] === '"') && hasCompositionAfterQuote(at + 1)) return true
     let continued = ''
     for (let i = at; i < text.length; i += 1) {
       const ch = text[i]
       if (ch === '\'' || ch === '"') continue
       if (/[\w.-]/.test(ch)) {
         continued += ch
+        if (continued.length > API_FILE_MAX_LENGTH) break
         continue
       }
       if ('*?[{`$\\'.includes(ch)) return true

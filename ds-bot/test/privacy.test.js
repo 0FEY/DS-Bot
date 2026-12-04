@@ -1889,6 +1889,22 @@ test('shell and run_code block partial host API filenames that can continue', as
     assert.equal(res.ran, false)
     assert.match(res.error, /API token/)
   })
+  await t.test('run_code concat method', async () => {
+    const res = await run('run_code', { code: 'return "api-".concat("tokens.json")' }, 'b', agent)
+    assert.equal(res.ran, false)
+    assert.match(res.error, /API token/)
+  })
+  for (const [label, command] of [
+    ['PowerShell concatenation', "Get-Content ('api-' + 'tokens.json')"],
+    ['PowerShell array join', "Get-Content (('api-','tokens.json') -join '')"],
+    ['nested interpreter concatenation', 'python3 -c "print(open(\'api-\'+\'tokens.json\').read())"'],
+  ]) {
+    await t.test(label, async () => {
+      const res = await run(label.startsWith('PowerShell') ? 'pwsh' : 'bash', { command }, 'b', agent)
+      assert.equal(res.ran, false)
+      assert.match(res.error, /API token/)
+    })
+  }
 })
 
 test('shell and run_code block host API filenames embedded in longer strings', async (t) => {
