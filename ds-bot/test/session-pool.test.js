@@ -1012,10 +1012,12 @@ test('real DSH SessionController: cancelled cold activation is not handed out be
   // activation is left to the owning DSH lifecycle instead of being aborted afterwards.
   await rt.evictIdleSessions({ idleUnloadMs: 0 })
   const origResume = root.agents.resume.bind(root.agents)
+  const orphanedResume = Promise.withResolvers()
+  orphanedResume.promise.catch(() => {})
   let abortObserved = false
   root.agents.resume = async (options) => {
     options?.signal?.addEventListener('abort', () => { abortObserved = true }, { once: true })
-    return new Promise(() => {})
+    return orphanedResume.promise
   }
   try {
     const pending = rt.resolveAgent(sid, { activationTimeoutMs: 100, activationCancelTimeoutMs: 30 })
@@ -1024,9 +1026,13 @@ test('real DSH SessionController: cancelled cold activation is not handed out be
     await fiber.dispose()
     await delay(60)
     assert.equal(abortObserved, false, 'dispose prevents a stale hard-cancel timer from firing')
+    orphanedResume.reject(new Error('test cleanup'))
+    await delay(0)
   } finally {
     root.agents.resume = origResume
   }
+})
+
 test('real DSH SessionController: historical fork derives initial model route from the forked seed prefix, matching post-restart behavior (#3109)', async (t) => {
   const routedProviders = new Map()
   const trackRequests = (root) => {
@@ -1149,4 +1155,86 @@ test('real DSH SessionController: historical fork derives initial model route fr
     'pool-test',
     'early fork resumed after restart must also route to default provider A',
   )
+})
+
+test('real DSH SessionController: pre-write cold activation cancellation lets a retry start while the stale observation is still hung', async (t) => {
+  const { root, rt, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  const originalObserve = root.sessionQuery.observeSession
+  let observations = 0
+  root.sessionQuery.observeSession = async function (sessionId, ...rest) {
+    if (sessionId === sid) {
+      observations += 1
+      if (observations === 1) {
+        entered.resolve()
+        await gate.promise
+      }
+    }
+    return originalObserve.call(this, sessionId, ...rest)
+  }
+  t.after(() => { if (root.sessionQuery) root.sessionQuery.observeSession = originalObserve })
+
+  const first = rt.resolveAgent(sid, { activationTimeoutMs: 140, activationCancelTimeoutMs: 40 })
+  const firstRejection = assert.rejects(first, err => err?.code === 'session/activation-timeout')
+  await entered.promise
+  await firstRejection
+
+  const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered, 'retry resumes immediately instead of waiting for the abandoned pre-write observation')
+  assert.ok(observations >= 2, 'retry issued its own cold observation')
+  gate.resolve()
+})
+
+test('real DSH SessionController: hot reload inherits unready activation ownership and never hands out the temporary Agent', async (t) => {
+  const { root, fiber, rt, mountPlugin, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let temporary
+  const offCreated = root.on('agent/created', async ({ agent }) => {
+    if (agent?.id !== sid || temporary !== undefined) return
+    temporary = agent
+    entered.resolve()
+    await gate.promise
+    throw new Error('simulated creation listener failure')
+  })
+  t.after(() => offCreated())
+
+  const first = rt.resolveAgent(sid, { activationTimeoutMs: 2000, activationCancelTimeoutMs: 2000 })
+  const firstRejection = assert.rejects(first)
+  await entered.promise
+  assert.equal(root.agents.get(sid), temporary, 'DSH exposes the pre-announce registry entry during creation')
+
+  await fiber.dispose()
+  const { rt: rt2 } = await mountPlugin()
+  const second = rt2.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 500 })
+  const early = await Promise.race([
+    second.then(() => 'resolved', () => 'rejected'),
+    delay(40).then(() => 'pending'),
+  ])
+  assert.equal(early, 'pending', 'replacement runtime must join/isolate activation instead of fast-pathing the temporary Agent')
+
+  gate.resolve()
+  await firstRejection
+  await assert.rejects(second)
+  await settle(() => root.agents.get(sid) === undefined, 3000, 'failed temporary Agent rolls back')
+  const recovered = await rt2.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered)
+  assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
 })

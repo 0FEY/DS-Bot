@@ -165,6 +165,14 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
   return agent
 }
 
+const eventually = async (check, ms = 1000) => {
+  const deadline = Date.now() + ms
+  while (!check() && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  return check()
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop(), { recursive: true, force: true })
@@ -963,6 +971,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       rt.coordDb.beginDeliveryAttempt({ workId: childWork.workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-b2a-native', idempotencyKey: 'dlv-b2a-native' })
 
       await rt.adoptLiveWork()
+      assert.equal(await eventually(() => sentNative.length === 1), true, 'background adoption wakes the parked native delivery')
 
       assert.equal(sentNative.length, 1)
       assert.equal(sentNative[0].target, 'next-turn')
@@ -1022,6 +1031,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       rt.coordDb.beginDeliveryAttempt({ workId: childWork.workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-b2a-fb', idempotencyKey: 'dlv-b2a-fb' })
 
       await rt.adoptLiveWork()
+      assert.equal(await eventually(() => parkedAgent.followups.length === 1), true, 'background adoption wakes the parked fallback delivery')
 
       assert.equal(parkedAgent.inbox.nextTurn.length, 0)
       assert.equal(parkedAgent.followups.length, 1)
@@ -1701,6 +1711,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       await pump
       const pending = s.rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations
       assert.equal(pending?.[0]?.state, 'pending', 'old host must not write enqueued state to SQLite after lease switched during flush')
+      assert.equal(await eventually(() => s.rt.hasActiveWorkClaim(work.workId) === false), true, 'old host releases the continuation claim after the lease check completes')
       assert.equal(s.rt.hasActiveWorkClaim(work.workId), false)
       s.ctx.dispose()
     }
@@ -1886,4 +1897,140 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       }
     }
   })
+
+  it('serializes same-session startup adoption without overwriting the first active claim', async () => {
+    const home = makeHome()
+    const agent = makeFakeAgent('sess-shared')
+    const baseFollowup = agent.followup
+    agent.followup = (msg, opts) => { agent.status = 'running'; baseFollowup(msg, opts) }
+    for (const [id, key, text] of [['m-shared-1', 'dk-shared-1', 'first'], ['m-shared-2', 'dk-shared-2', 'second']]) {
+      agent.inbox.nextTurn.push({ id, content: [{ type: 'text', text }], source: { kind: SOURCE_KIND, idempotencyKey: key } })
+    }
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-shared', agent]]) })
+    const rt = { ctx, home, state: { bots: {}, rooms: {}, works: {} }, readOnly: () => undefined, warn: () => {} }
+    installCoordDb(rt)
+    installAdapter(rt)
+    const works = []
+    for (const [workId, key] of [['w-shared-1', 'dk-shared-1'], ['w-shared-2', 'dk-shared-2']]) {
+      rt.coordDb.createWork({ workId, botId: 'botA', kind: 'task', sessionId: 'sess-shared' })
+      rt.coordDb.receiveMessage({ workId, kind: 'request', bodyPreview: workId, payload: { role: 'request', text: workId }, wake: true })
+      const claim = rt.coordDb.claimReady({ workId })
+      rt.coordDb.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-shared', idempotencyKey: key })
+      works.push(rt.coordDb.getWork(workId))
+    }
+    const gate = Promise.withResolvers()
+    let resolveCalls = 0
+    rt.resolveAgent = async () => {
+      resolveCalls += 1
+      if (resolveCalls === 1) await gate.promise
+      return agent
+    }
+    const first = rt.adoptActiveDelivery(works[0], 'sess-shared', { status: 'queued' })
+    await new Promise(resolve => setImmediate(resolve))
+    const second = rt.adoptActiveDelivery(works[1], 'sess-shared', { status: 'queued' })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(resolveCalls, 1, 'second adoption for the same Session queues behind the first activation')
+    gate.resolve()
+    assert.equal((await first).woken, true)
+    const secondResult = await second
+    assert.equal(secondResult.held, true, 'second parked delivery never overwrites the first active claim')
+    assert.equal(agent.followups.length, 1, 'only the first parked delivery was woken while the first turn is active')
+
+    agent.status = 'idle'
+    rt.notifyTurnLifecycle({
+      type: 'turn/ended',
+      sessionId: 'sess-shared',
+      turn: 1,
+      reasonKind: 'completed',
+      text: 'first done',
+      hadUserMessage: true,
+      info: agent.followups[0].msg.source,
+    })
+    assert.equal(
+      await eventually(() => agent.followups.length === 2),
+      true,
+      'the held same-session adoption resumes after the first turn releases the Session claim',
+    )
+    assert.equal(agent.inbox.nextTurn.length, 0, 'both parked deliveries were admitted exactly once')
+    assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'the second delivery now owns the Session claim')
+    ctx.dispose()
+  })
+
+  it('keeps the active claim when an adopted queued delivery wakes but flush times out', async () => {
+    const home = makeHome()
+    const agent = makeFakeAgent('sess-flush-timeout')
+    agent.inbox.nextTurn.push({ id: 'm-flush-timeout', content: [{ type: 'text', text: 'wake me' }], source: { kind: SOURCE_KIND, idempotencyKey: 'dk-flush-timeout' } })
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-flush-timeout', agent]]) })
+    ctx.sessions.flush = () => new Promise(() => {})
+    const rt = { ctx, home, state: { bots: {}, rooms: {}, works: {} }, readOnly: () => undefined, warn: () => {}, dispatchFlushTimeoutMs: 20 }
+    installCoordDb(rt)
+    installAdapter(rt)
+    rt.resolveAgent = async () => agent
+    rt.coordDb.createWork({ workId: 'w-flush-timeout', botId: 'botA', kind: 'task', sessionId: 'sess-flush-timeout' })
+    rt.coordDb.receiveMessage({ workId: 'w-flush-timeout', kind: 'request', bodyPreview: 'wake me', payload: { role: 'request', text: 'wake me' }, wake: true })
+    const claim = rt.coordDb.claimReady({ workId: 'w-flush-timeout' })
+    rt.coordDb.beginDeliveryAttempt({ workId: 'w-flush-timeout', claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-flush-timeout', idempotencyKey: 'dk-flush-timeout' })
+    const result = await rt.adoptActiveDelivery(rt.coordDb.getWork('w-flush-timeout'), 'sess-flush-timeout', { status: 'queued' })
+    assert.equal(result.adopted, true)
+    assert.equal(result.woken, true)
+    assert.equal(rt.hasActiveWorkClaim('w-flush-timeout'), true, 'post-wake flush timeout preserves the settlement claim')
+    assert.equal(rt.coordDb.getWork('w-flush-timeout').status, 'running', 'post-wake flush timeout is not mispaused as needs_verification')
+    ctx.dispose()
+  })
+
+
+  it('isolates the startup first delivery-status query so a hung work cannot starve a healthy dispatch', async () => {
+    const home = makeHome()
+    const healthyAgent = makeFakeAgent('sess-healthy')
+    const stuckStatusEntered = Promise.withResolvers()
+    const ctx = makeFakeCtx({
+      agentsMap: new Map([['sess-healthy', healthyAgent]]),
+      nativeDeliveryStatus: async ({ sessionId }) => {
+        if (sessionId === 'sess-stuck') {
+          stuckStatusEntered.resolve()
+          return new Promise(() => {})
+        }
+        return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+      },
+    })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      warn: () => {},
+      dispatchActivationTimeoutMs: 160,
+      resolveAgent: async id => ctx.get('agents').get(id),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    installResume(rt)
+    let startupKeepSessions
+    rt.reconcileTasksAfterRestart = async (keepSessions) => {
+      startupKeepSessions = new Set(keepSessions)
+    }
+
+    rt.coordDb.createWork({ workId: 'w-stuck-startup', botId: 'botStuck', kind: 'task', sessionId: 'sess-stuck' })
+    rt.coordDb.receiveMessage({ workId: 'w-stuck-startup', kind: 'request', bodyPreview: 'stuck', payload: { role: 'request', text: 'stuck' }, wake: true })
+    const stuckClaim = rt.coordDb.claimReady({ workId: 'w-stuck-startup' })
+    rt.coordDb.beginDeliveryAttempt({ workId: 'w-stuck-startup', claimToken: stuckClaim.claimToken, throughSeq: stuckClaim.claimedInboxSeq, sessionId: 'sess-stuck', idempotencyKey: 'dk-stuck-startup' })
+
+    rt.coordDb.createWork({ workId: 'w-healthy-startup', botId: 'botHealthy', kind: 'task', sessionId: 'sess-healthy' })
+    rt.coordDb.receiveMessage({ workId: 'w-healthy-startup', kind: 'request', bodyPreview: 'healthy', payload: { role: 'request', text: 'healthy' }, wake: true })
+
+    const adoption = rt.adoptLiveWork()
+    await stuckStatusEntered.promise
+    const deadline = Date.now() + 100
+    while (healthyAgent.followups.length === 0 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.equal(healthyAgent.followups.length, 1, 'healthy ready work dispatches while the first D2 query is still hung')
+    assert.equal(await eventually(() => startupKeepSessions !== undefined, 100), true, 'task retirement runs before the hung D2 query resolves')
+    assert.equal(startupKeepSessions.has('sess-stuck'), true, 'task retirement keeps a Session whose delivery adoption is still in progress')
+    await adoption
+    assert.equal(rt.coordDb.getWork('w-stuck-startup').status, 'needs_verification', 'the hung first query is bounded and isolated')
+    ctx.dispose()
+  })
+
 })

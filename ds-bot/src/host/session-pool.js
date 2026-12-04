@@ -17,6 +17,7 @@ const ARCHIVED_IDLE_WAIT_MS = 10_000
 const OWNED_HANDLES = Symbol.for('ds-bot:session-pool-handles')
 const ACTIVE_FOLLOWERS = Symbol.for('ds-bot:session-pool-followers')
 const CANCELLING_ACTIVATIONS = Symbol.for('ds-bot:session-pool-cancelling')
+const RESUMING_ACTIVATIONS = Symbol.for('ds-bot:session-pool-resuming')
 // Owned live AgentHandles and active follow counts persist across in-place plugin
 // hot reloads in process-global WeakMaps keyed by a host object that outlives the
 // plugin fiber, so neither the DSH root context nor any service is ever mutated
@@ -178,9 +179,11 @@ export function install(rt) {
   // Last observed activity timestamp (`ms`) for each live Session.
   const lastActiveAt = new Map()
   // Single-flight in-progress resumes (`sessionId -> { promise, controller }`).
-  // The controller lets a bounded caller cancel the shared activation instead of
-  // rejoining a permanently hung cold-session open on every retry.
-  const resuming = new Map()
+  // This map is host-shared for the same reason as `cancelling`: DSH publishes a
+  // temporary registry entry before `agent/created` finishes, and a hot-reloaded
+  // replacement runtime must still treat that entry as unready instead of handing
+  // it out from the shared registry fast path.
+  const resuming = sharedRootMap(ctx, RESUMING_ACTIVATIONS)
   // Cancelled activations whose temporary registry entry may still be rolling back.
   // This map is host-shared because the old runtime's in-flight activation is the
   // owner that must finish rollback even across an in-place plugin reload.
@@ -603,7 +606,7 @@ export function install(rt) {
     return cancellation
   }
 
-  async function resumeOwnedAgent(sessionId, { signal } = {}) {
+  async function resumeOwnedAgent(sessionId, { signal, markResumeStarted } = {}) {
     const agents = ownerAgents()
     const query = service('sessionQuery')
     const attached = service('sessions')?.get?.(sessionId)
@@ -641,6 +644,7 @@ export function install(rt) {
         throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
       }
       throwIfActivationCancelled(signal, sessionId)
+      markResumeStarted?.()
       const handle = await runWithoutInitiator(agents, () => agents.resume({
         resumeSessionId: sessionId,
         agentOptions: agentOptions(recordedSelection),
@@ -744,8 +748,11 @@ export function install(rt) {
       let pending = pendingBeforeLookup
       if (pending === undefined) {
         const controller = new AbortController()
-        const entry = { controller, startedAt: Date.now() }
-        entry.promise = resumeOwnedAgent(sessionId, { signal: controller.signal }).finally(() => {
+        const entry = { controller, startedAt: Date.now(), resumeStarted: false }
+        entry.promise = resumeOwnedAgent(sessionId, {
+          signal: controller.signal,
+          markResumeStarted: () => { entry.resumeStarted = true },
+        }).finally(() => {
           clearTimeout(entry.cancelTimer)
           if (resuming.get(sessionId) === entry) resuming.delete(sessionId)
         })
@@ -764,7 +771,11 @@ export function install(rt) {
               { code: 'session/activation-timeout', sessionId, timeoutMs: activationCancelTimeoutMs },
             )
             pending.controller.abort(error)
-            trackCancelledActivation(sessionId, pending)
+            // Before DSH's write-open phase cancellation cannot leave a temporary
+            // registry entry behind: the stale attempt is abandoned and a retry may
+            // start immediately. Once `agents.resume` has started, the temporary
+            // entry stays isolated until initialization either becomes ready or rolls back.
+            if (pending.resumeStarted === true) trackCancelledActivation(sessionId, pending)
             if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
           }, Math.max(1, deadline - Date.now()))
           pending.cancelTimer.unref?.()
@@ -1355,8 +1366,9 @@ export function install(rt) {
       // handles and keeps viewed chats protected until their follow streams close.
       lastActiveAt.clear()
       for (const entry of resuming.values()) clearTimeout(entry.cancelTimer)
-      resuming.clear()
-      // Cancelling entries stay owned by the old activation closure and remove
+      // In-progress activations stay visible to the replacement runtime through
+      // the host-shared map; their cancel timers are runtime-local and may be
+      // re-armed by the next resolver. Cancelling entries stay owned by the old
       // themselves when the temporary registry entry has actually rolled back.
       disposing.clear()
       leases.clear()
