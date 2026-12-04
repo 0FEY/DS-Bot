@@ -2780,7 +2780,7 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   openDocTree = remoteDocHarness.render({ readOnly: false })
   assert.equal(findAll(openDocTree, n => n.type === 'button').length, 0, 'Open settings file hides on non-loopback host')
 
-  // 2) DefaultPermissionPresetItem saves read-only directly, gates danger-full-access behind Confirm, and supports Reset.
+  // 2) DefaultPermissionPresetItem gates danger-full-access behind Confirm, omits Reset, and switches back directly.
   const permHarness = createHarness(mod.DefaultPermissionPresetItem, { readOnly: false })
   permHarness.render({ readOnly: false })
   await new Promise(resolve => setTimeout(resolve, 25))
@@ -2809,9 +2809,8 @@ test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fi
   permTree = permHarness.render({ readOnly: false })
   assert.equal(permState.defaultPreset, 'danger-full-access')
 
-  const resetBtn = findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset')[0]
-  assert.ok(resetBtn, 'Reset button renders when defaultPreset is overridden')
-  await resetBtn.props.onClick()
+  assert.equal(findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset').length, 0, 'Default permissions omits Reset button')
+  pickPerm('Workspace')
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(permState.defaultPreset, 'workspace-write')
 
