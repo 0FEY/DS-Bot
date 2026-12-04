@@ -35,7 +35,7 @@ const INACTIVE = 'cannot get required service "sessions" in inactive context'
 
 // `fail.create`/`fail.resolve`/`fail.flush`: true fails with the inactive-context
 // error; an Error value fails with it, so an ordinary error is testable too.
-async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM, modelInfo = {} } = {}) {
+async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM, modelInfo = {}, onFollowup } = {}) {
   const root = reuse === undefined
     ? realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-switch-')))
     : join(reuse, '..', '..')
@@ -82,7 +82,10 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
         ctx: { tools: { register: () => () => {} } },
         calls,
         status: 'idle',
-        followup(message) { calls.push(['followup', message]) },
+        followup(message) {
+          onFollowup?.(sessionId, message)
+          calls.push(['followup', message])
+        },
         steer(message) { calls.push(['steer', message]) },
         inject(message) { calls.push(['inject', message]) },
         send(message, target, wakeup) {
@@ -110,13 +113,18 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
     }
     return agents.get(sessionId)
   }
+  const workspaces = new Map([['w1', { id: 'w1', path: team }]])
   Object.assign(ctx, {
     llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => modelInfo },
     workspaceRegistry: {
-      get: () => undefined,
-      list: () => [{ id: 'w1', path: team }],
-      resolveByPath: async () => undefined,
-      create: async path => ({ id: 'w-new', path }),
+      get: id => workspaces.get(id),
+      list: () => [...workspaces.values()],
+      resolveByPath: async path => [...workspaces.values()].find(w => w.path === path),
+      create: async path => {
+        const workspace = { id: 'w-new', path }
+        workspaces.set(workspace.id, workspace)
+        return workspace
+      },
       archiveSession: async (sessionId, options) => { archived.push([sessionId, options]) },
     },
     sessionController: {
@@ -124,7 +132,7 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
         if (fail.create) throw errorOf(fail.create)
         const sessionId = `s${created.length + 1}`
         created.push(options)
-        cwds.set(sessionId, options.cwd ?? team)
+        cwds.set(sessionId, options.cwd ?? ctx.workspaceRegistry.get(options.workspaceId)?.path ?? team)
         return { sessionId }
       },
       resolveAgent: async (sessionId) => {
@@ -200,6 +208,269 @@ const moveWriter = async (host, input, step = 2) => {
   host.agentOf('b').status = 'running'
   assert.equal((await host.tool('update_bot', { work_dir: host.project }, 'b')).includes('From your next step on'), true)
   assert.deepEqual(await host.preStep('b', input, step), { kind: 'reject' })
+}
+
+// The scheduler delivers an ask to Writer. If the part changes before its first
+// step, the successor can finish answering even before the switch has flushed.
+async function checkLaterResult(t, { prepare, rejectOnce = false, midTurn = false, meter } = {}) {
+  let ask
+  const host = await start({
+    services: { ...services, tokenMeter: meter },
+    onFollowup(sid, message) {
+      if (sid === 'b' || !ask || message.source.idempotencyKey !== ask.source.idempotencyKey) return
+      if (rejectOnce) throw new Error('successor refused the ask')
+      emit(sid, 'turn/start', { turn: 1 })
+      answer(sid, message)
+    },
+  })
+  t.after(host.stop)
+  const { rt, agentOf, emit } = host
+  const db = rt.coordDb
+  const { work } = db.ensureForegroundWork({ botId: 'b', sessionId: 'b' })
+  const receive = (kind, role, renderedText) => db.receiveMessage({
+    workId: work.workId, kind, wake: true, payload: { role, renderedText },
+  })
+  const end = sid => emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const answer = (sid, message) => {
+    emit(sid, 'user/message', { content: message.content, source: message.source })
+    end(sid)
+  }
+  const old = agentOf('b')
+  if (prepare && !midTurn) await prepare(host)
+  receive('ask', 'ask_back', 'A question from Chief')
+  await rt.kickScheduler()
+  ask = old.calls.find(([, m]) => m.source?.coordWorkId === work.workId)[1]
+  emit('b', 'turn/start', { turn: 1 })
+  let current = old
+  if (prepare) {
+    if (midTurn) {
+      emit('b', 'user/message', { content: ask.content, source: ask.source })
+      await prepare(host)
+      assert.deepEqual(await host.preStep('b', [], 2), { kind: 'reject' })
+    } else {
+      assert.deepEqual(await host.preStep('b', [ask]), { kind: 'enter', messages: [] })
+    }
+    end('b')
+    if (rejectOnce) {
+      await until(() => host.warnings.some(line => line.includes('successor refused the ask')))
+      assert.deepEqual(old.inbox.nextTurn, [ask])
+      assert.equal(db.getWork(work.workId).activeDeliveryKey, ask.source.idempotencyKey)
+      rejectOnce = false
+      // Another delivery can use the successor after rejection. A retry must
+      // retain the original until that delivery has finished.
+      const successor = agentOf(rt.chatOf('b'))
+      const { work: other } = db.ensureForegroundWork({ botId: 'a', sessionId: 'a' })
+      db.receiveMessage({ workId: other.workId, kind: 'ask', wake: true, payload: {
+        renderedText: 'Another pending ask', sessionId: successor.id,
+      } })
+      await rt.kickScheduler()
+      const otherAsk = successor.calls.find(([, m]) => m.source?.coordWorkId === other.workId)[1]
+      await rt.heldBack()
+      assert.deepEqual(old.inbox.nextTurn, [ask])
+      assert.equal(successor.calls.some(([, m]) => m.source?.coordWorkId === work.workId), false)
+      emit(successor.id, 'turn/start', { turn: 1 })
+      answer(successor.id, otherAsk)
+      assert.equal(db.getWork(other.workId).status, 'idle')
+      await host.rt.heldBack()
+    }
+    await until(() => host.archived.some(([id]) => id === 'b'))
+    current = agentOf(rt.chatOf('b'))
+    assert.equal(current.calls.filter(([, m]) => m.source?.idempotencyKey === ask.source.idempotencyKey).length, 1)
+    assert.deepEqual(old.inbox.nextTurn, [])
+  } else {
+    assert.equal(await host.preStep('b', [ask]), 'next')
+    answer('b', ask)
+  }
+  receive('result', 'reply', 'The finished result')
+  await rt.kickScheduler()
+  const results = () => current.calls.filter(([, m]) => text(m).includes('The finished result'))
+  await until(() => results().length > 0)
+  assert.equal(results().length, 1)
+  assert.equal(db.getWork(work.workId).sessionId, current.id)
+}
+
+const moveWorkspace = async host => {
+  assert.deepEqual((await host.call('team-workspace', { path: host.project })).value, { team: host.project })
+}
+
+test('a foreground chat receives a later result in the same part', t => checkLaterResult(t))
+test('a foreground chat receives a later result after the workspace changes', t =>
+  checkLaterResult(t, { prepare: moveWorkspace }))
+test('a foreground chat receives a later result when a handoff resumes the ask mid-turn', t =>
+  checkLaterResult(t, { prepare: moveWorkspace, midTurn: true }))
+test('a foreground chat receives a later result after retrying a rejected transfer', t =>
+  checkLaterResult(t, { prepare: moveWorkspace, rejectOnce: true }))
+test('a foreground chat receives a later result after its Bot folder changes', t =>
+  checkLaterResult(t, { prepare: async host => {
+    host.agentOf('b').status = 'running'
+    await host.tool('update_bot', { work_dir: host.project }, 'b')
+    host.agentOf('b').status = 'idle'
+  } }))
+test('a foreground chat receives a later result after its engine changes', t =>
+  checkLaterResult(t, { prepare: host => {
+    host.rt.botOf('b').model = 'deepseek/flash'
+    host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'local-codex-cli', model: 'default' } })
+  } }))
+test('a foreground chat receives a later result after its context fills', t =>
+  checkLaterResult(t, {
+    meter: { measure: () => ({ totalTokens: 100_000 }) },
+    prepare: host => {
+      host.agentOf('b').session.requestHeader = () => ({ config: { provider: 'deepseek', model: 'flash' } })
+      host.ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 100_000 } })
+    },
+  }))
+
+for (const committed of [false, true]) {
+  test(`a card reply continues once in a new part after ${committed ? 'commit' : 'enqueue'}`, async t => {
+    const host = await start({ services: { sessions: { get: id => host.agentOf(id).session } } })
+    t.after(host.stop)
+    const { rt, agentOf, emit } = host
+    const { childWork } = rt.createCall({
+      callerBotId: 'a', calleeBotId: 'b', sessionId: 'b', title: 'Continue with the chosen answer',
+    })
+    const { workId } = childWork
+    const key = 'coord-direct:card-answer'
+    const result = await rt.sendDirectContinuation({
+      sessionId: 'b', workId, idempotencyKey: key,
+      source: { kind: 'user-question-reply' }, content: [{ type: 'text', text: 'Use the second option' }],
+    })
+    assert.equal(result.sent, true)
+    const reply = agentOf('b').calls.find(([, m]) => m.source.idempotencyKey === key)[1]
+    const enter = async (sid, message) => {
+      const payload = { agent: agentOf(sid), step: 1, messages: [message], signal: AbortSignal.timeout(3000) }
+      const listeners = host.ctx.listeners.get('agent/pre-step')
+      const run = listeners.reduceRight((next, listener) => () => listener(payload, next),
+        () => ({ kind: 'enter', messages: [message] }))
+      return (await run()).messages.filter(m => m.source?.idempotencyKey === key)
+    }
+    emit('b', 'turn/start', { turn: 1 })
+    if (committed) {
+      assert.deepEqual(await enter('b', reply), [reply])
+      emit('b', 'user/message', reply)
+      await until(() => !rt.coordDb.getWork(workId).meta.pendingDirectContinuations?.length)
+    }
+    await moveWorkspace(host)
+    await host.preStep('b', committed ? [] : [reply], committed ? 2 : 1)
+    emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await until(() => host.archived.some(([id]) => id === 'b'))
+    const sid = rt.chatOf('b')
+    const copies = agentOf(sid).calls.filter(([, m]) => m.source.idempotencyKey === key)
+    assert.equal(copies.length, 1)
+    const moved = copies[0][1]
+    emit(sid, 'turn/start', { turn: 1 })
+    assert.equal((await enter(sid, moved)).length, 1, 'successor admits the transferred card')
+    emit(sid, 'user/message', moved)
+    await until(() => !rt.coordDb.getWork(workId).meta.pendingDirectContinuations?.length)
+    assert.equal((await enter(sid, moved)).length, 0, 'successor drops a committed duplicate')
+    emit(sid, 'assistant/message', { message: { content: [{ type: 'text', text: 'Finished the second option' }] } })
+    emit(sid, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await until(() => rt.coordDb.getWork(workId).status === 'done')
+    await rt.kickScheduler()
+    assert.equal(agentOf('a').calls.filter(([, m]) => text(m).includes('Finished the second option')).length, 1)
+  })
+}
+
+test('a partially forwarded batch runs once across a second part switch', async t => {
+  const host = await start()
+  t.after(host.stop)
+  const { rt, agentOf, emit } = host
+  const nextPart = async sid => {
+    const reply = await host.call('new-part', { botId: 'b', sessionId: sid, manual: true, clean: true })
+    assert.equal(reply.ok, true, JSON.stringify(reply))
+    await until(() => host.archived.some(([id]) => id === sid))
+    return rt.chatOf('b')
+  }
+  const middle = await nextPart('b')
+  const a = said('a-late', 'First late input')
+  const b = said('b-late', 'Second late input')
+  const executions = []
+  const finish = (sid, message, turn) => {
+    emit(sid, 'turn/start', { turn })
+    emit(sid, 'user/message', message)
+    emit(sid, 'turn/end', { turn, reason: { kind: 'completed' } })
+    executions.push([sid, message.source.transferId])
+  }
+  agentOf(middle).followup = message => {
+    if (message.source.transferId === b.id) throw new Error('second input refused')
+    finish(middle, message, 1)
+  }
+  await host.preStep('b', [a, b])
+  assert.deepEqual(executions, [[middle, a.id]])
+  assert.ok(host.state().switching.b)
+  const last = await nextPart(middle)
+  agentOf(last).followup = message => finish(last, message, executions.length + 1)
+  await rt.heldBack()
+  assert.deepEqual(executions, [[middle, a.id], [last, b.id]])
+  assert.deepEqual(agentOf('b').inbox.nextTurn, [])
+})
+
+test('restoring inputs sharing an exchange keeps distinct transfers in order', async t => {
+  const host = await start()
+  t.after(host.stop)
+  const moved = await host.call('new-part', { botId: 'b', sessionId: 'b', manual: true, clean: true })
+  assert.equal(moved.ok, true)
+  await until(() => host.archived.some(([id]) => id === 'b'))
+  host.agentOf(host.rt.chatOf('b')).followup = () => { throw new Error('target refused input') }
+  const first = said('m1', 'Original request', 'shared-exchange')
+  const second = said('m2', 'Resume note', 'shared-exchange')
+  first.source.transferId = 'request'
+  second.source.transferId = 'resume'
+  await host.preStep('b', [first, second])
+  const parked = host.agentOf('b').inbox.nextTurn
+  assert.deepEqual(parked.map(m => m.id), ['m1', 'm2'])
+  await host.preStep('b', [{ ...first, id: 'retry' }])
+  assert.deepEqual(parked.map(m => m.id), ['m1', 'm2'])
+  const legacy = said('old', 'Legacy input', 'legacy-exchange')
+  await host.preStep('b', [legacy])
+  await host.preStep('b', [{ ...legacy, id: 'old-copy' }])
+  assert.deepEqual(parked.map(m => m.id), ['old', 'm1', 'm2'])
+})
+
+for (const failure of ['successor refusal', 'disk full', 'plugin unload']) {
+  test(`late input on an earlier part survives ${failure} and reaches the successor once`, async t => {
+    const host = await start()
+    t.after(host.stop)
+    await moveWorkspace(host)
+    await host.preStep('b', [said('first', 'start the move')])
+    await until(() => host.archived.some(([id]) => id === 'b') && !host.state().switching?.b)
+
+    const old = host.agentOf('b')
+    const successor = host.agentOf(host.rt.chatOf('b'))
+    const late = said('late', 'arrived after the switch')
+    let refuse = failure === 'successor refusal'
+    const followup = successor.followup.bind(successor)
+    successor.followup = message => {
+      if (refuse) throw new Error('successor refused the input')
+      successor.inbox.append('next-turn', message)
+      followup(message)
+    }
+    if (failure === 'disk full') host.fail.flush = new Error('disk full')
+    if (failure === 'plugin unload') host.fail.flush = true
+    const save = host.rt.save
+    const saveSpy = t.mock.method(host.rt, 'save', () => {
+      if (failure === 'plugin unload') throw new Error(INACTIVE)
+      return save()
+    })
+    const warnSpy = failure === 'plugin unload'
+      ? t.mock.method(host.rt, 'warn', () => { throw new Error(INACTIVE) })
+      : undefined
+
+    assert.deepEqual(await host.preStep('b', [late]), { kind: 'enter', messages: [] })
+    assert.deepEqual(old.inbox.nextTurn, [late])
+    assert.ok(host.rt.state.switching.b)
+    assert.ok(saveSpy.mock.callCount() > 0)
+    if (warnSpy) assert.equal(warnSpy.mock.callCount(), 0)
+    const deliveries = () => successor.calls.filter(([kind, message]) => kind === 'followup' && text(message) === text(late))
+    assert.equal(deliveries().length, refuse ? 0 : 1)
+
+    refuse = false
+    host.fail.flush = false
+    t.mock.restoreAll()
+    await host.rt.heldBack()
+    assert.deepEqual(old.inbox.nextTurn, [])
+    assert.equal(host.state().switching.b, undefined)
+    assert.equal(deliveries().length, 1)
+  })
 }
 
 test('a move that fails while the plugin unloads hands its input back to the part it left', async (t) => {
@@ -315,6 +586,63 @@ test('a marked earlier part hands its kept input on after a restart, once, and i
   assert.deepEqual(inboxTexts(second.agentOf('b')), [])
   assert.deepEqual(second.archived, [['b', { stopActivity: true }]])
   assert.deepEqual(second.state().switching, {})
+})
+
+test('a refused Bot delivery executes and settles once after restart', async t => {
+  let host = await start({ onFollowup(sid, message) {
+    if (sid !== 'b' && message.source?.coordWorkId === 'fg:b') throw new Error('new part refused delivery')
+  } })
+  t.after(() => host.stop())
+  const db = host.rt.coordDb
+  const { work: { workId } } = db.ensureForegroundWork({ botId: 'b', sessionId: 'b' })
+  db.receiveMessage({ workId, kind: 'ask', wake: true, payload: { role: 'ask_back', renderedText: 'Ask once' } })
+  await host.rt.kickScheduler()
+  const original = host.agentOf('b').calls.find(([, m]) => m.source.coordWorkId === workId)[1]
+  await moveWorkspace(host)
+  host.emit('b', 'turn/start', { turn: 1 })
+  await host.preStep('b', [original])
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await until(() => host.state().switching.b && host.agentOf('b').inbox.nextTurn.length === 1
+    && host.warnings.some(w => w.includes('new part refused delivery')))
+  assert.deepEqual(host.agentOf('b').inbox.nextTurn, [original])
+  assert.equal(db.getWork(workId).status, 'running')
+  const sid = host.rt.chatOf('b')
+  const home = host.home
+  await host.stop({ keep: true })
+
+  const queued = []
+  const events = []
+  host = await start({ home, services: { sessionQuery: {
+    observeSession: async id => ({ events: id === sid ? events : [], inheritedEventCount: 0 }),
+  } }, onFollowup(id, message) {
+    if (id === sid && message.source?.coordWorkId === workId) queued.push(message)
+  } })
+  const executions = []
+  let settlements = 0
+  const finishQueued = () => {
+    for (const message of queued.splice(0)) {
+      const turn = executions.length + 1
+      const before = host.rt.coordDb.getWork(workId).status
+      for (const [type, data] of [
+        ['turn/start', { turn }], ['user/message', message],
+        ['turn/end', { turn, reason: { kind: 'completed' } }],
+      ]) {
+        events.push({ seq: events.length + 1, type, data })
+        host.emit(sid, type, data)
+      }
+      executions.push(message.source.idempotencyKey)
+      if (before === 'running' && host.rt.coordDb.getWork(workId).status === 'idle') settlements++
+    }
+  }
+  await host.rt.adoptLiveWork()
+  await host.rt.kickScheduler()
+  finishQueued()
+  await host.rt.heldBack()
+  finishQueued()
+  assert.deepEqual(executions, [original.source.idempotencyKey])
+  assert.equal(settlements, 1)
+  assert.equal(host.rt.coordDb.getWork(workId).status, 'idle')
+  assert.deepEqual(host.agentOf('b').inbox.nextTurn, [])
 })
 
 test('a marked part that stayed current is woken for its kept input, once, in order', async (t) => {

@@ -16,6 +16,7 @@ import {
   indexRoster,
   partForRoster,
   pendingFailedByChat,
+  persistPrefs,
   pruneRemovedChatDrafts,
   seenKeyOf,
   startComputerBridge,
@@ -34,6 +35,14 @@ function makeStorage(initial = {}) {
     removeItem: k => { map.delete(k) },
   }
 }
+
+test('the cached team default Agent preset is available before the first roster pull', () => {
+  const storage = makeStorage()
+  persistPrefs({ defaultBotPreset: 'research' }, storage)
+  assert.equal(createTeamStore({ storage }).roster.getSnapshot().prefs.defaultBotPreset, 'research')
+  persistPrefs({}, storage)
+  assert.equal(createTeamStore({ storage }).roster.getSnapshot().prefs.defaultBotPreset, undefined)
+})
 
 test('team-core roster helpers resolve multi-part bots, rooms, and seenKey consistently', () => {
   const indexed = indexRoster({

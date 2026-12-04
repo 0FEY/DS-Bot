@@ -79,9 +79,12 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
   assert.equal(roundEventText('Beacon', 'stopped'), '你停下了 Beacon 的工作')
   // Archived group-chat parts in ds-bot/src/host/parts.js emit { kind: 'relay', reply: { kind, ... } }
   assert.equal(relayReplyText({ kind: 'failed', name: 'Beacon', text: '额度用尽' }), 'Beacon 无法回答：额度用尽')
-  assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 没有回答，也没有叫谁；用 @名字 叫一个成员来回答')
+  assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 没有回答，也没有给其他成员分配任务。用户可以用 @名字 指定由哪位成员回答。')
   assert.equal(relayReplyText({ kind: 'paused', idle: true, name: 'Beacon', names: ['Coder'], count: 6 }), 'Beacon、Coder 来回 6 次没有进展，先停下了。你发言后继续')
   assert.equal(cleanPreview('[Browser handoff] verification — 完成 GitHub 两步验证\nAnswer: done'), '需要验证 · 完成 GitHub 两步验证')
   assert.equal(cleanPreview('[Answer to question card] 从哪里开始?\nAnswer: 读 AGENTS.md'), '读 AGENTS.md')
+
+  setLang('en')
+  assert.equal(roundEventText('Beacon', 'admin-passed'), 'Beacon did not answer or delegate to anyone. The user can address a member with @Name.')
   setLang('system')
 })

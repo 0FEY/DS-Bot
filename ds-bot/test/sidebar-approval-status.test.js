@@ -283,6 +283,28 @@ test('a chat\'s marks come from the inbox: what stops it, what does not, and its
   assert.deepEqual(lines(group, { roomId: 'r1' }), ['Waiting for your answer', 'Paused', true])
 })
 
+test('a group secret marks only the Inbox, while a second private request still marks the Bot chat', () => {
+  const bot = { id: 'reviewer', name: 'Reviewer', sectionId: 'sec-1', createdAt: 1 }
+  const room = { id: 'r1', name: 'Review Group', members: [bot.id], createdAt: 2 }
+  const group = { id: 'group-key', roomId: room.id, sessionId: 'room-reviewer', status: 'pending' }
+  const own = { id: 'own-key', sessionId: bot.id, status: 'pending' }
+  const groupItem = ['secret', group.id, { botId: bot.id }]
+  const ownItem = ['secret', own.id, { botId: bot.id, sessionId: bot.id }]
+  const rosterOnlyGroup = { ...waiting(groupItem), secretRequests: { [bot.id]: [group] } }
+  const tree = renderSidebar({ bots: [bot], rooms: [room], sections: [{ id: 'sec-1', name: 'Review' }], rosterExtra: rosterOnlyGroup })
+  const [botRow] = walk(tree, node => node.props?.['data-bot-id'] === bot.id)
+  assert.ok(botRow)
+  assert.doesNotMatch(botRow.props['aria-label'], /Waiting for your approval/)
+  assert.equal(walk(botRow, node => classes(node).includes('bt-badge-alert')).length, 0)
+  assert.equal(walk(tree, node => node.props?.['data-kind'] === 'alert').length, 0)
+  assert.equal(waitsOf(rosterOnlyGroup, { roomId: room.id }).any, false)
+  const [badge] = walk(tree, node => classes(node).includes('bt-ib-badge'))
+  assert.equal(textOf(badge), '1')
+
+  const mixed = { ...waiting(groupItem, ownItem), secretRequests: { [bot.id]: [group, own] } }
+  assert.equal(waitsOf(mixed, { botId: bot.id }).blocking?.ref, own.id)
+})
+
 test('a Bot with a pending skill learning proposal shows alert badge, approval status text, and wait dot', () => {
   const reviewer = { id: 'reviewer', name: 'Reviewer', createdAt: 1 }
   const learning = waiting(['learning', 'p1', { botId: 'reviewer' }])
@@ -466,6 +488,43 @@ test('a collapsed sidebar section surfaces alert status for pending learning and
     rosterExtra: waiting(['learning', 'p1', { botId: 'hidden-bot' }]),
   })
   assert.equal(walk(hiddenOnly, node => classes(node).includes('bt-sec-status')).length, 0)
+})
+
+test('a collapsed section pile shows Bots that need the user first, then working Bots, and names their state', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(['approval', 'a1', { botId: 'dee' }]),
+    statusMap: new Map([['cy', { running: true }]]),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'cy', 'ana'])
+  assert.match(faces[0].props.title, /Dee.*Waiting for your approval/)
+  assert.match(faces[1].props.title, /Cy.*Working/)
+  assert.equal(faces[2].props.title, 'Ana')
+  assert.equal(textOf(walk(pile, node => classes(node).includes('bt-sec-pile-more'))), '+1')
+  assert.equal(pile.props['aria-hidden'], true)
+})
+
+test('a collapsed section pile puts a Bot stopped on the user before Bots with only deferred cards', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(
+      ['learning', 'p1', { botId: 'ana' }],
+      ['learning', 'p2', { botId: 'ben' }],
+      ['learning', 'p3', { botId: 'cy' }],
+      ['question', 'q1', { botId: 'dee', sessionId: 'dee' }],
+    ),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'ana', 'ben'])
+  assert.equal(faces[0].props.title, 'Dee · Waiting for your answer')
+  assert.equal(faces[1].props.title, 'Ana · Waiting for your approval')
 })
 
 test('a background task approval does not mask a foreground question, and still shows approval when idle', () => {

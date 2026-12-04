@@ -4,7 +4,7 @@
 
 English | [中文](README.zh.md) · [Docs](docs/README.md) · [Vision](docs/vision.md) · [Known issues](docs/known-issues.md) · [Contributing](CONTRIBUTING.md)
 
-![version](https://img.shields.io/badge/version-v0.4.5-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
+![version](https://img.shields.io/badge/version-v0.4.6-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.5-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
 
 DS Bot is an open-source project built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), available as a standalone desktop app or as a DSH plugin. It turns DSH into a team of long-lived bots that you create, talk to and work with.
 
@@ -84,7 +84,9 @@ The same local gateway serves versioned `/v1/*` REST + SSE endpoints, Streamable
 
 Each bot is a long-lived identity with one continuous conversation—no session lists or manual session switching. When context fills up, DS Bot condenses or moves to a fresh part automatically while earlier history stays readable and searchable. Each bot keeps its own saved profile (model, thinking level, instructions, working folder and permission preset), separate from the host's DSH installation profile.
 
-Each bot can have its own working folder and permission preset — just tell the bot when you want to switch folders. A bot that looks after several projects can also get extra folders and work in all of them at once. Slow shell commands move to native background jobs automatically, new messages queue or steer cleanly while a bot is busy, and you can delegate parallel work across multiple bots or type `/side` to ask a side question. Bots also maintain long-term memory, render interactive charts/tables/forms in replies, run scheduled tasks, and can be organized into collapsible sidebar sections.
+To give a bot a clean start yourself, for example before an unrelated task, type `/new-part` in its own chat once it is idle. The new part opens without a handoff note or earlier messages; the bot keeps its profile, instructions and long-term memory, its scheduled tasks move along, and earlier parts stay readable and searchable. Everything else that reaches a bot continues its current conversation: your messages, its scheduled tasks, IM private chats, local API calls to the bot and other bots' messages from outside a group go into its own chat, and anything sent to a group, from any of these, goes into its conversation in that group. There is no setting that opens a new part for every call: give independent jobs to separate bots or groups, or type `/new-part` before each one. `/new-part` is not offered in group chats, IM or the mobile app.
+
+Each bot can have its own working folder and permission preset — just tell the bot when you want to switch folders. A bot that looks after several projects can also get extra folders and work in all of them at once. Slow shell commands move to native background jobs automatically, new messages queue or steer cleanly while a bot is busy, and you can delegate parallel work across multiple bots or type `/side` to ask a side question. Bots also maintain long-term memory, render interactive charts/tables/forms in replies, run scheduled tasks (`/scheduled-task` opens a chat's tasks), and can be organized into collapsible sidebar sections.
 
 ![Bot details: model, memory, usage](docs/images/details.png)
 
@@ -96,11 +98,13 @@ You can rename Chief or change its avatar in **Settings → Team → Bots** with
 
 ### Group chats
 
-Every group chat has an admin that answers your messages by default and delegates to members with `@Name`, keeping multi-bot costs under control. You can also `@` any member directly, or use **+ → Reference a chat** to attach another chat as context.
+Every group chat has an admin that answers your messages by default. Type `@Name` in your message to call a member directly, or use **+ → Reference a chat** to attach another chat as context.
+
+Since v0.4.3, `@Name` in a Bot's group reply is display-only. Bots use `delegate_work` to assign tasks within the current group. If your v0.4.2 group rules tell Bots to assign work by writing `@Name`, update them to use `delegate_work`. From another chat, a Bot can call `post_to_group` with `intent: "request"` and use `@Name` in the tool's message to choose who should respond.
 
 Select a group in **Settings → Team → Group chats** to set or remove its avatar. Without a photo, the group shows its members’ avatars.
 
-Members mentioned together run in parallel, report progress, and share a group memory, working folder, shared task board (`group_task`), and shared todo list (`group_todo`). For larger projects, a group can run a **Goal** (`/goal`): the admin aligns with you on completion criteria, splits the work into stages, and verifies evidence before moving on.
+When you mention several members in one message, they run in parallel and report progress. Members share a group memory, working folder, task board (`group_task`), and to-do list (`group_todo`). For larger projects, a group can run a **Goal** (`/goal`): the admin aligns with you on completion criteria, splits the work into stages, and verifies evidence before moving on.
 
 ![Group chat: the admin, Chief, hands the work to Writer and Coder](docs/images/group.png)
 

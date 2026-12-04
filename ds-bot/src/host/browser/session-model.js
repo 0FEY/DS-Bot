@@ -42,11 +42,7 @@ function imageInput(part) {
 }
 
 function attachmentsOf(ctx) {
-  try {
-    return ctx.get?.('attachments') ?? ctx.attachments
-  } catch {
-    return ctx.attachments
-  }
+  return serviceOf(ctx, 'attachments')
 }
 
 async function userContent(content, attachments, readsImages) {

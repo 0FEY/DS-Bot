@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
-import { syncBuiltinESMExports } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -11,9 +11,9 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { load } from 'js-yaml'
 import { parse } from 'yaml'
-import { processStartDefault as hostProcessStart, procStatStart as hostProcStatStart, psLstart as hostPsLstart } from '../../ds-bot/src/host/home-lock.js'
+import { createWinProcessTimeProbe as hostCreateWinProcessTimeProbe, processStartDefault as hostProcessStart, procStatStart as hostProcStatStart, psLstart as hostPsLstart, WIN_NATIVE_UNAVAILABLE as HOST_WIN_NATIVE_UNAVAILABLE } from '../../ds-bot/src/host/home-lock.js'
 import { disk } from '../src/copy-tree.mjs'
-import { copySessions, findTeam, importTeam, processStartDefault, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
+import { copySessions, createWinProcessTimeProbe, findTeam, importTeam, processStartDefault, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome, WIN_NATIVE_UNAVAILABLE } from '../src/import.mjs'
 
 const write = (path, text) => {
   mkdirSync(dirname(path), { recursive: true })
@@ -1055,10 +1055,149 @@ describe('finding the team', () => {
 
   test('the Windows probe never spawns a shell for a malformed pid', () => {
     const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
-    for (const pid of [0, -1, 1.5, NaN]) {
+    for (const pid of [0, -1, 1.5, NaN, 0x80000000, Number.MAX_SAFE_INTEGER]) {
       assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
     }
     assert.deepEqual(calls, [])
+  })
+
+  test('the native Windows kernel32 probe uses WaitForSingleObject and GetProcessTimes without spawning PowerShell (#2857)', () => {
+    const makeFakeKoffi = ({
+      open = () => ({ h: 1 }),
+      waitResult = 0x102,
+      exitCodeOk = 1,
+      exitCode = 259,
+      lastError = 0,
+      timesOk = 1,
+      creation = 133820577300000000n,
+      // Deliberately populate lpExitTime with non-zero garbage on live processes to prove we never trust it.
+      exit = 0xdeadbeefcafebaben,
+    } = {}) => {
+      const closed = []
+      const opened = []
+      let currentError = lastError
+      const api = {
+        OpenProcess: (access, inherit, pid) => {
+          opened.push({ access, inherit, pid })
+          const res = typeof open === 'function' ? open({ access, inherit, pid, setError: code => { currentError = code } }) : open
+          return res
+        },
+        WaitForSingleObject: (_h, ms) => {
+          assert.equal(ms, 0)
+          return waitResult
+        },
+        GetExitCodeProcess: (_h, lpExitCode) => {
+          if (!exitCodeOk) return 0
+          lpExitCode[0] = exitCode
+          return 1
+        },
+        GetProcessTimes: (_h, lpCreation, lpExit) => {
+          if (!timesOk) return 0
+          lpCreation[0] = Number(creation & 0xffffffffn)
+          lpCreation[1] = Number((creation >> 32n) & 0xffffffffn)
+          lpExit[0] = Number(exit & 0xffffffffn)
+          lpExit[1] = Number((exit >> 32n) & 0xffffffffn)
+          return 1
+        },
+        CloseHandle: (h) => { closed.push(h); return 1 },
+        GetLastError: () => currentError,
+      }
+      const koffi = {
+        load(dll) {
+          assert.equal(dll, 'kernel32.dll')
+          return {
+            func(sig) {
+              const name = /\b(OpenProcess|WaitForSingleObject|GetExitCodeProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)?.[1]
+              assert.ok(name, `unexpected Win32 signature: ${sig}`)
+              return api[name]
+            },
+          }
+        },
+      }
+      return { koffi, opened, closed }
+    }
+
+    for (const [label, createProbe, startFn, unavailable] of [
+      ['app/import', createWinProcessTimeProbe, processStartDefault, WIN_NATIVE_UNAVAILABLE],
+      ['ds-bot/home-lock', hostCreateWinProcessTimeProbe, hostProcessStart, HOST_WIN_NATIVE_UNAVAILABLE],
+    ]) {
+      // Live process: WAIT_TIMEOUT ignores undefined lpExitTime garbage, returns exact FILETIME, closes handle.
+      const live = makeFakeKoffi({ creation: 133820577300000000n, waitResult: 0x102 })
+      const { calls: psCalls, execFile } = fakeExecFile(['999\n'])
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(live.koffi), execFile }), 'win:133820577300000000', `${label}: live FILETIME`)
+      assert.deepEqual(live.opened, [{ access: 0x00101000, inherit: 0, pid: 4242 }])
+      assert.equal(live.closed.length, 1, `${label}: handle always closed`)
+      assert.equal(psCalls.length, 0, `${label}: PowerShell not spawned when native probe succeeds`)
+
+      // Exited process with lingering handle: WAIT_OBJECT_0 confirms dead (null).
+      const exitedHandle = makeFakeKoffi({ waitResult: 0 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(exitedHandle.koffi), execFile }), null, `${label}: exited handle`)
+      assert.equal(exitedHandle.closed.length, 1)
+
+      // Unexpected WaitForSingleObject failure (WAIT_FAILED): fails closed (undefined).
+      const waitFailed = makeFakeKoffi({ waitResult: 0xffffffff })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(waitFailed.koffi), execFile }), undefined, `${label}: WAIT_FAILED fails closed`)
+      assert.equal(waitFailed.closed.length, 1)
+
+      // SYNCHRONIZE denied (5), fallback to PROCESS_QUERY_LIMITED_INFORMATION (0x1000) + GetExitCodeProcess.
+      const limitedLive = makeFakeKoffi({
+        open: ({ access, setError }) => {
+          if (access === 0x00101000) { setError(5); return null }
+          return { h: 2 }
+        },
+        exitCode: 259,
+      })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(limitedLive.koffi), execFile }), 'win:133820577300000000', `${label}: limited fallback live`)
+      assert.deepEqual(limitedLive.opened.map(entry => entry.access), [0x00101000, 0x1000])
+      assert.equal(limitedLive.closed.length, 1)
+
+      const limitedExited = makeFakeKoffi({
+        open: ({ access, setError }) => {
+          if (access === 0x00101000) { setError(5); return null }
+          return { h: 2 }
+        },
+        exitCode: 0,
+      })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(limitedExited.koffi), execFile }), null, `${label}: limited fallback exited`)
+      assert.equal(limitedExited.closed.length, 1)
+
+      // OpenProcess ERROR_INVALID_PARAMETER (87) -> confirmed exited (null) without retrying.
+      const notFound = makeFakeKoffi({ open: () => null, lastError: 87 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(notFound.koffi), execFile }), null, `${label}: ERROR_INVALID_PARAMETER`)
+      assert.equal(notFound.opened.length, 1)
+
+      // OpenProcess ERROR_ACCESS_DENIED (5) on both rights -> foreign elevated process (null).
+      const denied = makeFakeKoffi({ open: () => null, lastError: 5 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(denied.koffi), execFile }), null, `${label}: ERROR_ACCESS_DENIED`)
+      assert.equal(denied.opened.length, 2)
+
+      // Unknown Win32 error -> fail-closed (undefined) without spawning PowerShell.
+      const unknown = makeFakeKoffi({ open: () => null, lastError: 1450 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(unknown.koffi), execFile }), undefined, `${label}: unknown error fails closed`)
+
+      // GetProcessTimes failure still closes handle and respects access denied vs fail-closed.
+      const timesFailed = makeFakeKoffi({ timesOk: 0, lastError: 1450 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(timesFailed.koffi), execFile }), undefined, `${label}: GetProcessTimes unknown error`)
+      assert.equal(timesFailed.closed.length, 1)
+      const timesDenied = makeFakeKoffi({ timesOk: 0, lastError: 5 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(timesDenied.koffi), execFile }), null, `${label}: GetProcessTimes access denied`)
+      assert.equal(timesDenied.closed.length, 1)
+      assert.equal(psCalls.length, 0)
+
+      // When koffi is unavailable, transparently falls back to PowerShell.
+      const fb = fakeExecFile(['133820577300000000\n'])
+      assert.equal(startFn('win32', 4242, { winNative: () => unavailable, execFile: fb.execFile }), 'win:133820577300000000', `${label}: fallback to PowerShell`)
+      assert.equal(fb.calls.length, 1)
+    }
+  })
+
+  test('the real native Windows kernel32 probe matches processStartDefault on Windows (#2857)', { skip: process.platform !== 'win32' }, () => {
+    const koffi = createRequire(import.meta.url)('koffi')
+    const probe = createWinProcessTimeProbe(koffi)
+    const raw = probe(process.pid)
+    assert.match(String(raw), /^\d+$/u)
+    assert.equal(processStartDefault('win32', process.pid), `win:${raw}`)
+    assert.equal(hostProcessStart('win32', process.pid), `win:${raw}`)
   })
 
   test('the macOS probe pins UTC, waits a loaded-runner budget and fails closed on timeout', () => {

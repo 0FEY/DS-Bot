@@ -1,7 +1,7 @@
 // Kept apart from connectors.js so the Bot settings form can show it without loading
 // the connector pages (widget cells, primitives) into the lazily loaded Settings shell.
 import { createElement as h } from 'react'
-import { SwitchRow } from './switch-row.js'
+import { SwitchRow } from './ui/controls.js'
 import { t } from './i18n.js'
 
 // Bot details → Connectors: one switch per connected connector (default on).
