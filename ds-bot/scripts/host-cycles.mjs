@@ -11,7 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const PLUGIN_ROOT = resolve(import.meta.dirname, '..')
 const JS_EXTENSIONS = ['.js', '.mjs']
@@ -65,7 +65,16 @@ function toPosixRelative(rootDir, absPath) {
 }
 
 function resolveRelativeModule(fromAbs, specifier) {
-  const base = resolve(dirname(fromAbs), specifier)
+  let base
+  try {
+    const resolvedUrl = new URL(specifier, pathToFileURL(fromAbs))
+    resolvedUrl.search = ''
+    resolvedUrl.hash = ''
+    base = fileURLToPath(resolvedUrl)
+  } catch {
+    const stripped = specifier.split(/[?#]/, 1)[0]
+    base = resolve(dirname(fromAbs), stripped)
+  }
   if (existsSync(base) && statSync(base).isFile()) return base
   for (const ext of JS_EXTENSIONS) {
     const withExt = `${base}${ext}`
@@ -109,17 +118,16 @@ export function extractStaticRelativeImports(source, pluginDir = PLUGIN_ROOT) {
 function normalizeAdjacency(graph) {
   const entries = graph instanceof Map ? [...graph.entries()] : Object.entries(graph ?? {})
   const nodeSet = new Set()
-  const adj = new Map()
+  const materialized = new Map()
   for (const [node, targets] of entries) {
     nodeSet.add(node)
-    for (const target of targets ?? []) nodeSet.add(target)
+    const unique = [...new Set(targets ?? [])].sort((a, b) => a.localeCompare(b))
+    materialized.set(node, unique)
+    for (const target of unique) nodeSet.add(target)
   }
   const nodes = [...nodeSet].sort((a, b) => a.localeCompare(b))
-  for (const node of nodes) adj.set(node, [])
-  for (const [node, targets] of entries) {
-    const unique = [...new Set(targets ?? [])].sort((a, b) => a.localeCompare(b))
-    adj.set(node, unique)
-  }
+  const adj = new Map()
+  for (const node of nodes) adj.set(node, materialized.get(node) ?? [])
   return { nodes, adj }
 }
 

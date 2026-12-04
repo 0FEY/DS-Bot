@@ -122,3 +122,36 @@ test('scanHostCycles detects cycles across .js and .mjs re-exports in a temp fix
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('findCycles consumes single-pass iterators only once (including self-loops)', () => {
+  function* once(items) {
+    yield* items
+  }
+  const graph = new Map([
+    ['a.js', once(['b.js'])],
+    ['b.js', once(['a.js'])],
+    ['self.js', once(['self.js'])],
+  ])
+  const cycles = findCycles(graph)
+  assert.equal(cycles.length, 2)
+  assert.deepEqual(cycles.map(c => c.members), [['a.js', 'b.js'], ['self.js']])
+  assert.deepEqual(cycles[0].path, ['a.js', 'b.js', 'a.js'])
+  assert.deepEqual(cycles[1].path, ['self.js', 'self.js'])
+})
+
+test('scanHostCycles resolves relative specifiers with query, hash, and percent-encoding across host and shared', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-host-cycles-url-'))
+  try {
+    mkdirSync(join(dir, 'src', 'host'), { recursive: true })
+    mkdirSync(join(dir, 'src', 'shared'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'host', 'entry.js'), `import '../shared/my%20helper.js?v=1#top'\n`)
+    writeFileSync(join(dir, 'src', 'shared', 'my helper.js'), `import '../host/entry.js?from=shared'\n`)
+
+    const report = scanHostCycles(dir)
+    assert.equal(report.cycles.length, 1)
+    assert.deepEqual(report.cycles[0].members, ['src/host/entry.js', 'src/shared/my helper.js'])
+    assert.deepEqual(report.cycles[0].path, ['src/host/entry.js', 'src/shared/my helper.js', 'src/host/entry.js'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
