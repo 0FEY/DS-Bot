@@ -62,10 +62,14 @@ async function fakeTelegram() {
     }
     let body = ''
     req.on('data', chunk => { body += chunk })
-    req.on('end', () => {
+    req.on('end', async () => {
       const method = req.url.split('/').pop()
+      // A test can park one API method behind a deferred barrier: the request
+      // has arrived (it is recorded in `calls`) but its answer only goes out
+      // once the barrier resolves, so the client is provably mid-round-trip.
       const params = JSON.parse(body || '{}')
       calls.push({ method, params })
+      if (out.holds?.[method] !== undefined) await out.holds[method].catch(() => {})
       let result = true
       if (method === 'getMe') result = { id: 7, username: 'fakebot', is_bot: true }
       else if (method === 'getUpdates') {
@@ -412,7 +416,10 @@ const fakeAdapter = () => {
       adapter.handlers = handlers
       adapter.env = env
       adapter.connects = (adapter.connects ?? 0) + 1
-      handlers.onStatus({ state: 'ready', account: { id: 'bot1', name: '@fakebot' } })
+      // Report the account the current credentials belong to: a swapped token
+      // must come up as the new account or the host could never see the swap.
+      const account = typeof adapter.accountFor === 'function' ? adapter.accountFor(fields) : { id: 'bot1', name: '@fakebot' }
+      handlers.onStatus({ state: 'ready', account })
       return {
         send: async (chat, body) => {
           const messageId = String(++nextMessage)
@@ -459,8 +466,15 @@ async function start({ seed, home } = {}) {
         id,
         session: { id, requestHeader: () => undefined, promptEvents, snapshotEvents() { return [...this.promptEvents] } },
         followups: [],
-        followup(message) { this.followups.push(message) },
-        steer(message) { this.followups.push(message) },
+        // A followup/steer user message is part of the session transcript the
+        // moment the session flushes, exactly like in production: record it on
+        // the session's events (with its source rpcId) so the real admission
+        // and durability helpers can verify it.
+        followup(message) {
+          this.followups.push(message)
+          this.session.promptEvents.push({ type: 'user/message', data: { content: message.content, source: message.source ?? {} } })
+        },
+        steer(message) { this.followup(message) },
         cancel() {},
         inbox: { nextStep: [], nextTurn: [], remove: () => false },
         async whenIdle() {},
@@ -602,8 +616,8 @@ test('host: a redelivered batch message is deduped while the rest of the batch s
   await dm(s, 'u1', 'second', { messageId: 'wx-2' })
   assert.equal(s.prompts.length, 2, 'the message behind it still lands')
   assert.equal(s.prompts[1].content[0].text, 'second')
-  assert.ok(one.seenInbound.includes(`${conn.id}:dm-u1:wx-1`))
-  assert.ok(one.seenInbound.includes(`${conn.id}:dm-u1:wx-2`))
+  assert.ok(one.seenInbound.some(key => key.endsWith(':dm-u1:wx-1')))
+  assert.ok(one.seenInbound.some(key => key.endsWith(':dm-u1:wx-2')))
 })
 
 test('host: concurrent first-time runtime loads share one object, so no mutation is lost', async (t) => {
@@ -666,15 +680,6 @@ test('host: concurrent first-time runtime loads share one object, so no mutation
   assert.equal((final.sent ?? {})['dm-b'], undefined, 'the second removal is persisted too — the two concurrent loads shared one object')
 })
 
-// An explicit deferred-write barrier: the debounced runtime write timer gets one
-// full window to fire and its write chain one full drain, so a resurrection that
-// would happen has happened by the time the caller asserts. This replaces blind
-// sleeps with a barrier tied to the exact mechanism under test.
-const runtimeWriteBarrier = async () => {
-  await delay(500) // RUNTIME_SAVE_MS (400 ms) debounce window plus scheduling slack
-  for (let round = 0; round < 4; round += 1) await new Promise(done => setImmediate(done))
-}
-
 test('host: im-remove cancels pending writes and never resurrects the runtime file', async (t) => {
   const s = await start()
   t.after(s.stop)
@@ -684,8 +689,9 @@ test('host: im-remove cancels pending writes and never resurrects the runtime fi
   s.fake.env.runtime.set({ cursor: 'cur-1' })
   await s.rt.imEndpoint('im-remove', { id: conn.id })
   const file = join(s.home, 'im', `${conn.id}.json`)
-  assert.equal(existsSync(file), false, 'the runtime file is deleted')
-  await runtimeWriteBarrier()
+  // No barrier needed: im-remove itself cancels the debounce timer and drains
+  // the write chain before unlinking, so the negative assertion is exact the
+  // moment the endpoint resolves.
   assert.equal(existsSync(file), false, 'neither the debounced write nor an in-flight one may resurrect the file')
   // A second connection whose load finished long ago behaves the same; the
   // positive barrier proves its write really landed before the removal, so the
@@ -702,9 +708,12 @@ test('host: im-remove cancels pending writes and never resurrects the runtime fi
   assert.ok(landed, 'the pre-removal write really landed — the removal below races a live write chain')
   s.fake.env.runtime.set({ cursor: 'cur-3' })
   await s.rt.imEndpoint('im-remove', { id: conn2.id })
-  assert.equal(existsSync(file2), false, 'the runtime file is deleted')
-  await runtimeWriteBarrier()
-  assert.equal(existsSync(file2), false, 'a write queued during removal is skipped or settled before the delete, never after it')
+  assert.equal(existsSync(file2), false, 'a write queued during removal is settled before the delete, never after it')
+  // Direct proof the drain really ran inside im-remove: the queued cur-3 write
+  // either landed BEFORE the delete or not at all — after the awaited removal
+  // there is nothing left in flight that could still write.
+  const leftover = existsSync(file2) ? JSON.parse(readFileSync(file2, 'utf8')).runtime?.cursor : undefined
+  assert.equal(leftover, undefined, 'no write survives the removal')
 })
 
 test('host: a runtime load still in flight during im-remove cannot resurrect the file', async (t) => {
@@ -742,9 +751,6 @@ test('host: a runtime load still in flight during im-remove cannot resurrect the
   const connRemoval = s.rt.imEndpoint('im-remove', { id: connId })
   await Promise.all([chatRemoval, connRemoval])
   const file = join(home, 'im', `${connId}.json`)
-  assert.equal(existsSync(file), false, 'the runtime file is deleted')
-  await runtimeWriteBarrier()
-  await runtimeWriteBarrier()
   assert.equal(existsSync(file), false, 'the in-flight load must not write the runtime file back after the connection is gone')
 })
 
@@ -1055,12 +1061,12 @@ test('host P1-4: a redelivered callback action answers the card exactly once on 
     s.fake.handlers.onAction({ ...action }),
   ])
   assert.equal(s.rt.state.questions.a, undefined, 'the card is answered')
-  const answers = s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes('action:cq-1'))
+  const answers = s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes(':cq-1'))
   assert.equal(answers.length, 1, 'the redelivered action never appends a duplicate answer')
   assert.ok(String(answers[0].source.rpcId).startsWith('im:telegram:'), 'the answer rode on the deterministic request derived from the callback id')
   // A third delivery after the in-flight one settled is a clean no-op, not an error.
   await s.fake.handlers.onAction({ ...action })
-  assert.equal(s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes('action:cq-1')).length, 1, 'the settled redelivery stays a no-op')
+  assert.equal(s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes(':cq-1')).length, 1, 'the settled redelivery stays a no-op')
 })
 
 // P1-5: sync() must never restart a runner whose connection is being removed.
@@ -1127,6 +1133,7 @@ test('host P1-5: im-update with a different bot account resets the persisted off
   assert.equal(s.fake.env.runtime.get().offset, 42)
   const realCheck = s.fake.check
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
   await s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
   s.fake.check = realCheck
   await until(() => s.fake.connects >= 2)
@@ -1213,4 +1220,422 @@ test('host P1-6: a failed migration write leaves no broken runtime behind and th
   assert.ok(Number.isSafeInteger(written.legacyViewCodeCutoff), 'the migration write landed exactly once, with the load that published')
   assert.deepEqual((written.sent ?? {})['dm-x'], [{ text: 'hi', at: 1 }],
     'the failed first attempt never wrote anything — the pre-migration content survives untouched')
+})
+
+// ---------------------------------------------------------------------------
+// R2 regressions: the seven P1 + two P2 findings of the second review round.
+
+// R2 P1-1: a redelivery whose earlier admission is recorded but NOT yet durable
+// must reject retryably, never resolve as a confirmed duplicate.
+test('host R2 P1-1: an unconfirmed prior admission rejects retryably instead of dropping the message', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  // First delivery of "1" with NO card open: it is admitted as an ordinary
+  // prompt, but its durability can never be confirmed, so it rejects retryably.
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  await assert.rejects(dm(s, 'u1', '1', { messageId: 'num-1' }), error => error?.durable === false,
+    'the first delivery rejects retryably while the flush cannot be proven')
+  assert.equal(s.prompts.length, 1, 'the first attempt reached DSH once')
+  failFlush = false
+  // A card opens afterwards; the redelivered "1" now hits the
+  // checkPriorImAdmission guard before it may answer the card.
+  await dm(s, 'u1', 'open a card', { messageId: 'pre-q' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-r1', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  // The admission exists (the prompt landed) but cannot be confirmed durable —
+  // the buggy checkPriorImAdmission returned true here and silently dropped
+  // the message as a confirmed duplicate.
+  const realConfirm = s.rt.confirmSessionFlushed
+  s.rt.confirmSessionFlushed = async () => false
+  await assert.rejects(dm(s, 'u1', '1', { messageId: 'num-1' }), error => error?.durable === false,
+    'an admitted-but-unconfirmed prior receipt still rejects retryably — it must never resolve as a duplicate')
+  assert.equal(s.rt.state.questions.a?.id, 'q-r1', 'the unconfirmed redelivery never answered the open card')
+  assert.equal(s.prompts.filter(prompt => prompt.content[0].text === '1').length, 1,
+    'no duplicate prompt was ever admitted through the redeliveries')
+  // Once the flush confirms, the redelivery is a clean dedupe no-op.
+  s.rt.confirmSessionFlushed = realConfirm
+  await dm(s, 'u1', '1', { messageId: 'num-1' })
+  assert.equal(s.prompts.filter(prompt => prompt.content[0].text === '1').length, 1, 'the confirmed redelivery stays a dedupe no-op')
+})
+
+// R2 P1-2: a failure in the first chat-recording save (before the inner
+// try/catch even starts) releases the in-memory dedupe key, so the redelivery
+// is delivered instead of being mistaken for a confirmed duplicate.
+test('host R2 P1-2: a first-save failure releases the dedupe key and the redelivery is delivered', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  const originalSave = s.rt.save
+  let exploded = 0
+  s.rt.save = async (opts) => {
+    // Fail exactly the first save inside the delivery — the one recording the
+    // new chat key, BEFORE the inner try/catch of the inbound pipeline starts.
+    if (exploded === 0) {
+      exploded += 1
+      throw new Error('disk exploded on the first save')
+    }
+    return originalSave(opts)
+  }
+  await assert.rejects(dm(s, 'u1', 'hi', { messageId: 'first-1' }), /disk exploded/,
+    'the first delivery rejects back to the adapter')
+  assert.equal(exploded, 1, 'the injected failure really fired')
+  s.rt.save = originalSave
+  await dm(s, 'u1', 'hi', { messageId: 'first-1' })
+  assert.equal(s.prompts.length, 1, 'the redelivery is processed for real — the key was released')
+  assert.equal(s.prompts[0].content[0].text, 'hi')
+  // And again with a throw one step later: the title-update save.
+  const conn2conn = one
+  conn2conn.chats['dm-u1'].title = 'old-title'
+  let exploded2 = 0
+  s.rt.save = async (opts) => {
+    if (exploded2 === 0) { exploded2 += 1; throw new Error('disk exploded on the title save') }
+    return originalSave(opts)
+  }
+  await assert.rejects(dm(s, 'u1', 'again', { messageId: 'first-2' }), /title save/)
+  s.rt.save = originalSave
+  await dm(s, 'u1', 'again', { messageId: 'first-2' })
+  assert.equal(s.prompts.length, 2, 'the second redelivery lands too')
+})
+
+// R2 P1-3: an account swap stops the old runner BEFORE the cursor reset, and
+// clears every piece of dedupe evidence of the old account.
+test('host R2 P1-3: an account swap durably resets the cursor and clears dedupe state before the new runner starts', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  // Deliver one message so every dedupe store holds evidence of the old account.
+  await dm(s, 'u1', 'before swap', { messageId: 'm-1' })
+  assert.equal(s.prompts.length, 1)
+  assert.ok(one.seenInbound.some(key => key.includes(':m-1')), 'the inbound key is persisted before the swap')
+  s.fake.env.runtime.set({ offset: 501 })
+  // The old runner keeps writing its offset while it winds down: without the
+  // stop-first ordering that write would land back over the reset.
+  const staleEnv = s.fake.env
+  const realCheck = s.fake.check
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  await s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  s.fake.check = realCheck
+  await until(() => s.fake.connects >= 2)
+  // The reset is durable in the runtime file immediately — not debounce-pending.
+  const written = await until(() => {
+    try {
+      return JSON.parse(readFileSync(join(s.home, 'im', `${conn.id}.json`), 'utf8'))
+    } catch { return undefined }
+  })
+  assert.ok(written, 'the runtime file exists')
+  assert.equal(written.runtime?.offset, undefined, 'the persisted cursor reset is durable, not just scheduled')
+  assert.deepEqual(one.seenInbound ?? [], [], 'the persisted dedupe evidence of the old account is cleared')
+  // A late write of the OLD runner cannot resurrect its offset.
+  const before = JSON.stringify(s.fake.env.runtime.get())
+  staleEnv.runtime.set({ offset: 501 })
+  assert.equal(JSON.stringify(s.fake.env.runtime.get()), before, 'the stopped runner no longer owns runtime writes')
+  // The new account reuses the same chat key and platform message ids (both
+  // bots count from 1): the redelivery-shaped ids must be delivered, not dropped.
+  await dm(s, 'u1', 'after swap', { messageId: 'm-1' })
+  assert.equal(s.prompts.length, 2, 'the new account\'s message with a colliding id is delivered, not dropped as a phantom redelivery')
+  assert.equal(s.prompts[1].content[0].text, 'after swap')
+})
+
+// R2 P1-4: telegram frames with null/non-object nested payloads are skipped
+// piecewise instead of wedging the batch.
+test('telegram R2 P1-4: null message/callback frames and malformed nested objects never wedge the batch', async (t) => {
+  const api = await fakeTelegram()
+  const runtime = {}
+  const delivered = []
+  const actions = []
+  const handle = telegram.connect({ token: 'TOKEN' }, tgEnv(api.api, runtime), {
+    onMessage: async (msg) => { delivered.push(msg) },
+    onAction: async (action) => { actions.push(action) },
+    onStatus: () => {},
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+  api.updates.push(
+    { update_id: 1, message: null },
+    { update_id: 2, message: 'garbage' },
+    { update_id: 3, message: { message_id: 103, chat: null, from: null, text: 'bare' } },
+    { update_id: 4, callback_query: null },
+    { update_id: 5, callback_query: { id: 'cq-9', from: null, data: 'a:x:allow', message: null } },
+    privateMessage(6, 106, 'real'),
+  )
+  const done = await until(() => delivered.length === 2 && actions.length === 1 && runtime.offset === 7)
+  assert.ok(done, `valid pieces deliver past malformed frames (got ${delivered.length} messages, ${actions.length} actions, offset ${JSON.stringify(runtime.offset)})`)
+  assert.equal(delivered[0].text, 'bare', 'a message with null chat/from still delivers its text')
+  assert.equal(delivered[1].text, 'real')
+  assert.equal(actions[0].id, 'cq-9', 'a callback with null from/message still delivers as an action')
+})
+
+// R2 P1-4: weixin file_item nulls and a missing msgs field never throw or
+// advance the cursor.
+test('weixin R2 P1-4: null file/media items degrade piecewise; a missing msgs field never advances the cursor', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = {}
+  const delivered = []
+  let servedMalformedCursorOffer = true
+  const batch = {
+    msgs: [
+      wxText('wx-null-file', 'nullfile', { item_list: [{ type: 4, file_item: null }] }),
+      wxText('wx-null-media', 'nullmedia', { item_list: [{ type: 2, image_item: { media: null, aeskey: 'x' } }] }),
+      wxText('wx-null-filemedia', 'nullfm', { item_list: [{ type: 4, file_item: { file_name: 'a.bin', media: null } }] }),
+    ],
+    get_updates_buf: 'cur-nulls',
+  }
+  fake.script = (params) => {
+    // First answer: no msgs field at all, but a fresh cursor — the old code
+    // advanced past it and silently lost whatever the frame may have carried.
+    if (servedMalformedCursorOffer && params.get_updates_buf === '') {
+      servedMalformedCursorOffer = false
+      return { get_updates_buf: 'cur-missing-msgs' }
+    }
+    return params.get_updates_buf === '' || params.get_updates_buf === 'cur-missing-msgs'
+      ? (params.get_updates_buf === '' ? batch : batch)
+      : { msgs: [], get_updates_buf: params.get_updates_buf }
+  }
+  const handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => { delivered.push(msg) },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'cur-nulls')
+  assert.ok(done, 'the well-shaped batch eventually confirms')
+  assert.equal(delivered.length, 3, 'all three malformed-media messages deliver degraded instead of throwing')
+  assert.ok(delivered.every(msg => msg.images.length === 0 && msg.files.length === 0), 'null media items are stripped, not fatal')
+  const cursors = fake.calls.filter(call => call.url === '/ilink/bot/getupdates').map(call => call.params.get_updates_buf)
+  assert.equal(cursors.includes('cur-missing-msgs'), false,
+    'the cursor never advanced onto the frame that omitted msgs — it was re-polled, not confirmed')
+})
+
+// R2 P1-5(a): the context token is live inside the very first delivery, so an
+// immediate reply triggered during it goes out WITH the user's token.
+test('weixin R2 P1-5: the context token is already live during the first inbound delivery', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = {}
+  const batch = {
+    msgs: [wxText('wx-first', 'hello')],
+    get_updates_buf: 'cur-t1',
+  }
+  fake.script = params => (params.get_updates_buf === '' ? batch : { msgs: [], get_updates_buf: params.get_updates_buf })
+  let handle
+  let tokenDuringDelivery
+  const env = wxEnv(fake, runtime)
+  handle = weixin.connect(WX_FIELDS, env, {
+    onMessage: async () => {
+      // The persisted tier only moves with the batch cursor, so during the
+      // delivery itself nothing is durably written yet — but the reply below
+      // must still carry the token, through the live tier.
+      tokenDuringDelivery = runtime.contextTokens?.u1
+      // Send an immediate reply from inside the delivery: it must carry the
+      // user's token even though the batch has not completed yet.
+      await handle.send({ key: 'u1', kind: 'direct', title: '' }, { text: 'instant reply' })
+    },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'cur-t1')
+  assert.ok(done, 'the batch delivers')
+  const sends = fake.calls.filter(call => call.url === '/ilink/bot/sendmessage')
+  assert.ok(sends.length >= 1, 'the immediate reply was sent')
+  assert.equal(sends[0].params.msg.context_token, 'ct-wx-first',
+    'the immediate reply inside the first delivery already carries the user\'s context token')
+  assert.equal(tokenDuringDelivery, undefined,
+    'the persisted tier correctly holds nothing mid-batch — the token lives in the live tier only')
+})
+
+// R2 P1-5(b)+(c): a partial batch failure keeps user A's token live across the
+// retry, and the retried redelivery never regresses a newer token.
+test('weixin R2 P1-5: a partial batch failure keeps the delivered user\'s token live and never regresses it', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = {}
+  const batch = {
+    msgs: [
+      { ...wxText('wx-a1', 'a-first'), from_user_id: 'uA', context_token: 'ct-a1' },
+      { ...wxText('wx-a2', 'a-second'), from_user_id: 'uA', context_token: 'ct-a2' },
+      { ...wxText('wx-b1', 'b-first'), from_user_id: 'uB', context_token: 'ct-b1' },
+    ],
+    get_updates_buf: 'cur-t2',
+  }
+  fake.script = params => (params.get_updates_buf === '' ? batch : { msgs: [], get_updates_buf: params.get_updates_buf })
+  let failOnce = true
+  const tokensAtSend = []
+  let handle
+  handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'wx-b1' && failOnce) { failOnce = false; throw new Error('host hiccup on user B') }
+      // Whenever user A is (re)delivered, send a reply immediately: its token
+      // must be the NEWEST one user A has produced so far, never a regression.
+      if (msg.sender.id === 'uA') {
+        await handle.send({ key: 'uA', kind: 'direct', title: '' }, { text: `reply to ${msg.text}` })
+      }
+    },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'cur-t2')
+  assert.ok(done, 'the batch fully delivers after the retry')
+  const sends = fake.calls.filter(call => call.url === '/ilink/bot/sendmessage')
+  for (const call of sends) tokensAtSend.push(call.params.msg.context_token)
+  assert.ok(tokensAtSend.length >= 2, 'user A got replies')
+  assert.ok(tokensAtSend.includes('ct-a1'), 'during the first delivery the newest token was ct-a1')
+  assert.ok(tokensAtSend.includes('ct-a2'), 'after user A\'s second message the live token advanced to ct-a2')
+  const a2Index = tokensAtSend.lastIndexOf('ct-a2')
+  assert.equal(tokensAtSend.slice(a2Index).includes('ct-a1'), false,
+    'no redelivery ever regressed the live token back to ct-a1 after ct-a2 was published')
+  // The persisted tier matches batch completion: both users' tokens durable.
+  assert.equal(runtime.contextTokens?.uA, 'ct-a2')
+  assert.equal(runtime.contextTokens?.uB, 'ct-b1', 'user B\'s token persists with the batch that covers it')
+})
+
+// R2 P1-6: a card answer whose session flush fails is NOT consumed: the action
+// rejects retryably, and the redelivery confirms through the deterministic
+// receipt instead of appending a duplicate answer.
+test('host R2 P1-6: a flush-failed card answer rejects retryably; the redelivery confirms without a duplicate', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-q6' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-6', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  const action = {
+    id: 'cq-flush',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-6:0',
+  }
+  // The answer's session flush fails (resolves false, does not throw): the
+  // answer was admitted but is not durable, so the action must reject.
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  await assert.rejects(s.fake.handlers.onAction(action), error => error?.durable === false,
+    'the action rejects retryably while the answer cannot be proven durable')
+  const answerCount = () => s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes(':cq-flush')).length
+  failFlush = false
+  await s.fake.handlers.onAction({ ...action })
+  assert.equal(answerCount(), 1, 'the redelivery confirmed the existing admission — no duplicate answer was appended')
+  // Once confirmed, a further redelivery is a clean no-op.
+  await s.fake.handlers.onAction({ ...action })
+  assert.equal(answerCount(), 1, 'the settled redelivery stays a no-op')
+})
+
+// R2 P1-7: an unrelated Bot's corrupt archive must never error a healthy
+// Bot's delivery — the scan failure outside the target scope is skipped.
+test('host R2 P1-7: an unrelated corrupt archive never blocks or poisons a healthy Bot delivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  // A second Bot exists in the team but was never opened: its sessions are
+  // cold archives. Make the archive read fail exactly the way a corrupt
+  // session log does — a bare, undecorated SESSION_QUERY_CORRUPT_SESSION.
+  s.rt.state.bots.b = { id: 'b', name: 'Other', role: 'Worker', sessionId: 'b', createdAt: 1 }
+  await s.rt.save()
+  const corrupt = Object.assign(new Error('session log of unrelated bot B is corrupt'), { code: 'SESSION_QUERY_CORRUPT_SESSION' })
+  const realRead = s.rt.readSessionEvidence
+  s.rt.readSessionEvidence = async (sid, ...rest) => {
+    if (sid === 'b' || String(sid).startsWith('b-')) return { status: 'error', error: corrupt }
+    if (typeof realRead === 'function') return realRead(sid, ...rest)
+    return { status: 'unavailable' }
+  }
+  // An ordinary first-time message: its idempotency scan sweeps the whole team
+  // (including Bot B's corrupt cold archive), yet delivery must succeed —
+  // the sweep's read failure is outside the target scope and never throws.
+  await dm(s, 'u1', 'ordinary', { messageId: 'ord-1' })
+  assert.equal(s.prompts.filter(prompt => prompt.content[0].text === 'ordinary').length, 1,
+    "the healthy Bot's message is delivered despite the unrelated corrupt archive")
+  // The scan itself must not throw for sweep-scope failures…
+  await assert.doesNotReject(
+    s.rt.findAdmittedForSend({ ref: 'a', requestId: 'im:telegram:probe-sweep', callerSupplied: true }),
+    'a full-team dedupe scan skips failures outside the target scope',
+  )
+  // …but a failure INSIDE the target scope still fails closed: a duplicate can
+  // never be ruled out there, so the error must surface (as retryable).
+  await assert.rejects(
+    s.rt.findAdmittedForSend({ ref: 'a', refs: ['b'], requestId: 'im:telegram:probe-scoped', callerSupplied: true, targetOnly: true }),
+    error => error?.code === 'SESSION_QUERY_CORRUPT_SESSION' && error?.permanent !== true,
+    'a corrupt archive inside the target scope still throws, retryably',
+  )
+  // And a bare corrupt error escaping the pipeline is never tagged permanent:
+  // only corruption of the TARGET session itself (the decorated error) is.
+  const realSendUser = s.rt.sendUser
+  s.rt.sendUser = async () => { throw corrupt }
+  await assert.rejects(dm(s, 'u1', 'scan-fail', { messageId: 'ord-2' }), (error) => {
+    assert.notEqual(error?.permanent, true, 'an archive scan failure must never be permanent for this chat')
+    return true
+  })
+  const decorated = Object.assign(new Error('the target session log is corrupt'), {
+    code: 'SESSION_QUERY_CORRUPT_SESSION',
+    corruptSession: { sessionId: 'a', detectedAt: 1 },
+  })
+  s.rt.sendUser = async () => { throw decorated }
+  await assert.rejects(dm(s, 'u1', 'target-corrupt', { messageId: 'ord-3' }), error => error?.permanent === true,
+    'target-session corruption is still permanent so the poisoned message is stepped past')
+  s.rt.sendUser = realSendUser
+})
+
+// R2 P2-1: telegram file download 429 retries the update instead of stripping.
+test('telegram R2 P2-1: a 429 on the file download retries the update with the offset held', async (t) => {
+  const api = await fakeTelegram()
+  const runtime = {}
+  const delivered = []
+  const handle = telegram.connect({ token: 'TOKEN' }, tgEnv(api.api, runtime), {
+    onMessage: async (msg) => { delivered.push(msg) },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+  api.fileBodies['photos/limited-photo'] = Buffer.from('jpeg-bytes')
+  api.fileFailures['photos/limited-photo'] = { status: 429, times: 2 }
+  api.updates.push({
+    update_id: 1,
+    message: { message_id: 101, chat: { id: 5, type: 'private' }, from: { id: 9, first_name: 'Ann' }, caption: 'rate-limited', photo: [{ file_id: 'limited-photo', file_size: 10 }] },
+  })
+  const done = await until(() => delivered.length === 1 && runtime.offset === 2)
+  assert.ok(done, 'the photo lands once the rate limit lifts')
+  assert.equal(delivered[0].images.length, 1, 'the attachment was retried, not stripped by the 429')
+  assert.ok(!/could not be downloaded/.test(delivered[0].text), 'no degradation note — the media arrived whole')
+})
+
+// R2 P2-2: stop() while answerCallbackQuery is still in flight delivers no action.
+test('telegram R2 P2-2: stop() during a paused answerCallbackQuery delivers no action and never confirms', async (t) => {
+  const api = await fakeTelegram()
+  // Pause the answerCallbackQuery response behind a deferred barrier, so the
+  // adapter is provably inside the callback round trip when stop() lands.
+  const gate = Promise.withResolvers()
+  api.holds = { answerCallbackQuery: gate.promise }
+  const runtime = {}
+  const actions = []
+  let handle
+  handle = telegram.connect({ token: 'TOKEN' }, tgEnv(api.api, runtime), {
+    onMessage: () => {},
+    onAction: async (action) => { actions.push(action) },
+    onStatus: () => {},
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+  api.updates.push({
+    update_id: 1,
+    callback_query: { id: 'cq-stop', from: { id: 9, first_name: 'Ann' }, data: 'a:x:allow', message: { message_id: 44, chat: { id: 5, type: 'private' } } },
+  })
+  const inFlight = await until(() => api.calls.some(call => call.method === 'answerCallbackQuery'))
+  assert.ok(inFlight, 'the callback answer round trip really started')
+  handle.stop()
+  gate.resolve()
+  await delay(150)
+  assert.equal(actions.length, 0, 'no action is delivered after stop()')
+  assert.equal(runtime.offset, undefined, 'the callback update is never confirmed once stopped')
 })

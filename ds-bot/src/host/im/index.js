@@ -1188,10 +1188,12 @@ export function install(rt) {
     const origin = cardOrigin(sessionId, card)
     return origin !== undefined && origin.conn.id === conn.id && origin.chatKey === chat.key
   }
-  const rememberRequest = (requestId, conn, chatKey, senderId, roomCardOrigin) => {
+  const rememberRequest = (requestId, conn, chatKey, senderId, roomCardOrigin, sessionId) => {
     // The binding is captured when the message arrives, not when it is admitted: a chat
     // rebound while the message waits in the queue still answers the target that asked.
-    requests.set(requestId, { connId: conn.id, chatKey, senderId, binding: bindingOf(conn, chatKey), at: Date.now(), ...(roomCardOrigin === undefined ? {} : { roomCardOrigin }) })
+    // `sessionId` lets the card-answer durability pre-check scan the right session
+    // even after the answered question or view has left the state.
+    requests.set(requestId, { connId: conn.id, chatKey, senderId, binding: bindingOf(conn, chatKey), at: Date.now(), ...(roomCardOrigin === undefined ? {} : { roomCardOrigin }), ...(sessionId === undefined ? {} : { sessionId }) })
     while (requests.size > REQUESTS_MAX) requests.delete(requests.keys().next().value)
   }
   const restoreCardRoomOrigin = (sessionId, saved) => {
@@ -1603,8 +1605,50 @@ export function install(rt) {
   // redelivered action after a crash answers the card through the same
   // idempotency receipt instead of appending the answer a second time.
   const cardAnswerRequestId = (conn, actionId) => typeof actionId === 'string' && actionId.trim() !== ''
-    ? `im:${conn.platform}:${conn.id}:action:${actionId.trim()}`
+    ? `im:${conn.platform}:${conn.id}:action:${conn.account?.id ?? ''}:${actionId.trim()}`
     : `im:${conn.platform}:${randomUUID()}`
+
+  // Same proof-validity rule the inbound message path uses, hoisted so the
+  // card-answer durability check shares it exactly.
+  const isDurableImProofValid = (sid, reqId, userMessage = false) => {
+    if (typeof rt.isDurableProofStillValid === 'function') {
+      return rt.isDurableProofStillValid(sid, reqId, userMessage)
+    }
+    if (userMessage === true) return true
+    return typeof sid === 'string' && sid !== '' && rt.isSupersededPart?.(sid) !== true
+  }
+
+  // A card answer riding on a deterministic action receipt must never be
+  // appended twice and never be acked before it is durable. The receipt scan
+  // is scoped to the session the card lives on, so an unrelated Bot's corrupt
+  // archive can never throw here. Returns 'confirmed' when the exact answer
+  // is already durably recorded, 'unconfirmed' when it reached DSH but its
+  // flush cannot be proven yet, and 'absent' when nothing of it exists.
+  // Retryable rejection of a card action whose answer reached the session but
+  // cannot be proven durable: the adapter holds its cursor and redelivers, and
+  // the deterministic receipt check then confirms instead of re-answering.
+  const undurableActionError = () => Object.assign(
+    new Error('the card answer was admitted but is not durably confirmed yet'),
+    { durable: false },
+  )
+  const confirmActionAdmission = async (sessionId, requestId) => {
+    if (typeof rt.findAdmittedForSend !== 'function') return 'absent'
+    const admitted = await rt.findAdmittedForSend({
+      ref: sessionId,
+      refs: [sessionId],
+      requestId,
+      callerSupplied: true,
+      targetOnly: true,
+    })
+    if (admitted?.admitted !== true) return 'absent'
+    let confirmed = admitted.durable === true
+      && isDurableImProofValid(admitted.sessionId, requestId, admitted.userMessage === true)
+    if (!confirmed && admitted.sessionId !== undefined) {
+      const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, requestId) === true
+      confirmed = flushed && isDurableImProofValid(admitted.sessionId, requestId, false)
+    }
+    return confirmed ? 'confirmed' : 'unconfirmed'
+  }
 
   const answerViewCard = async (conn, chat, cardKey, index, senderId, actionId) => {
     if (openCard(conn, chat.key, cardKey) === undefined) return false
@@ -1620,14 +1664,34 @@ export function install(rt) {
   const submitViewCard = async (conn, chat, cardKey, found, choice, senderId, actionId) => {
     if (openCard(conn, chat.key, cardKey) === undefined || found.view.issueDraft !== undefined) return false
     if (!canAnswerCard(found.sessionId, found.view, conn, chat)) return false
+    const deterministic = typeof actionId === 'string' && actionId.trim() !== ''
     const requestId = cardAnswerRequestId(conn, actionId)
-    rememberRequest(requestId, conn, chat.key, senderId, found.view.imOrigin)
+    if (deterministic) {
+      // Before re-invoking the answer, check whether THIS exact action's
+      // receipt already reached the session: a redelivery after a flush error
+      // or a crash confirms the flush instead of appending the answer again.
+      const prior = await confirmActionAdmission(found.sessionId, requestId)
+      if (prior === 'confirmed') {
+        await settleCard(conn.id, cardKey, choice.label)
+        await settledEdits(conn)
+        return 'answered'
+      }
+      if (prior === 'unconfirmed') throw undurableActionError()
+    }
+    rememberRequest(requestId, conn, chat.key, senderId, found.view.imOrigin, found.sessionId)
     try {
       await rt.answerView(found.sessionId, found.view.id, choice.action, choice.values, requestId)
+      if (deterministic) {
+        // A session flush that failed silently (resolved false instead of
+        // throwing) must not be acked: the action stays unconsumed and the
+        // redelivery confirms through the receipt instead.
+        const verdict = await confirmActionAdmission(found.sessionId, requestId)
+        if (verdict !== 'confirmed') throw undurableActionError()
+      }
       await settleCard(conn.id, cardKey, choice.label)
       await settledEdits(conn)
     } catch (error) {
-      requests.delete(requestId)
+      if (error?.durable !== false) requests.delete(requestId)
       if (error?.code === 'bot/stale') {
         await settleCard(conn.id, cardKey, text('answered'))
         await sendCardReply(conn, chat, text('stale'))
@@ -1694,20 +1758,48 @@ export function install(rt) {
     if (held === undefined) return false
     const found = questionById(held.cardKey.slice(2))
     if (found === undefined) {
+      // The question already left the state. For a redelivered button action
+      // this can mean its own answer landed but the runtime file lost the
+      // settlement: confirm through the deterministic receipt (the route
+      // record still names the session) instead of dropping the action or
+      // re-answering blindly. A genuinely unknown card still reads 'stale'.
+      if (typeof actionId === 'string' && actionId.trim() !== '') {
+        const requestId = cardAnswerRequestId(conn, actionId)
+        const known = requests.get(requestId)
+        if (known?.sessionId !== undefined) {
+          const prior = await confirmActionAdmission(known.sessionId, requestId)
+          if (prior === 'confirmed') return 'answered'
+          if (prior === 'unconfirmed') throw undurableActionError()
+        }
+      }
       await sendCardReply(conn, chat, text('stale'))
       return 'stale'
     }
     const valid = labels.filter(label => (found.question.options ?? []).some(option => option.label === label))
     if (valid.length === 0) return false
     if (!canAnswerCard(found.sessionId, found.question, conn, chat)) return false
+    const deterministic = typeof actionId === 'string' && actionId.trim() !== ''
     const requestId = cardAnswerRequestId(conn, actionId)
-    rememberRequest(requestId, conn, chat.key, senderId, found.question.imOrigin)
+    if (deterministic) {
+      const prior = await confirmActionAdmission(found.sessionId, requestId)
+      if (prior === 'confirmed') {
+        await settleCard(conn.id, held.cardKey, valid.join(', '))
+        await settledEdits(conn)
+        return 'answered'
+      }
+      if (prior === 'unconfirmed') throw undurableActionError()
+    }
+    rememberRequest(requestId, conn, chat.key, senderId, found.question.imOrigin, found.sessionId)
     try {
       await rt.answerQuestion(found.sessionId, found.question.id, { selected: valid }, requestId)
+      if (deterministic) {
+        const verdict = await confirmActionAdmission(found.sessionId, requestId)
+        if (verdict !== 'confirmed') throw undurableActionError()
+      }
       await settleCard(conn.id, held.cardKey, valid.join(', '))
       await settledEdits(conn)
     } catch (error) {
-      requests.delete(requestId)
+      if (error?.durable !== false) requests.delete(requestId)
       if (error?.code === 'bot/stale') {
         await settleCard(conn.id, held.cardKey, text('answered'))
         await sendCardReply(conn, chat, text('stale'))
@@ -1776,8 +1868,14 @@ export function install(rt) {
   // Session log corruption can never heal by redelivering the same message:
   // mark it permanent so a polling adapter acks the poisoned update instead of
   // re-reading it forever and blocking every message behind it.
+  // Only corruption of the TARGET session itself — the decorated error carries
+  // the quarantined session's record — can never heal by redelivering, so only
+  // that is permanent. A bare corrupt error thrown while the admission scan
+  // read an unrelated archive must NOT poison this chat's delivery: the scan
+  // error never even says which archive failed, so it stays retryable and the
+  // redelivery simply re-scans.
   const markUnretryable = (error) => {
-    if (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT' || rt.isCorruptSessionError?.(error) === true) {
+    if (error?.corruptSession !== undefined || error?.cause?.corruptSession !== undefined) {
       error.permanent = true
     }
     throw error
@@ -1788,7 +1886,12 @@ export function install(rt) {
   // in-flight attempt, and only the surviving delivery is processed.
   const onMessage = (conn) => (msg) => {
     const platformMsgId = msg.messageId !== undefined && String(msg.messageId).trim() !== '' ? String(msg.messageId).trim() : ''
-    const inboundKey = platformMsgId !== '' ? `${conn.id}:${msg.chat.key}:${platformMsgId}` : ''
+    // The dedupe key carries the account behind the connection: a swapped-in
+    // account reuses the same chat keys and overlapping platform message ids,
+    // and its messages must never be mistaken for the old account's
+    // redeliveries.
+    const accountKey = conn.account?.id !== undefined && conn.account?.id !== null ? String(conn.account.id) : ''
+    const inboundKey = platformMsgId !== '' ? `${conn.id}:${accountKey}:${msg.chat.key}:${platformMsgId}` : ''
     // Deduplicate platform redeliveries BEFORE card-answer or command handlers so a
     // redelivered ordinary message (e.g. "1") can never answer a newly opened card (#2077).
     if (inboundKey !== '') {
@@ -1810,7 +1913,19 @@ export function install(rt) {
     return delivery
   }
 
+  // ANY failure anywhere in the inbound pipeline — including the first
+  // chat-recording save before the inner try/catch even starts — must release
+  // the in-memory dedupe key, or a redelivery is mistaken for a confirmed
+  // duplicate and dropped without ever reaching DSH.
   const processInbound = async (conn, msg, inboundKey) => {
+    try {
+      return await processInboundInner(conn, msg, inboundKey)
+    } catch (error) {
+      if (inboundKey !== '') seenInboundIds.delete(inboundKey)
+      throw error
+    }
+  }
+  const processInboundInner = async (conn, msg, inboundKey) => {
     if (!paired(conn, msg.sender.id)) {
       if (msg.chat.kind === 'group' && !msg.mentioned) return
       if (!requested(conn, msg)) return
@@ -1845,43 +1960,29 @@ export function install(rt) {
     const releaseInboundSeen = () => {
       if (inboundKey !== '') seenInboundIds.delete(inboundKey)
     }
-    const isDurableImProofValid = (sid, reqId, userMessage = false) => {
-      if (typeof rt.isDurableProofStillValid === 'function') {
-        return rt.isDurableProofStillValid(sid, reqId, userMessage)
-      }
-      if (userMessage === true) return true
-      return typeof sid === 'string' && sid !== '' && rt.isSupersededPart?.(sid) !== true
-    }
-    const checkPriorImAdmission = async ({ allowTargetOnlyFallback = false } = {}) => {
+    const checkPriorImAdmission = async () => {
       if (inboundKey === '' || typeof rt.findAdmittedForSend !== 'function') return false
       const priorRequestId = `im:${conn.platform}:${inboundKey}`
       const targetRef = target?.botId ?? target?.roomId
-      let admitted
-      try {
-        admitted = await rt.findAdmittedForSend({
-          ref: targetRef,
-          requestId: priorRequestId,
-          callerSupplied: true,
-        })
-      } catch (error) {
-        // When an unrelated Bot's cold archive is unreadable, check both this chat's current
-        // target AND any recorded former bindings (`chat.pastTargets` and connection-level
-        // `conn.pastBotIds` for direct chats) so a corrupt unrelated Bot never bricks cards
-        // here while a corrupt former explicit or implicit binding still fails closed.
-        if (!allowTargetOnlyFallback || targetRef === undefined) throw error
-        const relevantRefs = [
-          targetRef,
-          ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
-          ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
-        ]
-        admitted = await rt.findAdmittedForSend({
-          ref: targetRef,
-          refs: relevantRefs,
-          requestId: priorRequestId,
-          callerSupplied: true,
-          targetOnly: true,
-        })
-      }
+      // The receipt scan is scoped to this chat's current target AND its
+      // recorded former bindings (`chat.pastTargets` and connection-level
+      // `conn.pastBotIds` for direct chats): a redelivery can only have been
+      // admitted where this chat pointed when it first arrived, so scanning
+      // the whole team's cold archives is never needed — and must never
+      // happen, because one unrelated Bot's corrupt archive would otherwise
+      // throw here and brick THIS chat's healthy delivery.
+      const relevantRefs = [
+        targetRef,
+        ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
+        ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
+      ].filter(ref => ref !== undefined)
+      const admitted = await rt.findAdmittedForSend({
+        ref: targetRef,
+        refs: relevantRefs,
+        requestId: priorRequestId,
+        callerSupplied: true,
+        targetOnly: true,
+      })
       if (admitted?.admitted === true) {
         let confirmed = admitted.durable === true
           && isDurableImProofValid(admitted.sessionId, priorRequestId, admitted.userMessage === true)
@@ -1889,20 +1990,20 @@ export function install(rt) {
           const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, priorRequestId) === true
           confirmed = flushed && isDurableImProofValid(admitted.sessionId, priorRequestId, false)
         }
-        if (confirmed) await persistInboundSeen()
+        // The request already reached DSH, so a retry never risks a duplicate —
+        // but until the receiving Session confirms its flush, the admission is
+        // not durable. Resolving success here — even a dedupe-success — would
+        // let the adapter ack the update past a message a host crash can still
+        // lose, so only a CONFIRMED admission may drop the redelivery; an
+        // unconfirmed one rejects retryably exactly like the first delivery.
+        if (!confirmed) {
+          throw Object.assign(
+            new Error('the message reached DSH but is not durably confirmed yet'),
+            { durable: false },
+          )
+        }
+        await persistInboundSeen()
         return true
-      }
-      // The request already reached DSH, so a retry never risks a duplicate — but
-      // until the receiving Session confirms its flush, the admission is not
-      // durable. Answering success here would let the adapter ack the update past
-      // a message a host crash can still lose, so the adapter is told to hold its
-      // cursor and redeliver; the deterministic receipt check then confirms
-      // without prompting again.
-      if (admitted?.admitted === true) {
-        throw Object.assign(
-          new Error('the message reached DSH but is not durably confirmed yet'),
-          { durable: false },
-        )
       }
       return false
     }
@@ -1913,7 +2014,7 @@ export function install(rt) {
       // so let them reach `answerViewCode` directly without scanning unrelated cold histories.
       // Only guard ambiguous legacy `V<n>` view replies before `answerViewCode`.
       if (!isReservedCardCommand && /^V[1-9]\d*(?=\s|$)/i.test(trimmedStart)) {
-        if (await checkPriorImAdmission({ allowTargetOnlyFallback: true })) return
+        if (await checkPriorImAdmission()) return
       }
       if (await answerViewCode(conn, msg.chat, trimmedStart, msg.sender.id)) {
         await persistInboundSeen()
@@ -1968,7 +2069,7 @@ export function install(rt) {
         // Before letting a bare numeric message answer an open card, suppress redelivered
         // ordinary messages already admitted into DSH (even if `conn.seenInbound` was lost
         // across restart) so a redelivered "1" never answers a newly opened card (#2077).
-        if ((held !== undefined || privacyPending) && await checkPriorImAdmission({ allowTargetOnlyFallback: true })) return
+        if ((held !== undefined || privacyPending) && await checkPriorImAdmission()) return
         if (privacyPending) {
           await sendCardReply(conn, msg.chat, text('privacyApprovalRefused'))
           await persistInboundSeen()
@@ -2101,7 +2202,8 @@ export function install(rt) {
   const onAction = (conn) => (action) => {
     const actionId = typeof action.id === 'string' && action.id.trim() !== '' ? action.id.trim() : ''
     if (actionId === '') return processAction(conn, action, actionId)
-    const actionKey = `${conn.id}:${actionId}`
+    const accountKey = conn.account?.id !== undefined && conn.account?.id !== null ? String(conn.account.id) : ''
+    const actionKey = `${conn.id}:${accountKey}:${actionId}`
     if (seenActionIds.has(actionKey)) return Promise.resolve()
     const inFlight = actionInFlight.get(actionKey)
     if (inFlight !== undefined) return inFlight
@@ -2694,13 +2796,35 @@ export function install(rt) {
           if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
         }
         if (secretSwapped || accountSwapped) {
+          // The account behind this connection changed. Before the cursor
+          // reset is even written, the OLD runner must be stopped: it owns
+          // in-flight polls that would otherwise write the old account's
+          // offset back over the reset while they wind down. `stop` revokes
+          // its runtime writes synchronously (adapterAlive goes false), so no
+          // late write of the old runner can land after this point.
+          try {
+            if (runners.has(conn.id)) await stop(conn.id)
+          } catch (error) {
+            rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
+          }
+          // Dedupe state is keyed by connection id, not by the account behind
+          // it: the new account's messages and callbacks arrive with the same
+          // chat keys and overlapping platform ids, so every piece of
+          // dedupe evidence of the old account — the in-memory id sets and
+          // the persisted `seenInbound` — must go, or the new account's
+          // first messages are silently dropped as phantom redeliveries.
+          for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
+          for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
+          conn.seenInbound = []
           try {
             const data = await dataOf(conn.id)
-            if (data.runtime.offset !== undefined || data.runtime.cursor !== undefined) {
-              delete data.runtime.offset
-              delete data.runtime.cursor
-              scheduleWrite(conn.id)
-            }
+            delete data.runtime.offset
+            delete data.runtime.cursor
+            // The reset must be durable BEFORE the new runner starts: a
+            // debounce-only write can be lost to a crash, and the resurrected
+            // old offset would ack the new account's backlog without ever
+            // delivering it.
+            await writeRuntime(conn.id)
           } catch (error) {
             rt.warn('ds-bot: im runtime for %s could not be reset for the new account: %s', conn.id, error)
           }

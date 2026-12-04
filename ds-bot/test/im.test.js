@@ -4543,7 +4543,7 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   await dm(s, 'u1', '1', { messageId: 'num-msg-1' })
   assert.equal(s.prompts.at(-1).content[0].text, '1')
   const numReqId = s.prompts.at(-1).requestId
-  assert.equal(one.seenInbound?.includes(`${one.id}:dm-u1:num-msg-1`), true, 'persisted seenInbound written once session flush confirmed true')
+  assert.equal(one.seenInbound?.some(key => key.endsWith(':dm-u1:num-msg-1')), true, 'persisted seenInbound written once session flush confirmed true')
   // Register a REAL open question card with IM via the real turn + state.questions + save path.
   s.imTurn('a')
   s.fake.sent.length = 0
@@ -4552,7 +4552,7 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   await waitFor(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')), { label: 'question card must actually be registered and sent to IM' })
   // Simulate crash/restart before `conn.seenInbound` was persisted: strip seenInbound AND record
   // `numReqId` in DSH's persisted session events on a fresh runtime sharing the same home!
-  one.seenInbound = one.seenInbound.filter(k => k !== `${one.id}:dm-u1:num-msg-1`)
+  one.seenInbound = one.seenInbound.filter(k => !k.endsWith(':dm-u1:num-msg-1'))
   await s.rt.save()
   await s.close()
   const sRestart = await start({ home: s.home })
@@ -4633,7 +4633,7 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
     'an admitted-but-unflushed message must reject retryably, never resolve as success',
   )
   assert.deepEqual(flushedSessions, ['a'], 'confirmSessionFlushed must flush exact receiving session S1 ("a"), NEVER moved foreground S2')
-  assert.equal(oneR.seenInbound?.includes(`${one.id}:dm-u1:unflushed-s1-1`), false, 'unflushed S1 must NOT persist seenInbound even though S2 flushes true')
+  assert.equal(oneR.seenInbound?.some(key => key.endsWith(':dm-u1:unflushed-s1-1')), false, 'unflushed S1 must NOT persist seenInbound even though S2 flushes true')
   sRestart.ctx.sessionController.prompt = origPromptR
 
   // 7) An unrelated Bot B with a corrupt cold archive must NOT block fresh `!card` or numbered card replies on Bot A!

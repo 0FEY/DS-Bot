@@ -423,26 +423,35 @@ export function install(rt) {
       }
     }
 
-    const candidates = new Map() // sid -> { immutable: boolean }
-    const addCandidate = (sid, immutable = false) => {
+    // `scoped` marks candidates inside the caller's target scope (the session,
+    // its owning Bot/room history, and explicit refs). The team-wide dedupe
+    // sweep for `im:` receipts adds candidates OUTSIDE that scope: a read
+    // failure there — one unrelated Bot's corrupt archive — must never throw
+    // back into a healthy chat's delivery, while a failure inside the scope
+    // still fails closed because a duplicate there can never be ruled out.
+    const candidates = new Map() // sid -> { immutable: boolean, scoped: boolean }
+    const addCandidate = (sid, immutable = false, scoped = true) => {
       if (typeof sid !== 'string' || sid === '') return
       const existing = candidates.get(sid)
-      if (existing === undefined) candidates.set(sid, { immutable })
-      else if (immutable) existing.immutable = true
-    }
-    const addBotCandidates = (bot) => {
-      if (bot === undefined) return
-      addCandidate(rt.chatOf(bot.id), false)
-      for (const seg of [...(bot.segments ?? [])].reverse().slice(0, 6)) {
-        addCandidate(seg?.sessionId, true)
+      if (existing === undefined) candidates.set(sid, { immutable, scoped })
+      else {
+        if (immutable) existing.immutable = true
+        if (scoped) existing.scoped = true
       }
     }
-    const addRoomCandidates = (room) => {
+    const addBotCandidates = (bot, scoped = true) => {
+      if (bot === undefined) return
+      addCandidate(rt.chatOf(bot.id), false, scoped)
+      for (const seg of [...(bot.segments ?? [])].reverse().slice(0, 6)) {
+        addCandidate(seg?.sessionId, true, scoped)
+      }
+    }
+    const addRoomCandidates = (room, scoped = true) => {
       if (room === undefined) return
-      addCandidate(rt.sessionOfRoom?.(room), false)
+      addCandidate(rt.sessionOfRoom?.(room), false, scoped)
       if (Array.isArray(room?.parts)) {
         for (const part of [...room.parts].reverse().slice(0, 4)) {
-          addCandidate(typeof part === 'string' ? part : part?.sessionId, true)
+          addCandidate(typeof part === 'string' ? part : part?.sessionId, true, scoped)
         }
       }
       if (room?.segments !== null && typeof room?.segments === 'object') {
@@ -450,7 +459,7 @@ export function install(rt) {
         for (const list of segLists) {
           if (!Array.isArray(list)) continue
           for (const seg of [...list].reverse().slice(0, 4)) {
-            addCandidate(seg?.sessionId, true)
+            addCandidate(seg?.sessionId, true, scoped)
           }
         }
       }
@@ -468,8 +477,8 @@ export function install(rt) {
       }
     }
     if (isImRequest && !targetOnly) {
-      for (const bot of Object.values(state.bots ?? {})) addBotCandidates(bot)
-      for (const room of Object.values(state.rooms ?? {})) addRoomCandidates(room)
+      for (const bot of Object.values(state.bots ?? {})) addBotCandidates(bot, false)
+      for (const room of Object.values(state.rooms ?? {})) addRoomCandidates(room, false)
     }
 
     const agents = ctx.get?.('agents')
@@ -523,7 +532,7 @@ export function install(rt) {
       const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (!read || read.status === 'unavailable') return { admitted: false }
       if (read.status === 'error') {
-        readFailure ??= read.error
+        if (meta.scoped !== false && readFailure === undefined) readFailure = read.error
         continue
       }
       const classified = classifyAdmittedEvidence(read.events)

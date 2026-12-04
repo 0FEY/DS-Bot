@@ -61,7 +61,11 @@ export default {
         if (download) {
           if (!response.ok) {
             await discardBody(response)
-            throw Object.assign(new Error(`Telegram answered ${response.status}`), { status: response.status, permanent: response.status >= 400 && response.status < 500 })
+            // 429 (and any 5xx/network failure further down) can succeed on a
+            // retry: only a genuine client error is permanent. Marking 429
+            // permanent stripped the attachment and advanced the offset past
+            // a message that a retry would have delivered whole.
+            throw Object.assign(new Error(`Telegram answered ${response.status}`), { status: response.status, permanent: response.status >= 400 && response.status < 500 && response.status !== 429 })
           }
           const got = await readCappedBytes(response, limit)
           if (got.overLimit || got.bytes === undefined) {
@@ -143,7 +147,8 @@ export default {
       const images = []
       const files = []
       const notes = []
-      const photo = Array.isArray(message.photo) && message.photo.length > 0 ? message.photo.reduce((a, b) => ((b.file_size ?? 0) > (a.file_size ?? 0) ? b : a)) : undefined
+      const photoItems = Array.isArray(message.photo) ? message.photo.filter(item => item !== null && typeof item === 'object') : []
+      const photo = photoItems.length > 0 ? photoItems.reduce((a, b) => ((b?.file_size ?? 0) > (a?.file_size ?? 0) ? b : a)) : undefined
       if (photo?.file_id !== undefined) {
         const got = await fetchMedia(photo, 'photo')
         if (got.data !== undefined) images.push({ mediaType: 'image/jpeg', data: Buffer.from(got.data).toString('base64') })
@@ -172,14 +177,22 @@ export default {
 
     const onUpdate = async (update) => {
       if (update.message !== undefined) {
+        // A null or non-object payload cannot even be identified: skip the
+        // piecewise instead of throwing — one malformed frame must never wedge
+        // every valid update behind it.
+        if (update.message === null || typeof update.message !== 'object') {
+          env.log?.warn?.('ds-bot im: telegram skipped a malformed message frame')
+          return
+        }
         const message = update.message
-        const chat = message.chat ?? {}
+        const chat = (message.chat !== null && typeof message.chat === 'object') ? message.chat : {}
         const kind = chat.type === 'private' ? 'direct' : 'group'
-        const from = message.from ?? {}
+        const from = (message.from !== null && typeof message.from === 'object') ? message.from : {}
         const raw = String(message.text ?? message.caption ?? '')
+        const entities = Array.isArray(message.entities) ? message.entities : []
         const mentioned = kind === 'group' && (
           (selfName !== '' && raw.includes(selfName))
-          || (message.entities ?? []).some(entity => entity.type === 'mention' && raw.slice(entity.offset, entity.offset + entity.length) === selfName)
+          || entities.some(entity => entity?.type === 'mention' && raw.slice(entity.offset, entity.offset + entity.length) === selfName)
           || message.reply_to_message?.from?.is_bot === true && selfName !== '' && message.reply_to_message?.from?.username === selfName.slice(1)
           || /^\/\w+@/.test(raw) && raw.toLowerCase().includes(selfName.toLowerCase())
         )
@@ -197,10 +210,14 @@ export default {
         return
       }
       if (update.callback_query !== undefined) {
+        if (update.callback_query === null || typeof update.callback_query !== 'object') {
+          env.log?.warn?.('ds-bot im: telegram skipped a malformed callback frame')
+          return
+        }
         const query = update.callback_query
-        const message = query.message ?? {}
-        const chat = message.chat ?? {}
-        const from = query.from ?? {}
+        const message = (query.message !== null && typeof query.message === 'object') ? query.message : {}
+        const chat = (message.chat !== null && typeof message.chat === 'object') ? message.chat : {}
+        const from = (query.from !== null && typeof query.from === 'object') ? query.from : {}
         await call('answerCallbackQuery', { callback_query_id: query.id }).catch(() => {})
         // Answering the callback was another network round trip: the adapter may
         // have been stopped while it was in flight, and delivering the action now

@@ -226,14 +226,33 @@ export default {
     const mediaTrustBases = [env.config?.cdn, env.config?.api, env.config?.baseUrl, fields.baseUrl]
     const runtime = () => env.runtime.get()
     const setRuntime = patch => env.runtime.set(patch)
-    const contextTokens = () => runtime().contextTokens ?? {}
-    const remember = (userId, token) => {
-      if (token === undefined || token === '') return
-      const next = {}
-      for (const [key, value] of Object.entries(contextTokens())) {
-        if (key !== userId) next[key] = value
+    // Context tokens live in two tiers. The LIVE tier (memory, seeded from the
+    // persisted one) is what sends use: it must already hold the token of the
+    // message currently being delivered, or an immediate reply triggered
+    // inside that very delivery would go out without a context token. The
+    // PERSISTED tier only ever moves forward together with the batch cursor
+    // that covers it, so a restart can never resurrect a state where an older
+    // redelivered message's token overwrites a newer persisted one — whatever
+    // cursor the file holds, the file's tokens are consistent with it.
+    const persistedTokens = () => runtime().contextTokens ?? {}
+    const liveTokens = { ...persistedTokens() }
+    const contextTokens = () => liveTokens
+    // Publish a token into the live tier the moment its message is delivered
+    // (strict serial delivery order makes this monotonic per user). Nothing
+    // is written to the runtime here: persistence happens batch-wise below.
+    const publishLive = (userId, token) => {
+      if (typeof token !== 'string' || token === '') return
+      liveTokens[userId] = token
+    }
+    // Persist the batch's tokens — newest in batch order per user — together
+    // with the cursor advance that covers them.
+    const persistTokens = (tokens) => {
+      const next = { ...persistedTokens() }
+      for (const [userId, token] of tokens) {
+        if (typeof token !== 'string' || token === '') continue
+        delete next[userId]
+        next[userId] = token
       }
-      next[userId] = token
       const keys = Object.keys(next)
       if (keys.length > CONTEXT_TOKENS_MAX) {
         for (const oldKey of keys.slice(0, keys.length - CONTEXT_TOKENS_MAX)) delete next[oldKey]
@@ -244,7 +263,10 @@ export default {
     // Media downloads that can succeed on a second attempt must retry the whole
     // batch before the cursor moves past the message they belong to; only
     // permanent failures (untrusted, missing key, 4xx, oversize) skip the media.
-    const transientMediaError = (kind) => Object.assign(new Error(`weixin ${kind} media download failed transiently`), { transientMedia: true })
+    const transientMediaError = (kind, cause) => Object.assign(
+      new Error(`weixin ${kind} media download failed transiently: ${cause?.message ?? cause}`, { cause }),
+      { transientMedia: true },
+    )
     const downloadForRetry = async (kind, media, aeskey, limit) => {
       try {
         return await downloadMedia(media, aeskey, limit, env, stopping.signal, mediaTrustBases)
@@ -258,8 +280,9 @@ export default {
           if (!stopping.signal.aborted) env.log?.warn?.(template, error?.message ?? error)
           return undefined
         }
-        if (!stopping.signal.aborted) env.log?.warn?.(template, `${error?.message ?? error} — will retry`)
-        throw transientMediaError(kind)
+        // A transient failure is logged exactly once at the batch boundary
+        // where the retry is decided, not here and there again.
+        throw transientMediaError(kind, error)
       }
     }
 
@@ -274,9 +297,9 @@ export default {
     }
 
     // Delivers one polled message to the host. Returns the context token the
-    // batch may publish once EVERY message landed, so a mid-batch failure and
-    // its retry can never regress a newer token with an older one — tokens are
-    // published newest-in-batch-order only with the cursor that covers them.
+    // batch persists once EVERY message landed, so a mid-batch failure and its
+    // retry never durably regress a newer token with an older one — tokens are
+    // persisted newest-in-batch-order only with the cursor that covers them.
     const deliver = async (msg, msgIndex = 0, pollCursor = '') => {
       if (msg === null || typeof msg !== 'object') return undefined
       const userId = String(msg.from_user_id ?? '')
@@ -307,7 +330,7 @@ export default {
       const images = []
       const files = []
       for (const item of items) {
-        if (item.type === 2 && item.image_item?.media !== undefined) {
+        if (item.type === 2 && item.image_item?.media !== null && typeof item.image_item?.media === 'object') {
           const bytes = await downloadForRetry('image', item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT)
           if (stopping.signal.aborted) return undefined
           if (bytes !== undefined && bytes.length > 0) {
@@ -315,15 +338,20 @@ export default {
             if (mediaType !== undefined) images.push({ mediaType, data: bytes.toString('base64') })
             else files.push({ name: 'image', data: bytes })
           }
-        } else if (item.type === 4 && item.file_item !== undefined) {
+        } else if (item.type === 4 && item.file_item !== null && typeof item.file_item === 'object') {
           const name = String(item.file_item.file_name ?? 'file')
-          const bytes = item.file_item.media === undefined
+          const bytes = item.file_item.media === null || typeof item.file_item.media !== 'object'
             ? undefined
             : await downloadForRetry('file', item.file_item.media, item.file_item.aeskey, FILE_LIMIT)
           if (stopping.signal.aborted) return undefined
           if (bytes !== undefined && bytes.length > 0) files.push({ name, data: bytes })
         }
       }
+      // A redelivery of a message already delivered in this process must not
+      // re-publish its (older) token over the newer one of a message that
+      // landed after it in the meantime.
+      const alreadyDelivered = deliveredMsgIds.has(messageId)
+      if (!alreadyDelivered) publishLive(userId, msg.context_token)
       await handlers.onMessage({
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
@@ -331,7 +359,6 @@ export default {
         mentioned: false, messageId,
         quote: quotedOf(msg),
       })
-      if (deliveredMsgIds.has(messageId)) return undefined
       noteDeliveredMsg(messageId)
       const token = msg.context_token
       return typeof token === 'string' && token !== '' ? { userId, token } : undefined
@@ -432,16 +459,17 @@ export default {
           }
           handlers.onStatus({ state: 'ready' })
           const pollCursor = runtime().cursor ?? ''
-          // A poll answer whose msgs field is not an array (or is absent while a
-          // next cursor is offered) is a malformed transport frame: treating it
-          // as an empty batch would advance the cursor past messages the frame
-          // may actually carry but this client could not read.
-          if (answer.msgs !== undefined && !Array.isArray(answer.msgs)) {
+          // A poll answer whose msgs field is missing or not an array is a
+          // malformed transport frame: treating it as an empty batch would
+          // advance the cursor past messages the frame may actually carry but
+          // this client could not read. Only a well-shaped array — empty or
+          // not — may ever confirm a batch.
+          if (!Array.isArray(answer.msgs)) {
             warnTransient('malformed-msgs', 'ds-bot im: weixin getupdates answered a malformed message list')
             await sleep(nextRetryWait(), stopping.signal)
             continue
           }
-          const msgs = answer.msgs ?? []
+          const msgs = answer.msgs
           let deliveredAll = true
           const batchTokens = []
           for (let msgIndex = 0; msgIndex < msgs.length; msgIndex += 1) {
@@ -485,12 +513,13 @@ export default {
           // but could not deliver is still an outstanding failure.
           clearTransient()
           pollAttempt = 0
-          // Context tokens publish in batch order together with the cursor that
+          // Context tokens persist in batch order together with the cursor that
           // covers them, so a retried batch can never regress a newer token with
-          // an older message's one.
-          const merged = {}
-          for (const { userId, token } of batchTokens) merged[userId] = token
-          for (const [userId, token] of Object.entries(merged)) remember(userId, token)
+          // an older message's one — and tokens of users whose messages already
+          // landed survive in the file even when a later user's delivery fails.
+          const merged = new Map()
+          for (const { userId, token } of batchTokens) merged.set(userId, token)
+          persistTokens(merged)
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
             setRuntime({ cursor: nextCursor })
