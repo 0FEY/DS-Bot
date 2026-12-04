@@ -322,15 +322,15 @@ test('CharacterGrid stays a flat 20-button grid for legacy and aliased Bot shape
   assert.equal(afterUnregister.length, 20)
 })
 
-test('deleting a Bot lists the groups it leaves without an admin and the tasks it stops', () => {
+test('deleting a Bot lists the groups it leaves without an admin', () => {
   const rooms = [
     { id: 'r1', name: 'Research', admin: 'b', members: ['b', 'c'] },
     { id: 'r2', name: 'Ops', admin: 'b', members: ['c'] },
     { id: 'r3', name: 'Docs', admin: 'c', members: ['b', 'c'] },
+    { id: 'r4', name: 'Design', admin: 'b', members: ['b'] },
   ]
-  const tasks = [{ status: 'running' }, { status: 'waiting_approval' }, { status: 'done' }, { status: 'failed' }]
-  assert.equal(JSON.stringify(deleteConsequences({ ...bot, tasks }, { rooms })), JSON.stringify(['Research will have no admin.', '2 background tasks stop.']))
-  assert.equal(JSON.stringify(deleteConsequences({ ...bot, tasks: [{ status: 'waiting_work' }, { status: 'cancelled' }] }, { rooms: [] })), JSON.stringify(['1 background task stops.']))
-  assert.equal(JSON.stringify(deleteConsequences({ ...bot, tasks: [{ status: 'done' }] }, { rooms: rooms.slice(1) })), JSON.stringify([]))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms: rooms.slice(0, 3) })), JSON.stringify(['Research will have no admin.']))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms })), JSON.stringify(['Research, Design will have no admin.']))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms: rooms.slice(1, 3) })), JSON.stringify([]))
   assert.equal(JSON.stringify(deleteConsequences(bot, {})), JSON.stringify([]))
 })

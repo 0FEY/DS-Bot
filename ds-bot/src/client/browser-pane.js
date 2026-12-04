@@ -52,6 +52,7 @@ const CloseIcon = icon(['M5.5 5.5l9 9M14.5 5.5l-9 9'])
 export const PlusTabIcon = icon(['M10 4.5v11M4.5 10h11'], 1.75)
 const LockIcon = icon(['M6.5 9V7a3.5 3.5 0 0 1 7 0v2', 'M5.5 9h9v7h-9z'])
 const ImportIcon = icon(['M10 3.5v8', 'M6.75 8.5L10 11.75l3.25-3.25', 'M4.5 13.25v1.25A1.5 1.5 0 0 0 6 16h8a1.5 1.5 0 0 0 1.5-1.5v-1.25'])
+const OpenExternalIcon = icon(['M11 4h5v5', 'M16 4l-7 7', 'M15 11.5V15a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 4 15V6.5A1.5 1.5 0 0 1 5.5 5H9'])
 
 /** A page's favicon, or the globe while there is none or it fails to load. */
 export function Favicon({ src, className }) {
@@ -179,6 +180,8 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
   const pages = useBrowserPages(map => map)
   const wsTabs = workspace?.tabs ?? []
   const wsActive = workspace?.active ?? null
+  const [tabMenu, setTabMenu] = useState(null)
+  const tabMenuRef = useRef(null)
   const wrap = useRef(null)
   const ind = useRef(null)
   const spot = useRef(null)
@@ -186,6 +189,23 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
   const isStickyBot = useRef(false)
   const watcher = useRef(null)
   const observed = useRef(new Set())
+  useEscape(() => setTabMenu(null), Boolean(tabMenu), { priority: ESCAPE_PRIORITY.MENU })
+  useEffect(() => {
+    if (!tabMenu) return undefined
+    const onDown = (event) => {
+      if (tabMenuRef.current?.contains?.(event.target)) return
+      setTabMenu(null)
+    }
+    const onKey = (event) => {
+      stepMenuFocus(tabMenuRef.current, event)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [tabMenu])
   const stripKey = [
     hasSubjectDetails ? (bot?.name ?? roomSubject?.name ?? '') : '',
     ids.map(tabId => `${tabId}:${tabLabel(pages[tabId] ?? EMPTY_PAGE)}`).join('\0'),
@@ -374,7 +394,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             onClick: () => { actions.closeTask?.() },
           }, '×'))
         : null,
-      wsTabs.map((tab) => {
+      wsTabs.map((tab, tabIndex) => {
         const on = view === 'workspace' && tab.id === wsActive
         const closable = tab.closable !== false
         return h('div', {
@@ -383,7 +403,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
         },
           h('button', {
             type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
-            title: tab.label,
+            title: tab.title ?? tab.label,
             onClick: () => {
               if (view !== 'workspace') onView('workspace')
               workspace.onSelect?.(tab.id)
@@ -391,6 +411,11 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             onAuxClick: closable
               ? (event) => { if (event.button === 1) { event.preventDefault(); workspace.onCloseTab?.(tab.id) } }
               : undefined,
+            onContextMenu: (event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              setTabMenu({ tabId: tab.id, index: tabIndex, closable, x: event.clientX, y: event.clientY })
+            },
           },
             tab.icon ? h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(tab.icon)) : null,
             h('span', { className: 'bt-ptab-title' }, tab.label)),
@@ -402,6 +427,55 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             : null)
       }),
       h('span', { ref: ind, className: 'bt-ptab-ind', 'aria-hidden': true })),
+    tabMenu ? (() => {
+      const otherClosable = wsTabs.filter(item => item.id !== tabMenu.tabId && item.closable !== false)
+      const rightClosable = wsTabs.slice(tabMenu.index + 1).filter(item => item.closable !== false)
+      const closeOthers = () => {
+        setTabMenu(null)
+        if (typeof workspace?.onCloseOtherTabs === 'function') workspace.onCloseOtherTabs(tabMenu.tabId)
+        else for (const item of otherClosable) workspace?.onCloseTab?.(item.id)
+      }
+      const closeToRight = () => {
+        setTabMenu(null)
+        if (typeof workspace?.onCloseTabsToRight === 'function') workspace.onCloseTabsToRight(tabMenu.tabId)
+        else for (const item of rightClosable) workspace?.onCloseTab?.(item.id)
+      }
+      const left = typeof window !== 'undefined' ? Math.max(8, Math.min(tabMenu.x, window.innerWidth - 180)) : tabMenu.x
+      const top = typeof window !== 'undefined' ? Math.max(8, Math.min(tabMenu.y, window.innerHeight - 130)) : tabMenu.y
+      const menuNode = h('div', {
+        ref: tabMenuRef,
+        className: 'bt-menu bt-ptab-menu',
+        role: 'menu',
+        'aria-label': t('Tab actions'),
+        style: { left, top },
+      },
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'bt-menu-item',
+        'data-tab-action': 'close',
+        disabled: !tabMenu.closable,
+        onClick: () => { setTabMenu(null); workspace?.onCloseTab?.(tabMenu.tabId) },
+      }, h('span', { className: 'bt-menu-label' }, t('Close'))),
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'bt-menu-item',
+        'data-tab-action': 'close-others',
+        disabled: otherClosable.length === 0,
+        onClick: closeOthers,
+      }, h('span', { className: 'bt-menu-label' }, t('Close Others'))),
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        className: 'bt-menu-item',
+        'data-tab-action': 'close-right',
+        disabled: rightClosable.length === 0,
+        onClick: closeToRight,
+      }, h('span', { className: 'bt-menu-label' }, t('Close to Right'))))
+      const portalTarget = typeof document !== 'undefined' && document?.body ? document.body : null
+      return portalTarget ? createPortal(menuNode, portalTarget) : menuNode
+    })() : null,
     // `+` sits right after the tabs (and pins before Close on overflow); Close stays right-aligned.
     items.length > 0 ? h(PanelMenu, { items, className: 'bt-ptab-new', 'aria-label': t('New tab') }) : null,
     h('button', { type: 'button', className: 'bt-icon-btn bt-ptab-close', 'aria-label': t('Close panel'), title: t('Close panel'), onClick: () => actions.closePanel() }, h(CloseIcon)))
@@ -571,6 +645,20 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
             }
           },
         })),
+      h('button', {
+        type: 'button', className: 'bt-icon-btn', 'aria-label': t('Open in system browser'), title: t('Open in system browser'),
+        disabled: !/^https?:\/\//i.test(pageUrl),
+        onClick: () => {
+          if (!/^https?:\/\//i.test(pageUrl)) return
+          if (typeof actions.openExternalUrl === 'function') {
+            void Promise.resolve(actions.openExternalUrl(pageUrl)).catch(error => actions.reportError?.(error, 'browser'))
+          } else if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {
+            void Promise.resolve(window.dsBotApp.openExternal(pageUrl)).catch(error => actions.reportError?.(error, 'browser'))
+          } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(pageUrl, '_blank', 'noopener,noreferrer')
+          }
+        },
+      }, h(OpenExternalIcon)),
       h('button', {
         type: 'button', className: 'bt-icon-btn', 'aria-label': t('New browser tab'), title: t('New browser tab'),
         onClick: () => actions.browserNewTab(browserId),

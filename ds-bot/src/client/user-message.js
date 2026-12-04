@@ -10,12 +10,12 @@ import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/sec
 import { call } from './api.js'
 import { BotMark } from './mark.js'
 import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon } from './icons.js'
-import { dateLocale, t } from './i18n.js'
+import { t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
 import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from './overlay-hooks.js'
 import { messagePopupRoot } from './popup-ownership.js'
-import { clockLabel, messageClock } from './text.js'
+import { clockLabel, clockTime, messageClock } from './text.js'
 import { messageAnchor } from './message-jump.js'
 import { useFold } from './fold.js'
 
@@ -378,7 +378,7 @@ function CopyButton({ text }) {
   return h('button', { type: 'button', className: 'bt-tool', 'aria-label': copied ? t('Copied') : t('Copy'), title: copied ? t('Copied') : t('Copy'), onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon))
 }
 
-const clock = time => (typeof time === 'number' ? new Date(time).toLocaleTimeString(dateLocale(), { hour: 'numeric', minute: '2-digit' }) : undefined)
+const clock = time => (typeof time === 'number' ? clockTime(time) : undefined)
 
 // A message that came in over IM or the local API names its source: "via Telegram" or "via API · <Token>".
 export const viaOf = (source, roster) => {

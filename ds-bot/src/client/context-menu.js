@@ -250,7 +250,10 @@ function AgentMenu({ menu, roster, actions, leaving }) {
     : [
         [
           [t('Rename'), PencilIcon, () => actions.beginAgentRename(menu.id)],
-        ],
+          typeof actions.forkSession === 'function'
+            ? [t('Fork session'), DuplicateIcon, () => actions.forkSession(menu.id)]
+            : null,
+        ].filter(Boolean),
         [
           [t('Archive'), TrashIcon, () => actions.archiveAgentSession(agent.id, menu.id), true],
         ],

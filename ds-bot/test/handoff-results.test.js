@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
+import { busyRename } from './busy-rename.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installHandoffs } from '../src/host/handoffs.js'
@@ -220,6 +221,42 @@ async function handedOn({ start, t }, review) {
 }
 
 const LONG = '审查意见。'.repeat(1000)
+
+async function answerChief(host, result, t) {
+  const turns = turnTaker(host.agents, host.emit)
+  turns.open('b', result)
+  turns.end('b', 'fixed both')
+  await settled(() => callsOf(host.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer'))
+  return textOf(callsOf(host.agents, 'a')[0][1].content)
+}
+
+for (const restart of [false, true]) {
+  test(`Chief receives the whole result after a busy rename ${restart ? 'with' : 'without'} a restart`, async (t) => {
+    const { home, start } = bench(t)
+    const attempts = busyRename(t, join(home, 'handoff-results'))
+    const { first, result } = await handedOn({ start, t }, LONG)
+    const [work] = Object.values(await worksIn(first))
+    assert.equal(work.results[0].file, `${work.results[0].id}.txt`)
+    assert.equal(readFileSync(join(home, 'handoff-results', work.results[0].file), 'utf8'), LONG)
+    assert.ok(attempts() >= 2)
+    let host = first
+    if (restart) {
+      await first.stop()
+      host = await start()
+    }
+    assert.ok((await answerChief(host, result, t)).includes(LONG))
+  })
+}
+
+test('Chief receives the whole result while its file stays busy', async (t) => {
+  const { home, start } = bench(t)
+  const attempts = busyRename(t, join(home, 'handoff-results'), Infinity)
+  const { first, result } = await handedOn({ start, t }, LONG)
+  const [work] = Object.values(await worksIn(first))
+  assert.ok(attempts() > 0)
+  assert.equal(work.results[0].file, undefined)
+  assert.ok((await answerChief(first, result, t)).includes(LONG))
+})
 
 test('a result longer than 2,000 characters survives a restart before the Bot that asked for it answers', async (t) => {
   const { home, start } = bench(t)

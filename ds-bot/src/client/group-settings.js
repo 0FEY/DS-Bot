@@ -11,7 +11,7 @@ import { t } from './i18n.js'
 import { ApprovalSettings } from './approval-settings.js'
 
 export const ROOM_MODES = [
-  ['admin', 'Admin leads', 'Plain messages go to the admin, who calls others with @Name.'],
+  ['admin', 'Admin leads', 'The admin answers plain messages.'],
   ['everyone', 'Everyone', 'Every member answers in turn, admin first.'],
 ]
 
@@ -113,7 +113,7 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
           title: id === 'admin' && !admin ? t('Choose an admin first') : undefined,
           onClick: () => { if (!readOnly && mode !== id) void update({ mode: id }) },
         }, t(label)))),
-        h('span', { key: mode, className: 'bt-set-hint bt-veil' }, `${t(modeHint)} ${t('@mentions always pick who answers.')}`))),
+        h('span', { key: mode, className: 'bt-set-hint bt-veil' }, `${t(modeHint)} ${t('Use @Name in your message to choose who answers.')}`))),
     h(Card, { title: t('Working folder') },
       h(WorkingFolders, {
         workDir: room.workDir,
@@ -152,8 +152,8 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
       h('div', { className: 'bt-set-row bt-gs-note' }, h('span', { className: 'bt-set-hint' },
         // The host checks for two members on every change, even a rename.
         members.length < 2 ? t('Add a Bot first: a group chat needs at least two.')
-          : admin ? t('{name} leads this group: it can call members with @Name, change the group, and post here.', { name: admin.name })
-            : t('No admin yet. An admin can call members with @Name, change the group, and post here.')))),
+          : admin ? t('As admin, {name} can assign work to members, change group settings, and post here.', { name: admin.name })
+            : t('No admin yet. An admin can assign work to members, change group settings, and post here.')))),
     h(ChatBackgroundSection, { owner: room, ownerKind: 'room', actions, run, Section: Card, disabled: readOnly }),
     h(Card, { title: t('Sidebar') },
       h(SwitchRow, { label: t('Pin'), hint: t('Kept above the other chats.'), on: room.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(room.id, { pinned })) }),

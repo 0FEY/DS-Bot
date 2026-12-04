@@ -260,11 +260,11 @@ export function matchFileMention(raw, fileMentions) {
   const parsed = parseFileTarget(trimmed)
   if (!parsed) return null
   const byPath = typeof fileMentions.get === 'function' ? fileMentions.get(parsed.path) : fileMentions[parsed.path]
-  if (byPath) return { ...byPath, line: parsed.line ?? byPath.line }
+  if (byPath) return { ...byPath, line: parsed.line ?? byPath.line, endLine: parsed.endLine ?? byPath.endLine ?? null }
   const base = basenameOf(parsed.path)
   if (parsed.path !== base) return null
   const byBase = typeof fileMentions.get === 'function' ? fileMentions.get(base) : fileMentions[base]
-  if (byBase) return { ...byBase, line: parsed.line ?? byBase.line }
+  if (byBase) return { ...byBase, line: parsed.line ?? byBase.line, endLine: parsed.endLine ?? byBase.endLine ?? null }
   return null
 }
 
@@ -522,7 +522,11 @@ export function FileRefChip({ target, label, title, onOpenFile, onRevealFolder, 
       else if (typeof onOpenFile === 'function') onOpenFile({ path: target.path, isDir: true })
       return
     }
-    onOpenFile?.({ path: target.path, ...(target.line ? { line: target.line } : {}) })
+    onOpenFile?.({
+      path: target.path,
+      ...(target.line ? { line: target.line } : {}),
+      ...(target.endLine ? { endLine: target.endLine } : {}),
+    })
   }
   const ariaLabel = isDir
     ? t('Reveal folder {path}', { path: target.path })
@@ -534,6 +538,7 @@ export function FileRefChip({ target, label, title, onOpenFile, onRevealFolder, 
     'aria-label': ariaLabel,
     'data-file-ref': target.path,
     'data-file-line': target.line ?? undefined,
+    'data-file-end-line': target.endLine ?? undefined,
     'data-file-dir': isDir ? '' : undefined,
     onClick: handleClick,
   },

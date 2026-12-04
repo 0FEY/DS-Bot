@@ -73,6 +73,12 @@ const rejectMcp = process.argv.includes('--reject-mcp')
 const noHttpMcp = process.argv.includes('--no-http-mcp')
 const failFirstInit = process.argv.includes('--fail-first-init')
 const failLoad = process.argv.includes('--fail-load')
+const crashLoad = process.argv.includes('--crash-load')
+const crashSecondPromptOnce = process.argv.find(arg => arg.startsWith('--crash-second-prompt-once='))?.slice('--crash-second-prompt-once='.length)
+const crashAfterToolOnce = process.argv.find(arg => arg.startsWith('--crash-after-tool-once='))?.slice('--crash-after-tool-once='.length)
+let promptCount = 0
+let busyLoads = process.argv.includes('--load-busy-always') ? Infinity : Number(process.argv.includes('--load-busy-once'))
+const keepLoadedMcp = process.argv.includes('--keep-loaded-mcp')
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
@@ -234,6 +240,21 @@ async function runPrompt(session, prompt, requestId) {
   }
   const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n')
   const sessionId = session.id
+  if (text.includes('Read-only mode blocked these actions:') && session.readOnlyRetry !== undefined) {
+    const retry = session.readOnlyRetry
+    delete session.readOnlyRetry
+    if (retry === 'again') return runPrompt(session, [{ type: 'text', text: 'ask-permission silent-on-deny' }], requestId)
+    if (retry === 'team') {
+      const result = await mcpCall(session.mcp, 'message_bot', { to: 'River', message: 'ping' })
+      const answer = (result.content ?? []).map(block => block.text ?? '').join('')
+      update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `Team result: ${answer}` } })
+    }
+    if (retry === 'success') {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Read-only continuation succeeded.' } })
+    }
+    reply(requestId, { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 4 } })
+    return
+  }
   const finish = (textOut) => {
     update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: textOut } })
     if (!reportsUsage) { reply(requestId, { stopReason: 'end_turn' }); return }
@@ -259,6 +280,41 @@ async function runPrompt(session, prompt, requestId) {
   if (text.includes('rpc-error-number')) { send({ jsonrpc: '2.0', id: requestId, error: { code: -32603, message: 'Internal error: approval was cancelled' } }); return }
   if (text.includes('rpc-error-empty')) { send({ jsonrpc: '2.0', id: requestId, error: { code: '', message: 'Internal error: empty code' } }); return }
   if (text.includes('rpc-error-object')) { send({ jsonrpc: '2.0', id: requestId, error: { code: -32603, message: { reason: 'stopped' } } }); return }
+  if (text.includes('reply-then-exit1')) {
+    update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed before exit' } })
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: requestId, result: { stopReason: 'end_turn' } }))
+    process.exit(1)
+  }
+  const crashMatch = text.match(/crash-stderr:(secret|unauthenticated|quota|overload)/)
+  if (crashMatch) {
+    const kind = crashMatch[1]
+    if (kind === 'secret') {
+      update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'working before crash' } })
+      process.stderr.write('spinner 10%\r\u001B[31mError: gRPC stream reset (Authorization: Bearer sk-fake-secret-token-1234567890)\u001B[0m\n')
+    } else if (kind === 'unauthenticated') {
+      process.stderr.write('rpc error: code = Unauthenticated desc = OAuth token has expired\n')
+    } else if (kind === 'quota') {
+      process.stderr.write('rpc error: code = ResourceExhausted desc = You have exhausted your capacity on this model\n')
+    } else if (kind === 'overload') {
+      process.stderr.write('HTTP 503 Service Unavailable: model server temporarily overloaded\n')
+    }
+    process.exit(1)
+  }
+  if (crashAfterToolOnce !== undefined && existsSync(crashAfterToolOnce) && text.includes('The calls that were waiting on the user are settled')) {
+    finish(`resumed after tool crash: ${text.match(/message_bot → ([^\n]+)/)?.[1] ?? ''}`)
+    return
+  }
+  if (text.includes('call-tool-exit-once') && crashAfterToolOnce !== undefined) {
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-crash', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    await mcpCall(session.mcp, 'message_bot', { to: 'Chief', message: 'ping' })
+    if (!existsSync(crashAfterToolOnce)) {
+      writeFileSync(crashAfterToolOnce, '1')
+      process.stderr.write('stream closed after tool wait\n')
+      process.exit(1)
+    }
+    finish('resumed without crash')
+    return
+  }
   if (text.includes('count-sessions')) { finish(`sessions: ${sessions.size}`); return }
   if (/\bhang\b/.test(text)) { session.pendingPrompt = requestId; return }
   if (text.includes('show-state')) { finish(`cwd: ${process.cwd()}; effort: ${session.thoughtLevel ?? 'default'}${legacyModels ? `; model: ${session.model ?? 'default'}` : ''}`); return }
@@ -300,6 +356,9 @@ async function runPrompt(session, prompt, requestId) {
     return runPrompt(session, [{ type: 'text', text: 'ask-permission' }], requestId)
   }
   if (text.includes('ask-permission')) {
+    if (text.includes('preamble')) {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking files now.' } })
+    }
     // Like Devin: the call's kind and input arrive with its tool_call update;
     // the permission request names it only by id.
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'perm-call', kind: 'execute', status: 'pending', rawInput: { command: 'rm -rf /tmp/x' } })
@@ -319,7 +378,19 @@ async function runPrompt(session, prompt, requestId) {
     if (process.argv.includes('--compact-after-permission')) {
       send({ jsonrpc: '2.0', method: '_cognition.ai/compaction', params: { status: 'completed', sessionId } })
     }
-    finish(outcome?.outcome === 'selected' && !outcome.optionId.startsWith('reject') ? `allowed via ${outcome.optionId}` : 'denied')
+    const denied = outcome?.outcome !== 'selected' || outcome.optionId.startsWith('reject')
+    if (denied && text.includes('silent-on-deny')) {
+      session.readOnlyRetry = text.includes('retry-success') ? 'success' : text.includes('retry-again') ? 'again' : text.includes('retry-team') ? 'team' : 'silent'
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'perm-call', status: 'failed' })
+      if (text.includes('then-team-call')) {
+        const result = await mcpCall(session.mcp, 'message_bot', { to: 'River', message: 'ping' })
+        const answer = (result.content ?? []).map(block => block.text ?? '').join('')
+        update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `Team result: ${answer}` } })
+      }
+      reply(requestId, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 3 } })
+      return
+    }
+    finish(denied ? 'denied' : `allowed via ${outcome.optionId}`)
     return
   }
   if (text.includes('devin-team') || text.includes('devin-other')) {
@@ -517,7 +588,16 @@ process.stdin.on('data', (chunk) => {
       }
       case 'session/load': {
         record('session/load', params)
+        if (crashLoad) {
+          process.stderr.write('fatal: database locked while loading session\n')
+          process.exit(1)
+        }
         if (failLoad) { fail(id, 'session not found'); break }
+        if (busyLoads > 0) {
+          busyLoads--
+          send({ jsonrpc: '2.0', id, error: { code: -32015, message: 'Session already open in another process' } })
+          break
+        }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
         if (rejectHttpMcp && servers.some(entry => entry.type === 'http')) { fail(id, 'Invalid params: http mcp unsupported'); break }
@@ -529,7 +609,8 @@ process.stdin.on('data', (chunk) => {
         // Bare on purpose: some agents list no modes on load (cursor-agent does).
         if (session === undefined) { session = { id: params.sessionId, mcp: undefined, mode: MODES[0], thoughtLevel: 'medium', ...(legacyModels ? { model: 'legacy-std' } : {}) }; sessions.set(session.id, session) }
         if (opencodeWorkspace !== undefined) session.workspace = params.cwd === opencodeWorkspace
-        if (server !== undefined) {
+        // A warm load can keep the original MCP connection until the session is closed.
+        if (server !== undefined && (!keepLoadedMcp || session.mcp === undefined)) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
             : { url: server.url, token: (server.headers ?? []).find(header => header.name === 'Authorization')?.value?.replace('Bearer ', '') }
@@ -631,7 +712,13 @@ process.stdin.on('data', (chunk) => {
         else { sessions.get(params.sessionId).model = params.modelId; saveSaved(); reply(id, {}) }
         break
       case 'session/prompt':
+        promptCount += 1
         record('session/prompt', { ...params, mode: sessions.get(params.sessionId)?.mode })
+        if (crashSecondPromptOnce !== undefined && promptCount >= 2 && !existsSync(crashSecondPromptOnce)) {
+          writeFileSync(crashSecondPromptOnce, '1')
+          process.stderr.write('panic: stale warm connection\n')
+          process.exit(1)
+        }
         if (lateCancelReply) {
           const session = sessions.get(params.sessionId)
           if (session?.pendingPrompt !== undefined) {

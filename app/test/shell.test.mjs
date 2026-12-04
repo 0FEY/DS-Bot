@@ -34,12 +34,12 @@ class FakeWindow extends EventEmitter {
 // The notice answers in its own turn; the tests wait for it.
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
-function harness({ platform = 'win32', trayFails = false, busy = false, ready = true, answer = 0, acknowledged = true, fallbackAnswer = 1 } = {}) {
+function harness({ platform = 'win32', trayFails = false, busy = false, ready = true, answer = 0, acknowledged = true, fallbackAnswer = 1, withTrayActions = false } = {}) {
   const app = new EventEmitter()
   const powerMonitor = new EventEmitter()
   const trays = []
   const menus = []
-  const calls = { quit: 0, build: 0, reveal: 0 }
+  const calls = { quit: 0, build: 0, reveal: 0, openedSessions: [], settings: 0 }
   const folder = mkdtempSync(join(tmpdir(), 'ds-bot-shell-'))
   const marker = join(folder, 'acknowledged')
   if (acknowledged) writeFileSync(marker, '')
@@ -52,9 +52,10 @@ function harness({ platform = 'win32', trayFails = false, busy = false, ready = 
       powerMonitor,
       Menu: { buildFromTemplate: template => template },
       Tray: class {
-        constructor(image) { this.image = image; this.handlers = {}; trays.push(this) }
+        constructor(image) { this.image = image; this.handlers = {}; this.titles = []; trays.push(this) }
         on(event, handler) { (this.handlers[event] ??= []).push(handler) }
         setToolTip(value) { this.tooltip = value }
+        setTitle(value) { this.title = value; this.titles.push(value) }
         setContextMenu(menu) { this.menu = menu; menus.push(menu) }
         destroy() { this.destroyed = true }
         click() { for (const handler of this.handlers.click ?? []) handler() }
@@ -62,7 +63,8 @@ function harness({ platform = 'win32', trayFails = false, busy = false, ready = 
     },
     platform,
     messages: () => ({
-      tooltip: 'DS Bot', open: 'Open', quit: 'Quit', notice: 'The app goes on.', noticeConfirm: 'OK',
+      tooltip: 'DS Bot', recentBots: 'Recent Bots', working: 'Working', waiting: 'Waiting for you',
+      open: 'Open', settings: 'Settings…', quit: 'Quit', notice: 'The app goes on.', noticeConfirm: 'OK',
       fallback: 'The system tray is not available, so the app cannot stay in the background. Do you want to end it?', cancel: 'Cancel',
     }),
     trayImage: () => {
@@ -77,6 +79,9 @@ function harness({ platform = 'win32', trayFails = false, busy = false, ready = 
       return window
     },
     reveal: (target) => { calls.reveal += 1; target.show(); target.focus() },
+    openSession: withTrayActions ? (id) => { calls.openedSessions.push(id) } : undefined,
+    openSettings: withTrayActions ? () => { calls.settings += 1 } : undefined,
+    settingsAccelerator: withTrayActions ? 'CommandOrControl+,' : undefined,
     quit: () => { calls.quit += 1 },
     busy: () => busy,
     ready: () => ready,
@@ -303,5 +308,32 @@ describe('the window and the tray', () => {
     assert.equal(window.visible, true, 'the window is back')
     window.emit('leave-full-screen')
     assert.equal(window.visible, true, 'the window is not hidden after all')
+  })
+
+  test('tray Bot and Settings entries reveal a hidden window and route the target', (t) => {
+    const app = harness({ platform: 'darwin', withTrayActions: true })
+    t.after(app.cleanup)
+    app.close()
+    assert.equal(app.window().visible, false)
+
+    app.shell.setBadge(3)
+    assert.equal(app.trays[0].title, '3')
+    app.shell.setBots({
+      bots: [{ id: 'bot-a', name: 'Lark', role: 'Ops', state: 'working' }],
+    })
+    const menu = app.menus.at(-1)
+    const botItem = menu.find(item => item.label?.includes('Lark'))
+    const settingsItem = menu.find(item => item.label === 'Settings…')
+    assert.ok(botItem, 'Bot entry is present in tray menu')
+    assert.ok(settingsItem, 'Settings entry is present in tray menu')
+
+    botItem.click()
+    assert.equal(app.window().visible, true, 'clicking a Bot reveals the hidden window')
+    assert.deepEqual(app.calls.openedSessions, ['bot-a'])
+
+    app.close()
+    settingsItem.click()
+    assert.equal(app.window().visible, true, 'clicking Settings reveals the hidden window')
+    assert.equal(app.calls.settings, 1)
   })
 })

@@ -60,10 +60,21 @@
     },
     "settings.action::open-document::dsh-client-ui-settings-general": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "engine-settings-open-file"
-      }
+      "location": "Settings header -> Open settings file",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "export function OpenDocumentAction"
+        },
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "id: 'open-document'"
+        },
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "engine-settings-open-file"
+        }
+      ]
     },
     "settings.close::(no-id)::dsh-client-ui-settings-general": {
       "status": "excluded",
@@ -107,10 +118,25 @@
     },
     "settings.general.item::font-size::dsh-client-ui-theme": {
       "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/appearance-page.js",
-        "pattern": "appearance.fontSize"
-      }
+      "location": "Settings -> Appearance -> Font size & Line height",
+      "anchors": [
+        {
+          "file": "ds-bot/src/client/appearance-page.js",
+          "pattern": "appearance.fontSize"
+        },
+        {
+          "file": "ds-bot/src/client/appearance.js",
+          "pattern": "--bt-line-height:"
+        },
+        {
+          "file": "app/vite.config.js",
+          "pattern": "scaleCss(code)"
+        },
+        {
+          "file": "app/ui/src/app.css",
+          "pattern": "font-size:var(--bt-content-fs,14px)"
+        }
+      ]
     },
     "settings.general.item::language::dsh-client-locale": {
       "status": "implemented",
@@ -132,10 +158,17 @@
     },
     "settings.general.item::permission::dsh-client-ui-permission-presets": {
       "status": "implemented",
-      "anchor": {
-        "file": "ds-bot/src/client/approval-settings.js",
-        "pattern": "export function ApprovalSettings"
-      }
+      "location": "Settings -> General -> Advanced -> Default preset",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "id: 'permission'"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function DefaultPermissionPresetItem"
+        }
+      ]
     },
     "settings.general.item::shortcuts::dsh-client-ui-shortcuts": {
       "status": "implemented",
@@ -336,45 +369,75 @@
     },
     "dsh-web-search-deepseek::apiKey": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "apiKey: 'API key'"
-      }
+      "location": "Settings -> Tools -> Web search",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "fallbackField: legacySecretField"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "data-credential-toggle"
+        }
+      ]
     },
     "dsh-web-search-deepseek::apiKeyEnv": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
-        "pattern": "apiKeyEnv"
+        "pattern": "'web-search-deepseek:apiKeyEnv'"
       }
     },
     "dsh-web-search-deepseek::baseURL": {
       "status": "implemented",
+      "location": "Settings -> Tools -> Web search",
       "anchor": {
         "file": "app/ui/src/engine-settings.js",
-        "pattern": "baseURL: 'Base URL'"
+        "pattern": "'web-search-deepseek:baseURL'"
       }
     },
     "dsh-web-search-deepseek::model": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "model: 'Model'"
-      }
+      "location": "Settings -> Tools -> Web search",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "legacyFieldNames.has('model')"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "'web-search-deepseek:model'"
+        }
+      ]
     },
     "dsh-web-search-deepseek::apiVersion": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "apiVersion: 'API version'"
-      }
+      "location": "Settings -> Tools -> Web search",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "legacyFieldNames.has('apiVersion')"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "'web-search-deepseek:apiVersion'"
+        }
+      ]
     },
     "dsh-web-search-deepseek::maxTokens": {
       "status": "implemented",
-      "anchor": {
-        "file": "app/ui/src/engine-settings.js",
-        "pattern": "maxTokens: 'Max tokens'"
-      }
+      "location": "Settings -> Tools -> Web search",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "legacyFieldNames.has('maxTokens')"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "'web-search-deepseek:maxTokens'"
+        }
+      ]
     },
     "dsh-web-search-deepseek::maxUses": {
       "status": "implemented",
@@ -666,6 +729,24 @@
         "pattern": "pwshPath: 'PowerShell path'"
       }
     },
+    "dsh-permission-presets::defaultPreset": {
+      "status": "implemented",
+      "location": "Settings -> General -> Advanced -> Default preset",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "export function DefaultPermissionPresetItem"
+        },
+        {
+          "file": "app/ui/src/engine-settings.js",
+          "pattern": "path: ['defaultPreset']"
+        }
+      ]
+    },
+    "dsh-permission-presets::presets": {
+      "status": "excluded",
+      "reason": "Static non-volatile permission preset table in config.yaml; runtime default selection is stored in defaultPreset via DefaultPermissionPresetItem."
+    },
     "dsh-session-log-deepseek::enabled": {
       "status": "implemented",
       "anchor": {
@@ -742,10 +823,6 @@
     "dsh-mcp-manager": {
       "status": "excluded",
       "reason": "MCP server registry owned by DS Bot's Connectors / MCP settings page (connectors-page.js)."
-    },
-    "dsh-permission-presets": {
-      "status": "excluded",
-      "reason": "Permission presets owned by DS Bot's Approvals settings page, covered by slot settings.general.item::permission::dsh-client-ui-permission-presets."
     },
     "dsh-plugin-market": {
       "status": "excluded",
@@ -916,6 +993,34 @@
         "file": "ds-bot/src/host/engine-settings.js",
         "pattern": "case 'account-running-tasks':"
       }
+    },
+    "general.notifications-row": {
+      "status": "implemented",
+      "location": "Settings -> General -> Advanced -> Notifications",
+      "anchors": [
+        {
+          "file": "app/ui/src/engine-settings-bridge.js",
+          "pattern": "id: 'notifications'"
+        },
+        {
+          "file": "ds-bot/src/client/settings-palette.js",
+          "pattern": "id: 'notifications'"
+        }
+      ]
+    },
+    "presets.localized-builtin-copy": {
+      "status": "implemented",
+      "location": "Create Bot / Bot Settings -> Agent preset",
+      "anchors": [
+        {
+          "file": "app/ui/src/locale.js",
+          "pattern": "export function registerBuiltinPresetLocales"
+        },
+        {
+          "file": "app/ui/src/main.js",
+          "pattern": "registerBuiltinPresetLocales(appLocale)"
+        }
+      ]
     }
   }
 }
