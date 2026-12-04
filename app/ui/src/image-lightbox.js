@@ -6,7 +6,7 @@ import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, 
 import { createPortal } from 'react-dom'
 import { CheckIcon, CloseIcon, CopyIcon, DownloadIcon, ImageIcon } from '../../../ds-bot/src/client/icons.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { ESCAPE_PRIORITY, useCloseLayer, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { decodeBase64ToBytes, fileSizeText, previewImageCache, revokeBlobUrl } from './image-cache.js'
 
 const MIME_TO_EXT = {
@@ -307,6 +307,7 @@ export function ImageLightbox({ open, src, loadFull, alt, caption, downloadName,
   }, [])
 
   useEscape(() => onClose?.(), open && !ctxMenu, { priority: ESCAPE_PRIORITY.LIGHTBOX })
+  useCloseLayer(() => onClose?.(), open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
 
   useEffect(() => {
     if (open) {

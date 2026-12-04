@@ -476,6 +476,7 @@ var init_zh = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "下一轮开始前，它的私聊和 {count} 个群聊都会开新的一段并做好交接。",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "之前的内容还能查看，记忆和指令不变。",
       "Its shared MCP servers and skills do not reach a local agent.": "挂给它的共享 MCP 和技能到不了本地 Agent。",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP 连接器到不了本地 Agent，本地 Agent 使用自己的集成。",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} 还没登录。先登录，否则它的回复会失败。",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "私有 Bot 的隐私规则管不到本地 Agent 自己的工具。",
       "Change and start a new part": "更换并开新的一段",
@@ -2581,6 +2582,7 @@ var init_zh = __esm({
       "Reserved system shortcut": "系统保留快捷键，无法绑定",
       "Toggle sidebar": "切换侧边栏",
       "New line": "换行",
+      "Close active tab or overlay": "关闭当前标签页或浮层",
       "Close dialog or menu": "关闭弹窗或菜单",
       "Delivered files": "已交付文件",
       "Mention a Bot": "提及 Bot",
@@ -4404,6 +4406,7 @@ var init_ja = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "次のターンの前に、個別チャットと {count} 件のグループチャットでそれぞれ引き継ぎを行って新しいパートを開始します。",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "以前のメッセージは引き続き閲覧でき、メモリや指示もそのまま維持されます。",
       "Its shared MCP servers and skills do not reach a local agent.": "共有 MCP サーバーやスキルはローカルエージェントには適用されません。",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP コネクタはローカルエージェントには適用されません。ローカルエージェントは独自の連携を使用します。",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} にサインインしていません。先にサインインしないと応答に失敗します。",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "プライベート Bot のプライバシー規則は、ローカルエージェント独自のツールには適用されません。",
       "Change and start a new part": "変更して新しいパートを開始",
@@ -6536,6 +6539,7 @@ var init_ja = __esm({
       "Reserved system shortcut": "システム予約済みのショートカットです",
       "Toggle sidebar": "サイドバーの切り替え",
       "New line": "改行",
+      "Close active tab or overlay": "現在のタブまたはオーバーレイを閉じる",
       "Close dialog or menu": "ダイアログまたはメニューを閉じる",
       "Delivered files": "納品ファイル",
       "Mention a Bot": "Bot をメンション",
@@ -8653,6 +8657,7 @@ var init_ko = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "다음 차례 전에 개인 대화와 그룹 채팅 {count}개가 각각 인수인계와 함께 새 구간으로 시작됩니다.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "이전 메시지는 계속 읽을 수 있으며, 메모리와 지침은 그대로 유지됩니다.",
       "Its shared MCP servers and skills do not reach a local agent.": "공유된 MCP 서버와 스킬은 로컬 Agent에 전달되지 않습니다.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP 커넥터는 로컬 Agent에 전달되지 않습니다. 로컬 Agent는 자체 연동을 사용합니다.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent}에 로그인되어 있지 않습니다. 먼저 로그인하지 않으면 응답에 실패합니다.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "비공개 Bot의 개인정보 보호 규칙은 로컬 Agent의 자체 도구에는 적용되지 않습니다.",
       "Change and start a new part": "변경 후 새 구간 시작",
@@ -10825,6 +10830,7 @@ var init_ko = __esm({
       "Reserved system shortcut": "예약된 시스템 단축키입니다",
       "Toggle sidebar": "사이드바 전환",
       "New line": "줄바꿈",
+      "Close active tab or overlay": "현재 탭 또는 오버레이 닫기",
       "Close dialog or menu": "대화상자 또는 메뉴 닫기",
       "Delivered files": "전달된 파일",
       "Mention a Bot": "Bot 멘션",
@@ -12943,6 +12949,7 @@ var init_es = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Su propio chat y {count} chats grupales iniciarán cada uno una nueva sección con traspaso antes del siguiente turno.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Los mensajes anteriores seguirán siendo legibles. Su memoria e instrucciones no cambiarán.",
       "Its shared MCP servers and skills do not reach a local agent.": "Sus servidores MCP y habilidades compartidas no llegan a un agente local.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "Los conectores MCP no llegan a los agentes locales. Los agentes locales usan sus propias integraciones.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} no ha iniciado sesión. Inicia sesión primero o sus turnos fallarán.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Las reglas de privacidad de un Bot privado no cubren las herramientas de un agente local.",
       "Change and start a new part": "Cambiar e iniciar nueva sección",
@@ -15115,6 +15122,7 @@ var init_es = __esm({
       "Reserved system shortcut": "Atajo reservado del sistema",
       "Toggle sidebar": "Mostrar u ocultar la barra lateral",
       "New line": "Nueva línea",
+      "Close active tab or overlay": "Cerrar pestaña o ventana superpuesta activa",
       "Close dialog or menu": "Cerrar diálogo o menú",
       "Delivered files": "Archivos entregados",
       "Mention a Bot": "Mencionar un Bot",
@@ -17229,6 +17237,7 @@ var init_fr = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Sa discussion privée et {count} discussions de groupe ouvriront chacune une nouvelle partie avec passation avant le prochain tour.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Les messages précédents restent lisibles. Sa mémoire et ses instructions restent inchangées.",
       "Its shared MCP servers and skills do not reach a local agent.": "Ses serveurs MCP et compétences partagés ne sont pas transmis à un agent local.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "Les connecteurs MCP ne sont pas transmis aux agents locaux. Les agents locaux utilisent leurs propres intégrations.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} n’est pas connecté. Connectez-vous d’abord, sinon ses réponses échoueront.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Les règles de confidentialité d’un Bot privé ne couvrent pas les outils d’un agent local.",
       "Change and start a new part": "Modifier et démarrer une nouvelle partie",
@@ -19361,6 +19370,7 @@ var init_fr = __esm({
       "Reserved system shortcut": "Raccourci système réservé",
       "Toggle sidebar": "Afficher ou masquer la barre latérale",
       "New line": "Nouvelle ligne",
+      "Close active tab or overlay": "Fermer l’onglet ou la superposition active",
       "Close dialog or menu": "Fermer la fenêtre ou le menu",
       "Delivered files": "Fichiers livrés",
       "Mention a Bot": "Mentionner un Bot",
@@ -21478,6 +21488,7 @@ var init_de = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Vor der nächsten Antwort beginnen sein Einzelchat und {count} Gruppenchats jeweils einen neuen Abschnitt mit Übergabe.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Frühere Nachrichten bleiben lesbar. Gedächtnis und Anweisungen bleiben unverändert.",
       "Its shared MCP servers and skills do not reach a local agent.": "Zugewiesene MCP-Server und Skills werden nicht an einen lokalen Agenten weitergegeben.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP-Konnektoren werden nicht an lokale Agenten weitergegeben. Lokale Agenten nutzen ihre eigenen Integrationen.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} ist nicht angemeldet. Melde dich zuerst an, sonst schlagen Antworten fehl.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Die Datenschutzregeln eines privaten Bots gelten nicht für die eigenen Werkzeuge eines lokalen Agenten.",
       "Change and start a new part": "Ändern und neuen Abschnitt starten",
@@ -23650,6 +23661,7 @@ var init_de = __esm({
       "Reserved system shortcut": "Reserviertes System-Tastenkürzel",
       "Toggle sidebar": "Seitenleiste ein-/ausblenden",
       "New line": "Neue Zeile",
+      "Close active tab or overlay": "Aktiven Tab oder Overlay schließen",
       "Close dialog or menu": "Dialog oder Menü schließen",
       "Delivered files": "Gelieferte Dateien",
       "Mention a Bot": "Bot erwähnen",
@@ -39228,7 +39240,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-news-x:hover{opacity:1;background:color-mix(in srgb,currentColor 18%,transparent)}
 @media (prefers-reduced-motion:reduce){.bt-news,.bt-to-bottom{animation:none}}
 /* The pill over a long reply whose start has scrolled away (reading.js). */
-.bt-reading{position:fixed;z-index:29;display:inline-flex;align-items:center;max-width:min(360px,calc(100vw - 32px));height:28px;padding:0 2px;box-sizing:border-box;border-radius:999px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);font-family:var(--bt-font);transform-origin:top left;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out}
+.bt-reading{position:fixed;z-index:24;display:inline-flex;align-items:center;--bt-reading-max-w:min(360px,calc(100vw - 32px));max-width:var(--bt-reading-max-w);height:28px;padding:0 2px;box-sizing:border-box;border-radius:999px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);font-family:var(--bt-font);transform-origin:top left;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out}
 .bt-reading[data-leaving]{pointer-events:none;animation:bt-pop-out .12s cubic-bezier(.4,0,1,1) forwards}
 .bt-reading>button{display:inline-flex;align-items:center;gap:4px;min-width:0;height:24px;margin:0;padding:0 8px;border:0;border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-reading>button:hover,.bt-reading>button[aria-expanded=true]{background:var(--bt-hover);color:var(--bt-ink)}
@@ -39236,7 +39248,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-reading>button svg{flex:none;width:14px;height:14px}
 .bt-reading>.bt-reading-up{flex:none;justify-content:center;width:24px;padding:0}
 .bt-reading-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.bt-reading>.bt-reading-menu{position:absolute;top:calc(100% + 4px);left:0;max-width:min(360px,calc(100vw - 32px));max-height:min(420px,60vh);overflow-y:auto}
+.bt-reading>.bt-reading-menu{position:absolute;top:calc(100% + 4px);left:0;min-width:min(200px,var(--bt-reading-max-w));max-width:var(--bt-reading-max-w);max-height:min(420px,60vh);overflow-y:auto}
 .bt-reading-menu>button[data-depth="1"]{padding-left:20px}
 .bt-reading-menu>button[data-depth="2"]{padding-left:32px}
 .bt-reading-menu>button[aria-current=true]{color:var(--bt-accent);font-weight:500}
@@ -40141,6 +40153,32 @@ function useEscape(onClose, active = true, { priority = 0 } = {}) {
     };
   }, [active, priority]);
 }
+var closeLayers = [];
+function hasCloseLayer() {
+  return closeLayers.length > 0;
+}
+function closeTopCloseLayer() {
+  let top = null;
+  for (const layer of closeLayers) {
+    if (top === null || layer.priority >= top.priority) top = layer;
+  }
+  if (!top) return false;
+  top.ref.current?.();
+  return true;
+}
+function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
+  const ref = (0, import_react5.useRef)(onClose);
+  ref.current = onClose;
+  (0, import_react5.useEffect)(() => {
+    if (!active) return void 0;
+    const layer = { ref, priority };
+    closeLayers.push(layer);
+    return () => {
+      const index = closeLayers.indexOf(layer);
+      if (index !== -1) closeLayers.splice(index, 1);
+    };
+  }, [active, priority]);
+}
 
 // src/client/select-menu.js
 var import_react6 = require("react");
@@ -40812,6 +40850,9 @@ function Dialog({
     else if (layerRef && typeof layerRef === "object") layerRef.current = node2;
   };
   useEscape(() => {
+    onClose?.();
+  }, open && !leaving && typeof onClose === "function", { priority: escapePriority });
+  useCloseLayer(() => {
     onClose?.();
   }, open && !leaving && typeof onClose === "function", { priority: escapePriority });
   useModalFocusTrap(ref, open && !leaving && focusTrap, { initialFocusRef, isolateRootRef: maskRef });
@@ -42124,11 +42165,15 @@ var AGENT_BADGES = {
   "iflow": ["IF", "cyan"]
 };
 var CUSTOM = ["AC", "rose"];
-var logoOf = (engine) => cliOf(engine) === void 0 ? void 0 : AGENT_LOGOS[cliOf(engine)];
+var logoOf = (engine) => {
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_LOGOS, cli) ? AGENT_LOGOS[cli] : void 0;
+};
 var badgeOf = (engine) => {
   if (typeof engine !== "string") return void 0;
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM;
-  return cliOf(engine) === void 0 ? void 0 : AGENT_BADGES[cliOf(engine)];
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_BADGES, cli) ? AGENT_BADGES[cli] : void 0;
 };
 var isLocalRoute = (ref) => badgeOf(String(ref ?? "").split("/")[0]) !== void 0;
 var routeOf = (ref) => String(ref ?? "").split("/")[0];
@@ -51672,6 +51717,7 @@ function MemoryDialog({ owner, actions, leaving = false }) {
   const now3 = useNow(3e4);
   const close = (0, import_react38.useCallback)(() => actions.closeMemory(), []);
   useEscape(close, !leaving);
+  useCloseLayer(close, !leaving);
   useMenuDismiss(menu, menuRef, dotsRef, () => setMenu(false));
   useMenuDismiss(moveOpen, moveRef, moveAnchor, () => setMoveOpen(false));
   (0, import_react38.useEffect)(() => {
@@ -53091,26 +53137,42 @@ function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
 
 // src/client/bot-connectors.js
 var import_react41 = require("react");
+var isLocalAgentBot = (bot) => typeof bot?.engine === "string" && bot.engine !== "" && bot.engine !== "dsh" || isLocalRoute(bot?.model ?? bot?.appliedModel);
 function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled = false }) {
   const data = roster?.connectors;
   const list = (data?.connectors ?? []).filter((c) => c.state === "ready");
   const mailOn = (data?.mail?.accounts ?? []).length > 0;
   if (list.length === 0 && !mailOn) return null;
-  const rows2 = [...list, ...mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : []];
-  const switches = rows2.map((connector) => {
-    const off = (connector.offFor ?? []).includes(bot.id);
-    return (0, import_react41.createElement)(SwitchRow, { key: connector.id, label: connector.name, on: !off, disabled, onChange: (checked) => {
-      if (disabled) return;
-      const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
-      void run2(actions.connectorSet(connector.id, { offFor: next }));
-    } });
-  });
-  if (Card2) return (0, import_react41.createElement)(Card2, { title: t("Connectors") }, switches);
+  const local = isLocalAgentBot(bot);
+  const mailRow = mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : [];
+  const switchFor = (connector, { blocked = false } = {}) => {
+    const off = blocked || (connector.offFor ?? []).includes(bot.id);
+    const rowDisabled = disabled || blocked;
+    return (0, import_react41.createElement)(SwitchRow, {
+      key: connector.id,
+      label: connector.name,
+      on: !off,
+      disabled: rowDisabled,
+      onChange: (checked) => {
+        if (rowDisabled) return;
+        const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
+        void run2(actions.connectorSet(connector.id, { offFor: next }));
+      }
+    });
+  };
+  const localNote = local && list.length > 0 ? t("MCP connectors do not reach local agents. Local agents use their own integrations.") : null;
+  const note = localNote ? Card2 ? (0, import_react41.createElement)("div", { key: "local-note", className: "bt-set-row" }, (0, import_react41.createElement)("span", { className: "bt-set-hint" }, localNote)) : (0, import_react41.createElement)("div", { key: "local-note", className: "bt-note" }, localNote) : null;
+  const content = local ? [
+    ...mailRow.map((connector) => switchFor(connector)),
+    ...note ? [note] : [],
+    ...list.map((connector) => switchFor(connector, { blocked: true }))
+  ] : [...list, ...mailRow].map((connector) => switchFor(connector));
+  if (Card2) return (0, import_react41.createElement)(Card2, { title: t("Connectors") }, content);
   return (0, import_react41.createElement)(
     "div",
     { className: "bt-drawer-model" },
     (0, import_react41.createElement)("div", { key: "t", className: "bt-section-title" }, t("Connectors")),
-    switches
+    content
   );
 }
 
@@ -55444,20 +55506,48 @@ function readingBand(scroller) {
   const composer = parseFloat(getComputedStyle(scroller).getPropertyValue("--bt-composer-inset")) || 0;
   return { top: top + GAP, bottom: box.bottom - composer, left: box.left, right: box.right };
 }
+var snapPx = (value) => {
+  const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  return Math.round(value * dpr) / dpr;
+};
 function pillPlace(rect, band, above) {
+  if (band.bottom <= band.top || Number.isFinite(band.right) && band.right <= band.left) return null;
   if (rect.height <= band.bottom - band.top) return null;
   const left = Math.max(rect.left, band.left + GAP);
   const top = above && above.left < left + MAX_WIDTH && above.right > left && above.bottom > band.top ? above.bottom + GAP : band.top;
   if (rect.top >= band.top - GAP || rect.bottom < top + PILL + TAIL) return null;
-  return { top: Math.round(top), left: Math.round(left) };
+  return { top: snapPx(top), left: snapPx(left) };
 }
 var fillsBand = (height, band) => height > (band.bottom - band.top) * 0.75;
+function maxWidthFor(place, band) {
+  if (!place || !Number.isFinite(band.right)) return void 0;
+  return Math.max(120, Math.min(MAX_WIDTH, Math.floor(band.right - place.left - GAP)));
+}
+function applyPlace(node, place) {
+  if (!node || !place) return;
+  const top = `${place.top}px`;
+  const left = `${place.left}px`;
+  if (node.style.top !== top) node.style.top = top;
+  if (node.style.left !== left) node.style.left = left;
+  const maxWidth = place.maxWidth === void 0 ? "" : `${place.maxWidth}px`;
+  if (node.style.maxWidth !== maxWidth) node.style.maxWidth = maxWidth;
+  if (node.style.getPropertyValue("--bt-reading-max-w") !== maxWidth) {
+    if (maxWidth) node.style.setProperty("--bt-reading-max-w", maxWidth);
+    else node.style.removeProperty("--bt-reading-max-w");
+  }
+}
+function placeStyle(place) {
+  if (!place) return void 0;
+  if (place.maxWidth === void 0) return { top: place.top, left: place.left };
+  return { top: place.top, left: place.left, maxWidth: place.maxWidth, "--bt-reading-max-w": `${place.maxWidth}px` };
+}
 var sizes = null;
 var sized = /* @__PURE__ */ new WeakMap();
-function watchSize(node, onSize) {
-  if (typeof ResizeObserver !== "function") return () => {
-  };
-  sizes ??= new ResizeObserver((entries2) => {
+var sizeRefs = /* @__PURE__ */ new WeakMap();
+var watchedScrollerOf = /* @__PURE__ */ new WeakMap();
+function ensureSizeObserver() {
+  if (sizes || typeof ResizeObserver !== "function") return sizes;
+  sizes = new ResizeObserver((entries2) => {
     const bands = /* @__PURE__ */ new Map();
     const bandOf = (scroller) => {
       let band = bands.get(scroller);
@@ -55467,35 +55557,100 @@ function watchSize(node, onSize) {
       }
       return band;
     };
-    for (const entry of entries2) sized.get(entry.target)?.forEach((listener) => listener(bandOf));
+    const dirtyScrollers = /* @__PURE__ */ new Set();
+    for (const entry of entries2) {
+      const target = entry.target;
+      sized.get(target)?.forEach((listener) => listener(bandOf));
+      if (followers2.has(target)) dirtyScrollers.add(target);
+      const scroller = watchedScrollerOf.get(target);
+      if (scroller && followers2.has(scroller)) dirtyScrollers.add(scroller);
+    }
+    if (dirtyScrollers.size > 0) {
+      measureScrollers(dirtyScrollers, bands);
+      if (frame2 !== 0) {
+        let allMeasured = true;
+        for (const scroller of followers2.keys()) {
+          if (!dirtyScrollers.has(scroller)) {
+            allMeasured = false;
+            break;
+          }
+        }
+        if (allMeasured) {
+          cancelAnimationFrame(frame2);
+          frame2 = 0;
+        }
+      }
+    }
   });
+  return sizes;
+}
+function retainObserved(node) {
+  const observer2 = ensureSizeObserver();
+  if (!observer2) return () => {
+  };
+  const next = (sizeRefs.get(node) ?? 0) + 1;
+  sizeRefs.set(node, next);
+  if (next === 1) observer2.observe(node);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const count = (sizeRefs.get(node) ?? 0) - 1;
+    if (count > 0) {
+      sizeRefs.set(node, count);
+      return;
+    }
+    sizeRefs.delete(node);
+    observer2.unobserve(node);
+  };
+}
+function watchSize(node, onSize, ownerScroller) {
+  if (typeof ResizeObserver !== "function") return () => {
+  };
   const listeners4 = sized.get(node) ?? /* @__PURE__ */ new Set();
   sized.set(node, listeners4);
   listeners4.add(onSize);
-  if (listeners4.size === 1) sizes.observe(node);
+  if (ownerScroller) watchedScrollerOf.set(node, ownerScroller);
+  const release = retainObserved(node);
   return () => {
     listeners4.delete(onSize);
     if (listeners4.size === 0) {
       sized.delete(node);
-      sizes.unobserve(node);
+      watchedScrollerOf.delete(node);
     }
+    release();
   };
 }
 var followers2 = /* @__PURE__ */ new Map();
+var scrollerReleases = /* @__PURE__ */ new Map();
 var frame2 = 0;
-function measureScroll() {
-  frame2 = 0;
+function measureScrollers(targets, precomputedBands) {
   const news = document.querySelector(".bt-news[data-direction=up]")?.getBoundingClientRect();
-  for (const [scroller, listeners4] of followers2) {
-    const band = readingBand(scroller);
+  const commits = [];
+  for (const scroller of targets) {
+    const listeners4 = followers2.get(scroller);
+    if (!listeners4 || listeners4.size === 0) continue;
+    const band = precomputedBands?.get(scroller) ?? readingBand(scroller);
     listeners4.forEach((listener) => {
       try {
-        listener(band, news);
+        const commit = listener(band, news);
+        if (typeof commit === "function") commits.push(commit);
       } catch (error) {
         reportError(error);
       }
     });
   }
+  for (const commit of commits) {
+    try {
+      commit();
+    } catch (error) {
+      reportError(error);
+    }
+  }
+}
+function measureScroll() {
+  frame2 = 0;
+  measureScrollers(followers2.keys());
 }
 function scheduleScroll() {
   if (!frame2) frame2 = requestAnimationFrame(measureScroll);
@@ -55505,13 +55660,18 @@ function followScroll(scroller, onFrame) {
   const listeners4 = followers2.get(scroller) ?? /* @__PURE__ */ new Set();
   followers2.set(scroller, listeners4);
   listeners4.add(onFrame);
-  if (listeners4.size === 1) scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+  if (listeners4.size === 1) {
+    scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+    scrollerReleases.set(scroller, retainObserved(scroller));
+  }
   scheduleScroll();
   return () => {
     listeners4.delete(onFrame);
     if (listeners4.size === 0) {
       followers2.delete(scroller);
       scroller.removeEventListener("scroll", scheduleScroll);
+      scrollerReleases.get(scroller)?.();
+      scrollerReleases.delete(scroller);
     }
     if (followers2.size === 0) {
       window.removeEventListener("resize", scheduleScroll);
@@ -55521,14 +55681,24 @@ function followScroll(scroller, onFrame) {
   };
 }
 var glide = (scroller, by) => scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + by), behavior: reducedMotion() ? "auto" : "smooth" });
+function sameOutline(a, b2) {
+  if (a === b2) return true;
+  if (!a || !b2 || a.length !== b2.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index].text !== b2[index].text || a[index].depth !== b2[index].depth) return false;
+  }
+  return true;
+}
 function ReplyGuide({ box, active }) {
   const [scroller, setScroller] = (0, import_react48.useState)(null);
   const [long, setLong] = (0, import_react48.useState)(false);
   const [view, setView] = (0, import_react48.useState)(null);
   const [menu, setMenu] = (0, import_react48.useState)(false);
+  const pill = (0, import_react48.useRef)(null);
+  const placeRef = (0, import_react48.useRef)(null);
   const pop = (0, import_react48.useRef)(null);
   const trigger = (0, import_react48.useRef)(null);
-  const cachedHeadings = (0, import_react48.useRef)(null);
+  const headingsRef = (0, import_react48.useRef)([]);
   (0, import_react48.useEffect)(() => {
     const node = box.current;
     if (active && node) syncHostAncestors(node);
@@ -55536,31 +55706,54 @@ function ReplyGuide({ box, active }) {
     setScroller(own);
     if (!own) {
       setLong(false);
-      cachedHeadings.current = null;
+      headingsRef.current = [];
       return void 0;
     }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)));
-    const stops = [watchSize(node, check), watchSize(own, check)];
+    const stops = [watchSize(node, check, own), watchSize(own, check)];
     return () => stops.forEach((stop) => stop());
   }, [active]);
   (0, import_react48.useEffect)(() => {
     if (!long || !scroller) {
       setView(null);
-      cachedHeadings.current = null;
+      headingsRef.current = [];
       return void 0;
     }
     return followScroll(scroller, (band, news) => {
       const node = box.current;
-      if (!node) return;
+      if (!node) return void 0;
       const place = pillPlace(node.getBoundingClientRect(), band, news);
-      const headings2 = place ? headingsIn(node) : [];
-      cachedHeadings.current = place ? { node, headings: headings2, outline: outlineOf(headings2) } : null;
-      const current2 = sectionAt(headings2.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
-      const maxWidth = place && Number.isFinite(band.right) ? Math.max(120, Math.min(MAX_WIDTH, Math.round(band.right - place.left - GAP))) : void 0;
-      const next = place && { ...place, current: current2, maxWidth };
-      setView((prev) => prev && next && Object.keys(next).every((key) => prev[key] === next[key]) ? prev : next);
+      const headings = place ? headingsIn(node) : [];
+      const outline3 = place ? outlineOf(headings) : [];
+      const current2 = sectionAt(headings.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
+      const nextPlace = place ? { top: place.top, left: place.left, maxWidth: maxWidthFor(place, band) } : null;
+      const nextView = place ? { current: current2, outline: outline3 } : null;
+      return () => {
+        headingsRef.current = headings;
+        if (nextPlace) {
+          placeRef.current = nextPlace;
+          applyPlace(pill.current, nextPlace);
+        }
+        setView((prev) => prev && nextView && prev.current === nextView.current && sameOutline(prev.outline, nextView.outline) ? prev : nextView);
+      };
     });
   }, [long, scroller]);
+  const activePill = view !== null;
+  (0, import_react48.useEffect)(() => {
+    const node = box.current;
+    if (!long || !scroller || !activePill || !node || typeof MutationObserver !== "function") return void 0;
+    const syncOutline = () => {
+      const headings = headingsIn(node);
+      headingsRef.current = headings;
+      const nextOutline = outlineOf(headings);
+      const top = placeRef.current?.top ?? readingBand(scroller).top;
+      const nextCurrent = sectionAt(headings.map((heading) => heading.getBoundingClientRect().top), top + PILL + SLACK);
+      setView((prev) => prev && (prev.current !== nextCurrent || !sameOutline(prev.outline, nextOutline)) ? { current: nextCurrent, outline: nextOutline } : prev);
+    };
+    const observer2 = new MutationObserver(syncOutline);
+    observer2.observe(node, { childList: true, subtree: true, characterData: true });
+    return () => observer2.disconnect();
+  }, [long, scroller, activePill]);
   (0, import_react48.useEffect)(() => {
     if (view === null) setMenu(false);
   }, [view === null]);
@@ -55590,25 +55783,28 @@ function ReplyGuide({ box, active }) {
     if (menu) (pop.current?.querySelector("[aria-current=true]") ?? pop.current?.querySelector("button"))?.focus();
   }, [menu]);
   const [shown, leaving] = useLinger(view, 120);
+  (0, import_react48.useLayoutEffect)(() => {
+    if (shown) applyPlace(pill.current, placeRef.current);
+  });
   if (!shown || !scroller) return null;
-  const cached = cachedHeadings.current;
-  const cache = cached && cached.node === box.current && cached.headings.every((el) => el.isConnected) ? cached : null;
-  const headings = cache ? cache.headings : box.current ? headingsIn(box.current) : [];
-  const outline2 = cache ? cache.outline : outlineOf(headings);
+  const liveHeadings = box.current ? headingsIn(box.current) : headingsRef.current;
+  const outline2 = box.current ? outlineOf(liveHeadings) : shown.outline ?? [];
   const toStart = () => {
     setMenu(false);
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP);
   };
   const toSection = (index) => {
     setMenu(false);
+    const headings = box.current ? headingsIn(box.current) : headingsRef.current;
     const heading = headings[index];
-    if (heading) glide(scroller, heading.getBoundingClientRect().top - shown.top - PILL - GAP);
+    const top = placeRef.current?.top ?? readingBand(scroller).top;
+    if (heading) glide(scroller, heading.getBoundingClientRect().top - top - PILL - GAP);
   };
   const label = outline2[shown.current]?.text ?? t("Contents");
   return (0, import_react_dom8.createPortal)(
     (0, import_react48.createElement)(
       "div",
-      { className: "bt-reading", "data-leaving": leaving || void 0, style: { top: shown.top, left: shown.left, maxWidth: shown.maxWidth } },
+      { ref: pill, className: "bt-reading", "data-leaving": leaving || void 0, style: placeStyle(placeRef.current) },
       outline2.length === 0 ? (0, import_react48.createElement)("button", { type: "button", className: "bt-reading-start", onClick: toStart }, (0, import_react48.createElement)(ArrowUpIcon), t("Start of reply")) : [
         (0, import_react48.createElement)("button", { key: "start", type: "button", className: "bt-reading-up", "aria-label": t("Back to the start of this reply"), title: t("Back to the start of this reply"), onClick: toStart }, (0, import_react48.createElement)(ArrowUpIcon)),
         (0, import_react48.createElement)("button", {
@@ -56158,6 +56354,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   const closeButton = (0, import_react50.useRef)(null);
   useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton });
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
+  useCloseLayer(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
   (0, import_react50.useEffect)(() => {
     if (!open || !sessionId || !attachmentId) {
       setFullSrc(null);
@@ -59865,7 +60062,7 @@ function TeamSidebar(props) {
   modeRef.current = mode;
   const slideRef = (0, import_react55.useRef)(null);
   if (slideRef.current === null) {
-    const snapPx = (value) => {
+    const snapPx2 = (value) => {
       const dpr = typeof window !== "undefined" && Number(window.devicePixelRatio) > 0 ? window.devicePixelRatio : 1;
       return Math.round(value * dpr) / dpr;
     };
@@ -59880,7 +60077,7 @@ function TeamSidebar(props) {
       finalPushed: pushed,
       activeCols: [],
       activePanes: [],
-      snapPx,
+      snapPx: snapPx2,
       clearInline(restorePanes) {
         for (const col of state.activeCols) col.style.removeProperty("margin-left");
         state.activeCols = [];
@@ -59920,9 +60117,9 @@ function TeamSidebar(props) {
       const col = leftColRef.current;
       const width = state.width;
       if (moving) {
-        const slide = Math.max(0, Math.min(width, snapPx(values.slide)));
-        const margin2 = state.docked ? Math.max(0, snapPx(slide - state.collapsedWidth)) : Math.max(0, snapPx(values.margin));
-        const paneLeft = state.docked ? slide : Math.max(0, snapPx(values.pane));
+        const slide = Math.max(0, Math.min(width, snapPx2(values.slide)));
+        const margin2 = state.docked ? Math.max(0, snapPx2(slide - state.collapsedWidth)) : Math.max(0, snapPx2(values.margin));
+        const paneLeft = state.docked ? slide : Math.max(0, snapPx2(values.pane));
         if (col) {
           col.dataset.sliding = "";
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`;
@@ -64020,6 +64217,9 @@ function ImportMenu({ sources, lastSourceId, loading, busy, canPaste, inline = f
   useEscape(() => {
     if (!busy) onClose?.();
   }, !inline && typeof onClose === "function");
+  useCloseLayer(() => {
+    if (!busy) onClose?.();
+  }, !inline && typeof onClose === "function");
   (0, import_react63.useEffect)(() => {
     const onKey = (event) => {
       stepMenuFocus(menuRef.current, event);
@@ -64540,6 +64740,10 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
     if (stage === "result") onDone();
     else if (!busy || stage === "connecting" || stage === "running") onCancel();
   });
+  useCloseLayer(() => {
+    if (stage === "result") onDone();
+    else if (!busy || stage === "connecting" || stage === "running") onCancel();
+  }, !inline);
   if (stage === "connecting") {
     return (0, import_react63.createElement)(
       "div",
@@ -65369,6 +65573,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const chosen = local ? agentModel : model;
   const chosenEffort = local ? agentEffort : effort;
   useEscape(onBack);
+  useCloseLayer(onBack);
   const fallbackName = freshBotName(roster, t("New Bot"));
   const finalName = name.trim() || fallbackName;
   const clash = roster.bots.some((bot) => bot.name.toLowerCase() === finalName.toLowerCase());
@@ -75263,6 +75468,7 @@ function SettingsPalette({ roster, extra, dsh, icons, pageAvailable, hasSurface,
     ));
   });
   useEscape(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE });
+  useCloseLayer(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE });
   return (0, import_react84.createElement)(
     "div",
     { className: "bt-set-palette-layer" },
@@ -75478,6 +75684,7 @@ function ShortcutsPage({ roster, actions, surfaceMode = "bot", Section: Section2
       { id: "fixed:stop-esc", label: t("Stop generating"), caps: ["Esc", "Esc"] },
       { id: "fixed:approval-allow", label: t("Allow approval (card focused)"), caps: ["Enter"] },
       { id: "fixed:approval-reject", label: t("Reject approval (card focused)"), caps: ["Esc"] },
+      { id: "fixed:close-active", label: t("Close active tab or overlay"), caps: [modCap, "W"] },
       { id: "fixed:escape", label: t("Close dialog or menu"), caps: ["Esc"] }
     ];
     if (!wanted) return all;
@@ -77485,6 +77692,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     close();
   }, [palette, close]);
   useEscape(onEscape, !leaving);
+  useCloseLayer(onEscape, !leaving);
   const paletteRef = (0, import_react87.useRef)(palette);
   paletteRef.current = palette;
   const startTour = (0, import_react87.useCallback)((mode) => {
@@ -84023,6 +84231,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS);
   };
   useEscape(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const rooms = new Map(roster.rooms.map((room2) => [currentPart(room2), room2]));
   const ids = [...roster.bots.map(currentPart), ...rooms.keys()];
   const found = useSessions((list) => {
@@ -84352,6 +84561,7 @@ function GroupSearch({ room: room2, roster, token, actions }) {
     setTimeout(() => actions.closeGroupSearch(token), EXIT_MS);
   };
   useEscape(close);
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const terms = termsOf(query);
   const text = query.trim();
   (0, import_react103.useEffect)(() => {
@@ -84570,6 +84780,7 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const draftText = () => `${message}${pasted?.text ?? ""}`;
   const close = () => actions.closeOverlay();
   useEscape(close);
+  useCloseLayer(close);
   const wanted = query.trim().toLowerCase();
   const matches3 = roster.bots.filter((bot) => !picked.includes(bot.id) && bot.id !== admin && (wanted === "" || bot.name.toLowerCase().includes(wanted) || (bot.role ?? "").toLowerCase().includes(wanted)));
   const choosingAdmin = group && admin === null;
@@ -85190,6 +85401,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
     if (who !== "all" && !sources.includes(who)) setWho("all");
   }, [sources.join("|")]);
   useEscape(() => actions.closeInbox?.());
+  useCloseLayer(() => actions.closeInbox?.());
   const completedBots = (useBotCompletions ?? useNothing)((map) => Object.keys(map ?? {}).filter((id) => map[id] === true).sort().join("|"));
   const statusBots = (useSessionStatus ?? useNothing)((map) => (roster.bots ?? []).map((bot) => currentPart(bot)).filter((id) => map?.get?.(id)?.completionUnread === true).join("|"));
   const botUnread = (useBotCompletions ? completedBots : statusBots) ?? "";
@@ -85481,6 +85693,7 @@ function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
     setTimeout(() => actions.closeOverlay(), SHEET_EXIT_MS);
   };
   useEscape(close);
+  useCloseLayer(close);
   (0, import_react108.useEffect)(() => {
     let stop = false;
     let timer3;
@@ -85897,6 +86110,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
     actions.closeVoice();
   };
   useEscape(close);
+  useCloseLayer(close);
   const submit = (text) => {
     setHeard(text);
     setPhase("thinking");

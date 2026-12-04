@@ -552,6 +552,15 @@ export class BotViews {
     }
   }
 
+  hasFocusedView() {
+    for (const entry of this.#views.values()) {
+      if (entry.visible && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
+        return true
+      }
+    }
+    return false
+  }
+
   dispose() {
     this.#disposed = true
     if (this.#idleTimer !== null) { clearInterval(this.#idleTimer); this.#idleTimer = null }

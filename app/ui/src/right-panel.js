@@ -1824,7 +1824,7 @@ const useNoRoster = selector => selector(EMPTY_ROSTER)
  * mounted while their tabs stay open so expanded folders, preview state, live PTY sessions,
  * and plugin state survive switching across Details, Side chat, Browser, and workspace tabs.
  */
-export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null, refreshNonce = 0 }) {
+export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null, refreshNonce = 0, closeActiveTerminalRef = null }) {
   const { actions, chat: feed } = team
   const useRosterHook = typeof team?.useRoster === 'function' ? team.useRoster : useNoRoster
   const folderScopeKey = useRosterHook((roster) => {
@@ -2403,6 +2403,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
             active: visible && activeTab === 'terminal',
             focusNonce: terminalFocusNonce,
             onConsumeFocusNonce: onConsumeTerminalFocus,
+            closeActiveRef: closeActiveTerminalRef,
           }))))
       : null,
     mountedPlugins.map(plugin => h('div', {
