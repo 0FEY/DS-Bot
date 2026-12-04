@@ -521,6 +521,11 @@ test('paired browsers cannot see or answer Classic Agent approvals in state, liv
   assert.equal(phoneAlways.error.code, 'bot/refused')
   assert.equal(answered.length, 0)
 
+  // Paired phones are also refused `answer: 'full'` on computer-app-answer (Full access is computer-only).
+  const phoneComputerFull = await phoneLink.client.rpc('bot', { endpoint: 'computer-app-answer', payload: { id: 'ask-1', answer: 'full' } })
+  assert.equal(phoneComputerFull.ok, false)
+  assert.equal(phoneComputerFull.error.code, 'bot/refused')
+
   // Browser is refused when trying to answer a Classic Agent approval, but may still answer a Bot approval.
   const denied = await browserLink.client.rpc('bot', { endpoint: 'approval-answer', payload: { id: 'appr-agent', choice: 'allow' } })
   assert.equal(denied.ok, false)

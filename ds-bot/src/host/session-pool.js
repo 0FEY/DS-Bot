@@ -83,13 +83,14 @@ function routeLabel(route, other) {
   return route.provider === other.provider ? route.model : `${route.provider}/${route.model}`
 }
 
-// Fallback parity with `@deepseek-ai/dsh-agent`'s `installModelSelection` when
-// the package is not directly importable in minimal or isolated plugin hosts.
+// Fallback parity with `@deepseek-ai/dsh-agent`'s 0.2.2 `installModelSelection`
+// when the package is not directly importable in minimal or isolated plugin hosts.
 function fallbackInstallModelSelection(agentCtx) {
   return agentCtx.on('agent/pre-step', async ({ agent, messages, signal, step, modelSelection }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal.aborted) return decision
     if (decision.messages.length === 0 && (step === 1 || messages.length > 0)) return decision
+    if (typeof modelSelection?.provider !== 'string' || typeof modelSelection?.model !== 'string') return decision
     const previous = agent.session.requestHeader()?.config
     if (previous === undefined || (modelSelection.provider === previous.provider && modelSelection.model === previous.model)) {
       return decision
@@ -111,6 +112,45 @@ function fallbackInstallModelSelection(agentCtx) {
       ],
     }
   }, { prepend: true })
+}
+
+const selectionOf = (value) => {
+  if (typeof value?.provider !== 'string' || value.provider === '' || typeof value?.model !== 'string' || value.model === '') return undefined
+  return {
+    provider: value.provider,
+    model: value.model,
+    ...(value.reasoningEffort === undefined ? {} : { reasoningEffort: value.reasoningEffort }),
+  }
+}
+
+const sameSelection = (left, right) => left?.provider === right?.provider
+  && left?.model === right?.model
+  && left?.reasoningEffort === right?.reasoningEffort
+
+const selectionOfHeader = (header) => {
+  const selected = selectionOf(header?.config)
+  if (selected === undefined) return undefined
+  if (header?.adapterDefaults?.reasoningEffort === true) delete selected.reasoningEffort
+  return selected
+}
+
+// DSH before 0.2.2 owns Session model routing in `ApiSessionAgentController`'s
+// mutable selection hook, not in the loop's durable `agent.model` API. SessionPool
+// bypasses that controller when it owns a resume, so the resumed Agent's initial
+// options must carry the Session's recorded route: without it the loop falls back
+// to the profile default even though the conversation header names another model.
+function recordedModelSelection(projection, events) {
+  const projected = selectionOf(projection?.next) ?? selectionOf(projection?.pending) ?? selectionOf(projection?.lastUsed)
+  if (projected !== undefined) return projected
+  let lastUsed
+  let pending
+  for (const event of events ?? []) {
+    if (event?.type === 'model/selection') pending = selectionOf(event.data) ?? pending
+    if (event?.type !== 'request/header') continue
+    lastUsed = selectionOfHeader(event.data?.header) ?? lastUsed
+    if (sameSelection(pending, lastUsed)) pending = undefined
+  }
+  return pending ?? lastUsed
 }
 
 // Parity with DSH's omitted-atSeq fork boundary: latest completed turn plus any
@@ -245,12 +285,37 @@ export function install(rt) {
     return buildForkSeedPromise
   }
 
-  function agentOptions() {
+  function agentOptions(recorded) {
     const defaults = service('agentDefaultModel')
     return {
-      get provider() { return defaults.currentSelection().provider },
-      get model() { return defaults.currentSelection().model },
-      get reasoningEffort() { return defaults.currentSelection().reasoningEffort },
+      get provider() { return recorded?.provider ?? defaults.currentSelection().provider },
+      get model() { return recorded?.model ?? defaults.currentSelection().model },
+      get reasoningEffort() {
+        return recorded === undefined ? defaults.currentSelection().reasoningEffort : recorded.reasoningEffort
+      },
+    }
+  }
+
+  // The modern loop owns `agent.model` and passes the captured selection on
+  // `agent/pre-step`. Legacy hosts (0.2.1) instead require the SessionController's
+  // two-argument mutable-selection hook. SessionPool must not call that hook
+  // without the controller-owned selection reference: when the controller's
+  // agent owner is available, ask it to install and cache the authoritative
+  // selection for this live Agent; otherwise keep the recorded initial options
+  // above rather than installing an incompatible hook.
+  const installLoopModelSelection = (installSelection, agentCtx, agent) => {
+    if (installSelection.length < 2
+      && typeof agent?.model?.current === 'function'
+      && typeof agent?.model?.select === 'function') {
+      return installSelection(agentCtx)
+    }
+    const owner = unwrapService(service('sessionController'))?.agents
+    if (typeof owner?.selectionFor !== 'function') return undefined
+    try {
+      return owner.selectionFor(agent)
+    } catch (error) {
+      rt.warn?.('ds-bot: legacy Session model selection for %s was not installed: %s', agent?.id ?? 'unknown', error)
+      return undefined
     }
   }
 
@@ -259,7 +324,7 @@ export function install(rt) {
     const presets = service('agentPresets')
     if (presets === undefined) {
       return {
-        setup: (agentCtx) => { installSelection(agentCtx) },
+        setup: (agentCtx, agent) => { installLoopModelSelection(installSelection, agentCtx, agent) },
       }
     }
     const resolve = async id => presets.resolve(id)
@@ -286,8 +351,8 @@ export function install(rt) {
     const resolvedId = resolved.id
     return {
       agentPreset: resolvedId,
-      setup: async (agentCtx) => {
-        installSelection(agentCtx)
+      setup: async (agentCtx, agent) => {
+        installLoopModelSelection(installSelection, agentCtx, agent)
         await presets.mount(agentCtx, resolvedId)
       },
     }
@@ -513,6 +578,7 @@ export function install(rt) {
         throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
       }
       const presetId = observation.projections?.values?.agentPreset ?? undefined
+      const recordedSelection = recordedModelSelection(observation.projections?.values?.modelSelection, observation.events)
       const composition = await composeAgent(presetId, { fallbackSessionId: sessionId })
       assertActiveContext()
       const published = service('sessions')?.get?.(sessionId)
@@ -521,7 +587,7 @@ export function install(rt) {
       }
       const handle = await runWithoutInitiator(agents, () => agents.resume({
         resumeSessionId: sessionId,
-        agentOptions: agentOptions(),
+        agentOptions: agentOptions(recordedSelection),
         setup: composition.setup,
       }))
       // Always record the live handle in the shared host-keyed map even if this
@@ -727,6 +793,9 @@ export function install(rt) {
       const seed = buildForkSeed(source.events, boundary)
       const workspace = await forkWorkspace(source.header)
       assertActiveContext()
+      // Derive the forked child's initial route solely from the seeded event prefix
+      // written to the child so historical forks never inherit a provider chosen after `atSeq`.
+      const recordedSelection = recordedModelSelection(undefined, seed)
       const composition = await composeAgent(source.projections?.values?.agentPreset ?? undefined, { fallbackSessionId: fromSessionId })
       assertActiveContext()
       const agents = ownerAgents()
@@ -740,7 +809,7 @@ export function install(rt) {
           isSeeded: true,
           ...(composition.agentPreset !== undefined ? { agentPreset: composition.agentPreset } : {}),
         },
-        agentOptions: agentOptions(),
+        agentOptions: agentOptions(recordedSelection),
         setup: composition.setup,
       }))
       try {

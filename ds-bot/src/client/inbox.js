@@ -7,7 +7,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { useOptionKeys } from 'deep-view/react'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { Segmented } from './motion.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { CheckIcon, ChevronRightIcon, CloseIcon } from './icons.js'
 import { Elapsed } from './cells.js'
 import { ApprovalCard, ComputerAppApprovalCard } from './member-status.js'
@@ -133,7 +133,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     case 'computer': {
       const ask = hooks.asks[item.ref]
       return ask && bot
-        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions })
+        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) })
         : compact('Open in chat', open)
     }
     case 'question': {
@@ -311,6 +311,7 @@ export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWo
   const nameOf = id => roster.byId?.[id]?.name ?? roster.roomsById?.[id]?.name ?? ''
   useEffect(() => { if (who !== 'all' && !sources.includes(who)) setWho('all') }, [sources.join('|')])
   useEscape(() => actions.closeInbox?.())
+  useCloseLayer(() => actions.closeInbox?.())
 
   // Conversations with replies not read yet: a Bot's own chat, or a group chat. A Bot's
   // chat reads the window's completions (bot-completions.js leaves out exchanges the user
