@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -1152,8 +1152,11 @@ test('corrupt recovery enforces exclusive recover.lock, writeFence, recovery-loc
         writeFence: () => {
           inodeFenceCalls += 1
           if (inodeFenceCalls === 6) {
-            rmSync(inodeDbPath)
-            writeExternalHealthyDb(inodeDbPath, 'healthy-new-inode')
+            // Create the replacement DB BEFORE removing the old file so filesystems
+            // like Linux ext4 cannot immediately recycle the freed inode number.
+            const replacementPath = `${inodeDbPath}.replacement`
+            writeExternalHealthyDb(replacementPath, 'healthy-new-inode')
+            renameSync(replacementPath, inodeDbPath)
             replacedInode = true
           }
         },
