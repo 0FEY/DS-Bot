@@ -1,3 +1,4 @@
+import { renameSync } from 'node:fs'
 import { rename } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -7,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const TRIES = 6
 const WAIT_MS = 40
+const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
 
 /**
  * Moves `temp` over `path`, trying again for a moment while Windows reports `path` busy.
@@ -22,6 +24,18 @@ export async function replaceFile(temp, path, check = () => {}) {
       // Real filesystem contention must clear even while tests freeze application timers.
       await delay(WAIT_MS * attempt)
       check()
+    }
+  }
+}
+
+// Keep synchronous waits short: the host cannot handle other work until they finish.
+export function replaceFileSync(temp, path) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return renameSync(temp, path)
+    } catch (error) {
+      if (process.platform !== 'win32' || attempt >= 5 || !BUSY.has(error?.code)) throw error
+      Atomics.wait(SYNC_WAIT, 0, 0, 20 * attempt)
     }
   }
 }

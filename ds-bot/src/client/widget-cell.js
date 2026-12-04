@@ -148,6 +148,7 @@ export function SettledView({ id, title, view, answer = null, closed }) {
     ref: cardRef,
     className: summary.answered ? 'bt-q bt-q-settled bt-q-answered bt-view-settled' : 'bt-q bt-q-settled bt-q-dismissed bt-view-settled',
     'data-open': fold.open ? '' : undefined,
+    'data-folding': fold.leaving ? '' : undefined,
     'data-expandable': hasDetail ? '' : undefined,
     role: 'group',
     'aria-label': prompt,
@@ -343,8 +344,10 @@ body{
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
 .bt-q-inline .dv-view{margin:0;width:100%;max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px));order:0}
 .bt-q-inline .dv-q{margin:0;max-width:min(550px,86%);order:0}
+.bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:var(--bt-btn-shadow),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
+body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:color-mix(in srgb,var(--dv-ink) 16%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 12%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 8%,transparent)}
+@media (max-width:640px){.bt-q-inline>.dv-view-bare{padding:12px 14px}}
 body[data-bt-layout=flat] .bt-q-inline .dv-view,body[data-bt-layout=flat] .bt-q-inline .bt-view-settled{max-width:calc(var(--bt-flat-w,1) * 100%)}
-.bt-q-inline:has(>.dv-view-bare){margin:8px 0 12px}
 .bt-q-expand>.dv-view{padding:0;margin:0;max-width:none;background:none;box-shadow:none;border-radius:0;animation:none}
 /* A standalone settled ViewCard keeps only the chosen rows, each under its card letter
    (a counter, since the core draws no letters on a settled card). Inside an expanded
