@@ -59,11 +59,24 @@ function renameSyncWithRetry(temp, target, { attempts = 5 } = {}) {
 
 function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
+  const payload = `${JSON.stringify(data, null, 2)}\n`
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
   try {
-    writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temp, 0o600) } catch { /* windows */ }
-    renameSyncWithRetry(temp, path)
+    try {
+      renameSyncWithRetry(temp, path)
+    } catch (error) {
+      // On Windows, a concurrent in-process async read (from fs.watch reload) or
+      // AV scanner holds a share-read handle that blocks MoveFileExW (EPERM/EACCES/EBUSY)
+      // while the main thread is busy inside this synchronous writer; writing in place
+      // succeeds without deadlocking the event loop.
+      if (process.platform === 'win32' && RENAME_RETRY_CODES.has(error?.code)) {
+        writeFileSync(path, payload, { encoding: 'utf8', mode: 0o600 })
+      } else {
+        throw error
+      }
+    }
   } finally {
     // Never strand a temp file next to the token store when the rename fails.
     try { if (existsSync(temp)) rmSync(temp, { force: true }) } catch { /* best-effort */ }
@@ -313,15 +326,14 @@ export function createApiAuth(rt) {
     if (typeof listener !== 'function') return () => {}
     const wasEmpty = tokenChangeListeners.size === 0
     // Catch up synchronously before registering so a cross-process edit made
-    // while no watcher was active is immediately visible to the caller's own
-    // post-subscribe authorization check without invoking `listener` before
-    // the returned unsubscribe handle is assigned.
-    syncTokensIfChangedSync()
+    // while no watcher was active (including coarse-timestamp same-size in-place
+    // edits when starting from idle) is immediately visible without invoking
+    // `listener` before the returned unsubscribe handle is assigned, and without
+    // leaving an overlapping async read handle open against an immediate sync write.
+    if (wasEmpty) reloadTokens()
+    else syncTokensIfChangedSync()
     tokenChangeListeners.add(listener)
     syncTokenWatcher()
-    // Belt-and-suspenders async catch-up when starting the watcher from idle,
-    // covering coarse-timestamp same-size in-place edits made prior to watch().
-    if (wasEmpty) triggerExternalReload()
     let active = true
     return () => {
       if (!active) return

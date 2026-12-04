@@ -1217,6 +1217,8 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     })
     const realWriteFile = fsp.writeFile
     let releaseSwitchWrite
+    let resolveSwitchWriteDone
+    const switchWriteDone = new Promise((resolve) => { resolveSwitchWriteDone = resolve })
     let failNextWrites = false
     const switchWritePaused = new Promise((resolve) => {
       let pausedSwitch = false
@@ -1227,6 +1229,11 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
             pausedSwitch = true
             resolve()
             await new Promise(r => { releaseSwitchWrite = r })
+            try {
+              return await realWriteFile(file, data, ...rest)
+            } finally {
+              resolveSwitchWriteDone()
+            }
           }
         }
         return realWriteFile(file, data, ...rest)
@@ -1246,6 +1253,10 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     await archiveHit
     failNextWrites = true
     releaseSwitchWrite()
+    // Wait for the paused temp write to finish on disk (can take >1 tick on Windows)
+    // and for store.js's synchronous `beforeCommit()` guard to reject while `deleteRoom`
+    // is still active before allowing archive failure to unwind `deletingRooms`.
+    await switchWriteDone
     await settle()
     releaseArchiveFail()
     await assert.rejects(deleting, /EIO: gw1 archive failed/)
