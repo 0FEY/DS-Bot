@@ -800,3 +800,110 @@ test('R4 P1-2: group review aborts before merging live log if a member starts a 
   assert.match(JSON.stringify(r.requests[0]), /In-flight turn must not be reviewed mid-turn/)
   assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 })
 })
+
+// R5 P1: if a new message arrives during cooldown while a `retry` timer is already
+// armed (count = retryMax - 1), and a subsequent idle hits a transient pre-batch
+// ledger failure (pushing count to retryMax), the upgraded timer must NOT be
+// cancelled — once the ledger heals and cooldown expires, the model must still be
+// called without requiring another idle.
+test('R5 P1: new message during backoff upgrades retry timer so a pre-batch ledger failure at retryMax keeps the wake', async (t) => {
+  const replies = [
+    new Error('model is down'),
+    JSON.stringify({ changes: [{ op: 'add', text: 'Upgraded retry timer kept the wake' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+
+  // First model failure sets count = 1 (< retryMax = 2) and arms a 'retry' timer.
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 1)
+  assert.equal(r.requests.length, 1)
+
+  // A new message arrives during the cooldown: upgrades the existing 'retry' timer to 'probe'.
+  const room = r.rt.state.rooms.r1
+  room.log.push({ who: 'User', text: 'Critical message during retry backoff', seq: 5 })
+  room.seq = 5
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await reviewed(r)
+  assert.equal(r.requests.length, 1)
+
+  // Another idle hits a transient pre-batch ledger failure, pushing count to retryMax (2).
+  const originalLinesAfter = r.rt.groupLinesAfter
+  r.rt.groupLinesAfter = async () => { throw new Error('transient ledger error') }
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 2)
+  assert.equal(r.requests.length, 1)
+
+  // Ledger recovers; cooldown expires with NO further idle event.
+  r.rt.groupLinesAfter = originalLinesAfter
+  r.clock.advance(RETRY_MS + 50)
+  await requestsReached(r, 2)
+  await reviewed(r)
+  assert.equal(r.requests.length, 2, 'upgraded wake must survive pre-batch failure at retryMax')
+  assert.match(JSON.stringify(r.requests.at(-1)), /Critical message during retry backoff/)
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 })
+})
+
+// R5 P2: an already-queued group review that encounters wrap-up (`roomActive` with
+// no active members) when `runNext` executes must re-schedule via group poll rather
+// than staying stranded in `reviewQueue`.
+test('R5 P2: queued group review encountering wrap-up inside runNext polls until wrap-up ends', async (t) => {
+  let wrappingUp = false
+  let firstWriteEntered
+  let releaseFirstWrite
+  const writeStarted = new Promise(resolve => { firstWriteEntered = resolve })
+  const writeGate = new Promise(resolve => { releaseFirstWrite = resolve })
+  let cursorWrites = 0
+  const writeCursor = async () => {
+    cursorWrites += 1
+    if (cursorWrites === 1) {
+      firstWriteEntered()
+      await writeGate
+    }
+  }
+  const replies = [
+    JSON.stringify({ changes: [] }),
+    JSON.stringify({ changes: [{ op: 'add', text: 'Queued group review survived wrap-up' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    writeCursor,
+    cursors: { 'chat:b2': 9 },
+    history: { b2: chatLog() },
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2, memoryReviewGroupWaitMs: 100 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+  r.rt.roomActive = (roomId) => roomId === 'r1' && wrappingUp
+
+  // Occupy reviewChain with b2's chat review, paused inside its cursor write.
+  r.ctx.emit('agent/status', idleOf('b2'))
+  r.clock.advance(0)
+  await writeStarted
+
+  // Queue group r1's review while wrappingUp is false so it enters reviewQueue behind b2.
+  r.ctx.emit('agent/status', idleOf('g3'))
+  r.clock.advance(0)
+  await settle(20)
+
+  // Now wrap-up begins BEFORE b2 finishes, so runNext for r1 sees roomActive === true!
+  wrappingUp = true
+  releaseFirstWrite()
+  await settle(20)
+  assert.equal(r.requests.length, 1, 'r1 must not review while wrap-up is active')
+
+  // Wrap-up ends without any member idle: group poll must run r1's review.
+  wrappingUp = false
+  r.clock.advance(500)
+  await requestsReached(r, 2)
+  await reviewed(r)
+  assert.equal(r.requests.length, 2)
+  assert.equal(JSON.parse(r.read('reviewed.json'))['group:r1'], 4)
+  assert.match(r.read('groups', 'r1', 'MEMORY.md'), /Queued group review survived wrap-up/)
+})

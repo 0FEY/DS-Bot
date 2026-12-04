@@ -535,7 +535,7 @@ export function installReview(rt, memory) {
 
   /** @type {Map<string, {since: number | undefined, through: number | undefined, count: number, until: number}>} */
   const reviewFailures = new Map()
-  /** @type {Map<string, {timer: ReturnType<typeof setTimeout>, kind: 'retry' | 'probe'}>} */
+  /** @type {Map<string, {timer: ReturnType<typeof setTimeout>, kind: 'retry' | 'probe', seen?: ReturnType<typeof reviewOf>}>} */
   const retryTimers = new Map()
   const clearFailure = (key) => {
     reviewFailures.delete(key)
@@ -572,14 +572,16 @@ export function installReview(rt, memory) {
       retryTimers.delete(key)
     }
     if (stopped || seen === undefined || count >= retryMax || keepProbe) return
+    const entry = { timer: undefined, kind: 'retry', seen }
     const timer = setTimer(() => {
       retryTimers.delete(key)
       const current = reviewFailures.get(key)
       if (current !== undefined) current.until = 0
-      wakeReview(key, seen)
+      wakeReview(key, entry.seen ?? seen)
     }, waitMs)
     timer.unref?.()
-    retryTimers.set(key, { timer, kind: 'retry' })
+    entry.timer = timer
+    retryTimers.set(key, entry)
   }
 
   // A Bot's own chat, kept in its own memory. A context switch during the wait leaves
@@ -685,15 +687,26 @@ export function installReview(rt, memory) {
         // share the one timer, and a probe that fails re-arms nothing because the
         // count is already at retryMax.
         if (priorFail.through !== undefined && batch.through > priorFail.through
-          && !stopped && !retryTimers.has(key) && retrySeen !== undefined) {
-          const timer = setTimer(() => {
-            retryTimers.delete(key)
-            const current = reviewFailures.get(key)
-            if (current !== undefined) current.until = 0
-            wakeReview(key, retrySeen)
-          }, Math.max(priorFail.until - clockNow(), 1))
-          timer.unref?.()
-          retryTimers.set(key, { timer, kind: 'probe' })
+          && !stopped && retrySeen !== undefined) {
+          const existing = retryTimers.get(key)
+          if (existing !== undefined) {
+            // Upgrade an already-armed retry timer into a probe so a transient
+            // pre-batch ledger failure before it fires cannot cancel the sole
+            // wake for these unseen messages even if count reaches retryMax.
+            existing.kind = 'probe'
+            existing.seen = retrySeen
+          } else {
+            const entry = { timer: undefined, kind: 'probe', seen: retrySeen }
+            const timer = setTimer(() => {
+              retryTimers.delete(key)
+              const current = reviewFailures.get(key)
+              if (current !== undefined) current.until = 0
+              wakeReview(key, entry.seen ?? retrySeen)
+            }, Math.max(priorFail.until - clockNow(), 1))
+            timer.unref?.()
+            entry.timer = timer
+            retryTimers.set(key, entry)
+          }
         }
         return
       }
