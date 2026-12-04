@@ -2719,9 +2719,22 @@ export function install(rt) {
         if (grantPath === undefined && !hasStableIdentity(app) && wantedName !== '' && normName(app.name) === wantedName) return true
         return false
       }
+      const matchedIds = new Set()
+      for (const map of sessionApps.values()) {
+        for (const app of map.values()) {
+          if (!matchesApp(app)) continue
+          const appId = nonEmpty(app?.id)
+          if (appId !== undefined) matchedIds.add(appId)
+        }
+      }
+      const matchesEffectiveApp = (app) => {
+        if (matchesApp(app)) return true
+        const appId = nonEmpty(app?.id)
+        return appId !== undefined && matchedIds.has(appId)
+      }
       for (const map of sessionApps.values()) {
         for (const [key, app] of map) {
-          if (!matchesApp(app)) continue
+          if (!matchesEffectiveApp(app)) continue
           aliases.add(key)
           for (const revokeKey of revokeKeysOf(app)) {
             if (grantId !== undefined && (revokeKey.startsWith('pathonly:') || revokeKey.startsWith('noid-name:'))) continue
@@ -2734,7 +2747,7 @@ export function install(rt) {
           if (Number.isInteger(app?.pid) && app.pid > 0) aliases.add(`selector:${app.pid}`)
         }
       }
-      return { aliases, matchesApp }
+      return { aliases, matchesApp: matchesEffectiveApp }
     }
     const initialReadOnly = rt.readOnly()
     if (initialReadOnly !== undefined) throw Object.assign(new Error(initialReadOnly), { code: 'bot/read-only' })

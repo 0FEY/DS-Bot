@@ -2953,3 +2953,50 @@ test('R30: repeat getApp on same handle preserves selectorPaths for same app, an
   assert.equal(useBRes.isError, false)
   assert.equal(ranB, 1)
 })
+
+test('R31: revoking an alias path-only grant clears all handles of the same bundleId (including second process handle) without touching sibling bundleIds', async (t) => {
+  const aliasPath = '/Applications/Aliases/SuiteA.app/Contents/MacOS/SuiteA'
+  const canonicalA = '/Applications/Suite.app/Contents/MacOS/SuiteA'
+  const canonicalB = '/Applications/Suite.app/Contents/MacOS/SuiteB'
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'full',
+    apps: {
+      [aliasPath]: { name: 'Suite A Alias', path: aliasPath, grantedAt: 1 },
+    },
+  })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Acquire handle A0 by bundleId BEFORE aliasPath, handle A1 via aliasPath, handle A2 by bundleId AFTER aliasPath,
+  // and sibling app B (distinct bundleId under same canonical Suite.app).
+  const fetchHandle = async (selector, appHandle, bundleId, executablePath, name, tag) => {
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector } }, agent: { id: 'w1' }, callId: `c-r31-${tag}`, token: Symbol(`tR31${tag}`) }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const res = await track(exec, async () => ({
+      isError: false,
+      value: { appHandle, name, bundleId, executablePath, running: true },
+    }))
+    assert.equal(res.isError, false)
+  }
+
+  await fetchHandle('com.suite.a', 'h-r31-a0', 'com.suite.a', canonicalA, 'Suite A', 'a0')
+  await fetchHandle(aliasPath, 'h-r31-a1', 'com.suite.a', canonicalA, 'Suite A', 'a1')
+  await fetchHandle('com.suite.a', 'h-r31-a2', 'com.suite.a', canonicalA, 'Suite A', 'a2')
+  await fetchHandle('com.suite.b', 'h-r31-b', 'com.suite.b', canonicalB, 'Suite B', 'b')
+
+  // Revoke aliasPath -> ALL three handles for com.suite.a (A0, A1, A2) MUST be denied; sibling B MUST still work.
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: aliasPath }), true)
+
+  for (const [handle, tag] of [['h-r31-a0', 'ua0'], ['h-r31-a1', 'ua1'], ['h-r31-a2', 'ua2']]) {
+    const exec = { name: 'cua', arguments: { method: 'click', params: { appHandle: handle, x: 1, y: 1 } }, agent: { id: 'w1' }, callId: `c-r31-${tag}`, token: Symbol(`tR31${tag}`) }
+    const g = await gate(exec, async () => ({ kind: 'allow' }))
+    assert.equal(g.kind, 'deny', `expected ${handle} to be denied after aliasPath revoke`)
+    assert.match(g.reason, /revoked/i)
+  }
+
+  const execUseB = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r31-b', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r31-ub', token: Symbol('tR31UB') }
+  assert.equal((await gate(execUseB, async () => ({ kind: 'allow' }))).kind, 'allow')
+  let ranB = 0
+  const resB = await track(execUseB, async () => { ranB += 1; return { isError: false, value: { ok: true } } })
+  assert.equal(resB.isError, false)
+  assert.equal(ranB, 1)
+})
