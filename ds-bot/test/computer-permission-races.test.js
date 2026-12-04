@@ -1308,3 +1308,51 @@ test('completed revoke during getApp ask refuses before provider, app key upgrad
     save.restore()
   }
 })
+
+test('macOS getApp path/PID selectors respect revoke, and newly resolved protected app is refused at dispatch even in Full mode', async (t) => {
+  // Part 1: getApp with absolute path or PID selector is blocked before provider when the app (with bundle ID) is revoked.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', path: '/System/Applications/Notes.app/Contents/MacOS/Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    // Seed sessionApps with pid 44 for Notes.
+    await track(
+      { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-seed-pid' },
+      async () => ({ isError: false, value: { appHandle: 'h-seed', pid: 44, name: 'Notes', bundleId: 'com.apple.Notes', executablePath: '/System/Applications/Notes.app/Contents/MacOS/Notes' } }),
+    )
+    const execPath = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app/Contents/MacOS/Notes' } }, agent: { id: 'w1' }, callId: 'c-path-sel', token: Symbol('tPathSel') }
+    const execPid = { name: 'cua', arguments: { method: 'getApp', params: { selector: 44 } }, agent: { id: 'w1' }, callId: 'c-pid-sel', token: Symbol('tPidSel') }
+    assert.equal((await gate(execPath, async () => ({ kind: 'ask' }))).kind, 'ask')
+    assert.equal((await gate(execPid, async () => ({ kind: 'ask' }))).kind, 'ask')
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+
+    let providerCalls = 0
+    const resPath = await track(execPath, async () => { providerCalls += 1; return { isError: false, value: {} } })
+    const resPid = await track(execPid, async () => { providerCalls += 1; return { isError: false, value: {} } })
+    assert.equal(providerCalls, 0, 'revoked path and PID selectors must refuse before entering native provider')
+    assert.equal(resPath.isError, true)
+    assert.equal(resPid.isError, true)
+  }
+
+  // Part 2: In Full mode, if window listing fills in a protected app identity between gate and computerTrack,
+  // computerTrack re-checks isProtectedApp and refuses before execution.
+  {
+    const { ctx, gate } = await boot(t, { level: 'full' })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-prot-late', token: Symbol('tProtLate') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+    // Window listing refreshes pid 60 with a protected app identity (Keychain Access).
+    await track(
+      { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-list-prot' },
+      async () => ({ isError: false, structuredContent: { windows: [{ window_id: 1, pid: 60, name: 'Keychain Access', bundle_id: 'com.apple.keychainaccess', path: '/System/Applications/Utilities/Keychain Access.app/Contents/MacOS/Keychain Access' }] } }),
+    )
+
+    let executed = false
+    const res = await track(exec, async () => { executed = true; return { isError: false, content: [] } })
+    assert.equal(executed, false, 'protected app resolved after gate must be refused at dispatch even in Full mode')
+    assert.equal(res.isError, true)
+    assert.match(res.content[0]?.text ?? '', /protected/)
+  }
+})

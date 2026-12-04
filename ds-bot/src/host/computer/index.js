@@ -1625,6 +1625,13 @@ export function install(rt) {
   const userBusy = () => userActive !== undefined && Date.now() - userActive.at < USER_ACTIVE_STALE_MS && userActive.idleSeconds * 1000 < IDLE_GATE_MS
 
   const handoffRefusalReason = (botId, sessionId, call, app, handoffConsent, fallbackName, gateRevokeEpochs) => {
+    if (app !== undefined && isProtectedApp({
+      name: app.name,
+      id: app.id ?? (app.tentative === true ? app.name : undefined),
+      path: app.path ?? (app.tentative === true ? app.name : undefined),
+    })) {
+      return { reason: `${rt.botOf(botId)?.name ?? fallbackName} cannot use ${app.name}: that application is protected.` }
+    }
     if (call.provider === 'cua' && app !== undefined && app.tentative !== true && app.unknown === true) {
       return { reason: `Access to ${app.name} was revoked. Select it again with getApp.` }
     }
@@ -2329,8 +2336,16 @@ export function install(rt) {
   const revokeApp = async (botId, appKey) => {
     const collectRevokeAliases = (grantId, grantPath, wantedName) => {
       const aliases = new Set([appKey])
+      const addSelectorAlias = (raw) => {
+        const norm = normName(raw)
+        if (norm !== '') aliases.add(`selector:${norm}`)
+        const bundle = typeof raw === 'string' ? raw.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
+        if (bundle !== undefined) aliases.add(`selector:${normName(bundle)}`)
+      }
       if (grantId !== undefined) aliases.add(grantId)
       else if (grantPath !== undefined) aliases.add(grantPath)
+      if (wantedName !== '') aliases.add(`selector:${wantedName}`)
+      if (grantPath !== undefined) addSelectorAlias(grantPath)
       const matchesApp = (app) => {
         if (app.key === appKey) return true
         const appId = nonEmpty(app?.id)
@@ -2350,6 +2365,9 @@ export function install(rt) {
           if (!matchesApp(app)) continue
           aliases.add(key)
           for (const revokeKey of revokeKeysOf(app)) aliases.add(revokeKey)
+          const matchedPath = nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
+          if (matchedPath !== undefined) addSelectorAlias(matchedPath)
+          if (Number.isInteger(app?.pid) && app.pid > 0) aliases.add(`selector:${app.pid}`)
         }
       }
       return { aliases, matchesApp }
@@ -2361,7 +2379,6 @@ export function install(rt) {
     const prePath = nonEmpty(initialGrant?.path) ?? nonEmpty(initialGrant?.executablePath)
     const preWanted = normName(initialGrant?.name ?? appKey)
     const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
-    if (preWanted !== '') preAliases.add(`selector:${preWanted}`)
     markRevokeEpoch(botId, preAliases)
     const endPendingRevoke = beginPendingRevoke(botId, preAliases)
     let result
@@ -2406,7 +2423,6 @@ export function install(rt) {
       grantPath = nonEmpty(grant?.path) ?? nonEmpty(grant?.executablePath)
       wanted = normName(grant?.name ?? appKey)
       const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
-      if (wanted !== '') aliases.add(`selector:${wanted}`)
       recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
       markRevokeEpoch(botId, aliases)
       // A "This time" must not outlive the revoke, in any of this Bot's Sessions.
