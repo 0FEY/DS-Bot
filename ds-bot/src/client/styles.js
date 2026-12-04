@@ -374,6 +374,7 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 html[data-windows-titlebar]:not([data-fullscreen]) :is(.bt-pane,.bt-panel){--bt-caption-band:calc(var(--bt-titlebar-h,0px) - var(--bt-chrome-top,0px));padding-top:var(--bt-caption-band)}
 html[data-windows-titlebar]:not([data-fullscreen]) :is(.bt-pane,.bt-panel)::before{content:"";position:absolute;top:0;left:0;right:0;height:var(--bt-caption-band);-webkit-app-region:drag}
 html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=windows] .bt-panel::before{border-bottom:.5px solid var(--bt-line);box-sizing:border-box}
+html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=windows] .bt-panel :is(.bt-drawer-top,.bt-subhead){min-height:40px;padding:6px 12px 2px}
 /* On macOS the traffic lights sit at the top-left, leaving the top-right free:
    the right side panel reaches the window's top edge cleanly with no 52px dead zone,
    and its top row (.bt-ptabs / .bt-drawer-top / .bt-subhead) carries the drag region. */

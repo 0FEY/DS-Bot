@@ -489,3 +489,19 @@ test('command and group search palettes use light/dark calibrated backdrop and o
   assert.doesNotMatch(css, /\.bt-palette\{[^}]*background:var\(--bt-glass-bg\)/)
   assert.match(css, /body\[data-ds-dark-theme\] \.bt-palette\{background:color-mix\(in srgb,var\(--bt-card\) 96%,var\(--bt-ink\) 4%\);border-color:var\(--bt-line-2\)\}/)
 })
+
+test('Windows frameless right panel compacts drawer top and subhead below the caption band', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const selector = 'html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=windows] .bt-panel :is(.bt-drawer-top,.bt-subhead)'
+  assert.match(css, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=windows\] \.bt-panel :is\(\.bt-drawer-top,\.bt-subhead\)\{min-height:40px;padding:6px 12px 2px\}/)
+
+  const { window: win } = new JSDOM('<!doctype html><html data-windows-titlebar=""><body data-bt-os="windows"><aside class="bt-panel"><div class="bt-drawer-top"></div><div class="bt-subhead"></div></aside></body></html>')
+  assert.equal(win.document.querySelector('.bt-drawer-top').matches(selector), true)
+  assert.equal(win.document.querySelector('.bt-subhead').matches(selector), true)
+
+  const { window: winFs } = new JSDOM('<!doctype html><html data-windows-titlebar="" data-fullscreen=""><body data-bt-os="windows"><aside class="bt-panel"><div class="bt-drawer-top"></div></aside></body></html>')
+  assert.equal(winFs.document.querySelector('.bt-drawer-top').matches(selector), false)
+
+  const { window: mac } = new JSDOM('<!doctype html><html data-windows-titlebar=""><body data-bt-os="macos"><aside class="bt-panel"><div class="bt-drawer-top"></div></aside></body></html>')
+  assert.equal(mac.document.querySelector('.bt-drawer-top').matches(selector), false)
+})
