@@ -159,7 +159,7 @@ export class AcpEngine {
       if (this.sessionWorkers.get(dshSessionId) === worker) this.sessionWorkers.delete(dshSessionId)
       if (forget && !entry.ephemeral && !this.hasPersistentSession(worker)) worker.keepWarm = false
     }
-    if (expectedSession === undefined || worker.sessions.get(dshSessionId) === expectedSession) {
+    if (expectedSession === undefined || worker.sessions.get(dshSessionId) === expectedSession || expectedSession?._recoveryWorker !== undefined) {
       worker.forget(dshSessionId, { expectedSession })
     }
     return this.maybeRetireWorker(worker) ? worker : undefined
@@ -243,6 +243,9 @@ export class AcpEngine {
       this.wedgedUnloads.set(peer, set)
     }
     set.add(cliSessionId)
+    // The unload barrier lives in closingUnloads/wedgedUnloads; the old retained
+    // MCP listener on the wedged peer will never be reclaimed again, so close it now.
+    this.retireRetainedForSession(peer, cliSessionId)
   }
 
   clearUnloadWedged(peer, cliSessionId) {
@@ -254,12 +257,12 @@ export class AcpEngine {
 
   isUnloadWedged(peer, cliSessionId) {
     if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return false
-    return this.wedgedUnloads.get(peer)?.has(cliSessionId) === true && this.hasPendingUnload(peer, cliSessionId)
+    return this.wedgedUnloads.get(peer)?.has(cliSessionId) === true
   }
 
   maybeRetireRecoveryWorker(worker, dshSessionId) {
     if (!this.recoveryWorkers.has(worker)) return undefined
-    if (worker.inFlight > 0 || worker.sessions.size > 0 || worker.retainedMcps.size > 0) return undefined
+    if (worker.inFlight > 0 || worker.sessions.size > 0 || worker.retainedMcps.size > 0 || worker.keepWarm) return undefined
     this.recoveryWorkers.delete(worker)
     worker.retired = true
     if (dshSessionId !== undefined && this.sessionWorkers.get(dshSessionId) === worker) {
@@ -280,7 +283,8 @@ export class AcpEngine {
     worker.inFlight += 1
     try {
       const session = await worker.open(dshSessionId, openArgs)
-      session._worker = worker
+      if (openArgs.ephemeral !== true) worker.keepWarm = true
+      session._recoveryWorker = worker
       this.sessionWorkers.set(key, worker)
       this.caps.image = worker.caps.image
       return session
@@ -340,7 +344,9 @@ export class AcpEngine {
     )
     const tracked = this.trackUnload(peer, cliSessionId, settled).finally(() => {
       if (bySession?.get(cliSessionId) === entry) bySession.delete(cliSessionId)
-      this.clearUnloadWedged(peer, cliSessionId)
+    })
+    void tracked.then((unloaded) => {
+      if (unloaded) this.clearUnloadWedged(peer, cliSessionId)
     })
     if (bySession === undefined) {
       bySession = new Map()
@@ -456,7 +462,11 @@ export class AcpEngine {
   }
 
   workerOf(session, dshSessionId = session?.dshSessionId) {
-    return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
+    if (this.usesWorkers) {
+      return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
+    }
+    const recovery = session?._recoveryWorker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(String(dshSessionId)) : undefined)
+    return recovery !== undefined && this.recoveryWorkers.has(recovery) ? recovery : undefined
   }
 
   async ensure({ probe = false } = {}) {
@@ -1049,7 +1059,8 @@ export class AcpEngine {
     const existingRecovery = this.sessionWorkers.get(recoveryKey)
     if (existingRecovery !== undefined && existingRecovery !== this && !existingRecovery.retired && this.recoveryWorkers.has(existingRecovery)) {
       const pinnedToRecovery = expectedPeer !== undefined && existingRecovery.peer === expectedPeer
-      const sharedStillBlocked = resumeId !== undefined && this.peer !== undefined && this.peer.closeError === undefined && this.hasPendingUnload(this.peer, resumeId)
+      const sharedStillBlocked = resumeId !== undefined && this.peer !== undefined && this.peer.closeError === undefined
+        && (this.hasPendingUnload(this.peer, resumeId) || this.isUnloadWedged(this.peer, resumeId))
       if (pinnedToRecovery || (expectedPeer === undefined && expectedRetainedEntry === undefined && (sharedStillBlocked || existingRecovery.hasRetainedMcp(recoveryKey, { cliSessionId: resumeId })))) {
         return this.openInRecoveryWorker(dshSessionId, openArgs)
       }
@@ -1549,7 +1560,7 @@ export class AcpEngine {
     if (this.usesWorkers) {
       const worker = this.workerOf(session)
       if (worker === undefined) return true
-      const unloaded = await worker.closeSession(session)
+      const unloaded = await worker.closeSession(session, { forget })
       const retired = this.uncommitSession(worker, session.dshSessionId, { forget, expectedSession: session })
       if (retired !== undefined) {
         await retired.close().catch(() => {})
@@ -1560,7 +1571,10 @@ export class AcpEngine {
     const recoveryWorker = this.workerOf(session)
     if (recoveryWorker !== undefined && recoveryWorker !== this) {
       const unloaded = await recoveryWorker.closeSession(session)
-      if (forget) recoveryWorker.forget(session.dshSessionId, { expectedSession: session })
+      if (forget) {
+        recoveryWorker.keepWarm = false
+        recoveryWorker.forget(session.dshSessionId, { expectedSession: session })
+      }
       const retired = this.maybeRetireRecoveryWorker(recoveryWorker, session?.dshSessionId === undefined ? undefined : String(session.dshSessionId))
       if (retired !== undefined) {
         await retired.close().catch(() => {})
@@ -1615,7 +1629,7 @@ export class AcpEngine {
       recoveryWorker.forget(dshSessionId, { expectedSession })
       const retired = this.maybeRetireRecoveryWorker(recoveryWorker, String(dshSessionId))
       if (retired !== undefined) void retired.close().catch(() => {})
-      if (expectedSession?._worker === recoveryWorker) return
+      if (expectedSession?._recoveryWorker === recoveryWorker) return
     }
     const session = this.sessions.get(dshSessionId)
     if (expectedSession !== undefined && session !== expectedSession) return
@@ -1818,6 +1832,7 @@ export class AcpEngine {
     let recoveryClosed = true
     if (recoveryWorker !== undefined && recoveryWorker !== this) {
       recoveryClosed = await recoveryWorker.closeRetainedSession(key, { alreadyUnloaded })
+      if (recoveryClosed) recoveryWorker.keepWarm = false
       const retired = this.maybeRetireRecoveryWorker(recoveryWorker, key)
       if (retired !== undefined) await retired.close().catch(() => {})
     }
