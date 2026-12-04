@@ -3115,6 +3115,7 @@ export const KO = {
   "Job not found": "작업을 찾을 수 없습니다",
   "A job id is needed": "작업 ID가 필요합니다",
   "This window is read-only. Close the other DS Bot window to make changes here.": "이 창은 읽기 전용입니다. 여기에서 변경하려면 다른 DS Bot 창을 닫으세요.",
+  "This window now saves changes to the team.": "이제 이 창에서 팀의 변경 사항을 저장합니다.",
   "Contact sheet": "미리보기 시트",
   "Allow agents to choose models for subagents": "에이전트가 서브에이전트 모델을 선택하도록 허용",
   "Automatic": "자동",

@@ -3081,6 +3081,7 @@ export const FR = {
   "Job not found": "Tâche introuvable",
   "A job id is needed": "Un identifiant de tâche est requis",
   "This window is read-only. Close the other DS Bot window to make changes here.": "Cette fenêtre est en lecture seule. Fermez l’autre fenêtre DS Bot pour effectuer des modifications ici.",
+  "This window now saves changes to the team.": "Cette fenêtre enregistre désormais les modifications de l’équipe.",
   "Contact sheet": "Planche-contact",
   "Allow agents to choose models for subagents": "Autoriser les agents à choisir des modèles pour les sous-agents",
   "Automatic": "Automatique",
