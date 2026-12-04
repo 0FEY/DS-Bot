@@ -1536,54 +1536,68 @@ test('Full mode getApp honors revoke, pendingRevoke spans provider cleanup, and 
   }
 })
 
-test('R16: revoke synchronously aborts target without poisoning unrelated Calendar getApp, Full card save checks globalOffEpoch, and un-aborted PID getApp hits consentAfterGetApp revoke epoch', async (t) => {
-  // Part 1: While revoke-app('com.apple.Notes') save is paused, Notes getApp is aborted synchronously,
-  // while an unrelated in-flight Calendar getApp is NOT denied in computerConsent.
+test('R16/R17: revoke synchronously aborts name and bundleId selectors without poisoning Calendar, Full beforeCommit checks globalOffEpoch, and un-aborted PID getApp denies name-only consent and drops handle', async (t) => {
+  // Part 1: While revoke-app('com.apple.Notes') save is paused, both name ('Notes') AND bundleId
+  // ('com.apple.Notes') getApp calls are aborted synchronously, while unrelated Calendar getApp
+  // receiving real name-only DSH consent is still allowed.
   {
     const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
     const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
     const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
     const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
 
-    const notesExec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-notes-sync', token: Symbol('tNotesSync') }
+    const notesNameExec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-notes-sync', token: Symbol('tNotesSync') }
+    const notesBundleExec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-notes-bundle-sync', token: Symbol('tNotesBundleSync') }
     const calExec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Calendar' } }, agent: { id: 'w1' }, callId: 'c-cal-unrelated', token: Symbol('tCalUnrelated') }
-    assert.equal((await gate(notesExec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal((await gate(notesNameExec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal((await gate(notesBundleExec, async () => ({ kind: 'allow' }))).kind, 'allow')
     assert.equal((await gate(calExec, async () => ({ kind: 'allow' }))).kind, 'allow')
 
-    const notesInFlight = deferred()
+    const notesNameInFlight = deferred()
+    const notesBundleInFlight = deferred()
     const calInFlight = deferred()
     const releaseFlights = deferred()
-    let notesSignalAbortedDuringSave = false
+    let notesNameAborted = false
+    let notesBundleAborted = false
     let calConsentAnswer
 
-    const notesTask = track(notesExec, async () => {
-      notesInFlight.resolve()
+    const notesNameTask = track(notesNameExec, async () => {
+      notesNameInFlight.resolve()
       await releaseFlights.promise
-      notesSignalAbortedDuringSave = notesExec.signal?.aborted === true
+      notesNameAborted = notesNameExec.signal?.aborted === true
       return { isError: false, value: { appHandle: 'h-notes-sync', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    const notesBundleTask = track(notesBundleExec, async () => {
+      notesBundleInFlight.resolve()
+      await releaseFlights.promise
+      notesBundleAborted = notesBundleExec.signal?.aborted === true
+      return { isError: false, value: { appHandle: 'h-notes-bundle', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
     })
     const calTask = track(calExec, async () => {
       calInFlight.resolve()
       await releaseFlights.promise
+      // Real locked DSH application-access.ts only sends { name } in subject (no bundleId/id).
       calConsentAnswer = await consentHook({
         agent: { id: 'w1', session: { id: 'w1' } },
         questions: [{
           id: 'cua-app-access',
-          intent: { subject: { name: 'Calendar', bundleId: 'com.apple.iCal', id: 'com.apple.iCal' } },
+          intent: { subject: { name: 'Calendar' } },
         }],
       }, async () => ({ answers: [] }))
       return { isError: false, value: { appHandle: 'h-cal-ok', name: 'Calendar', bundleId: 'com.apple.iCal', running: true } }
     })
-    await Promise.all([notesInFlight.promise, calInFlight.promise])
+    await Promise.all([notesNameInFlight.promise, notesBundleInFlight.promise, calInFlight.promise])
 
     const save = controlTransactionalSaves(rt)
     const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
     await save.started
 
     releaseFlights.resolve()
-    const [notesRes, calRes] = await Promise.all([notesTask, calTask])
-    assert.equal(notesSignalAbortedDuringSave, true, 'Notes getApp signal must be aborted synchronously while revoke save is still paused')
-    assert.equal(notesRes.isError, true)
+    const [notesNameRes, notesBundleRes, calRes] = await Promise.all([notesNameTask, notesBundleTask, calTask])
+    assert.equal(notesNameAborted, true, 'Notes name selector getApp must be aborted synchronously while revoke save is paused')
+    assert.equal(notesBundleAborted, true, 'Notes bundleId selector getApp must be aborted synchronously while revoke save is paused')
+    assert.equal(notesNameRes.isError, true)
+    assert.equal(notesBundleRes.isError, true)
     assert.equal(calConsentAnswer?.answers?.[0]?.selected?.[0], 'Allow for this session', 'revoking Notes must never deny unrelated Calendar getApp')
     assert.equal(calRes.isError, false)
 
@@ -1592,34 +1606,24 @@ test('R16: revoke synchronously aborts target without poisoning unrelated Calend
     save.restore()
   }
 
-  // Part 2: Approval card Full answer paused in save is vetoed by global setEnabled(false) and never persists Full.
+  // Part 2: Approval card Full answer paused AFTER stage snapshot and BEFORE beforeCommit+rename
+  // is vetoed by global setEnabled(false) in beforeCommit and never persists Full.
   {
     const { home, rt, gate } = await boot(t, { level: 'background' })
     const { pending, ask } = await openAsk(rt, gate, { callId: 'c-full-global-off' })
 
-    const realSave = rt.save
-    const fullSaveEntered = deferred()
-    const fullSaveRelease = deferred()
-    let pausedFull = false
-    rt.save = async (opts) => {
-      if (!pausedFull) {
-        pausedFull = true
-        fullSaveEntered.resolve()
-        await fullSaveRelease.promise
-      }
-      return realSave.call(rt, opts)
-    }
+    const save = controlTransactionalSaves(rt)
     try {
       const answeringFull = rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
-      await fullSaveEntered.promise
+      await save.started
 
-      // Turn global computer use off while Full answer save is paused; this must veto Full persistence.
+      // Turn global computer use off AFTER stage() snapshot has run, BEFORE beforeCommit()+rename.
       const disabling = rt.computerEndpoint('set-enabled', { enabled: false })
       await tick()
-      fullSaveRelease.resolve()
+      save.release()
 
       const [answered] = await Promise.all([answeringFull, disabling])
-      assert.equal(answered, false, 'global disable must veto in-flight Full approval save')
+      assert.equal(answered, false, 'global disable after stage snapshot must veto Full approval in beforeCommit')
       await pending
       assert.equal(rt.botOf('w1').computer?.level, 'background', 'Bot must not remain Full in memory after vetoed save')
       const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
@@ -1628,26 +1632,38 @@ test('R16: revoke synchronously aborts target without poisoning unrelated Calend
       await rt.computerEndpoint('set-enabled', { enabled: true })
       assert.equal(rt.botOf('w1').computer?.level, 'background', 're-enabling computer use must not activate vetoed Full level')
     } finally {
-      rt.save = realSave
+      save.restore()
     }
   }
 
-  // Part 3: Un-aborted in-flight PID getApp in Full mode hits consentAfterGetApp revokeEpochAdvanced directly.
+  // Part 3: Un-aborted in-flight PID getApp in Full mode denies real name-only computerConsent
+  // AND hits consentAfterGetApp revokeEpochAdvanced directly, dropping the handle.
   {
     const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
     const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
     const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
 
     // Selector '44' does not match Notes preAliases, so abortCalls does not abort exec.signal.
     const execPid = { name: 'cua', arguments: { method: 'getApp', params: { selector: '44' } }, agent: { id: 'w1' }, callId: 'c-pid-unaborted', token: Symbol('tPidUnaborted') }
     assert.equal((await gate(execPid, async () => ({ kind: 'allow' }))).kind, 'allow')
     let signalWasAborted = true
+    let pidConsentAnswer
     const res = await track(execPid, async () => {
       assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
       signalWasAborted = execPid.signal?.aborted === true
+      // Real locked DSH application-access.ts only sends { name } (no id/bundleId).
+      pidConsentAnswer = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        questions: [{
+          id: 'cua-app-access',
+          intent: { subject: { name: 'Notes' } },
+        }],
+      }, async () => ({ answers: [] }))
       return { isError: false, value: { appHandle: 'h-pid-unaborted', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
     })
-    assert.equal(signalWasAborted, false, 'this test must exercise consentAfterGetApp revokeEpochAdvanced without relying on signal abort')
+    assert.equal(signalWasAborted, false, 'this test must exercise revokeEpochAdvanced without relying on signal abort')
+    assert.equal(pidConsentAnswer?.answers?.[0]?.selected?.[0], 'Deny', 'name-only DSH consent must deny un-aborted PID getApp after completed revoke in Full mode')
     assert.equal(res.isError, true)
     assert.match(res.content[0]?.text ?? '', /no longer has access/)
 

@@ -385,10 +385,12 @@ export function install(rt) {
   const revokeKeysOf = (app) => {
     const id = nonEmpty(app?.id)
     const path = id === undefined ? (nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)) : undefined
+    const nameKey = !hasStableIdentity(app) ? normName(app?.name) : ''
     return [...new Set([
       nonEmpty(app?.key),
       id,
       path,
+      nameKey !== '' ? `selector:${nameKey}` : undefined,
     ].filter(key => key !== undefined))]
   }
   const captureRevokeEpochs = (botId, app) => {
@@ -2472,8 +2474,11 @@ export function install(rt) {
         const bundle = typeof raw === 'string' ? raw.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
         if (bundle !== undefined) aliases.add(`selector:${normName(bundle)}`)
       }
-      if (grantId !== undefined) aliases.add(grantId)
-      else if (grantPath !== undefined) aliases.add(grantPath)
+      addSelectorAlias(appKey)
+      if (grantId !== undefined) {
+        aliases.add(grantId)
+        addSelectorAlias(grantId)
+      } else if (grantPath !== undefined) aliases.add(grantPath)
       if (wantedName !== '') aliases.add(`selector:${wantedName}`)
       if (grantPath !== undefined) addSelectorAlias(grantPath)
       const matchesApp = (app) => {
@@ -2502,6 +2507,8 @@ export function install(rt) {
       }
       return { aliases, matchesApp }
     }
+    const initialReadOnly = rt.readOnly()
+    if (initialReadOnly !== undefined) throw Object.assign(new Error(initialReadOnly), { code: 'bot/read-only' })
     const initialBot = rt.botOf(botId)
     const initialRaw = initialBot?.computer?.apps
     const initialGrant = initialRaw !== null && typeof initialRaw === 'object' && Object.hasOwn(initialRaw, appKey) ? initialRaw[appKey] : undefined
@@ -2511,7 +2518,7 @@ export function install(rt) {
     const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
     markAnyRevokeEpoch(botId)
     markRevokeEpoch(botId, preAliases)
-    if (rt.readOnly() === undefined) abortCalls(botId, preAliases, { inFlightOnly: true })
+    abortCalls(botId, preAliases, { inFlightOnly: true })
     const endPendingRevoke = beginPendingRevoke(botId, preAliases)
     let endPostPendingRevoke
     let result
