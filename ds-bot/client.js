@@ -37602,9 +37602,9 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-submit{background:var(--bt-accent);color:var(--bt-accent-ink,#fff);animation:bt-q-submit-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards,bt-veil-in .16s ease-out backwards}
 @keyframes bt-q-submit-in{from{transform:translateX(8px) scale(.9)}}
 .bt-q-submit:hover:not(:disabled){opacity:.86}
-.bt-q-submit:disabled{opacity:.4;cursor:default}
+.bt-q-submit:disabled,.bt-q-btn:disabled{opacity:.4;cursor:default}
 .bt-q-btn{background:var(--bt-hover);color:var(--bt-ink)}
-.bt-q-btn:hover{background:var(--bt-active)}
+.bt-q-btn:hover:not(:disabled){background:var(--bt-active)}
 .bt-q-submit:focus-visible,.bt-q-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-q-foot{display:flex;justify-content:flex-end;gap:8px}
 .bt-q-raised{width:calc(var(--bt-chat-w,748px) - 32px);max-width:calc(100% - 32px);gap:0;padding:0;box-shadow:0 2px 8px rgba(20,20,20,.035),inset 0 0 0 .5px color-mix(in srgb,var(--bt-ink) 5%,transparent)}
@@ -46357,8 +46357,7 @@ function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const titleId = (0, import_react27.useId)();
   const keep = useDockHold(ask.sessionId, "computer-app", ask.id, actions, inline);
   const answer = (choice) => {
-    if (busyRef.current) return;
-    if (readOnly && (choice === "always" || choice === "full")) return;
+    if (busyRef.current || readOnly) return;
     busyRef.current = true;
     keep();
     setClosed(true);
@@ -46378,8 +46377,8 @@ function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     onPointerDownCapture: keep,
     title: t("Allow {name} to use {app}?", { name: botName, app: ask.appName }),
     buttons: [
-      { key: "deny", label: t("Deny"), variant: "secondary", onClick: () => answer("deny") },
-      { key: "once", label: t("This time"), variant: "secondary", onClick: () => answer("once") },
+      { key: "deny", label: t("Deny"), variant: "secondary", disabled: readOnly, onClick: () => answer("deny") },
+      { key: "once", label: t("This time"), variant: "secondary", disabled: readOnly, onClick: () => answer("once") },
       { key: "always", label: t("Always"), variant: "primary", disabled: readOnly, onClick: () => answer("always") },
       {
         key: "full",
@@ -81462,10 +81461,15 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
 }
 function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
   const [busy, setBusy] = (0, import_react95.useState)(false);
+  const busyRef = (0, import_react95.useRef)(false);
   const answer = (choice) => {
-    if (readOnly && (choice === "always" || choice === "full")) return;
+    if (busyRef.current || readOnly) return;
+    busyRef.current = true;
     setBusy(true);
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => setBusy(false));
+    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => {
+      busyRef.current = false;
+      setBusy(false);
+    });
   };
   const title = t("Allow {name} to use {app}?", { name: bot.name, app: ask.appName });
   return (0, import_react95.createElement)(
@@ -81476,8 +81480,8 @@ function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly 
     (0, import_react95.createElement)(
       "div",
       { className: "bt-mw-actions" },
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("deny") }, t("Deny")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("once") }, t("This time")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("deny") }, t("Deny")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("once") }, t("This time")),
       (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy || readOnly, onClick: () => answer("always") }, t("Always")),
       (0, import_react95.createElement)("button", {
         type: "button",

@@ -387,8 +387,8 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
       h('span', { className: 'bt-goal-facts' },
         isApproval && approvalItem.kind === 'computer-app'
           ? h(Fragment, null,
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('deny') }, t('Deny')),
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('once') }, t('This time')),
+              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('deny') }, t('Deny')),
+              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('once') }, t('This time')),
               h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy || readOnly, onClick: () => answerApproval('always') }, t('Always')),
               h('button', {
                 type: 'button',

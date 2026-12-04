@@ -152,8 +152,7 @@ export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const titleId = useId()
   const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
   const answer = (choice) => {
-    if (busyRef.current) return
-    if (readOnly && (choice === 'always' || choice === 'full')) return
+    if (busyRef.current || readOnly) return
     busyRef.current = true
     keep()
     setClosed(true)
@@ -171,8 +170,8 @@ export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     onPointerDownCapture: keep,
     title: t('Allow {name} to use {app}?', { name: botName, app: ask.appName }),
     buttons: [
-      { key: 'deny', label: t('Deny'), variant: 'secondary', onClick: () => answer('deny') },
-      { key: 'once', label: t('This time'), variant: 'secondary', onClick: () => answer('once') },
+      { key: 'deny', label: t('Deny'), variant: 'secondary', disabled: readOnly, onClick: () => answer('deny') },
+      { key: 'once', label: t('This time'), variant: 'secondary', disabled: readOnly, onClick: () => answer('once') },
       { key: 'always', label: t('Always'), variant: 'primary', disabled: readOnly, onClick: () => answer('always') },
       {
         key: 'full',

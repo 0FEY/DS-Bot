@@ -2373,3 +2373,63 @@ test('computer app-access Full access refuses read-only hosts without resolving 
   await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' })
   assert.equal(await pending, 'allowed')
 })
+
+test('computer app-access Full access rolls back on save failure and guards concurrent/aborted races', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const execute = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  await execute({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-race' },
+    async () => ({ windows: [{ pid: 60, name: 'Notes', path: '/Applications/Notes.app' }] }))
+
+  // 1) Failed save restores bot.computer.level and keeps the card open for retry.
+  const pending1 = gate({ name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-fail' }, async () => 'allowed')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask1 = Object.values(rt.computerLive().asks)[0]
+  const realSave = rt.save
+  rt.save = async () => { throw new Error('disk full') }
+  await assert.rejects(() => rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' }), /disk full/)
+  assert.equal(rt.botOf('w1').computer?.level, undefined, 'failed save must roll back in-memory level')
+  assert.equal(Object.keys(rt.computerLive().asks).length, 1, 'card remains pending after failed save')
+  rt.save = realSave
+
+  // 2) Concurrent answers while a Full access save is in flight return false instead of racing.
+  let releaseSave
+  const saveGate = new Promise(resolve => { releaseSave = resolve })
+  rt.save = async () => { await saveGate; return realSave() }
+  const firstFull = rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' }), false)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'deny' }), false)
+  releaseSave()
+  assert.equal(await firstFull, true)
+  assert.equal(await pending1, 'allowed')
+  assert.equal(rt.botOf('w1').computer?.level, 'full')
+  rt.save = realSave
+
+  // 3) Abort during in-flight Full access save restores the previous level and returns false.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const ac = new AbortController()
+  const pending2 = gate({ name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-abort', signal: ac.signal }, async () => 'allowed')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask2 = Object.values(rt.computerLive().asks)[0]
+  let releaseAbortSave
+  const abortSaveGate = new Promise(resolve => { releaseAbortSave = resolve })
+  let calls = 0
+  rt.save = async () => {
+    calls++
+    if (calls === 1) await abortSaveGate
+    return realSave()
+  }
+  const abortingFull = rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'full' })
+  await new Promise(resolve => setImmediate(resolve))
+  ac.abort()
+  releaseAbortSave()
+  assert.equal(await abortingFull, false)
+  assert.equal((await pending2).kind, 'deny')
+  assert.equal(rt.botOf('w1').computer?.level, undefined, 'aborted Full access must restore previous level')
+  rt.save = realSave
+})

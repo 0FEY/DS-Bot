@@ -88,8 +88,7 @@ test('the app-access card orders its buttons Deny, This time, Always, Full acces
   assert.deepEqual(answered, [['a1', 'full']])
   const roTree = render('PendingAppAccess', { ask, actions, inline: true, readOnly: true })
   const roBtns = findButtons(roTree)
-  assert.equal(roBtns.find(btn => texts(btn.props?.children).join('') === 'Always')?.props?.disabled, true)
-  assert.equal(roBtns.find(btn => texts(btn.props?.children).join('') === 'Full access')?.props?.disabled, true)
+  assert.equal(roBtns.every(btn => btn.props?.disabled === true), true)
 })
 
 test('AppAccessDock in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {

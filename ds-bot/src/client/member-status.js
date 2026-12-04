@@ -203,20 +203,22 @@ export function ApprovalCard({ approval, bot, actions, showBot = false, readOnly
 
 export function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
   const answer = (choice) => {
-    if (readOnly && (choice === 'always' || choice === 'full')) return
+    if (busyRef.current || readOnly) return
+    busyRef.current = true
     setBusy(true)
     void Promise.resolve(actions.computerAppAnswer(ask.id, choice))
       .catch(error => actions.reportError?.(error, 'computer'))
-      .finally(() => setBusy(false))
+      .finally(() => { busyRef.current = false; setBusy(false) })
   }
   const title = t('Allow {name} to use {app}?', { name: bot.name, app: ask.appName })
   return h('div', { className: 'bt-mw-card', role: 'group', 'aria-label': title },
     showBot ? cardHead(bot, ask.at) : null,
     h('div', { className: 'bt-mw-text' }, title),
     h('div', { className: 'bt-mw-actions' },
-      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, onClick: () => answer('deny') }, t('Deny')),
-      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, onClick: () => answer('once') }, t('This time')),
+      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('deny') }, t('Deny')),
+      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('once') }, t('This time')),
       h('button', { type: 'button', className: 'bt-q-submit', disabled: busy || readOnly, onClick: () => answer('always') }, t('Always')),
       h('button', {
         type: 'button',

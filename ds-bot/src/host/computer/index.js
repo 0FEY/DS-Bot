@@ -1005,7 +1005,7 @@ export function install(rt) {
   }
   // App-access prompt card. Group-session asks carry `roomId` so the group header
   // island and details panel can answer them in place instead of sending the user to
-  // the Bot's own chat (#1623). Resolves 'always' | 'once' | 'deny'.
+  // the Bot's own chat (#1623). Resolves 'full' | 'always' | 'once' | 'deny'.
   const askAppAccess = ({ botId, sessionId, callId, app, signal }) => new Promise((resolve) => {
     if (signal?.aborted) { resolve('deny'); return }
     const id = randomUUID()
@@ -1040,23 +1040,46 @@ export function install(rt) {
   const answerAppAccess = async (id, answer) => {
     const key = String(id ?? '')
     const entry = pendingAsks.get(key)
-    if (entry === undefined) return false
+    if (entry === undefined || entry.settling) return false
     const normalized = ['full', 'always', 'once', 'deny'].includes(answer) ? answer : 'deny'
     if (normalized === 'full') {
-      await rt.load()
-      if (!pendingAsks.has(key)) return false
-      const readOnly = rt.readOnly()
-      if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
-      const bot = rt.botOf(entry.botId)
-      if (bot === undefined) throw new Error('Unknown Bot')
-      bot.computer ??= {}
-      bot.computer.level = 'full'
-      await rt.save()
-      clearBotSessionDenials(bot.id)
-      refreshComputer()
-      entry.resolve('full')
-      resolvePendingAsksForBot(bot.id, 'full')
-      return true
+      entry.settling = true
+      try {
+        await rt.load()
+        if (!pendingAsks.has(key)) return false
+        const readOnly = rt.readOnly()
+        if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+        const bot = rt.botOf(entry.botId)
+        if (bot === undefined) throw new Error('Unknown Bot')
+        const hadComputer = Object.hasOwn(bot, 'computer')
+        const hadLevel = bot.computer !== undefined && Object.hasOwn(bot.computer, 'level')
+        const prevLevel = bot.computer?.level
+        const restoreLevel = () => {
+          if (!hadComputer) delete bot.computer
+          else if (!hadLevel) delete bot.computer.level
+          else bot.computer.level = prevLevel
+        }
+        bot.computer ??= {}
+        bot.computer.level = 'full'
+        try {
+          await rt.save()
+        } catch (error) {
+          restoreLevel()
+          throw error
+        }
+        if (!pendingAsks.has(key)) {
+          restoreLevel()
+          await rt.save().catch(() => {})
+          return false
+        }
+        clearBotSessionDenials(bot.id)
+        refreshComputer()
+        entry.resolve('full')
+        resolvePendingAsksForBot(bot.id, 'full')
+        return true
+      } finally {
+        entry.settling = false
+      }
     }
     if (normalized === 'always') {
       const readOnly = rt.readOnly()
@@ -1622,10 +1645,20 @@ export function install(rt) {
     const bot = rt.botOf(botId)
     if (bot === undefined) throw new Error('Unknown Bot')
     if (!LEVELS.includes(level)) throw new Error(`Level must be one of ${LEVELS.join(', ')}`)
+    const hadComputer = Object.hasOwn(bot, 'computer')
+    const hadLevel = bot.computer !== undefined && Object.hasOwn(bot.computer, 'level')
+    const prevLevel = bot.computer?.level
     bot.computer ??= {}
     if (level === 'background') delete bot.computer.level
     else bot.computer.level = level
-    await rt.save()
+    try {
+      await rt.save()
+    } catch (error) {
+      if (!hadComputer) delete bot.computer
+      else if (!hadLevel) delete bot.computer.level
+      else bot.computer.level = prevLevel
+      throw error
+    }
     if (level === 'full') {
       clearBotSessionDenials(bot.id)
       resolvePendingAsksForBot(bot.id, 'full')
