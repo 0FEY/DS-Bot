@@ -1141,3 +1141,67 @@ test('a timed-out passive req_id is retired and serialized so late acks never se
     'queued second send never reuses the timed-out req_id and falls back to active send',
   )
 })
+
+test('after 1000 timed-out passive req_ids on one socket session, passive reuse stays disabled instead of evicting old IDs', async (t) => {
+  const sentPackets = []
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        sentPackets.push(packet)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok', body: { msgid: 'm-active' } }))
+        }
+      })
+    },
+  })
+  const statuses = []
+  let callbackCount = 0
+  const handle = wecom.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      config: { gateway: wss.url, sendTimeoutMs: 15 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn() {} },
+    },
+    { onMessage: () => { callbackCount += 1 }, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => { handle.stop(); wss.close() })
+  const ws = await until(() => wss.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+
+  // Retire 1,001 distinct passive req_ids in parallel batches (1ms timeout each)
+  // to exceed LAST_REQ_ID_MAX (1,000) within a single socket session.
+  for (let batch = 0; batch < 21; batch += 1) {
+    const start = batch * 50
+    const end = Math.min(1001, start + 50)
+    const tasks = []
+    for (let i = start; i < end; i += 1) {
+      const chatKey = `u-${i}`
+      const reqId = `req-evict-${i}`
+      ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: reqId }, body: { msgid: `m-${i}`, msgtype: 'text', chattype: 'single', from: { userid: chatKey }, text: { content: 'hi' } } }))
+      tasks.push({ chatKey, reqId })
+    }
+    await until(() => callbackCount >= end)
+    await Promise.allSettled(tasks.map(({ chatKey }) => handle.send({ key: chatKey, kind: 'direct' }, { text: 'timeout' })))
+  }
+
+  // Replaying the very first timed-out req_id must NOT re-enable passive reply;
+  // it must go through active aibot_send_msg instead.
+  const beforePassive = sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-evict-0').length
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-evict-0' }, body: { msgid: 'm-replay-0', msgtype: 'text', chattype: 'single', from: { userid: 'u-0' }, text: { content: 'replay' } } }))
+  await until(() => callbackCount >= 1002)
+  const res = await handle.send({ key: 'u-0', kind: 'direct' }, { text: 'after 1000 timeouts' })
+  assert.equal(res.messageId, 'm-active')
+  assert.equal(
+    sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-evict-0').length,
+    beforePassive,
+    'earliest timed-out req_id must never be reused even after >1000 timeouts in one socket session',
+  )
+})

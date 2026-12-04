@@ -82,9 +82,12 @@ export async function fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs
     failed = true
     throw error
   } finally {
-    clearTimeout(timer)
-    if (response !== undefined && (failed || response.bodyUsed !== true)) {
-      await discardBody(response)
+    try {
+      if (response !== undefined && (failed || response.bodyUsed !== true)) {
+        await raceSignal(discardBody(response), signal).catch(() => {})
+      }
+    } finally {
+      clearTimeout(timer)
     }
   }
 }

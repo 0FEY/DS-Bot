@@ -120,12 +120,22 @@ export default {
     // session — a reconnect clears them all.
     const lastReqId = new Map()
     const retiredReqIds = new Set()
+    let passiveDisabled = false
     const serializePassive = createChatQueue()
     const retireReqId = (reqId) => {
       if (typeof reqId !== 'string' || reqId === '') return
-      retiredReqIds.delete(reqId)
-      retiredReqIds.add(reqId)
-      while (retiredReqIds.size > LAST_REQ_ID_MAX) retiredReqIds.delete(retiredReqIds.values().next().value)
+      if (!passiveDisabled) {
+        if (!retiredReqIds.has(reqId) && retiredReqIds.size >= LAST_REQ_ID_MAX) {
+          // Once a single socket session accumulates LAST_REQ_ID_MAX timed-out
+          // passive req_ids, disable passive reuse for the rest of this session
+          // rather than evicting old entries and risking late-ack mismatches.
+          passiveDisabled = true
+          lastReqId.clear()
+          retiredReqIds.clear()
+        } else {
+          retiredReqIds.add(reqId)
+        }
+      }
       for (const [key, held] of lastReqId.entries()) {
         if (held.reqId === reqId) lastReqId.delete(key)
       }
@@ -133,15 +143,17 @@ export default {
     const clearSessionReqIds = () => {
       lastReqId.clear()
       retiredReqIds.clear()
+      passiveDisabled = false
     }
     const rememberReqId = (key, reqId) => {
-      if (typeof reqId !== 'string' || reqId.trim() === '' || retiredReqIds.has(reqId)) return
+      if (passiveDisabled || typeof reqId !== 'string' || reqId.trim() === '' || retiredReqIds.has(reqId)) return
       lastReqId.delete(key)
       const at = Date.now()
       lastReqId.set(key, { reqId, at, expiresAt: at + PASSIVE_REPLY_TTL_MS - PASSIVE_REPLY_MARGIN_MS })
       while (lastReqId.size > LAST_REQ_ID_MAX) lastReqId.delete(lastReqId.keys().next().value)
     }
     const passiveReqId = (key) => {
+      if (passiveDisabled) return undefined
       const held = lastReqId.get(key)
       if (held === undefined) return undefined
       if (retiredReqIds.has(held.reqId)) {

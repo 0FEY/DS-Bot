@@ -357,7 +357,7 @@ export default {
           delivered.delete(message)
           return { messageId }
         } catch (error) {
-          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
       },
@@ -412,10 +412,19 @@ export default {
               body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
               signal: stopping.signal,
             }, async (response, signal) => {
-              const { value } = await readJson(response, { allowInvalid: true, signal })
+              let value
+              try {
+                ({ value } = await readJson(response, { allowInvalid: true, signal }))
+              } catch (error) {
+                if (response.ok) {
+                  throw Object.assign(new Error('Slack did not finish answering the image send'), { unknown: true, cause: error })
+                }
+                throw error
+              }
               return { response, body: value && typeof value === 'object' ? value : {} }
             }, imageTimeoutMs))
           } catch (error) {
+            if (error?.unknown === true) throw error
             if (stopped || stopping.signal.aborted) throw interruptedByStopError()
             if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
               throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
@@ -425,7 +434,7 @@ export default {
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
           return { messageId: String(meta.file_id) }
         } catch (error) {
-          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
       },
@@ -481,7 +490,18 @@ async function call(env, fields, method, params, signal) {
     body: JSON.stringify(params),
     ...(signal !== undefined ? { signal } : {}),
   }, async (response, deadlineSignal) => {
-    const { value } = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    let value
+    try {
+      ({ value } = await readJson(response, { allowInvalid: true, signal: deadlineSignal }))
+    } catch (error) {
+      // Once Slack returns HTTP 2xx on a delivery call (`chat.postMessage`),
+      // an abort/timeout while reading the body leaves delivery outcome unknown:
+      // retrying would risk posting a duplicate message.
+      if (response.ok && method === 'chat.postMessage') {
+        throw Object.assign(new Error('Slack accepted the HTTP request but did not finish the response body'), { unknown: true, cause: error })
+      }
+      throw error
+    }
     const body = value && typeof value === 'object' ? value : {}
     if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
     return body

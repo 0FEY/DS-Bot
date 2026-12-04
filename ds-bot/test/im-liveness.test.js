@@ -835,7 +835,8 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   )
   assert.ok(Date.now() - dtStarted < 2_000, 'DingTalk stalled body timed out promptly')
 
-  // 3. Slack chat.postMessage with stalled JSON body times out as retryable TimeoutError.
+  // 3. Slack chat.postMessage with HTTP 200 stalled JSON body times out with unknown=true
+  // (avoiding duplicate delivery after Slack already sent 200 headers).
   const sl = slack.connect(
     { appToken: 'xapp-1', botToken: 'xoxb-1' },
     { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, config: { api: base, fetchTimeoutMs: TIMEOUT_MS }, log: { warn() {} } },
@@ -845,7 +846,7 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   const slStarted = Date.now()
   await assert.rejects(
     () => sl.send({ key: 'D1', kind: 'direct' }, { text: 'stalled slack' }),
-    error => error?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
+    error => error?.unknown === true && error?.cause?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
   )
   assert.ok(Date.now() - slStarted < 2_000, 'Slack stalled body timed out promptly')
 
@@ -916,4 +917,24 @@ test('fetchWithDeadline cancels an unconsumed response body when consume returns
   )
   assert.deepEqual(meta, { status: 200, meta: 'live' })
   assert.equal(await untilReal(() => serverSocketClosed), true, 'server saw unconsumed body stream cancelled promptly')
+
+  // 3. A hung cancel() (e.g. from a tee()-branched ReadableStream whose sibling
+  // branch never closes) must still settle within the configured deadline.
+  const teeBase = new ReadableStream({
+    pull() {},
+    cancel() { return new Promise(() => {}) },
+  })
+  const [branch1, branch2] = teeBase.tee()
+  t.after(() => { void branch2.cancel().catch(() => {}) })
+  const teeFetch = async () => new Response(branch1, { status: 200, headers: { 'x-tee': '1' } })
+  const teeStarted = Date.now()
+  const teeRes = await fetchWithDeadline(
+    teeFetch,
+    'http://127.0.0.1/tee',
+    { method: 'GET' },
+    (response) => response.headers.get('x-tee'),
+    120,
+  )
+  assert.equal(teeRes, '1')
+  assert.ok(Date.now() - teeStarted < 1_000, 'fetchWithDeadline returned within deadline even when body cancel() hung')
 })

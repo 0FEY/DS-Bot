@@ -812,3 +812,81 @@ test('saving settings (im-update) while Slack send stalls on a 503 body preserve
   assert.equal(delivered[0].auth, 'Bearer xoxb-2', 'preserved reply delivered by the restarted Slack connection')
   assert.ok(Date.now() - handoffStarted < 3_000, 'settings-save handoff completed promptly without waiting on the old 503 body')
 })
+
+test('stop() during a stalled HTTP 200 body on chat.postMessage or files.completeUploadExternal marks unknown to prevent duplicates', async (t) => {
+  const stalled = []
+  let post200Started
+  const post200Ready = new Promise(resolve => { post200Started = resolve })
+  let img200Started
+  const img200Ready = new Promise(resolve => { img200Started = resolve })
+  const server = createServer((req, res) => {
+    if (req.url === '/chat.postMessage') {
+      stalled.push(res.socket)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"ok":')
+      res.flushHeaders()
+      post200Started()
+      return
+    }
+    if (req.url === '/files.getUploadURLExternal') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, file_id: 'F-DUP', upload_url: `http://127.0.0.1:${server.address().port}/upload` }))
+      return
+    }
+    if (req.url === '/upload') {
+      res.writeHead(200)
+      res.end('ok')
+      return
+    }
+    if (req.url === '/files.completeUploadExternal') {
+      stalled.push(res.socket)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"ok":')
+      res.flushHeaders()
+      img200Started()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  t.after(() => {
+    for (const sock of stalled) { try { sock.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+
+  let post200HeadArrived
+  const post200Head = new Promise(resolve => { post200HeadArrived = resolve })
+  let img200HeadArrived
+  const img200Head = new Promise(resolve => { img200HeadArrived = resolve })
+  const observingFetch = async (url, init) => {
+    const res = await globalThis.fetch(url, init)
+    if (String(url).endsWith('/chat.postMessage')) post200HeadArrived()
+    if (String(url).endsWith('/files.completeUploadExternal')) img200HeadArrived()
+    return res
+  }
+
+  const h1 = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { fetch: observingFetch, WebSocket: globalThis.WebSocket, config: { api, fetchTimeoutMs: 5_000 }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => h1.stop())
+  const textPromise = h1.send({ key: 'D1', kind: 'direct' }, { text: 'no duplicate text' })
+  await Promise.all([post200Ready, post200Head])
+  h1.stop()
+  await assert.rejects(textPromise, error => error?.unknown === true && error?.stopped !== true)
+
+  const h2 = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { fetch: observingFetch, WebSocket: globalThis.WebSocket, config: { api, fetchTimeoutMs: 5_000 }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => h2.stop())
+  const imgPromise = h2.sendImage({ key: 'D1', kind: 'direct' }, { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), name: 'a.png', mediaType: 'image/png' })
+  await Promise.all([img200Ready, img200Head])
+  h2.stop()
+  await assert.rejects(imgPromise, error => error?.unknown === true && error?.stopped !== true)
+})
