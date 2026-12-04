@@ -25,7 +25,7 @@ function poolHarness({ observation, agent, loader, selectionFor } = {}) {
     },
   }
   const sessionController = {
-    agents: { ...(selectionFor === undefined ? {} : { selectionFor }) },
+    agents: selectionFor === undefined ? {} : { selectionFor },
     prompt: async () => {},
     selectModel: async () => {},
     updateQueue: async () => {},
