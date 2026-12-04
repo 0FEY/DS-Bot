@@ -1610,8 +1610,9 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
     save.restore()
   }
 
-  // Part 2: Approval card Full answer paused inside real store.js save AFTER stage() snapshot and BEFORE
-  // beforeCommit()+rename is vetoed specifically by globalOffEpoch (even if enabled() is back to true),
+  // Part 2: Approval card Full answer paused AFTER stage() while pendingAsks STILL holds the card,
+  // then set-enabled(false) bumps globalOffEpoch synchronously (before unmountProvider clears pendingAsks):
+  // real store.js save vetoes in beforeCommit specifically on globalOffEpoch/pendingGlobalDisableCount,
   // never writing Full to memory or real state.json on disk.
   {
     const { home, rt, gate } = await boot(t, { level: 'background' })
@@ -1620,17 +1621,24 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
     const realSave = rt.save
     const stageDone = deferred()
     const releaseBeforeCommit = deferred()
-    let interceptedFull = false
-    // Wrap realSave so the Full save runs stage() -> pauses BEFORE realSave's atomic rename+beforeCommit,
-    // while real disable+re-enable actually write to real state.json!
+    const disableSaveGate = deferred()
+    let saveCall = 0
+    let askStillOpenAtVeto = false
     rt.save = async (opts) => {
-      if (!interceptedFull && typeof opts?.stage === 'function' && typeof opts?.beforeCommit === 'function') {
-        interceptedFull = true
+      saveCall += 1
+      if (saveCall === 1 && typeof opts?.stage === 'function' && typeof opts?.beforeCommit === 'function') {
+        // Call real store.js save, injecting our sync pause inside a wrapper around realSave:
+        // first verify stage() succeeds while enabled, then pause before realSave commits.
         const undo = opts.stage()
         undo?.()
         stageDone.resolve()
         await releaseBeforeCommit.promise
+        askStillOpenAtVeto = Object.hasOwn(rt.computerLive().asks, ask.id)
         return realSave.call(rt, opts)
+      }
+      if (saveCall === 2) {
+        // Hold set-enabled(false)'s save until after Full's veto runs so unmountProvider has NOT cleared pendingAsks yet!
+        await disableSaveGate.promise
       }
       return realSave.call(rt, opts)
     }
@@ -1638,18 +1646,21 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
       const answeringFull = rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
       await stageDone.promise
 
-      // Real store.js writes disable -> re-enable so enabled()===true and pendingGlobalDisableCount===0,
-      // isolating globalOffEpoch check on the Full answer's real transactional save!
-      await rt.computerEndpoint('set-enabled', { enabled: false })
-      await rt.computerEndpoint('set-enabled', { enabled: true })
+      // set-enabled(false) bumps globalOffEpoch synchronously while its own save is held so pendingAsks still holds ask.id!
+      const disabling = rt.computerEndpoint('set-enabled', { enabled: false })
+      assert.equal(Object.hasOwn(rt.computerLive().asks, ask.id), true, 'ask card must still be open before unmountProvider runs')
       releaseBeforeCommit.resolve()
 
       const answered = await answeringFull
-      assert.equal(answered, false, 'globalOffEpoch bump must veto Full approval save even after re-enable')
-      await pending
+      assert.equal(askStillOpenAtVeto, true, 'Full save must be vetoed by globalOffEpoch while ask card is still open')
+      assert.equal(answered, false, 'globalOffEpoch bump must veto Full approval save')
       assert.equal(rt.botOf('w1').computer?.level, 'background', 'Bot must not remain Full in memory after vetoed save')
       const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
       assert.equal(onDisk.bots.w1.computer?.level, 'background', 'Bot must not be persisted as Full on real state.json disk')
+
+      disableSaveGate.resolve()
+      await disabling
+      await pending
     } finally {
       rt.save = realSave
     }
@@ -1786,5 +1797,126 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
     })
     assert.equal(consentForOther?.answers?.[0]?.selected?.[0], 'Allow for this session', 'distinct bundleId com.other.Notes must NOT be denied by name-only consent when com.apple.Notes is revoked')
     assert.equal(res.isError, false)
+  }
+})
+
+test('R19: path selector keeps name revoke match, distinct-bundleId Full card survives sibling revoke, stale second Always card cannot resurrect revoked grant, and takeover vetoes Full card save', async (t) => {
+  // P1-1: Absolute path selector with bundleId-only grant still denies in computerConsent AND aborts post-consent.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    // Case 1: revoke before computerConsent
+    const execPath1 = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app' } }, agent: { id: 'w1' }, callId: 'c-path-rev1', token: Symbol('tPathRev1') }
+    assert.equal((await gate(execPath1, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let ans1
+    await track(execPath1, async () => {
+      assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+      ans1 = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } } }],
+      }, async () => ({ answers: [] }))
+      return { isError: false, value: { appHandle: 'h-path-1', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    assert.equal(ans1?.answers?.[0]?.selected?.[0], 'Deny', 'path selector must match bundleId-only revoke via name in computerConsent')
+  }
+
+  {
+    // Case 2: Fresh boot with bundleId-only grant -> Allow in computerConsent -> revoke before launch -> sync abort!
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const execPath2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app' } }, agent: { id: 'w1' }, callId: 'c-path-rev2', token: Symbol('tPathRev2') }
+    assert.equal((await gate(execPath2, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let aborted2 = false
+    await track(execPath2, async () => {
+      const ans2 = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } } }],
+      }, async () => ({ answers: [] }))
+      assert.equal(ans2?.answers?.[0]?.selected?.[0], 'Allow for this session')
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
+      aborted2 = execPath2.signal?.aborted === true
+      await revoking
+      return { isError: false, value: { appHandle: 'h-path-2', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    assert.equal(aborted2, true, 'path selector must be aborted synchronously on post-consent revoke')
+  }
+
+  // P1-2: Open Full ask card for com.other.Notes (via name-only DSH consent) survives revoking com.apple.Notes.
+  {
+    const notesA = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesA } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    const execOther = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.other.Notes' } }, agent: { id: 'w1' }, callId: 'c-other-full-card', token: Symbol('tOtherFullCard') }
+    assert.equal((await gate(execOther, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const flightTask = track(execOther, async () => {
+      const ans = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } } }],
+      }, async () => ({ answers: [] }))
+      assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this session')
+      return { isError: false, value: { appHandle: 'h-other-full', name: 'Notes', bundleId: 'com.other.Notes', running: true } }
+    })
+    await tick()
+    const ask = Object.values(rt.computerLive().asks).at(-1)
+    assert.notEqual(ask, undefined)
+
+    // Revoke com.apple.Notes while com.other.Notes card is open: answering Full on com.other.Notes must succeed!
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), true, 'revoking com.apple.Notes must not veto com.other.Notes Full card')
+    assert.equal(rt.botOf('w1').computer?.level, 'full')
+    const res = await flightTask
+    assert.equal(res.isError, false)
+  }
+
+  // P1-3: Two ask cards open for Notes; card 1 saves Always, user revokes Notes, card 2 answers Always ->
+  // card 2 must NOT resurrect the Notes grant on disk (uses revokeEpochs captured at open, not at resolve).
+  {
+    const { home, rt, gate } = await boot(t, { level: 'background' })
+    const { pending: pending1, ask: ask1 } = await openAsk(rt, gate, { callId: 'c-dup-1' })
+    const { pending: pending2, ask: ask2 } = await openAsk(rt, gate, { callId: 'c-dup-2' })
+
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'always' }), true)
+    assert.equal((await pending1).kind ?? (await pending1), 'allowed')
+    assert.notEqual(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined)
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: '/Applications/Notes.app' }), true)
+    assert.equal(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined)
+
+    // Now answer Always on stale card 2 (which opened BEFORE the revoke): must NOT resurrect the grant!
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'always' }), true)
+    const res2 = await pending2
+    assert.equal(res2.kind, 'deny')
+    assert.equal(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined, 'stale second Always card must not resurrect revoked grant in memory')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.apps?.['/Applications/Notes.app'], undefined, 'stale second Always card must not resurrect revoked grant on disk')
+  }
+
+  // P1-4: User takeover during paused Full card save vetoes Full persistence.
+  {
+    const { home, rt, gate } = await boot(t, { level: 'background' })
+    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-full-takeover' })
+    const save = controlTransactionalSaves(rt)
+    try {
+      const answeringFull = rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
+      await save.started
+      await rt.computerEndpoint('takeover', { botId: 'w1' })
+      save.release()
+      const answered = await answeringFull
+      assert.equal(answered, false, 'user takeover during Full card save must veto Full persistence')
+      assert.equal(rt.botOf('w1').computer?.level, 'background')
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.bots.w1.computer?.level, 'background')
+    } finally {
+      save.restore()
+    }
+    await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+    await pending
   }
 })

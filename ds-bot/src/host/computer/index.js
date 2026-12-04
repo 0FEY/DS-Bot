@@ -1418,13 +1418,16 @@ export function install(rt) {
   // App-access prompt card. Group-session asks carry `roomId` so the group header
   // island and details panel can answer them in place instead of sending the user to
   // the Bot's own chat (#1623). Resolves 'full' | 'always' | 'once' | 'deny'.
-  const askAppAccess = ({ botId, sessionId, callId, app, signal }) => new Promise((resolve) => {
+  const askAppAccess = ({ botId, sessionId, callId, app, revokeApp = app, signal }) => new Promise((resolve) => {
     if (signal?.aborted) { resolve({ answer: 'deny', consent: undefined }); return }
     const id = randomUUID()
     const roomId = rt.groupOwners?.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
+    const openRevokeEpochs = captureRevokeEpochs(botId, revokeApp)
+    const openGlobalOffEpoch = globalOffEpoch
+    const openTakeoverEpoch = botTakeoverEpochOf(botId)
     const onAbort = () => { entry.resolve('deny') }
     const entry = {
-      id, botId, sessionId, appName: app.name, app, revokeEpochs: captureRevokeEpochs(botId, app), at: Date.now(),
+      id, botId, sessionId, appName: app.name, app: revokeApp, revokeEpochs: openRevokeEpochs, globalOffEpoch: openGlobalOffEpoch, takeoverEpoch: openTakeoverEpoch, at: Date.now(),
       ...(roomId !== undefined ? { roomId } : {}),
       ...(app.icon !== undefined ? { icon: app.icon } : {}),
       ...(callId !== undefined ? { callId } : {}),
@@ -1440,8 +1443,8 @@ export function install(rt) {
           answer,
           consent: {
             seq: nextMutationSeq(),
-            revoke: captureRevokeEpochs(botId, app),
-            globalOffEpoch,
+            revoke: openRevokeEpochs,
+            globalOffEpoch: openGlobalOffEpoch,
           },
         })
       },
@@ -1464,12 +1467,14 @@ export function install(rt) {
     if (normalized === 'full') {
       entry.settling = true
       const answerSeq = nextMutationSeq()
-      const answerGlobalOffEpoch = globalOffEpoch
+      const answerGlobalOffEpoch = entry.globalOffEpoch ?? globalOffEpoch
+      const answerTakeoverEpoch = entry.takeoverEpoch ?? botTakeoverEpochOf(entry.botId)
       const cancelled = new Error('The app-access answer was cancelled before it could be saved')
       const superseded = new Error('A newer computer-use level replaced the Full-access answer')
       const validate = () => {
         if (!pendingAsks.has(key)) throw cancelled
         if (!enabled() || pendingGlobalDisableCount > 0 || globalOffEpoch !== answerGlobalOffEpoch) throw cancelled
+        if (controlOf(entry.botId).state === 'user' || botTakeoverEpochOf(entry.botId) !== answerTakeoverEpoch) throw cancelled
         if (isAppRevoking(entry.botId, entry.app) || revokeEpochAdvanced(entry.botId, entry.app, entry.revokeEpochs)) throw cancelled
         if (hasDowngradeAfter(entry.botId, answerSeq)) throw superseded
       }
@@ -1554,11 +1559,11 @@ export function install(rt) {
     const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
       ? flight.selector
       : undefined
-    const revokeAppSubject = (!hasStableIdentity(app) && (selectorId !== undefined || selectorPath !== undefined))
-      ? {
-          ...app,
-          ...(selectorId !== undefined ? { id: selectorId, key: selectorId } : { path: selectorPath, key: selectorPath }),
-        }
+    // Only a distinct bundle ID selector narrows a name-only DSH consent to a stable
+    // identity; an absolute path selector must keep name matching so bundleId-only
+    // revokes still match before native launch.
+    const revokeAppSubject = (!hasStableIdentity(app) && selectorId !== undefined)
+      ? { ...app, id: selectorId, key: selectorId }
       : app
     if (flight?.sessionId === sessionId) {
       for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
@@ -1586,7 +1591,7 @@ export function install(rt) {
       }
     }
     const call = flight?.sessionId === sessionId ? flight : [...inFlight.values()].find(item => item.sessionId === sessionId)
-    const outcome = await askAppAccess({ botId: bot.id, sessionId, callId: call?.callId, app, signal: request.signal })
+    const outcome = await askAppAccess({ botId: bot.id, sessionId, callId: call?.callId, app, revokeApp: revokeAppSubject, signal: request.signal })
     const answer = outcome.answer
     const consent = consentForGrant(outcome.consent, {
       signal: request.signal,
@@ -1594,7 +1599,7 @@ export function install(rt) {
       method: call?.method ?? 'app access',
       fallbackName: bot.name,
     })
-    const stale = consentProblem(bot.id, app, consent, consent)
+    const stale = consentProblem(bot.id, revokeAppSubject, consent, consent)
     if (answer === 'deny') {
       // The user's own refusal (or the ask dying with its abort): remember it by the
       // verified display name and this call's selector so a fresh or cached provider
