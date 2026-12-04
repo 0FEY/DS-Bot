@@ -374,7 +374,7 @@ export function install(rt) {
     for (const key of revokeKeysOf(app)) {
       if ((pendingRevokes.get(appEpochKey(botId, key)) ?? 0) > 0) return true
     }
-    if (!hasStableIdentity(app)) {
+    if (!hasStableIdentity(app) || app?.matchName === true) {
       const rawName = nonEmpty(app?.name)
       if (rawName !== undefined && (pendingRevokes.get(appEpochKey(botId, rawName)) ?? 0) > 0) return true
       const nameKey = normName(app?.name)
@@ -385,7 +385,7 @@ export function install(rt) {
   const revokeKeysOf = (app) => {
     const id = nonEmpty(app?.id)
     const path = id === undefined ? (nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)) : undefined
-    const nameKey = !hasStableIdentity(app) ? normName(app?.name) : ''
+    const nameKey = (!hasStableIdentity(app) || app?.matchName === true) ? normName(app?.name) : ''
     const pathKey = path !== undefined ? normName(path) : ''
     return [...new Set([
       nonEmpty(app?.key),
@@ -1374,9 +1374,11 @@ export function install(rt) {
   const consentProblem = (botId, app, consent, { signal, kind = 'background', method = 'the computer action', fallbackName } = {}) => {
     if (consent === undefined || signal?.aborted) return 'The computer-use consent was cancelled before it could be used.'
     if (consent.globalOffEpoch !== undefined && globalOffEpoch !== consent.globalOffEpoch) return 'Computer use was turned off before the consent could be used.'
+    if (controlOf(botId).state === 'user' || (consent.takeoverEpoch !== undefined && botTakeoverEpochOf(botId) !== consent.takeoverEpoch)) return 'The user took over computer use before the consent could be used.'
     if (isAppRevoking(botId, app) || revokeEpochAdvanced(botId, app, consent.revoke)) return 'The computer-use consent was revoked or stopped before it could be used.'
     const levelReason = levelRefusalReason(botId, { kind, method }, fallbackName)
     if (levelReason !== undefined) return levelReason
+    if (consent.offEpoch !== undefined && botOffEpochOf(botId) !== consent.offEpoch) return 'Computer use was turned off before the consent could be used.'
     if (hasDowngradeAfter(botId, consent.seq)) return 'A newer computer-use level replaced the consent before it could be used.'
     return undefined
   }
@@ -1424,10 +1426,11 @@ export function install(rt) {
     const roomId = rt.groupOwners?.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
     const openRevokeEpochs = captureRevokeEpochs(botId, revokeApp)
     const openGlobalOffEpoch = globalOffEpoch
+    const openOffEpoch = botOffEpochOf(botId)
     const openTakeoverEpoch = botTakeoverEpochOf(botId)
     const onAbort = () => { entry.resolve('deny') }
     const entry = {
-      id, botId, sessionId, appName: app.name, app: revokeApp, revokeEpochs: openRevokeEpochs, globalOffEpoch: openGlobalOffEpoch, takeoverEpoch: openTakeoverEpoch, at: Date.now(),
+      id, botId, sessionId, appName: app.name, app: revokeApp, revokeEpochs: openRevokeEpochs, globalOffEpoch: openGlobalOffEpoch, offEpoch: openOffEpoch, takeoverEpoch: openTakeoverEpoch, at: Date.now(),
       ...(roomId !== undefined ? { roomId } : {}),
       ...(app.icon !== undefined ? { icon: app.icon } : {}),
       ...(callId !== undefined ? { callId } : {}),
@@ -1445,6 +1448,8 @@ export function install(rt) {
             seq: nextMutationSeq(),
             revoke: openRevokeEpochs,
             globalOffEpoch: openGlobalOffEpoch,
+            offEpoch: openOffEpoch,
+            takeoverEpoch: openTakeoverEpoch,
           },
         })
       },
@@ -1468,12 +1473,15 @@ export function install(rt) {
       entry.settling = true
       const answerSeq = nextMutationSeq()
       const answerGlobalOffEpoch = entry.globalOffEpoch ?? globalOffEpoch
+      const answerOffEpoch = entry.offEpoch ?? botOffEpochOf(entry.botId)
       const answerTakeoverEpoch = entry.takeoverEpoch ?? botTakeoverEpochOf(entry.botId)
       const cancelled = new Error('The app-access answer was cancelled before it could be saved')
       const superseded = new Error('A newer computer-use level replaced the Full-access answer')
       const validate = () => {
         if (!pendingAsks.has(key)) throw cancelled
         if (!enabled() || pendingGlobalDisableCount > 0 || globalOffEpoch !== answerGlobalOffEpoch) throw cancelled
+        const freshBot = rt.botOf(entry.botId)
+        if (freshBot === undefined || levelOf(freshBot) === 'off' || botOffEpochOf(entry.botId) !== answerOffEpoch) throw cancelled
         if (controlOf(entry.botId).state === 'user' || botTakeoverEpochOf(entry.botId) !== answerTakeoverEpoch) throw cancelled
         if (isAppRevoking(entry.botId, entry.app) || revokeEpochAdvanced(entry.botId, entry.app, entry.revokeEpochs)) throw cancelled
         if (hasDowngradeAfter(entry.botId, answerSeq)) throw superseded
@@ -1560,18 +1568,23 @@ export function install(rt) {
       ? flight.selector
       : undefined
     // Only a distinct bundle ID selector narrows a name-only DSH consent to a stable
-    // identity; an absolute path selector must keep name matching so bundleId-only
-    // revokes still match before native launch.
+    // identity; an absolute path selector or legacy path-only consent without a bundle
+    // ID keeps name matching so bundleId-only revokes still match before native launch.
     const revokeAppSubject = (!hasStableIdentity(app) && selectorId !== undefined)
       ? { ...app, id: selectorId, key: selectorId }
-      : app
+      : (legacy && app.id === undefined && selectorId !== undefined)
+        ? { ...app, id: selectorId, key: selectorId }
+        : (legacy && app.id === undefined && normName(app.name) !== '')
+          ? { ...app, matchName: true }
+          : app
     if (flight?.sessionId === sessionId) {
       for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
       if (selectorId !== undefined) flight.appKeys.add(`selector:${normName(selectorId)}`)
       if (selectorPath !== undefined) flight.appKeys.add(`selector:${normName(selectorPath)}`)
     }
     if (isAppRevoking(bot.id, revokeAppSubject)) return deny()
-    if (flight?.sessionId === sessionId && revokeEpochAdvanced(bot.id, revokeAppSubject, flight.revokeEpochs)) return deny()
+    if (flight?.sessionId === sessionId
+      && revokeEpochAdvanced(bot.id, revokeAppSubject, flight.revokeEpochs)) return deny()
     if (levelOf(bot) === 'full') {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
@@ -2471,6 +2484,7 @@ export function install(rt) {
           if (hasDowngradeAfter(botId, ticket.seq)) throw superseded
         } : undefined,
         prepare: freshBot => ({ apply: () => applyLevel(freshBot, level) }),
+        onCommit: level === 'off' ? () => { markOffEpoch(botId) } : undefined,
       }).catch(error => {
         if (error === superseded) return { superseded: true }
         throw error
@@ -2482,7 +2496,6 @@ export function install(rt) {
         resolvePendingAsksForBot(bot.id, 'full')
       }
       if (level === 'off') {
-        markOffEpoch(bot.id)
         abortCalls(bot.id)
         leases.releaseBot(bot.id)
         clearBotUnexecutedLeases(bot.id)

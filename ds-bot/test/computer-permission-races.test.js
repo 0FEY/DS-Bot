@@ -1610,55 +1610,50 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
     save.restore()
   }
 
-  // Part 2: Approval card Full answer paused AFTER stage() while pendingAsks STILL holds the card,
-  // then set-enabled(false) bumps globalOffEpoch synchronously (before unmountProvider clears pendingAsks):
-  // real store.js save vetoes in beforeCommit specifically on globalOffEpoch/pendingGlobalDisableCount,
-  // never writing Full to memory or real state.json on disk.
+  // Part 2: Real store.js transactional save runs stage() + tmp file write, then inside real
+  // store.js's beforeCommit() hook (immediately before renameSync), set-enabled(false) bumps
+  // globalOffEpoch synchronously while pendingAsks STILL holds ask.id -> real beforeCommit()
+  // vetoes Full persistence so state.json on disk never becomes Full.
   {
     const { home, rt, gate } = await boot(t, { level: 'background' })
     const { pending, ask } = await openAsk(rt, gate, { callId: 'c-full-global-off' })
 
     const realSave = rt.save
-    const stageDone = deferred()
-    const releaseBeforeCommit = deferred()
-    const disableSaveGate = deferred()
-    let saveCall = 0
-    let askStillOpenAtVeto = false
+    let disabling
+    let stageCalled = 0
+    let beforeCommitCalled = 0
+    let askStillOpenInBeforeCommit = false
+    let intercepted = false
     rt.save = async (opts) => {
-      saveCall += 1
-      if (saveCall === 1 && typeof opts?.stage === 'function' && typeof opts?.beforeCommit === 'function') {
-        // Call real store.js save, injecting our sync pause inside a wrapper around realSave:
-        // first verify stage() succeeds while enabled, then pause before realSave commits.
-        const undo = opts.stage()
-        undo?.()
-        stageDone.resolve()
-        await releaseBeforeCommit.promise
-        askStillOpenAtVeto = Object.hasOwn(rt.computerLive().asks, ask.id)
-        return realSave.call(rt, opts)
-      }
-      if (saveCall === 2) {
-        // Hold set-enabled(false)'s save until after Full's veto runs so unmountProvider has NOT cleared pendingAsks yet!
-        await disableSaveGate.promise
+      if (!intercepted && typeof opts?.stage === 'function' && typeof opts?.beforeCommit === 'function') {
+        intercepted = true
+        return realSave.call(rt, {
+          ...opts,
+          stage: () => {
+            stageCalled += 1
+            return opts.stage()
+          },
+          beforeCommit: () => {
+            beforeCommitCalled += 1
+            // Trigger global disable right inside real store.js's beforeCommit (AFTER stage + tmp write, BEFORE renameSync)!
+            disabling = rt.computerEndpoint('set-enabled', { enabled: false })
+            askStillOpenInBeforeCommit = Object.hasOwn(rt.computerLive().asks, ask.id)
+            return opts.beforeCommit()
+          },
+        })
       }
       return realSave.call(rt, opts)
     }
     try {
-      const answeringFull = rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
-      await stageDone.promise
-
-      // set-enabled(false) bumps globalOffEpoch synchronously while its own save is held so pendingAsks still holds ask.id!
-      const disabling = rt.computerEndpoint('set-enabled', { enabled: false })
-      assert.equal(Object.hasOwn(rt.computerLive().asks, ask.id), true, 'ask card must still be open before unmountProvider runs')
-      releaseBeforeCommit.resolve()
-
-      const answered = await answeringFull
-      assert.equal(askStillOpenAtVeto, true, 'Full save must be vetoed by globalOffEpoch while ask card is still open')
-      assert.equal(answered, false, 'globalOffEpoch bump must veto Full approval save')
+      const answered = await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
+      assert.equal(stageCalled, 1, 'real store.js must run stage() once and succeed')
+      assert.equal(beforeCommitCalled, 1, 'real store.js must reach beforeCommit() after tmp write')
+      assert.equal(askStillOpenInBeforeCommit, true, 'ask card must still be open inside beforeCommit so veto comes from globalOffEpoch')
+      assert.equal(answered, false, 'real store.js beforeCommit must veto Full approval save on globalOffEpoch')
       assert.equal(rt.botOf('w1').computer?.level, 'background', 'Bot must not remain Full in memory after vetoed save')
       const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
       assert.equal(onDisk.bots.w1.computer?.level, 'background', 'Bot must not be persisted as Full on real state.json disk')
 
-      disableSaveGate.resolve()
       await disabling
       await pending
     } finally {
@@ -1918,5 +1913,94 @@ test('R19: path selector keeps name revoke match, distinct-bundleId Full card su
     }
     await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
     await pending
+  }
+
+  // R20 P1-1: Takeover while ask card is open vetoes Always persistence on state.json even after handback.
+  {
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background' })
+    ctx.sessions = { flush: async () => {} }
+    rt.resolveAgent = async () => ({ session: {}, followup() {} })
+    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-always-takeover' })
+    await rt.computerEndpoint('takeover', { botId: 'w1' })
+    await rt.computerEndpoint('handback', { botId: 'w1' })
+
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+    const outcome = await pending
+    assert.equal(outcome.kind, 'deny')
+    assert.equal(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined, 'post-takeover Always answer must not save grant in memory')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.apps?.['/Applications/Notes.app'], undefined, 'post-takeover Always answer must not save grant on disk')
+  }
+
+  // R20 P1-2: Setting Bot level to Off vetoes an old ask card's Full answer (both while Off and after re-enabling).
+  {
+    const { home, rt, gate } = await boot(t, { level: 'background' })
+    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-full-bot-off' })
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' }), true)
+
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false, 'Bot set to Off must veto old card Full persistence')
+    assert.equal(rt.botOf('w1').computer?.level, 'off')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.level, 'off')
+
+    // Even after re-enabling the Bot to background, the old ask card from before Off must still be vetoed.
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' }), true)
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false, 're-enabling Bot after Off must still veto old card Full persistence')
+    assert.equal(rt.botOf('w1').computer?.level ?? 'background', 'background')
+    const onDiskAfter = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDiskAfter.bots.w1.computer?.level ?? 'background', 'background')
+
+    await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+    await pending
+  }
+
+  // R20 P1-3: Legacy DSH consent carrying path still matches bundleId-only revoke via name (pre-consent Deny & post-consent sync abort).
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyQuestion = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: 'Application: /System/Applications/Notes.app/Contents/MacOS/Notes\nTask access applies to the selected application instance for this task.',
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const execLeg1 = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app' } }, agent: { id: 'w1' }, callId: 'c-leg-1', token: Symbol('tLeg1') }
+    assert.equal((await gate(execLeg1, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let ansLeg1
+    await track(execLeg1, async () => {
+      assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+      ansLeg1 = await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, questions: [legacyQuestion] }, async () => ({ answers: [] }))
+      return { isError: false, value: { appHandle: 'h-leg-1', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    assert.equal(ansLeg1?.answers?.[0]?.selected?.[0], 'Deny', 'legacy DSH path consent must match bundleId-only revoke via name')
+  }
+
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyQuestion = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: 'Application: /System/Applications/Notes.app/Contents/MacOS/Notes\nTask access applies to the selected application instance for this task.',
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const execLeg2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app' } }, agent: { id: 'w1' }, callId: 'c-leg-2', token: Symbol('tLeg2') }
+    assert.equal((await gate(execLeg2, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let abortedLeg2 = false
+    await track(execLeg2, async () => {
+      const ans = await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, questions: [legacyQuestion] }, async () => ({ answers: [] }))
+      assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this task')
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
+      abortedLeg2 = execLeg2.signal?.aborted === true
+      await revoking
+      return { isError: false, value: { appHandle: 'h-leg-2', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    assert.equal(abortedLeg2, true, 'legacy DSH path consent must synchronously abort on post-consent bundleId-only revoke')
   }
 })
