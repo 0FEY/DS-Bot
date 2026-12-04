@@ -2690,6 +2690,7 @@ export const JA = {
   "Reserved system shortcut": "システム予約済みのショートカットです",
   "Toggle sidebar": "サイドバーの切り替え",
   "New line": "改行",
+  "Close active tab or overlay": "現在のタブまたはオーバーレイを閉じる",
   "Close dialog or menu": "ダイアログまたはメニューを閉じる",
   "Delivered files": "納品ファイル",
   "Mention a Bot": "Bot をメンション",

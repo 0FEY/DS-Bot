@@ -2724,6 +2724,7 @@ export const ES = {
   "Reserved system shortcut": "Atajo reservado del sistema",
   "Toggle sidebar": "Mostrar u ocultar la barra lateral",
   "New line": "Nueva línea",
+  "Close active tab or overlay": "Cerrar pestaña o ventana superpuesta activa",
   "Close dialog or menu": "Cerrar diálogo o menú",
   "Delivered files": "Archivos entregados",
   "Mention a Bot": "Mencionar un Bot",

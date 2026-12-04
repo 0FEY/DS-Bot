@@ -2724,6 +2724,7 @@ export const KO = {
   "Reserved system shortcut": "예약된 시스템 단축키입니다",
   "Toggle sidebar": "사이드바 전환",
   "New line": "줄바꿈",
+  "Close active tab or overlay": "현재 탭 또는 오버레이 닫기",
   "Close dialog or menu": "대화상자 또는 메뉴 닫기",
   "Delivered files": "전달된 파일",
   "Mention a Bot": "Bot 멘션",

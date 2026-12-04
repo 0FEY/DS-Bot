@@ -2573,6 +2573,7 @@ var init_zh = __esm({
       "Reserved system shortcut": "系统保留快捷键，无法绑定",
       "Toggle sidebar": "切换侧边栏",
       "New line": "换行",
+      "Close active tab or overlay": "关闭当前标签页或浮层",
       "Close dialog or menu": "关闭弹窗或菜单",
       "Delivered files": "已交付文件",
       "Mention a Bot": "提及 Bot",
@@ -6520,6 +6521,7 @@ var init_ja = __esm({
       "Reserved system shortcut": "システム予約済みのショートカットです",
       "Toggle sidebar": "サイドバーの切り替え",
       "New line": "改行",
+      "Close active tab or overlay": "現在のタブまたはオーバーレイを閉じる",
       "Close dialog or menu": "ダイアログまたはメニューを閉じる",
       "Delivered files": "納品ファイル",
       "Mention a Bot": "Bot をメンション",
@@ -10801,6 +10803,7 @@ var init_ko = __esm({
       "Reserved system shortcut": "예약된 시스템 단축키입니다",
       "Toggle sidebar": "사이드바 전환",
       "New line": "줄바꿈",
+      "Close active tab or overlay": "현재 탭 또는 오버레이 닫기",
       "Close dialog or menu": "대화상자 또는 메뉴 닫기",
       "Delivered files": "전달된 파일",
       "Mention a Bot": "Bot 멘션",
@@ -15083,6 +15086,7 @@ var init_es = __esm({
       "Reserved system shortcut": "Atajo reservado del sistema",
       "Toggle sidebar": "Mostrar u ocultar la barra lateral",
       "New line": "Nueva línea",
+      "Close active tab or overlay": "Cerrar pestaña o ventana superpuesta activa",
       "Close dialog or menu": "Cerrar diálogo o menú",
       "Delivered files": "Archivos entregados",
       "Mention a Bot": "Mencionar un Bot",
@@ -19321,6 +19325,7 @@ var init_fr = __esm({
       "Reserved system shortcut": "Raccourci système réservé",
       "Toggle sidebar": "Afficher ou masquer la barre latérale",
       "New line": "Nouvelle ligne",
+      "Close active tab or overlay": "Fermer l’onglet ou la superposition active",
       "Close dialog or menu": "Fermer la fenêtre ou le menu",
       "Delivered files": "Fichiers livrés",
       "Mention a Bot": "Mentionner un Bot",
@@ -23602,6 +23607,7 @@ var init_de = __esm({
       "Reserved system shortcut": "Reserviertes System-Tastenkürzel",
       "Toggle sidebar": "Seitenleiste ein-/ausblenden",
       "New line": "Neue Zeile",
+      "Close active tab or overlay": "Aktiven Tab oder Overlay schließen",
       "Close dialog or menu": "Dialog oder Menü schließen",
       "Delivered files": "Gelieferte Dateien",
       "Mention a Bot": "Bot erwähnen",
@@ -40091,6 +40097,32 @@ function useEscape(onClose, active = true, { priority = 0 } = {}) {
     };
   }, [active, priority]);
 }
+var closeLayers = [];
+function hasCloseLayer() {
+  return closeLayers.length > 0;
+}
+function closeTopCloseLayer() {
+  let top = null;
+  for (const layer of closeLayers) {
+    if (top === null || layer.priority >= top.priority) top = layer;
+  }
+  if (!top) return false;
+  top.ref.current?.();
+  return true;
+}
+function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
+  const ref = (0, import_react5.useRef)(onClose);
+  ref.current = onClose;
+  (0, import_react5.useEffect)(() => {
+    if (!active) return void 0;
+    const layer = { ref, priority };
+    closeLayers.push(layer);
+    return () => {
+      const index = closeLayers.indexOf(layer);
+      if (index !== -1) closeLayers.splice(index, 1);
+    };
+  }, [active, priority]);
+}
 
 // src/client/select-menu.js
 var import_react6 = require("react");
@@ -40762,6 +40794,9 @@ function Dialog({
     else if (layerRef && typeof layerRef === "object") layerRef.current = node2;
   };
   useEscape(() => {
+    onClose?.();
+  }, open && !leaving && typeof onClose === "function", { priority: escapePriority });
+  useCloseLayer(() => {
     onClose?.();
   }, open && !leaving && typeof onClose === "function", { priority: escapePriority });
   useModalFocusTrap(ref, open && !leaving && focusTrap, { initialFocusRef, isolateRootRef: maskRef });
@@ -51626,6 +51661,7 @@ function MemoryDialog({ owner, actions, leaving = false }) {
   const now3 = useNow(3e4);
   const close = (0, import_react38.useCallback)(() => actions.closeMemory(), []);
   useEscape(close, !leaving);
+  useCloseLayer(close, !leaving);
   useMenuDismiss(menu, menuRef, dotsRef, () => setMenu(false));
   useMenuDismiss(moveOpen, moveRef, moveAnchor, () => setMoveOpen(false));
   (0, import_react38.useEffect)(() => {
@@ -56128,6 +56164,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   const closeButton = (0, import_react50.useRef)(null);
   useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton });
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
+  useCloseLayer(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
   (0, import_react50.useEffect)(() => {
     if (!open || !sessionId || !attachmentId) {
       setFullSrc(null);
@@ -63990,6 +64027,9 @@ function ImportMenu({ sources, lastSourceId, loading, busy, canPaste, inline = f
   useEscape(() => {
     if (!busy) onClose?.();
   }, !inline && typeof onClose === "function");
+  useCloseLayer(() => {
+    if (!busy) onClose?.();
+  }, !inline && typeof onClose === "function");
   (0, import_react63.useEffect)(() => {
     const onKey = (event) => {
       stepMenuFocus(menuRef.current, event);
@@ -64510,6 +64550,10 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
     if (stage === "result") onDone();
     else if (!busy || stage === "connecting" || stage === "running") onCancel();
   });
+  useCloseLayer(() => {
+    if (stage === "result") onDone();
+    else if (!busy || stage === "connecting" || stage === "running") onCancel();
+  }, !inline);
   if (stage === "connecting") {
     return (0, import_react63.createElement)(
       "div",
@@ -65339,6 +65383,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const chosen = local ? agentModel : model;
   const chosenEffort = local ? agentEffort : effort;
   useEscape(onBack);
+  useCloseLayer(onBack);
   const fallbackName = freshBotName(roster, t("New Bot"));
   const finalName = name.trim() || fallbackName;
   const clash = roster.bots.some((bot) => bot.name.toLowerCase() === finalName.toLowerCase());
@@ -75233,6 +75278,7 @@ function SettingsPalette({ roster, extra, dsh, icons, pageAvailable, hasSurface,
     ));
   });
   useEscape(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE });
+  useCloseLayer(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE });
   return (0, import_react84.createElement)(
     "div",
     { className: "bt-set-palette-layer" },
@@ -75448,6 +75494,7 @@ function ShortcutsPage({ roster, actions, surfaceMode = "bot", Section: Section2
       { id: "fixed:stop-esc", label: t("Stop generating"), caps: ["Esc", "Esc"] },
       { id: "fixed:approval-allow", label: t("Allow approval (card focused)"), caps: ["Enter"] },
       { id: "fixed:approval-reject", label: t("Reject approval (card focused)"), caps: ["Esc"] },
+      { id: "fixed:close-active", label: t("Close active tab or overlay"), caps: [modCap, "W"] },
       { id: "fixed:escape", label: t("Close dialog or menu"), caps: ["Esc"] }
     ];
     if (!wanted) return all;
@@ -77455,6 +77502,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     close();
   }, [palette, close]);
   useEscape(onEscape, !leaving);
+  useCloseLayer(onEscape, !leaving);
   const paletteRef = (0, import_react87.useRef)(palette);
   paletteRef.current = palette;
   const startTour = (0, import_react87.useCallback)((mode) => {
@@ -83860,6 +83908,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS);
   };
   useEscape(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const rooms = new Map(roster.rooms.map((room2) => [currentPart(room2), room2]));
   const ids = [...roster.bots.map(currentPart), ...rooms.keys()];
   const found = useSessions((list) => {
@@ -84189,6 +84238,7 @@ function GroupSearch({ room: room2, roster, token, actions }) {
     setTimeout(() => actions.closeGroupSearch(token), EXIT_MS);
   };
   useEscape(close);
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const terms = termsOf(query);
   const text = query.trim();
   (0, import_react102.useEffect)(() => {
@@ -84407,6 +84457,7 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const draftText = () => `${message}${pasted?.text ?? ""}`;
   const close = () => actions.closeOverlay();
   useEscape(close);
+  useCloseLayer(close);
   const wanted = query.trim().toLowerCase();
   const matches3 = roster.bots.filter((bot) => !picked.includes(bot.id) && bot.id !== admin && (wanted === "" || bot.name.toLowerCase().includes(wanted) || (bot.role ?? "").toLowerCase().includes(wanted)));
   const choosingAdmin = group && admin === null;
@@ -85027,6 +85078,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
     if (who !== "all" && !sources.includes(who)) setWho("all");
   }, [sources.join("|")]);
   useEscape(() => actions.closeInbox?.());
+  useCloseLayer(() => actions.closeInbox?.());
   const completedBots = (useBotCompletions ?? useNothing)((map) => Object.keys(map ?? {}).filter((id) => map[id] === true).sort().join("|"));
   const statusBots = (useSessionStatus ?? useNothing)((map) => (roster.bots ?? []).map((bot) => currentPart(bot)).filter((id) => map?.get?.(id)?.completionUnread === true).join("|"));
   const botUnread = (useBotCompletions ? completedBots : statusBots) ?? "";
@@ -85318,6 +85370,7 @@ function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
     setTimeout(() => actions.closeOverlay(), SHEET_EXIT_MS);
   };
   useEscape(close);
+  useCloseLayer(close);
   (0, import_react107.useEffect)(() => {
     let stop = false;
     let timer3;
@@ -85734,6 +85787,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
     actions.closeVoice();
   };
   useEscape(close);
+  useCloseLayer(close);
   const submit = (text) => {
     setHeard(text);
     setPhase("thinking");

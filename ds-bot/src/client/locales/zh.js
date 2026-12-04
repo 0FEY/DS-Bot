@@ -2518,6 +2518,7 @@ export const ZH = {
   "Reserved system shortcut": "系统保留快捷键，无法绑定",
   "Toggle sidebar": "切换侧边栏",
   "New line": "换行",
+  "Close active tab or overlay": "关闭当前标签页或浮层",
   "Close dialog or menu": "关闭弹窗或菜单",
   "Delivered files": "已交付文件",
   "Mention a Bot": "提及 Bot",
