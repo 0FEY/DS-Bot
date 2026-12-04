@@ -121,7 +121,13 @@ export default {
       }
       try {
         const file = await call('getFile', { file_id: item.file_id })
-        if (!file?.file_path) throw new Error('Telegram did not return a file path')
+        // A successful getFile without the optional file_path is not a
+        // transient failure: Telegram documented the field as absent when the
+        // file cannot be downloaded, so retrying the identical call can never
+        // produce it. Degrading to the user-facing note here keeps the
+        // message's text flowing instead of wedging every later update behind
+        // an attachment that will never arrive.
+        if (!file?.file_path) throw Object.assign(new Error('Telegram did not return a file path'), { permanent: true })
         const data = await call(file.file_path, {}, { download: true, timeout: 60_000, limit: kind === 'photo' ? IMAGE_LIMIT : FILE_LIMIT })
         return { file, data }
       } catch (error) {

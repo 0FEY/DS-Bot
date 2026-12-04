@@ -1725,11 +1725,14 @@ export function install(rt) {
       // exactly for this scan: the answer being confirmed was admitted while
       // the record still existed, so its session is only findable through the
       // targets recorded at removal. This is what keeps a deleted group chat's
-      // redelivery retryable instead of falsely reading 'absent'. Only
-      // same-kind removals apply — a group's scan never inherits a direct
-      // chat's default-Bot history.
+      // redelivery retryable instead of falsely reading 'absent'. The scope is
+      // strictly this chat's own removals — same key AND same kind: another
+      // chat's removal records never enter the scan, so one corrupt archive
+      // left behind by a different chat can never poison this one.
       ...(Array.isArray(conn.removedChatTargets)
-        ? conn.removedChatTargets.filter(item => item?.kind === (stored?.kind ?? chat.kind)).map(item => item.ref)
+        ? conn.removedChatTargets
+          .filter(item => item?.kind === (stored?.kind ?? chat.kind) && item?.chatKey === chat.key)
+          .map(item => item.target)
         : []),
       // The connection's default-Bot history belongs to DIRECT chats only:
       // a group never pointed at those bots, so dragging their archives into
@@ -2128,8 +2131,15 @@ export function install(rt) {
       const relevantRefs = [
         targetRef,
         ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
+        // Same-kind removed chats contribute their removal-time targets as
+        // well: a chat deleted and re-created loses its own pastTargets, but
+        // the redelivery of a message first admitted before the removal can
+        // only be found there. The scope is strictly THIS chat's removal
+        // records — same key AND same kind: one corrupt archive a different
+        // removed chat pointed at can never throw into this chat's delivery
+        // and brick it.
         ...(Array.isArray(conn.removedChatTargets)
-          ? conn.removedChatTargets.filter(item => item?.kind === msg.chat.kind).map(item => item.ref)
+          ? conn.removedChatTargets.filter(item => item?.kind === msg.chat.kind && item?.chatKey === msg.chat.key).map(item => item.target)
           : []),
         ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
       ].filter(ref => ref !== undefined)
@@ -2310,21 +2320,29 @@ export function install(rt) {
           }
         }
       }
+      // The receipt scan must run BEFORE the unbound early return AND BEFORE
+      // admission on the ordinary prompt path, unconditionally: a redelivery
+      // can reach this point for either receipt form the scan covers. The
+      // typed-action form is why the scan may never sit behind the unbound
+      // branch: a numeric pick admitted while the chat was still bound, then
+      // redelivered after the chat lost its binding (or the group was removed
+      // and re-created unbound), finds no open card to answer and no target
+      // to reach — but its receipt still decides whether the cursor may
+      // advance. Skipping the scan here would ack the update past an answer
+      // whose flush was never proven (or, on a recovered binding, drop the
+      // redelivery silently instead of confirming it). The plain-prompt form
+      // covers a message first delivered before the account epoch qualified
+      // the keys (the legacy unqualified request id, epoch 0) or whose
+      // seenInbound evidence was lost; the typed-action form covers a numeric
+      // pick or `!card` form reply whose card already left the pending list
+      // when the flush failed — without the scan that redelivery would be
+      // enqueued as a DUPLICATE ordinary message, the exact leak the
+      // deterministic typed receipt exists to close.
+      if (await checkPriorImAdmission()) return
       if (target === undefined) {
         await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
         return
       }
-      // The receipt scan must run BEFORE admission on the ordinary prompt
-      // path, unconditionally: a redelivery can reach this point for either
-      // receipt form the scan covers. The plain-prompt form covers a message
-      // first delivered before the account epoch qualified the keys (the
-      // legacy unqualified request id, epoch 0) or whose seenInbound evidence
-      // was lost; the typed-action form covers a numeric pick or `!card`
-      // form reply whose card already left the pending list when the flush
-      // failed — without the scan that redelivery would be enqueued as a
-      // DUPLICATE ordinary message, the exact leak the deterministic typed
-      // receipt exists to close.
-      if (await checkPriorImAdmission()) return
       const sessionId = target.botId ?? target.roomId
       let requestId
       try {
@@ -2741,9 +2759,100 @@ export function install(rt) {
   // credentials would race the very cursor reset and key migration the swap is
   // performing, and its socket would die with it when the swap completes.
   const swappingConnections = new Set()
+  // A connection whose interrupted swap could not even name its state is
+  // fenced for the rest of this process: no recovery path can tell whether
+  // the credentials on file belong to the account the cursor belongs to, so
+  // polling either way risks acking one account's backlog with the other's
+  // state. Only a successful im-update — which rewrites the credentials —
+  // lifts the fence.
+  const fencedSwaps = new Set()
+  const swapErrorReported = new Set()
+
+  // The cursor clear that finishes a committed account swap. The clear is one
+  // ATOMIC write: queued strictly behind every runtime write already in flight
+  // (so no earlier write's completion can land after it), serializing the
+  // cursor keys out of the snapshot WITHOUT touching the in-memory copy (so no
+  // queued write — including one that starts after it — can ever observe and
+  // persist a half-reset state), and the in-memory copy only catches up once
+  // the reset is durable. Returns true only when the reset is durably on disk.
+  const clearSwapCursor = async (id) => {
+    const held = await runtimeOf(id)
+    for (;;) {
+      const pending = held.write
+      if (pending === undefined) break
+      await pending.catch(() => {})
+      if (held.write === pending) break
+    }
+    await queueRuntimeWrite(id, held, { force: true, clearRuntimeKeys: true })
+    delete held.data.runtime.offset
+    delete held.data.runtime.cursor
+    return true
+  }
+
+  // The recovery gate every runner start passes through. An account swap is a
+  // two-phase commit across the credential store, the connection record and
+  // the runtime cursor file, and a crash or failure can interrupt it between
+  // phases. The persisted markers decide what an interrupted swap left behind:
+  //  - `pendingCursorReset` set: the new account and its credentials were
+  //    already committed durably together — the state IS consistent, only the
+  //    old account's cursor still has to go. Completing that clear is always
+  //    safe, and no runner may poll until it is durable.
+  //  - only `pendingAccountSwap` set: the crash hit inside the credential
+  //    window, before the account commit. The stored secrets can be half of
+  //    the old and half of the new account, and nothing on disk can prove
+  //    which, so polling with either cursor is unsafe — the connection is
+  //    fenced off with a visible error until the user re-enters credentials.
+  const fenceSwap = (conn, error) => {
+    fencedSwaps.add(conn.id)
+    if (!swapErrorReported.has(conn.id)) {
+      swapErrorReported.add(conn.id)
+      rt.warn('ds-bot: im connection %s: %s', conn.id, error)
+    }
+    setStatus(conn.id, { state: 'error', error, at: Date.now() })
+  }
+  const recoverInterruptedSwap = async (conn) => {
+    if (conn.pendingCursorReset === true) {
+      // The swap committed: finish clearing the old account's cursor. The
+      // marker is dropped from memory only together with a durable save; if
+      // that save fails the marker stays so the next start retries instead of
+      // polling with the reset half-done.
+      try {
+        await clearSwapCursor(conn.id)
+      } catch (error) {
+        fenceSwap(conn, `the interrupted account swap's cursor reset could not be persisted: ${String(error?.message ?? error).slice(0, 160)}`)
+        return false
+      }
+      const hadSwapMarker = conn.pendingAccountSwap !== undefined
+      const swapMarker = conn.pendingAccountSwap
+      delete conn.pendingCursorReset
+      delete conn.pendingAccountSwap
+      try {
+        await rt.save()
+      } catch (error) {
+        conn.pendingCursorReset = true
+        if (hadSwapMarker) conn.pendingAccountSwap = swapMarker
+        fenceSwap(conn, `the interrupted account swap's completion could not be saved: ${String(error?.message ?? error).slice(0, 160)}`)
+        return false
+      }
+      fencedSwaps.delete(conn.id)
+      swapErrorReported.delete(conn.id)
+      return true
+    }
+    if (conn.pendingAccountSwap !== undefined) {
+      // The credential window is the one interruption nothing can resolve
+      // safely: rolling forward would poll the old account's cursor with new
+      // credentials and ack the new account's backlog into the void, rolling
+      // back is impossible because the old secret values were never captured.
+      fenceSwap(conn, 'an interrupted account swap left the credentials in an unverifiable state; re-enter the credentials in Settings → IM')
+      return false
+    }
+    if (fencedSwaps.has(conn.id)) return false
+    return true
+  }
 
   const start = async (conn) => {
     if (removingConnections.has(conn.id) || swappingConnections.has(conn.id)) return
+    if (!await recoverInterruptedSwap(conn)) return
     const adapter = adapters[conn.platform]
     if (adapter === undefined || runners.has(conn.id)) return
     const platform = imPlatform(conn.platform)
@@ -3086,6 +3195,58 @@ export function install(rt) {
             }
             conn.secrets = { ...previousSecrets }
           }
+          // The swap is a two-phase commit across three stores that can each
+          // fail independently: the credential store, the connection record
+          // (`rt.save`) and the runtime cursor file. A single all-or-nothing
+          // mutation cannot exist across them, so the commit protocol persists
+          // its INTENT first and lets the runner-start gate close every
+          // interruption window instead of trusting the happy path:
+          //
+          //   1. `pendingAccountSwap` lands durably BEFORE the first mutation.
+          //      A crash anywhere before the account commit is then provable
+          //      after a restart — polling in that window would mix accounts.
+          //   2. The new credentials are written. A failure still leaves zero
+          //      mutation: nothing else exists yet and the intent marker goes
+          //      back out.
+          //   3. The new account, its epoch, the cleared dedupe evidence and
+          //      the `pendingCursorReset` marker commit in ONE durable save.
+          //      A failure here rolls memory, credentials and the marker back
+          //      to the exact pre-swap state: disk never carried any of it
+          //      because the save itself is the only commit point.
+          //   4. Only then does the cursor reset touch the runtime file, and
+          //      the markers drop once it is durable.
+          //
+          // Whatever survives a crash, `recoverInterruptedSwap` in start()
+          // never lets a runner poll one account's cursor with another
+          // account's credentials.
+          const connSnapshot = JSON.parse(JSON.stringify(conn))
+          const restoreConnection = () => {
+            for (const key of Object.keys(conn)) delete conn[key]
+            Object.assign(conn, JSON.parse(JSON.stringify(connSnapshot)))
+          }
+          const clearSwapIntent = async () => {
+            delete conn.pendingAccountSwap
+            await rt.save().catch((error) => {
+              rt.warn('ds-bot: im connection %s could not drop the interrupted-swap marker after rollback: %s', conn.id, error)
+            })
+          }
+          // Phase 1 — the intent marker. If even this cannot persist, nothing
+          // has mutated yet and the swap is simply rejected.
+          conn.pendingAccountSwap = {
+            account: account?.id !== undefined ? String(account.id) : null,
+            accountEpoch: (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1,
+            at: Date.now(),
+          }
+          try {
+            await rt.save()
+          } catch (error) {
+            delete conn.pendingAccountSwap
+            throw error
+          }
+          // Phase 2 — the new credentials, with the old values captured for
+          // the rollback BEFORE the first write. A failure anywhere in here
+          // still leaves zero committed mutation: the intent marker and the
+          // in-memory secret names go back out.
           try {
             for (const field of platform.fields) {
               if (!field.secret || fields[field.key] === undefined) continue
@@ -3096,43 +3257,25 @@ export function install(rt) {
           } catch (error) {
             conn.secrets = { ...previousSecrets }
             await rollbackSecrets()
+            await clearSwapIntent()
             throw error
           }
-          try {
-            // The cursor reset is one ATOMIC write: it is queued strictly
-            // behind every runtime write already in flight (so no earlier
-            // write's completion can land after it), it serializes the cursor
-            // keys out of the snapshot WITHOUT touching the in-memory copy
-            // (so no queued write — including one that starts after it — can
-            // ever observe and persist a half-reset state), and the in-memory
-            // copy only catches up once the reset is durable. A failure here
-            // therefore leaves disk AND memory exactly as the old account
-            // left them — zero partial mutation anywhere.
-            const held = await runtimeOf(conn.id)
-            for (;;) {
-              const pending = held.write
-              if (pending === undefined) break
-              await pending.catch(() => {})
-              if (held.write === pending) break
-            }
-            await queueRuntimeWrite(conn.id, held, { force: true, clearRuntimeKeys: true })
-            delete held.data.runtime.offset
-            delete held.data.runtime.cursor
-          } catch (error) {
-            // The reset never landed: the disk still carries the old account's
-            // cursor and the in-memory copy was never touched. Only the
-            // freshly stored credentials have to go back.
-            await rollbackSecrets()
-            throw error
-          }
-          // The credentials are stored, the reset is durable and the old runner
-          // is dead: only now may the connection turn into the new account. The
-          // account epoch counts the swaps so dedupe compatibility with
+          // Phase 3 — the one durable point of the swap. Everything the new
+          // account owns is staged into memory first, then committed by the
+          // single `rt.save()` alongside `pendingCursorReset`, the marker that
+          // tells every later start the old account's cursor still has to go.
+          // The old cursor FILE itself is untouched so far, which is exactly
+          // what makes a failure here fully reversible: nothing committed
+          // ever reached the disk, so restoring memory and rolling the
+          // credentials back returns memory AND disk to the pre-swap state.
+          //
+          // The account epoch counts the swaps so dedupe compatibility with
           // pre-upgrade unqualified keys (epoch 0) ends the moment an account
           // is actually replaced. Everything below is synchronous — no failure
           // can interleave between these fields any longer.
           conn.accountEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
           conn.account = account
+          conn.pendingCursorReset = true
           for (const field of platform.fields) {
             if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
           }
@@ -3145,9 +3288,49 @@ export function install(rt) {
           for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
           for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
           conn.seenInbound = []
-          // Binding and enabled mutations apply only now — after the durable
-          // point of the swap — so a reset failure above left them untouched.
+          // Binding and enabled mutations join the same commit: they are part
+          // of what the update asked for, so they either land with the swap
+          // or not at all.
           applyStagedMutations()
+          try {
+            await rt.save()
+          } catch (error) {
+            // The commit never landed: the disk still carries the pre-swap
+            // connection and the old account's cursor file was never touched.
+            // Restoring the connection snapshot, rolling the freshly stored
+            // credentials back and dropping the intent marker returns memory
+            // AND disk to the exact pre-swap state — zero partial mutation.
+            restoreConnection()
+            await rollbackSecrets()
+            await clearSwapIntent()
+            throw error
+          }
+          // Phase 4 — the reset itself. The connection is already committed,
+          // so a failure here can no longer roll the swap back: the dedupe
+          // evidence of the old account is durably gone. Instead the state is
+          // consistent-but-incomplete — credentials, account and markers all
+          // agree, only the old cursor still sits in the runtime file — and
+          // the persisted `pendingCursorReset` keeps every runner parked until
+          // the reset lands, here or in the recovery gate after a restart.
+          try {
+            await clearSwapCursor(conn.id)
+          } catch (error) {
+            rt.warn('ds-bot: im connection %s is committed to its new account but the cursor reset failed (%s); polling stays parked until it lands', conn.id, error)
+            throw error
+          }
+          // The reset is durable: the markers have done their job. They leave
+          // memory and disk together — a save failure restores them so memory
+          // never claims a completion the disk cannot prove.
+          const intentMarker = conn.pendingAccountSwap
+          delete conn.pendingCursorReset
+          delete conn.pendingAccountSwap
+          try {
+            await rt.save()
+          } catch (error) {
+            conn.pendingCursorReset = true
+            if (intentMarker !== undefined) conn.pendingAccountSwap = intentMarker
+            throw error
+          }
         } finally {
           swappingConnections.delete(conn.id)
         }
@@ -3161,6 +3344,12 @@ export function install(rt) {
     }
     applyStagedMutations()
     await rt.save()
+    // A completed update — swap or not — rewrote or re-verified the
+    // credentials coherently, so it lifts an interrupted-swap fence: the
+    // recovery gate can evaluate the connection purely from its persisted
+    // markers again.
+    fencedSwaps.delete(conn.id)
+    swapErrorReported.delete(conn.id)
     if (runners.has(conn.id)) await stop(conn.id)
     await sync()
     return viewOf(conn)
@@ -3323,14 +3512,16 @@ export function install(rt) {
           ...(Array.isArray(chat.pastTargets) ? chat.pastTargets : []),
         ].filter(ref => typeof ref === 'string' && ref !== '')
         if (removedRefs.length > 0) {
-          // Entries carry the chat kind: a group callback must never scan the
-          // default-Bot history a removed DIRECT chat leaves behind (exactly
-          // the unrelated-archive poison the direct-chat fallback is already
-          // barred from for groups), so each scan only reads same-kind refs.
+          // Entries carry the chat key AND the chat kind: a receipt scan for
+          // one chat may only ever read removal records of THAT chat. A
+          // kind-only scope would drag the removal-time targets of every
+          // other removed same-kind chat into a healthy chat's scan — and one
+          // corrupt archive among them would throw into (and brick) a chat
+          // that never had anything to do with it.
           const removed = Array.isArray(conn.removedChatTargets) ? conn.removedChatTargets : (conn.removedChatTargets = [])
           for (const ref of removedRefs) {
-            const entry = { ref, kind: chat.kind }
-            const at = removed.findIndex(item => item?.ref === ref && item?.kind === chat.kind)
+            const entry = { chatKey, kind: chat.kind, target: ref }
+            const at = removed.findIndex(item => item?.chatKey === chatKey && item?.target === ref && item?.kind === chat.kind)
             if (at !== -1) removed.splice(at, 1)
             removed.push(entry)
           }

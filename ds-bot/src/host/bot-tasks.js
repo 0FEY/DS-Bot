@@ -129,6 +129,32 @@ export function install(rt) {
     noteLogicalAdmittedRpc(sessionId, rpcId, opts)
   }
 
+  // The cache records where admission evidence was last seen; it can never be
+  // proof by itself for anything short of an append-only user/message. Inbox
+  // evidence is volatile: a pending entry can be claimed and cancelled before
+  // its user/message write, or discarded outright, and nothing in the cache
+  // observes that loss. Only re-derived evidence may keep reporting those ids
+  // as admitted — the cache entry is dropped so the next scan re-derives from
+  // the live session or the on-disk archive instead of repeating a phantom.
+  const dropAdmittedRpc = (sessionId, rpcId) => {
+    if (rpcId === undefined) return
+    if (sessionId !== undefined) {
+      const set = admittedRpcIds.get(sessionId)
+      if (set !== undefined) {
+        set.delete(rpcId)
+        if (set.size === 0) admittedRpcIds.delete(sessionId)
+      }
+    }
+    for (const [ownerKey, logical] of admittedLogicalRpcIds) {
+      if (!logical.has(rpcId)) continue
+      const hit = logical.get(rpcId)
+      if (sessionId !== undefined && hit?.sessionId !== undefined && hit.sessionId !== sessionId) continue
+      if (hit?.userMessage === true) continue
+      logical.delete(rpcId)
+      if (logical.size === 0) admittedLogicalRpcIds.delete(ownerKey)
+    }
+  }
+
   const noteSendPrompted = (sessionId, rpcId) => {
     if (sessionId === undefined || rpcId === undefined) return
     noteLogicalAdmittedRpc(sessionId, rpcId)
@@ -262,9 +288,12 @@ export function install(rt) {
   }
 
   const isAdmittedOn = (agent, rpcId) => {
+    // No cached admission state may answer for a live agent: the live inbox
+    // and the session's event tail re-derive the exact truth on every scan,
+    // while a cache entry cannot observe the claim-cancel or discard that
+    // invalidated the evidence it was made from.
     if (rpcId === undefined || agent === undefined) return false
-    const sid = agent.id ?? agent.session?.id
-    return admittedRpcIds.get(sid)?.has(rpcId) === true || hasSessionAdmission(agent, rpcId)
+    return hasSessionAdmission(agent, rpcId)
   }
 
   const isClaimedInTurn = (agent, id) => {
@@ -272,6 +301,32 @@ export function install(rt) {
     const claimed = new Set()
     const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), claimed)
     return claimed.has(id) && !admitted.has(id)
+  }
+
+  // Re-derives whether one id is admitted evidence on a LIVE session right
+  // now: pending in either inbox list, written as a user/message, or claimed
+  // by the in-flight turn. Returns undefined when nothing live can answer —
+  // the session is gone from memory and only a cold-archive read could tell.
+  const liveAdmissionEvidence = (sid, requestId) => {
+    if (typeof sid !== 'string' || sid === '' || requestId === undefined) return undefined
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    if (agent !== undefined) {
+      for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
+        if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) return true
+      }
+      const claimed = new Set()
+      const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), claimed)
+      // A claim is evidence only while its turn is actually consuming: a turn
+      // that died mid-claim — crash or cancel before the user/message write —
+      // leaves the claimed marker on the event tail forever, and trusting it
+      // would re-create exactly the phantom this re-derivation exists to kill.
+      return admitted.has(requestId) || (agent.status === 'running' && claimed.has(requestId))
+    }
+    const session = ctx.sessions?.get?.(sid)
+    if (session !== undefined) {
+      return collectAdmittedIdsFromEvents(session.snapshotEvents?.()).has(requestId)
+    }
+    return undefined
   }
 
   const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest, timeoutMs = 5000) => {
@@ -391,6 +446,21 @@ export function install(rt) {
     const ownerKey = ownerKeyOf(owner)
     const hitResult = (hit, key) => {
       const sid = hit.durableSessionId ?? hit.sessionId ?? findLiveAdmittedSession(requestId, key)
+      // Only an append-only user/message receipt is permanent admission
+      // evidence. Every other cached hit descends from volatile inbox state —
+      // the message can be claimed and cancelled before its user/message
+      // write, or discarded outright, long after the cache entry was made —
+      // so the hit is re-verified against the live session's event tail
+      // before it may report anything. A hit that can no longer be verified
+      // is dropped from the cache and the scan falls through to re-deriving
+      // the admission honestly instead of repeating a phantom forever.
+      if (hit.userMessage !== true) {
+        const verified = liveAdmissionEvidence(sid, requestId)
+        if (verified !== true) {
+          dropAdmittedRpc(sid, requestId)
+          return undefined
+        }
+      }
       // A cached inbox-only durability proof is only valid while its owning part
       // has not been superseded by a part switch; once retired, force re-confirmation
       // on the replacement part instead of returning a stale `durable: true`.
@@ -405,13 +475,19 @@ export function install(rt) {
     }
     if (ownerKey !== undefined) {
       const hit = admittedLogicalRpcIds.get(ownerKey)?.get(requestId)
-      if (hit !== undefined) return hitResult(hit, ownerKey)
+      if (hit !== undefined) {
+        const result = hitResult(hit, ownerKey)
+        if (result !== undefined) return result
+      }
     }
     const isImRequest = typeof requestId === 'string' && requestId.startsWith('im:')
     if (isImRequest && !targetOnly) {
       for (const map of admittedLogicalRpcIds.values()) {
         const hit = map.get(requestId)
-        if (hit !== undefined) return hitResult(hit, undefined)
+        if (hit !== undefined) {
+          const result = hitResult(hit, undefined)
+          if (result !== undefined) return result
+        }
       }
     }
     if (Array.isArray(refs) && refs.length > 0) {
@@ -419,7 +495,10 @@ export function install(rt) {
         const extraKey = ownerKeyOf(logicalOwnerOf(extraRef))
         if (extraKey === undefined) continue
         const hit = admittedLogicalRpcIds.get(extraKey)?.get(requestId)
-        if (hit !== undefined) return hitResult(hit, extraKey)
+        if (hit !== undefined) {
+          const result = hitResult(hit, extraKey)
+          if (result !== undefined) return result
+        }
       }
     }
 
@@ -485,8 +564,17 @@ export function install(rt) {
     const coldCandidates = []
     for (const [sid, meta] of candidates) {
       if (admittedRpcIds.get(sid)?.has(requestId)) {
-        noteLogicalAdmittedRpc(sid, requestId)
-        return { admitted: true, sessionId: sid, durable: false }
+        // The session-level cache says the evidence was seen here — but for a
+        // live session that same evidence re-derives cheaply and exactly,
+        // while the cache entry itself cannot tell a still-pending message
+        // from one claimed and cancelled (or discarded) since. Only a
+        // re-verified hit may shortcut the scan; anything else falls through
+        // to the live derivation below, which is the same evidence without
+        // the stale positive.
+        if (liveAdmissionEvidence(sid, requestId) === true) {
+          noteLogicalAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
       }
       const agent = agents?.get?.(sid)
       if (agent !== undefined) {
@@ -675,6 +763,31 @@ export function install(rt) {
   })
 
   ctx.on?.('agent/inbox/discarded', ({ agent, message } = {}) => {
+    // A discarded inbox entry was cancelled before it ever became a turn:
+    // every cached admission hint built on its presence — from the live
+    // `agent/inbox/inserted` note to an inbox-only durability proof — is void
+    // unless the message did reach the transcript as its user/message. The
+    // cache only ever drops VOLATILE entries; an append-only user/message
+    // receipt stays valid evidence forever, and entries whose live events
+    // already hold that receipt are left in place. Messages removed merely
+    // to be moved (wake reordering, part-switch handoff) are excluded: they
+    // are re-inserted atomically inside the move, so nothing was lost.
+    const discardSid = agent?.id ?? agent?.session?.id
+    if (message?.id !== undefined && !rt.isMovingInboxMessage?.(message.id)) {
+      const ids = [message.id, message.source?.rpcId].filter(id => id !== undefined)
+      const events = agent?.session?.snapshotEvents?.()
+      const hasUserMessageReceipt = id => Array.isArray(events) && events.some(
+        ev => ev?.type === 'user/message' && (
+          ev.data?.id === id
+          || ev.data?.message?.id === id
+          || ev.data?.source?.rpcId === id
+        ),
+      )
+      for (const id of ids) {
+        if (hasUserMessageReceipt(id)) continue
+        dropAdmittedRpc(discardSid, id)
+      }
+    }
     const src = message?.source
     if (src?.kind === SOURCE_KIND && src.role === 'post') {
       rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)

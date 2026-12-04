@@ -81,10 +81,20 @@ async function fakeTelegram() {
           result = updates.filter(u => typeof u?.update_id === 'number' && u.update_id >= offset)
         }
       } else if (method === 'getFile') {
-        result = { file_id: params.file_id, file_path: `photos/${params.file_id}` }
+        const fileOverride = out.replies.getFile
+        result = fileOverride !== undefined
+          ? (typeof fileOverride === 'function' ? fileOverride(params) : fileOverride)
+          : { file_id: params.file_id, file_path: `photos/${params.file_id}` }
       }
       const answer = () => {
         res.writeHead(200, { 'content-type': 'application/json' })
+        // A getFile override may answer with the Telegram error shape
+        // (`{ ok: false, error_code, description }`) to drive the adapter's
+        // retry and degradation paths deterministically.
+        if (method === 'getFile' && result !== null && typeof result === 'object' && result.ok === false) {
+          res.end(JSON.stringify(result))
+          return
+        }
         res.end(JSON.stringify({ ok: true, result }))
       }
       // An idle long poll does not answer at once, or the test would spin.
@@ -1808,13 +1818,19 @@ test('host R3 P1-2: im-update stops the old runner before mutating secrets, so n
   assert.equal(one.accountEpoch, 1, 'the account epoch counts the swap')
 })
 
-// R3 P1-2b: a cursor-reset persistence failure fails the update loudly instead
-// of starting the new account on top of the old account's offset.
-test('host R3 P1-2: a failed cursor reset persistence rejects im-update before the new account starts', async (t) => {
+// R3 P1-2b: a cursor-reset persistence failure can no longer roll the swap
+// back — the account commit is the durable point before the reset — so the
+// connection ends consistent-but-incomplete: the new account, its epoch and
+// the `pendingCursorReset` marker are committed together, no runner may poll
+// while the old cursor still sits in the runtime file, and the recovery gate
+// finishes the reset once persistence works again.
+test('host R3 P1-2: a failed cursor reset parks the committed swap until the recovery gate finishes it', async (t) => {
   const s = await start()
   t.after(s.stop)
   const conn = await add(s)
   await until(() => s.fake.connects >= 1)
+  s.rt.state.im.connections[conn.id].paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
   s.fake.env.runtime.set({ offset: 88 })
   const file = join(s.home, 'im', `${conn.id}.json`)
   const landed = await until(() => {
@@ -1823,7 +1839,6 @@ test('host R3 P1-2: a failed cursor reset persistence rejects im-update before t
     } catch { return false }
   })
   assert.ok(landed, 'the old offset is durably on disk before the swap')
-  const connectsBefore = s.fake.connects
   const realCheck = s.fake.check
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
@@ -1833,17 +1848,38 @@ test('host R3 P1-2: a failed cursor reset persistence rejects im-update before t
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
     undefined,
-    'the update fails loudly when the cursor reset cannot be persisted',
+    'the update reports the failure loudly — the swap could not be completed',
   )
   chmodSync(imDir, 0o755)
   s.fake.check = realCheck
   const one = s.rt.state.im.connections[conn.id]
   await delay(150)
-  assert.equal(s.fake.connects, connectsBefore, 'no new runner started on top of the stale disk cursor')
-  assert.equal(one.account?.id, 'bot1', 'the connection was never mutated into the new account')
-  assert.equal(one.accountEpoch ?? 0, 0, 'the account epoch did not advance')
+  assert.equal(one.account?.id, 'bot2', 'the account commit is the durable point — it does not roll back')
+  assert.equal(one.accountEpoch, 1, 'the epoch advanced exactly once')
+  assert.equal(one.pendingCursorReset, true, 'the reset marker survives in memory')
+  const savedConn = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.equal(savedConn.account?.id, 'bot2', 'the committed account is durable')
+  assert.equal(savedConn.pendingCursorReset, true, 'the reset marker is durable — a restart would recover the same way')
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 88,
-    'the old offset is still on disk — nothing pretended the reset happened')
+    'the old cursor is still on disk — nothing pretended the reset happened')
+  assert.equal(s.fake.connects, 1, 'no runner may poll while the reset is outstanding')
+  // The recovery gate finishes the reset: the next start attempt persists
+  // the clear, drops the marker and only THEN boots the new account's runner.
+  await s.rt.imEndpoint('im-retry', { id: conn.id })
+  const cleared = await until(() => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')).runtime?.offset === undefined
+    } catch { return false }
+  })
+  assert.ok(cleared, 'the recovery gate persisted the cursor reset')
+  await until(() => s.fake.connects >= 2)
+  assert.equal(s.fake.connects, 2, 'the runner starts only after the reset is durable')
+  assert.equal(one.pendingCursorReset, undefined, 'the marker is gone once the swap is complete')
+  assert.equal(s.fake.env.runtime.get().offset, undefined, 'the in-memory cursor is reset with the file')
+  // The new account polls fresh and its first messages land.
+  await dm(s, 'u1', 'after recovery', { messageId: 'm-rec' })
+  await until(() => s.prompts.length >= 1)
+  assert.equal(s.prompts[0].content[0].text, 'after recovery')
 })
 
 // R3 P1-3: epoch-0 connections still match pre-upgrade unqualified dedupe keys,
@@ -2167,9 +2203,11 @@ test('host R4 P1-3: overlapping im-update account swaps serialize per connection
   assert.equal(one.account?.id, 'bot3', 'the second swap is the surviving account')
 })
 
-// R4 P1-3b: a failed cursor reset leaves the binding, the enabled flag and
-// the in-memory runtime cursor exactly as they were — zero partial mutation.
-test('host R4 P1-3: a failed cursor reset leaves binding, enabled and in-memory cursor untouched', async (t) => {
+// R4 P1-3b: a failed cursor reset can no longer undo the commit — binding,
+// enabled, account and epoch are part of the durable commit point — but the
+// in-memory runtime cursor must stay exactly as it was until the reset
+// genuinely lands, and the persisted marker parks every runner in between.
+test('host R4 P1-3: a failed cursor reset keeps the in-memory cursor while the committed swap waits for recovery', async (t) => {
   const s = await start()
   t.after(s.stop)
   const conn = await add(s)
@@ -2191,16 +2229,24 @@ test('host R4 P1-3: a failed cursor reset leaves binding, enabled and in-memory 
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, enabled: false, botId: 'a', fields: { token: 'tok-other' } }),
     undefined,
-    'the update fails loudly when the cursor reset cannot be persisted',
+    'the update reports the incomplete swap loudly',
   )
   chmodSync(imDir, 0o755)
   s.fake.check = realCheck
-  assert.equal(one.enabled !== false, true, 'the enabled mutation never applied')
-  assert.equal(one.botId, 'a', 'the binding never mutated (it was already a — no pastBotIds churn either)')
-  assert.deepEqual(one.pastBotIds ?? [], [], 'no phantom past binding was recorded')
-  assert.equal(s.fake.env.runtime.get().offset, 91, 'the in-memory cursor was restored to the pre-swap truth')
-  assert.equal(one.account?.id, 'bot1', 'the account never mutated')
-  assert.equal(one.accountEpoch ?? 0, 0, 'the epoch never advanced')
+  assert.equal(one.enabled, false, 'the enabled mutation committed with the swap')
+  assert.equal(one.account?.id, 'bot2', 'the account committed before the reset failed')
+  assert.equal(one.accountEpoch, 1, 'the epoch advanced exactly once')
+  assert.equal(one.pendingCursorReset, true, 'the outstanding reset is marked')
+  assert.equal(s.fake.env.runtime.get().offset, 91, 'the in-memory cursor was never cleared — the reset is all-or-nothing')
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 91, 'the disk cursor is untouched')
+  assert.equal(s.fake.connects, 1, 'no runner may start while the reset is outstanding')
+  // Recovery: re-enabling the connection lets the next start attempt
+  // complete the reset, drop the marker and boot the runner — never before.
+  await s.rt.imEndpoint('im-update', { id: conn.id, enabled: true })
+  await s.rt.imEndpoint('im-retry', { id: conn.id })
+  await until(() => s.fake.connects >= 2)
+  assert.equal(s.fake.env.runtime.get().offset, undefined, 'recovery cleared the in-memory cursor together with the durable reset')
+  assert.equal(one.pendingCursorReset, undefined, 'the marker dropped once the reset landed')
 })
 
 // R4 P1-4: on an epoch-0 connection, an ordinary message redelivered after a
@@ -2484,9 +2530,10 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
       await releaseFirst.promise
       return
     }
-    if (snapshot.runtime?.offset === undefined) {
+    if (snapshot.runtime?.offset === undefined && resetWriteEntered === 0) {
       // The swap's reset write is mid-flight — temp written, rename pending.
-      // This is exactly where its failure must leave zero mutation behind.
+      // This is exactly where its failure must leave the pre-reset cursor
+      // state behind on disk AND in memory.
       resetWriteEntered += 1
       dirGuard.armed = true
       chmodSync(imDir, 0o555)
@@ -2508,21 +2555,32 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
   const secretName = `IM_TELEGRAM_${conn.id.slice(3, 9).toUpperCase()}_TOKEN`
-  const secretBefore = s.rt.secretValue(secretName)
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
     undefined,
-    'the swap fails loudly when the atomic reset cannot land',
+    'the swap reports the incomplete reset loudly',
   )
   assert.ok(resetWriteEntered >= 1, 'the reset write genuinely reached the disk barrier')
   chmodSync(imDir, 0o755)
   s.fake.check = realCheck
   assert.equal(s.fake.env.runtime.get().offset, 94, 'the in-memory cursor was never cleared — the reset is all-or-nothing')
   assert.equal(readDisk()?.runtime?.offset, 94, 'the disk still carries the old account\'s cursor — no half-cleared write landed')
-  assert.equal(one.account?.id, 'bot1', 'the account never mutated')
-  assert.equal(one.accountEpoch ?? 0, 0, 'the epoch never advanced')
-  assert.equal(s.rt.secretValue(secretName), secretBefore,
-    'the overwritten credentials were rolled back to the old account\'s token')
+  // The commit point moved BEFORE the reset: account, epoch and credentials
+  // are durably committed; only the reset is outstanding, marked so no runner
+  // may poll until it lands.
+  assert.equal(one.account?.id, 'bot2', 'the account commit does not roll back')
+  assert.equal(one.accountEpoch, 1, 'the epoch advanced exactly once')
+  assert.equal(one.pendingCursorReset, true, 'the outstanding reset is marked')
+  assert.equal(s.rt.secretValue(secretName), 'tok-other',
+    'the committed credentials stay — they belong to the committed account')
+  assert.equal(s.fake.connects, 1, 'no runner polls while the reset is outstanding')
+  // Recovery finishes the reset and only then boots the runner.
+  await s.rt.imEndpoint('im-retry', { id: conn.id })
+  const cleared = await until(() => readDisk()?.runtime?.offset === undefined)
+  assert.ok(cleared, 'the recovery gate persisted the cursor reset')
+  await until(() => s.fake.connects >= 2)
+  assert.equal(one.pendingCursorReset, undefined, 'the marker dropped once the reset landed')
+  assert.equal(s.fake.env.runtime.get().offset, undefined, 'the in-memory cursor reset together with the file')
 })
 
 // R5 P1-2b: credentials are stored before any state mutation — a secret-set
@@ -2593,8 +2651,8 @@ test('host R5 P1-3: a group chat removal never strands the receipt scan of a red
   })
   await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'grp-r5', remove: true })
   assert.equal(one.chats['grp-r5'], undefined, 'the chat record is gone')
-  assert.ok((one.removedChatTargets ?? []).some(item => item.ref === 'a' && item.kind === 'group'),
-    'the removal recorded the group target for later receipt scans')
+  assert.ok((one.removedChatTargets ?? []).some(item => item.target === 'a' && item.kind === 'group' && item.chatKey === 'grp-r5'),
+    'the removal recorded the group target keyed by the chat for later receipt scans')
   const realFlush = s.ctx.sessions.flush
   let failFlush = true
   s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
@@ -2794,4 +2852,634 @@ test('weixin R5 P2-2: a no-change token merge never rewrites the runtime', async
   // Exactly ONE write: the cursor advance. The forward-filled identical token
   // merge must not add a second one on top of it.
   assert.equal(writes, 1, 'only the genuine cursor change reached the runtime — the no-op token merge wrote nothing')
+})
+
+// ---------------------------------------------------------------------------
+// R6 regressions: the six P1 findings of the sixth review round.
+
+// R6 P1-1a: the account commit is one durable save. When it fails, the swap
+// must roll EVERYTHING back — credentials, account, epoch, binding, markers —
+// in memory and on disk, because the old cursor file was never touched.
+test('host R6 P1-1: a failed swap commit rolls credentials, account and markers back completely', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  s.fake.env.runtime.set({ offset: 77 })
+  const file = join(s.home, 'im', `${conn.id}.json`)
+  await until(() => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')).runtime?.offset === 77
+    } catch { return false }
+  })
+  const realCheck = s.fake.check
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  // Fail exactly the commit save: it is the only save whose in-memory shape
+  // carries the NEW account together with the reset marker. Phase 1 (the
+  // intent marker) still saves fine, so the credentials genuinely reach the
+  // store before the commit fails — the exact R6 half-commit shape.
+  const realSave = s.rt.save
+  let failCommit = true
+  s.rt.save = async (...args) => {
+    if (failCommit && one.pendingCursorReset === true && one.account?.id === 'bot2') {
+      throw new Error('state file is read-only')
+    }
+    return realSave(...args)
+  }
+  const secretName = `IM_TELEGRAM_${conn.id.slice(3, 9).toUpperCase()}_TOKEN`
+  await assert.rejects(
+    s.rt.imEndpoint('im-update', { id: conn.id, enabled: false, fields: { token: 'tok-other' } }),
+    error => String(error?.message ?? '').includes('read-only'),
+    'the swap rejects when its commit cannot persist',
+  )
+  s.rt.save = realSave
+  failCommit = false
+  s.fake.check = realCheck
+  // Memory is exactly the pre-swap connection.
+  assert.equal(one.account?.id, 'bot1', 'the account rolled back')
+  assert.equal(one.accountEpoch ?? 0, 0, 'the epoch never advanced')
+  assert.equal(one.enabled !== false, true, 'the enabled mutation never applied')
+  assert.equal(one.pendingAccountSwap, undefined, 'the intent marker rolled back in memory')
+  assert.equal(one.pendingCursorReset, undefined, 'the reset marker never survived')
+  assert.equal(s.rt.secretValue(secretName), 'tok-1234', 'the credentials rolled back to the old token')
+  assert.equal(s.fake.env.runtime.get().offset, 77, 'the in-memory cursor is untouched')
+  // Disk agrees with memory exactly: no half-committed marker, no new account.
+  await delay(150)
+  const savedConn = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.equal(savedConn.account?.id, 'bot1', 'the durable account never mutated')
+  assert.equal(savedConn.pendingAccountSwap, undefined, 'the durable intent marker is gone')
+  assert.equal(savedConn.pendingCursorReset, undefined, 'no reset marker on disk either')
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 77, 'the old cursor is still durable')
+  // The connection is not bricked: a corrected retry completes the swap.
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  await s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  s.fake.check = realCheck
+  assert.equal(one.account?.id, 'bot2', 'the retried swap lands cleanly from the rolled-back state')
+  assert.equal(one.accountEpoch, 1, 'the epoch advances exactly once across both attempts')
+  await until(() => s.fake.connects >= 2)
+  assert.equal(s.rt.secretValue(secretName), 'tok-other', 'the retried credentials are the new token')
+})
+
+// R6 P1-1b: crash after the account commit but before the cursor clear. The
+// restart finds `pendingCursorReset` durable, must finish the reset BEFORE
+// any runner may poll, and must never poll the new account on the old cursor.
+test('host R6 P1-1: an interrupted committed swap finishes its cursor reset before the runner starts', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
+  const connId = 'im_deadbeef'
+  const secretName = `IM_TELEGRAM_${connId.slice(3, 9).toUpperCase()}_TOKEN`
+  const conn = {
+    id: connId, platform: 'telegram',
+    account: { id: 'bot2', name: '@otherbot' },
+    botId: 'a', settings: {}, secrets: { token: secretName },
+    enabled: true, paired: [{ id: 'u1', name: 'U1', at: 1 }], requests: [], chats: {},
+    accountEpoch: 1, seenInbound: [],
+    pendingAccountSwap: { account: 'bot2', accountEpoch: 1, at: 1 },
+    pendingCursorReset: true,
+    createdAt: 1,
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1, mainBotIds: ['a'],
+    bots: { a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 } },
+    rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
+    im: { connections: { [connId]: conn } },
+  }))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1,
+    secrets: [{ name: secretName, value: 'tok-other', purpose: 'Telegram IM bot', scope: [], createdAt: 1, updatedAt: 1 }],
+  }))
+  mkdirSync(join(home, 'im'), { recursive: true })
+  const file = join(home, 'im', `${connId}.json`)
+  writeFileSync(file, JSON.stringify({ runtime: { offset: 88 }, cards: {}, legacyViewCodeCutoff: 0, privacyCardsScrubbed: true }))
+  // The reset cannot persist while the runtime directory is read-only: the
+  // runner must stay parked exactly there — never polling the new account's
+  // backlog against the old account's offset.
+  chmodSync(join(home, 'im'), 0o555)
+  t.after(() => {
+    try { chmodSync(join(home, 'im'), 0o755) } catch {}
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const s = await start({ home })
+  t.after(s.close)
+  await delay(300)
+  assert.equal(s.fake.connects ?? 0, 0, 'no runner started while the reset could not be persisted')
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 88, 'the old cursor is still on disk')
+  chmodSync(join(home, 'im'), 0o755)
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  await s.rt.imEndpoint('im-retry', { id: connId })
+  const cleared = await until(() => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')).runtime?.offset === undefined
+    } catch { return false }
+  })
+  assert.ok(cleared, 'the recovery gate persisted the cursor reset')
+  await until(() => (s.fake.connects ?? 0) >= 1)
+  const live = s.rt.state.im.connections[connId]
+  assert.equal(live.pendingCursorReset, undefined, 'the marker dropped once the reset landed')
+  assert.equal(live.pendingAccountSwap, undefined, 'the intent marker dropped with it')
+  assert.equal(live.account?.id, 'bot2', 'the committed account is unchanged — the swap was already consistent')
+  // The new account polls fresh: its first delivery lands instead of being
+  // acked away by the old account's offset.
+  await dm(s, 'u1', 'after crash recovery', { messageId: 'm-crash' })
+  await until(() => s.prompts.length >= 1)
+  assert.equal(s.prompts[0].content[0].text, 'after crash recovery')
+})
+
+// R6 P1-1c: crash inside the credential window — the intent marker survived
+// but the account never committed. Nothing can prove which account the stored
+// credentials belong to, so the connection must be fenced off loudly and must
+// NEVER poll until the user re-enters the credentials.
+test('host R6 P1-1: a swap interrupted inside the credential window fences the connection until re-entry', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
+  const connId = 'im_c0ffee01'
+  const secretName = `IM_TELEGRAM_${connId.slice(3, 9).toUpperCase()}_TOKEN`
+  const conn = {
+    id: connId, platform: 'telegram',
+    account: { id: 'bot1', name: '@fakebot' },
+    botId: 'a', settings: {}, secrets: { token: secretName },
+    enabled: true, paired: [{ id: 'u1', name: 'U1', at: 1 }], requests: [], chats: {},
+    seenInbound: [],
+    pendingAccountSwap: { account: 'bot2', accountEpoch: 1, at: 1 },
+    createdAt: 1,
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1, mainBotIds: ['a'],
+    bots: { a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 } },
+    rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
+    im: { connections: { [connId]: conn } },
+  }))
+  // The credential write half-landed: the stored secret is the NEW account's
+  // token while the connection record still names the OLD account with the
+  // OLD account's cursor on disk. Polling here would ack one account's
+  // backlog against the other's state — the exact R6 leak.
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1,
+    secrets: [{ name: secretName, value: 'tok-other', purpose: 'Telegram IM bot', scope: [], createdAt: 1, updatedAt: 1 }],
+  }))
+  mkdirSync(join(home, 'im'), { recursive: true })
+  writeFileSync(join(home, 'im', `${connId}.json`), JSON.stringify({ runtime: { offset: 66 }, cards: {}, legacyViewCodeCutoff: 0, privacyCardsScrubbed: true }))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const s = await start({ home })
+  t.after(s.close)
+  await delay(300)
+  assert.equal(s.fake.connects ?? 0, 0, 'the fenced connection never starts polling')
+  // Even explicit retries and save-triggered syncs must not revive it.
+  await s.rt.imEndpoint('im-retry', { id: connId })
+  await delay(150)
+  assert.equal(s.fake.connects ?? 0, 0, 'no retry revives the fenced connection')
+  assert.equal(JSON.parse(readFileSync(join(home, 'im', `${connId}.json`), 'utf8')).runtime?.offset, 66,
+    'the old cursor is still on disk — nothing was acked away')
+  // Re-entering the credentials lifts the fence through a fresh, coherent
+  // swap: the new account commits, the reset lands and the runner starts.
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  await s.rt.imEndpoint('im-update', { id: connId, fields: { token: 'tok-other' } })
+  await until(() => (s.fake.connects ?? 0) >= 1)
+  const live = s.rt.state.im.connections[connId]
+  assert.equal(live.account?.id, 'bot2', 'the re-entered swap committed the new account')
+  assert.equal(live.pendingAccountSwap, undefined, 'the markers completed with the swap')
+  await dm(s, 'u1', 'after re-entry', { messageId: 'm-reentry' })
+  await until(() => s.prompts.length >= 1)
+  assert.equal(s.prompts[0].content[0].text, 'after re-entry')
+})
+
+// R6 P1-2: a numeric answer admitted while its group was bound, redelivered
+// after the group was removed, must interrogate the typed-action receipt
+// BEFORE the unbound early return: unflushed rejects retryably, flushed
+// confirms — never silently swallowed, never acked without proof.
+test('host R6 P1-2: an unbound redelivered numeric answer checks its receipt before the unbound notice', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  one.chats['grp-r6'] = { kind: 'group', title: 'Group', at: Date.now(), target: { botId: 'a' } }
+  await s.rt.save()
+  const groupMsg = (text, extra = {}) => s.fake.handlers.onMessage({
+    chat: { key: 'grp-r6', kind: 'group', title: 'Group' }, sender: { id: 'u1', name: 'U1' }, text, mentioned: true, ...extra,
+  })
+  await groupMsg('hi', { messageId: 'pre-r6grp' })
+  assert.equal(s.prompts.length, 1, 'the bound group message lands')
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-r6grp', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  const answerCount = () => s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes('r6num')).length
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  await assert.rejects(groupMsg('1', { messageId: 'r6num-1' }), error => error?.durable === false,
+    'the first answer rejects retryably while its flush cannot be proven')
+  assert.equal(s.rt.state.questions.a, undefined, 'the card is consumed by the first attempt')
+  assert.equal(answerCount(), 1, 'the answer was admitted exactly once')
+  // The group is removed: its record is gone and the removal-time target is
+  // the only routing evidence left.
+  await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'grp-r6', remove: true })
+  assert.equal(one.chats['grp-r6'], undefined, 'the chat record is gone')
+  // Count every receipt scan so the redelivery PROVES the scan ran before the
+  // unbound early return — the pre-fix path never interrogated the receipt.
+  const realFind = s.rt.findAdmittedForSend
+  let scans = 0
+  s.rt.findAdmittedForSend = async (...args) => {
+    scans += 1
+    return realFind(...args)
+  }
+  await assert.rejects(groupMsg('1', { messageId: 'r6num-1' }), error => error?.durable === false,
+    'the unbound redelivery still rejects retryably — the cursor must not advance past the unproven answer')
+  assert.ok(scans >= 1, 'the receipt scan genuinely ran before the unbound branch')
+  assert.ok(!s.fake.sent.some(entry => entry.text?.includes('not bound yet')),
+    'the unbound notice never preempted the retryable rejection')
+  assert.equal(answerCount(), 1, 'the unbound redelivery never re-answers')
+  // Once the flush can be proven, the redelivery confirms through the receipt
+  // — consumed quietly, still without the unbound notice or a duplicate.
+  failFlush = false
+  await groupMsg('1', { messageId: 'r6num-1' })
+  assert.equal(answerCount(), 1, 'the confirmed redelivery never re-answers the card')
+  assert.ok((one.seenInbound ?? []).some(key => key.includes('r6num-1')),
+    'seenInbound persists once the typed receipt is durable')
+  assert.equal(s.prompts.filter(prompt => prompt.content?.[0]?.text === '1').length, 0,
+    'the bare number never lands as an ordinary message at any point')
+})
+
+// R6 P1-3: a removed group's corrupt archive must never enter another group's
+// receipt scan: delivery in the healthy group lands, while the removed chat's
+// own redelivery still scans its own removal-time targets.
+test('host R6 P1-3: one removed chat’s corrupt archive never poisons another chat’s delivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  // Group A is bound to a DIFFERENT bot whose archive is corrupt; group B is
+  // healthy and bound to the main bot. Before the isolation fix, B's receipt
+  // scan inherited A's removal-time target (same kind) and the corrupt
+  // archive threw into — and bricked — B's healthy delivery.
+  s.rt.state.bots.x = { id: 'x', name: 'Other', role: 'Member', sessionId: 'x', createdAt: 1 }
+  one.chats['grp-a'] = { kind: 'group', title: 'Group A', at: Date.now(), target: { botId: 'x' } }
+  one.chats['grp-b'] = { kind: 'group', title: 'Group B', at: Date.now(), target: { botId: 'a' } }
+  await s.rt.save()
+  await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'grp-a', remove: true })
+  assert.ok((one.removedChatTargets ?? []).some(item => item.chatKey === 'grp-a' && item.target === 'x'),
+    'the removal records group A’s target keyed by its own chat')
+  const scanned = []
+  s.rt.readSessionEvidence = async (sid) => {
+    scanned.push(sid)
+    if (sid === 'x' || sid.startsWith('x-')) {
+      return { status: 'error', error: Object.assign(new Error('the session log is corrupt'), { name: 'SessionPersistenceCorruptionError' }) }
+    }
+    return { status: 'ok', events: [], persisted: true }
+  }
+  const groupMsg = (chatKey, text, extra = {}) => s.fake.handlers.onMessage({
+    chat: { key: chatKey, kind: 'group', title: chatKey }, sender: { id: 'u1', name: 'U1' }, text, mentioned: true, ...extra,
+  })
+  await groupMsg('grp-b', 'healthy delivery', { messageId: 'r6grp-b1' })
+  assert.equal(s.prompts.length, 1, 'the healthy group delivers — the corrupt archive of the removed chat never throws into its scan')
+  assert.equal(s.prompts[0].content[0].text, 'healthy delivery')
+  assert.equal(s.prompts[0].sessionId, 'a', 'the message reached the healthy group’s own bot')
+  // The delivery itself is the proof: before the isolation, group B's scoped
+  // receipt scan (targetOnly) inherited the removed chat's target and the
+  // corrupt archive threw into it, permanently bricking every message. The
+  // team-wide unscoped sweep may still walk x's archive — out-of-scope read
+  // failures are skipped there by design — but it can never poison the chat.
+  // Group A's own redelivery still scans A's own removal-time targets: the
+  // isolation is per chat, never a loss of the post-removal receipt check.
+  scanned.length = 0
+  await assert.rejects(groupMsg('grp-a', '1', { messageId: 'r6grp-a1' }), undefined,
+    'group A’s own redelivery still scans its own removal-time targets — and their corruption surfaces there')
+  assert.ok(scanned.includes('x') || scanned.some(sid => sid.startsWith('x-')),
+    'the scan for group A’s redelivery reaches group A’s own archived target')
+})
+
+// R6 P1-4: the `agent/inbox/inserted` note is volatile evidence, not a
+// permanent admission. Replaying the real event lifecycle — inserted, then
+// claimed, then lost without a user/message — must leave the rescan honestly
+// absent, for both the cancel shape (nothing further is recorded) and the
+// discard shape (the entry is thrown away from the pending inbox).
+test('host R6 P1-4: an inserted-then-claimed-then-cancelled inbox message is not cached as admitted', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  const requestId = 'im:telegram:imdeadbeef:action:bot1:cq-r6cancel'
+  const agent = s.agentOf('a')
+  // inserted → the live note caches the rpcId exactly like the real handoff.
+  s.ctx.emit('agent/inbox/inserted', { agent, message: { id: requestId, source: { rpcId: requestId } } })
+  agent.status = 'running'
+  agent.session.promptEvents.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: requestId, source: { rpcId: requestId } }] } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+  )
+  s.ctx.emit('agent/inbox/claimed', { agent, message: { id: requestId, source: { rpcId: requestId } } })
+  const scan = () => s.rt.findAdmittedForSend({ ref: 'a', refs: ['a'], requestId, callerSupplied: true, targetOnly: true })
+  const first = await scan()
+  assert.equal(first.admitted, true, 'the claimed mid-turn answer reads as admitted while the claim is live')
+  assert.equal(first.durable, false, 'the claim itself is never durable')
+  // canceled: the turn dies before the user/message write and nothing reinserts
+  // the message — no discard event, no further splice; the evidence is simply gone.
+  agent.session.promptEvents.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [], outcome: 'canceled' } },
+    { type: 'turn/end', data: {} },
+  )
+  agent.status = 'idle'
+  const second = await scan()
+  assert.equal(second.admitted, false,
+    'the cancel invalidates the cached admission — the rescan reports it honestly as absent')
+})
+
+test('host R6 P1-4: an inserted-then-discarded inbox message is not cached as admitted', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  const requestId = 'im:telegram:imdeadbeef:action:bot1:cq-r6discard'
+  const agent = s.agentOf('a')
+  s.ctx.emit('agent/inbox/inserted', { agent, message: { id: requestId, source: { rpcId: requestId } } })
+  agent.session.promptEvents.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: requestId, source: { rpcId: requestId } }] } },
+  )
+  const scan = () => s.rt.findAdmittedForSend({ ref: 'a', refs: ['a'], requestId, callerSupplied: true, targetOnly: true })
+  const first = await scan()
+  assert.equal(first.admitted, true, 'the pending inbox entry reads as admitted while it is pending')
+  // discarded: the entry is thrown away before ever being claimed — the real
+  // splice carries the canceled outcome and the host-level discard fires.
+  agent.session.promptEvents.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } },
+  )
+  s.ctx.emit('agent/inbox/discarded', { agent, message: { id: requestId, source: { rpcId: requestId } } })
+  const second = await scan()
+  assert.equal(second.admitted, false,
+    'the discard invalidates the cached admission — the rescan reports it honestly as absent')
+})
+
+test('host R6 P1-4: a discard after the user/message receipt never invalidates permanent evidence', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  const requestId = 'im:telegram:imdeadbeef:action:bot1:cq-r6keep'
+  const agent = s.agentOf('a')
+  // The full happy path: inserted, claimed, and durably committed as the
+  // turn's user/message. The append-only receipt is permanent admission
+  // evidence — no later inbox bookkeeping may invalidate it.
+  s.ctx.emit('agent/inbox/inserted', { agent, message: { id: requestId, source: { rpcId: requestId } } })
+  agent.session.promptEvents.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: requestId, source: { rpcId: requestId } }] } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: 'the answer' }], source: { kind: 'user', rpcId: requestId } } },
+    { type: 'turn/end', data: {} },
+  )
+  s.ctx.emit('agent/inbox/discarded', { agent, message: { id: requestId, source: { rpcId: requestId } } })
+  const scan = () => s.rt.findAdmittedForSend({ ref: 'a', refs: ['a'], requestId, callerSupplied: true, targetOnly: true })
+  const result = await scan()
+  assert.equal(result.admitted, true, 'the user/message receipt survives any inbox bookkeeping')
+})
+
+// R6 P1-5a: retry-shaped token loss. The timed first message of the batch
+// lands, the untimed second one fails; on the retried batch the untimed token
+// must persist at the confirmed waterline the first message earned — never
+// fall back to the older time the file still carries — so a post-restart
+// redelivery in between can never overwrite it.
+test('weixin R6 P1-5: a retried batch keeps the untimed token at the delivered waterline', async (t) => {
+  const fake = await fakeIlink()
+  // Restarted runtime: the persisted newest token is ct-old at time 100.
+  const runtime = { contextTokens: { u1: 'ct-old' }, contextTokenTimes: { u1: 100 } }
+  const batch = {
+    msgs: [
+      wxText('r6-timed', 'timed first', { context_token: 'ct-timed', create_time: 200 }),
+      wxText('r6-untimed', 'untimed second', { context_token: 'ct-untimed' }),
+    ],
+    get_updates_buf: 'r6-c1',
+  }
+  // After the restart the server resends a message stamped between the old
+  // persisted time and the waterline — the exact overwrite the pre-fix shape
+  // allowed because the untimed token had been persisted at 100.
+  const redelivery = {
+    msgs: [wxText('r6-stale', 'in-between redelivery', { context_token: 'ct-stale', create_time: 150 })],
+    get_updates_buf: 'r6-c2',
+  }
+  fake.script = params => {
+    if (params.get_updates_buf === '') return batch
+    if (params.get_updates_buf === 'r6-c1') return redelivery
+    return { msgs: [], get_updates_buf: params.get_updates_buf }
+  }
+  let failUntimed = true
+  const delivered = []
+  const handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'r6-untimed' && failUntimed) throw new Error('host busy')
+      delivered.push(msg.messageId)
+    },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  // The first batch never confirms: the untimed message fails, the cursor
+  // holds. Let the retried batch succeed now.
+  await until(() => delivered.includes('r6-timed'))
+  await delay(120)
+  assert.equal(runtime.cursor ?? '', '', 'the cursor holds while the batch is incomplete')
+  failUntimed = false
+  const confirmed = await until(() => runtime.cursor === 'r6-c2')
+  assert.ok(confirmed, 'the retried batch and the redelivery confirm')
+  assert.equal(runtime.contextTokens?.u1, 'ct-untimed', 'the untimed token was never overwritten by the in-between redelivery')
+  assert.equal(runtime.contextTokenTimes?.u1, 200,
+    'the untimed token persisted at the delivered waterline 200 — never falling back to the file\'s older 100')
+})
+
+// R6 P1-5b: same-timestamp batch ordering. Once ct-A is persisted at time
+// 200, a redelivered ct-A and an untimed ct-B of the SAME batch must persist
+// ct-B at the waterline: the equal-time comparison may no longer refuse the
+// genuinely newer delivery's token.
+test('weixin R6 P1-5: an untimed same-batch token refreshes the persisted tier at the equal waterline', async (t) => {
+  const fake = await fakeIlink()
+  // Restarted runtime: ct-A is durable at exactly time 200.
+  const runtime = { contextTokens: { u1: 'ct-A' }, contextTokenTimes: { u1: 200 } }
+  const batch = {
+    msgs: [
+      // The cursor rolled back, so the server resends the already-persisted
+      // timed message first…
+      wxText('r6-A', 'redelivered timed A', { context_token: 'ct-A', create_time: 200 }),
+      // …then delivers the genuinely newer UNTIMED message of the same batch.
+      wxText('r6-B', 'untimed newest B', { context_token: 'ct-B' }),
+    ],
+    get_updates_buf: 'r6-eq1',
+  }
+  fake.script = params => (params.get_updates_buf === '' ? batch : { msgs: [], get_updates_buf: params.get_updates_buf })
+  let sentToken
+  const handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'r6-B') {
+        sentToken = await handle.send({ key: 'u1', kind: 'direct', title: '' }, { text: 'reply at the end' })
+      }
+    },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'r6-eq1')
+  assert.ok(done, 'the batch confirms')
+  assert.equal(runtime.contextTokens?.u1, 'ct-B', 'the untimed newer token persists — the equal waterline no longer refuses it')
+  assert.equal(runtime.contextTokenTimes?.u1, 200, 'it inherits the confirmed waterline instead of regressing or vanishing')
+  const sends = fake.calls.filter(call => call.url === '/ilink/bot/sendmessage')
+  assert.ok(sends.length >= 1, 'the reply went out')
+  assert.equal(sends.at(-1).params.msg.context_token, 'ct-B', 'the live tier carries the newer token')
+  assert.ok(sentToken !== undefined, 'the reply was sent during the newest message')
+})
+
+// R6 P1-5c: the strict-less rule still holds — a redelivery strictly below
+// the waterline may never overwrite the token, after the same restart shape.
+test('weixin R6 P1-5: a strictly older redelivery still cannot overwrite the waterline token', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = { contextTokens: { u1: 'ct-B' }, contextTokenTimes: { u1: 200 } }
+  const batch = {
+    msgs: [wxText('r6-old', 'strictly older redelivery', { context_token: 'ct-ancient', create_time: 150 })],
+    get_updates_buf: 'r6-lt1',
+  }
+  fake.script = params => (params.get_updates_buf === '' ? batch : { msgs: [], get_updates_buf: params.get_updates_buf })
+  const handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async () => {},
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'r6-lt1')
+  assert.ok(done, 'the batch confirms')
+  assert.equal(runtime.contextTokens?.u1, 'ct-B', 'the strictly older redelivery never overwrote the token')
+  assert.equal(runtime.contextTokenTimes?.u1, 200, 'the waterline never moved backwards')
+})
+
+// R6 P1-6a: a successful getFile WITHOUT the optional file_path is permanent:
+// the attachment degrades to the user-facing note, the text still arrives and
+// the offset moves on — later messages are never wedged behind it.
+test('telegram R6 P1-6: a missing file_path degrades to the note and never blocks later updates', async (t) => {
+  const api = await fakeTelegram()
+  api.replies.getFile = params => ({ file_id: params.file_id, file_unique_id: 'uq-1' })
+  api.updates.push({
+    update_id: 1,
+    message: {
+      message_id: 11, chat: { id: 5, type: 'private' }, from: { id: 9, first_name: 'Ann', username: 'ann' },
+      caption: 'look at this',
+      photo: [{ file_id: 'ph-1', file_size: 100 }],
+    },
+  })
+  api.updates.push(privateMessage(2, 12, 'second message'))
+  const runtime = {}
+  const delivered = []
+  const handle = telegram.connect({ token: 'TOKEN' }, tgEnv(api.api, runtime), {
+    onMessage: async (msg) => { delivered.push(msg) },
+    onAction: async () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); api.close() })
+  const done = await until(() => runtime.offset === 3)
+  assert.ok(done, 'both updates confirm — the missing file_path never wedged the batch')
+  const first = delivered.find(msg => msg.messageId === 11)
+  assert.ok(first !== undefined, 'the photo message itself is delivered')
+  assert.ok(first.text.includes('look at this'), 'the caption survives the degraded attachment')
+  assert.ok(/could not be downloaded/.test(first.text), 'the user-facing note explains the missing attachment')
+  assert.equal(first.images.length, 0, 'no phantom image is attached')
+  const second = delivered.find(msg => msg.messageId === 12)
+  assert.ok(second !== undefined, 'the later text message arrives behind the degraded one')
+  assert.equal(second.text, 'second message')
+  const getFileCalls = api.calls.filter(call => call.method === 'getFile').length
+  assert.ok(getFileCalls <= 2, `the unanswerable getFile is not retried forever (got ${getFileCalls} calls)`)
+})
+
+// R6 P1-6b: transient getFile answers — rate limits and server errors — must
+// still retry the whole update instead of degrading to the note.
+test('telegram R6 P1-6: a 429 on getFile retries the update with the offset held', async (t) => {
+  const api = await fakeTelegram()
+  api.fileBodies['photos/ph-2'] = Buffer.from('jpeg-bytes')
+  // Serve a 429-shaped error for the first two getFile calls, then succeed.
+  let failuresLeft = 2
+  api.replies.getFile = (params) => {
+    if (failuresLeft > 0) {
+      failuresLeft -= 1
+      return { ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 0 } }
+    }
+    return { file_id: params.file_id, file_path: `photos/${params.file_id}` }
+  }
+  api.updates.push({
+    update_id: 1,
+    message: {
+      message_id: 21, chat: { id: 5, type: 'private' }, from: { id: 9, first_name: 'Ann', username: 'ann' },
+      caption: 'photo inside',
+      photo: [{ file_id: 'ph-2', file_size: 100 }],
+    },
+  })
+  api.updates.push(privateMessage(2, 22, 'after the photo'))
+  const runtime = {}
+  const delivered = []
+  const handle = telegram.connect({ token: 'TOKEN' }, tgEnv(api.api, runtime), {
+    onMessage: async (msg) => { delivered.push(msg) },
+    onAction: async () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); api.close() })
+  const done = await until(() => runtime.offset === 3)
+  assert.ok(done, 'the batch confirms once the rate limit heals')
+  const first = delivered.find(msg => msg.messageId === 21)
+  assert.ok(first !== undefined, 'the photo message is delivered after the retry')
+  assert.equal(first.images.length, 1, 'the image arrives whole — a 429 never degrades to the note')
+  assert.ok(!/could not be downloaded/.test(first.text), 'no degradation note for a transient failure')
+  assert.ok(delivered.some(msg => msg.messageId === 22), 'the later message lands behind it')
+})
+
+// R6 P1-1d: the completion save — dropping the markers after the reset
+// landed — must never leave memory claiming a completion the disk cannot
+// prove: a failure restores both markers in memory, the connection stays
+// consistent-but-incomplete, and the recovery gate finishes it on the next
+// start instead of ever double-committing or polling early.
+test('host R6 P1-1: a failed marker-completion save keeps the swap recoverable instead of half-completing it', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  s.fake.env.runtime.set({ offset: 55 })
+  const file = join(s.home, 'im', `${conn.id}.json`)
+  await until(() => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')).runtime?.offset === 55
+    } catch { return false }
+  })
+  const realCheck = s.fake.check
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  // Fail exactly the completion save: the reset already landed, the markers
+  // are deleted in memory, and only this save would prove the completion.
+  const realSave = s.rt.save
+  let failCompletion = true
+  s.rt.save = async (...args) => {
+    if (failCompletion && one.account?.id === 'bot2' && one.pendingCursorReset === undefined) {
+      throw new Error('state file is read-only')
+    }
+    return realSave(...args)
+  }
+  await assert.rejects(
+    s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
+    error => String(error?.message ?? '').includes('read-only'),
+    'the update reports the incomplete completion loudly',
+  )
+  s.rt.save = realSave
+  failCompletion = false
+  s.fake.check = realCheck
+  assert.equal(one.account?.id, 'bot2', 'the committed account stays — the commit was durable')
+  assert.equal(one.pendingCursorReset, true, 'the reset marker is restored in memory — memory never claims a completion the disk cannot prove')
+  assert.ok(one.pendingAccountSwap !== undefined, 'the intent marker is restored with it')
+  assert.equal(s.fake.env.runtime.get().offset, undefined, 'the reset itself landed — the runtime cursor is genuinely gone')
+  const savedConn = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.equal(savedConn.pendingCursorReset, true, 'the disk agrees: the swap is committed but its reset is outstanding')
+  assert.equal(s.fake.connects, 1, 'no runner polls while the markers persist')
+  // The recovery gate finishes a reset that already landed: idempotent,
+  // durable, and only then may the runner start.
+  await s.rt.imEndpoint('im-retry', { id: conn.id })
+  await until(() => s.fake.connects >= 2)
+  assert.equal(one.pendingCursorReset, undefined, 'the markers complete through the recovery gate')
+  assert.equal(one.pendingAccountSwap, undefined)
+  await dm(s, 'u1', 'after completion recovery', { messageId: 'm-comp' })
+  await until(() => s.prompts.length >= 1)
+  assert.equal(s.prompts[0].content[0].text, 'after completion recovery')
 })

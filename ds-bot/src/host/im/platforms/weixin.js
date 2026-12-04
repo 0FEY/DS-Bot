@@ -244,6 +244,19 @@ export default {
     // cross-restart redelivery (where `deliveredMsgIds` is empty and the host's
     // dedupe silently absorbs the repeat) from rolling the token back.
     const liveTokenTimes = { ...persistedTokenTimes() }
+    // The confirmed per-user delivery waterline: the highest timestamp of any
+    // message this user SUCCESSFULLY delivered (or re-delivered), advanced
+    // only behind a completed onMessage — never by the pre-delivery publish.
+    // Seeded from the persisted tier, which only ever moves forward together
+    // with the cursor of a fully delivered batch, so every persisted timestamp
+    // is by construction a delivered one. Two jobs depend on it being kept
+    // apart from the token the live tier happens to hold: an untimed message
+    // inherits this waterline instead of falling back to whatever older time
+    // the file carried, so a mid-batch failure and its retry can never strand
+    // the newest token at a stale timestamp a later redelivery could climb
+    // over; and persistence is judged against this waterline, not against the
+    // ordering of one batch.
+    const deliveredTimes = { ...persistedTokenTimes() }
     const contextTokens = () => liveTokens
     const tokenTimeOf = msg => {
       const raw = msg?.create_time ?? msg?.timestamp
@@ -282,14 +295,19 @@ export default {
       const nextTimes = { ...persistedTokenTimes() }
       for (const { userId, token, time } of tokens) {
         if (typeof token !== 'string' || token === '') continue
-        // Never lower the recorded timestamp and never let an equally-old or
-        // older message republish a different token over the newest one. A
-        // forward-filled re-persist of the identical token (the redelivery
-        // exception at the delivery site) is accepted — it cannot regress
-        // the token — but even then the timestamp only ever moves forward,
-        // so `contextTokenTimes` stays monotonically non-decreasing across
-        // batches and restarts.
-        if (time !== undefined && nextTimes[userId] !== undefined && time <= nextTimes[userId] && token !== next[userId]) continue
+        // Never lower the recorded timestamp and never let a strictly older
+        // message republish a different token over the newest one. An
+        // equally-old token CAN refresh the persisted tier: the live tier —
+        // the only ordering witness that survives restarts — already refused
+        // it if it was not genuinely newer, so what reaches this point at the
+        // exact waterline is a legitimate newer delivery (same-timestamp
+        // frames of one batch, or an untimed token inheriting the waterline),
+        // never an older one. A forward-filled re-persist of the identical
+        // token (the redelivery exception at the delivery site) is accepted
+        // too — it cannot regress anything — but even then the timestamp
+        // only ever moves forward, so `contextTokenTimes` stays monotonically
+        // non-decreasing across batches and restarts.
+        if (time !== undefined && nextTimes[userId] !== undefined && time < nextTimes[userId] && token !== next[userId]) continue
         delete next[userId]
         next[userId] = token
         if (time !== undefined) nextTimes[userId] = nextTimes[userId] !== undefined ? Math.max(nextTimes[userId], time) : time
@@ -416,8 +434,23 @@ export default {
         quote: quotedOf(msg),
       })
       noteDeliveredMsg(messageId)
+      // Only now — the host accepted the message — may the confirmed delivery
+      // waterline move. A delivery that fails throws above and leaves it
+      // untouched, so a retried batch's untimed message inherits the waterline
+      // the successful parts of the batch genuinely earned, not a clock value
+      // nobody ever delivered at. Redeliveries re-advance it through max():
+      // they are confirmed deliveries too, and the monotonic merge makes the
+      // re-advance a no-op whenever newer messages already moved past.
+      if (tokenTime !== undefined) deliveredTimes[userId] = deliveredTimes[userId] !== undefined ? Math.max(deliveredTimes[userId], tokenTime) : tokenTime
       const token = msg.context_token
       if (typeof token !== 'string' || token === '') return undefined
+      // The time a token contribution carries: the message's own timestamp,
+      // or — for a message the frame left untimed — the confirmed delivery
+      // waterline it must inherit. Never the older time the persisted file
+      // still holds: an untimed message landing after a timed one of the same
+      // batch (or after its retry) would otherwise persist at the stale time
+      // and a later redelivery in between could overwrite it after a restart.
+      const contributionTime = tokenTime ?? deliveredTimes[userId]
       if (!advanced) {
         // The live tier never moved backwards for this user, so a redelivered
         // or strictly older message's token is never newer than the live one —
@@ -427,9 +460,9 @@ export default {
         // the rolled-back token. Forward-filling the identical live value is
         // the one exception: it cannot regress anything, only re-persist what
         // is already newest.
-        return liveTokens[userId] === token ? { userId, token, time: tokenTime } : undefined
+        return liveTokens[userId] === token ? { userId, token, time: contributionTime } : undefined
       }
-      return { userId, token, time: tokenTime }
+      return { userId, token, time: contributionTime }
     }
 
     const poll = async () => {
