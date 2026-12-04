@@ -558,10 +558,10 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
   const steps = ledgerSource(slots, locale, 'settings.onboarding', stepRows)
   const seat = seatHold(held)
   const resolveActions = (incoming) => {
-    const base = face()?.actions
-    if (typeof base?.openSettings === 'function') return base
+    const faceActions = face()?.actions
+    if (typeof faceActions?.openSettings === 'function') return faceActions
     if (typeof actions?.openSettings === 'function') return actions
-    return incoming ?? base ?? actions
+    return incoming ?? faceActions ?? actions
   }
   const shellFace = () => {
     const base = face()
