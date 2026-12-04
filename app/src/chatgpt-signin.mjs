@@ -107,9 +107,10 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
   // operation boundary (applyState / setState), so errors raised inside shared helpers or
   // swallowed paths (signOut revocation) can never mutate state as a side effect.
   const fail = (next, code) => new ChatGPTSignInError(next, code)
-  // Applying a lockout or sign-out invalidates every token minted before it.
+  // Entering sign-in, a lockout or a sign-out invalidates every operation still holding
+  // credentials or catalog data minted before it.
   const applyState = next => {
-    if ((next === 'needs-sign-in' || next === 'signed-out') && state !== next) authEpoch += 1
+    if ((next === 'needs-sign-in' || next === 'signed-out' || next === 'signing-in') && state !== next) authEpoch += 1
     setState(next)
   }
   const checkSupported = () => {
@@ -264,7 +265,7 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
     return exclusive(async () => {
       supported()
       if (credentialReadFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
-      setState('signing-in')
+      applyState('signing-in')
       let server
       let removeAbort = () => {}
       try {
@@ -403,6 +404,9 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
     return record.tokens.accessToken
   }
   const signOut = () => {
+    // Reject before touching the counter or aborting an active sign-in: a fail-closed
+    // credential store makes this sign-out doomed from the start.
+    if (credentialReadFailed) return Promise.reject(fail('temporarily-unavailable', 'secure-storage-failed'))
     signingOutCount += 1
     activeSignIn?.abort()
     return exclusive(async () => {

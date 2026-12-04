@@ -611,6 +611,41 @@ for (const outcome of ['401', '200']) {
   })
 }
 
+for (const outcome of ['503', '200']) {
+  test(`in-flight listModels settling with ${outcome} mid-sign-in never overwrites signing-in or leaks a token`, async t => {
+    const f = await fixture(t, {
+      models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', visibility: 'list', supported_reasoning_levels: ['low', 'high'] }],
+    })
+    await f.login()
+    await f.client.listModels()
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), true)
+    // Swap the catalog so a stale 200 repopulating the cache is observable.
+    f.behavior.models = [{ slug: 'gpt-new-catalog', display_name: 'New', visibility: 'list', supported_reasoning_levels: ['high'] }]
+    f.behavior.holdModels = true
+    if (outcome === '503') f.behavior.modelsStatus = 503
+    // Capture the outcome eagerly so the late-settling response is observed in all interleavings.
+    const inFlight = f.client.listModels().then(value => ({ value }), error => ({ error }))
+    while (!f.behavior.releaseModels) await new Promise(resolve => setImmediate(resolve))
+    // Re-auth begins and parks in the signing-in state: the loopback callback never
+    // arrives, so the state cannot advance on its own regardless of how far it gets.
+    const controller = new AbortController()
+    const signingIn = f.client.signIn({ signal: controller.signal, openExternal: () => {} })
+    while (f.client.status().state !== 'signing-in') await new Promise(resolve => setImmediate(resolve))
+    // The pre-sign-in response lands while the sign-in is still in progress.
+    f.behavior.releaseModels()
+    const settled = await inFlight
+    if (outcome === '503') typed('temporarily-unavailable')(settled.error)
+    else assert.equal(settled.value.length, 1, 'the caller still receives the stale response data')
+    assert.equal(f.client.status().state, 'signing-in')
+    await assert.rejects(f.client.getAccessToken(), typed('signing-in', 'sign-in-required'))
+    assert.equal(f.client.isReasoningModel('gpt-new-catalog'), undefined, 'stale catalog must not repopulate the reasoning cache')
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), true, 'existing cache entries survive the suppressed update')
+    controller.abort()
+    await assert.rejects(signingIn, typed('connected', 'sign-in-cancelled'))
+    assert.equal(f.client.status().state, 'connected')
+  })
+}
+
 test('concurrent getAccessToken rejects with signed-out, never connected, while revocation is in flight', async t => {
   const f = await fixture(t)
   await f.login()
