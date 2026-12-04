@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -95,4 +96,62 @@ test('devices not seen for a long time are forgotten, and the file keeps the res
   assert.equal(store.prune(180 * 86_400_000, now), 1)
   store.flush()
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8'))), ['recent'])
+})
+
+test('DeviceStore throttles lastSeen writes and skips flushing when clean', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'link-store-throttle-'))
+  after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'devices.json')
+  const t0 = 1_700_000_000_000
+  const store = new DeviceStore(file, { lastSeenTouchMs: 3_600_000, saveDebounceMs: 30_000 })
+  const self = device()
+  store.admit(self.deviceId, 'host', self.publicKey, self.token, t0)
+  store.flush()
+  const initialRaw = readFileSync(file, 'utf8')
+  const sentinel = JSON.stringify({ sentinel: true })
+  writeFileSync(file, sentinel)
+
+  // Re-admitting within lastSeenTouchMs must neither mark dirty nor rewrite disk.
+  store.admit(self.deviceId, 'host', self.publicKey, self.token, t0 + 60_000)
+  store.flush()
+  assert.equal(readFileSync(file, 'utf8'), sentinel)
+  assert.equal(store.get(self.deviceId)?.lastSeen, t0)
+
+  // Re-admitting after lastSeenTouchMs updates lastSeen and persists on flush.
+  store.admit(self.deviceId, 'host', self.publicKey, self.token, t0 + 3_600_000)
+  store.flush()
+  const updated = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { lastSeen: number }>
+  assert.equal(updated[self.deviceId]?.lastSeen, t0 + 3_600_000)
+  assert.notEqual(initialRaw, readFileSync(file, 'utf8'))
+})
+
+test('relay server supports listening on a Unix domain socket and refuses non-socket paths', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'link-unix-'))
+  after(() => rmSync(dir, { recursive: true, force: true }))
+  const regularFile = join(dir, 'keep.txt')
+  writeFileSync(regularFile, 'do-not-delete')
+  await assert.rejects(startRelayServer({ socketPath: regularFile }), /Refusing to remove non-socket path/)
+  assert.equal(readFileSync(regularFile, 'utf8'), 'do-not-delete')
+
+  const socketPath = join(dir, 'relay.sock')
+  const server = await startRelayServer({ socketPath, socketMode: 0o660, trustProxy: true })
+  try {
+    assert.equal(server.url, `ws+unix://${socketPath}:/v1/link`)
+    assert.equal(statSync(socketPath).mode & 0o777, 0o660)
+    const health = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({ socketPath, path: '/healthz', method: 'GET' }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+      })
+      req.once('error', reject)
+      req.end()
+    })
+    assert.deepEqual(health, { status: 200, body: 'ok\n' })
+    assert.equal(await hello(server.url, device(), { 'x-forwarded-for': '198.51.100.42' }), 'hello.ack')
+  } finally {
+    await server.close()
+  }
+  assert.equal(existsSync(socketPath), false)
 })
