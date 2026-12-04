@@ -1830,6 +1830,20 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
 const EMPTY_ROSTER = {}
 const useNoRoster = selector => selector(EMPTY_ROSTER)
 
+function isBotOwnChat(roster, id) {
+  if (!roster || typeof id !== 'string' || id === '') return false
+  if (roster.roomsById?.[id]) return false
+  const bot = roster.byId?.[id]
+    ?? (roster.bots ?? []).find(entry => entry.id === id || entry.sessionId === id || (entry.parts ?? []).includes(id))
+  if (!bot) return false
+  if (Array.isArray(bot.tasks)) {
+    for (const task of bot.tasks) {
+      if (task?.sessionId === id || (Array.isArray(task?.parts) && task.parts.includes(id))) return false
+    }
+  }
+  return true
+}
+
 /**
  * Inner workspace body mounted inside unified `BotPanel`'s `.bt-panel-workspace` view.
  * Keeps `FileTree`, open `FilePreview` tabs, `WorkspaceTerminal`, and opened plugin tabs
@@ -1860,14 +1874,8 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
     if (bot) return JSON.stringify([bot.workDir ?? '', bot.extraDirs ?? []])
     return ''
   })
-  const isBotChat = useRosterHook((roster) => {
-    if (!roster || !sessionId) return false
-    if (roster.roomsById?.[sessionId]) return false
-    return Boolean(
-      roster.byId?.[sessionId]
-      ?? (roster.bots ?? []).find(entry => entry.id === sessionId || entry.sessionId === sessionId || (entry.parts ?? []).includes(sessionId)),
-    )
-  })
+  const rosterSnap = useRosterHook(roster => roster)
+  const isBotChat = isBotOwnChat(rosterSnap, sessionId)
   const [selectedRoot, setSelectedRoot] = useState('')
   const [workspaceRoots, setWorkspaceRoots] = useState([])
   const [fileStates, setFileStates] = useState({})
@@ -1933,20 +1941,20 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   const openWorkspaceFile = useCallback((path) => {
     actions.openFile?.(path)
   }, [actions])
-  const openFileInSideApp = useCallback((appId, filePath, root) => {
-    if (!sessionId || typeof actions?.openSideApp !== 'function') return
+  const openFileInSideApp = useCallback((appId, filePath, root, targetSessionId = sessionId) => {
+    if (!targetSessionId || typeof actions?.openSideApp !== 'function') return
     void call('side-app-open', {
       app: appId,
-      sessionId,
+      sessionId: targetSessionId,
       path: filePath,
       ...(typeof root === 'string' && root !== '' ? { root } : {}),
     }).then((answer) => {
       const file = answer?.file
       if (!file) throw new Error('Could not open this file.')
-      return actions.openSideApp(sessionId, {
+      return actions.openSideApp(targetSessionId, {
         v: 1,
         app: file.app,
-        sessionId,
+        sessionId: targetSessionId,
         workspaceTag: file.workspaceTag,
         displayPath: file.displayPath,
       })
@@ -2447,9 +2455,11 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       : null,
     previewEntries.map((entry) => {
       const state = fileStates[entry.id] ?? { data: null, loading: true, error: '', updated: false }
+      const entrySessionId = entry.sessionId ?? sessionId
+      const entryCanSideApp = typeof actions?.openSideApp === 'function' && isBotOwnChat(rosterSnap, entrySessionId)
       const previewPath = state.data?.path || entry.path
       const previewRoot = state.data?.root || entry.root || ''
-      const matchedSideApp = canOpenSideApp && !entry.virtual && !state.outsideWorkspace ? fileAppForPath(previewPath) : undefined
+      const matchedSideApp = entryCanSideApp && !entry.virtual && !state.outsideWorkspace ? fileAppForPath(previewPath) : undefined
       const sideAppSpec = matchedSideApp
         ? { id: matchedSideApp.id, title: matchedSideApp.title ?? matchedSideApp.id, icon: sideAppIconOf(matchedSideApp) }
         : null
@@ -2460,7 +2470,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         hidden: !visible || activeTab !== entry.id,
       },
       h(FilePreview, {
-        sessionId: entry.sessionId ?? sessionId,
+        sessionId: entrySessionId,
         botId: entry.botId ?? null,
         file: state.data,
         line: entry.line ?? null,
@@ -2478,7 +2488,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         onOpenFile: openWorkspaceFile,
         onRevealFolder: revealWorkspaceFolder,
         sideApp: sideAppSpec,
-        onOpenInSideApp: sideAppSpec ? () => openFileInSideApp(sideAppSpec.id, previewPath, previewRoot) : null,
+        onOpenInSideApp: sideAppSpec ? () => openFileInSideApp(sideAppSpec.id, previewPath, previewRoot, entrySessionId) : null,
         onOpenInDefaultApp: entry.virtual || state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'open'),
         onRevealInFolder: entry.virtual || state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'reveal'),
         openApps: !entry.virtual && entry.id === activePreviewId ? previewOpenApps : [],

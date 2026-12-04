@@ -210,7 +210,7 @@ const measureTabSpot = (box, node, isStickyBot) => {
   return { left, right: box.offsetWidth - left - node.offsetWidth, boxWidth: box.offsetWidth }
 }
 
-export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side, workspace, files = [], fileKey = null, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
+export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side, workspace, files = [], fileKey = null, customApp = undefined, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
   const browserId = browserOwner ?? bot?.id ?? subject
   useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const pages = useBrowserPages(map => map)
@@ -249,6 +249,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     sides.map(chat => `${chat.id}:${sideTitle(chat)}`).join('\0'),
     wsTabs.map(tab => `${tab.id}:${tab.label}`).join('\0'),
     files.map(file => `${file.key}:${file.displayPath}`).join('\0'),
+    customApp?.id ?? '',
   ].join('\u0001')
   const syncObserved = () => {
     const observer = watcher.current
@@ -275,7 +276,11 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
           ? box.querySelector(`[data-ws-tab="${attrValue(wsActive)}"]`)
           : isFileApp(view)
             ? [...box.querySelectorAll('[data-file]')].find(node => node.dataset.file === fileKey) ?? null
-            : box.querySelector(`[data-tab="${attrValue(active)}"]`)
+            : customApp && view === customApp.id
+              ? box.querySelector(`[data-side-app="${attrValue(customApp.id)}"]`)
+              : view === 'browser'
+                ? box.querySelector(`[data-tab="${attrValue(active)}"]`)
+                : null
     const sticky = view === 'details' && node !== null
     under.current = node
     isStickyBot.current = sticky
@@ -466,6 +471,23 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             onClick: () => { actions.closeSideAppTab(subject, file.key) },
           }, '×'))
       }),
+      customApp ? (() => {
+        const Icon = typeof customApp.icon === 'function' ? customApp.icon : FileIcon
+        const label = typeof customApp.label === 'function' ? customApp.label({ subject }) : (customApp.title ?? customApp.label ?? customApp.id)
+        return h('div', {
+          key: `side-app:${customApp.id}`, role: 'presentation', 'data-side-app': customApp.id, 'data-selected': view === customApp.id || undefined, className: 'bt-ptab-wrap bt-ptab-side',
+        },
+          h('button', {
+            type: 'button', role: 'tab', 'aria-selected': view === customApp.id, className: 'bt-ptab bt-ptab-btn', title: label,
+            onClick: () => onView(customApp.id),
+          },
+            h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(Icon)),
+            h('span', { className: 'bt-ptab-title' }, label)),
+          h('button', {
+            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close tab'), title: t('Close tab'),
+            onClick: () => { if (hasSubjectDetails) onView('details'); else actions.closePanel?.() },
+          }, '×'))
+      })() : null,
       h('span', { ref: ind, className: 'bt-ptab-ind', 'aria-hidden': true })),
     tabMenu ? (() => {
       const otherClosable = wsTabs.filter(item => item.id !== tabMenu.tabId && item.closable !== false)
@@ -908,7 +930,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   useEffect(() => {
     if (leaving) return
     const hasBrowser = canBrowse && (pane.view === 'browser' || tabState.ids.length > 0)
-    if (workspace !== undefined && !hasSubjectDetails && !hasWs && !hasBrowser) {
+    if (workspace !== undefined && !hasSubjectDetails && !hasWs && !hasBrowser && customSideApp === undefined) {
       actions.closePanel?.()
       return
     }
@@ -916,7 +938,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     if (canBrowse && tabState.ids.length > 0) actions.setPanelView('browser')
     else if (hasSubjectDetails) actions.setPanelView('details')
     else actions.closePanel?.()
-  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length])
+  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length, customSideApp])
   // The guest leaves the screen while the details view is up, and on close.
   useEffect(() => {
     if (view !== 'browser' || leaving) void actions.browserShow?.(null)
@@ -1053,6 +1075,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   }
 
   const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, fileTabs.length, wsTabs.length)
+    || customSideApp !== undefined
     || (workspace !== undefined && (!hasSubjectDetails || (leaving && (pane.view === 'workspace' || pane.view === 'browser'))))
   const activeFileApp = fileTab ? getSideApp(fileTab.app) : undefined
   const activeFileLabel = activeFileApp && typeof activeFileApp.label === 'function'
@@ -1082,7 +1105,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     dragging ? createPortal(h('div', { className: 'bt-drag-shield', 'aria-hidden': true }), document.body) : null,
     hasStrip ? h(PanelStrip, {
       bot, roomSubject, subject: pane.id, browserOwner, view, ids: tabState.ids, active, sides: sideChats, side: pane.side,
-      workspace, files: fileTabs, fileKey: fileTab?.key ?? null, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
+      workspace, files: fileTabs, fileKey: fileTab?.key ?? null, customApp: customSideApp, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
       canBrowse, reading, onView: switchView, actions: panelActions, useBrowserPages,
     }) : null,
     hasWs

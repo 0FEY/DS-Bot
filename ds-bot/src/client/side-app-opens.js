@@ -2,7 +2,7 @@
 // just finished in a conversation the user is looking at. Each open is claimed once
 // (`side-app-opened`), so a second window or a later poll never repeats it. An open for
 // a conversation the window is not showing is left alone: it stays a card in that chat.
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { call } from './api.js'
 import { parseDescriptor } from './side-apps.js'
 
@@ -26,9 +26,16 @@ export const stillInFront = ({ sessionId, current, hidden }) => hidden !== true 
 export function SideAppOpens({ useRoster, useSessions, actions }) {
   const opens = useRoster(state => state.sideAppOpens ?? null)
   const current = useSessions(list => Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null)
+  const [visibleTick, setVisibleTick] = useState(0)
   const claimed = useRef(new Set())
   const front = useRef(current)
   front.current = current
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+    const onVis = () => { if (!document.hidden) setVisibleTick(n => n + 1) }
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
   useEffect(() => {
     const hidden = typeof document !== 'undefined' && document.hidden === true
     for (const open of opensToClaim({ opens, current, hidden, claimed: claimed.current })) {
@@ -41,6 +48,6 @@ export function SideAppOpens({ useRoster, useSessions, actions }) {
         return actions.openSideApp(open.sessionId, open.descriptor, { auto: true })
       }).catch(error => actions.reportError?.(error, 'side-app-open'))
     }
-  }, [opens, current])
+  }, [opens, current, visibleTick])
   return null
 }

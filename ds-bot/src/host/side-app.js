@@ -5,6 +5,7 @@
 // working root; and a ticketed web-server route serves a Canvas entry document and
 // its same-directory assets to the sandboxed preview iframe.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
 import { lstat, open, readdir, readlink, stat } from 'node:fs/promises'
 import { basename, dirname, extname, relative, resolve, sep } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -24,6 +25,7 @@ const TICKET_TTL_MS = 10 * 60_000
 // revision only follows the entry document. Only small text assets within the per-scan
 // byte budget are hashed by bytes so polling large workspace roots never churns disk I/O.
 const MANIFEST_FILES_MAX = 400
+const MANIFEST_ENTRIES_MAX = 2000
 const MANIFEST_DEPTH_MAX = 4
 const MANIFEST_TEXT_FILE_MAX = 64 * 1024
 const MANIFEST_TOTAL_BYTES_MAX = 512 * 1024
@@ -294,9 +296,13 @@ export function install(rt) {
   async function readVerified(realPath, { anchor, limit, oversized } = {}) {
     if (anchor === undefined) throw invalid('A verified read needs its containment anchor')
     let handle
+    const openFlags = process.platform === 'win32'
+      ? 'r'
+      : (fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0))
     try {
-      handle = await open(realPath, 'r')
-    } catch {
+      handle = await open(realPath, openFlags)
+    } catch (error) {
+      if (error?.code === 'ELOOP') throw forbidden('Links cannot leave this folder')
       throw notFound('The file is no longer there')
     }
     try {
@@ -526,8 +532,10 @@ export function install(rt) {
   async function previewRevision(ticket) {
     const hash = createHash('sha256')
     let counted = 0
+    let visited = 0
     let hashedBytes = 0
     let truncated = false
+    const privacyMemo = new Map()
     // The entry is part of the scan's own authorization: gone, mutated into a
     // non-file, sitting inside harness or team data, or grown past the serving
     // limit makes the scan fail, never a hash of oversized bytes read wholesale.
@@ -536,6 +544,7 @@ export function install(rt) {
     if (entryRead instanceof Error) throw entryRead
     hash.update(entryRead.bytes)
     const walk = async (dir, depth) => {
+      if (truncated) return
       if (depth > MANIFEST_DEPTH_MAX) {
         truncated = true
         return
@@ -549,26 +558,33 @@ export function install(rt) {
       // Stable order prevents spurious refreshes when directory iteration order varies.
       entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       for (const entry of entries) {
+        if (truncated) return
         if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+        visited += 1
+        if (visited > MANIFEST_ENTRIES_MAX) {
+          truncated = true
+          return
+        }
+        const isDir = entry.isDirectory()
+        const ext = isDir ? '' : extname(entry.name).toLowerCase()
+        if (!isDir && (!entry.isFile() || !ASSET_MIMES.has(ext))) continue
         const full = resolve(dir, entry.name)
         const real = (await rt.realBeyond?.(full).catch(() => undefined)) ?? (await rt.real?.(full).catch(() => undefined)) ?? full
         if (!within(real, ticket.root)) continue
         if (hiddenOrSensitive(ticket.root, real)) continue
-        if ((await rt.privateOwnerOf?.(real, { self: ticket.ownerBot })) !== undefined) continue
-        if (entry.isDirectory()) {
+        if ((await rt.privateOwnerOf?.(real, { self: ticket.ownerBot, memo: privacyMemo })) !== undefined) continue
+        if (isDir) {
           await walk(real, depth + 1)
           continue
         }
-        if (!entry.isFile() || real === ticket.entryReal) continue
-        const ext = extname(entry.name).toLowerCase()
-        if (!ASSET_MIMES.has(ext) || SENSITIVE_NAME.test(real)) continue
+        if (real === ticket.entryReal || SENSITIVE_NAME.test(real)) continue
         if (await rt.inData?.(real)) continue
         const info = await stat(real).catch(() => undefined)
         if (info === undefined || !info.isFile() || info.size > ASSET_LIMIT) continue
         counted += 1
         if (counted > MANIFEST_FILES_MAX) {
           truncated = true
-          continue
+          return
         }
         hash.update('\0file\0')
         hash.update(real.slice(ticket.root.length))
@@ -723,7 +739,7 @@ export function install(rt) {
   async function authorizeFile(body, { app } = {}) {
     const file = body?.file
     if (file === null || typeof file !== 'object') throw invalid('No file named')
-    const { sessionId, agent, roots, ownerBot } = await authorizeSession(body.sessionId ?? file.sessionId)
+    const { sessionId, authorizingSession, agent, roots, ownerBot } = await authorizeSession(body.sessionId ?? file.sessionId)
     const root = typeof file.workspaceTag === 'string' ? roots.find(candidate => rootTag(candidate) === file.workspaceTag) : undefined
     if (root === undefined) {
       throw workspaceChanged('The working folder changed since this card was written; open the file again')
@@ -734,7 +750,7 @@ export function install(rt) {
     if ((await rt.privateOwnerOf?.(target.realPath, { self: ownerBot })) !== undefined) {
       throw forbidden('That file belongs to a private Bot and cannot be opened here')
     }
-    return { sessionId, target, root, agent, app: file.app, ownerBot }
+    return { sessionId, authorizingSession, target, root, agent, app: file.app, ownerBot }
   }
 
   async function authorizePath(body, { app }) {
@@ -831,15 +847,17 @@ export function install(rt) {
   }
 
   async function sideAppDiff(body) {
-    const { sessionId, target } = await authorizeFile(body)
+    const { sessionId, authorizingSession, target } = await authorizeFile(body)
     const revision = typeof body.revision === 'string' ? body.revision : ''
-    const entry = diffBases.get(diffKey(sessionId, target.realPath))
+    const candidates = authorizingSession && authorizingSession !== sessionId
+      ? [authorizingSession, sessionId]
+      : [sessionId]
+    const entry = candidates
+      .map(id => diffBases.get(diffKey(id, target.realPath)))
+      .find(item => item !== undefined && item.afterRevision === revision && candidates.includes(item.sessionId))
     // A base answers only the conversation whose writes produced it, while it is young:
     // another session editing the same file or an hour-old write is the client-snapshot case.
-    if (
-      entry === undefined || revision === '' || entry.afterRevision !== revision
-      || entry.sessionId !== sessionId || Date.now() - entry.at > DIFF_KEEP_MS
-    ) return { kind: 'unavailable' }
+    if (entry === undefined || revision === '' || Date.now() - entry.at > DIFF_KEEP_MS) return { kind: 'unavailable' }
     return {
       kind: 'host',
       before: entry.before,

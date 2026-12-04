@@ -39,7 +39,7 @@ export const frameSrc = (frameUrl, revision, pageLocation = typeof window === 'u
 
 // Two frames take turns: the next page loads out of sight and takes over once it has
 // loaded, so a refresh never flashes white. Page state inside the frame is lost.
-function PreviewFrames({ src, title, width, live }) {
+function PreviewFrames({ src, title, width }) {
   const [shown, setShown] = useState(src)
   const [next, setNext] = useState(null)
   const [fade, setFade] = useState(false)
@@ -47,12 +47,11 @@ function PreviewFrames({ src, title, width, live }) {
   const fadeTimer = useRef(null)
   useEffect(() => {
     if (src === shown) { setNext(null); return undefined }
-    if (!live && shown !== '') return undefined
     clearTimeout(timer.current)
     // The first page is not delayed; later ones wait out a burst of writes.
     timer.current = setTimeout(() => setNext(src), shown === '' ? 0 : SWAP_MS)
     return () => clearTimeout(timer.current)
-  }, [src, live])
+  }, [src, shown])
   useEffect(() => () => { clearTimeout(timer.current); clearTimeout(fadeTimer.current) }, [])
   const take = () => {
     setShown(next)
@@ -98,7 +97,7 @@ export function CanvasView({ tab, mode, onMode, visible }) {
       h('div', { className: 'bt-sapp-empty-note' }, preview.unavailable || t('The source view still works.')),
       h('button', { type: 'button', className: 'bt-soft', onClick: () => onMode('source') }, t('Show source')))
   } else if (preview.frameUrl) {
-    body = h(PreviewFrames, { src: frameSrc(preview.frameUrl, preview.previewRevision), title: frameTitle, width, live })
+    body = h(PreviewFrames, { src: frameSrc(preview.frameUrl, preview.previewRevision), title: frameTitle, width })
   } else {
     body = h(FileEmpty, { status: preview.status, path: tab.displayPath, message: preview.error?.message, onRetry: preview.refresh })
   }

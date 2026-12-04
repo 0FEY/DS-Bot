@@ -88245,9 +88245,12 @@ function useArticleImage(tab, path2, version2, request2, make = typeof URL === "
       current2 = false;
     };
   }, [tab.key, tab.sessionId, path2, version2]);
-  (0, import_react114.useEffect)(() => () => {
-    if (held.current.url) make.revokeObjectURL(held.current.url);
-    held.current = { url: null, revision: null };
+  (0, import_react114.useEffect)(() => {
+    setState({ status: "loading", url: null, code: "" });
+    return () => {
+      if (held.current.url) make.revokeObjectURL(held.current.url);
+      held.current = { url: null, revision: null };
+    };
   }, [tab.key, path2]);
   return state;
 }
@@ -88261,11 +88264,13 @@ function usePreview(tab, active, request2 = (body) => call("side-app-preview", b
   const [state, setState] = (0, import_react114.useState)({ status: "loading", frameUrl: null, previewRevision: null, error: null, unavailable: null });
   const known = (0, import_react114.useRef)(null);
   const order = (0, import_react114.useRef)(0);
+  const failures = (0, import_react114.useRef)(0);
   const pull = async () => {
     const mine = ++order.current;
     try {
       const answer = await request2({ sessionId: tab.sessionId, file: fileOf(tab), ...known.current ? { knownPreviewRevision: known.current } : {} });
       if (mine < order.current) return;
+      failures.current = 0;
       if (answer?.kind === "preview-unavailable") {
         setState((prev) => ({ ...prev, status: "unavailable", unavailable: answer.reason ?? "" }));
         return;
@@ -88274,6 +88279,7 @@ function usePreview(tab, active, request2 = (body) => call("side-app-preview", b
       if (answer?.kind === "preview" || answer?.kind === "unchanged") setState((prev) => nextPreview(prev, answer));
     } catch (error) {
       if (mine < order.current) return;
+      failures.current += 1;
       setState((prev) => ({ ...prev, status: String(error?.code) === "bot/not-found" ? "missing" : "error", error: { code: error?.code, message: String(error?.message ?? "") } }));
     }
   };
@@ -88285,12 +88291,14 @@ function usePreview(tab, active, request2 = (body) => call("side-app-preview", b
       tick: async () => {
         await pull();
       },
-      delay: () => POLL_MS3,
+      delay: () => Math.min(BACKOFF_MAX_MS, POLL_MS3 * 2 ** failures.current),
       active: () => on.current
     });
   }, [tab.key, tab.sessionId, active]);
   (0, import_react114.useEffect)(() => () => {
+    order.current += 1;
     known.current = null;
+    failures.current = 0;
   }, [tab.key, tab.sessionId]);
   return { ...state, refresh: pull };
 }
@@ -88634,7 +88642,7 @@ var frameSrc = (frameUrl, revision, pageLocation = typeof window === "undefined"
   }
   return `${target}${target.includes("?") ? "&" : "?"}r=${encodeURIComponent(revision ?? "")}`;
 };
-function PreviewFrames({ src, title, width, live }) {
+function PreviewFrames({ src, title, width }) {
   const [shown, setShown] = (0, import_react116.useState)(src);
   const [next, setNext] = (0, import_react116.useState)(null);
   const [fade, setFade] = (0, import_react116.useState)(false);
@@ -88645,11 +88653,10 @@ function PreviewFrames({ src, title, width, live }) {
       setNext(null);
       return void 0;
     }
-    if (!live && shown !== "") return void 0;
     clearTimeout(timer3.current);
     timer3.current = setTimeout(() => setNext(src), shown === "" ? 0 : SWAP_MS);
     return () => clearTimeout(timer3.current);
-  }, [src, live]);
+  }, [src, shown]);
   (0, import_react116.useEffect)(() => () => {
     clearTimeout(timer3.current);
     clearTimeout(fadeTimer.current);
@@ -88710,7 +88717,7 @@ function CanvasView({ tab, mode, onMode, visible }) {
       (0, import_react116.createElement)("button", { type: "button", className: "bt-soft", onClick: () => onMode("source") }, t("Show source"))
     );
   } else if (preview.frameUrl) {
-    body = (0, import_react116.createElement)(PreviewFrames, { src: frameSrc(preview.frameUrl, preview.previewRevision), title: frameTitle, width, live });
+    body = (0, import_react116.createElement)(PreviewFrames, { src: frameSrc(preview.frameUrl, preview.previewRevision), title: frameTitle, width });
   } else {
     body = (0, import_react116.createElement)(FileEmpty, { status: preview.status, path: tab.displayPath, message: preview.error?.message, onRetry: preview.refresh });
   }
@@ -89404,7 +89411,7 @@ var measureTabSpot = (box, node, isStickyBot) => {
   const left = isStickyBot ? 0 : node.offsetLeft;
   return { left, right: box.offsetWidth - left - node.offsetWidth, boxWidth: box.offsetWidth };
 };
-function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side: side2, workspace, files = [], fileKey = null, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
+function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side: side2, workspace, files = [], fileKey = null, customApp = void 0, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
   const browserId = browserOwner ?? bot?.id ?? subject;
   (0, import_react118.useSyncExternalStore)(subscribeSideApps, sideAppsVersion, sideAppsVersion);
   const pages = useBrowserPages((map) => map);
@@ -89442,7 +89449,8 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
     ids.map((tabId) => `${tabId}:${tabLabel(pages[tabId] ?? EMPTY_PAGE)}`).join("\0"),
     sides.map((chat) => `${chat.id}:${sideTitle(chat)}`).join("\0"),
     wsTabs.map((tab) => `${tab.id}:${tab.label}`).join("\0"),
-    files.map((file) => `${file.key}:${file.displayPath}`).join("\0")
+    files.map((file) => `${file.key}:${file.displayPath}`).join("\0"),
+    customApp?.id ?? ""
   ].join("");
   const syncObserved = () => {
     const observer2 = watcher.current;
@@ -89466,7 +89474,7 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
     const box = wrap2.current;
     const capsule3 = ind.current;
     if (!box || !capsule3) return void 0;
-    const node = view === "details" ? box.querySelector(".bt-ptab-bot") : view === "side" ? box.querySelector(`[data-side="${attrValue(side2)}"]`) : view === "workspace" && wsActive !== null ? box.querySelector(`[data-ws-tab="${attrValue(wsActive)}"]`) : isFileApp(view) ? [...box.querySelectorAll("[data-file]")].find((node2) => node2.dataset.file === fileKey) ?? null : box.querySelector(`[data-tab="${attrValue(active)}"]`);
+    const node = view === "details" ? box.querySelector(".bt-ptab-bot") : view === "side" ? box.querySelector(`[data-side="${attrValue(side2)}"]`) : view === "workspace" && wsActive !== null ? box.querySelector(`[data-ws-tab="${attrValue(wsActive)}"]`) : isFileApp(view) ? [...box.querySelectorAll("[data-file]")].find((node2) => node2.dataset.file === fileKey) ?? null : customApp && view === customApp.id ? box.querySelector(`[data-side-app="${attrValue(customApp.id)}"]`) : view === "browser" ? box.querySelector(`[data-tab="${attrValue(active)}"]`) : null;
     const sticky = view === "details" && node !== null;
     under.current = node;
     isStickyBot.current = sticky;
@@ -89745,6 +89753,43 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
           }, "×")
         );
       }),
+      customApp ? (() => {
+        const Icon = typeof customApp.icon === "function" ? customApp.icon : FileIcon;
+        const label = typeof customApp.label === "function" ? customApp.label({ subject }) : customApp.title ?? customApp.label ?? customApp.id;
+        return (0, import_react118.createElement)(
+          "div",
+          {
+            key: `side-app:${customApp.id}`,
+            role: "presentation",
+            "data-side-app": customApp.id,
+            "data-selected": view === customApp.id || void 0,
+            className: "bt-ptab-wrap bt-ptab-side"
+          },
+          (0, import_react118.createElement)(
+            "button",
+            {
+              type: "button",
+              role: "tab",
+              "aria-selected": view === customApp.id,
+              className: "bt-ptab bt-ptab-btn",
+              title: label,
+              onClick: () => onView(customApp.id)
+            },
+            (0, import_react118.createElement)("span", { className: "bt-ptab-globe", "aria-hidden": true }, (0, import_react118.createElement)(Icon)),
+            (0, import_react118.createElement)("span", { className: "bt-ptab-title" }, label)
+          ),
+          (0, import_react118.createElement)("button", {
+            type: "button",
+            className: "bt-ptab-x",
+            "aria-label": t("Close tab"),
+            title: t("Close tab"),
+            onClick: () => {
+              if (hasSubjectDetails) onView("details");
+              else actions.closePanel?.();
+            }
+          }, "×")
+        );
+      })() : null,
       (0, import_react118.createElement)("span", { ref: ind, className: "bt-ptab-ind", "aria-hidden": true })
     ),
     tabMenu ? (() => {
@@ -90215,7 +90260,7 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
   (0, import_react118.useEffect)(() => {
     if (leaving) return;
     const hasBrowser = canBrowse && (pane.view === "browser" || tabState.ids.length > 0);
-    if (workspace !== void 0 && !hasSubjectDetails && !hasWs && !hasBrowser) {
+    if (workspace !== void 0 && !hasSubjectDetails && !hasWs && !hasBrowser && customSideApp === void 0) {
       actions.closePanel?.();
       return;
     }
@@ -90223,7 +90268,7 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
     if (canBrowse && tabState.ids.length > 0) actions.setPanelView("browser");
     else if (hasSubjectDetails) actions.setPanelView("details");
     else actions.closePanel?.();
-  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length]);
+  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length, customSideApp]);
   (0, import_react118.useEffect)(() => {
     if (view !== "browser" || leaving) void actions.browserShow?.(null);
   }, [view, leaving]);
@@ -90370,7 +90415,7 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
     grip.addEventListener("pointermove", onMove);
     for (const name of ends) grip.addEventListener(name, onEnd);
   };
-  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, fileTabs.length, wsTabs.length) || workspace !== void 0 && (!hasSubjectDetails || leaving && (pane.view === "workspace" || pane.view === "browser"));
+  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, fileTabs.length, wsTabs.length) || customSideApp !== void 0 || workspace !== void 0 && (!hasSubjectDetails || leaving && (pane.view === "workspace" || pane.view === "browser"));
   const activeFileApp = fileTab ? getSideApp(fileTab.app) : void 0;
   const activeFileLabel = activeFileApp && typeof activeFileApp.label === "function" ? activeFileApp.label({ tab: fileTab }) : activeFileApp?.label ?? fileTab?.displayPath;
   const customAppLabel = customSideApp ? typeof customSideApp.label === "function" ? customSideApp.label({ subject: pane.id, roster }) : customSideApp.label ?? customSideApp.id : null;
@@ -90412,6 +90457,7 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
       workspace,
       files: fileTabs,
       fileKey: fileTab?.key ?? null,
+      customApp: customSideApp,
       hasSubjectDetails: hasSubjectDetails || workspace === void 0,
       canBrowse,
       reading,
@@ -90831,9 +90877,18 @@ var stillInFront = ({ sessionId, current: current2, hidden }) => hidden !== true
 function SideAppOpens({ useRoster, useSessions, actions }) {
   const opens = useRoster((state) => state.sideAppOpens ?? null);
   const current2 = useSessions((list) => Object.values(list.byId).find((session) => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
+  const [visibleTick, setVisibleTick] = (0, import_react120.useState)(0);
   const claimed = (0, import_react120.useRef)(/* @__PURE__ */ new Set());
   const front = (0, import_react120.useRef)(current2);
   front.current = current2;
+  (0, import_react120.useEffect)(() => {
+    if (typeof document === "undefined" || typeof document.addEventListener !== "function") return void 0;
+    const onVis = () => {
+      if (!document.hidden) setVisibleTick((n) => n + 1);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
   (0, import_react120.useEffect)(() => {
     const hidden = typeof document !== "undefined" && document.hidden === true;
     for (const open of opensToClaim({ opens, current: current2, hidden, claimed: claimed.current })) {
@@ -90844,7 +90899,7 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
         return actions.openSideApp(open.sessionId, open.descriptor, { auto: true });
       }).catch((error) => actions.reportError?.(error, "side-app-open"));
     }
-  }, [opens, current2]);
+  }, [opens, current2, visibleTick]);
   return null;
 }
 

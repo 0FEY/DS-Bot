@@ -212,9 +212,12 @@ export function useArticleImage(tab, path, version, request, make = typeof URL =
     })
     return () => { current = false }
   }, [tab.key, tab.sessionId, path, version])
-  useEffect(() => () => {
-    if (held.current.url) make.revokeObjectURL(held.current.url)
-    held.current = { url: null, revision: null }
+  useEffect(() => {
+    setState({ status: 'loading', url: null, code: '' })
+    return () => {
+      if (held.current.url) make.revokeObjectURL(held.current.url)
+      held.current = { url: null, revision: null }
+    }
   }, [tab.key, path])
   return state
 }
@@ -241,11 +244,13 @@ export function usePreview(tab, active, request = (body) => call('side-app-previ
   const [state, setState] = useState({ status: 'loading', frameUrl: null, previewRevision: null, error: null, unavailable: null })
   const known = useRef(null)
   const order = useRef(0)
+  const failures = useRef(0)
   const pull = async () => {
     const mine = ++order.current
     try {
       const answer = await request({ sessionId: tab.sessionId, file: fileOf(tab), ...(known.current ? { knownPreviewRevision: known.current } : {}) })
       if (mine < order.current) return
+      failures.current = 0
       if (answer?.kind === 'preview-unavailable') { setState(prev => ({ ...prev, status: 'unavailable', unavailable: answer.reason ?? '' })); return }
       if (answer?.previewRevision) known.current = answer.previewRevision
       // The ticket's address and the content's revision move on their own: a renewed ticket
@@ -254,6 +259,7 @@ export function usePreview(tab, active, request = (body) => call('side-app-previ
       if (answer?.kind === 'preview' || answer?.kind === 'unchanged') setState(prev => nextPreview(prev, answer))
     } catch (error) {
       if (mine < order.current) return
+      failures.current += 1
       setState(prev => ({ ...prev, status: String(error?.code) === 'bot/not-found' ? 'missing' : 'error', error: { code: error?.code, message: String(error?.message ?? '') } }))
     }
   }
@@ -264,11 +270,11 @@ export function usePreview(tab, active, request = (body) => call('side-app-previ
     // The first read of a tab is not merged; later ones wait the merge window out.
     return startPolling({
       tick: async () => { await pull() },
-      delay: () => POLL_MS,
+      delay: () => Math.min(BACKOFF_MAX_MS, POLL_MS * 2 ** failures.current),
       active: () => on.current,
     })
   }, [tab.key, tab.sessionId, active])
-  // Leaving the tab drops what points at the ticket.
-  useEffect(() => () => { known.current = null }, [tab.key, tab.sessionId])
+  // Leaving the tab drops what points at the ticket and invalidates in-flight replies.
+  useEffect(() => () => { order.current += 1; known.current = null; failures.current = 0 }, [tab.key, tab.sessionId])
   return { ...state, refresh: pull }
 }
