@@ -14,6 +14,7 @@ const stubs = {
 const entryCode = `
   export { createTeam } from './ui/src/team.js'
   export { matchGlobalShortcut } from './ui/src/shortcuts.js'
+  export { closeActiveSurface, reloadActiveSurface } from './ui/src/surface-shortcuts.js'
   export { paintMode } from './ui/src/mode.js'
 `
 
@@ -353,9 +354,32 @@ test('createTeam wires Bot Browser actions, unified right sidebar coexistence, s
       { key: ['bot:b1', 'bot:b2'], pending: 'pend-2', options: { sites: ['github.com'] } },
     )
 
-    // Closing one of two browser tabs stays in 'browser' view on the remaining tab.
-    await team.actions.browserCloseTab('b1', tab1)
-    assert.equal(readHook(team.hooks.useUi).view, 'browser')
+    // Real team.snapshots.browserTabs() seam: Cmd/Ctrl+R reloads the active tab and
+    // Cmd/Ctrl+W closes only the active tab (tab1), keeping the right panel in 'browser' on tab2.
+    assert.equal(team.snapshots.browserTabs().b1.active, tab1)
+    const reloadsBefore = bridge.log.filter(([op, botId, tId, cmd]) => op === 'command' && botId === 'b1' && tId === tab1 && cmd === 'reload').length
+    assert.equal(exports.reloadActiveSurface({
+      fromBrowserView: true,
+      uiSnap: team.snapshots.ui(),
+      rosterSnap: team.snapshots.roster(),
+      surfaceMode: team.snapshots.surface().mode,
+      browserTabsSnap: team.snapshots.browserTabs(),
+      actions: team.actions,
+    }), true)
+    assert.equal(
+      bridge.log.filter(([op, botId, tId, cmd]) => op === 'command' && botId === 'b1' && tId === tab1 && cmd === 'reload').length,
+      reloadsBefore + 1,
+      'reloadActiveSurface reloads the active Bot browser tab via team.snapshots.browserTabs()',
+    )
+    assert.equal(exports.closeActiveSurface({
+      uiSnap: team.snapshots.ui(),
+      rosterSnap: team.snapshots.roster(),
+      surfaceMode: team.snapshots.surface().mode,
+      browserTabsSnap: team.snapshots.browserTabs(),
+      actions: team.actions,
+    }), true)
+    await tick()
+    assert.equal(readHook(team.hooks.useUi).view, 'browser', 'closing one of two browser tabs via closeActiveSurface stays in browser view')
     assert.equal(readHook(team.hooks.useBrowserTabs).b1.active, tab2)
 
     // Closing the last browser tab while workspace tabs are open falls back to 'workspace'!

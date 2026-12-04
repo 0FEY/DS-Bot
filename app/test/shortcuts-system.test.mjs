@@ -775,10 +775,15 @@ test('closeActiveSurface closes lightbox, terminal sub-tabs, workspace tabs, bro
   assert.equal(isSurfaceReloadKeyEvent({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, key: 'r', code: 'KeyR' }, false), true)
 })
 
-test('matchBrowserViewSurfaceAction forwards Ctrl+W/R on Windows/Linux only', () => {
-  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'win32'), 'close-active')
-  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', code: 'KeyR', control: true, meta: false, alt: false, shift: false }, 'linux'), 'reload-active')
-  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', code: 'KeyW', control: false, meta: true, alt: false, shift: false }, 'darwin'), null)
-  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', code: 'KeyW', control: true, meta: false, alt: true, shift: false }, 'win32'), null)
-  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', code: 'KeyW', control: true, meta: false, alt: false, shift: false, isAutoRepeat: true }, 'win32'), null)
+test('matchBrowserViewSurfaceAction forwards Ctrl+W/R on Windows/Linux only and honors AZERTY / non-Latin layouts', () => {
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'win32'), 'close-active')
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'r', code: 'KeyR', control: true, meta: false, alt: false, shift: false }, 'linux'), 'reload-active')
+  // AZERTY: Ctrl+Z sits on physical KeyW (must NOT close tab); Ctrl+W sits on physical KeyZ (closes tab).
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'z', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'win32'), null)
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyZ', control: true, meta: false, alt: false, shift: false }, 'win32'), 'close-active')
+  // Non-Latin layout: falls back to physical code.
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'ц', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'linux'), 'close-active')
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: false, meta: true, alt: false, shift: false }, 'darwin'), null)
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: true, shift: false }, 'win32'), null)
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: false, shift: false, isAutoRepeat: true }, 'win32'), null)
 })

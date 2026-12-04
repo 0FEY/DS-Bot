@@ -1511,6 +1511,7 @@ export function createTeam() {
     surface: () => surface.getSnapshot(),
     status: () => status.getSnapshot(),
     connection: () => connection.getSnapshot(),
+    browserTabs: () => browserTabs.getSnapshot(),
   }
   return { actions, hooks, snapshots, sessionHook, chat, start }
 }
