@@ -322,19 +322,33 @@ export function install(rt) {
   // stopped the Bot. `botStopEpochs` tracks Stop for the whole Bot; `appRevokeEpochs`
   // tracks per-app revokes by key/alias without cancelling grants for unrelated apps.
   let revokeEpochSeq = 0
+  let globalOffEpoch = 0
   const botStopEpochs = new Map()
   const botTakeoverEpochs = new Map()
+  const botOffEpochs = new Map()
+  const botAnyRevokeEpochs = new Map()
   const appRevokeEpochs = new Map()
   const pendingRevokes = new Map()
+  const pendingRevokesByBot = new Map()
   const botEpochKey = botId => String(botId ?? '')
   const appEpochKey = (botId, appKey) => `${botEpochKey(botId)}\0${appKey}`
   const botStopEpochOf = botId => botStopEpochs.get(botEpochKey(botId)) ?? 0
   const botTakeoverEpochOf = botId => botTakeoverEpochs.get(botEpochKey(botId)) ?? 0
+  const botOffEpochOf = botId => botOffEpochs.get(botEpochKey(botId)) ?? 0
+  const botAnyRevokeEpochOf = botId => botAnyRevokeEpochs.get(botEpochKey(botId)) ?? 0
   const markTakeoverEpoch = (botId) => {
     botTakeoverEpochs.set(botEpochKey(botId), ++revokeEpochSeq)
   }
+  const markOffEpoch = (botId) => {
+    botOffEpochs.set(botEpochKey(botId), ++revokeEpochSeq)
+  }
+  const markAnyRevokeEpoch = (botId) => {
+    botAnyRevokeEpochs.set(botEpochKey(botId), ++revokeEpochSeq)
+  }
   const appRevokeEpochOf = (botId, appKey) => appRevokeEpochs.get(appEpochKey(botId, appKey)) ?? 0
   const beginPendingRevoke = (botId, keys) => {
+    const bKey = botEpochKey(botId)
+    pendingRevokesByBot.set(bKey, (pendingRevokesByBot.get(bKey) ?? 0) + 1)
     const tracked = []
     for (const key of keys) {
       if (typeof key !== 'string' || key === '') continue
@@ -343,6 +357,9 @@ export function install(rt) {
       tracked.push(full)
     }
     return () => {
+      const nextBot = (pendingRevokesByBot.get(bKey) ?? 1) - 1
+      if (nextBot <= 0) pendingRevokesByBot.delete(bKey)
+      else pendingRevokesByBot.set(bKey, nextBot)
       for (const full of tracked) {
         const next = (pendingRevokes.get(full) ?? 1) - 1
         if (next <= 0) pendingRevokes.delete(full)
@@ -350,6 +367,7 @@ export function install(rt) {
       }
     }
   }
+  const hasPendingRevokeForBot = botId => (pendingRevokesByBot.get(botEpochKey(botId)) ?? 0) > 0
   const isAppRevoking = (botId, app) => {
     if (pendingRevokes.size === 0 || app === undefined) return false
     for (const key of revokeKeysOf(app)) {
@@ -574,6 +592,7 @@ export function install(rt) {
     if (service('computerUse')?.providerName === undefined && registryFiber === undefined) {
       // The registry stays; another provider may still want it.
     }
+    globalOffEpoch += 1
     leases.releaseAll()
     unexecutedLeases.clear()
     for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
@@ -1624,7 +1643,7 @@ export function install(rt) {
   // ---- User-presence gating (the desktop app reports idle seconds) ----
   const userBusy = () => userActive !== undefined && Date.now() - userActive.at < USER_ACTIVE_STALE_MS && userActive.idleSeconds * 1000 < IDLE_GATE_MS
 
-  const handoffRefusalReason = (botId, sessionId, call, app, handoffConsent, fallbackName, gateRevokeEpochs) => {
+  const handoffRefusalReason = (botId, sessionId, call, app, handoffConsent, fallbackName, gateRevokeEpochs, gateAnyRevokeEpoch) => {
     if (app !== undefined && isProtectedApp({
       name: app.name,
       id: app.id ?? (app.tentative === true ? app.name : undefined),
@@ -1639,8 +1658,11 @@ export function install(rt) {
     if (levelReason !== undefined) return { reason: levelReason }
     const currentBot = rt.botOf(botId)
     if (call.provider === 'cua' && app !== undefined && app.tentative === true && levelOf(currentBot) !== 'full') {
-      const epochProbe = { key: app.key, id: nonEmpty(app.name) }
-      if (isAppRevoking(botId, app) || (gateRevokeEpochs !== undefined && revokeEpochAdvanced(botId, epochProbe, gateRevokeEpochs))) {
+      // DSH getApp selectors may be a display name, bundle ID, absolute path, or PID
+      // whose resolved identity is not known until the provider returns. Any revoke
+      // in progress or completed for this Bot since gate entry must therefore refuse
+      // the tentative selector before the native provider can launch the app.
+      if (hasPendingRevokeForBot(botId) || (gateAnyRevokeEpoch !== undefined && botAnyRevokeEpochOf(botId) !== gateAnyRevokeEpoch)) {
         return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
       }
     }
@@ -1699,10 +1721,10 @@ export function install(rt) {
     }
     const gateStopEpoch = botStopEpochOf(bot.id)
     const gateTakeoverEpoch = botTakeoverEpochOf(bot.id)
-    const gateRevokeTarget = call.provider === 'cua' && app !== undefined && app.tentative === true
-      ? { key: app.key, id: nonEmpty(app.name) }
-      : app
-    const gateRevokeEpochs = gateRevokeTarget !== undefined ? captureRevokeEpochs(bot.id, gateRevokeTarget) : undefined
+    const gateOffEpoch = botOffEpochOf(bot.id)
+    const gateGlobalOffEpoch = globalOffEpoch
+    const gateAnyRevokeEpoch = botAnyRevokeEpochOf(bot.id)
+    const gateRevokeEpochs = app !== undefined ? captureRevokeEpochs(bot.id, app) : undefined
     const gateAbort = new AbortController()
     const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false }
     const previousSignal = exec.signal
@@ -1727,7 +1749,7 @@ export function install(rt) {
       let handoffConsent
       // Every refusal is decided before a lease is taken.
       if (call.provider === 'cua' && app !== undefined && app.tentative === true && level !== 'full') {
-        if (isAppRevoking(bot.id, app)) {
+        if (hasPendingRevokeForBot(bot.id)) {
           return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         }
       }
@@ -1792,7 +1814,7 @@ export function install(rt) {
       const interrupted = gateInterruptedReason()
       if (interrupted !== undefined) return { kind: 'deny', reason: interrupted }
       const freshPreNextApp = targetAppOf(exec, call) ?? app
-      const handoffRefusal = handoffRefusalReason(bot.id, sessionId, call, freshPreNextApp, handoffConsent, bot.name, gateRevokeEpochs)
+      const handoffRefusal = handoffRefusalReason(bot.id, sessionId, call, freshPreNextApp, handoffConsent, bot.name, gateRevokeEpochs, gateAnyRevokeEpoch)
       if (handoffRefusal !== undefined) {
         return { kind: 'deny', reason: handoffRefusal.reason, ...(handoffRefusal.info !== undefined ? { info: handoffRefusal.info } : {}) }
       }
@@ -1837,7 +1859,9 @@ export function install(rt) {
       const afterNext = gateInterruptedReason()
       const afterNextRefusal = afterNext !== undefined
         ? { reason: afterNext }
-        : handoffRefusalReason(bot.id, sessionId, call, freshAfterNextApp, handoffConsent, bot.name, gateRevokeEpochs)
+        : (botOffEpochOf(bot.id) !== gateOffEpoch || globalOffEpoch !== gateGlobalOffEpoch)
+          ? { reason: 'Computer use was turned off before this action could start.' }
+          : handoffRefusalReason(bot.id, sessionId, call, freshAfterNextApp, handoffConsent, bot.name, gateRevokeEpochs, gateAnyRevokeEpoch)
       if (afterNextRefusal !== undefined) {
         return { kind: 'deny', reason: afterNextRefusal.reason, ...(afterNextRefusal.info !== undefined ? { info: afterNextRefusal.info } : {}) }
       }
@@ -1850,6 +1874,9 @@ export function install(rt) {
           sessionId,
           stopEpoch: gateStopEpoch,
           takeoverEpoch: gateTakeoverEpoch,
+          offEpoch: gateOffEpoch,
+          globalOffEpoch: gateGlobalOffEpoch,
+          anyRevokeEpoch: gateAnyRevokeEpoch,
           handoffConsent,
           revokeEpochs: gateRevokeEpochs,
           fallbackName: bot.name,
@@ -1865,6 +1892,9 @@ export function install(rt) {
           sessionId,
           stopEpoch: gateStopEpoch,
           takeoverEpoch: gateTakeoverEpoch,
+          offEpoch: gateOffEpoch,
+          globalOffEpoch: gateGlobalOffEpoch,
+          anyRevokeEpoch: gateAnyRevokeEpoch,
           handoffConsent,
           revokeEpochs: gateRevokeEpochs,
           fallbackName: bot.name,
@@ -1925,6 +1955,8 @@ export function install(rt) {
         approved.botId !== botId
         || botStopEpochOf(botId) !== approved.stopEpoch
         || botTakeoverEpochOf(botId) !== approved.takeoverEpoch
+        || botOffEpochOf(botId) !== approved.offEpoch
+        || globalOffEpoch !== approved.globalOffEpoch
       ))
     ) {
       return trackRefuse('The computer-use action was stopped or cancelled before execution.')
@@ -1942,6 +1974,7 @@ export function install(rt) {
         approved.handoffConsent,
         approved.fallbackName ?? rt.botOf(botId)?.name ?? 'Bot',
         approved.revokeEpochs,
+        approved.anyRevokeEpoch,
       )
       if (trackAuthRefusal !== undefined) {
         return trackRefuse(trackAuthRefusal.reason, trackAuthRefusal.info)
@@ -2323,8 +2356,10 @@ export function install(rt) {
         resolvePendingAsksForBot(bot.id, 'full')
       }
       if (level === 'off') {
+        markOffEpoch(bot.id)
         abortCalls(bot.id)
         leases.releaseBot(bot.id)
+        clearBotUnexecutedLeases(bot.id)
         settleControl(bot.id)
       }
       refreshComputer()
@@ -2379,6 +2414,7 @@ export function install(rt) {
     const prePath = nonEmpty(initialGrant?.path) ?? nonEmpty(initialGrant?.executablePath)
     const preWanted = normName(initialGrant?.name ?? appKey)
     const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
+    markAnyRevokeEpoch(botId)
     markRevokeEpoch(botId, preAliases)
     const endPendingRevoke = beginPendingRevoke(botId, preAliases)
     let result

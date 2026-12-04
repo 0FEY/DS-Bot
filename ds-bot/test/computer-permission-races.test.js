@@ -1309,16 +1309,16 @@ test('completed revoke during getApp ask refuses before provider, app key upgrad
   }
 })
 
-test('macOS getApp path/PID selectors respect revoke, and newly resolved protected app is refused at dispatch even in Full mode', async (t) => {
-  // Part 1: getApp with absolute path or PID selector is blocked before provider when the app (with bundle ID) is revoked.
+test('macOS getApp path/PID selectors respect revoke without path/PID in grant, protected app is refused at dispatch, and Off->Full invalidates stale approval', async (t) => {
+  // Part 1: real DSH getApp returns only { appHandle, name, bundleId } (no path or pid);
+  // revoking by bundleId still blocks queued path and PID getApp selectors before native provider runs.
   {
-    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', path: '/System/Applications/Notes.app/Contents/MacOS/Notes', grantedAt: 1 }
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
     const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
     const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
-    // Seed sessionApps with pid 44 for Notes.
     await track(
-      { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-seed-pid' },
-      async () => ({ isError: false, value: { appHandle: 'h-seed', pid: 44, name: 'Notes', bundleId: 'com.apple.Notes', executablePath: '/System/Applications/Notes.app/Contents/MacOS/Notes' } }),
+      { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-seed-real' },
+      async () => ({ isError: false, value: { appHandle: 'h-seed', name: 'Notes', bundleId: 'com.apple.Notes' } }),
     )
     const execPath = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app/Contents/MacOS/Notes' } }, agent: { id: 'w1' }, callId: 'c-path-sel', token: Symbol('tPathSel') }
     const execPid = { name: 'cua', arguments: { method: 'getApp', params: { selector: 44 } }, agent: { id: 'w1' }, callId: 'c-pid-sel', token: Symbol('tPidSel') }
@@ -1354,5 +1354,22 @@ test('macOS getApp path/PID selectors respect revoke, and newly resolved protect
     assert.equal(executed, false, 'protected app resolved after gate must be refused at dispatch even in Full mode')
     assert.equal(res.isError, true)
     assert.match(res.content[0]?.text ?? '', /protected/)
+  }
+
+  // Part 3: Setting Bot level to Off invalidates pre-approved calls even if re-enabled to Full before computerTrack.
+  {
+    const { ctx, rt, gate } = await boot(t, { level: 'full' })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-off-reopen', token: Symbol('tOffReopen') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' }), true)
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' }), true)
+
+    let executed = false
+    const res = await track(exec, async () => { executed = true; return { isError: false, content: [] } })
+    assert.equal(executed, false, 'Off->Full toggle must invalidate pre-Off approvedGates entry')
+    assert.equal(res.isError, true)
+    assert.match(res.content[0]?.text ?? '', /stopped or cancelled/)
   }
 })
