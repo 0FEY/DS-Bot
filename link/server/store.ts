@@ -105,7 +105,8 @@ export class DeviceStore {
     this.saveTimer = setTimeout(() => {
       try {
         this.flush()
-      } catch {
+      } catch (error) {
+        console.warn('DS Bot link Server: failed to persist device store; will retry:', error instanceof Error ? error.message : String(error))
         // Keep dirty=true and retry on the next debounce window rather than crashing the relay.
         this.scheduleSave()
       }

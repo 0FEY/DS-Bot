@@ -10,6 +10,9 @@ const ttlDays = number('DSBOT_LINK_DEVICE_TTL_DAYS')
 const mbPerHour = number('DSBOT_LINK_MAX_MB_PER_HOUR')
 const rawSocketMode = env.DSBOT_LINK_SOCKET_MODE
 const parsedSocketMode = rawSocketMode && /^[0-7]{3,4}$/.test(rawSocketMode) ? parseInt(rawSocketMode, 8) : undefined
+if (rawSocketMode && parsedSocketMode === undefined) {
+  console.warn(`DS Bot link Server: ignoring invalid DSBOT_LINK_SOCKET_MODE="${rawSocketMode}" (expected octal like 0660).`)
+}
 
 const server = await startRelayServer({
   port: Number(env.PORT ?? 8787),

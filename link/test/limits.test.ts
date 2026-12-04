@@ -141,10 +141,13 @@ test('relay server supports listening on a Unix domain socket and validates sock
   await assert.rejects(startRelayServer({ socketPath: 'relative.sock' }), /Invalid Unix socket path/)
   await assert.rejects(startRelayServer({ socketPath: join(dir, 'bad:name.sock') }), /Invalid Unix socket path/)
   await assert.rejects(startRelayServer({ socketPath: join(dir, 'with space.sock') }), /Invalid Unix socket path/)
+  await assert.rejects(startRelayServer({ socketPath: join(dir, 'caret^name.sock') }), /Invalid Unix socket path/)
+  await assert.rejects(startRelayServer({ socketPath: join(dir, 'nonascii-é.sock') }), /Invalid Unix socket path/)
+  await assert.rejects(startRelayServer({ socketPath: `${dir}/${'a'.repeat(120)}.sock` }), /sun_path limit/)
 
   const regularFile = join(dir, 'keep.txt')
   writeFileSync(regularFile, 'do-not-delete')
-  await assert.rejects(startRelayServer({ socketPath: regularFile }), /Refusing to remove non-socket path/)
+  await assert.rejects(startRelayServer({ socketPath: regularFile, trustProxy: true }), /Refusing to remove non-socket path/)
   assert.equal(readFileSync(regularFile, 'utf8'), 'do-not-delete')
 
   const socketPath = join(dir, 'relay.sock')
@@ -152,6 +155,8 @@ test('relay server supports listening on a Unix domain socket and validates sock
   try {
     assert.equal(server.url, `ws+unix://${socketPath}:/v1/link`)
     assert.equal(statSync(socketPath).mode & 0o777, 0o660)
+    // A second server must not unlink or hijack an actively listening socket.
+    await assert.rejects(startRelayServer({ socketPath, trustProxy: true }), { code: 'EADDRINUSE' })
     const health = await new Promise<{ status: number; body: string }>((resolve, reject) => {
       const req = httpRequest({ socketPath, path: '/healthz', method: 'GET' }, res => {
         let body = ''
@@ -165,6 +170,7 @@ test('relay server supports listening on a Unix domain socket and validates sock
     assert.deepEqual(health, { status: 200, body: 'ok\n' })
     assert.equal(await hello(server.url, device(), { 'x-forwarded-for': '198.51.100.42' }), 'hello.ack')
   } finally {
+    await server.close()
     await server.close()
   }
   assert.equal(existsSync(socketPath), false)
