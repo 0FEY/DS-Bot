@@ -986,6 +986,124 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when lock is lost')
     assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact when lock is lost')
   }
+
+  // 4. R4 P1-3: A concurrent part-switch transaction queued ahead of deleteRoom's save
+  //    publishes a brand-new part `r5` AFTER deleteRoom's archive scan finished and
+  //    BEFORE `stageDelete` runs. When archiving `r5` fails with EIO, `deleteRoom` MUST
+  //    abort before committing disk deletion so `r1` stays intact in memory & on disk
+  //    and retrying after EIO clears archives `r5` and succeeds cleanly.
+  {
+    const { stop, home, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before switch race\n')
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failR5 = true
+    let releaseQueuedSwitch
+    const queuedSwitchStarted = new Promise((resolve) => {
+      const realWriteFile = fsp.writeFile
+      let pauseFirstSave = true
+      fsp.writeFile = async (file, ...rest) => {
+        if (pauseFirstSave && String(file).startsWith(join(home, 'state.json'))) {
+          pauseFirstSave = false
+          resolve()
+          await new Promise(r => { releaseQueuedSwitch = r })
+        }
+        return realWriteFile(file, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        fsp.writeFile = realWriteFile
+        syncBuiltinESMExports()
+      })
+    })
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      if (sid === 'r5' && failR5) throw Object.assign(new Error('EIO: r5 archive failed'), { code: 'EIO' })
+      return realArchive(sid, opts)
+    }
+    // Start a prior transactional save (simulating parts.js moveOn) that commits `r5`
+    // right before deleteRoom's own transactional save runs on `writing`.
+    const priorSwitch = rt.save({
+      required: true,
+      stage: () => {
+        const room = rt.state.rooms.r1
+        const prevSessionId = room.sessionId
+        const prevParts = [...(room.parts ?? [])]
+        room.parts = [...prevParts, { sessionId: prevSessionId, endedAt: Date.now() }]
+        room.sessionId = 'r5'
+        return () => {
+          room.sessionId = prevSessionId
+          room.parts = prevParts
+        }
+      },
+      commit: () => {
+        const room = rt.state.rooms.r1
+        room.parts = [...(room.parts ?? []), { sessionId: room.sessionId, endedAt: Date.now() }]
+        room.sessionId = 'r5'
+      },
+    })
+    await queuedSwitchStarted
+    // Start deleteRoom while `priorSwitch` is in flight: deleteRoom finishes its initial
+    // archive scan (which does NOT see `r5` yet), then queues behind `priorSwitch`.
+    const delPromise = rt.deleteRoom('r1')
+    await settle()
+    releaseQueuedSwitch()
+    await priorSwitch
+    await assert.rejects(delPromise, /EIO: r5 archive failed/)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory when newly published r5 fails to archive')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when newly published r5 fails to archive')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
+    // Retry succeeds once EIO clears and archives `r5`.
+    failR5 = false
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+    assert.ok(archived.some(([sid]) => sid === 'r5'))
+  }
+
+  // 5. R4 P1-4: Pausing state.json write during deleteRoom, deleting state.lock, and
+  //    letting the SAME process reclaim state.lock (incrementing lockLeaseSerial while
+  //    lockEpoch stays unchanged) must still reject deleteRoom with ELOCKLOST and leave
+  //    the room intact on disk and in memory.
+  {
+    const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before same-pid reclaim\n')
+    const realWriteFile = fsp.writeFile
+    let releaseDeleteWrite
+    const deleteWritePaused = new Promise((resolve) => {
+      let pauseOnce = true
+      fsp.writeFile = async (file, ...rest) => {
+        if (pauseOnce && String(file).startsWith(join(home, 'state.json'))) {
+          pauseOnce = false
+          resolve()
+          await new Promise(r => { releaseDeleteWrite = r })
+        }
+        return realWriteFile(file, ...rest)
+      }
+      syncBuiltinESMExports()
+    })
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    const delPromise = rt.deleteRoom('r1')
+    await deleteWritePaused
+    // Remove state.lock and let the same process reclaim it via refresh().
+    rmSync(join(home, 'state.lock'), { force: true })
+    await rt.refresh()
+    releaseDeleteWrite()
+    await assert.rejects(delPromise, err => err?.code === 'ELOCKLOST')
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must stay in memory after lease continuity break')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must stay on disk after lease continuity break')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact')
+  }
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {

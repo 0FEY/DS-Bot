@@ -597,32 +597,42 @@ export function createRunCoordinator(rt, auth) {
     return past !== undefined && past.botId === undefined && past.roomId === room.id
   }
 
-  // A group Run's prompt can ONLY move forward along the room's part chain: from its
-  // admission Session (`tracker.run.sessionId`) to a successor part published AFTER
-  // admission (either strictly later in `[...room.parts, rt.sessionOfRoom(room)]` or
-  // linked through `state.switching[cursor].next`). A historical part that rotated out
-  // BEFORE admission is never a successor — even if it starts an unrelated turn after
-  // `admittedSeq`, its events do not belong to this Run's prompt.
-  const isPromptOrchestratorSuccessor = (tracker, room, sid) => {
-    const admissionSid = tracker.run.sessionId
-    if (admissionSid === undefined || sid === undefined || sid === admissionSid) return false
+  // Collect every orchestrator Session that can belong to this Run's prompt: the
+  // admission Session itself plus every successor part published AFTER admission
+  // (strictly later in `[...room.parts, rt.sessionOfRoom(room)]` or linked forward
+  // through `state.switching[cursor].next`). Historical parts that rotated out BEFORE
+  // admission are excluded, while intermediate parts across consecutive switches are
+  // all included so neither error attribution nor live-turn settlement checks miss them.
+  const promptOrchestratorSids = (tracker, room) => {
+    const sids = new Set()
+    const admissionSid = tracker?.run.sessionId
+    if (admissionSid === undefined) return sids
+    sids.add(admissionSid)
     const chain = [...(room?.parts ?? []).map(part => part?.sessionId), rt.sessionOfRoom?.(room)].filter(Boolean)
     const admissionIdx = chain.lastIndexOf(admissionSid)
-    if (admissionIdx !== -1 && chain.indexOf(sid, admissionIdx + 1) !== -1) return true
-    const seen = new Set([admissionSid])
-    let cursor = admissionSid
-    while (cursor !== undefined) {
-      const next = state.switching?.[cursor]?.next
-      if (typeof next !== 'string' || next === '' || seen.has(next)) break
-      if (next === sid) return true
-      seen.add(next)
-      cursor = next
+    if (admissionIdx !== -1) {
+      for (let i = admissionIdx + 1; i < chain.length; i += 1) sids.add(chain[i])
     }
-    return false
+    const queue = [...sids]
+    while (queue.length > 0) {
+      const cursor = queue.shift()
+      const next = state.switching?.[cursor]?.next
+      if (typeof next === 'string' && next !== '' && !sids.has(next)) {
+        sids.add(next)
+        queue.push(next)
+      }
+    }
+    return sids
+  }
+
+  const isPromptOrchestratorSuccessor = (tracker, room, sid) => {
+    const admissionSid = tracker?.run.sessionId
+    if (admissionSid === undefined || sid === undefined || sid === admissionSid) return false
+    return promptOrchestratorSids(tracker, room).has(sid)
   }
 
   const isPromptOrchestratorSid = (tracker, room, sid) => sid !== undefined
-    && (sid === tracker.run.sessionId || isPromptOrchestratorSuccessor(tracker, room, sid))
+    && promptOrchestratorSids(tracker, room).has(sid)
 
   // Only the prompt-consuming turn and its post-rotation continuations own the prompt.
   // Dispatch requires an idle orchestrator Session, so the turn live at admission IS
@@ -644,18 +654,33 @@ export function createRunCoordinator(rt, auth) {
       && turnInfo.startedSeq > tracker.admittedSeq
   }
 
+  function extractEventTextBlocks(content) {
+    if (typeof content === 'string') return content.trim()
+    if (!Array.isArray(content)) return ''
+    return content
+      .map(block => (typeof block === 'string' ? block : (typeof block?.text === 'string' ? block.text : '')))
+      .filter(Boolean)
+      .join('\n')
+      .trim()
+  }
+
   function relayFailureFromEvent(data) {
     const raw = data?.error ?? data?.message?.error
     if (raw && typeof raw === 'object') {
       const fail = turnFailure(raw)
+      const detail = (typeof raw.message === 'string' && raw.message.trim() !== '' ? raw.message.trim() : '')
+        || (typeof raw.reason === 'string' && raw.reason.trim() !== '' ? raw.reason.trim() : '')
+        || (typeof fail.message === 'string' && fail.message.trim() !== '' ? fail.message.trim() : '')
+        || extractEventTextBlocks(data?.message?.content)
+        || extractEventTextBlocks(data?.content)
       return {
-        code: fail.code ?? 'bot/turn-failed',
-        message: fail.message || 'The group relay failed before delivering the message',
+        code: (typeof raw.code === 'string' && raw.code.trim() !== '' ? raw.code.trim() : fail.code) ?? 'bot/turn-failed',
+        message: detail || 'The group relay failed before delivering the message',
       }
     }
-    const text = typeof raw === 'string' && raw.trim() !== ''
-      ? raw.trim()
-      : (typeof data?.message?.content === 'string' && data.message.content.trim() !== '' ? data.message.content.trim() : '')
+    const text = (typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : '')
+      || extractEventTextBlocks(data?.message?.content)
+      || extractEventTextBlocks(data?.content)
     return { code: 'bot/turn-failed', message: text || 'The group relay failed before delivering the message' }
   }
 
@@ -1132,8 +1157,13 @@ export function createRunCoordinator(rt, auth) {
     const roomObject = rt.roomOf(roomId)
     const orchestratorSid = rt.sessionOfRoom?.(roomObject)
     if (orchestratorSid !== undefined && rt.live?.get(orchestratorSid)?.turn !== undefined) return false
-    const dispatchSid = tracker?.run.sessionId
-    if (dispatchSid !== undefined && dispatchSid !== orchestratorSid && rt.live?.get(dispatchSid)?.turn !== undefined) return false
+    // Check EVERY orchestrator Session from this Run's admission Session onward
+    // (including intermediate rotated parts across consecutive switches, not just the
+    // admission Session and current Session): a live turn on any intermediate part can
+    // still be relaying or handing off the Run's prompt.
+    for (const sid of promptOrchestratorSids(tracker, roomObject)) {
+      if (rt.live?.get(sid)?.turn !== undefined || liveSessionTurns.has(sid)) return false
+    }
     if (roomObject !== undefined && (rt.workingInRoom?.(roomObject)?.length ?? 0) > 0) return false
     const working = rt.roomWorkView?.()[roomId] ?? []
     if (working.length > 0) return false
@@ -1263,6 +1293,7 @@ export function createRunCoordinator(rt, auth) {
   let offSessionEvent = null
   let offStreamEvent = null
   let sessionTurns = new WeakMap()
+  let liveSessionTurns = new Map()
 
   function bindChatTurn(tracker, sid, turn) {
     tracker.chatTurn = turn
@@ -1326,9 +1357,15 @@ export function createRunCoordinator(rt, auth) {
   function handleSessionEvent(session, event) {
     const sid = session?.id
     if (!sid || !event) return
-    if (event.type === 'turn/start') sessionTurns.set(session, { number: event.data.turn, startedSeq: ++sessionEventSeq })
+    if (event.type === 'turn/start') {
+      sessionTurns.set(session, { number: event.data.turn, startedSeq: ++sessionEventSeq })
+      liveSessionTurns.set(sid, event.data?.turn ?? true)
+    }
     const turn = sessionTurns.get(session)
-    if (event.type === 'turn/end' && event.data?.turn === turn?.number) sessionTurns.delete(session)
+    if (event.type === 'turn/end') {
+      if (event.data?.turn === turn?.number) sessionTurns.delete(session)
+      if (event.data?.turn === undefined || liveSessionTurns.get(sid) === event.data.turn) liveSessionTurns.delete(sid)
+    }
 
     // 1. Match freshly queued user/message by rpcId so we bind exact session/part even after fg-handoff.
     if (event.type === 'user/message') {
@@ -1457,30 +1494,46 @@ export function createRunCoordinator(rt, auth) {
           // errors); for programmatic `run_code` PTC dispatches, do NOT mark
           // `relaySeen` on `-start` — wait for a non-error `tool/ptc-dispatch`
           // completion (or drained inbox evidence).
-          if (promptOrchestrator && event.type === 'tool/call' && event.data?.name === 'group_relay') {
-            if (event.data?.callId !== undefined) (tracker.relayCallIds ??= new Set()).add(event.data.callId)
-            tracker.relaySeen = true
+          if (promptOrchestrator && event.type === 'tool/call') {
+            if (event.data?.name === 'group_relay') {
+              if (event.data?.callId !== undefined) (tracker.relayCallIds ??= new Set()).add(event.data.callId)
+              tracker.relaySeen = true
+            } else if (event.data?.name === 'run_code') {
+              if (event.data?.callId !== undefined) (tracker.ptcCallIds ??= new Set()).add(event.data.callId)
+            }
           }
           syncRoomLines(tracker)
         } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch' || event.type === 'turn/end') {
           tracker.roomHeardActivity = true
           if (promptOrchestrator && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay') {
-            if (event.data?.isError === true || event.data?.error !== undefined) {
+            if (event.data?.isError === true || event.data?.ok === false || event.data?.error != null) {
               tracker.relayFailure = relayFailureFromEvent(event.data)
             } else {
               tracker.relaySeen = true
               tracker.relayFailure = undefined
             }
           } else if (promptOrchestrator && event.type === 'tool/result') {
-            const callId = event.data?.message?.toolCallId ?? event.data?.callId
-            if (event.data?.name === 'group_relay' || (callId !== undefined && tracker.relayCallIds?.has(callId))) {
-              if (event.data?.isError === true || event.data?.message?.isError === true || event.data?.error !== undefined) {
+            const callId = event.data?.message?.source?.callId ?? event.data?.message?.toolCallId ?? event.data?.callId
+            const toolName = event.data?.name ?? event.data?.message?.toolName ?? event.data?.message?.name
+            const isError = event.data?.isError === true
+              || event.data?.message?.isError === true
+              || event.data?.message?.ok === false
+              || event.data?.error != null
+              || event.data?.message?.error != null
+            if (toolName === 'group_relay' || (callId !== undefined && tracker.relayCallIds?.has(callId))) {
+              if (isError) {
                 tracker.relayFailure = relayFailureFromEvent(event.data)
                 tracker.relaySeen = false
               } else {
                 tracker.relaySeen = true
                 tracker.relayFailure = undefined
               }
+            } else if (isError && (toolName === 'run_code' || (callId !== undefined && tracker.ptcCallIds?.has(callId)))) {
+              // If `run_code` fails BEFORE issuing any `group_relay` sub-call, there is
+              // only this outer `tool/result`. Record the failure so normal turn/end with
+              // an undelivered inbox prompt fails instead of completing with empty output;
+              // a subsequent successful `group_relay` (or drained inbox) overrides it.
+              tracker.relayFailure = relayFailureFromEvent(event.data)
             }
           }
           syncRoomLines(tracker)
@@ -1679,6 +1732,7 @@ export function createRunCoordinator(rt, auth) {
     offStreamEvent?.()
     offStreamEvent = null
     sessionTurns = new WeakMap()
+    liveSessionTurns = new Map()
   }
 
   // Track approval open/settled transitions for active runs.

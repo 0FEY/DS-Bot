@@ -2597,6 +2597,156 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
     assert.match(String(settled.error?.message ?? ''), /relay refused by policy/)
     assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'undelivered prompt must be withdrawn on failure')
   }
+
+  // 3. R4 P1-1: Consecutive part switches (`r1` -> `r1-part2` -> `r1-part3`) while the
+  //    intermediate part `r1-part2` still has a live turn. Ending `r1` must NOT settle
+  //    the Run early or withdraw the prompt until `r1-part2` finishes relaying.
+  {
+    let finishIntermediateTurn
+    let inboxBeforeIntermediateRelay = -1
+    const h = createHarness(undefined, {
+      onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        // Consecutive switches: r1 -> r1-part2 -> r1-part3.
+        h.ensureSession('r1-part2')
+        h.ensureSession('r1-part3')
+        room.parts = [...(room.parts ?? []), { sessionId: 'r1', endedAt: Date.now() }, { sessionId: 'r1-part2', endedAt: Date.now() }]
+        room.sessionId = 'r1-part3'
+        rt.pastOwners.set('r1', { roomId: 'r1' })
+        rt.pastOwners.set('r1-part2', { roomId: 'r1' })
+        // Intermediate part r1-part2 opens a live continuation turn BEFORE r1 ends.
+        emitSessionEvent('r1-part2', { type: 'turn/start', seq: nextSeq(), time: Date.now(), data: { turn: 1 } })
+        // Admission part r1 ends while r1-part2 is still live and r1-part3 is idle.
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        finishIntermediateTurn = async () => {
+          inboxBeforeIntermediateRelay = (rt.roomInbox.get('r1') ?? []).length
+          const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+          const agent = h.agents.get('r1-part2')
+          await relay.execute({ roundId: 'round-mid-part' }, { agent, callId: 'c_mid_part', concludeTurn: () => {} })
+          emitSessionEvent('r1-part2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        }
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerMid', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Consecutive switch test', wait: 0 }),
+    })
+    assert.equal(res.status, 202)
+    const { runId } = await res.json()
+    await delay(40)
+    const mid = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+    assert.equal(mid.status, 'running', JSON.stringify(mid))
+    await finishIntermediateTurn()
+    assert.equal(inboxBeforeIntermediateRelay, 1, 'prompt must stay in inbox while intermediate part is live')
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  }
+
+  // 4. R4 P1-2: Outer `run_code` fails BEFORE issuing any `group_relay` sub-call, leaving
+  //    only an outer failing `tool/result` followed by normal `turn/end(completed)`.
+  //    Must settle as `failed` with the run_code error and withdraw the undelivered prompt.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rc_1', name: 'run_code' } })
+        emitSessionEvent(sessionId, {
+          type: 'tool/result', seq: nextSeq(), time: Date.now(),
+          data: {
+            message: { source: { callId: 'rc_1' }, isError: true, content: [{ type: 'text', text: 'Error: ReferenceError in program before relay' }] },
+          },
+        })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerRC', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Run code fail before relay', wait: 0 }),
+    })
+    assert.ok(res.status === 200 || res.status === 202)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /ReferenceError in program before relay/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+  }
+
+  // 5. R4 P2: Direct `group_relay` failure preserves SDK `error.reason` (matched via
+  //    `message.source.callId`), AND a same-turn retry that succeeds clears `relayFailure`
+  //    and settles `completed`.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_sdk_1', name: 'group_relay' } })
+        emitSessionEvent(sessionId, {
+          type: 'tool/result', seq: nextSeq(), time: Date.now(),
+          data: {
+            message: { source: { callId: 'rel_sdk_1' }, isError: true, content: [] },
+            error: { code: 'TOOL_DENIED', reason: 'explicit sdk relay reason' },
+          },
+        })
+        if (text === 'Direct fail then retry') {
+          const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+          const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+          emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_sdk_2', name: 'group_relay' } })
+          await relay.execute({ roundId: 'round-retry-ok' }, { agent, callId: 'rel_sdk_2', concludeTurn: () => {} })
+          emitSessionEvent(sessionId, {
+            type: 'tool/result', seq: nextSeq(), time: Date.now(),
+            data: { message: { source: { callId: 'rel_sdk_2' }, isError: false, content: 'ok' } },
+          })
+        }
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerSDK', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const poll = async (runId) => {
+      for (let i = 0; i < 100; i += 1) {
+        const cur = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+        if (cur.status === 'completed' || cur.status === 'failed' || cur.status === 'stopped') return cur
+        await delay(15)
+      }
+      throw new Error('run did not settle')
+    }
+    const failRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Direct fail only', wait: 0 }),
+    })
+    const failedRun = await poll((await failRes.json()).runId)
+    assert.equal(failedRun.status, 'failed', JSON.stringify(failedRun))
+    assert.equal(failedRun.error?.code, 'TOOL_DENIED')
+    assert.match(String(failedRun.error?.message ?? ''), /explicit sdk relay reason/)
+
+    const retryRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Direct fail then retry', wait: 0 }),
+    })
+    const retriedRun = await poll((await retryRes.json()).runId)
+    assert.equal(retriedRun.status, 'completed', JSON.stringify(retriedRun))
+  }
 })
 
 test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {

@@ -1532,30 +1532,6 @@ export function install(rt) {
     // whole — and its memory still live — so the caller can retry safely. The loop
     // converges: every pass either archives at least one new Session or ends it.
     const archiveIds = new Set()
-    let archiveFailure
-    for (;;) {
-      const pending = [...collectRoomSessionIds()].filter(sessionId => !archiveIds.has(sessionId))
-      if (pending.length === 0) break
-      for (const sid of pending) {
-        if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
-        archiveIds.add(sid)
-        try {
-          await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
-        } catch (error) {
-          if (error?.name === 'WorkspaceUnknownSessionError') continue
-          archiveFailure ??= error
-        }
-      }
-    }
-    if (archiveFailure !== undefined) throw archiveFailure
-    if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
-
-    // Transactional state commit: snapshot the deletion without mutating in-memory
-    // `state.rooms[room.id]` until `state.json` is durably written under the lock.
-    // On EIO, ELOCKLOST, or read-only lock loss, `stageDelete` reverts synchronously
-    // before any I/O and `commit` never runs — so the room stays whole in memory and
-    // on disk, a later unrelated save does not silently drop it, live group memory
-    // remains untouched, and a retry of `deleteRoom(room.id)` finds the room cleanly.
     const sessionStateMaps = () => [
       state.switching,
       state.questions,
@@ -1564,7 +1540,7 @@ export function install(rt) {
       state.closedCardSeqs,
       state.exchangeTurns,
     ].filter(Boolean)
-    let committedSids = collectRoomSessionIds()
+    let committedSids = new Set()
     const removeRoomFromState = (sids = committedSids) => {
       // The canonical id keys the room everywhere: `roomOf` also resolves the group's
       // current Session id, so the raw argument can be a Session id whose `delete` and
@@ -1574,8 +1550,8 @@ export function install(rt) {
         for (const sid of sids) delete map[sid]
       }
     }
-    const stageDelete = () => {
-      committedSids = collectRoomSessionIds()
+    const stageDelete = (currentSids) => {
+      committedSids = currentSids
       const savedRoom = Object.hasOwn(state.rooms, room.id) ? state.rooms[room.id] : undefined
       const savedEntries = []
       for (const map of sessionStateMaps()) {
@@ -1615,15 +1591,58 @@ export function install(rt) {
         }
       }
     }
+    const retryStageError = Object.assign(new Error('New room session appeared before deletion commit'), { retryStage: true })
     let committed = false
-    await rt.save({
-      required: true,
-      stage: stageDelete,
-      commit: () => {
-        committed = true
-        removeRoomFromState(committedSids)
-      },
-    })
+    // Combined fixed-point archive + transactional state commit loop:
+    // 1. Archive every Session currently named by `room` (rejecting on any archive I/O
+    //    error while the room is still intact in memory and on disk).
+    // 2. Enter `store.js`'s serialized `writing` queue under `lease: writeLease`. Right
+    //    inside `stage` — synchronously at the head of `writing`, AFTER any earlier
+    //    queued part-switch commit and BEFORE any disk write — re-verify that every
+    //    Session on `room` is already in `archiveIds`. If a concurrent part switch
+    //    published a fresh Session while we awaited `writing`, abort the write before
+    //    touching disk and loop back to archive the new Session first.
+    for (;;) {
+      let archiveFailure
+      for (;;) {
+        const pending = [...collectRoomSessionIds()].filter(sessionId => !archiveIds.has(sessionId))
+        if (pending.length === 0) break
+        for (const sid of pending) {
+          if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
+          archiveIds.add(sid)
+          try {
+            await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
+          } catch (error) {
+            if (error?.name === 'WorkspaceUnknownSessionError') continue
+            archiveFailure ??= error
+          }
+        }
+      }
+      if (archiveFailure !== undefined) throw archiveFailure
+      if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
+      committedSids = collectRoomSessionIds()
+      try {
+        await rt.save({
+          required: true,
+          lease: writeLease,
+          stage: () => {
+            const currentSids = collectRoomSessionIds()
+            for (const sid of currentSids) {
+              if (!archiveIds.has(sid)) throw retryStageError
+            }
+            return stageDelete(currentSids)
+          },
+          commit: () => {
+            committed = true
+            removeRoomFromState(committedSids)
+          },
+        })
+        break
+      } catch (error) {
+        if (error === retryStageError) continue
+        throw error
+      }
+    }
     if (!committed) removeRoomFromState(committedSids)
 
     // The room removal is now durable on disk and committed in memory. Capture what
