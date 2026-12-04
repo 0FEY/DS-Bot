@@ -21,10 +21,10 @@
 // the lock.
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, ftruncateSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, ftruncateSync, linkSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { hostname } from 'node:os'
-import { win32 } from 'node:path'
+import { basename, dirname, join, win32 } from 'node:path'
 
 export function pidAlive(pid) {
   // POSIX treats 0 (current process group) and negative pids (process groups / all
@@ -379,22 +379,42 @@ export function homeLock(path, {
     held.add(release)
   }
 
-  const tryCreateLock = () => {
-    if (tombstoned) {
-      token = randomUUID()
-      tombstoned = false
-    }
-    try {
-      writeFileSync(path, JSON.stringify(makeRecord()), { flag: 'wx' })
-      activateHeld()
-      return true
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
-      return false
-    }
-  }
-
+  // Publish a complete JSON payload at `filePath` exclusively (never exposing an
+  // empty half-written file that another process could classify as a dead null lock
+  // after `staleMs`). Uses kernel-atomic `linkSync(tmp, filePath)` (EEXIST on race)
+  // on POSIX/NTFS, falling back to `openSync(filePath, 'wx')` only on filesystems
+  // that reject hard links (`ENOSYS`/`EPERM`/`EXDEV`/`ENOTSUP`).
   const createExclusiveFile = (filePath, payload) => {
+    const serialized = JSON.stringify(payload)
+    const tmpPath = `${filePath}.tmp.${pid}.${randomUUID()}`
+    let tmpCreated = false
+    try {
+      let fd
+      try {
+        fd = openSync(tmpPath, 'wx')
+        tmpCreated = true
+        writeSync(fd, serialized, undefined, 'utf8')
+      } finally {
+        if (fd !== undefined) {
+          try { closeSync(fd) } catch {}
+        }
+      }
+      try {
+        linkSync(tmpPath, filePath)
+        return true
+      } catch (linkError) {
+        if (linkError?.code === 'EEXIST') return false
+        if (linkError?.code !== 'ENOSYS' && linkError?.code !== 'EPERM' && linkError?.code !== 'EXDEV' && linkError?.code !== 'ENOTSUP') {
+          throw linkError
+        }
+      }
+    } finally {
+      if (tmpCreated) {
+        try { unlinkSync(tmpPath) } catch {}
+      }
+    }
+    // Fallback for filesystems without hard-link support: write exclusively and
+    // verify our own token still sits at `filePath` (not already superseded).
     let fd
     try {
       fd = openSync(filePath, 'wx')
@@ -403,7 +423,7 @@ export function homeLock(path, {
       throw error
     }
     try {
-      writeSync(fd, JSON.stringify(payload), undefined, 'utf8')
+      writeSync(fd, serialized, undefined, 'utf8')
       return true
     } catch (error) {
       try { closeSync(fd) } catch {}
@@ -415,6 +435,16 @@ export function homeLock(path, {
         try { closeSync(fd) } catch {}
       }
     }
+  }
+
+  const tryCreateLock = () => {
+    if (tombstoned) {
+      token = randomUUID()
+      tombstoned = false
+    }
+    if (!createExclusiveFile(path, makeRecord())) return false
+    activateHeld()
+    return true
   }
 
   const sameLockTarget = (expected, current, expectedStat, currentStat) => {
@@ -469,16 +499,43 @@ export function homeLock(path, {
     }
   }
 
+  // List every existing reclaim guard file for `guardKey` (ignoring `.tmp.` staging
+  // files), sorted by generation (`gen = 0` for `.reclaim.<key>`, `gen = N` for
+  // `.reclaim.<key>.<N>`). Scanning the directory eliminates any fixed generation cap
+  // so recovery succeeds in one pass even after arbitrarily many crashed reclaimers.
+  const listGuardsFor = (guardKey) => {
+    const dir = dirname(path)
+    const exact = `${basename(path)}.reclaim.${guardKey}`
+    const numberedPrefix = `${exact}.`
+    let names
+    try {
+      names = readdirSync(dir)
+    } catch {
+      return []
+    }
+    const found = []
+    for (const name of names) {
+      if (name === exact) {
+        found.push({ gen: 0, path: join(dir, name) })
+        continue
+      }
+      if (!name.startsWith(numberedPrefix)) continue
+      const suffix = name.slice(numberedPrefix.length)
+      if (!/^[1-9]\d*$/.test(suffix)) continue
+      const gen = Number(suffix)
+      if (Number.isSafeInteger(gen)) found.push({ gen, path: join(dir, name) })
+    }
+    found.sort((a, b) => a.gen - b.gen)
+    return found
+  }
+
   // Atomically reclaim a dead/stale/released lock file behind a per-target,
-  // generation-stamped exclusive guard (`O_CREAT | O_EXCL`).
-  // If a prior reclaimer crashed leaving guard `gen`, contenders never unlink the
-  // dead guard before taking ownership: they race `O_CREAT | O_EXCL` on `gen + 1`,
-  // then re-verify that every earlier dead guard `0..gen-1` still matches its exact
-  // dead snapshot before touching `path`. Because cleanup ALWAYS unlinks `0..gen-1`
-  // BEFORE unlinking `gen`, holding `gen` with intact dead `0..gen-1` guarantees at
-  // most one live reclaimer is ever in the critical section (no second-tier clear lock
-  // and no unlink race).
-  const MAX_RECLAIM_GEN = 16
+  // generation-stamped exclusive guard published atomically via `linkSync`.
+  // Contenders never unlink dead guards before acquiring `maxExistingGen + 1`; after
+  // publishing their own guard, they re-scan every guard for `guardKey` to confirm
+  // no new/live contender exists at any generation and every prior dead guard still
+  // matches its exact dead snapshot. Cleanup ALWAYS unlinks prior dead guards BEFORE
+  // unlinking own guard, guaranteeing at most one live reclaimer in the critical section.
   const tryReclaimStale = (holder, holderStat) => {
     const guardKey = reclaimGuardKey(holder, holderStat)
     const guardPathFor = gen => (gen === 0 ? `${path}.reclaim.${guardKey}` : `${path}.reclaim.${guardKey}.${gen}`)
@@ -491,29 +548,36 @@ export function homeLock(path, {
       at: now(),
       ...(ownProcessStart() !== undefined ? { pidStart: ownProcessStart() } : {}),
     }
-    const deadPriorGuards = []
-    let acquiredGen = -1
-    let liveBlocker
-    for (let gen = 0; gen < MAX_RECLAIM_GEN; gen++) {
-      const gp = guardPathFor(gen)
-      if (createExclusiveFile(gp, guardRecord)) {
-        acquiredGen = gen
-        break
-      }
-      const guardHolder = readAt(gp)
-      if (guardHolder === undefined) return 'retry'
-      if (liveAt(gp, guardHolder)) {
-        liveBlocker = guardHolder
-        break
-      }
-      deadPriorGuards.push({ path: gp, holder: guardHolder, stat: statAt(gp) })
-    }
-    if (acquiredGen < 0) return liveBlocker ?? 'retry'
 
-    const ownGuardPath = guardPathFor(acquiredGen)
+    const existing = listGuardsFor(guardKey)
+    const deadPriorGuards = []
+    for (const entry of existing) {
+      const guardHolder = readAt(entry.path)
+      if (guardHolder === undefined) return 'retry'
+      if (liveAt(entry.path, guardHolder)) return guardHolder
+      deadPriorGuards.push({ gen: entry.gen, path: entry.path, holder: guardHolder, stat: statAt(entry.path) })
+    }
+    const nextGen = existing.length === 0 ? 0 : existing[existing.length - 1].gen + 1
+    const ownGuardPath = guardPathFor(nextGen)
+    if (!createExclusiveFile(ownGuardPath, guardRecord)) return 'retry'
+
     let enteredCritical = false
     try {
-      for (const prior of deadPriorGuards) {
+      // Confirm our own guard is intact and that the full set of guards for `guardKey`
+      // still consists solely of our own guard plus the exact dead snapshots observed
+      // before we acquired `nextGen` (no concurrent contender at any lower or higher gen).
+      if (readAt(ownGuardPath)?.token !== reclaimToken) return 'retry'
+      const afterGuards = listGuardsFor(guardKey)
+      const priorByPath = new Map(deadPriorGuards.map(g => [g.path, g]))
+      let seenOwn = false
+      let matchedPriors = 0
+      for (const entry of afterGuards) {
+        if (entry.path === ownGuardPath) {
+          seenOwn = true
+          continue
+        }
+        const prior = priorByPath.get(entry.path)
+        if (prior === undefined) return 'retry'
         const currentPrior = readAt(prior.path)
         const currentPriorStat = statAt(prior.path)
         if (currentPrior === undefined
@@ -521,7 +585,10 @@ export function homeLock(path, {
           || !sameLockTarget(prior.holder, currentPrior, prior.stat, currentPriorStat)) {
           return 'retry'
         }
+        matchedPriors += 1
       }
+      if (!seenOwn || matchedPriors !== deadPriorGuards.length) return 'retry'
+
       enteredCritical = true
       const current = read()
       if (current === undefined) {

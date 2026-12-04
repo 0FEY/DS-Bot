@@ -803,20 +803,20 @@ test('atomic stale-lock reclaim guard blocks concurrent unlinks, respects live g
     const winner = homeLock(path, { pid: 303, isAlive: pid => pid === 303 })
     const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 })
     t.after(() => { winner.release(); loser.release() })
-    const originalOpen = fs.openSync
+    const originalLink = fs.linkSync
     let winnerClaimed = false
-    fs.openSync = (file, ...args) => {
-      if (!winnerClaimed && file === `${path}.reclaim.t-dead-T3`) {
+    fs.linkSync = (existingPath, newPath, ...args) => {
+      if (!winnerClaimed && newPath === `${path}.reclaim.t-dead-T3`) {
         winnerClaimed = true
-        fs.openSync = originalOpen
+        fs.linkSync = originalLink
         syncBuiltinESMExports()
         assert.equal(winner.claim(), undefined, 'winner reclaims dead-T3 first')
       }
-      return originalOpen(file, ...args)
+      return originalLink(existingPath, newPath, ...args)
     }
     syncBuiltinESMExports()
     t.after(() => {
-      fs.openSync = originalOpen
+      fs.linkSync = originalLink
       syncBuiltinESMExports()
     })
     const conflict = loser.claim()
@@ -966,24 +966,24 @@ test('R3 P1-1: two reclaimers racing over a dead gen-0 guard use generation-stam
   const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 || pid === 202 })
   t.after(() => { winner.release(); loser.release() })
 
-  // Intercept loser right as it tries O_CREAT|O_EXCL on gen-1 guard: let winner claim
-  // completely (acquiring gen-1, replacing dead-gen-T with live pid 303, cleaning up
-  // gen-0 and gen-1), then let loser resume and acquire gen-1. Loser MUST see gen-0
-  // vanished/changed and abort without touching winner's live lock.
-  const originalOpen = fs.openSync
+  // Intercept loser right as it tries to publish gen-1 guard via atomic linkSync: let
+  // winner claim completely (acquiring gen-1, replacing dead-gen-T with live pid 303,
+  // cleaning up gen-0 and gen-1), then let loser resume. Loser MUST see gen-0 vanished
+  // and abort without touching winner's live lock.
+  const originalLink = fs.linkSync
   let winnerRan = false
-  fs.openSync = (file, ...args) => {
-    if (!winnerRan && file === `${path}.reclaim.t-dead-gen-T.1`) {
+  fs.linkSync = (existingPath, newPath, ...args) => {
+    if (!winnerRan && newPath === `${path}.reclaim.t-dead-gen-T.1`) {
       winnerRan = true
-      fs.openSync = originalOpen
+      fs.linkSync = originalLink
       syncBuiltinESMExports()
       assert.equal(winner.claim(), undefined, 'winner must claim through gen-1 guard')
     }
-    return originalOpen(file, ...args)
+    return originalLink(existingPath, newPath, ...args)
   }
   syncBuiltinESMExports()
   t.after(() => {
-    fs.openSync = originalOpen
+    fs.linkSync = originalLink
     syncBuiltinESMExports()
   })
 
@@ -993,4 +993,27 @@ test('R3 P1-1: two reclaimers racing over a dead gen-0 guard use generation-stam
   assert.equal(loser.owns(), false)
   assert.equal(winner.owns(), true, 'loser must never unlink winner lock after racing dead gen-0 guard')
   assert.deepEqual(readdirSync(home).filter(name => name.includes('.reclaim')), [])
+})
+
+test('R4 P2: recovery succeeds in one pass even after >16 crashed reclaim guards accumulate on disk', (t) => {
+  const home = tempHome(t)
+  const path = join(home, 'state.lock')
+  const old = new Date(Date.now() - 120_000)
+  writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-many-T', since: Date.now() - 120_000 }))
+  utimesSync(path, old, old)
+  for (let gen = 0; gen < 20; gen++) {
+    const gp = gen === 0 ? `${path}.reclaim.t-dead-many-T` : `${path}.reclaim.t-dead-many-T.${gen}`
+    writeFileSync(gp, JSON.stringify({ pid: 99999900 + gen, host: hostname(), token: `dead-G-${gen}`, targetToken: 'dead-many-T', at: Date.now() - 120_000 }))
+    utimesSync(gp, old, old)
+  }
+  const reclaimer = homeLock(path, { pid: 404, isAlive: pid => pid === 404 })
+  t.after(() => reclaimer.release())
+  assert.equal(reclaimer.claim(), undefined, 'claim() must automatically recover past >16 dead guards')
+  assert.equal(reclaimer.owns(), true)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 404)
+  assert.deepEqual(
+    readdirSync(home).filter(name => name.includes('.reclaim')),
+    [],
+    'all 20 dead prior guards and own gen-20 guard must be cleaned up',
+  )
 })
