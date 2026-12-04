@@ -418,7 +418,6 @@ export function install(rt) {
         reviewer.abort()
         linked.abort()
         if (request.signal === linked.signal) request.signal = original
-        rt.noteApproval?.(owner.ownerSessionId, undefined)
         settleCoordWait(entry.coordWait, entry, outcome, reviewed)
         const settledTaskId = entry.taskId ?? rt.taskOwners?.get(owner.sessionId)?.taskId ?? rt.taskOwners?.get(owner.ownerSessionId)?.taskId
         emit('settled', { id, outcome, ...(settledTaskId ? { taskId: settledTaskId } : {}) })
@@ -478,7 +477,6 @@ export function install(rt) {
       }
       entry.isAborted = () => original?.aborted === true
       pending.set(id, entry)
-      rt.noteApproval?.(owner.ownerSessionId, { tool: entry.tool, reason: entry.reason.slice(0, 200), ...(entry.privacy ? { privacy: true } : {}) })
       original?.addEventListener('abort', abort, { once: true })
       emit('open', view(entry))
       // "Always allow" is offered only for direct (non-subagent) Bot/group file-tool sandbox
