@@ -1155,10 +1155,10 @@ export function install(rt) {
       }
       list.push(sec)
     }
-    const entryOf = entryId => (entryId === state.mainBotIds[0] ? undefined : rt.botOf(entryId) ?? rt.roomOf(entryId) ?? rt.own(state.agents, entryId))
+    const entryOf = entryId => (entryId === state.mainBotIds[0] ? undefined : rt.botOf(entryId) ?? liveRoom(entryId) ?? rt.own(state.agents, entryId))
     if (Array.isArray(items)) {
       const keep = new Set(items)
-      for (const entry of [...Object.values(state.bots), ...Object.values(state.rooms), ...Object.values(state.agents)]) {
+      for (const entry of [...Object.values(state.bots), ...Object.values(state.rooms).filter(room => !deletingRooms.has(room.id)), ...Object.values(state.agents)]) {
         if (entry.sectionId === sec.id && !keep.has(entry.id)) delete entry.sectionId
       }
       for (const itemId of keep) {
@@ -1511,6 +1511,22 @@ export function install(rt) {
       writeLease = rt.teamWriteLease()
       rt.assertTeamWriteLease(writeLease)
     }
+    // Snapshot every Session the room currently names synchronously BEFORE the first
+    // `await`: a concurrent `deleteBot` can run `dropGroupSession(room, botId)` while
+    // `forgetRoomReports` / `stopCoordWorks` / `stopRoomTasks` await and remove
+    // `room.segments[botId]`; unioning `initialSessionIds` ensures `deleteRoom` still
+    // explicitly archives (and surfaces archive errors for) those historical segments.
+    const collectCurrentRoomSessionIds = () => [
+      rt.sessionOfRoom(room),
+      ...(room.parts ?? []).map(segment => segment?.sessionId),
+      ...Object.values(room.sessions ?? {}),
+      ...Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId),
+    ].filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
+    const initialSessionIds = new Set(collectCurrentRoomSessionIds())
+    const collectRoomSessionIds = () => new Set([
+      ...initialSessionIds,
+      ...collectCurrentRoomSessionIds(),
+    ])
     // Settle pending roomReports with their rich deletion notice BEFORE sweeping remaining
     // coordination works so `forgetRoomReports` still finds every open report.
     await rt.forgetRoomReports?.(room).catch(error => rt.warn('ds-bot: settling reports of deleted group %s failed: %s', room.name, error))
@@ -1518,14 +1534,6 @@ export function install(rt) {
     await stopCoordWorks({ roomId: room.id, reason: `Group "${room.name}" was deleted before it finished.`, by: 'roster:deleteRoom' })
     await rt.stopRoomTasks?.(room.id, 'group deleted')
       .catch(error => rt.warn('ds-bot: stopping tasks of deleted group %s failed: %s', room.name, error))
-    // Every Session the room record currently names: its current one and earlier parts,
-    // the members' current group Sessions and their earlier segments.
-    const collectRoomSessionIds = () => new Set([
-      rt.sessionOfRoom(room),
-      ...(room.parts ?? []).map(segment => segment?.sessionId),
-      ...Object.values(room.sessions ?? {}),
-      ...Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId),
-    ].filter(sessionId => typeof sessionId === 'string' && sessionId !== ''))
     // Archive every Session of the group BEFORE anything is deleted from the state,
     // looping to a fixed point: a concurrent part switch or segment move publishes new
     // Sessions onto the room record while an archive awaits, and a snapshot taken once

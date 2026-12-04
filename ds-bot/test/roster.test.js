@@ -1380,6 +1380,39 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     await rt.deleteRoom('r1')
     assert.equal(rt.roomOf('r1'), undefined)
   }
+
+  // 11. R11 P1 & P2: Concurrent `deleteRoom` (paused before its archive loop) + `deleteBot`
+  //     must still archive the Bot's historical group segment (`gw1`), AND `saveSection`
+  //     must ignore a room that is currently being deleted (`deletingRooms`).
+  {
+    const { stop, archived } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    archived.length = 0
+    let releaseReports
+    const reportsPaused = new Promise((resolve) => {
+      const origReports = rt.forgetRoomReports
+      rt.forgetRoomReports = async (roomArg) => {
+        resolve()
+        await new Promise(r => { releaseReports = r })
+        return origReports?.(roomArg)
+      }
+    })
+    const deletingRoom = rt.deleteRoom('r1')
+    await reportsPaused
+    // R11 P2: saveSection must NOT attach `sectionId` onto a deleting room.
+    await rt.saveSection({ name: 'ShouldNotAttach', add: ['r1'] })
+    assert.equal(rt.state.rooms.r1?.sectionId, undefined, 'saveSection must ignore a room in deletingRooms')
+    // R11 P1: concurrent deleteBot drops `room.segments.w1` while deleteRoom is paused
+    // before its archive loop; `gw1` must STILL be archived with `stopActivity: true`.
+    await rt.deleteBot('w1')
+    releaseReports()
+    await deletingRoom
+    assert.ok(archived.some(([sid, opts]) => sid === 'gw1' && opts?.stopActivity === true),
+      `historical member segment gw1 must be archived under concurrent deleteRoom + deleteBot: ${JSON.stringify(archived)}`)
+    assert.equal(rt.roomOf('r1'), undefined)
+    assert.equal(rt.botOf('w1'), undefined)
+  }
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {

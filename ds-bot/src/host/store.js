@@ -1611,6 +1611,7 @@ export function install(rt) {
       rt.forgetSessionTurn?.(segId)
       rt.forgetHeldSteps?.(segId)
       rt.forgetSessionModel?.(segId)
+      void ctx.workspaceRegistry.archiveSession(segId, { stopActivity: true }).catch(() => {})
     }
     const notesDeleted = segIds.length > 0 ? deleteSegmentNotes(segIds) : Promise.resolve()
     if (room.segments !== undefined) delete room.segments[botId]
