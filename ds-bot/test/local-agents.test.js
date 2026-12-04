@@ -1811,14 +1811,16 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
     const record = join(mkdtempSync(join(tmpdir(), 'dsb-codex-params-')), 'params.jsonl')
     const records = {}
     const messages = [system('sys', 'You are Kai, a coder.'), user('m1', 'hello')]
-    const first = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    // A Session's folder is stable; the helper's default makes a new one on every call.
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-codex-cwd-'))
+    const first = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(first.stream(options('s1', messages, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
       await first.dispose()
     }
     // A new host resumes the thread the first one saved.
-    const second = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    const second = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(second.stream(options('s1', [...messages, user('m2', 'again')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
