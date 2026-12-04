@@ -1318,10 +1318,14 @@ export function createPlaywrightBrowserFetch({
       const truncated = raw.length > maxBodyChars
       const content = truncated ? raw.slice(0, maxBodyChars) : raw
       // A late client-side navigation (meta refresh, JS redirect) can race extraction: drain any
-      // response that arrived during evaluate() before trusting the extracted content.
-      await drainResponseChecks().catch(() => {})
+      // response that arrived during evaluate() before trusting the extracted content. Abort and
+      // timeout rejections must propagate into the catch path, never be swallowed into a success.
+      await drainResponseChecks()
       if (blockedRedirectHost) {
         throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED')
+      }
+      if (unsupportedContentType) {
+        throw new WebError(`unsupported content type "${unsupportedContentType}"`, 'WEB_UNSUPPORTED_CONTENT_TYPE')
       }
       return {
         url: finalUrl,
