@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { mock, test } from 'node:test'
+import { createRuntime } from '../index.js'
 import qq from '../src/host/im/platforms/qq.js'
+import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer } from './fake-ws.js'
 
 // A fake QQ open platform: /app/getAppAccessToken issues a token, /gateway the
@@ -931,4 +936,164 @@ test('startup token fetch coalesces with an early outbound send and recovers fro
   await until(() => statuses.some(status => status.state === 'ready'), 120)
   assert.equal(gatewayAttempts, 2)
   assert.equal(tokenCalls(fake).length, 2, '401 on /gateway triggered exactly one force-refresh')
+})
+
+test('stop() during a 401 token refresh with a hung HTTP body immediately aborts and unblocks im/index.js send queue handoff', async (t) => {
+  // Real local HTTP+WS QQ server:
+  // - Initial token fetch returns qqtok-1.
+  // - First /v2/users/u1/messages with qqtok-1 returns 401, triggering a
+  //   force token refresh on /app/getAppAccessToken.
+  // - That refresh flushes HTTP 200 headers immediately and NEVER ends the body.
+  // - Saving config via im-update stops the old runner (arming pendingSends in
+  //   im/index.js) and starts a new runner whose token fetch succeeds.
+  // - stop() must abort the stuck refresh body read at once so pendingSends
+  //   resolves and the new runner's send queue delivers promptly!
+  let tokenReqs = 0
+  let hangSecondToken = true
+  let markHungRefreshStarted
+  const hungRefreshStarted = new Promise(resolve => { markHungRefreshStarted = resolve })
+  const stalledSockets = new Set()
+  const delivered = []
+  let readySockets = 0
+  const wss = await fakeWsServer({
+    onSocket(ws) {
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        if (packet.op === 2) {
+          readySockets += 1
+          ws.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: `s${readySockets}`, user: { id: '81', username: 'fakebot' } } }))
+        }
+        if (packet.op === 1) ws.send(JSON.stringify({ op: 11, d: null }))
+      })
+      ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+    },
+  })
+  const http = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      if (req.url === '/app/getAppAccessToken') {
+        tokenReqs += 1
+        const parsed = JSON.parse(body || '{}')
+        // Token #1: initial startup check; Token #2: connect startup;
+        // Token #3: 401 force-refresh on old runner -> flush headers & hang body!
+        // Any call with updated secret 'sekret-2' (im-update check + new runner) succeeds immediately.
+        if (parsed.clientSecret === 'sekret' && hangSecondToken && tokenReqs === 3) {
+          stalledSockets.add(res.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.write('{"access_token":')
+          res.flushHeaders()
+          markHungRefreshStarted()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ access_token: `qqtok-${tokenReqs}`, expires_in: 7200 }))
+        return
+      }
+      if (req.url === '/gateway') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ url: wss.url }))
+        return
+      }
+      if (req.url === '/users/@me') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ username: 'fakebot' }))
+        return
+      }
+      if (req.url === '/v2/users/u1/messages') {
+        if (req.headers.authorization === 'QQBot qqtok-2') {
+          res.writeHead(401, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ code: 11244, message: 'token expired' }))
+          return
+        }
+        const params = JSON.parse(body || '{}')
+        delivered.push({ auth: req.headers.authorization, content: params.markdown?.content ?? params.content })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ id: `ok-${delivered.length}` }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ id: '900' }))
+    })
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${http.address().port}`
+  const home = mkdtempSync(join(tmpdir(), 'dsb-im-qq-handoff-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['a'],
+    bots: { a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 } },
+    rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
+  }))
+  const ctx = fakeContext()
+  const prompts = []
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      resolveAgent: async sessionId => ({
+        id: sessionId,
+        session: { id: sessionId, requestHeader: () => undefined },
+        followup() {}, steer() {}, cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home, im: { qq: { api, token: api } } })
+  t.after(async () => {
+    hangSecondToken = false
+    for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }
+    await ctx.dispose()
+    wss.close()
+    http.closeAllConnections?.()
+    http.close()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const conn = await rt.imEndpoint('im-add', { platform: 'qq', botId: 'a', fields: { appId: '1020', appSecret: 'sekret' } })
+  rt.state.im.connections[conn.id].paired.push({ id: 'u1', name: 'u1', at: 1 })
+  await rt.save()
+  const ws1 = await until(() => wss.sockets[0])
+  await until(() => rt.imStatusView()[conn.id]?.state === 'ready')
+
+  // Inbound message claims chat u1 on bot a.
+  ws1.send(JSON.stringify({ op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm1', content: 'hi', author: { user_openid: 'u1' } } }))
+  await until(() => prompts.length === 1)
+  const reqId1 = prompts[0].requestId
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+  emitEvent('a', 'turn/start', { turn: 1 })
+  emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: reqId1 }, content: [{ type: 'text', text: 'hi' }] })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'first reply' }] } })
+  emitEvent('a', 'turn/end', { turn: 1 })
+
+  // Wait until the first reply hits 401 and gets stuck reading the hung token refresh body.
+  await hungRefreshStarted
+
+  // Simulate saving config while the old send is stuck in the 401 refresh body:
+  // im-update stops the old runner (putting chat u1 into pendingSends) and starts a new runner.
+  const handoffStarted = Date.now()
+  await rt.imEndpoint('im-update', { id: conn.id, fields: { appSecret: 'sekret-2' } })
+  const ws2 = await until(() => wss.sockets[1])
+  await until(() => readySockets >= 2)
+
+  // Send a new message through the new connection: if pendingSends were still
+  // blocked on the old hung refresh, this would hang forever.
+  ws2.send(JSON.stringify({ op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'm2', content: 'after save', author: { user_openid: 'u1' } } }))
+  await until(() => prompts.length === 2)
+  const reqId2 = prompts[1].requestId
+  emitEvent('a', 'turn/start', { turn: 2 })
+  emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: reqId2 }, content: [{ type: 'text', text: 'after save' }] })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'second reply' }] } })
+  emitEvent('a', 'turn/end', { turn: 2 })
+
+  assert.equal(await until(() => delivered.some(item => item.content === 'second reply'), 60), true, 'new connection delivered without waiting on old hung 401 refresh')
+  assert.ok(Date.now() - handoffStarted < 3_000, 'send queue handoff unblocked immediately after stop()')
 })
