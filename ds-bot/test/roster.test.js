@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -1301,9 +1301,13 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     const realArchive = ctx.workspaceRegistry.archiveSession
     let releasePauseArchive
     let pauseArchive = false
+    let diskAtDeleteEntry
+    let memAtDeleteEntry
     const archivePaused = new Promise((resolve) => {
       ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
         if (pauseArchive && sid === 'gw1') {
+          diskAtDeleteEntry = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).rooms?.r1?.sessionId
+          memAtDeleteEntry = rt.state.rooms.r1?.sessionId
           resolve()
           await new Promise(r => { releasePauseArchive = r })
           throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
@@ -1311,42 +1315,68 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
         return realArchive(sid, opts)
       }
     })
-    const realWriteFile = fsp.writeFile
-    let releaseSwitchWrite
-    const switchWriteDone = new Promise((resolve) => {
-      let paused = false
-      fsp.writeFile = async (file, data, ...rest) => {
-        const out = await realWriteFile(file, data, ...rest)
-        if (!paused && String(file).startsWith(join(home, 'state.json')) && JSON.parse(String(data)).rooms?.r1?.sessionId !== 'r3') {
-          paused = true
-          resolve()
-          await new Promise(r => { releaseSwitchWrite = r })
+    // Hook `fs.renameSync` so `deleteRoom('r1')` is queued in the VERY FIRST microtask
+    // AFTER `state.json` has been atomically replaced with the new part `s1`. Without
+    // synchronous `onReplaced` commit, `deleteRoom` would slip between `renameSync` and
+    // `commit`, leaving disk=`s1` and memory=`r3`.
+    const realRenameSync = fs.renameSync
+    let deletingPromise
+    let hookedRename = false
+    fs.renameSync = (from, to) => {
+      const out = realRenameSync(from, to)
+      if (!hookedRename && String(to) === join(home, 'state.json')) {
+        const afterDisk = JSON.parse(readFileSync(to, 'utf8')).rooms?.r1?.sessionId
+        if (afterDisk !== undefined && afterDisk !== 'r3') {
+          hookedRename = true
+          pauseArchive = true
+          queueMicrotask(() => { deletingPromise = rt.deleteRoom('r1') })
         }
-        return out
       }
-      syncBuiltinESMExports()
-    })
+      return out
+    }
+    syncBuiltinESMExports()
     t.after(() => {
-      fsp.writeFile = realWriteFile
+      fs.renameSync = realRenameSync
       syncBuiltinESMExports()
     })
     await rt.followFolder({ roomId: 'r1' })
-    await switchWriteDone
-    pauseArchive = true
-    // Release the folder switch write and immediately queue `deleteRoom` in the next
-    // microtask — if `renameSync` and `commit` had a microtask gap, `deleteRoom` would
-    // slip in between them and split disk (`s1`) vs memory (`r3`).
-    let deletingPromise
-    releaseSwitchWrite()
-    queueMicrotask(() => { deletingPromise = rt.deleteRoom('r1') })
     await archivePaused
+    assert.equal(hookedRename, true, 'folder switch must actually replace state.json via renameSync')
+    assert.equal(diskAtDeleteEntry, 's1', 'disk state.json must already hold new part s1 at deleteRoom entry')
+    assert.equal(memAtDeleteEntry, 's1', 'in-memory room.sessionId must already match disk s1 at deleteRoom entry')
     // R7 P2: while archiving is paused inside `deleteRoom`, `group_relay` is already unscoped.
     assert.equal(registeredOnR3.has('group_relay'), false, 'deleteRoom must unscope group_relay immediately upon entering deletingRooms')
     releasePauseArchive()
     await assert.rejects(deletingPromise, /EIO: gw1 archive failed/)
     await settle()
     const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
-    assert.equal(onDisk.rooms?.r1?.sessionId, rt.state.rooms.r1?.sessionId, 'disk and memory room.sessionId must never diverge across sync rename + microtask deleteRoom')
+    assert.equal(onDisk.rooms?.r1?.sessionId, 's1')
+    assert.equal(rt.state.rooms.r1?.sessionId, 's1')
+  }
+
+  // 10. R8 P2: If `rt.syncScopedTools()` throws on entry to `deleteRoom`, `finally`
+  //     must still clear `deletingRooms` so the room remains deletable on retry.
+  {
+    const { stop } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const origSync = rt.syncScopedTools
+    let throwOnce = true
+    rt.syncScopedTools = () => {
+      if (throwOnce) {
+        throwOnce = false
+        throw new Error('injected syncScopedTools failure')
+      }
+      return origSync?.()
+    }
+    try {
+      await assert.rejects(rt.deleteRoom('r1'), /injected syncScopedTools failure/)
+    } finally {
+      rt.syncScopedTools = origSync
+    }
+    assert.equal(rt.deletingRooms.has('r1'), false, 'deletingRooms must be cleared when syncScopedTools throws')
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
   }
 })
 
