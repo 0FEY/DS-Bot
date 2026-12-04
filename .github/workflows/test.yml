@@ -255,7 +255,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ds_bot_browser == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -295,8 +295,11 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ds-bot/package-lock.json') }}
+      # The runner image already carries the libraries headless Chromium needs, so only the
+      # browser is fetched here. `--with-deps` re-installed them through apt on every run, and
+      # that download is what pushed this job past its timeout on a loaded runner.
       - name: Install Chromium for the browser tests
-        run: npx playwright-core install --with-deps --only-shell chromium
+        run: npx playwright-core install --only-shell chromium
       - name: Save Playwright Chromium
         if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.ref == '')) && steps.playwright-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
