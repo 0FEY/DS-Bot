@@ -178,10 +178,18 @@ export function install(rt) {
   const holds = new Map()
   /** @type {Map<string, {botId:string, sessionId:string, appKey?:string, abort:AbortController}>} callId -> in-flight call */
   const inFlight = new Map()
-  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController, waitingAsk?:boolean, tookAppKey?:string, tookForeground?:boolean, activeAppKey?:string, activeForeground?:boolean}>} calls awaiting pre-execute consent, driver setup, or downstream pre-execute hooks */
+  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController, waitingAsk?:boolean, activeAppKey?:string, activeForeground?:boolean}>} calls awaiting pre-execute consent, driver setup, or downstream pre-execute hooks */
   const pendingGates = new Set()
-  /** @type {Map<unknown, {botId:string, sessionId:string, stopEpoch:number, takeoverEpoch:number, handoffConsent?:object, revokeEpochs?:object, fallbackName?:string, awaitingAsk?:boolean, tookAppKey?:string, tookForeground?:boolean, activeAppKey?:string, activeForeground?:boolean}>} exec.token (or callId) -> gate approval snapshot until computerTrack or tools/result */
+  /** @type {Map<unknown, {botId:string, sessionId:string, stopEpoch:number, takeoverEpoch:number, handoffConsent?:object, revokeEpochs?:object, fallbackName?:string, awaitingAsk?:boolean, activeAppKey?:string, activeForeground?:boolean}>} exec.token (or callId) -> gate approval snapshot until computerTrack or tools/result */
   const approvedGates = new Map()
+  /** @type {Set<string>} `${botId}\0app:${appKey}` | `${botId}\0foreground` newly taken by pre-execute and not yet executed by computerTrack */
+  const unexecutedLeases = new Set()
+  const appLeaseToken = (botId, appKey) => `${botId}\0app:${appKey}`
+  const fgLeaseToken = (botId) => `${botId}\0foreground`
+  const clearBotUnexecutedLeases = (botId) => {
+    const prefix = `${botId}\0`
+    for (const token of [...unexecutedLeases]) if (token.startsWith(prefix)) unexecutedLeases.delete(token)
+  }
   const gateKeyOf = (exec) => (
     exec?.token !== undefined ? exec.token : (typeof exec?.callId === 'string' ? exec.callId : undefined)
   )
@@ -207,12 +215,20 @@ export function install(rt) {
     || [...approvedGates.values()].some(info => info.botId === botId && info.awaitingAsk !== true && info.activeForeground === true)
     || [...pendingGates].some(other => other !== excludeGate && other.botId === botId && other.activeForeground === true)
   )
-  const releaseCallLeases = (botId, taken, excludeGate) => {
-    if (taken?.tookAppKey !== undefined && !hasOtherAppLeaseHolder(botId, taken.tookAppKey, excludeGate)) {
-      leases.releaseApp(taken.tookAppKey, botId)
+  const releaseCallLeases = (botId, active, excludeGate) => {
+    if (active?.activeAppKey !== undefined) {
+      const token = appLeaseToken(botId, active.activeAppKey)
+      if (unexecutedLeases.has(token) && !hasOtherAppLeaseHolder(botId, active.activeAppKey, excludeGate)) {
+        unexecutedLeases.delete(token)
+        leases.releaseApp(active.activeAppKey, botId)
+      }
     }
-    if (taken?.tookForeground === true && !hasOtherForegroundLeaseHolder(botId, excludeGate)) {
-      leases.releaseForeground(botId)
+    if (active?.activeForeground === true) {
+      const token = fgLeaseToken(botId)
+      if (unexecutedLeases.has(token) && !hasOtherForegroundLeaseHolder(botId, excludeGate)) {
+        unexecutedLeases.delete(token)
+        leases.releaseForeground(botId)
+      }
     }
   }
   /** @type {Map<string, string>} callId -> unsaved-always notice from pre-execute consent */
@@ -339,8 +355,10 @@ export function install(rt) {
     for (const key of revokeKeysOf(app)) {
       if ((pendingRevokes.get(appEpochKey(botId, key)) ?? 0) > 0) return true
     }
-    const nameKey = normName(app?.name)
-    if (nameKey !== '' && (pendingRevokes.get(appEpochKey(botId, `selector:${nameKey}`)) ?? 0) > 0) return true
+    if (!hasStableIdentity(app) || app?.tentative === true) {
+      const nameKey = normName(app?.name)
+      if (nameKey !== '' && (pendingRevokes.get(appEpochKey(botId, `selector:${nameKey}`)) ?? 0) > 0) return true
+    }
     return false
   }
   const revokeKeysOf = (app) => {
@@ -555,6 +573,7 @@ export function install(rt) {
       // The registry stays; another provider may still want it.
     }
     leases.releaseAll()
+    unexecutedLeases.clear()
     for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
     for (const { abort } of pendingGates) abort.abort(new Error('Computer use was turned off'))
     refreshComputer()
@@ -1609,9 +1628,15 @@ export function install(rt) {
     }
     const levelReason = levelRefusalReason(botId, call, fallbackName)
     if (levelReason !== undefined) return { reason: levelReason }
+    const currentBot = rt.botOf(botId)
+    if (call.provider === 'cua' && app !== undefined && app.tentative === true && levelOf(currentBot) !== 'full') {
+      const selectorProbe = { key: app.key, name: app.name, id: nonEmpty(app.name), path: nonEmpty(app.name), tentative: true }
+      if (isAppRevoking(botId, selectorProbe)) {
+        return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
+      }
+    }
     const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
     if (!requiresAppAuth) return undefined
-    const currentBot = rt.botOf(botId)
     if (isAppRevoking(botId, app)) {
       return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
     }
@@ -1690,7 +1715,7 @@ export function install(rt) {
       let handoffConsent
       // Every refusal is decided before a lease is taken.
       if (call.provider === 'cua' && app !== undefined && app.tentative === true && level !== 'full') {
-        const selectorProbe = { key: app.key, name: app.name, id: nonEmpty(app.name), path: nonEmpty(app.name) }
+        const selectorProbe = { key: app.key, name: app.name, id: nonEmpty(app.name), path: nonEmpty(app.name), tentative: true }
         if (isAppRevoking(bot.id, selectorProbe)) {
           return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         }
@@ -1783,13 +1808,13 @@ export function install(rt) {
         leases.takeApp(freshPreNextApp.key, bot.id, sessionId)
         currentCtl.app = freshPreNextApp.name
         gate.activeAppKey = freshPreNextApp.key
-        if (!alreadyHeld) gate.tookAppKey = freshPreNextApp.key
+        if (!alreadyHeld) unexecutedLeases.add(appLeaseToken(bot.id, freshPreNextApp.key))
       }
       if (call.kind === 'foreground') {
         const alreadyHeld = leases.holderOfForeground()?.botId === bot.id
         leases.takeForeground(bot.id, sessionId)
         gate.activeForeground = true
-        if (!alreadyHeld) gate.tookForeground = true
+        if (!alreadyHeld) unexecutedLeases.add(fgLeaseToken(bot.id))
       }
       if (currentCtl.state === 'idle' || currentCtl.state === 'waiting') {
         currentCtl.state = 'bot'
@@ -1818,8 +1843,6 @@ export function install(rt) {
           revokeEpochs: gateRevokeEpochs,
           fallbackName: bot.name,
           awaitingAsk: false,
-          tookAppKey: gate.tookAppKey,
-          tookForeground: gate.tookForeground,
           activeAppKey: gate.activeAppKey,
           activeForeground: gate.activeForeground,
         })
@@ -1934,9 +1957,13 @@ export function install(rt) {
       }
       if (call.kind !== 'observe' && app !== undefined) {
         leases.takeApp(app.key, botId, sessionId)
+        unexecutedLeases.delete(appLeaseToken(botId, app.key))
         trackCtl.app = app.name
       }
-      if (call.kind === 'foreground') leases.takeForeground(botId, sessionId)
+      if (call.kind === 'foreground') {
+        leases.takeForeground(botId, sessionId)
+        unexecutedLeases.delete(fgLeaseToken(botId))
+      }
       if (trackCtl.state === 'idle' || trackCtl.state === 'waiting') {
         trackCtl.state = 'bot'
         trackCtl.waitingFor = undefined
@@ -2142,6 +2169,7 @@ export function install(rt) {
     markTakeoverEpoch(botId)
     abortCalls(botId)
     leases.releaseBot(botId)
+    clearBotUnexecutedLeases(botId)
     const ctl = controlOf(botId)
     ctl.state = 'user'
     ctl.waitingFor = undefined
@@ -2420,6 +2448,7 @@ export function install(rt) {
     markRevokeEpoch(botId)
     abortCalls(botId)
     leases.releaseBot(botId)
+    clearBotUnexecutedLeases(botId)
     const ctl = controlOf(botId)
     if (ctl.state !== 'user') ctl.state = 'idle'
     ctl.waitingFor = undefined
@@ -2638,6 +2667,7 @@ export function install(rt) {
     ? rt.onBotDelete((botId) => {
       abortCalls(botId)
       leases.releaseBot(botId)
+      clearBotUnexecutedLeases(botId)
       for (const [key, info] of approvedGates) if (info.botId === botId) approvedGates.delete(key)
       for (const ask of pendingAsks.values()) if (ask.botId === botId) ask.resolve('deny')
       control.delete(botId)
@@ -2668,6 +2698,7 @@ export function install(rt) {
     pendingAsks.clear()
     pendingNotices.clear()
     approvedGates.clear()
+    unexecutedLeases.clear()
     for (const { abort } of inFlight.values()) abort.abort(new Error('DS Bot stopped'))
     for (const { abort } of pendingGates) abort.abort(new Error('DS Bot stopped'))
     for (const held of applied.values()) liftHeld(held)

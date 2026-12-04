@@ -1183,3 +1183,71 @@ test('per-lease cleanup releases ask/throw leases despite concurrent observe and
   assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Safari.app'), false, 'aborted Safari call must release Safari lease')
   assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Notes.app'), true, 'earlier turn lease on Notes must stay intact')
 })
+
+test('macOS getApp refuses before native execution if revoke starts during ask, overlapping unexecuted leases release cleanly, and same-name distinct-ID app is unaffected by revoke', async (t) => {
+  // Part 1: getApp passes initial gate as `ask`, revoke starts saving while waiting, then computerTrack refuses before calling provider next().
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-getapp-ask-rev', token: Symbol('tGetAppAsk') }
+    assert.equal((await gate(exec, async () => ({ kind: 'ask' }))).kind, 'ask')
+
+    const save = controlTransactionalSaves(rt)
+    const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
+    await save.started
+
+    let providerCalled = false
+    const res = await track(exec, async () => { providerCalled = true; return { isError: false, value: { appHandle: 'h-must-not-launch', name: 'Notes', bundleId: 'com.apple.Notes' } } })
+    assert.equal(providerCalled, false, 'native provider must not run (or launch app) while revoke is in progress')
+    assert.equal(res.isError, true)
+    assert.match(res.content[0]?.text ?? '', /no longer has access/)
+
+    save.release()
+    assert.equal(await revoking, true)
+    save.restore()
+  }
+
+  // Part 2: two concurrent calls on the same Bot + same app/foreground that both exit without executing release all leases.
+  {
+    const { rt, gate } = await boot(t, { level: 'full' })
+    const aEntered = deferred()
+    const aHold = deferred()
+    const bEntered = deferred()
+    const bHold = deferred()
+    const eA = { name: 'cua_driver_native__click', arguments: { pid: 60, foreground: true }, agent: { id: 'w1' }, callId: 'c-unexec-a', token: Symbol('tUA') }
+    const eB = { name: 'cua_driver_native__click', arguments: { pid: 60, foreground: true }, agent: { id: 'w1' }, callId: 'c-unexec-b', token: Symbol('tUB') }
+    const pA = gate(eA, async () => { aEntered.resolve(); await aHold.promise; return { kind: 'ask' } })
+    await aEntered.promise
+    const pB = gate(eB, async () => { bEntered.resolve(); await bHold.promise; return { kind: 'cancel' } })
+    await bEntered.promise
+    assert.equal(rt.computerLive().leases.length, 2, 'app + foreground leases held while both gates are active')
+    aHold.resolve()
+    assert.equal((await pA).kind, 'ask')
+    assert.equal(rt.computerLive().leases.length, 2, 'leases stay while second gate is still active')
+    bHold.resolve()
+    assert.equal((await pB).kind, 'cancel')
+    assert.equal(rt.computerLive().leases.length, 0, 'all unexecuted leases must be released once the last overlapping call exits')
+  }
+
+  // Part 3: revoking com.example.notesA (name "Notes") does NOT block distinct-ID com.example.notesB (same display name "Notes").
+  {
+    const grantA = { name: 'Notes', id: 'com.example.notesA', grantedAt: 1 }
+    const grantB = { name: 'Notes', id: 'com.example.notesB', grantedAt: 1 }
+    const { ctx, rt } = await boot(t, { level: 'background', apps: { 'com.example.notesA': grantA, 'com.example.notesB': grantB } })
+    const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const save = controlTransactionalSaves(rt)
+    const revokingA = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.example.notesA' })
+    await save.started
+
+    const resB = await consent({
+      agent: { id: 'w1', session: { id: 'w1' } },
+      questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes', id: 'com.example.notesB' } }, options: [] }],
+    }, async () => assert.fail('computerConsent should answer'))
+    assert.equal(resB.answers[0].selected[0], 'Allow for this session', 'distinct-ID app with same display name must not be blocked by revoking A')
+
+    save.release()
+    assert.equal(await revokingA, true)
+    save.restore()
+  }
+})
