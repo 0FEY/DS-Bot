@@ -1,7 +1,7 @@
 // Full-workspace file search with `.gitignore` support, batched/incremental streaming
 // (no artificial match-count cap), cancellation, and explicit incomplete-result reporting.
 import { randomUUID } from 'node:crypto'
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { extname, join, relative, sep } from 'node:path'
 
 const MAX_SEARCH_SESSIONS = 8
@@ -499,11 +499,30 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         const full = join(active.dirAbs, name)
         const relPath = active.relDir ? `${active.relDir}/${name}` : name
 
-        const isSymlink = entry.isSymbolicLink()
+        // Filesystems without `d_type` (NFS, SMB, FUSE, overlayfs, older XFS, some
+        // container mounts) report every dirent as DT_UNKNOWN: `isSymbolicLink()`,
+        // `isDirectory()` and `isFile()` are all false. Trusting that would skip the
+        // `.gitignore` check entirely and, worse, miss symlinked directories, so a
+        // symlink cycle would be descended until `maxDepth`. Resolve the real kind
+        // once via `lstat` (not `stat`: symlinks must stay symlinks); filesystems
+        // with known types never pay for this extra call.
+        let isSymlink = entry.isSymbolicLink()
+        let direntIsDir = entry.isDirectory()
+        let direntIsFile = entry.isFile()
+        if (!isSymlink && !direntIsDir && !direntIsFile) {
+          let lst
+          try {
+            lst = await lstat(full)
+          } catch {
+            continue
+          }
+          isSymlink = lst.isSymbolicLink()
+          direntIsDir = lst.isDirectory()
+          direntIsFile = lst.isFile()
+        }
         if (!isSymlink && session.respectGitignore) {
-          const quickDir = entry.isDirectory()
-          if (quickDir || entry.isFile()) {
-            if (isGitignored(active.rules, relPath, quickDir)) continue
+          if (direntIsDir || direntIsFile) {
+            if (isGitignored(active.rules, relPath, direntIsDir)) continue
           }
         }
 

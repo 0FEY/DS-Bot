@@ -3,7 +3,7 @@ import { isAbsolute, sep } from 'node:path'
 import { BlockAssembler, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { stableCacheKey } from './cache-key.js'
 import { splitRef, textOf } from './text.js'
-import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
+import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { isFileTool } from './native-targets.js'
 
 export const REVIEW_TIMEOUT_MS = 30_000
@@ -943,8 +943,9 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
     throw reviewError('evidence-incomplete', 'The external action carries only display text; review it manually')
   }
   const execution = evidence.kind === 'tool' ? evidence : evidence.execution
-  if (evidence.kind === 'tool' || ['bash', 'pwsh'].includes(request.toolName)) {
-    if (['bash', 'pwsh'].includes(execution?.tool)) {
+  const isShell = tool => ['bash', 'pwsh', VAULT_SHELL_TOOL].includes(tool)
+  if (evidence.kind === 'tool' || isShell(request.toolName)) {
+    if (isShell(execution?.tool)) {
       // A native shell action without its host-resolved execution scope cannot be judged.
       if (typeof execution.cwd !== 'string' || !isAbsolute(execution.cwd) || !validateEvidence) {
         throw reviewError('target-unknown', 'The native action execution scope is unavailable; review it manually')
@@ -964,7 +965,7 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   } catch {
     throw reviewError('stale-evidence', 'The native execution directory or arguments changed')
   }
-  const shellAnalysis = ['bash', 'pwsh'].includes(execution?.tool) ? analyzeShell(execution.arguments?.command) : undefined
+  const shellAnalysis = isShell(execution?.tool) ? analyzeShell(execution.arguments?.command) : undefined
   // The deterministic hard floor runs before context collection or any model
   // call. Its verdict is final and must not be downgraded by later drift.
   if (shellAnalysis !== undefined) {
@@ -989,9 +990,9 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   // approval model is a user-configured route of the same team, and user
   // restrictions are exactly what it must read.
   const payloadAction = (() => {
-    if (['bash', 'pwsh'].includes(execution?.tool)) {
+    if (isShell(execution?.tool)) {
       return {
-        kind: 'shell', shell: execution.tool,
+        kind: 'shell', shell: execution.tool === VAULT_SHELL_TOOL ? process.platform === 'win32' ? 'pwsh' : 'bash' : execution.tool,
         command: execution.arguments?.command,
         ...(typeof execution.arguments?.sandbox_permissions === 'string' ? { escalation: execution.arguments.sandbox_permissions } : {}),
         cwd: execution.cwd,

@@ -2,6 +2,26 @@
 
 [English](known-issues.md) | 中文
 
+## macOS 上 Kiro CLI 需要本地代理时，Bot 的模型列表不完整
+
+如果在终端给 `kiro-cli chat --list-models` 设置代理后才看到预期的模型，可以让 DS Bot 用同一个代理启动 Kiro（[#3032](https://github.com/Fei-Craft/DS-Bot/issues/3032)）。
+
+1. 打开**设置 → 模型 → 本地 Agent → 自定义 Agent → 添加 Agent**。
+2. 填入下表内容，将 `7890` 换成本机 HTTP 代理的端口。参数会保存在 Agent 设置中，请使用不含账号密码的本地代理地址。
+
+   | 字段 | 值 |
+   | --- | --- |
+   | 名称 | Kiro (local proxy) |
+   | 命令 | `/usr/bin/env` |
+   | 参数 | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost,::1 kiro-cli acp` |
+
+   `NO_PROXY` 让 Kiro 直连 DS Bot 的本机团队工具。
+   如果原有的代理例外列表包含其他主机，请保留这些主机，并把上表中的三个回环地址加入同一份列表，用英文逗号分隔。
+   如果环境使用小写变量，在 `kiro-cli` 前也加上 `http_proxy=http://127.0.0.1:7890`、`https_proxy=http://127.0.0.1:7890` 和 `no_proxy=127.0.0.1,localhost,::1`，大小写两套配置都填写实际端口和完整的例外列表。
+
+3. 保存后，在 Bot 设置中选中 **Kiro (local proxy)**。内置的 **Kiro CLI** 使用自己的启动设置。
+4. 从自定义 Agent 的模型列表中选择一个模型，发送消息以验证模型连接。再让 Bot 调用 `list_bots`，确认工具能返回团队成员列表。
+
 ## Bot 会话无法打开（`tool/result is outside an open turn` 或回合外孤儿 `tool/result`）
 
 如果报错 `tool/result is outside an open turn` 或 `tool/result does not match an open turn and step`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)），或在轮次之间残留了孤儿 `tool/result` 事件（[#2666](https://github.com/Fei-Craft/DS-Bot/issues/2666)）。DS Bot 会以只读方式隔离该会话，不会修改原日志。按以下步骤诊断并恢复历史：

@@ -747,3 +747,99 @@ test('Settings multi-part deep-link scroll observes sibling resize after 420ms u
   const settingsSrc = readFileSync(new URL('../../ds-bot/src/client/settings.js', import.meta.url), 'utf8')
   assert.match(settingsSrc, /ResizeObserver/, 'settings.js should observe part container resizes so late lazy siblings do not push deep-linked targets out of view')
 })
+
+test('createRetryableLazy.preload renders synchronously on first mount, deduplicates loads, preserves mounted identity, and isolates preload failures', async () => {
+  const { createRetryableLazy, scheduleIdlePreload } = await import('../ui/src/retryable-lazy.js')
+  const React = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { installMiniDom } = await import('./mini-dom.mjs')
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  // 1. Preload before first render -> renders synchronously on first mount without ever showing Suspense fallback.
+  let loadCount = 0
+  let fallbackShown = 0
+  const Fallback = () => { fallbackShown += 1; return React.createElement('div', { className: 'suspense-fallback' }, 'Loading…') }
+  const Preloaded = createRetryableLazy(async (attempt) => {
+    loadCount += 1
+    return { Panel: ({ label }) => React.createElement('div', { className: 'instant-panel' }, `${label}#${attempt}`) }
+  }, mod => mod.Panel)
+
+  assert.equal(Preloaded.isLoaded(), false)
+  // Concurrent preload() calls must deduplicate into one loader invocation.
+  const [c1, c2] = await Promise.all([Preloaded.preload(), Preloaded.preload()])
+  assert.equal(typeof c1, 'function')
+  assert.equal(c1, c2)
+  assert.equal(loadCount, 1)
+  assert.equal(Preloaded.isLoaded(), true)
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(React.Suspense, { fallback: React.createElement(Fallback) },
+        React.createElement(Preloaded, { label: 'inbox' })))
+    })
+    assert.equal(fallbackShown, 0, 'preloaded component must bypass Suspense fallback completely on first mount')
+    assert.equal(container.querySelector('.instant-panel')?.textContent, 'inbox#0')
+
+    // 2. Non-preloaded mount must keep stable element type across re-renders (no unmount/remount after resolving).
+    let mounts = 0
+    const StatefulView = ({ tick }) => {
+      React.useEffect(() => { mounts += 1 }, [])
+      return React.createElement('div', { className: 'stateful-view' }, `tick:${tick}`)
+    }
+    const Deferred = createRetryableLazy(async () => ({ View: StatefulView }), mod => mod.View)
+    await React.act(async () => {
+      root.render(React.createElement(React.Suspense, { fallback: React.createElement('div', null, 'wait') },
+        React.createElement(Deferred, { tick: 1 })))
+      await new Promise(r => setTimeout(r, 10))
+    })
+    assert.equal(mounts, 1)
+    assert.equal(Deferred.isLoaded(), true)
+    await React.act(async () => {
+      root.render(React.createElement(React.Suspense, { fallback: React.createElement('div', null, 'wait') },
+        React.createElement(Deferred, { tick: 2 })))
+    })
+    assert.equal(mounts, 1, 're-rendering after lazy resolution must never change fiber type or remount the view')
+    assert.equal(container.querySelector('.stateful-view')?.textContent, 'tick:2')
+
+    // 3. Failed preload swallows error, leaves attempt at 0, and lets a later preload/render succeed cleanly.
+    let failNext = true
+    const Flaky = createRetryableLazy(async (attempt) => {
+      if (failNext) throw new Error(`offline#${attempt}`)
+      return { Ok: () => React.createElement('div', { className: 'flaky-ok' }, `ok#${attempt}`) }
+    }, mod => mod.Ok)
+    assert.equal(await Flaky.preload(), null)
+    assert.equal(Flaky.attempt(), 0, 'failed preload must not poison attempt counter')
+    assert.equal(Flaky.isLoaded(), false)
+    failNext = false
+    assert.equal(typeof (await Flaky.preload()), 'function')
+    assert.equal(Flaky.isLoaded(), true)
+
+    // 4. reset() invalidates in-flight preload so stale resolutions cannot populate the new attempt epoch.
+    let resolveStale
+    const StaleGuarded = createRetryableLazy((attempt) => {
+      if (attempt === 0) return new Promise((resolve) => { resolveStale = resolve })
+      return Promise.resolve({ V: () => React.createElement('div', null, `fresh#${attempt}`) })
+    }, mod => mod.V)
+    const pendingStale = StaleGuarded.preload()
+    await Promise.resolve()
+    StaleGuarded.reset()
+    assert.equal(StaleGuarded.attempt(), 1)
+    resolveStale({ V: () => React.createElement('div', null, 'stale#0') })
+    await pendingStale
+    assert.equal(StaleGuarded.isLoaded(), false, 'stale preload settling after reset() must not mark new epoch loaded')
+
+    // 5. scheduleIdlePreload no-ops in React act() test environment.
+    let ran = false
+    const cancel = scheduleIdlePreload(() => { ran = true }, 0)
+    await new Promise(r => setTimeout(r, 15))
+    cancel()
+    assert.equal(ran, false, 'scheduleIdlePreload must no-op when IS_REACT_ACT_ENVIRONMENT is true')
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+  }
+})

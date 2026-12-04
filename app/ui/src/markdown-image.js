@@ -2,7 +2,7 @@ import { createContext, createElement as h, Fragment, useContext, useEffect, use
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ImageIcon } from '../../../ds-bot/src/client/icons.js'
-import { ImageLightbox } from './image-lightbox.js'
+import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
 
 export const MarkdownImageSession = createContext(null)
 
@@ -106,14 +106,25 @@ function ImageFallback({ alt, path, loading = false, inLink = false, onRetry }) 
 
 // A reply image opens the shared lightbox on click, like images the model returns.
 // Inside a link the link keeps the click, so the image stays plain.
-function ZoomableImage({ src, alt, inLink = false, onError, ...props }) {
+function ZoomableImage({ src, alt, downloadName, inLink = false, onError, ...props }) {
   const [open, setOpen] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [ctxMenu, setCtxMenu] = useState(null)
   useEffect(() => { setFailed(false) }, [src])
   const fail = (event) => { setFailed(true); onError?.(event) }
   if (!src) return h('img', { ...props, alt, onError, src: undefined })
   if (failed) return h(ImageFallback, { alt, path: src, inLink })
-  if (inLink) return h('img', { ...props, alt, src, onError: fail })
+  const saveName = defaultImageFilename(src, alt, downloadName)
+  const onContextMenu = (event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setCtxMenu({ x: event.clientX, y: event.clientY })
+  }
+  if (inLink) {
+    return h(Fragment, null,
+      h('img', { ...props, alt, src, onError: fail, onContextMenu }),
+      h(ImageContextMenu, { menu: ctxMenu, src, filename: saveName, onClose: () => setCtxMenu(null) }))
+  }
   return h(Fragment, null,
     // The image's alt names the button; a bare image gets a generic label.
     h('button', {
@@ -121,8 +132,10 @@ function ZoomableImage({ src, alt, inLink = false, onError, ...props }) {
       className: 'dsb-md-img-btn',
       'aria-label': alt ? undefined : t('Image'),
       onClick: () => setOpen(true),
+      onContextMenu,
     }, h('img', { ...props, alt, src, onError: fail })),
-    h(ImageLightbox, { open, src, alt: alt || t('Image'), onClose: () => setOpen(false) }))
+    h(ImageContextMenu, { menu: ctxMenu, src, filename: saveName, onClose: () => setCtxMenu(null) }),
+    h(ImageLightbox, { open, src, alt: alt || t('Image'), downloadName: saveName, onClose: () => setOpen(false) }))
 }
 
 function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props }) {
@@ -152,7 +165,7 @@ function WorkspaceImage({ sessionId, botId, path, alt, inLink = false, ...props 
   if (state.status === 'error' || !state.src) {
     return h(ImageFallback, { alt, path, inLink, onRetry: () => setAttempt(n => n + 1) })
   }
-  return h(ZoomableImage, { ...props, alt, inLink, src: state.src })
+  return h(ZoomableImage, { ...props, alt, downloadName: defaultImageFilename(path, alt), inLink, src: state.src })
 }
 
 export function MarkdownImage({ node: _node, src, ...props }) {

@@ -244,7 +244,7 @@ test('a group whose admin passed alone shows the notice', () => {
   const replies = [{ kind: 'admin-passed', botId: 'chief', name: 'Chief', time: at(0, 14, 5) }]
   const out = show(call('group_relay', 'direct', { content: { replies } }), { sessionId: 'room' })
   const events = findAll(out, node => node.props?.className === 'bt-event').map(text)
-  assert.deepEqual(events, ['Chief did not answer or call anyone; call a member with @Name'])
+  assert.deepEqual(events, ['Chief did not answer or delegate to anyone. The user can address a member with @Name.'])
 })
 
 // The trigger of a post in a group chat carries the event's time, not the post's.
@@ -672,6 +672,36 @@ test('a secret request refused on a read-only window says so in one line', () =>
   // Other refusals stay silent: they are written for the model.
   const wrong = 'Secret cards only work in your own chat. Tell the group you will ask the user in your own chat, and call request_secret there.'
   assert.equal(shown(program([call('request_secret', 'program:grp', { args: { name: 'DEMO_TOKEN' }, content: wrong })])), '')
+})
+
+test('group-origin secret requests stay out of the dock and tool cell', () => {
+  const store = cardStore()
+  const sessionId = 'room-chief'
+  const groupRequest = request('group-secret', { id: 'group-request', roomId: room.id, sessionId, name: 'GROUP_TOKEN', purpose: 'Group purpose' })
+  const groupCall = call('request_secret', groupRequest.callId, {
+    args: { name: groupRequest.name, purpose: groupRequest.purpose, value: 'test-placeholder' },
+    content: 'Waiting for the user to answer a private request.',
+  })
+  // A group member session normally isn't indexed as a Bot chat. Index it here
+  // to exercise the request's marker even when the tool cell can resolve the Bot.
+  const groupRoster = entry => team({
+    byId: { writer, chief, [sessionId]: chief },
+    secretRequests: { chief: [entry] },
+  })
+  const pending = groupRoster(groupRequest)
+  assert.equal(SecretDock(dockProps(store, pending)), null)
+  assert.ok(emptied(show(groupCall, { sessionId, roster: pending })))
+  const settled = groupRoster({ ...groupRequest, status: 'canceled' })
+  assert.ok(emptied(show(groupCall, { sessionId, roster: settled })))
+  assert.ok(emptied(show(groupCall, { sessionId, roster: team() })))
+
+  const privateRequest = request('private-secret')
+  const mixed = team({ secretRequests: { chief: [groupRequest, privateRequest] } })
+  const dock = docks(store, mixed)
+  assert.match(dock, /DEMO_TOKEN.*Test card/)
+  assert.doesNotMatch(dock, /GROUP_TOKEN|Group purpose/)
+  const privateCall = call('request_secret', privateRequest.callId, { args: { name: privateRequest.name } })
+  assert.match(shown(privateCall, { roster: mixed }), /DEMO_TOKEN.*Test card/)
 })
 
 test('a card whose call is not drawn waits in the dock; a drawn one shows only at its call', () => {

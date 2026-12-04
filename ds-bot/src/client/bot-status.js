@@ -2,7 +2,7 @@
 // drawer both read, and the one minute clock their durations tick on.
 import { useSyncExternalStore } from 'react'
 import { workPhrase } from './cells.js'
-import { waitLineOf, waitsOf } from './inbox.js'
+import { waitLineOf, waitsOf } from './inbox-summary.js'
 import { t } from './i18n.js'
 
 const MINUTE = 60_000

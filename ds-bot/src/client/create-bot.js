@@ -7,7 +7,7 @@ import { ChevronLeftIcon, CloseIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
 import { createPayload, freshBotName, startModel } from './bot-draft.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
-import { presetState } from './agent-preset.js'
+import { defaultPreset, presetState } from './agent-preset.js'
 import { ModelMenu, useAgentModels } from './model-menu.js'
 import { CliList, ReadingModels, RunModeSwitch, useLocalAgents } from './agent-cards.js'
 import { agentAvatar, modelsFor, routeOf } from './agent-routes.js'
@@ -34,8 +34,11 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [ownLook, setOwnLook] = useState(false)
   const [effort, setEffort] = useState(undefined)
   const [agentEffort, setAgentEffort] = useState(undefined)
-  const [agentPreset, setAgentPreset] = useState(null)
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const [pickedPreset, setPickedPreset] = useState(undefined)
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const inheritedPreset = presetState(roster.prefs?.defaultBotPreset, presets, dsBotDefault)
+  const usableInheritedPreset = !inheritedPreset.pending && !inheritedPreset.missing && inheritedPreset.broken === undefined
+  const agentPreset = pickedPreset === undefined ? (usableInheritedPreset ? inheritedPreset.id : null) : pickedPreset
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef(null)
@@ -57,7 +60,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     setError('')
     setBusy(true)
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? undefined : agentPreset, ownLook, sectionId: start?.sectionId }))
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? undefined : pickedPreset, ownLook, sectionId: start?.sectionId }))
       onCreated(bot)
     } catch (failure) {
       setError(failure?.message ?? String(failure))
@@ -77,6 +80,17 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     }
     readModels(agent.route)
   }
+  const defaultInfo = defaultPreset(presets, dsBotDefault)
+  const createPresetError = Boolean(presetError) || (agentPreset === null && defaultInfo.error)
+  const createPresetNote = presetError
+    ? t('The preset list could not be loaded.')
+    : pickedPreset === undefined && inheritedPreset.pending
+      ? t('Loading…')
+      : agentPreset
+        ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
+        : (defaultInfo.fallback || defaultInfo.error)
+          ? defaultInfo.description
+          : t('The Bot runs on the default agent preset.')
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   const card = h('div', { className: 'bt-create-card' },
@@ -123,12 +137,8 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
           : t('Add a provider and a model in DeepSeek Harness first, or pick one in the Bot\'s chat later.'))) : null,
     !local ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Agent preset')),
-      h(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
-      h('span', { className: presetError ? 'bt-note bt-danger' : 'bt-note' }, presetError
-        ? t('The preset list could not be loaded.')
-        : agentPreset
-          ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets).name })
-          : t('The Bot runs on the default agent preset.'))) : null,
+      h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setPickedPreset, onRefresh: refreshPresets, allowReselect: true, wide: true, portalRef }),
+      h('span', { className: createPresetError ? 'bt-note bt-danger' : 'bt-note', role: createPresetError ? 'alert' : undefined }, createPresetNote)) : null,
     error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null,
     h('div', { className: 'bt-create-foot' },
       h('button', { type: 'button', className: 'bt-soft', onClick: onBack }, canGoBack ? t('Back') : t('Cancel')),

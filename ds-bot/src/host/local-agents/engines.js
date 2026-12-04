@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } fro
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
 import { probeAntigravityQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
+import { isBundledExecutable } from './discover.js'
 
 export const KINDS = ['acp', 'codex', 'claude']
 export const PROFILE_SEPARATOR = '@'
@@ -36,6 +37,8 @@ const QODER_CN_SIGN_IN = { file: ['.qoder-cn', '.auth', 'user'] }
 const CLIS = {
   'devin-cli': {
     name: 'Devin CLI', kind: 'acp', command: 'devin', args: ['acp'], version: ['--version'], signIn: 'devin auth login',
+    // A warm Devin runtime keeps the original MCP bridge even after session/load.
+    sessionPerProcess: true,
     // `devin auth status` fetches remote team settings and can time out offline;
     // `devin auth logout` deletes credentials.toml, which requires top-level `windsurf_api_key`.
     signedIn: {
@@ -110,6 +113,8 @@ const CLIS = {
     // headroom for Go JSON escaping while exposing deferred tools progressively.
     mcpSchemaBudget: 13_500,
     cwdPerProcess: true,
+    // A shared agy process can route a session's team tool through another bridge.
+    sessionPerProcess: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],
@@ -172,8 +177,11 @@ function quotePowerShellSingle(value) {
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
 export function signInFor(spec, path, { platform = process.platform } = {}) {
-  const base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
-  if (!base) return undefined
+  let base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
+  if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
+  if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
+    base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
+  }
   if (spec?.profile === true && spec.profileEnvKey && spec.profileDir) {
     const key = String(spec.profileEnvKey)
     if (!ENV_KEY_RE.test(key) || hasControlChars(String(spec.profileDir))) return undefined
@@ -565,7 +573,7 @@ export function validateCustom({ name, command, args }) {
 export const MODES = {
   'read-only': { acp: ['ask', 'plan', 'read-only', 'readonly'], claude: 'plan', codex: 'read-only' },
   'workspace-write': { acp: ['accept-edits', 'accept_edits', 'acceptEdits'], claude: 'acceptEdits', codex: 'workspace-write' },
-  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve'], claude: 'bypassPermissions', codex: 'danger-full-access' },
+  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve', 'full_access'], claude: 'bypassPermissions', codex: 'danger-full-access' },
 }
 export const acpMode = (preset, advertised, modes) => {
   const wanted = modes?.[preset] ?? MODES[preset]?.acp ?? []

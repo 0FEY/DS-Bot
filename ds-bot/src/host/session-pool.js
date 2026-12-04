@@ -6,20 +6,22 @@
 // hydrate dormant Sessions into RAM.
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
-import { symbols } from '@deepseek-ai/cordis'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { SESSION_IDLE_SWEEP_MS, SESSION_IDLE_UNLOAD_MS } from './constants.js'
+import { rootOf, serviceOf, unwrapService } from './services.js'
 
 const DSH_AGENT_PKG = '@deepseek-ai/dsh-agent'
 const DSH_FORK_PKG = '@deepseek-ai/dsh-session/fork'
 const ARCHIVED_IDLE_WAIT_MS = 10_000
 const OWNED_HANDLES = Symbol.for('ds-bot:session-pool-handles')
 const ACTIVE_FOLLOWERS = Symbol.for('ds-bot:session-pool-followers')
-
-function unwrapService(svc) {
-  return svc !== null && typeof svc === 'object' ? (svc[symbols.original] ?? svc) : svc
-}
+// Owned live AgentHandles and active follow counts persist across in-place plugin
+// hot reloads in process-global WeakMaps keyed by a host object that outlives the
+// plugin fiber, so neither the DSH root context nor any service is ever mutated
+// (a strict Cordis proxy would refuse — or silently swallow — such writes).
+const SHARED_POOL_MAPS = Symbol.for('ds-bot:session-pool-shared')
+const sharedPoolMaps = () => (globalThis[SHARED_POOL_MAPS] ??= new WeakMap())
 
 function patchMethod(target, method, buildWrapper, restores) {
   if (target === undefined || target === null) return
@@ -36,13 +38,33 @@ function patchMethod(target, method, buildWrapper, restores) {
   })
 }
 
+// The stable host object that keys cross-reload shared state: the application root
+// context when DSH exposes it (0.2.2), else the unwrapped DSH `sessionController`
+// or `agents` service — both survive in-place plugin reloads — else the context
+// itself (synthetic test stubs, where state simply does not cross fibers).
+// Reading `ctx.root` goes through `rootOf` because Cordis strict inject (DSH
+// 0.2.3+) throws `cannot get property "root" without inject` on that read alone.
+function sharedHostOf(ctx) {
+  const root = rootOf(ctx)
+  if (root !== undefined) return root
+  return unwrapService(serviceOf(ctx, 'sessionController'))
+    ?? unwrapService(serviceOf(ctx, 'agents'))
+    ?? ctx
+}
+
 function sharedRootMap(ctx, key) {
-  const host = ctx.root ?? ctx
+  const host = sharedHostOf(ctx)
   if (host === undefined || host === null) return new Map()
-  let map = host[key]
+  const perHost = sharedPoolMaps()
+  let keyed = perHost.get(host)
+  if (keyed === undefined) {
+    keyed = new Map()
+    perHost.set(host, keyed)
+  }
+  let map = keyed.get(key)
   if (!(map instanceof Map)) {
     map = new Map()
-    Object.defineProperty(host, key, { value: map, enumerable: false, configurable: true })
+    keyed.set(key, map)
   }
   return map
 }
@@ -109,8 +131,8 @@ function latestCompletedPrefixBoundary(events) {
 export function install(rt) {
   const { ctx, state, config = {} } = rt
 
-  // Owned live AgentHandles persisted on `ctx.root` so a hot-reloaded DS Bot
-  // runtime adopts every surviving handle and continues managing idle unloads.
+  // Owned live AgentHandles persisted in shared host-keyed maps so a hot-reloaded
+  // DS Bot runtime adopts every surviving handle and continues managing idle unloads.
   const owned = sharedRootMap(ctx, OWNED_HANDLES)
   // Last observed activity timestamp (`ms`) for each live Session.
   const lastActiveAt = new Map()
@@ -123,8 +145,8 @@ export function install(rt) {
   // caller sequences (e.g. `ensureCapabilities` -> `resolveAgent` -> `prompt`).
   const leases = new Map()
   // Refcounted active UI `sessionController.follow` streams per team Session,
-  // persisted on `ctx.root` so streams surviving an in-place hot reload keep
-  // protecting the viewed chat until they actually close.
+  // persisted in shared host-keyed maps so streams surviving an in-place hot reload
+  // keep protecting the viewed chat until they actually close.
   const activeFollowers = sharedRootMap(ctx, ACTIVE_FOLLOWERS)
   // Sessions currently undergoing non-archived idle unloading (so capabilities,
   // learning, and computer-use preserve per-session state while clearing on real dispose).
@@ -154,13 +176,15 @@ export function install(rt) {
     ? config.sessionIdleSweepMs
     : SESSION_IDLE_SWEEP_MS
 
-  const service = (name) => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
-  // Bind Agent ownership to `ctx.root` when available so in-place plugin hot
-  // reloads do not abort running Bot turns; explicit `handle.dispose()` still
-  // unfollows `ctx.root` cleanly on idle/archive unload.
+  const service = name => serviceOf(ctx, name)
+  // Bind Agent ownership through the application root so in-place plugin hot reloads
+  // do not abort running Bot turns; explicit `handle.dispose()` still unfollows the
+  // shared registry cleanly on idle/archive unload. `rootOf(ctx)` resolves Cordis
+  // 4.2+'s `Context.root` (`Symbol.for('cordis.root')`) and older hosts' `ctx.root`
+  // without triggering strict string-property inject guards.
   const ownerAgents = () => {
-    const root = ctx.root ?? ctx
-    return typeof root.get === 'function' ? root.get('agents') : root.agents
+    const root = rootOf(ctx) ?? ctx
+    return serviceOf(root, 'agents')
   }
 
   const hasFactory = (agents) => {
@@ -230,7 +254,7 @@ export function install(rt) {
     }
   }
 
-  async function composeAgent(presetId) {
+  async function composeAgent(presetId, { fallbackSessionId } = {}) {
     const installSelection = await loadInstallModelSelection()
     const presets = service('agentPresets')
     if (presets === undefined) {
@@ -238,7 +262,28 @@ export function install(rt) {
         setup: (agentCtx) => { installSelection(agentCtx) },
       }
     }
-    const resolvedId = (await presets.resolve(presetId)).id
+    const resolve = async id => presets.resolve(id)
+    const fallback = async (reason, originalError) => {
+      const fallbackId = fallbackSessionId === undefined
+        ? undefined
+        : await rt.resolveOwnedPreset?.(fallbackSessionId, presetId, { reason })
+      if (fallbackId === undefined || fallbackId === presetId) {
+        if (originalError !== undefined) throw originalError
+        return undefined
+      }
+      return resolve(fallbackId)
+    }
+    let resolved
+    try {
+      resolved = await resolve(presetId)
+    } catch (error) {
+      if (error?.code !== 'agent-preset/not-found') throw error
+      resolved = await fallback('it is not available in this DeepSeek Harness', error)
+    }
+    if (resolved?.broken !== undefined) {
+      resolved = await fallback(resolved.broken) ?? resolved
+    }
+    const resolvedId = resolved.id
     return {
       agentPreset: resolvedId,
       setup: async (agentCtx) => {
@@ -468,7 +513,7 @@ export function install(rt) {
         throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
       }
       const presetId = observation.projections?.values?.agentPreset ?? undefined
-      const composition = await composeAgent(presetId)
+      const composition = await composeAgent(presetId, { fallbackSessionId: sessionId })
       assertActiveContext()
       const published = service('sessions')?.get?.(sessionId)
       if (published?.header?.origin === 'subagent') {
@@ -479,7 +524,7 @@ export function install(rt) {
         agentOptions: agentOptions(),
         setup: composition.setup,
       }))
-      // Always record the live handle in the shared `ctx.root` map even if this
+      // Always record the live handle in the shared host-keyed map even if this
       // runtime stopped mid-resume, so the replacement runtime never loses it.
       owned.set(sessionId, handle)
       resumedCount += 1
@@ -682,7 +727,7 @@ export function install(rt) {
       const seed = buildForkSeed(source.events, boundary)
       const workspace = await forkWorkspace(source.header)
       assertActiveContext()
-      const composition = await composeAgent(source.projections?.values?.agentPreset ?? undefined)
+      const composition = await composeAgent(source.projections?.values?.agentPreset ?? undefined, { fallbackSessionId: fromSessionId })
       assertActiveContext()
       const agents = ownerAgents()
       const childId = `session-${randomUUID()}`
@@ -699,6 +744,16 @@ export function install(rt) {
         setup: composition.setup,
       }))
       try {
+        // The inherited prefix replays every `agent-preset/selected` the source logged
+        // over the child header, so a composition that fell back past the source's dead
+        // pick would project right back onto it: after an idle unload the fork could no
+        // longer reopen (only owning team Sessions resolve past a dead preset). Record
+        // the mounted composition as the child's own selection event — DSH's existing
+        // preset-selection mechanism — whenever the replayed projection disagrees.
+        if (composition.agentPreset !== undefined
+          && service('agentPresets')?.presetForSession?.(handle.agent.session) !== composition.agentPreset) {
+          handle.agent.session.append?.('agent-preset/selected', { agentPreset: composition.agentPreset })
+        }
         await service('sessions')?.flush?.(handle.agent.session)
       } catch (error) {
         await handle.dispose().catch(() => {})
@@ -869,7 +924,7 @@ export function install(rt) {
           && ownerAgents()?.get?.(sessionId) === undefined
           && service('sessions')?.get?.(sessionId) === undefined) {
           const controllerTarget = unwrapService(ctx.sessionController)
-          const emitter = controllerTarget?.ctx ?? ctx.root ?? ctx
+          const emitter = controllerTarget?.ctx ?? rootOf(ctx) ?? ctx
           emitter?.emit?.('api-session/added', coldSummary)
         }
         return true
@@ -1112,7 +1167,7 @@ export function install(rt) {
       stopped = true
       if (timer !== undefined) clearInterval(timer)
       for (const restore of restores.reverse()) restore()
-      // Keep live AgentHandles and active follow counts in the shared `ctx.root`
+      // Keep live AgentHandles and active follow counts in the shared host-keyed
       // maps across in-place plugin hot reloads so the replacement runtime adopts
       // handles and keeps viewed chats protected until their follow streams close.
       lastActiveAt.clear()

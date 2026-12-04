@@ -2,6 +2,7 @@ import { createElement as h, Fragment, useEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, FolderIcon, PencilIcon, PlusIcon } from './icons.js'
 import { Caret, useAnchoredMenu } from './model-menu.js'
+import { Switch } from './ui/controls.js'
 import { t } from './i18n.js'
 
 export const MAX_EXTRA_DIRS = 8
@@ -130,6 +131,10 @@ export function FolderMenu({
   const [view, setView] = useState('list')
   const [typedDraft, setTypedDraft] = useState('')
   const [listing, setListing] = useState(null)
+  const [showHidden, setShowHidden] = useState(false)
+  const [creatingFolder, setCreatingFolder] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [creatingBusy, setCreatingBusy] = useState(false)
   const [problem, setProblem] = useState('')
   const [multiMode, setMultiMode] = useState(allowMultiple && committedSel.extraDirs.length > 0)
   const [draftSel, setDraftSel] = useState(committedSel)
@@ -318,13 +323,42 @@ export function FolderMenu({
     close()
   }
 
-  const browse = (path) => {
+  const isLocalElectron = typeof window !== 'undefined' && Boolean(window.dsBotApp)
+
+  const browse = (path, hiddenOverride) => {
+    const nextHidden = hiddenOverride !== undefined ? hiddenOverride : showHidden
     setProblem('')
-    void Promise.resolve(actions.folderList(path)).then((next) => { setListing(next); setView('browse') })
+    setCreatingFolder(false)
+    setNewFolderName('')
+    void Promise.resolve(actions.folderList(path, nextHidden ? { includeHidden: true } : undefined))
+      .then((next) => { setListing(next); setView('browse') })
       .catch(failure => setProblem(failure?.message ?? String(failure)))
   }
 
+  const createFolder = () => {
+    const name = newFolderName.trim()
+    if (!name || !listing?.path || creatingBusy || typeof actions?.folderMkdir !== 'function') return
+    setProblem('')
+    setCreatingBusy(true)
+    void Promise.resolve(actions.folderMkdir(listing.path, name)).then(
+      (res) => {
+        setCreatingBusy(false)
+        setCreatingFolder(false)
+        setNewFolderName('')
+        browse(res?.path || listing.path)
+      },
+      (failure) => {
+        setCreatingBusy(false)
+        setProblem(failure?.message ?? String(failure))
+      },
+    )
+  }
+
   const pickNative = () => {
+    if (!isLocalElectron && typeof actions?.folderList === 'function') {
+      browse(menuSel.workDir || (teamPath || undefined))
+      return
+    }
     const base = draftRef.current
     const initial = initialRef.current
     const tp = teamPath
@@ -389,14 +423,12 @@ export function FolderMenu({
       h('div', { className: 'bt-folder-mode' },
         h('div', { className: 'bt-folder-mode-left' },
           h('span', { className: 'bt-folder-mode-label' }, t('Multiple')),
-          h('button', {
-            type: 'button',
-            role: 'switch',
-            className: 'bt-switch bt-folder-mode-switch',
-            'aria-checked': multi,
-            'aria-label': t('Multiple'),
-            onClick: toggleMode,
-          }, h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))),
+          h(Switch, {
+            on: multi,
+            label: t('Multiple'),
+            className: 'bt-folder-mode-switch',
+            onChange: toggleMode,
+          })),
         multi ? h('button', { type: 'button', className: 'bt-folder-mode-done', onClick: finishDone },
           totalSelected > 1 ? t('Done ({count})', { count: totalSelected }) : t('Done')) : null),
       h('div', { className: 'bt-menu-sep', role: 'separator' }))
@@ -439,8 +471,10 @@ export function FolderMenu({
         h(Tick, { on: folder.path === menuSel.workDir }))
     }),
     hasTopItems ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
-    info?.picker === 'native' ? h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: pickNative }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Choose a folder…'))) : null,
-    info?.picker === 'browse' ? h('button', { type: 'button', role: 'menuitem', onClick: () => browse(menuSel.workDir || (teamPath || undefined)) }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Browse folders…'))) : null,
+    info?.picker === 'native' && isLocalElectron ? h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: pickNative }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Choose a folder…'))) : null,
+    (info?.picker === 'browse' || (!isLocalElectron && typeof actions?.folderList === 'function') || (info?.picker !== 'native' && typeof actions?.folderList === 'function'))
+      ? h('button', { type: 'button', role: 'menuitem', onClick: () => browse(menuSel.workDir || (teamPath || undefined)) }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Browse folders…')))
+      : null,
     h('button', { type: 'button', role: 'menuitem', disabled: atLimit, onClick: () => { setProblem(''); setTypedDraft(multi ? '' : (menuSel.workDir || '')); setView('type') } }, h(PencilIcon), h('span', { className: 'bt-menu-label' }, multi ? t('Enter paths…') : t('Enter a path…'))),
     atLimit ? h('div', { className: 'bt-folder-limit' }, t('Up to {count} extra folders.', { count: maxExtra })) : null)
 
@@ -476,12 +510,74 @@ export function FolderMenu({
     }, multi ? (parsedDraft.length > 1 ? t('Add {count} folders', { count: parsedDraft.length }) : t('Add folder')) : t('Use this folder')))
 
   const parent = listing?.crumbs?.length > 1 ? listing.crumbs.at(-2) : undefined
-  const inside = listing?.entries?.filter(entry => !entry.hidden) ?? []
+  const inside = showHidden ? (listing?.entries ?? []) : (listing?.entries?.filter(entry => !entry.hidden) ?? [])
   const currentIsPicked = Boolean(listing?.path && isPathChecked(listing.path))
   const currentBlockedByLimit = !currentIsPicked && atLimit
+  const crumbs = Array.isArray(listing?.crumbs) ? listing.crumbs : []
+  const canMkdir = typeof actions?.folderMkdir === 'function'
   const browseView = listing ? h('div', { key: `browse:${listing.path}`, className: 'bt-folder-view' },
-    h('button', { type: 'button', className: 'bt-folder-back', onClick: () => { setProblem(''); setView('list') } }, h(ChevronLeftIcon), h('span', { className: 'bt-menu-label' }, t('Back'))),
-    h('div', { className: 'bt-folder-path bt-folder-here' }, listing.path),
+    h('div', { className: 'bt-folder-browse-head' },
+      h('button', { type: 'button', className: 'bt-folder-back', onClick: () => { setProblem(''); setCreatingFolder(false); setView('list') } }, h(ChevronLeftIcon), h('span', { className: 'bt-menu-label' }, t('Back'))),
+      h('div', { className: 'bt-folder-browse-tools' },
+        h('button', {
+          type: 'button',
+          className: 'bt-folder-tool-btn',
+          'aria-pressed': showHidden,
+          title: showHidden ? t('Hide hidden files') : t('Show hidden files'),
+          onClick: () => {
+            const next = !showHidden
+            setShowHidden(next)
+            browse(listing.path, next)
+          },
+        }, showHidden ? t('Hide hidden') : t('Show hidden')),
+        canMkdir ? h('button', {
+          type: 'button',
+          className: 'bt-folder-tool-btn',
+          'aria-expanded': creatingFolder,
+          title: t('New folder'),
+          onClick: () => { setProblem(''); setNewFolderName(''); setCreatingFolder(v => !v) },
+        }, h(PlusIcon), h('span', null, t('New folder'))) : null)),
+    crumbs.length > 0
+      ? h('div', { className: 'bt-folder-crumbs', role: 'navigation', 'aria-label': t('Path') },
+        crumbs.map((crumb, idx) => h(Fragment, { key: crumb.path },
+          idx > 0 ? h('span', { className: 'bt-folder-crumb-sep', 'aria-hidden': true }, '/') : null,
+          h('button', {
+            type: 'button',
+            className: 'bt-folder-crumb',
+            'aria-current': idx === crumbs.length - 1 ? 'location' : undefined,
+            title: crumb.path,
+            onClick: () => browse(crumb.path),
+          }, crumb.name))))
+      : h('div', { className: 'bt-folder-path bt-folder-here' }, listing.path),
+    creatingFolder ? h('div', { className: 'bt-folder-mkdir' },
+      h('input', {
+        className: 'bt-folder-input bt-folder-mkdir-input',
+        autoFocus: true,
+        value: newFolderName,
+        spellCheck: false,
+        disabled: creatingBusy,
+        'aria-label': t('New folder name'),
+        placeholder: t('New folder name'),
+        onChange: (event) => { setProblem(''); setNewFolderName(event.target.value) },
+        onKeyDown: (event) => {
+          if (event.nativeEvent?.isComposing) return
+          if (event.key === 'Enter') {
+            event.preventDefault()
+            createFolder()
+          } else if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            setCreatingFolder(false)
+            setNewFolderName('')
+          }
+        },
+      }),
+      h('button', {
+        type: 'button',
+        className: 'bt-folder-tool-btn bt-folder-mkdir-ok',
+        disabled: creatingBusy || newFolderName.trim() === '',
+        onClick: createFolder,
+      }, t('Create'))) : null,
     parent ? h('button', { type: 'button', role: 'menuitem', title: parent.path, onClick: () => browse(parent.path) }, h(FolderIcon), h('span', { className: 'bt-menu-label' }, t('Up one level'))) : null,
     inside.map((entry) => {
       if (!multi) {
@@ -691,6 +787,19 @@ export const FOLDER_CSS = `
 .bt-menu .bt-folder-use:disabled{color:var(--bt-ink-3);cursor:default;background:none}
 .bt-menu .bt-folder-done{justify-content:center;color:var(--bt-ink-2);font-weight:500}
 .bt-folder-limit{padding:4px 8px 2px;font-size:11px;line-height:15px;color:var(--bt-ink-3)}
+.bt-folder-browse-head{display:flex;align-items:center;justify-content:space-between;gap:4px}
+.bt-menu .bt-folder-browse-head>.bt-folder-back{flex:none;width:auto}
+.bt-folder-browse-tools{display:inline-flex;align-items:center;gap:4px;flex:none}
+.bt-menu .bt-folder-tool-btn{flex:none;width:auto;min-height:24px;height:24px;padding:0 7px;border-radius:6px;font-size:11px;font-weight:500;color:var(--bt-ink-2);gap:3px;justify-content:center}
+.bt-menu .bt-folder-tool-btn[aria-pressed=true]{background:color-mix(in srgb,var(--bt-accent) 14%,transparent);color:var(--bt-accent)}
+.bt-menu .bt-folder-tool-btn svg{width:12px;height:12px}
+.bt-folder-crumbs{display:flex;align-items:center;flex-wrap:wrap;gap:2px;padding:2px 8px 4px;font-size:11px;line-height:15px;color:var(--bt-ink-3)}
+.bt-menu .bt-folder-crumb{flex:none;width:auto;min-height:20px;height:20px;padding:0 4px;border-radius:4px;font-size:11px;line-height:15px;color:var(--bt-ink-2);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-menu .bt-folder-crumb[aria-current=location]{color:var(--bt-ink);font-weight:500}
+.bt-folder-crumb-sep{color:var(--bt-ink-3);user-select:none}
+.bt-folder-mkdir{display:flex;align-items:center;gap:4px;padding:2px 4px 4px}
+.bt-folder-mkdir-input{flex:1 1 auto;min-width:0;margin:0;height:26px;font-size:12px}
+.bt-menu .bt-folder-mkdir-ok{color:var(--bt-accent)}
 .bt-folder-browse-row{display:flex;align-items:center;gap:2px}
 .bt-menu .bt-folder-browse-nav{flex:1;min-width:0}
 .bt-menu .bt-folder-pick-toggle{flex:none;width:28px;min-width:28px;height:28px;padding:0;justify-content:center;border-radius:6px;color:var(--bt-ink-2)}
