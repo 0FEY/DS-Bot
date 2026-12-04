@@ -2685,6 +2685,7 @@ export const FR = {
   "Reserved system shortcut": "Raccourci système réservé",
   "Toggle sidebar": "Afficher ou masquer la barre latérale",
   "New line": "Nouvelle ligne",
+  "Close active tab or overlay": "Fermer l’onglet ou la superposition active",
   "Close dialog or menu": "Fermer la fenêtre ou le menu",
   "Delivered files": "Fichiers livrés",
   "Mention a Bot": "Mentionner un Bot",

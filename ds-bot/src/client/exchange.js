@@ -4,7 +4,7 @@ import { dayLabel } from './text.js'
 import { colorOf, BotMark } from './mark.js'
 import { Bubbles } from './cells.js'
 import { stripLongNote } from './fold.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { layoutOf } from './themes.js'
 import { WorkPauseCard } from './work-pause-card.js'
 import { t } from './i18n.js'
@@ -42,6 +42,7 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
     setTimeout(() => actions.closeOverlay(), SHEET_EXIT_MS)
   }
   useEscape(close)
+  useCloseLayer(close)
   useEffect(() => {
     let stop = false
     let timer

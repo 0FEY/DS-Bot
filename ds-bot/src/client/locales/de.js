@@ -2719,6 +2719,7 @@ export const DE = {
   "Reserved system shortcut": "Reserviertes System-Tastenkürzel",
   "Toggle sidebar": "Seitenleiste ein-/ausblenden",
   "New line": "Neue Zeile",
+  "Close active tab or overlay": "Aktiven Tab oder Overlay schließen",
   "Close dialog or menu": "Dialog oder Menü schließen",
   "Delivered files": "Gelieferte Dateien",
   "Mention a Bot": "Bot erwähnen",
