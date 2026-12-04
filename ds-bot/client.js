@@ -39148,7 +39148,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-news-x:hover{opacity:1;background:color-mix(in srgb,currentColor 18%,transparent)}
 @media (prefers-reduced-motion:reduce){.bt-news,.bt-to-bottom{animation:none}}
 /* The pill over a long reply whose start has scrolled away (reading.js). */
-.bt-reading{position:fixed;z-index:29;display:inline-flex;align-items:center;max-width:min(360px,calc(100vw - 32px));height:28px;padding:0 2px;box-sizing:border-box;border-radius:999px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);font-family:var(--bt-font);transform-origin:top left;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out}
+.bt-reading{position:fixed;z-index:24;display:inline-flex;align-items:center;--bt-reading-max-w:min(360px,calc(100vw - 32px));max-width:var(--bt-reading-max-w);height:28px;padding:0 2px;box-sizing:border-box;border-radius:999px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);font-family:var(--bt-font);transform-origin:top left;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out}
 .bt-reading[data-leaving]{pointer-events:none;animation:bt-pop-out .12s cubic-bezier(.4,0,1,1) forwards}
 .bt-reading>button{display:inline-flex;align-items:center;gap:4px;min-width:0;height:24px;margin:0;padding:0 8px;border:0;border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-reading>button:hover,.bt-reading>button[aria-expanded=true]{background:var(--bt-hover);color:var(--bt-ink)}
@@ -39156,7 +39156,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-reading>button svg{flex:none;width:14px;height:14px}
 .bt-reading>.bt-reading-up{flex:none;justify-content:center;width:24px;padding:0}
 .bt-reading-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.bt-reading>.bt-reading-menu{position:absolute;top:calc(100% + 4px);left:0;max-width:min(360px,calc(100vw - 32px));max-height:min(420px,60vh);overflow-y:auto}
+.bt-reading>.bt-reading-menu{position:absolute;top:calc(100% + 4px);left:0;min-width:min(200px,var(--bt-reading-max-w));max-width:var(--bt-reading-max-w);max-height:min(420px,60vh);overflow-y:auto}
 .bt-reading-menu>button[data-depth="1"]{padding-left:20px}
 .bt-reading-menu>button[data-depth="2"]{padding-left:32px}
 .bt-reading-menu>button[aria-current=true]{color:var(--bt-accent);font-weight:500}
@@ -55355,20 +55355,48 @@ function readingBand(scroller) {
   const composer = parseFloat(getComputedStyle(scroller).getPropertyValue("--bt-composer-inset")) || 0;
   return { top: top + GAP, bottom: box.bottom - composer, left: box.left, right: box.right };
 }
+var snapPx = (value) => {
+  const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  return Math.round(value * dpr) / dpr;
+};
 function pillPlace(rect, band, above) {
+  if (band.bottom <= band.top || Number.isFinite(band.right) && band.right <= band.left) return null;
   if (rect.height <= band.bottom - band.top) return null;
   const left = Math.max(rect.left, band.left + GAP);
   const top = above && above.left < left + MAX_WIDTH && above.right > left && above.bottom > band.top ? above.bottom + GAP : band.top;
   if (rect.top >= band.top - GAP || rect.bottom < top + PILL + TAIL) return null;
-  return { top: Math.round(top), left: Math.round(left) };
+  return { top: snapPx(top), left: snapPx(left) };
 }
 var fillsBand = (height, band) => height > (band.bottom - band.top) * 0.75;
+function maxWidthFor(place, band) {
+  if (!place || !Number.isFinite(band.right)) return void 0;
+  return Math.max(120, Math.min(MAX_WIDTH, Math.floor(band.right - place.left - GAP)));
+}
+function applyPlace(node, place) {
+  if (!node || !place) return;
+  const top = `${place.top}px`;
+  const left = `${place.left}px`;
+  if (node.style.top !== top) node.style.top = top;
+  if (node.style.left !== left) node.style.left = left;
+  const maxWidth = place.maxWidth === void 0 ? "" : `${place.maxWidth}px`;
+  if (node.style.maxWidth !== maxWidth) node.style.maxWidth = maxWidth;
+  if (node.style.getPropertyValue("--bt-reading-max-w") !== maxWidth) {
+    if (maxWidth) node.style.setProperty("--bt-reading-max-w", maxWidth);
+    else node.style.removeProperty("--bt-reading-max-w");
+  }
+}
+function placeStyle(place) {
+  if (!place) return void 0;
+  if (place.maxWidth === void 0) return { top: place.top, left: place.left };
+  return { top: place.top, left: place.left, maxWidth: place.maxWidth, "--bt-reading-max-w": `${place.maxWidth}px` };
+}
 var sizes = null;
 var sized = /* @__PURE__ */ new WeakMap();
-function watchSize(node, onSize) {
-  if (typeof ResizeObserver !== "function") return () => {
-  };
-  sizes ??= new ResizeObserver((entries2) => {
+var sizeRefs = /* @__PURE__ */ new WeakMap();
+var watchedScrollerOf = /* @__PURE__ */ new WeakMap();
+function ensureSizeObserver() {
+  if (sizes || typeof ResizeObserver !== "function") return sizes;
+  sizes = new ResizeObserver((entries2) => {
     const bands = /* @__PURE__ */ new Map();
     const bandOf = (scroller) => {
       let band = bands.get(scroller);
@@ -55378,35 +55406,100 @@ function watchSize(node, onSize) {
       }
       return band;
     };
-    for (const entry of entries2) sized.get(entry.target)?.forEach((listener) => listener(bandOf));
+    const dirtyScrollers = /* @__PURE__ */ new Set();
+    for (const entry of entries2) {
+      const target = entry.target;
+      sized.get(target)?.forEach((listener) => listener(bandOf));
+      if (followers2.has(target)) dirtyScrollers.add(target);
+      const scroller = watchedScrollerOf.get(target);
+      if (scroller && followers2.has(scroller)) dirtyScrollers.add(scroller);
+    }
+    if (dirtyScrollers.size > 0) {
+      measureScrollers(dirtyScrollers, bands);
+      if (frame2 !== 0) {
+        let allMeasured = true;
+        for (const scroller of followers2.keys()) {
+          if (!dirtyScrollers.has(scroller)) {
+            allMeasured = false;
+            break;
+          }
+        }
+        if (allMeasured) {
+          cancelAnimationFrame(frame2);
+          frame2 = 0;
+        }
+      }
+    }
   });
+  return sizes;
+}
+function retainObserved(node) {
+  const observer2 = ensureSizeObserver();
+  if (!observer2) return () => {
+  };
+  const next = (sizeRefs.get(node) ?? 0) + 1;
+  sizeRefs.set(node, next);
+  if (next === 1) observer2.observe(node);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const count = (sizeRefs.get(node) ?? 0) - 1;
+    if (count > 0) {
+      sizeRefs.set(node, count);
+      return;
+    }
+    sizeRefs.delete(node);
+    observer2.unobserve(node);
+  };
+}
+function watchSize(node, onSize, ownerScroller) {
+  if (typeof ResizeObserver !== "function") return () => {
+  };
   const listeners4 = sized.get(node) ?? /* @__PURE__ */ new Set();
   sized.set(node, listeners4);
   listeners4.add(onSize);
-  if (listeners4.size === 1) sizes.observe(node);
+  if (ownerScroller) watchedScrollerOf.set(node, ownerScroller);
+  const release = retainObserved(node);
   return () => {
     listeners4.delete(onSize);
     if (listeners4.size === 0) {
       sized.delete(node);
-      sizes.unobserve(node);
+      watchedScrollerOf.delete(node);
     }
+    release();
   };
 }
 var followers2 = /* @__PURE__ */ new Map();
+var scrollerReleases = /* @__PURE__ */ new Map();
 var frame2 = 0;
-function measureScroll() {
-  frame2 = 0;
+function measureScrollers(targets, precomputedBands) {
   const news = document.querySelector(".bt-news[data-direction=up]")?.getBoundingClientRect();
-  for (const [scroller, listeners4] of followers2) {
-    const band = readingBand(scroller);
+  const commits = [];
+  for (const scroller of targets) {
+    const listeners4 = followers2.get(scroller);
+    if (!listeners4 || listeners4.size === 0) continue;
+    const band = precomputedBands?.get(scroller) ?? readingBand(scroller);
     listeners4.forEach((listener) => {
       try {
-        listener(band, news);
+        const commit = listener(band, news);
+        if (typeof commit === "function") commits.push(commit);
       } catch (error) {
         reportError(error);
       }
     });
   }
+  for (const commit of commits) {
+    try {
+      commit();
+    } catch (error) {
+      reportError(error);
+    }
+  }
+}
+function measureScroll() {
+  frame2 = 0;
+  measureScrollers(followers2.keys());
 }
 function scheduleScroll() {
   if (!frame2) frame2 = requestAnimationFrame(measureScroll);
@@ -55416,13 +55509,18 @@ function followScroll(scroller, onFrame) {
   const listeners4 = followers2.get(scroller) ?? /* @__PURE__ */ new Set();
   followers2.set(scroller, listeners4);
   listeners4.add(onFrame);
-  if (listeners4.size === 1) scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+  if (listeners4.size === 1) {
+    scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+    scrollerReleases.set(scroller, retainObserved(scroller));
+  }
   scheduleScroll();
   return () => {
     listeners4.delete(onFrame);
     if (listeners4.size === 0) {
       followers2.delete(scroller);
       scroller.removeEventListener("scroll", scheduleScroll);
+      scrollerReleases.get(scroller)?.();
+      scrollerReleases.delete(scroller);
     }
     if (followers2.size === 0) {
       window.removeEventListener("resize", scheduleScroll);
@@ -55437,6 +55535,8 @@ function ReplyGuide({ box, active }) {
   const [long, setLong] = (0, import_react48.useState)(false);
   const [view, setView] = (0, import_react48.useState)(null);
   const [menu, setMenu] = (0, import_react48.useState)(false);
+  const pill = (0, import_react48.useRef)(null);
+  const placeRef = (0, import_react48.useRef)(null);
   const pop = (0, import_react48.useRef)(null);
   const trigger = (0, import_react48.useRef)(null);
   const cachedHeadings = (0, import_react48.useRef)(null);
@@ -55451,7 +55551,7 @@ function ReplyGuide({ box, active }) {
       return void 0;
     }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)));
-    const stops = [watchSize(node, check), watchSize(own, check)];
+    const stops = [watchSize(node, check, own), watchSize(own, check)];
     return () => stops.forEach((stop) => stop());
   }, [active]);
   (0, import_react48.useEffect)(() => {
@@ -55462,14 +55562,30 @@ function ReplyGuide({ box, active }) {
     }
     return followScroll(scroller, (band, news) => {
       const node = box.current;
-      if (!node) return;
+      if (!node) return void 0;
       const place = pillPlace(node.getBoundingClientRect(), band, news);
-      const headings2 = place ? headingsIn(node) : [];
-      cachedHeadings.current = place ? { node, headings: headings2, outline: outlineOf(headings2) } : null;
+      let headings2 = [];
+      if (place) {
+        const cached2 = cachedHeadings.current;
+        if (cached2 && cached2.node === node && cached2.headings.length > 0 && cached2.headings.every((el) => el.isConnected)) {
+          headings2 = cached2.headings;
+        } else {
+          headings2 = headingsIn(node);
+          cachedHeadings.current = { node, headings: headings2, outline: outlineOf(headings2) };
+        }
+      } else {
+        cachedHeadings.current = null;
+      }
       const current2 = sectionAt(headings2.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
-      const maxWidth = place && Number.isFinite(band.right) ? Math.max(120, Math.min(MAX_WIDTH, Math.round(band.right - place.left - GAP))) : void 0;
-      const next = place && { ...place, current: current2, maxWidth };
-      setView((prev) => prev && next && Object.keys(next).every((key) => prev[key] === next[key]) ? prev : next);
+      const nextPlace = place ? { top: place.top, left: place.left, maxWidth: maxWidthFor(place, band) } : null;
+      const nextView = place ? { current: current2 } : null;
+      return () => {
+        if (nextPlace) {
+          placeRef.current = nextPlace;
+          applyPlace(pill.current, nextPlace);
+        }
+        setView((prev) => prev && nextView && prev.current === nextView.current ? prev : nextView);
+      };
     });
   }, [long, scroller]);
   (0, import_react48.useEffect)(() => {
@@ -55501,6 +55617,9 @@ function ReplyGuide({ box, active }) {
     if (menu) (pop.current?.querySelector("[aria-current=true]") ?? pop.current?.querySelector("button"))?.focus();
   }, [menu]);
   const [shown, leaving] = useLinger(view, 120);
+  (0, import_react48.useLayoutEffect)(() => {
+    if (shown) applyPlace(pill.current, placeRef.current);
+  });
   if (!shown || !scroller) return null;
   const cached = cachedHeadings.current;
   const cache = cached && cached.node === box.current && cached.headings.every((el) => el.isConnected) ? cached : null;
@@ -55513,13 +55632,14 @@ function ReplyGuide({ box, active }) {
   const toSection = (index) => {
     setMenu(false);
     const heading = headings[index];
-    if (heading) glide(scroller, heading.getBoundingClientRect().top - shown.top - PILL - GAP);
+    const top = placeRef.current?.top ?? readingBand(scroller).top;
+    if (heading) glide(scroller, heading.getBoundingClientRect().top - top - PILL - GAP);
   };
   const label = outline2[shown.current]?.text ?? t("Contents");
   return (0, import_react_dom8.createPortal)(
     (0, import_react48.createElement)(
       "div",
-      { className: "bt-reading", "data-leaving": leaving || void 0, style: { top: shown.top, left: shown.left, maxWidth: shown.maxWidth } },
+      { ref: pill, className: "bt-reading", "data-leaving": leaving || void 0, style: placeStyle(placeRef.current) },
       outline2.length === 0 ? (0, import_react48.createElement)("button", { type: "button", className: "bt-reading-start", onClick: toStart }, (0, import_react48.createElement)(ArrowUpIcon), t("Start of reply")) : [
         (0, import_react48.createElement)("button", { key: "start", type: "button", className: "bt-reading-up", "aria-label": t("Back to the start of this reply"), title: t("Back to the start of this reply"), onClick: toStart }, (0, import_react48.createElement)(ArrowUpIcon)),
         (0, import_react48.createElement)("button", {
@@ -59776,7 +59896,7 @@ function TeamSidebar(props) {
   modeRef.current = mode;
   const slideRef = (0, import_react55.useRef)(null);
   if (slideRef.current === null) {
-    const snapPx = (value) => {
+    const snapPx2 = (value) => {
       const dpr = typeof window !== "undefined" && Number(window.devicePixelRatio) > 0 ? window.devicePixelRatio : 1;
       return Math.round(value * dpr) / dpr;
     };
@@ -59791,7 +59911,7 @@ function TeamSidebar(props) {
       finalPushed: pushed,
       activeCols: [],
       activePanes: [],
-      snapPx,
+      snapPx: snapPx2,
       clearInline(restorePanes) {
         for (const col of state.activeCols) col.style.removeProperty("margin-left");
         state.activeCols = [];
@@ -59831,9 +59951,9 @@ function TeamSidebar(props) {
       const col = leftColRef.current;
       const width = state.width;
       if (moving) {
-        const slide = Math.max(0, Math.min(width, snapPx(values.slide)));
-        const margin2 = state.docked ? Math.max(0, snapPx(slide - state.collapsedWidth)) : Math.max(0, snapPx(values.margin));
-        const paneLeft = state.docked ? slide : Math.max(0, snapPx(values.pane));
+        const slide = Math.max(0, Math.min(width, snapPx2(values.slide)));
+        const margin2 = state.docked ? Math.max(0, snapPx2(slide - state.collapsedWidth)) : Math.max(0, snapPx2(values.margin));
+        const paneLeft = state.docked ? slide : Math.max(0, snapPx2(values.pane));
         if (col) {
           col.dataset.sliding = "";
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`;
