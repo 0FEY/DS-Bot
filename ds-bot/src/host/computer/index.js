@@ -316,6 +316,19 @@ export function install(rt) {
     }
     return false
   }
+  const effectiveLevelOf = (bot) => {
+    const committed = levelOf(bot)
+    const botId = bot?.id
+    if (botId === undefined) return committed
+    const tickets = levelMutationTickets.get(String(botId))
+    if (tickets === undefined || tickets.size === 0) return committed
+    let rank = LEVELS.indexOf(committed)
+    for (const pending of tickets.values()) {
+      const pendingRank = LEVELS.indexOf(pending)
+      if (pendingRank >= 0 && pendingRank < rank) rank = pendingRank
+    }
+    return LEVELS[rank] ?? committed
+  }
 
   // Revocation and Stop are monotonic facts, not state writes: a delayed provider
   // answer may only reach recordGrant after the user already revoked the app or
@@ -1109,7 +1122,7 @@ export function install(rt) {
       sessionApps.get(sessionId)?.delete(`handle:${handle}`)
       return refuse(`${bot.name} no longer has access to ${app.name}: access was revoked or stopped.`)
     }
-    if (levelOf(bot) === 'full') return undefined
+    if (effectiveLevelOf(bot) === 'full') return undefined
     const decisions = decisionsOf(bot.id, sessionId)
     const decision = decisions.get(app.key)
     if (decision === 'deny') return refuse(`The user did not allow ${bot.name} to use ${app.name}.`, COMPUTER_USER_DENIED_INFO)
@@ -1424,7 +1437,7 @@ export function install(rt) {
   }
   const levelRefusalReason = (botId, call, fallbackName) => {
     const freshBot = rt.botOf(botId)
-    const currentLevel = levelOf(freshBot)
+    const currentLevel = effectiveLevelOf(freshBot)
     const kind = call?.kind ?? 'foreground'
     if (enabled() && pendingGlobalDisableCount === 0 && freshBot !== undefined && levelAllows(currentLevel, kind)) return undefined
     const method = call?.method ?? 'the computer action'
@@ -1599,7 +1612,7 @@ export function install(rt) {
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined || !rt.isBotSession(sessionId)) return next()
     if (pointerQuestion !== undefined) {
-      const allowed = enabled() && pendingGlobalDisableCount === 0 && levelAllows(levelOf(bot), 'foreground')
+      const allowed = enabled() && pendingGlobalDisableCount === 0 && levelAllows(effectiveLevelOf(bot), 'foreground')
       const choice = allowed ? (pointerQuestion.intent?.approve ?? ALLOW_LABEL) : (pointerQuestion.intent?.reject ?? DENY_LABEL)
       return { answers: [{ id: 'cua-mouse-control', selected: [choice] }] }
     }
@@ -1664,7 +1677,9 @@ export function install(rt) {
     if (isAppRevoking(bot.id, revokeAppSubject)) return cancelConsent(`${bot.name} no longer has access to ${app.name}.`)
     if (flight?.sessionId === sessionId
       && revokeEpochAdvanced(bot.id, revokeAppSubject, flight.revokeEpochs)) return cancelConsent(`${bot.name} no longer has access to ${app.name}.`)
-    if (levelOf(bot) === 'full') {
+    const consentLevelReason = levelRefusalReason(bot.id, { kind: flight?.kind ?? 'observe', method: flight?.method ?? 'getApp' }, bot.name)
+    if (consentLevelReason !== undefined) return cancelConsent(consentLevelReason)
+    if (effectiveLevelOf(bot) === 'full') {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
     }
@@ -1733,7 +1748,7 @@ export function install(rt) {
   // Windows/Linux (and fallback macOS consent): no consent inside the provider, so
   // the first call that targets an app asks through the same card.
   const driverConsent = async (exec, bot, sessionId, app, persist = hasStableIdentity(app), { gate, postAskSignal, revokeApp = app } = {}) => {
-    if (levelOf(bot) === 'full') return { allowed: true }
+    if (effectiveLevelOf(bot) === 'full') return { allowed: true }
     if (grantFor(bot, app) !== undefined) return { allowed: true }
     const decisions = decisionsOf(bot.id, sessionId)
     const before = decisions.get(app.key)
@@ -1829,7 +1844,7 @@ export function install(rt) {
     if (currentDecision === 'deny') {
       return { reason: `The user did not allow ${currentBot?.name ?? fallbackName} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
     }
-    const stillAuthorized = levelOf(currentBot) === 'full'
+    const stillAuthorized = effectiveLevelOf(currentBot) === 'full'
       || currentDecision === 'once'
       || grantFor(currentBot, app) !== undefined
     if (!stillAuthorized) {
@@ -1849,7 +1864,7 @@ export function install(rt) {
       return { kind: 'deny', reason: 'Only Bots on the team can use the computer.' }
     }
     if (providerStatus.state === 'occupied') return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
-    const level = levelOf(bot)
+    const level = effectiveLevelOf(bot)
     normalizeCuaExecutionArguments(exec)
     const call = classify(exec.name, exec.arguments)
     if (!levelAllows(level, call.kind)) {
@@ -2127,6 +2142,10 @@ export function install(rt) {
       return trackRefuse('The computer-use action was stopped or cancelled before execution.')
     }
     const app = targetAppOf(exec, call)
+    if (approved === undefined && exec.token === undefined) {
+      const directLevelRefusal = levelRefusalReason(botId, call, rt.botOf(botId)?.name ?? 'Bot')
+      if (directLevelRefusal !== undefined) return trackRefuse(directLevelRefusal)
+    }
     if (approved !== undefined || exec.token !== undefined) {
       if (approved === undefined) {
         return trackRefuse('The computer-use action was not approved before execution.')
@@ -2454,7 +2473,7 @@ export function install(rt) {
       const sessionId = exec.agent?.id
       const bot = rt.botOf(rt.selfOf(sessionId))
       if (bot === undefined || !rt.isBotSession(sessionId)) return 'Only Bots on the team can hand the computer to the user.'
-      if (!enabled() || levelOf(bot) === 'off') return 'Computer use is off for you.'
+      if (!enabled() || pendingGlobalDisableCount > 0 || effectiveLevelOf(bot) === 'off') return 'Computer use is off for you.'
       if (rt.taskOwners?.has(sessionId)) return 'Background tasks cannot hand the computer to the user. Report back to your own chat so it can ask the user to take over.'
       const callId = rt.chatOwners.get(sessionId) === bot.id && typeof exec.callId === 'string' ? exec.callId : undefined
       holds.set(bot.id, {

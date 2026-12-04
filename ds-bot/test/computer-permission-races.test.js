@@ -2708,4 +2708,118 @@ test('R27: revoking a path-only grant clears matching bundleId session decision 
   const ask2 = Object.values(rt.computerLive().asks)[0]
   assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'deny' }), true)
   assert.equal((await getTask2).isError, true)
+
+  // Second half: distinct-ID shared-path isolation — revoking app B (with its own bundleId)
+  // must NOT clear app A's session decision or handle when both share an executable path.
+  const sharedExe = '/opt/shared/bin/electron-helper'
+  const w1 = rt.botOf('w1')
+  w1.computer = {
+    ...w1.computer,
+    apps: {
+      'com.example.shared.b': { name: 'Shared B', id: 'com.example.shared.b', path: sharedExe, grantedAt: 2 },
+    },
+  }
+  const execGetA = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.example.shared.a' } }, agent: { id: 'w1' }, callId: 'c-r27-getA', token: Symbol('tR27GetA') }
+  assert.equal((await gate(execGetA, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTaskA = track(execGetA, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r27-a', name: 'Shared A', bundleId: 'com.example.shared.a', executablePath: sharedExe, running: true },
+  }))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const askA = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: askA.id, answer: 'once' }), true)
+  assert.equal((await getTaskA).isError, false)
+
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.example.shared.b' }), true)
+  const execUseA = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r27-a', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r27-useA', token: Symbol('tR27UseA') }
+  assert.equal((await gate(execUseA, async () => ({ kind: 'allow' }))).kind, 'allow')
+  let ranA = 0
+  const useARes = await track(execUseA, async () => { ranA += 1; return { isError: false, value: { ok: true } } })
+  assert.equal(useARes.isError, false)
+  assert.equal(ranA, 1)
+})
+
+test('R28: pending per-bot level downgrade blocks entry and final dispatch while save pauses, and lifts restriction if save fails', async (t) => {
+  const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'full',
+    apps: { 'com.apple.Notes': { name: 'Notes', id: 'com.apple.Notes', path: notesPath, grantedAt: 1 } },
+  })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Acquire an authorized handle before any downgrade.
+  const execGet = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r28-get', token: Symbol('tR28Get') }
+  assert.equal((await gate(execGet, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getRes = await track(execGet, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r28-notes', name: 'Notes', bundleId: 'com.apple.Notes', executablePath: notesPath, running: true },
+  }))
+  assert.equal(getRes.isError, false)
+
+  // Pre-approve one call at gate BEFORE downgrade starts so we also verify final dispatch (computerTrack).
+  const execPreApproved = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r28-notes', x: 5, y: 5 } }, agent: { id: 'w1' }, callId: 'c-r28-pre', token: Symbol('tR28Pre') }
+  assert.equal((await gate(execPreApproved, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+  // Pause set-level('off') save and fail it to verify both blocking during save and recovery on failure.
+  const realSave = rt.save
+  const entered = deferred()
+  const release = deferred()
+  let failSave = true
+  rt.save = async (opts) => {
+    entered.resolve()
+    await release.promise
+    if (failSave) throw new Error('disk full')
+    return realSave(opts)
+  }
+  try {
+    const offAttempt = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+    await entered.promise
+
+    // 1) New entry during paused downgrade save must be denied immediately.
+    const execNew = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r28-notes', x: 2, y: 2 } }, agent: { id: 'w1' }, callId: 'c-r28-new', token: Symbol('tR28New') }
+    const newGate = await gate(execNew, async () => ({ kind: 'allow' }))
+    assert.equal(newGate.kind, 'deny')
+    assert.match(newGate.reason, /set to "off"/i)
+
+    // 2) Pre-approved call reaching final dispatch during paused downgrade save must be refused without executing.
+    let providerCalls = 0
+    const trackRes = await track(execPreApproved, async () => { providerCalls += 1; return { isError: false, value: { ok: true } } })
+    assert.equal(trackRes.isError, true)
+    assert.equal(providerCalls, 0)
+    assert.match(trackRes.error?.message ?? '', /set to "off"/i)
+
+    // 3) Save failure lifts the temporary downgrade restriction and keeps committed level ('full').
+    release.resolve()
+    await assert.rejects(offAttempt, /disk full/)
+    assert.equal(rt.botOf('w1').computer?.level, 'full')
+
+    const execRecovered = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r28-notes', x: 3, y: 3 } }, agent: { id: 'w1' }, callId: 'c-r28-rec', token: Symbol('tR28Rec') }
+    assert.equal((await gate(execRecovered, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const recRes = await track(execRecovered, async () => { providerCalls += 1; return { isError: false, value: { ok: true } } })
+    assert.equal(recRes.isError, false)
+    assert.equal(providerCalls, 1)
+
+    // 4) Successful downgrade to 'view' blocks background calls during save and stays 'view' after commit.
+    failSave = false
+    const entered2 = deferred()
+    const release2 = deferred()
+    rt.save = async (opts) => {
+      entered2.resolve()
+      await release2.promise
+      return realSave(opts)
+    }
+    const viewAttempt = rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+    await entered2.promise
+
+    const execClickDuringView = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r28-notes', x: 4, y: 4 } }, agent: { id: 'w1' }, callId: 'c-r28-view-click', token: Symbol('tR28ViewClick') }
+    const viewGate = await gate(execClickDuringView, async () => ({ kind: 'allow' }))
+    assert.equal(viewGate.kind, 'deny')
+    assert.match(viewGate.reason, /set to "view only"/i)
+
+    release2.resolve()
+    assert.equal(await viewAttempt, true)
+    assert.equal(rt.botOf('w1').computer?.level, 'view')
+  } finally {
+    rt.save = realSave
+  }
 })
