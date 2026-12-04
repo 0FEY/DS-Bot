@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -497,8 +497,8 @@ test('session-fork forks a Classic agent session, adopts it into the agent, and 
   assert.equal((await call('session-fork', { sessionId: 'missing' })).ok, false)
 
   // Explicit workDir on agent-session registers or reuses a workspace at that folder.
-  const customDir = mkdtempSync(join(tmpdir(), 'dsb-classic-custom-dir-'))
-  t.after(() => rmSync(customDir, { recursive: true, force: true }))
+  const customDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-classic-custom-dir-')))
+  t.after(() => rmSync(customDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const withDir = await call('agent-session', { agentId: agent.id, workDir: customDir })
   assert.equal(withDir.ok, true)
   const lastCreated = created.at(-1)

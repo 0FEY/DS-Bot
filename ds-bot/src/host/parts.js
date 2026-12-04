@@ -2944,7 +2944,8 @@ export function install(rt) {
       // misclassify a recovery re-enqueue as fresh user input that clears the guard.
       if (recoveryEntry !== undefined) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, copy)
       if (isSilentRelay(message)) {
-        if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
+        agent.inject(copy)
+        flushNeeded = true
       } else if (isWakingSource(message.source)) {
         followupPartInput(agent, copy, heldOrigins?.get(message))
         flushNeeded = true
@@ -4151,8 +4152,10 @@ export function install(rt) {
       const current = bot === undefined ? rt.sessionOfRoom(room)
         : room !== undefined ? room.sessions?.[bot.id]
           : thread === undefined ? rt.chatOf(bot.id) : threadCurrent(bot, agent.id)
-      const gone = bot === undefined ? rt.roomOf(room.id) !== room
-        : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || !effectiveRoom.members.includes(bot.id)))
+      const gone = bot === undefined
+        ? (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) === true)
+        : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined
+          && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || rt.deletingRooms?.has(effectiveRoom.id) === true || !effectiveRoom.members.includes(bot.id)))
       return gone || current !== agent.id
     }
     const archiveUnusedFresh = async () => {
@@ -4376,6 +4379,9 @@ export function install(rt) {
       try {
         await rt.save({
           required: true,
+          beforeCommit() {
+            if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
+          },
           stage() {
             if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
             const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending']
@@ -4426,6 +4432,10 @@ export function install(rt) {
       try {
         await rt.save({
           required: true,
+          syncRename: effectiveRoom !== undefined,
+          beforeCommit() {
+            if (isGoneOrStale()) throw new Error('The conversation part changed before switch could be saved')
+          },
           stage() {
             if (isGoneOrStale()) throw new Error('The conversation part changed before switch could be saved')
             const undo = snapshotMove()

@@ -21,6 +21,33 @@ export function mediaSignal(signal, timeoutMs = MEDIA_TIMEOUT_MS) {
 // send is retried and, when retries run out, kept for Try again.
 export const FETCH_TIMEOUT_MS = 60_000
 
+export function fetchTimeoutOf(env, fallback = FETCH_TIMEOUT_MS) {
+  const configured = Number(env?.config?.fetchTimeoutMs)
+  return Number.isFinite(configured) && configured > 0 ? configured : fallback
+}
+
+function raceSignal(promise, signal) {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(signal.aborted ? signal.reason : error)
+      },
+    )
+  })
+}
+
 export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args), timeoutMs = FETCH_TIMEOUT_MS) {
   return async (url, init) => {
     if (init?.signal != null) return fetchImpl(url, init)
@@ -35,28 +62,69 @@ export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args),
   }
 }
 
-// boundedFetch above leaves every call that already carries a signal — the
-// adapters' `stopping.signal` — with no timeout at all, so a hung send or a
-// hung handshake stalled a chat's queue or a reconnect loop forever. timedFetch
-// is the same head wait bounded on top of any caller signal: the timeout fires
-// on its own clock and a caller abort (the adapter stopping) still lands at
-// once, and the caller tells them apart by its own signal being aborted — a
-// timeout surfaces as a retryable TimeoutError while a stop surfaces as stopped.
-// The timer is a plain setTimeout (not AbortSignal.timeout) so tests with
-// mocked timers can drive it, and it is disarmed as soon as the head arrives.
-//
-// The signal handed to fetch is an AbortSignal.any composite, not the
-// controller's own signal: fetch ties the caller-visible signal to the response
-// body too, so the parent must stay connected past the head — a stalled body
-// read has to keep honoring the caller's own deadline (mediaSignal's) and the
-// adapter's stop. Forwarding the parent into the controller by hand did the
-// opposite: the `finally` below disconnected the listener the moment the head
-// arrived, and a body that never finished ignored both. The composite is
-// already aborted when the parent is, keeps the parent's exact reason, and
-// registers nothing to clean up — the `finally` only disarms the timer, which
-// bounds the head wait alone because the composite of an aborted controller
-// never fires again once the timer is cleared.
-export async function timedFetch(fetchImpl, url, init, timeoutMs = FETCH_TIMEOUT_MS) {
+// Full-lifecycle HTTP deadline helper: keeps the timeout timer armed across
+// BOTH response headers and body consumption inside `consume(response, signal)`,
+// and always clears the timer in `finally` once consumption finishes or fails.
+// Preserves `AbortSignal.any([parent, controller.signal])` so caller stop and
+// outer deadline signals still abort headers and stalled body reads immediately.
+export async function fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs = FETCH_TIMEOUT_MS) {
+  const parent = init?.signal ?? undefined
+  const controller = new AbortController()
+  const signal = parent === undefined ? controller.signal : AbortSignal.any([parent, controller.signal])
+  const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
+  timer.unref?.()
+  let response
+  let failed = false
+  try {
+    response = await fetchImpl(url, { ...init, signal })
+    return await consume(response, signal)
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try {
+      if (response !== undefined && (failed || response.bodyUsed !== true)) {
+        await raceSignal(discardBody(response), signal).catch(() => {})
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
+// Reads and parses a JSON response body while keeping transport/abort/timeout
+// errors distinct from JSON syntax errors: a TimeoutError or AbortError from a
+// stalled body read is NEVER swallowed into `{}` even when `allowInvalid` is
+// true (e.g. for HTML 502 error pages).
+export async function readJson(response, { allowInvalid = false, signal } = {}) {
+  const raw = typeof response.text === 'function'
+    ? await raceSignal(response.text(), signal)
+    : undefined
+  if (signal?.aborted) throw signal.reason
+  if (raw === undefined) {
+    try {
+      const value = await raceSignal(response.json(), signal)
+      if (signal?.aborted) throw signal.reason
+      return { ok: true, value }
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason
+      if (allowInvalid && error instanceof SyntaxError) return { ok: false, value: {} }
+      throw error
+    }
+  }
+  try {
+    return { ok: true, value: JSON.parse(raw), raw }
+  } catch (error) {
+    if (allowInvalid) return { ok: false, value: {}, raw }
+    throw error
+  }
+}
+
+// Legacy head-only helper kept for callers that need a raw Response; when a
+// `consume` callback is provided, delegates to `fetchWithDeadline` so the
+// deadline covers both headers and body consumption.
+export async function timedFetch(fetchImpl, url, init, timeoutMs = FETCH_TIMEOUT_MS, consume) {
+  if (typeof consume === 'function') return fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs)
   const parent = init?.signal ?? undefined
   const controller = new AbortController()
   const signal = parent === undefined ? controller.signal : AbortSignal.any([parent, controller.signal])

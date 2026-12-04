@@ -14,6 +14,7 @@ const stubs = {
 const entryCode = `
   export { createTeam } from './ui/src/team.js'
   export { matchGlobalShortcut } from './ui/src/shortcuts.js'
+  export { closeActiveSurface, reloadActiveSurface } from './ui/src/surface-shortcuts.js'
   export { paintMode } from './ui/src/mode.js'
 `
 
@@ -353,9 +354,32 @@ test('createTeam wires Bot Browser actions, unified right sidebar coexistence, s
       { key: ['bot:b1', 'bot:b2'], pending: 'pend-2', options: { sites: ['github.com'] } },
     )
 
-    // Closing one of two browser tabs stays in 'browser' view on the remaining tab.
-    await team.actions.browserCloseTab('b1', tab1)
-    assert.equal(readHook(team.hooks.useUi).view, 'browser')
+    // Real team.snapshots.browserTabs() seam: Cmd/Ctrl+R reloads the active tab and
+    // Cmd/Ctrl+W closes only the active tab (tab1), keeping the right panel in 'browser' on tab2.
+    assert.equal(team.snapshots.browserTabs().b1.active, tab1)
+    const reloadsBefore = bridge.log.filter(([op, botId, tId, cmd]) => op === 'command' && botId === 'b1' && tId === tab1 && cmd === 'reload').length
+    assert.equal(exports.reloadActiveSurface({
+      fromBrowserView: true,
+      uiSnap: team.snapshots.ui(),
+      rosterSnap: team.snapshots.roster(),
+      surfaceMode: team.snapshots.surface().mode,
+      browserTabsSnap: team.snapshots.browserTabs(),
+      actions: team.actions,
+    }), true)
+    assert.equal(
+      bridge.log.filter(([op, botId, tId, cmd]) => op === 'command' && botId === 'b1' && tId === tab1 && cmd === 'reload').length,
+      reloadsBefore + 1,
+      'reloadActiveSurface reloads the active Bot browser tab via team.snapshots.browserTabs()',
+    )
+    assert.equal(exports.closeActiveSurface({
+      uiSnap: team.snapshots.ui(),
+      rosterSnap: team.snapshots.roster(),
+      surfaceMode: team.snapshots.surface().mode,
+      browserTabsSnap: team.snapshots.browserTabs(),
+      actions: team.actions,
+    }), true)
+    await tick()
+    assert.equal(readHook(team.hooks.useUi).view, 'browser', 'closing one of two browser tabs via closeActiveSurface stays in browser view')
     assert.equal(readHook(team.hooks.useBrowserTabs).b1.active, tab2)
 
     // Closing the last browser tab while workspace tabs are open falls back to 'workspace'!
@@ -926,7 +950,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
   const appStubs = {
     'characters.js': 'export const maskOf = () => ""',
     'error-boundary.js': 'export const ChatErrorBoundary = ({ children }) => children; export const CardErrorBoundary = ({ children }) => children',
-    'enter-key.js': 'export const sendsOnEnter = () => true',
+    'enter-key.js': 'export const sendsOnEnter = () => true; export const isImeComposing = () => false',
     'feedback.js': 'export const ErrorToast = () => null',
     'header.js': 'export const HeaderPill = () => null; export const ConnectionIslandPod = () => null',
     'island.js': 'export const DynamicIsland = () => null',
@@ -939,7 +963,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'motion.js': 'export const useLinger = (v) => [v, false]',
     'overlays.js': 'export const Overlays = () => null; export const coversConversation = () => false',
     'reload-recovery.js': 'export const ReloadConfirmHost = () => null',
-    'overlay-hooks.js': 'export const ESCAPE_PRIORITY = { DRAWER: 10 }; export const useEscape = (fn, active) => { globalThis.__testEscape = active ? fn : null }; export const useInert = () => {}',
+    'overlay-hooks.js': 'export const ESCAPE_PRIORITY = { DRAWER: 10 }; export const useEscape = (fn, active) => { globalThis.__testEscape = active ? fn : null }; export const useCloseLayer = () => {}; export const closeTopCloseLayer = () => false; export const useInert = () => {}',
     'sidebar.js': 'export const BotReturn = () => null; export const YouAvatar = () => null; export const TeamSidebar = (props) => ({ type: "team-sidebar", props })',
     'styles.js': 'export const installStyles = () => {}',
     'style-install.js': 'export const installStyles = () => {}',
@@ -958,7 +982,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'right-panel.js': 'export const WorkspacePaneBody = () => null; export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'right-panel-tabs.js': 'export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'retryable-lazy.js': 'export const createChunkLoader = fn => fn; export const createRetryableLazy = () => () => null',
-    'shortcuts.js': 'export const ShortcutsDialog = () => null; export const matchGlobalShortcut = (...args) => globalThis.__testMatchShortcut?.(...args) ?? null; export const resolveActiveModal = () => null; export const setLiveShortcutContext = () => {}',
+    'shortcuts.js': 'export const ShortcutsDialog = () => null; export const isMacPlatform = () => false; export const matchGlobalShortcut = (...args) => globalThis.__testMatchShortcut?.(...args) ?? null; export const resolveActiveModal = () => null; export const setLiveShortcutContext = () => {}',
     'shortcuts-model.js': 'export const SHORTCUT_BY_ID = {}; export const isCommandAvailable = () => false; export const isShortcutRecording = () => false; export const shortcutsStore = { getSnapshot: () => ({}), subscribe: () => () => {} }; export const visibleClassicSessions = () => []; export const visibleSidebarTargets = () => globalThis.__testSidebarTargets ?? []',
     'sidebar-slots.js': 'export const useSidebarPanel = (_registry, id) => globalThis.__testSidebarPanels?.get(id); export const SidebarFooterActions = () => null; export const SidebarMainPanel = () => null; export const SidebarSlotRows = () => null',
     'slots.js': 'export const RIGHT_PANE_TAB_SLOT = "rp"; export const ShellOverlayHost = () => null; export const slots = {}; export const useSlotEntries = () => []',

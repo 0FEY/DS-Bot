@@ -1519,12 +1519,17 @@ export function install(rt) {
                 callerSupplied: true,
               })
               if (admittedBefore?.admitted === true) {
-                const confirmed = await confirmSendDurable(
-                  { sessionId: admittedBefore.sessionId, requestId: callerRequestId, durable: admittedBefore.durable === true },
+                const confirmed = await confirmSendForHttp(
+                  {
+                    sessionId: admittedBefore.sessionId,
+                    requestId: callerRequestId,
+                    durable: admittedBefore.durable === true,
+                    userMessage: admittedBefore.userMessage === true,
+                  },
                   callerRequestId,
                   body.sessionId,
                 )
-                return confirmed.durable
+                return isConfirmedDurableNow(confirmed)
                   ? ok(true)
                   : fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
               }
@@ -1581,8 +1586,8 @@ export function install(rt) {
           if (delivered?.deferred === true) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
           }
-          const confirmed = await confirmSendDurable(delivered, requestId, body.sessionId)
-          if (!confirmed.durable) {
+          const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId)
+          if (!isConfirmedDurableNow(confirmed)) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
           }
           return ok(true)
@@ -1922,6 +1927,9 @@ export function install(rt) {
           if (endpoint.startsWith('engine-feedback-')) return ok(await rt.feedbackEndpoint(endpoint.slice('engine-feedback-'.length), body, signal))
           if (endpoint.startsWith('engine-')) return ok(await rt.engineEndpoint(endpoint.slice('engine-'.length), body, signal, meta))
           if (endpoint.startsWith('computer-')) {
+            if (remote && endpoint === 'computer-app-answer' && body?.answer === 'full') {
+              return fail('Full access is available on the computer', 'bot/refused')
+            }
             await rt.load()
             return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
           }
@@ -2152,6 +2160,8 @@ export function install(rt) {
     return candidates
   }
 
+  const activeHandoffWaiters = new Set()
+
   function waitForHandoffSettlement(deliveredSid, requestId, ref, isInFlight, timeoutMs = 5000) {
     return new Promise((resolve) => {
       let settled = false
@@ -2161,6 +2171,7 @@ export function install(rt) {
       const finish = () => {
         if (settled) return
         settled = true
+        activeHandoffWaiters.delete(finish)
         clearTimeout(timer)
         clearInterval(interval)
         offEvent?.()
@@ -2182,10 +2193,13 @@ export function install(rt) {
           if (ev?.type === 'user/message' || ev?.type === 'agent/inbox/spliced' || ev?.type === 'turn/end') check()
         })
       }
+      activeHandoffWaiters.add(finish)
       interval = setInterval(check, 25)
       interval.unref?.()
+      // Keep the bounded timeout timer ref'd while waiting for an active handoff so
+      // in-process callers (and Node 22's test runner) do not exit the event loop early;
+      // dispose clears every waiter immediately so host shutdown never hangs.
       timer = setTimeout(finish, timeoutMs)
-      timer.unref?.()
       check()
     })
   }
@@ -2194,13 +2208,37 @@ export function install(rt) {
     const confirmedRequestId = typeof delivered?.requestId === 'string' && delivered.requestId !== ''
       ? delivered.requestId
       : fallbackRequestId
-    if (delivered?.durable === true) return { durable: true, requestId: confirmedRequestId }
     const deliveredSid = typeof delivered?.sessionId === 'string' && delivered.sessionId !== ''
       ? delivered.sessionId
       : undefined
+    // Re-check supersession for inbox-only durability flags across async hops
+    // (e.g. a real part switch committing between `findAdmittedForSend` and here).
+    if (delivered?.durable === true
+      && (delivered?.userMessage === true || (deliveredSid !== undefined && !isSupersededPart(deliveredSid)))) {
+      return {
+        durable: true,
+        requestId: confirmedRequestId,
+        sessionId: deliveredSid,
+        userMessage: delivered?.userMessage === true,
+      }
+    }
     if (deliveredSid === undefined || typeof rt.confirmSessionFlushed !== 'function') {
       return { durable: false, requestId: confirmedRequestId }
     }
+
+    let confirmedSid
+    let confirmedUserMessage = false
+    const recordConfirmed = (sid, userMessage) => {
+      confirmedSid = sid
+      confirmedUserMessage = userMessage === true
+      return true
+    }
+    const durableResult = () => ({
+      durable: true,
+      requestId: confirmedRequestId,
+      sessionId: confirmedSid,
+      userMessage: confirmedUserMessage,
+    })
 
     const tryConfirm = async (sid) => {
       try {
@@ -2210,11 +2248,41 @@ export function install(rt) {
       }
     }
 
+    // `confirmSessionFlushed` re-checks supersession on its own verified inbox-only
+    // acks, but it also returns true for evidence shapes it cannot classify (stub
+    // sessions without snapshotEvents), and its caller must never ack a retired
+    // part whose only proof is a stranded, unconsumed inbox entry: such a part
+    // never runs again, so the replacement part is where durability must be shown.
+    // A `user/message` on the retired part is different — a turn that started there
+    // stays append-only on its transcript and counts as durable history.
+    const durableEvidenceOnPart = async (sid) => {
+      const st = sessionRequestState(sid, confirmedRequestId)
+      if (!isSupersededPart(sid)) return recordConfirmed(sid, st.hasUserMessage === true)
+      if (st.live) return st.hasUserMessage === true ? recordConfirmed(sid, true) : false
+      // Rarely the session detaches right after its flush resolved; fall back to one
+      // persisted read and fail closed when it cannot be proven to be a started turn.
+      if (typeof rt.readSessionEvidence !== 'function') return false
+      try {
+        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+        if (read?.status !== 'ok' || read.persisted !== true) return false
+        return eventsHaveRequestState(read.events, confirmedRequestId).hasUserMessage === true
+          ? recordConfirmed(sid, true)
+          : false
+      } catch {
+        return false
+      }
+    }
+
+    const confirmPartDurable = async (sid) => {
+      if (!await tryConfirm(sid)) return false
+      return await durableEvidenceOnPart(sid)
+    }
+
     const confirmLiveCandidate = async (sid) => {
       const st = sessionRequestState(sid, confirmedRequestId)
       if (!st.live || !st.hasEvidence) return false
       if (isSupersededPart(sid) && !st.hasUserMessage) return false
-      if (await tryConfirm(sid)) return true
+      if (await confirmPartDurable(sid)) return true
       // If a part-switch parked the claimed prompt back into this part's inbox while
       // confirmSessionFlushed was waiting for claimed admission, re-confirm once now
       // that it sits in the inbox (still fails closed if flush fails).
@@ -2224,7 +2292,7 @@ export function install(rt) {
       if (switchedInPlace) {
         const after = sessionRequestState(sid, confirmedRequestId)
         if (after.live && after.hasEvidence && (!isSupersededPart(sid) || after.hasUserMessage)) {
-          if (await tryConfirm(sid)) return true
+          if (await confirmPartDurable(sid)) return true
         }
       }
       return false
@@ -2237,8 +2305,8 @@ export function install(rt) {
         if (read?.status === 'ok' && read.persisted === true) {
           const disk = eventsHaveRequestState(read.events, confirmedRequestId)
           if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
-            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true })
-            return true
+            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
+            return recordConfirmed(sid, disk.hasUserMessage)
           }
           return false
         }
@@ -2257,8 +2325,8 @@ export function install(rt) {
           if (recheck?.status === 'ok' && recheck.persisted === true) {
             const disk = eventsHaveRequestState(recheck.events, confirmedRequestId)
             if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
-              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true })
-              return true
+              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
+              return recordConfirmed(sid, disk.hasUserMessage)
             }
           }
         }
@@ -2273,8 +2341,8 @@ export function install(rt) {
     // forward the prompt onto its replacement part).
     const initialDeliveredState = sessionRequestState(deliveredSid, confirmedRequestId)
     if (!isSupersededPart(deliveredSid) || initialDeliveredState.hasUserMessage) {
-      if (await tryConfirm(deliveredSid)) {
-        return { durable: true, requestId: confirmedRequestId }
+      if (await confirmPartDurable(deliveredSid)) {
+        return durableResult()
       }
       const switchedInPlace = rt.live?.get?.(deliveredSid)?.switched === true
         || rt.live?.get?.(deliveredSid)?.lastSwitched === true
@@ -2282,14 +2350,16 @@ export function install(rt) {
       if (switchedInPlace) {
         const after = sessionRequestState(deliveredSid, confirmedRequestId)
         if (after.live && after.hasEvidence && (!isSupersededPart(deliveredSid) || after.hasUserMessage)) {
-          if (await tryConfirm(deliveredSid)) {
-            return { durable: true, requestId: confirmedRequestId }
+          if (await confirmPartDurable(deliveredSid)) {
+            return durableResult()
           }
         }
       }
       if (!sessionRequestState(deliveredSid, confirmedRequestId).live && await confirmPersistedCold(deliveredSid)) {
-        return { durable: true, requestId: confirmedRequestId }
+        return durableResult()
       }
+    } else if (!initialDeliveredState.live && await confirmPersistedCold(deliveredSid)) {
+      return durableResult()
     }
 
     // 2. Part-switch / foreground handoff fallback: confirm only a replacement part of the
@@ -2327,7 +2397,7 @@ export function install(rt) {
     }
 
     if (await tryConfirmReplacements()) {
-      return { durable: true, requestId: confirmedRequestId }
+      return durableResult()
     }
 
     // 3. In-flight switch / superseded-part forward: wait briefly for handoff settlement
@@ -2347,14 +2417,39 @@ export function install(rt) {
     if (handoffInFlight()) {
       await waitForHandoffSettlement(deliveredSid, confirmedRequestId, ref, handoffInFlight)
       if (await tryConfirmReplacements()) {
-        return { durable: true, requestId: confirmedRequestId }
+        return durableResult()
       }
       if (!isSupersededPart(deliveredSid) && await confirmLiveCandidate(deliveredSid)) {
-        return { durable: true, requestId: confirmedRequestId }
+        return durableResult()
       }
     }
 
     return { durable: false, requestId: confirmedRequestId }
+  }
+
+  // Synchronous zero-await check called right before returning HTTP `ok(true)` so a
+  // part switch committing on the microtask hop after `confirmSendForHttp` resolves
+  // can never turn a retired inbox-only proof into a false 200 ack.
+  function isConfirmedDurableNow(confirmed) {
+    if (confirmed?.durable !== true) return false
+    if (confirmed.userMessage === true) return true
+    if (typeof confirmed.sessionId !== 'string' || confirmed.sessionId === '') return false
+    if (!isSupersededPart(confirmed.sessionId)) return true
+    return sessionRequestState(confirmed.sessionId, confirmed.requestId).hasUserMessage === true
+  }
+
+  // Final guard around `confirmSendDurable`: if a part switch retired the inbox-only
+  // confirmed part on the microtask hop between resolution and return, re-verify once
+  // against the replacement part (and fail closed if still superseded).
+  async function confirmSendForHttp(delivered, fallbackRequestId, ref) {
+    let confirmed = await confirmSendDurable(delivered, fallbackRequestId, ref)
+    if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
+      confirmed = await confirmSendDurable({ ...delivered, durable: false }, fallbackRequestId, ref)
+    }
+    if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
+      return { durable: false, requestId: confirmed.requestId }
+    }
+    return confirmed
   }
 
   async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
@@ -2364,7 +2459,13 @@ export function install(rt) {
     const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
-      return { sessionId: admittedBefore.sessionId, requestId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
+      return {
+        sessionId: admittedBefore.sessionId,
+        requestId,
+        alreadyAdmitted: true,
+        durable: admittedBefore.durable === true,
+        userMessage: admittedBefore.userMessage === true,
+      }
     }
     let blocks = content
     const hasFiles = Array.isArray(files) && files.length > 0
@@ -2702,6 +2803,14 @@ export function install(rt) {
       requestBody: 'streaming',
       fetch: handleBinaryUpload,
     })
+    const stopMediaRoute = typeof rt.workspaceMediaRequest === 'function'
+      ? ctx.connection.fetch.register({
+        path: `${ROUTE}/workspace-media`,
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: rt.workspaceMediaRequest,
+      })
+      : null
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -2723,6 +2832,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopMediaRoute?.()
       stopUploadRoute?.()
       return rt.terminalDispose?.()
     }
@@ -2734,6 +2844,7 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
+      for (const finish of [...activeHandoffWaiters]) finish()
       staged.clear()
       stagedFiles.clear()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])

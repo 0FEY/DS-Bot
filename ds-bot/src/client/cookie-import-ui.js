@@ -7,7 +7,7 @@ import { Segmented, stepMenuFocus } from './motion.js'
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, InfoIcon, SearchIcon } from './icons.js'
 import { BrowserMark } from './browser-marks.js'
 import { t } from './i18n.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { writeClipboard } from './dsh-primitives.js'
 
 const icon = paths => function CookieImportIcon() {
@@ -282,6 +282,7 @@ function ImportHeader({ title, subtitle, mark, onBack, onClose, busy }) {
 export function ImportMenu({ sources, lastSourceId, loading, busy, canPaste, inline = false, onFile, onPaste, onSource, onClose }) {
   const menuRef = useRef(null)
   useEscape(() => { if (!busy) onClose?.() }, !inline && typeof onClose === 'function')
+  useCloseLayer(() => { if (!busy) onClose?.() }, !inline && typeof onClose === 'function')
   useEffect(() => {
     const onKey = (event) => { stepMenuFocus(menuRef.current, event) }
     window.addEventListener('keydown', onKey)
@@ -664,6 +665,10 @@ export function ImportCard({ flow, page = { url: '' }, busy, canApply = true, im
     if (stage === 'result') onDone()
     else if (!busy || stage === 'connecting' || stage === 'running') onCancel()
   })
+  useCloseLayer(() => {
+    if (stage === 'result') onDone()
+    else if (!busy || stage === 'connecting' || stage === 'running') onCancel()
+  }, !inline)
   if (stage === 'connecting') {
     return h('div', { className: 'bt-import-stage bt-import-status' },
       h('div', { className: 'bt-import-status-orbit', 'aria-hidden': true },

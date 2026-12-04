@@ -467,7 +467,23 @@ export function install(rt) {
         ...(workRef ? { workRef } : {}),
       },
     })
-    const fgWork = writableCoordDb() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
+    const dispatchLease = rt.teamWriteLease?.()
+    const hasLiveWriteLease = () => {
+      if (rt.readOnly?.() !== undefined) return false
+      if (typeof rt.teamWriteLease !== 'function') return true
+      if (dispatchLease === undefined) return false
+      if (typeof rt.assertTeamWriteLease === 'function') {
+        try {
+          rt.assertTeamWriteLease(dispatchLease)
+        } catch {
+          return false
+        }
+      } else if (rt.teamWriteLease() === undefined) {
+        return false
+      }
+      return true
+    }
+    const fgWork = writableCoordDb() && hasLiveWriteLease() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
     const notePayload = {
       role,
       text,
@@ -481,7 +497,7 @@ export function install(rt) {
       exchangeId,
     }
     if (typeof rt.dispatchNote === 'function') {
-      await rt.dispatchNote(targetAddr, message, {
+      const dispatchResult = await rt.dispatchNote(targetAddr, message, {
         ...(fgWork ? { workId: fgWork.workId } : {}),
         ...(resolvedSession ? { sessionId: resolvedSession } : {}),
         senderAddress: senderAddress ?? (senderId ? foregroundAddress(senderId) : 'system:user'),
@@ -491,6 +507,36 @@ export function install(rt) {
         bodyPreview: oneLine(text, 400),
         payload: notePayload,
       })
+      const deliveredNow = dispatchResult === undefined
+        ? true
+        : (dispatchResult === true || dispatchResult?.delivered === true)
+      const queuedInDb = dispatchResult?.queuedInDb === true
+      const leaseStillValid = hasLiveWriteLease()
+      if (!deliveredNow && !queuedInDb) {
+        const readOnlyReason = rt.readOnly?.()
+        const error = new Error(
+          readOnlyReason !== undefined
+            ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+            : !leaseStillValid
+              ? 'Not sent: silent note could not be delivered because this host lost the team write lease.'
+              : 'Not sent: silent note could not be delivered to the target Bot.',
+        )
+        error.code = readOnlyReason !== undefined ? 'bot/read-only' : (!leaseStillValid ? 'ELOCKLOST' : 'bot/note-not-delivered')
+        error.delivered = false
+        error.queued = false
+        throw error
+      }
+      if (!leaseStillValid) {
+        const error = new Error(
+          deliveredNow
+            ? 'Silent note was delivered, but this host lost the team write lease before finalizing history; do not retry blindly.'
+            : 'Silent note was queued in the coordination store, but this host lost the team write lease before delivery could be confirmed; do not retry blindly.',
+        )
+        error.code = 'ELOCKLOST'
+        error.delivered = deliveredNow
+        error.queued = queuedInDb
+        throw error
+      }
       void Promise.resolve(rt.recordPairExchange?.({
         id: exchangeId,
         from: senderId,
@@ -501,8 +547,20 @@ export function install(rt) {
         workRef,
         length,
         files,
+        delivered: deliveredNow || queuedInDb,
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       return exchangeId
+    }
+    if (!hasLiveWriteLease()) {
+      const readOnlyReason = rt.readOnly?.()
+      const error = new Error(
+        readOnlyReason !== undefined
+          ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+          : 'Not sent: silent note could not be delivered because this host lost the team write lease.',
+      )
+      error.code = readOnlyReason !== undefined ? 'bot/read-only' : 'ELOCKLOST'
+      error.delivered = false
+      throw error
     }
     if (fgWork !== undefined) {
       rt.coordDb.receiveMessage({
@@ -2312,6 +2370,27 @@ export function install(rt) {
     || isFiberInactive(agent.ctx?.fiber)
     || (agent.session?.id !== undefined && rt.isSessionDisposing?.(agent.session.id) === true)
 
+  // Track room orchestrator Sessions with a live turn so a part that rotates out
+  // mid-turn keeps `group_relay` registered until its turn actually ends (preventing
+  // `UNKNOWN_TOOL` on an already-selected `group_relay` call across a part switch).
+  // Match the CURRENT room Session strictly via `rt.sessionOfRoom(room) === id` (never
+  // `rt.roomOf(id) !== undefined` alone, since a room's canonical `room.id` equals its
+  // first part's Session id even after the first part rotates out).
+  const liveRoomPartTurns = new Set()
+  const isCurrentRoomSession = (id) => {
+    const room = rt.roomOf(id)
+    return room !== undefined && rt.sessionOfRoom?.(room) === id && rt.deletingRooms?.has(room.id) !== true
+  }
+  const isActiveRotatedRoomPart = (id) => {
+    const past = rt.pastOwners?.get(id)
+    if (past === undefined || past.botId !== undefined || past.roomId === undefined) return false
+    const room = rt.roomOf(past.roomId)
+    if (room === undefined || rt.deletingRooms?.has(room.id) === true) return false
+    if (liveRoomPartTurns.has(id) || rt.live?.get(id)?.turn !== undefined) return true
+    return scoped.get(id)?.agent?.status === 'running'
+  }
+  const isRoomRelaySession = (id) => isCurrentRoomSession(id) || isActiveRotatedRoomPart(id)
+
   const syncScopedSession = (id) => {
     if (id === undefined) return
     const held = scoped.get(id)
@@ -2320,7 +2399,7 @@ export function install(rt) {
   const syncScopedTools = () => {
     withToolMutation(undefined, () => {
       for (const id of Array.from(scoped.keys())) {
-        if (!rt.isBotSession(id) && rt.roomOf(id) === undefined) unscope(id)
+        if (!rt.isBotSession(id) && !isRoomRelaySession(id)) unscope(id)
       }
       const agents = ctx.get?.('agents')
       const seen = new Set()
@@ -2364,7 +2443,7 @@ export function install(rt) {
     const id = agent.session?.id
     withToolMutation(id, () => {
       const owns = rt.isBotSession(id)
-      const relayOnly = !owns && rt.roomOf(id) !== undefined
+      const relayOnly = !owns && isRoomRelaySession(id)
       const wanted = owns || relayOnly
       let held = scoped.get(id)
       const self = owns ? rt.botOf(rt.selfOf(id)) : undefined
@@ -2408,15 +2487,21 @@ export function install(rt) {
               held.disposers.push(dispose)
             }
             ;(held.added ??= new Set()).add(def.name)
+            held.foreign?.delete(def.name)
             held.unlisted.add(def.name)
           } catch (error) {
-            if (/already registered/i.test(String(error?.message ?? error))) continue
+            if (/already registered/i.test(String(error?.message ?? error))) {
+              // Another scope holds the name: retrying cannot free it, so it must not keep the
+              // retry timer alive. The next prompt assembly tries again once that scope lets go.
+              ;(held.foreign ??= new Set()).add(def.name)
+              continue
+            }
             if (held.missed?.has(def.name) === true) continue
             ;(held.missed ??= new Set()).add(def.name)
             rt.warn('ds-bot: team tool %s not added to %s: %s', def.name, id, error)
           }
         }
-        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name))) {
+        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name) && !held.foreign?.has(def.name))) {
           retryBotTools(agent, held)
         } else {
           clearTimeout(held.retryTimer)
@@ -3232,11 +3317,23 @@ export function install(rt) {
     }
   }
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start') {
+      const id = session?.id
+      if (id !== undefined) {
+        const past = rt.pastOwners?.get(id)
+        if (rt.roomOf(id) !== undefined || (past !== undefined && past.botId === undefined && past.roomId !== undefined)) {
+          liveRoomPartTurns.add(id)
+        }
+      }
+      return
+    }
     if (event.type === 'turn/end') {
       const id = session?.id
       if (id !== undefined) {
+        liveRoomPartTurns.delete(id)
         calledInPosts.delete(id)
         keptUp.delete(id)
+        if (scoped.get(id)?.relay === true && !isCurrentRoomSession(id)) unscope(id)
       }
       return
     }
@@ -3248,11 +3345,13 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined) return
+    liveRoomPartTurns.delete(id)
     if (scoped.get(id)?.agent === agent) unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
   rt.onSessionReleased?.((id) => {
+    liveRoomPartTurns.delete(id)
     unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
@@ -3393,7 +3492,8 @@ export function install(rt) {
       output,
       async execute(args, exec) {
         try {
-          return await rt[name === 'use_pack' ? 'usePack' : 'dropPack'](exec.agent?.session?.id ?? exec.agent?.id, args.name)
+          const runPackAction = name === 'use_pack' ? rt.usePack : rt.dropPack
+          return await runPackAction(exec.agent?.session?.id ?? exec.agent?.id, args.name)
         } catch (error) { return error.message }
       },
     }))

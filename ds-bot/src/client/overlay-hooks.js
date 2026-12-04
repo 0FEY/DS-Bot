@@ -345,3 +345,33 @@ export function useEscape(onClose, active = true, { priority = 0 } = {}) {
     }
   }, [active, priority])
 }
+
+// Separate close-surface stack for Cmd/Ctrl+W (lightboxes, modals, drawers) so transient
+// menus, popovers, inline editors, and the blanket right-panel Escape handler never hijack
+// granular tab/overlay closing.
+const closeLayers = []
+export function hasCloseLayer() {
+  return closeLayers.length > 0
+}
+export function closeTopCloseLayer() {
+  let top = null
+  for (const layer of closeLayers) {
+    if (top === null || layer.priority >= top.priority) top = layer
+  }
+  if (!top) return false
+  top.ref.current?.()
+  return true
+}
+export function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
+  const ref = useRef(onClose)
+  ref.current = onClose
+  useEffect(() => {
+    if (!active) return undefined
+    const layer = { ref, priority }
+    closeLayers.push(layer)
+    return () => {
+      const index = closeLayers.indexOf(layer)
+      if (index !== -1) closeLayers.splice(index, 1)
+    }
+  }, [active, priority])
+}

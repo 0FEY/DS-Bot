@@ -6327,7 +6327,7 @@ export function install(rt) {
     : false)
 
   Object.assign(rt, {
-    isPrivate, isPrivatePathBlocked, privateClash, prepareRoomFolderCheck, checkPrivacyChange: checkChange, checkBotSettingsAccess, checkNoPrivate, checkWorkVisibility, releaseArchive, archivesView,
+    isPrivate, isPrivacyScopedWork, isPrivatePathBlocked, privateClash, prepareRoomFolderCheck, checkPrivacyChange: checkChange, checkBotSettingsAccess, checkNoPrivate, checkWorkVisibility, releaseArchive, archivesView,
     // The private Bot a real path belongs to, for callers outside the file tools that read
     // a file the user names: a photo must not come out of a folder that is closed.
     privateOwnerOf: (path, options) => ownerOfPath(path, options),

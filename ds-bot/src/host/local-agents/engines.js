@@ -126,7 +126,11 @@ const CLIS = {
   'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth' },
   'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure' },
   'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', signedIn: { grokAuth: true } },
-  'kimi-cli': { name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login' },
+  'kimi-cli': {
+    name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login',
+    // A warm Kimi process keeps the old MCP endpoint on session/load (#3119).
+    sessionPerProcess: true,
+  },
   'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
   'codebuddy': {
     name: 'CodeBuddy Code', kind: 'acp', command: 'codebuddy', commands: ['codebuddy', 'codebuddy-code'], args: ['--acp'], version: ['--version'], signIn: 'codebuddy',
@@ -351,6 +355,38 @@ export function validateProfileEnv(raw) {
     clean[key] = rawValue
   }
   return clean
+}
+
+// A configured folder can be gone (deleted, or a drive that is not mounted), and a CLI cannot start
+// in one: take the first candidate that really is a folder, and the last one when none is, so the
+// caller still gets a usable path instead of an ENOENT from spawn.
+export async function firstExistingFolder(candidates, isFolder) {
+  const list = (candidates ?? []).filter(folder => typeof folder === 'string' && folder !== '')
+  if (list.length === 0) return undefined
+  if (typeof isFolder !== 'function') return list[0]
+  for (const folder of list) {
+    if (await isFolder(folder).catch(() => false)) return folder
+  }
+  return list.at(-1)
+}
+
+// Where a local Agent's CLI starts: the folder DS Bot gives the Session, unless that folder is gone
+// (deleted, or a drive that is not mounted) — then where the Session really is, then the caller's
+// fallbacks. A path that does not exist would make `spawn` fail with ENOENT mid-turn.
+export async function cliStartFolder({
+  sessionId,
+  session,
+  resolveSession,
+  readSessionHeader,
+  sessionFolder,
+  isFolder,
+  fallbacks = [],
+}) {
+  const cold = session === undefined && typeof readSessionHeader === 'function'
+  const header = cold ? await readSessionHeader(sessionId) : session?.header
+  if (session === undefined && !cold && typeof resolveSession === 'function') session = await resolveSession(sessionId)
+  const folder = sessionFolder?.(cold ? { id: sessionId, header } : session)
+  return firstExistingFolder([folder, header?.cwd, ...fallbacks], isFolder)
 }
 
 export function profileEnvFor(baseRoute, profileDir, extraEnv = {}, { platform = process.platform } = {}) {

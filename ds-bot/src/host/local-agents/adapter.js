@@ -418,6 +418,15 @@ export class LocalAgentAdapter extends LlmAdapter {
     return saved
   }
 
+  // The folder to open a Session in. `live.cwd` starts as the folder an earlier run saved, which
+  // can be stale: DS Bot's own answer may have moved on (a Bot's or a group's work folder was set,
+  // or a local Agent's Session only now resolves to one). A process that is already open keeps the
+  // folder it was started in, so this is only asked when one is about to open.
+  async openCwdFor(live, sessionId) {
+    const resolved = await this.deps.cwdFor(sessionId).catch(() => undefined)
+    return resolved ?? live.cwd
+  }
+
   sessionCwd(sessionId, route) {
     const live = this.live.get(sessionId)
     if (live?.route === route && live?.cwd !== undefined) return live.cwd
@@ -1296,7 +1305,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     const rawSystem = messages.filter(message => message.role === 'system').map(message => textOf(message.content)).join('\n').trim()
     const hasMemoryDelta = messages.some(message => message.source?.kind === OWN_MEMORY_SOURCE || message.source?.kind === MEMORY_UPDATE_SOURCE || message.source?.kind === GROUP_MEMORY_SOURCE)
     const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId))
-    const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
+    const cwd = live.engineSession === undefined
+      ? await this.openCwdFor(live, sessionId)
+      : live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
     const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
     const extraDirsSig = JSON.stringify(extraDirs)
@@ -2277,7 +2288,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async openFor(live, sessionId) {
-    const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
+    const cwd = await this.openCwdFor(live, sessionId)
     live.cwd = cwd
     const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
     const extraDirsSig = JSON.stringify(extraDirs)
