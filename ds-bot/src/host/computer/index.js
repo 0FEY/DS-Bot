@@ -386,10 +386,12 @@ export function install(rt) {
     const id = nonEmpty(app?.id)
     const path = id === undefined ? (nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)) : undefined
     const nameKey = !hasStableIdentity(app) ? normName(app?.name) : ''
+    const pathKey = path !== undefined ? normName(path) : ''
     return [...new Set([
       nonEmpty(app?.key),
       id,
       path,
+      pathKey !== '' ? `selector:${pathKey}` : undefined,
       nameKey !== '' ? `selector:${nameKey}` : undefined,
     ].filter(key => key !== undefined))]
   }
@@ -1422,7 +1424,7 @@ export function install(rt) {
     const roomId = rt.groupOwners?.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
     const onAbort = () => { entry.resolve('deny') }
     const entry = {
-      id, botId, sessionId, appName: app.name, at: Date.now(),
+      id, botId, sessionId, appName: app.name, app, revokeEpochs: captureRevokeEpochs(botId, app), at: Date.now(),
       ...(roomId !== undefined ? { roomId } : {}),
       ...(app.icon !== undefined ? { icon: app.icon } : {}),
       ...(callId !== undefined ? { callId } : {}),
@@ -1468,6 +1470,7 @@ export function install(rt) {
       const validate = () => {
         if (!pendingAsks.has(key)) throw cancelled
         if (!enabled() || pendingGlobalDisableCount > 0 || globalOffEpoch !== answerGlobalOffEpoch) throw cancelled
+        if (isAppRevoking(entry.botId, entry.app) || revokeEpochAdvanced(entry.botId, entry.app, entry.revokeEpochs)) throw cancelled
         if (hasDowngradeAfter(entry.botId, answerSeq)) throw superseded
       }
       try {
@@ -1545,8 +1548,25 @@ export function install(rt) {
     app.key = appKeyOf(app)
     if (!normName(app.name) || (legacy && flight?.sessionId !== sessionId)) return deny()
     if (isProtectedApp(app)) return deny()
-    if (isAppRevoking(bot.id, app)) return deny()
-    if (flight?.sessionId === sessionId && revokeEpochAdvanced(bot.id, app, flight.revokeEpochs)) return deny()
+    const selectorId = typeof flight?.selector === 'string' && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(flight.selector)
+      ? flight.selector
+      : undefined
+    const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
+      ? flight.selector
+      : undefined
+    const revokeAppSubject = (!hasStableIdentity(app) && (selectorId !== undefined || selectorPath !== undefined))
+      ? {
+          ...app,
+          ...(selectorId !== undefined ? { id: selectorId, key: selectorId } : { path: selectorPath, key: selectorPath }),
+        }
+      : app
+    if (flight?.sessionId === sessionId) {
+      for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
+      if (selectorId !== undefined) flight.appKeys.add(`selector:${normName(selectorId)}`)
+      if (selectorPath !== undefined) flight.appKeys.add(`selector:${normName(selectorPath)}`)
+    }
+    if (isAppRevoking(bot.id, revokeAppSubject)) return deny()
+    if (flight?.sessionId === sessionId && revokeEpochAdvanced(bot.id, revokeAppSubject, flight.revokeEpochs)) return deny()
     if (levelOf(bot) === 'full') {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
@@ -1937,7 +1957,9 @@ export function install(rt) {
     }
     for (const call of inFlight.values()) {
       if (call.botId !== botId) continue
-      if (!matchesKey(call.appKey)) continue
+      const matched = matchesKey(call.appKey)
+        || (call.appKeys !== undefined && [...call.appKeys].some(matchesKey))
+      if (!matched) continue
       call.abort.abort(new Error('Stopped'))
     }
     if (inFlightOnly) return
@@ -2045,6 +2067,8 @@ export function install(rt) {
       sessionId,
       callId: exec.callId,
       appKey: app?.key,
+      appKeys: new Set(app?.key !== undefined ? [app.key] : []),
+      selector: getApp ? nonEmpty(exec.arguments?.params?.selector) : undefined,
       getApp,
       revokeEpochs: approved?.revokeEpochs ?? captureRevokeEpochs(botId, app),
       abort,
