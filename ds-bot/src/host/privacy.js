@@ -215,34 +215,69 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
     lineIndents.push(lead.length)
   }
   const statementAt = new Uint32Array(len)
-  const braceDepthAt = new Uint32Array(len)
+  const blockPathAt = new Array(len)
+  const delimStack = []
+  const blockStack = [0]
+  let currentBlockPath = [0]
+  let nextBlockId = 1
   let statement = 0
-  let exprDepth = 0
-  let braceDepth = 0
   let boundaryBeforeNext = false
   for (let i = 0; i < len; i += 1) {
     const value = tokens[i].value
     const isPunct = tokens[i].kind === 'punct'
-    if (isPunct && value === '}' && exprDepth === 0) {
-      braceDepth = Math.max(0, braceDepth - 1)
+    const inBlock = delimStack.length === 0 || delimStack[delimStack.length - 1] === '{'
+    if (isPunct && value === '}' && inBlock) {
+      if (delimStack.length > 0) delimStack.pop()
+      if (blockStack.length > 1) {
+        blockStack.pop()
+        currentBlockPath = blockStack.slice()
+      }
       statement += 1
       boundaryBeforeNext = true
     } else if (i > 0) {
-      const newlineBoundary = exprDepth === 0 && tokens[i].line > tokens[i - 1].line && !continuesExpression(tokens[i - 1], tokens[i])
+      const newlineBoundary = inBlock && tokens[i].line > tokens[i - 1].line && !continuesExpression(tokens[i - 1], tokens[i])
       if (boundaryBeforeNext || newlineBoundary) {
         statement += 1
         boundaryBeforeNext = false
       }
     }
     statementAt[i] = statement
-    braceDepthAt[i] = braceDepth
-    if (isPunct && (value === '(' || value === '[')) exprDepth += 1
-    else if (isPunct && (value === ')' || value === ']')) exprDepth = Math.max(0, exprDepth - 1)
-    else if (isPunct && value === '{' && exprDepth === 0) {
-      braceDepth += 1
+    blockPathAt[i] = currentBlockPath
+    if (isPunct && (value === '(' || value === '[')) {
+      delimStack.push(value)
+    } else if (isPunct && (value === ')' || value === ']')) {
+      const match = value === ')' ? '(' : '['
+      let blockPopped = false
+      while (delimStack.length > 0) {
+        const popped = delimStack.pop()
+        if (popped === '{' && blockStack.length > 1) {
+          blockStack.pop()
+          blockPopped = true
+        }
+        if (popped === match) break
+      }
+      if (blockPopped) currentBlockPath = blockStack.slice()
+    } else if (isPunct && value === '{') {
+      delimStack.push('{')
+      blockStack.push(nextBlockId)
+      currentBlockPath = blockStack.slice()
+      nextBlockId += 1
+      boundaryBeforeNext = true
+    } else if (isPunct && value === '}' && !inBlock) {
+      while (delimStack.length > 0) {
+        const popped = delimStack.pop()
+        if (popped === '{') {
+          if (blockStack.length > 1) {
+            blockStack.pop()
+            currentBlockPath = blockStack.slice()
+          }
+          break
+        }
+      }
+    }
+    if ((delimStack.length === 0 || delimStack[delimStack.length - 1] === '{') && value === ';') {
       boundaryBeforeNext = true
     }
-    if (exprDepth === 0 && value === ';') boundaryBeforeNext = true
   }
   const sameStatement = (a, b) => a >= 0 && b >= 0 && a < len && b < len && statementAt[a] === statementAt[b]
 
@@ -339,7 +374,18 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
     statements[id].push(i)
   }
 
+  const commonPrefix = (a, b) => {
+    const out = []
+    const limit = Math.min(a.length, b.length)
+    for (let k = 0; k < limit; k += 1) {
+      if (a[k] !== b[k]) break
+      out.push(a[k])
+    }
+    return out
+  }
   const CONTROL_HEADER_KEYWORDS = new Set(['if', 'else', 'elif', 'while', 'for', 'try', 'catch', 'finally'])
+  const indentStack = [{ indent: 0, id: 0 }]
+  let nextIndentBlockId = 1
   const tainted = new Map()
   let nextStmtConditional = false
   for (const indexes of statements) {
@@ -347,6 +393,16 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
     const stmtConditional = nextStmtConditional
     const firstTok = tokens[indexes[0]]
     const lastTok = tokens[indexes[indexes.length - 1]]
+    const stmtIndent = lineIndents[firstTok.line] ?? 0
+    while (indentStack.length > 1 && indentStack[indentStack.length - 1].indent > stmtIndent) {
+      indentStack.pop()
+    }
+    if (stmtIndent > indentStack[indentStack.length - 1].indent) {
+      indentStack.push({ indent: stmtIndent, id: nextIndentBlockId })
+      nextIndentBlockId += 1
+    }
+    const curIndentPath = indentStack.map(frame => frame.id)
+    const curIndentBlockId = curIndentPath[curIndentPath.length - 1]
     nextStmtConditional = firstTok?.kind === 'id'
       && CONTROL_HEADER_KEYWORDS.has(firstTok.value)
       && lastTok?.value !== '{'
@@ -375,8 +431,8 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
             if (rhs.kind === 'str' && apiUse(rhs.value).some(use => use.bare)) rhsHasApi = true
             if (rhs.kind === 'id' && tainted.has(rhs.value)) rhsUsesTainted = true
           }
-          const curDepth = braceDepthAt[i]
-          const curIndent = lineIndents[tok.line] ?? 0
+          const curBlockPath = blockPathAt[i]
+          const curBlockId = curBlockPath[curBlockPath.length - 1]
           const isUnconditionalAssign = !stmtConditional && (
             pos === 1
             || (pos === 2 && firstTok?.kind === 'id' && (firstTok.value === 'let' || firstTok.value === 'var' || firstTok.value === 'const'))
@@ -384,11 +440,11 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
           if (rhsHasApi || rhsUsesTainted) {
             const prev = tainted.get(target)
             tainted.set(target, prev === undefined
-              ? { braceDepth: curDepth, indent: curIndent }
-              : { braceDepth: Math.min(prev.braceDepth, curDepth), indent: Math.min(prev.indent, curIndent) })
+              ? { blockPath: curBlockPath, indentPath: curIndentPath }
+              : { blockPath: commonPrefix(prev.blockPath, curBlockPath), indentPath: commonPrefix(prev.indentPath, curIndentPath) })
           } else if (isUnconditionalAssign) {
             const prev = tainted.get(target)
-            if (prev !== undefined && curDepth <= prev.braceDepth && curIndent <= prev.indent) {
+            if (prev !== undefined && prev.blockPath.includes(curBlockId) && prev.indentPath.includes(curIndentBlockId)) {
               tainted.delete(target)
             }
           }

@@ -1795,6 +1795,7 @@ test('shell permits API headers, branch names and project paths', async (t) => {
     'printf "%s" "api-", -join',
     'printf "pwsh" "api-" -join',
     'echo "api-", -join; pwsh -c "Write-Host ok"',
+    'node -e "[1].map(() => {\n  \'api-\'\n  \'schema.txt\'\n})"',
     'echo "API-"',
     'echo api-',
     'echo "api-/"',
@@ -1993,6 +1994,8 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js reassigned arithmetic', 'let x = "api-"; x = 1; return x + 2'],
     ['js function body independent strings', 'function f() {\n  "api-"\n  "tokens.json"\n}\nreturn f()'],
     ['js function body reassigned arithmetic', 'function f() {\n  let x = "api-"\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js callback body independent strings', '[1].map(() => {\n  "api-"\n  "schema.txt"\n})'],
+    ['js callback body reassigned arithmetic', '[1].map(() => {\n  let x = "api-"\n  x = 1\n  return x + 2\n})'],
   ]) {
     await t.test(label, async () => {
       assert.deepEqual(await run('run_code', { code }, 'b', agent), { ran: true })
@@ -2002,6 +2005,10 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js block conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5) { x = 1 }\nreturn x + "tokens.json"'],
     ['js inline conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5) x = 1\nreturn x + "tokens.json"'],
     ['js braceless multiline conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5)\nx = 1\nreturn x + "tokens.json"'],
+    ['js sibling else branch reassignment keeps if branch api- taint', 'let x\nif (Math.random() > 0.5) {\n  x = "api-"\n} else {\n  x = 1\n}\nreturn x + "tokens.json"'],
+    ['js nested sibling else branch reassignment keeps deeper if branch api- taint', 'let x\nif (Math.random() > 0.5) {\n  if (true) {\n    x = "api-"\n  }\n} else {\n  x = 1\n}\nreturn x + "tokens.json"'],
+    ['js callback multiline concatenation stays blocked', '[1].map(() => {\n  return "api-" +\n    "tokens.json"\n})'],
+    ['js callback multiline array join stays blocked', '[1].map(() => {\n  return [\n    "api-",\n    "tokens.json"\n  ].join("")\n})'],
   ]) {
     await t.test(label, async () => {
       const res = await run('run_code', { code }, 'b', agent)
@@ -2009,19 +2016,30 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
       assert.match(res.error, /API token/)
     })
   }
-  await t.test('node -e function body independent strings stay allowed', async () => {
-    assert.deepEqual(await run('bash', { command: 'node -e "function f() {\n  \'api-\'\n  \'tokens.json\'\n}"' }, 'b', agent), { ran: true })
+  await t.test('python sibling else branch reassignment keeps if branch api- taint', async () => {
+    const res = await run('bash', { command: `python3 -c "if cond:\n  x = 'api-'\nelse:\n  x = 1\nprint(x + 'tokens.json')"` }, 'b', agent)
+    assert.equal(res.ran, false)
+    assert.match(res.error, /API token/)
   })
-  await t.test('large function body with plain assignments stays linear time', async () => {
-    const lines = ['function f() {', '  const note = "api-文档"']
-    for (let i = 0; i < 4000; i += 1) lines.push(`  let v${i} = ${i}`)
-    lines.push('  return note', '}')
-    const code = lines.join('\n')
-    const t0 = performance.now()
-    const res = await run('run_code', { code }, 'b', agent)
-    const elapsed = performance.now() - t0
-    assert.deepEqual(res, { ran: true })
-    assert.ok(elapsed < 400, `expected linear scan for ${code.length}B function body, took ${elapsed.toFixed(1)}ms`)
+  await t.test('node -e function and callback body independent strings stay allowed', async () => {
+    assert.deepEqual(await run('bash', { command: 'node -e "function f() {\n  \'api-\'\n  \'tokens.json\'\n}"' }, 'b', agent), { ran: true })
+    assert.deepEqual(await run('bash', { command: 'node -e "Array.of(1).map(() => {\n  \'api-\'\n  \'schema.txt\'\n})"' }, 'b', agent), { ran: true })
+  })
+  await t.test('large function and callback bodies with plain assignments stay linear time', async () => {
+    for (const [label, head, tail] of [
+      ['function body', 'function f() {\n  const note = "api-文档"', '  return note\n}'],
+      ['callback body', '[1].map(() => {\n  const note = "api-文档"', '  return note\n})'],
+    ]) {
+      const lines = [head]
+      for (let i = 0; i < 5200; i += 1) lines.push(`  let v${i} = ${i}`)
+      lines.push(tail)
+      const code = lines.join('\n')
+      const t0 = performance.now()
+      const res = await run('run_code', { code }, 'b', agent)
+      const elapsed = performance.now() - t0
+      assert.deepEqual(res, { ran: true })
+      assert.ok(elapsed < 400, `expected linear scan for ${label} (${code.length}B), took ${elapsed.toFixed(1)}ms`)
+    }
   })
   for (const [label, command] of [
     ['python newline expressions', 'python3 -c "\'api-\'\n\'tokens.json\'"'],
