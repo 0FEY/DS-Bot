@@ -863,3 +863,57 @@ test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server 
   )
   assert.ok(Date.now() - qqStarted < 2_000, 'QQ stalled body timed out promptly')
 })
+
+test('fetchWithDeadline cancels an unconsumed response body when consume returns normally', async (t) => {
+  // 1. Unit check with a ReadableStream-backed Response: consume inspects only
+  // status and headers without reading the body -> stream must be cancelled.
+  let streamCancelled = false
+  const stream = new ReadableStream({
+    pull() {
+      // Never closes on its own unless cancelled.
+    },
+    cancel() {
+      streamCancelled = true
+    },
+  })
+  const fakeFetch = async () => new Response(stream, { status: 200, headers: { 'x-check': 'ok' } })
+  const headerVal = await fetchWithDeadline(
+    fakeFetch,
+    'http://127.0.0.1/headers-only',
+    { method: 'GET' },
+    (response) => ({ status: response.status, check: response.headers.get('x-check') }),
+    2_000,
+  )
+  assert.deepEqual(headerVal, { status: 200, check: 'ok' })
+  assert.equal(streamCancelled, true, 'unconsumed Response body stream was cancelled on normal return')
+
+  // 2. Real local HTTP server check: server flushes 200 headers and keeps body
+  // open; consume inspects headers only and returns -> client cancels body and
+  // server observes the socket close without waiting for any deadline.
+  let serverSocketClosed = false
+  const openSockets = new Set()
+  const server = createServer((_req, res) => {
+    openSockets.add(res.socket)
+    res.socket.on('close', () => { serverSocketClosed = true })
+    res.writeHead(200, { 'content-type': 'text/plain', 'x-meta': 'live' })
+    res.write('still-streaming')
+    res.flushHeaders()
+  })
+  t.after(() => {
+    for (const sock of openSockets) { try { sock.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${server.address().port}/meta`
+
+  const meta = await fetchWithDeadline(
+    globalThis.fetch,
+    url,
+    { method: 'GET' },
+    (response) => ({ status: response.status, meta: response.headers.get('x-meta') }),
+    2_000,
+  )
+  assert.deepEqual(meta, { status: 200, meta: 'live' })
+  assert.equal(await untilReal(() => serverSocketClosed), true, 'server saw unconsumed body stream cancelled promptly')
+})

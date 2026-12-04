@@ -45,6 +45,11 @@ const SOCKET_TIMEOUT = 30_000
 const SECTION_LIMIT = 3000
 const FENCE = '```'
 
+// Retried multi-chunk sends must not repeat chunks already posted: the core
+// retries the same message object, so delivered chunks are tracked here and
+// retries resume at the first chunk that did not complete.
+const delivered = new WeakMap()
+
 const apiBase = env => `${String(env.config?.api ?? API).replace(/\/+$/, '')}/`
 
 const parseRetryAfter = (headers) => {
@@ -129,7 +134,13 @@ export default {
     let reconnectAttempt = 0
     let selfId = ''
 
+    // A send invoked after stop() must not touch the wire and carries `stopped`
+    // so the core drops it. An in-flight send interrupted by stop() (e.g. while
+    // saving settings or reading a stalled 503 body) rejects retryably WITHOUT
+    // `stopped: true`, matching WeCom and QQ so im/index.js preserves it for the
+    // restarted connection instead of dropping the reply.
     const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Slack connection stopped before delivery')
     const api = (method, params) => call(env, { botToken }, method, params, stopping.signal)
     const openUrl = async () => fetchWithDeadline(env.fetch, `${apiBase(env)}apps.connections.open`, {
       method: 'POST',
@@ -322,32 +333,41 @@ export default {
     }
 
     return {
-      send: async (chat, { text, buttons }) => {
+      send: async (chat, message) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const { text, buttons } = message
+        const rawText = String(text ?? '')
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
-        let messageId
+        const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
+        let count = done?.count ?? 0
+        let messageId = done?.messageId
         try {
           for (const [index, chunk] of chunks.entries()) {
-            if (stopped || stopping.signal.aborted) throw stoppedError()
+            if (index < count) continue
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
             const result = await api('chat.postMessage', {
               channel: chat.key,
               text: chunk,
               blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
             })
             messageId = String(result?.ts ?? messageId ?? '')
+            count += 1
+            delivered.set(message, { text: rawText, count, messageId })
           }
+          delivered.delete(message)
           return { messageId }
         } catch (error) {
-          if (stopped || stopping.signal.aborted) throw stoppedError()
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
           throw error
         }
       },
       sendImage: async (chat, image) => {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
+        if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
         const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
-          if (stopped || stopping.signal.aborted) throw stoppedError()
           const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
             method: 'POST',
             headers: {
@@ -396,7 +416,7 @@ export default {
               return { response, body: value && typeof value === 'object' ? value : {} }
             }, imageTimeoutMs))
           } catch (error) {
-            if (stopped || stopping.signal.aborted) throw stoppedError()
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
             if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
               throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
             }
@@ -405,7 +425,7 @@ export default {
           if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
           return { messageId: String(meta.file_id) }
         } catch (error) {
-          if (stopped || stopping.signal.aborted) throw stoppedError()
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
           throw error
         }
       },
@@ -423,8 +443,8 @@ export default {
         // of the card alone — which for a settled card is just `— yes`. Its budget also
         // has to be measured against the chunk that was sent, not against the whole card:
         // the offset of the answer inside `head` is not the offset inside the card.
+        if (stopped || stopping.signal.aborted) throw stoppedError()
         try {
-          if (stopped || stopping.signal.aborted) throw stoppedError()
           await api('chat.update', {
             channel: chat.key,
             ts: messageId,
@@ -432,7 +452,7 @@ export default {
             blocks: blocksFor(toMrkdwn(head + tail), buttons),
           })
         } catch (error) {
-          if (stopped || stopping.signal.aborted) throw stoppedError()
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
           throw error
         }
       },

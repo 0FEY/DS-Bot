@@ -74,14 +74,18 @@ export async function fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs
   const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
   timer.unref?.()
   let response
+  let failed = false
   try {
     response = await fetchImpl(url, { ...init, signal })
     return await consume(response, signal)
   } catch (error) {
-    if (response !== undefined) await discardBody(response)
+    failed = true
     throw error
   } finally {
     clearTimeout(timer)
+    if (response !== undefined && (failed || response.bodyUsed !== true)) {
+      await discardBody(response)
+    }
   }
 }
 

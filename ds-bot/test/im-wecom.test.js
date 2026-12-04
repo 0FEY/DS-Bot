@@ -1040,3 +1040,104 @@ test('a passive aibot_respond_msg rate-limit (45009) rejects retryably instead o
     error => /invalid passive reply/.test(error.message) && error.permanent === true,
   )
 })
+
+test('a timed-out passive req_id is retired and serialized so late acks never settle later sends', async (t) => {
+  const sentPackets = []
+  let activeAttempts = 0
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        sentPackets.push(packet)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_respond_msg') {
+          // Deliberately withhold ack so passive reply #1 times out.
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          activeAttempts += 1
+          if (activeAttempts === 1) {
+            // Replay #1's late success ack on the poisoned passive req_id right
+            // before sending #2's 45009 rate limit on its own fresh req_id.
+            ws.send(JSON.stringify({ headers: { req_id: 'req-poison' }, errcode: 0, errmsg: 'ok' }))
+            ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 45009, errmsg: 'api freq out of limit' }))
+            return
+          }
+          if (activeAttempts === 2) {
+            ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, body: { msgid: 'm-active-ok' } }))
+            return
+          }
+          // Concurrent fallback test: late success ack for req-serial followed by 45009 for the fallback send.
+          ws.send(JSON.stringify({ headers: { req_id: 'req-serial' }, errcode: 0, errmsg: 'ok' }))
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 45009, errmsg: 'api freq out of limit' }))
+        }
+      })
+    },
+  })
+  const messages = []
+  const statuses = []
+  const baseEnv = env({ url: wss.url, close: () => wss.close() })
+  const handle = wecom.connect(
+    FIELDS,
+    { ...baseEnv, config: { ...baseEnv.config, sendTimeoutMs: 60 } },
+    { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => { handle.stop(); wss.close() })
+  const ws = await until(() => wss.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+
+  // 1. Sequential case: passive reply #1 times out -> req-poison is retired ->
+  // reply #2 falls back to active aibot_send_msg with a fresh req_id and honors
+  // its own 45009 instead of being falsely settled by #1's late success ack.
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-poison' }, body: { msgid: 'm-p1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } } }))
+  await until(() => messages.length === 1)
+
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'passive #1' }),
+    error => /did not answer/.test(error.message) && error.unknown === true,
+  )
+
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'reply #2' }),
+    error => /api freq out of limit/.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  const passiveOnPoison = sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-poison')
+  assert.equal(passiveOnPoison.length, 1, 'timed-out req_id must never be reused by reply #2')
+  const firstActive = sentPackets.find(p => p.cmd === 'aibot_send_msg')
+  assert.ok(firstActive !== undefined, 'reply #2 fell back to active aibot_send_msg')
+  assert.equal(firstActive.body.chatid, 'u1')
+  assert.notEqual(firstActive.headers.req_id, 'req-poison')
+
+  // Even if the poisoned req_id arrives again in the same socket session, it stays retired.
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-poison' }, body: { msgid: 'm-p2', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'again' } } }))
+  await until(() => messages.length === 2)
+  const res3 = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'reply #3' })
+  assert.equal(res3.messageId, 'm-active-ok')
+  assert.equal(sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-poison').length, 1, 'retired req_id stays blacklisted')
+
+  // 2. Concurrent case: two passive sends on the same req_id serialize so only
+  // one frame goes out on req-serial; when #1 times out, #2 sees req-serial
+  // retired and falls back cleanly to aibot_send_msg instead of sharing req-serial.
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-serial' }, body: { msgid: 'm-s1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'concurrent' } } }))
+  await until(() => messages.length === 3)
+
+  const sendA = handle.send({ key: 'u1', kind: 'direct' }, { text: 'concurrent #1' })
+  const sendB = handle.send({ key: 'u1', kind: 'direct' }, { text: 'concurrent #2' })
+  await until(() => sentPackets.some(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-serial'))
+  assert.equal(
+    sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-serial').length,
+    1,
+    'second passive send waits while first is in flight on the same req_id',
+  )
+  await assert.rejects(sendA, error => /did not answer/.test(error.message) && error.unknown === true)
+  await assert.rejects(sendB, error => /api freq out of limit/.test(error.message) && error.permanent !== true && error.stopped !== true)
+  assert.equal(
+    sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-serial').length,
+    1,
+    'queued second send never reuses the timed-out req_id and falls back to active send',
+  )
+})

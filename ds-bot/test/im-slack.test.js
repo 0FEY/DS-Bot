@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { createRuntime } from '../index.js'
 import slack from '../src/host/im/platforms/slack.js'
+import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer } from './fake-ws.js'
 
 // A fake Slack: the Web API answers from `replies`, apps.connections.open hands
@@ -674,9 +679,136 @@ test('stop() aborts an in-flight chat.postMessage (headers or stalled body) and 
   await postHeadersFlushed
   const stoppedAt = Date.now()
   handle.stop()
-  await assert.rejects(sending, error => error?.stopped === true)
+  await assert.rejects(
+    sending,
+    error => /stopped before delivery/i.test(error?.message ?? '') && error?.stopped !== true && error?.permanent !== true && error?.unknown !== true,
+  )
   assert.ok(Date.now() - stoppedAt < 1_000, 'stop() aborted the stalled chat.postMessage immediately')
 
-  // A send invoked after stop() rejects immediately with stopped=true too.
+  // A send invoked after stop() rejects immediately with stopped=true without touching the wire.
   await assert.rejects(() => handle.send({ key: 'D1', kind: 'direct' }, { text: 'after stop' }), error => error?.stopped === true)
+})
+
+test('saving settings (im-update) while Slack send stalls on a 503 body preserves the reply for the new connection', async (t) => {
+  const stalledSockets = new Set()
+  const delivered = []
+  let markStalled503
+  const stalled503Started = new Promise(resolve => { markStalled503 = resolve })
+  const wss = await fakeWsServer({
+    onSocket(ws) {
+      ws.send(JSON.stringify({ type: 'hello' }))
+    },
+  })
+  const http = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      const method = req.url?.slice(1) ?? ''
+      if (method === 'auth.test') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, user_id: 'U81', user: 'fakebot' }))
+        return
+      }
+      if (method === 'apps.connections.open') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, url: wss.url }))
+        return
+      }
+      if (method === 'chat.postMessage') {
+        if (req.headers.authorization === 'Bearer xoxb-1') {
+          stalledSockets.add(res.socket)
+          res.writeHead(503, { 'content-type': 'application/json' })
+          res.write('{"ok":false,')
+          res.flushHeaders()
+          markStalled503()
+          return
+        }
+        const params = JSON.parse(body || '{}')
+        delivered.push({ auth: req.headers.authorization, text: params.text, channel: params.channel })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, ts: `1700.${delivered.length}` }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${http.address().port}`
+  const home = mkdtempSync(join(tmpdir(), 'dsb-im-slack-handoff-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['a'],
+    bots: { a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 } },
+    rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
+  }))
+  const ctx = fakeContext()
+  const prompts = []
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      resolveAgent: async sessionId => ({
+        id: sessionId,
+        session: { id: sessionId, requestHeader: () => undefined },
+        followup() {}, steer() {}, cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home, im: { slack: { api } } })
+  t.after(async () => {
+    for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }
+    await ctx.dispose()
+    wss.close()
+    http.closeAllConnections?.()
+    http.close()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const conn = await rt.imEndpoint('im-add', { platform: 'slack', botId: 'a', fields: { appToken: 'xapp-1', botToken: 'xoxb-1' } })
+  rt.state.im.connections[conn.id].paired.push({ id: 'U1', name: 'U1', at: 1 })
+  await rt.save()
+  const ws1 = await until(() => wss.sockets[0])
+  await until(() => rt.imStatusView()[conn.id]?.state === 'ready')
+
+  // Inbound DM claims channel D1 on bot a.
+  ws1.send(JSON.stringify(envelope({ type: 'message', channel_type: 'im', channel: 'D1', user: 'U1', text: 'hi', ts: '1700.0' })))
+  await until(() => prompts.length === 1)
+  const reqId1 = prompts[0].requestId
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+  emitEvent('a', 'turn/start', { turn: 1 })
+  emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: reqId1 }, content: [{ type: 'text', text: 'hi' }] })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'preserve me across settings save' }] } })
+  emitEvent('a', 'turn/end', { turn: 1 })
+
+  // Old Slack connection receives 503 headers and stalls reading the body.
+  await stalled503Started
+
+  // Saving settings via im-update triggers stop() on the old connection and
+  // connects the replacement with the updated bot token.
+  const handoffStarted = Date.now()
+  await rt.imEndpoint('im-update', { id: conn.id, fields: { botToken: 'xoxb-2' } })
+  await until(() => wss.sockets[1])
+  await rt.imWhenIdle()
+
+  // The interrupted 503 send must be preserved (error state awaiting retry),
+  // NEVER dropped as `stopped: true`.
+  assert.equal(rt.imStatusView()[conn.id]?.state, 'error', 'undelivered 503 reply is retained instead of dropped')
+  assert.equal(delivered.length, 0)
+
+  // Retrying delivers the preserved reply cleanly through the new Slack connection.
+  await rt.imEndpoint('im-retry', { id: conn.id })
+  await until(() => delivered.some(item => item.text === 'preserve me across settings save') && rt.imStatusView()[conn.id]?.state === 'ready')
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].auth, 'Bearer xoxb-2', 'preserved reply delivered by the restarted Slack connection')
+  assert.ok(Date.now() - handoffStarted < 3_000, 'settings-save handoff completed promptly without waiting on the old 503 body')
 })
