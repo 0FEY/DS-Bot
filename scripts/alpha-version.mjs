@@ -65,31 +65,41 @@ export function findLatestAlphaTag(tags = []) {
 
 /**
  * Compute the next semantic alpha version for `dev` ahead of `latestMainTag`.
- * Target core is `patch + 1` of the latest stable release on `main`, and the alpha
- * counter increments monotonically across existing tags for that target core.
+ * Target core starts at `patch + 1` of the latest stable release on `main`, and the alpha
+ * counter increments monotonically across existing tags for that target core. If an unusually
+ * long patch cycle ever reaches Android's versionCode prerelease ceiling (98), it rolls
+ * forward to the next patch core (`-alpha.1`) so the Alpha train never halts and remains
+ * strictly monotonic.
  */
 export function computeNextAlphaVersion(latestMainTag, existingTags = []) {
   const stable = parseStableVersion(latestMainTag)
   if (stable === null) {
     throw new Error(`Invalid main stable tag "${String(latestMainTag)}"; expected vX.Y.Z`)
   }
-  const targetStable = `${stable.major}.${stable.minor}.${stable.patch + 1}`
-  let maxNumber = 0
+  const maxByPatch = new Map()
+  let targetPatch = stable.patch + 1
   for (const raw of existingTags) {
     const parsed = parseAlphaVersion(raw)
-    if (parsed === null || parsed.core !== targetStable) continue
-    if (parsed.number > maxNumber) maxNumber = parsed.number
+    if (parsed === null || parsed.major !== stable.major || parsed.minor !== stable.minor) continue
+    if (parsed.patch < stable.patch + 1) continue
+    const prev = maxByPatch.get(parsed.patch) ?? 0
+    if (parsed.number > prev) maxByPatch.set(parsed.patch, parsed.number)
+    if (parsed.patch > targetPatch) targetPatch = parsed.patch
   }
+  let maxNumber = maxByPatch.get(targetPatch) ?? 0
+  while (maxNumber >= MAX_ANDROID_PRE) {
+    targetPatch += 1
+    maxNumber = maxByPatch.get(targetPatch) ?? 0
+  }
+  const targetStable = `${stable.major}.${stable.minor}.${targetPatch}`
   const number = maxNumber + 1
-  if (number > MAX_ANDROID_PRE) {
-    throw new Error(`Alpha sequence ${targetStable}-alpha.${number} exceeds Android versionCode prerelease limit (${MAX_ANDROID_PRE})`)
-  }
   const version = `${targetStable}-alpha.${number}`
   return {
     version,
     tag: `v${version}`,
     targetStable,
     number,
+    rolledOver: targetPatch > stable.patch + 1,
     baseStableTag: `v${stable.major}.${stable.minor}.${stable.patch}`,
     latestAlphaTag: findLatestAlphaTag(existingTags),
   }

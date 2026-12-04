@@ -21,6 +21,7 @@ describe('scripts/alpha-version.mjs', () => {
       tag: 'v0.4.7-alpha.1',
       targetStable: '0.4.7',
       number: 1,
+      rolledOver: false,
       baseStableTag: 'v0.4.6',
       latestAlphaTag: null,
     })
@@ -44,14 +45,23 @@ describe('scripts/alpha-version.mjs', () => {
     ])
     assert.equal(rolled.version, '0.4.8-alpha.1')
     assert.equal(rolled.targetStable, '0.4.8')
+    assert.equal(rolled.rolledOver, false)
     assert.equal(rolled.latestAlphaTag, 'v0.4.7-alpha.11')
   })
 
-  it('rejects invalid stable tags and Android versionCode prerelease overflow (> 98)', () => {
+  it('rolls forward to the next patch core when alpha.98 is reached and rejects invalid inputs', () => {
     assert.equal(parseStableVersion('v0.4.7-alpha.1'), null)
     assert.equal(parseAlphaVersion('v0.4.7'), null)
     assert.throws(() => computeNextAlphaVersion('nightly', []), /Invalid main stable tag/u)
-    assert.throws(() => computeNextAlphaVersion('v0.4.6', ['v0.4.7-alpha.98']), /Android versionCode/u)
+
+    const overflow = computeNextAlphaVersion('v0.4.6', ['v0.4.7-alpha.98'])
+    assert.equal(overflow.version, '0.4.8-alpha.1')
+    assert.equal(overflow.rolledOver, true)
+    const afterOverflow = computeNextAlphaVersion('v0.4.6', ['v0.4.7-alpha.98', 'v0.4.8-alpha.1'])
+    assert.equal(afterOverflow.version, '0.4.8-alpha.2')
+    assert.equal(afterOverflow.rolledOver, true)
+
+    assert.throws(() => stampAlphaVersion('0.4.7-alpha.99'), /Android versionCode/u)
   })
 
   it('formats and parses alpha-source markers safely', () => {

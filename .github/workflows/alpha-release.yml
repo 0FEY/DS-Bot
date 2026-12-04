@@ -8,6 +8,10 @@ name: Alpha Release
 # Exits early with zero wasted runner minutes when dev has no new commits since the last
 # Alpha release (or since main when no Alpha has been cut yet). Versions are stamped onto
 # an isolated detached commit parented on dev so `dev` history stays clean and conflict-free.
+#
+# npm Trusted Publishing: `publish-npm` publishes `ds-bot@X.Y.Z-alpha.N` under the npm `alpha`
+# dist-tag using GitHub OIDC (`id-token: write`). Register `alpha-release.yml` alongside
+# `release.yml` on npmjs.com: package ds-bot → Settings → Trusted Publisher → GitHub Actions.
 
 on:
   schedule:
@@ -114,9 +118,9 @@ jobs:
                   const fs = require("node:fs");
                   const releases = JSON.parse(fs.readFileSync(0, "utf8") || "[]");
                   for (const rel of releases) {
-                    if (!rel || rel.draft) continue;
+                    if (!rel || rel.draft || !rel.prerelease) continue;
                     const t = String(rel.tag_name || "");
-                    if (!/^v\d+\.\d+\.\d+(?:-alpha\.\d+)?$/u.test(t)) continue;
+                    if (!/^v\d+\.\d+\.\d+-alpha\.\d+$/u.test(t)) continue;
                     const ver = t.slice(1);
                     const assets = Array.isArray(rel.assets) ? rel.assets : [];
                     const apk = assets.find(a => a?.name === `DS-Bot-${ver}-android.apk` && Number(a.size) > 0);
@@ -746,6 +750,43 @@ jobs:
             --title "$ALPHA_TAG (Alpha)" \
             --notes-file "$RUNNER_TEMP/body.md"
           node scripts/release-upload.mjs "$ALPHA_TAG" "$RUNNER_TEMP"/packages/* "$RUNNER_TEMP"/attach/*
+
+  publish-npm:
+    name: Publish ds-bot@alpha to npm
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted Publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11.6.2 --no-fund --no-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-plugin
+          path: ${{ runner.temp }}/packages
+      - name: Publish Alpha tarball to npm (@alpha)
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/packages/ds-bot-${ALPHA_VERSION}.tgz"
+          if [ ! -f "$tgz" ]; then
+            echo "::error::Expected Alpha tarball $tgz not found."
+            exit 1
+          fi
+          echo "Publishing ds-bot@${ALPHA_VERSION} under npm dist-tag alpha"
+          npm publish "$tgz" --provenance --access public --tag alpha
 
   publish-macos-x64:
     name: Attach macOS x64 zip to Alpha pre-release

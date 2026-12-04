@@ -241,3 +241,34 @@ test('cold-start check hydrates persisted verified APK snapshot without re-fetch
   assert.deepEqual(mocks.cleanupCalls, [null])
   assert.equal(mocks.prefs.updateCacheVersion, '0.4.0')
 })
+
+test('saveUpdateChannel cancels an in-flight APK download and resets state cleanly', async () => {
+  resetMocks()
+  let rejectDl!: (err: Error) => void
+  mocks.checkImpl = async () => ({
+    status: 'available',
+    release: { ...SAMPLE_RELEASE, version: '0.4.7-alpha.1', tagName: 'v0.4.7-alpha.1' },
+    etag: '"a1"',
+  })
+  mocks.downloadImpl = () => new Promise((_res, rej) => { rejectDl = rej })
+  updateStore.resetAppUpdateStoreForTest({ currentVersion: '0.4.6', channel: 'alpha' })
+
+  await updateStore.checkForAppUpdate({ manual: true })
+  assert.equal(updateStore.getAppUpdateState().phase, 'available')
+
+  const dl = updateStore.downloadAppUpdate()
+  assert.equal(updateStore.getAppUpdateState().phase, 'downloading')
+  await new Promise(resolve => setImmediate(resolve))
+
+  const switched = await updateStore.saveUpdateChannel('stable')
+  assert.deepEqual(switched, { ok: true, value: 'stable' })
+  assert.equal(mocks.cancelCalls, 1)
+  assert.equal(updateStore.getAppUpdateState().channel, 'stable')
+  assert.equal(updateStore.getAppUpdateState().phase, 'idle')
+  assert.equal(updateStore.getAppUpdateState().release, null)
+
+  rejectDl(Object.assign(new Error('Download cancelled'), { code: 'CANCELLED' }))
+  await dl
+  assert.equal(updateStore.getAppUpdateState().phase, 'idle')
+  assert.equal(updateStore.getAppUpdateState().channel, 'stable')
+})

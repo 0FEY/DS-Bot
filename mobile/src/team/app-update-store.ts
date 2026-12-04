@@ -387,10 +387,14 @@ export async function saveUpdateChannel(next: UpdateChannel): Promise<{ ok: bool
   if (normalized === null) return { ok: false }
   checkGen += 1
   activeCheckGen = 0
+  if (state.phase === 'downloading') {
+    downloadGen += 1
+    await cancelApkDownload().catch(() => {})
+  }
   await writePrefs({ updateChannel: normalized })
   lastEtag = undefined
   persistSnapshot(null)
-  if (state.phase !== 'downloading' && state.phase !== 'installing') {
+  if (state.phase !== 'installing') {
     emit({ channel: normalized, phase: 'idle', release: null, cached: null, error: null, checkedAt: null, bytesWritten: 0, totalBytes: 0, progress: -1 })
   } else {
     emit({ channel: normalized })

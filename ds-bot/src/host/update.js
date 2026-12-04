@@ -429,16 +429,22 @@ export function install(rt) {
   async function newestFromRegistry() {
     const tags = channel === 'alpha' ? ['alpha', 'latest'] : ['latest']
     for (const registry of await registryPlan(config, manager())) {
-      let best = null
+      let bestEligible = null
+      let bestAny = null
       for (const distTag of tags) {
         try {
           const version = cleanVersion((await fetchJson(`${registry}${encodeName(PKG.name)}/${distTag}`)).version)
-          if (version && (best === null || newer(version, best.version))) {
-            best = { version, spec: `${PKG.name}@${version}`, registry }
+          if (!version) continue
+          const candidate = { version, spec: `${PKG.name}@${version}`, registry }
+          if (bestAny === null || newer(version, bestAny.version)) bestAny = candidate
+          if (isEligiblePluginUpdate(version, status.current, channel)
+            && (bestEligible === null || newer(version, bestEligible.version))) {
+            bestEligible = candidate
           }
         } catch { /* tag absent or registry unreachable */ }
       }
-      if (best !== null) return best
+      if (bestEligible !== null) return bestEligible
+      if (bestAny !== null) return bestAny
     }
     return null
   }

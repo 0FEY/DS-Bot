@@ -321,11 +321,21 @@ export function createMacUpdater({
   let pendingRelease = null
   let staged = null
   let activeDownload = null
+  let activeCancel = null
   let quitHookRegistered = false
   let pendingExplicitRelaunch = null
   let installTriggered = false
 
   const allowLocalHttp = () => isLoopbackHttp(feedUrl)
+
+  const discardStagedIfIneligible = () => {
+    if (staged && !isEligibleUpdate(staged.version, current, activeChannel)) {
+      const dir = staged.stageDir
+      staged = null
+      pendingExplicitRelaunch = null
+      safeRm(dir)
+    }
+  }
 
   const spawnSwap = ({ relaunch }) => {
     if (!staged) return false
@@ -351,6 +361,10 @@ export function createMacUpdater({
     quitHookRegistered = true
     onWillQuit(() => {
       if (installTriggered || !staged) return
+      if (!isEligibleUpdate(staged.version, current, activeChannel)) {
+        discardStagedIfIneligible()
+        return
+      }
       if (pendingExplicitRelaunch !== null) {
         installTriggered = true
         spawnSwap({ relaunch: pendingExplicitRelaunch })
@@ -405,12 +419,22 @@ export function createMacUpdater({
     if (activeDownload !== null) return activeDownload
     if (pendingRelease === null) return Promise.reject(new Error('No pending update to download'))
     const release = pendingRelease
-    const signal = cancellationToken?.signal
+    const internalController = new AbortController()
+    const abortDownload = () => { internalController.abort() }
+    if (cancellationToken?.cancelled || cancellationToken?.signal?.aborted) {
+      abortDownload()
+    } else {
+      cancellationToken?.signal?.addEventListener?.('abort', abortDownload, { once: true })
+      cancellationToken?.onCancel?.(abortDownload)
+    }
+    const signal = internalController.signal
     const stageName = `v${release.version}-${Date.now()}`
     if (!isSafeSingleName(stageName) || !isSafeSingleName(release.assetName)) {
       return Promise.reject(new Error('Unsafe update version or asset name'))
     }
     const stageDir = join(stagingRoot, stageName)
+    const cancelRef = { cancel: abortDownload }
+    activeCancel = cancelRef
 
     const run = (async () => {
       try {
@@ -462,7 +486,7 @@ export function createMacUpdater({
 
         if (signal?.aborted) throw makeCancelledError()
         const stagedApp = await verifyExtractedBundle(extractDir, release.version, signal)
-        if (signal?.aborted) throw makeCancelledError()
+        if (signal?.aborted || !isEligibleUpdate(release.version, current, activeChannel)) throw makeCancelledError()
 
         const previousStageDir = staged?.stageDir
         staged = { version: release.version, appPath: stagedApp, stageDir, releaseNotes: release.releaseNotes }
@@ -478,12 +502,16 @@ export function createMacUpdater({
         return [stagedApp]
       } catch (error) {
         safeRm(stageDir)
-        if (!isCancelledError(error, cancellationToken)) {
+        if (!isCancelledError(error, cancellationToken) && !signal.aborted) {
           emitter.emit('error', error instanceof Error ? error : new Error(String(error)))
         }
         throw error
       }
-    })().finally(() => { activeDownload = null })
+    })().finally(() => {
+      cancellationToken?.signal?.removeEventListener?.('abort', abortDownload)
+      if (activeDownload === run) activeDownload = null
+      if (activeCancel === cancelRef) activeCancel = null
+    })
 
     activeDownload = run
     return run
@@ -581,10 +609,16 @@ export function createMacUpdater({
     allowDowngrade: false,
     setChannel(nextChannel) {
       const normalized = normalizeUpdateChannel(nextChannel)
-      if (normalized !== null) {
-        activeChannel = normalized
-        updater.allowPrerelease = normalized === 'alpha'
+      if (normalized === null || normalized === activeChannel) return
+      activeChannel = normalized
+      updater.allowPrerelease = normalized === 'alpha'
+      pendingRelease = null
+      if (activeCancel) {
+        const cancel = activeCancel
+        activeCancel = null
+        try { cancel.cancel() } catch { /* ignore */ }
       }
+      discardStagedIfIneligible()
     },
     setFeedURL(options) {
       const next = typeof options === 'string' ? options : options?.url
@@ -594,6 +628,10 @@ export function createMacUpdater({
     downloadUpdate,
     quitAndInstall(_isSilent = true, isForceRunAfter = true) {
       if (!staged || installTriggered) return
+      if (!isEligibleUpdate(staged.version, current, activeChannel)) {
+        discardStagedIfIneligible()
+        return
+      }
       const relaunch = isForceRunAfter !== false
       if (typeof onWillQuit === 'function') {
         pendingExplicitRelaunch = relaunch

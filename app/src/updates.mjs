@@ -341,6 +341,8 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
     if (normalized === activeChannel) return holder.state()
     activeChannel = normalized
     asked = undefined
+    // Keep manual: true so switching channels inside Settings updates the About row in place
+    // without popping an OS modal prompt over the open Settings view.
     run({ manual: true })
     return holder.state()
   }
@@ -377,7 +379,30 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
  *   `check` runs the same check the timer does and does nothing while a check, a download or a
  *   ready install is on.
  */
-export function watchUpdates({ updater, current, beforeInstall, ask, feed, log = console, autoUpdate = true, channel }) {
+function defaultCancellationToken() {
+  const controller = new AbortController()
+  const handlers = new Set()
+  return {
+    cancelled: false,
+    signal: controller.signal,
+    onCancel(fn) {
+      if (typeof fn !== 'function') return
+      if (this.cancelled) { fn(); return }
+      handlers.add(fn)
+    },
+    cancel() {
+      if (this.cancelled) return
+      this.cancelled = true
+      controller.abort()
+      for (const fn of [...handlers]) {
+        handlers.delete(fn)
+        try { fn() } catch { /* ignore */ }
+      }
+    },
+  }
+}
+
+export function watchUpdates({ updater, current, beforeInstall, ask, feed, log = console, autoUpdate = true, channel, createCancellationToken = defaultCancellationToken }) {
   const currentVersion = typeof current === 'string' && current !== ''
     ? current
     : typeof updater?.currentVersion === 'string'
@@ -395,7 +420,12 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
   let cancelling = null
   let manualDownload = false
   let autoInstallReady = false
+  let downloadedVersion = null
+  let disarmedDownload = false
   let checkSeq = 0
+  const syncQuitInstall = () => {
+    updater.autoInstallOnAppQuit = auto && !disarmedDownload
+  }
   const applyChannel = (target) => {
     updater.allowPrerelease = target === 'alpha'
     if (typeof updater.setChannel === 'function') {
@@ -416,7 +446,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     updater.__dsbEligibilityWrapped = true
   }
   updater.autoDownload = auto
-  updater.autoInstallOnAppQuit = auto
+  syncQuitInstall()
   applyChannel(activeChannel)
   if (feed) updater.setFeedURL({ provider: 'generic', url: feed })
   const holder = stateHolder(log, { phase: auto ? 'checking' : 'idle', autoUpdate: auto, channel: activeChannel })
@@ -430,6 +460,15 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     try { cancel?.cancel?.() } catch { /* ignore */ }
   }
   const install = async () => {
+    if (disarmedDownload) return
+    const currentState = holder.state()
+    const targetVersion = downloadedVersion ?? (currentState.phase === 'downloaded' ? currentState.version : null)
+    if (currentVersion !== '' && typeof targetVersion === 'string' && !isEligibleUpdate(targetVersion, currentVersion, activeChannel)) {
+      disarmedDownload = true
+      syncQuitInstall()
+      if (currentState.phase === 'downloaded') set({ phase: 'idle' })
+      return
+    }
     await beforeInstall()
     updater.quitAndInstall(true, true)
   }
@@ -466,6 +505,16 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     activeCancel = null
     activeDownload = null
     manualDownload = false
+    downloadedVersion = typeof version === 'string' ? version : null
+    if (currentVersion !== '' && downloadedVersion !== null && !isEligibleUpdate(downloadedVersion, currentVersion, activeChannel)) {
+      // A download started before a channel switch raced to completion: disarm quit-install
+      // synchronously before electron-updater's BaseUpdater.addQuitHandler() runs.
+      disarmedDownload = true
+      syncQuitInstall()
+      return
+    }
+    disarmedDownload = false
+    syncQuitInstall()
     // electron-updater adds its quit handler at most once per process, and only when
     // autoInstallOnAppQuit is true at download time; once registered, the quit handler stays
     // armed and reads autoInstallOnAppQuit dynamically at quit.
@@ -494,7 +543,10 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const seq = ++checkSeq
     const prev = holder.state()
     if (prev.phase !== 'checking' || prev.autoUpdate !== auto || prev.channel !== activeChannel) set({ phase: 'checking' })
-    latest = updater.checkForUpdates().then((result) => {
+    const startCheck = async () => {
+      if (cancelling !== null) await cancelling
+      if (seq !== checkSeq) return null
+      const result = await updater.checkForUpdates()
       if (seq !== checkSeq) return null
       const version = result?.updateInfo?.version
       activeCancel = result?.cancellationToken ?? null
@@ -521,7 +573,8 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       activeDownload = null
       settled({ phase: 'current' })
       return null
-    }, () => {
+    }
+    latest = startCheck().catch(() => {
       if (seq !== checkSeq) return null
       activeCancel = null
       activeDownload = null
@@ -544,30 +597,36 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     const current = holder.state()
     if (current.phase !== 'available' || typeof updater.downloadUpdate !== 'function') return
     manualDownload = true
+    const seq = checkSeq
+    const token = createCancellationToken()
+    activeCancel = token
     set({ phase: 'downloading', version: current.version })
-    void (async () => {
+    const promise = (async () => {
       try {
         // Wait for any cancelled background download's cleanup so electron-updater clears its
         // internal downloadPromise slot before starting the manual download.
         if (cancelling !== null) await cancelling
-        if (holder.state().phase !== 'downloading') return
-        await updater.downloadUpdate()
+        if (seq !== checkSeq || token.cancelled || holder.state().phase !== 'downloading') return
+        await updater.downloadUpdate(token)
       } catch (error) {
-        if (holder.state().phase === 'downloading') {
+        if (seq === checkSeq && !token.cancelled && holder.state().phase === 'downloading') {
           log.error(`DS Bot: update failed: ${error instanceof Error ? error.message : String(error)}`)
           set({ phase: 'failed' })
         }
       } finally {
-        manualDownload = false
+        if (activeCancel === token) activeCancel = null
+        if (activeDownload === promise) activeDownload = null
+        if (seq === checkSeq) manualDownload = false
       }
     })()
+    activeDownload = promise
   }
   const setAutoUpdate = (enabled) => {
     const next = Boolean(enabled)
     if (next === auto) return holder.state()
     auto = next
     updater.autoDownload = auto
-    updater.autoInstallOnAppQuit = auto
+    syncQuitInstall()
     if (auto) startTimer()
     else {
       stopTimer()
@@ -590,7 +649,7 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
     } else if (current.phase === 'idle' || current.phase === 'failed') {
       run()
     } else if (current.phase === 'downloaded') {
-      set({ phase: 'downloaded', version: current.version, autoInstall: autoInstallReady })
+      set({ phase: 'downloaded', version: current.version, autoInstall: autoInstallReady && !disarmedDownload })
     } else {
       set(current)
     }
@@ -611,11 +670,14 @@ export function watchUpdates({ updater, current, beforeInstall, ask, feed, log =
       manualDownload = false
       cancelBackgroundDownload(cancel, dl)
     }
-    applyChannel(activeChannel)
     const currentState = holder.state()
-    if (currentState.phase === 'downloaded' && currentVersion !== '' && !isEligibleUpdate(currentState.version, currentVersion, activeChannel)) {
-      set({ phase: 'idle' })
+    const heldVersion = downloadedVersion ?? (currentState.phase === 'downloaded' ? currentState.version : null)
+    if (typeof heldVersion === 'string' && currentVersion !== '' && !isEligibleUpdate(heldVersion, currentVersion, activeChannel)) {
+      disarmedDownload = true
+      syncQuitInstall()
+      if (currentState.phase === 'downloaded') set({ phase: 'idle' })
     }
+    applyChannel(activeChannel)
     run()
     return holder.state()
   }

@@ -1453,4 +1453,18 @@ test('plugin update channel supports alpha dist-tag and guards against same-core
   assert.equal(view.latest, '9.1.0-alpha.2')
   assert.equal(view.available, true)
   assert.ok(fetched.includes(`https://registry.example/${PKG.name}/alpha`))
+
+  // When stable channel sees an older latest and alpha tag exists, stable ignores alpha completely.
+  const { rt: stableRt, fetched: stableFetched } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateChannel: 'stable', updateRegistry: 'https://registry.example' },
+    answers: {
+      [`https://registry.example/${PKG.name}/alpha`]: { version: '9.1.0-alpha.2' },
+      [`https://registry.example/${PKG.name}/latest`]: { version: PKG.version },
+    },
+  })
+  const stableView = await stableRt.updateCheck({ fresh: true })
+  assert.equal(stableView.channel, 'stable')
+  assert.equal(stableView.available, false)
+  assert.equal(stableFetched.includes(`https://registry.example/${PKG.name}/alpha`), false)
 })

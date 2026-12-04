@@ -31,7 +31,7 @@ on:
         type: boolean
         default: false
       source_ref:
-        description: Optional commit SHA or ref on dev (e.g. baked Alpha source commit) to promote instead of origin/dev
+        description: Optional dev commit SHA or Alpha tag (e.g. v0.4.7-alpha.3) to promote instead of origin/dev
         required: false
         default: ''
         type: string
@@ -112,8 +112,17 @@ jobs:
               fi
               resolved_source="$(git rev-parse --verify "${INPUT_SOURCE_REF}^{commit}")"
               if ! git merge-base --is-ancestor "$resolved_source" origin/dev; then
-                echo "::error::source_ref '$INPUT_SOURCE_REF' ($resolved_source) is not an ancestor of origin/dev."
-                exit 1
+                # Alpha tags point at a detached stamp commit whose first parent is the clean dev
+                # commit (recorded in the `Alpha-Source-Sha:` trailer). Unwrap safely when valid.
+                parent_sha="$(git rev-parse --verify "${resolved_source}^" 2>/dev/null || true)"
+                trailer_sha="$(git log -1 --format='%(trailers:key=Alpha-Source-Sha,valueonly)' "$resolved_source" | tr -d '[:space:]')"
+                if [ -n "$parent_sha" ] && [ -n "$trailer_sha" ] && [ "$parent_sha" = "$trailer_sha" ] && git merge-base --is-ancestor "$parent_sha" origin/dev; then
+                  echo "Resolved Alpha stamp commit $INPUT_SOURCE_REF ($resolved_source) to dev source commit $parent_sha."
+                  resolved_source="$parent_sha"
+                else
+                  echo "::error::source_ref '$INPUT_SOURCE_REF' ($resolved_source) is not an ancestor of origin/dev."
+                  exit 1
+                fi
               fi
               if git merge-base --is-ancestor "$resolved_source" origin/main; then
                 echo "::error::source_ref '$INPUT_SOURCE_REF' ($resolved_source) is already on origin/main."

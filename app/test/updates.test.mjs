@@ -29,9 +29,9 @@ class FakeUpdater extends EventEmitter {
     this.emit(result.isUpdateAvailable ? 'update-available' : 'update-not-available', result.updateInfo)
     return Promise.resolve(result)
   }
-  downloadUpdate() {
+  downloadUpdate(token) {
     this.downloads += 1
-    return this.downloadHandler ? this.downloadHandler() : Promise.resolve(['installer.exe'])
+    return this.downloadHandler ? this.downloadHandler(token) : Promise.resolve(['installer.exe'])
   }
   setFeedURL(options) { this.feeds.push(options) }
   quitAndInstall(...args) { this.installs.push(args) }
@@ -949,5 +949,83 @@ describe('update channels and anti-rollback', () => {
     assert.equal(updater.allowDowngrade, false, 'allowDowngrade must remain false after channel switch')
     assert.equal(await updater.isUpdateAvailable({ version: '0.4.7' }), false, 'same-core stable must be blocked when returning from alpha')
     assert.equal(await updater.isUpdateAvailable({ version: '0.4.8' }), true, 'next-core stable is eligible')
+  })
+
+  test('switching from alpha to stable disarms already-downloaded alpha (quit + explicit install) and cancels in-flight manual download', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.6'
+    let quitInstalled = 0
+    updater.quitAndInstall = () => { quitInstalled += 1 }
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.6',
+      channel: 'alpha',
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+
+    // 1. Download an alpha update while on alpha channel.
+    updater.emit('update-downloaded', { version: '0.4.7-alpha.2' })
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updater.autoInstallOnAppQuit, true)
+
+    // 2. Switch back to stable: UI leaves downloaded, quit-install is disarmed, and install() refuses.
+    updates.setChannel('stable')
+    assert.equal(updater.autoInstallOnAppQuit, false, 'electron-updater quit handler must be disarmed after opting out of alpha')
+    await updates.install()
+    assert.equal(quitInstalled, 0, 'explicit install() must refuse disarmed alpha')
+
+    // Toggling autoUpdate off and back on must NOT re-arm the disarmed alpha download.
+    updates.setAutoUpdate(false)
+    updates.setAutoUpdate(true)
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    // 3. A racing late update-downloaded event for an ineligible alpha is ignored and keeps quit-install disarmed.
+    updater.emit('update-downloaded', { version: '0.4.7-alpha.3' })
+    assert.notEqual(updates.state().phase, 'downloaded')
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    // 4. An eligible stable update later re-arms quit-install cleanly.
+    updater.emit('update-downloaded', { version: '0.4.7' })
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updates.state().version, '0.4.7')
+    assert.equal(updater.autoInstallOnAppQuit, true)
+
+    // 5. In-progress manual download is cancelled with a CancellationToken when switching channels.
+    const manualUpdater = new FakeUpdater()
+    manualUpdater.currentVersion = '0.4.6'
+    let receivedToken = null
+    let rejectManual
+    manualUpdater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.7-alpha.4' }, downloadPromise: null })
+    manualUpdater.downloadHandler = (token) => {
+      receivedToken = token
+      return new Promise((_res, rej) => { rejectManual = rej })
+    }
+    const manual = watchUpdates({
+      updater: manualUpdater,
+      current: '0.4.6',
+      channel: 'alpha',
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(manual.stop)
+    manual.check()
+    await manual.latest()
+    assert.equal(manual.state().phase, 'available')
+    manual.download()
+    await sleep(0)
+    assert.equal(manual.state().phase, 'downloading')
+    assert.ok(receivedToken, 'downloadUpdate must receive a cancellation token')
+    assert.equal(receivedToken.cancelled, false)
+
+    manualUpdater.found = () => ({ isUpdateAvailable: false, updateInfo: { version: '0.4.6' } })
+    manual.setChannel('stable')
+    assert.equal(receivedToken.cancelled, true, 'switching channels must cancel in-progress manual download')
+    rejectManual(new Error('cancelled'))
+    await manual.latest()
+    assert.equal(manual.state().channel, 'stable')
+    assert.equal(manual.state().phase, 'current')
   })
 })

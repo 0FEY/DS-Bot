@@ -359,6 +359,7 @@ describe('CI workflow separation and path classification', () => {
     // pre-release only, never Latest, no inline ${{ }} in run:, alpha update metadata, and detached tag without pushing to dev/main.
     assert.equal(alphaWf.permissions.contents, 'read')
     assert.equal(alphaWf.jobs.publish.permissions?.contents, 'write')
+    assert.equal(alphaWf.jobs['publish-npm'].permissions?.['id-token'], 'write')
     assert.equal(alphaWf.jobs['publish-macos-x64'].permissions?.contents, 'write')
     assert.deepEqual(alphaWf.on.schedule, [{ cron: '0 2 * * *' }, { cron: '30 10 * * *' }])
     for (const [jobName, job] of Object.entries(alphaWf.jobs)) {
@@ -369,12 +370,13 @@ describe('CI workflow separation and path classification', () => {
       }
     }
     const alphaAllRuns = Object.values(alphaWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
-    assert.doesNotMatch(alphaAllRuns, /npm publish/u, 'alpha-release.yml must never publish directly to npm')
+    assert.match(alphaAllRuns, /npm publish "\$tgz" --provenance --access public --tag alpha/u)
     assert.match(alphaAllRuns, /--prerelease/u)
     assert.match(alphaAllRuns, /--latest=false/u)
     assert.match(alphaAllRuns, /alpha\.yml/u)
     assert.match(alphaAllRuns, /alpha-linux\.yml/u)
     assert.match(alphaAllRuns, /scripts\/alpha-version\.mjs/u)
+    assert.match(alphaAllRuns, /!rel\.prerelease/u, 'alpha APK reuse must only consider prior Alpha prereleases')
 
     // Cut release workflow contract: no shell interpolation of ${{ ... }} in run:, fail-fast without RELEASE_BOT_TOKEN on auto_publish,
     // supports fix/hot-*, optional source_ref for Alpha promotion, fetches tags --force, avoids self-lock via --ignore-pr, idempotently writes <!-- auto-fixes --> Fixes #N, polls checks before --watch.
