@@ -27,6 +27,8 @@ Settings, all optional:
 | Variable | Default | |
 |---|---|---|
 | `HOST`, `PORT` | `0.0.0.0`, `8787` | Where the Server listens |
+| `DSBOT_LINK_SOCKET_PATH` | none | Optional POSIX Unix domain socket path (replaces `HOST`/`PORT` behind a local TLS proxy; pair with `DSBOT_LINK_TRUST_PROXY=1`) |
+| `DSBOT_LINK_SOCKET_MODE` | `0660` | Octal permission mode applied to `DSBOT_LINK_SOCKET_PATH` |
 | `DSBOT_LINK_DATA` | none (memory only) | File for the known devices |
 | `DSBOT_LINK_WEB_DIR` | none (web serving disabled) | Built web app directory to serve at `/web/`, with an `index.html` fallback for extensionless routes |
 | `DSBOT_LINK_TRUST_PROXY` | off | `1`: take the client address from the last `X-Forwarded-For` entry. Set it only behind a proxy that writes this header |

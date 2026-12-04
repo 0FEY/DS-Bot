@@ -1837,6 +1837,9 @@ var init_zh = __esm({
       "Could not check for updates.": "没能检查更新。",
       "Update checks are off.": "已关闭更新检查。",
       "Automatic updates": "自动更新",
+      "Update channel": "更新通道",
+      Stable: "稳定版",
+      Alpha: "Alpha",
       "Automatic updates are off.": "自动更新已关闭。",
       "Checking for updates…": "正在检查更新…",
       "Downloading {version}…": "正在下载 {version}…",
@@ -5523,6 +5526,9 @@ var init_ja = __esm({
       "Could not check for updates.": "アップデートを確認できませんでした。",
       "Update checks are off.": "アップデート確認はオフになっています。",
       "Automatic updates": "自動アップデート",
+      "Update channel": "アップデートチャンネル",
+      "Stable": "安定版",
+      "Alpha": "Alpha",
       "Automatic updates are off.": "自動アップデートはオフです。",
       "Checking for updates…": "アップデートを確認中…",
       "Downloading {version}…": "{version} をダウンロード中…",
@@ -9804,6 +9810,9 @@ var init_ko = __esm({
       "Could not check for updates.": "업데이트를 확인하지 못했습니다.",
       "Update checks are off.": "업데이트 확인이 꺼져 있습니다.",
       "Automatic updates": "자동 업데이트",
+      "Update channel": "업데이트 채널",
+      Stable: "안정판",
+      Alpha: "Alpha",
       "Automatic updates are off.": "자동 업데이트가 꺼져 있습니다.",
       "Checking for updates…": "업데이트 확인 중…",
       "Downloading {version}…": "{version} 다운로드 중…",
@@ -14092,6 +14101,9 @@ var init_es = __esm({
       "Could not check for updates.": "No se pudo buscar actualizaciones.",
       "Update checks are off.": "La búsqueda de actualizaciones está desactivada.",
       "Automatic updates": "Actualizaciones automáticas",
+      "Update channel": "Canal de actualización",
+      Stable: "Estable",
+      Alpha: "Alpha",
       "Automatic updates are off.": "Las actualizaciones automáticas están desactivadas.",
       "Checking for updates…": "Buscando actualizaciones…",
       "Downloading {version}…": "Descargando {version}…",
@@ -18342,6 +18354,9 @@ var init_fr = __esm({
       "Could not check for updates.": "Impossible de vérifier les mises à jour.",
       "Update checks are off.": "La vérification des mises à jour est désactivée.",
       "Automatic updates": "Mises à jour automatiques",
+      "Update channel": "Canal de mise à jour",
+      "Stable": "Stable",
+      "Alpha": "Alpha",
       "Automatic updates are off.": "Les mises à jour automatiques sont désactivées.",
       "Checking for updates…": "Recherche de mises à jour…",
       "Downloading {version}…": "Téléchargement de {version}…",
@@ -22623,6 +22638,9 @@ var init_de = __esm({
       "Could not check for updates.": "Suche nach Updates fehlgeschlagen.",
       "Update checks are off.": "Automatische Update-Prüfung ist deaktiviert.",
       "Automatic updates": "Automatische Updates",
+      "Update channel": "Update-Kanal",
+      Stable: "Stabil",
+      Alpha: "Alpha",
       "Automatic updates are off.": "Automatische Updates sind deaktiviert.",
       "Checking for updates…": "Suche nach Updates…",
       "Downloading {version}…": "{version} wird heruntergeladen…",
@@ -35191,6 +35209,9 @@ function createUpdateController({
     },
     setOwnAppAutoUpdate: async (enabled) => {
       await getOwnAppUpdates()?.setAutoUpdate?.(enabled === true);
+    },
+    setOwnAppUpdateChannel: async (channel3) => {
+      await getOwnAppUpdates()?.setChannel?.(channel3);
     }
   };
   return { actions, start };
@@ -63356,6 +63377,22 @@ function AboutPage({ useUpdate, actions, run: run2, Section: Section2, Row: Row4
         { label: t("Automatic updates") },
         (0, import_react60.createElement)(Switch2, { label: t("Automatic updates"), on: update.ownApp.autoUpdate, onChange: (on) => run2(actions.setOwnAppAutoUpdate(on)) })
       ) : null,
+      ownRow !== null && typeof update.ownApp?.channel === "string" && typeof actions.setOwnAppUpdateChannel === "function" ? (0, import_react60.createElement)(
+        Row4,
+        { label: t("Update channel") },
+        (0, import_react60.createElement)(SelectMenu, {
+          "aria-label": t("Update channel"),
+          value: update.ownApp.channel === "alpha" ? "alpha" : "stable",
+          options: [
+            { value: "stable", label: t("Stable") },
+            { value: "alpha", label: t("Alpha") }
+          ],
+          onChange: (next) => {
+            const currentChannel = update.ownApp.channel === "alpha" ? "alpha" : "stable";
+            if (next && next !== currentChannel) void run2(actions.setOwnAppUpdateChannel(next));
+          }
+        })
+      ) : null,
       dsh?.current ? (0, import_react60.createElement)(Row4, { label: "DeepSeek Harness", hint: dshHint(dsh, dshShown) }, dshControl) : null
     ),
     (0, import_react60.createElement)(
@@ -78622,6 +78659,36 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
+  {
+    "version": "0.4.7",
+    "date": "2026-12-04",
+    "notes": {
+      "zh": {
+        "items": [
+          "核心稳定性与 v0.4.6 紧急修复：修复恢复会话后立即报 reading 'provider' 错误、macOS/Node 22 Socket.setTypeOfService EINVAL 崩溃、切 Bot 模型串改默认配置、Web 单聊换段丢消息与幽灵「等交回」卡死，并加固写租约围栏、用户拒绝误判循环与委派恢复",
+          "系统托盘、排版与交互升级：桌面端系统托盘新增近期 Bot 状态、图标与快捷操作；升级 Markdown 富文本排版、中文双向粗体与紧凑批注引用卡片；支持 Cmd/Ctrl+W 优先关闭浮层/灯箱/右侧标签；右侧工作区新增音视频预览",
+          "团队默认预设与 /new-part 干净换段：支持在设置里配置团队默认 Agent 预设让新建 Bot 自动继承；新增 /new-part 指令及连续失败干净换段提示；电脑操控应用权限卡新增「完全权限」选项，并支持关闭 DeepSeek 语音听写",
+          "Bot、群聊与设置状态更透明：侧栏展示交回等待与耗时、折叠分组优先露出需关注 Bot；设置页新增已停用 Bot 提示、建 Bot 角色/指令与连接器表单以及删 Bot 影响说明；群成员行展示待办任务，群内密钥请求自动收归私密收件箱",
+          "前后端性能全面提速：消除首次点击懒加载浮层与面板延迟，收口客户端 Blob/ObjectURL 与定时器内存占用，空闲暂停 LiveMark 动画；合并宿主 tools/change 掩码消除 CPU 尖峰，Windows 进程启动时间改走原生 kernel32 API",
+          "外部 API、本地 CLI 与连接器加固：外部 API（OpenAI 兼容/MCP/CLI）支持图片与文件附件；Windows 自动识别 Codex/Claude 桌面版自带 CLI，修复 Antigravity 会话隔离与配额解析、Devin 空闲重连与 ACP 权限模式；加固 OAuth 刷新与钉钉/Slack/企微/QQ 超时与重试",
+          "多端与体验细节修复：只读副窗接管锁时给出明确提示；支持右键复制聊天图片、桌面群聊跨段跳转与手机端自动换段回看；修复插件端 macOS 侧栏按钮与设置操作，并调高插件内容哈希默认上限"
+        ],
+        "intro": "紧急修复 v0.4.6 会话恢复报错与 macOS Socket 崩溃，升级 Markdown 富文本排版与系统托盘状态，新增团队默认 Agent 预设、/new-part 干净换段、外部 API 图片/文件附件与右侧音视频预览，并全面提升前后端性能与多端稳定性。"
+      },
+      "en": {
+        "items": [
+          "Critical v0.4.6 & Runtime Stability Fixes: fixed immediate reading 'provider' failures after session resume, macOS/Node 22 Socket.setTypeOfService EINVAL crashes, profile-default model overwrites, Web DM part-switch durability, and ghost hand-back waits, plus write-lease fencing and delegation resume hardening",
+          "System Tray, Markdown & Interaction Upgrades: show recent Bot status, icons, and quick actions in the desktop system tray; upgraded Markdown typography, bidirectional CJK bold, and compact quote/annotation chips; Cmd/Ctrl+W closes overlays/tabs first; added workspace video & audio previews",
+          "Team Default Preset & /new-part: configure a team-wide default agent preset for new Bots in Settings; start a clean part anytime with /new-part and consecutive-failure hints; added Full access to the Computer Use app-access card and a toggle for DeepSeek dictation",
+          "Clearer Bot, Group & Settings Visibility: sidebar rows show hand-off waits and durations, collapsed sections surface Bots needing attention first, Settings forms expose Connectors, role/instructions, stopped Bots, and deletion impact, and group secret requests route privately to the Inbox",
+          "Client & Host Performance: eliminated first-click lazy overlay/panel delay, bounded Blob/ObjectURL caches and timers, paused idle LiveMark loops, coalesced tools/change masks to eliminate CPU spikes, and switched Windows process-time checks to native kernel32 API",
+          "External API, Local CLI & IM Hardening: added image & file attachments across OpenAI-compat/MCP/CLI; discovered Windows desktop-bundled Codex/Claude CLIs; fixed Antigravity isolation/quotas, Devin reconnects, and ACP full_access; hardened OAuth refresh and DingTalk/Slack/WeCom/QQ timeouts",
+          "Desktop, Plugin & Mobile Fixes: notified read-only windows on lock takeover, enabled copying blob-backed chat images, loaded earlier parts on desktop group jumps and mobile handoffs, fixed plugin macOS sidebar clicks and Settings actions, and raised the plugin hash limit"
+        ],
+        "intro": "Fixes critical v0.4.6 session-resume and macOS socket crashes, upgrades Markdown typography and system tray Bot status, adds team default agent presets, /new-part, External API image/file attachments, and workspace media previews, alongside broad UI, host, and local-CLI reliability improvements."
+      }
+    }
+  },
   {
     "version": "0.4.6",
     "date": "2026-12-03",

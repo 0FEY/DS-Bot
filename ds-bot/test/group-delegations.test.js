@@ -164,6 +164,30 @@ test('roomDelegationsView projects only room-visible active and recent settled c
     meta: { kind: 'room_call', callerBotId: 'a' },
   })
 
+  // Visibility private on its own (no privacyScoped) — must be excluded too.
+  db.createWork({
+    workId: 'priv-visibility-only',
+    kind: 'room_work',
+    botId: 'b',
+    roomId: 'r1',
+    originKind: 'group',
+    visibility: 'private',
+    status: 'running',
+    meta: { kind: 'room_call', callerBotId: 'a' },
+  })
+
+  // A private Bot's own work — must be excluded.
+  db.createWork({
+    workId: 'priv-bot-own',
+    kind: 'room_work',
+    botId: 'p',
+    roomId: 'r1',
+    originKind: 'group',
+    visibility: 'room',
+    status: 'running',
+    meta: { kind: 'room_call', callerBotId: 'a' },
+  })
+
   // Dedup work — must be excluded.
   db.createWork({
     workId: 'dedup-1',
@@ -272,6 +296,12 @@ test('roomDelegationsView projects only room-visible active and recent settled c
 
   assert.equal(byId['call-done-wrong-bot'].status, 'done')
   assert.equal('resultSeq' in byId['call-done-wrong-bot'], false)
+
+  // The private cases are hidden by the visibility and private-Bot checks alone; the removed
+  // `rt.privacy?.isPrivacyScopedWork` branch never decided anything here.
+  assert.equal(byId['priv-scope'], undefined, 'a private, privacy-scoped work stays out')
+  assert.equal(byId['priv-visibility-only'], undefined, 'visibility private alone keeps it out')
+  assert.equal(byId['priv-bot-own'], undefined, "a private Bot's own work stays out")
 })
 
 test('roomDelegationsView caps recent settled rows at 12 per room', async (t) => {
