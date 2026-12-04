@@ -52,6 +52,7 @@ const PROTOCOL_VERSION = '2025-03-26'
 const KEEPALIVE_MS = 20_000
 export const META_LIST_TOOLS = 'dsbot_list_tools'
 export const META_CALL_TOOL = 'dsbot_call_tool'
+export const toolSignature = tools => (Array.isArray(tools) ? tools : []).map(tool => tool?.name).filter(Boolean).sort().join('\0')
 const INLINE_DEFERRED_NAMES_MAX_BYTES = 600
 const LIST_SUMMARY_MAX_CHARS = 180
 const LIST_QUERY_FULL_SCHEMA_LIMIT = 5
@@ -213,6 +214,9 @@ export class LoopbackMcp {
     this.calls = new Map()
     this.streams = new Set()
     this.closed = false
+    this.detached = false
+    this.bindingEpoch = 0
+    this.lastServedToolSig = undefined
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
       response.end()
@@ -221,7 +225,13 @@ export class LoopbackMcp {
   }
 
   async listen() {
+    if (this.closed) throw new Error('the session closed')
     await new Promise((resolve, reject) => this.server.listen(0, '127.0.0.1', () => resolve()).once('error', reject))
+    if (this.closed) {
+      this.server.close(() => {})
+      this.server.closeAllConnections?.()
+      throw new Error('the session closed')
+    }
     const { port } = this.server.address()
     this.port = port
     this.url = `http://127.0.0.1:${port}/mcp`
@@ -257,6 +267,8 @@ export class LoopbackMcp {
   detach() {
     if (this.closed) return
     const snapshot = [...this.liveTools()]
+    this.bindingEpoch += 1
+    this.detached = true
     this.onToolsListed = undefined
     this.onStreamsEmpty = undefined
     this.onCallClosed = undefined
@@ -267,6 +279,9 @@ export class LoopbackMcp {
 
   // Rebinds a retained loopback server to a resumed live session's callbacks.
   rebind(tools, onCall, { onToolsListed, onStreamsEmpty, onCallClosed, schemaBudget, coreTools } = {}) {
+    if (this.closed) return
+    this.bindingEpoch += 1
+    this.detached = false
     this.tools = tools
     this.onCall = onCall
     this.onToolsListed = onToolsListed
@@ -279,6 +294,8 @@ export class LoopbackMcp {
   close() {
     if (this.closed) return
     this.closed = true
+    this.detached = false
+    this.bindingEpoch += 1
     this.onToolsListed = undefined
     this.onStreamsEmpty = undefined
     this.onCallClosed = undefined
@@ -287,14 +304,21 @@ export class LoopbackMcp {
     this.failAll(new Error('the session closed'))
     for (const stream of [...this.streams]) stream.close()
     this.streams.clear()
-    this.server.close()
-    this.server.closeIdleConnections?.()
-    const timer = setTimeout(() => this.server.closeAllConnections?.(), 50)
-    timer.unref?.()
-    this.server.once('close', () => clearTimeout(timer))
+    if (this.server.listening) {
+      this.server.close(() => {})
+      this.server.closeIdleConnections?.()
+      const timer = setTimeout(() => this.server.closeAllConnections?.(), 50)
+      timer.unref?.()
+      this.server.once('close', () => clearTimeout(timer))
+    }
   }
 
   serveStream(response) {
+    if (this.closed) {
+      response.writeHead(503)
+      response.end()
+      return
+    }
     response.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
@@ -343,6 +367,10 @@ export class LoopbackMcp {
       return
     }
     if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
+    // Capture the binding epoch before reading the body so a request that
+    // started while detached (or bound to a previous live) cannot dispatch
+    // into a newly rebound live after detach()/rebind().
+    const epoch = this.bindingEpoch
     const body = await readBody(request)
     let message
     try { message = JSON.parse(body) } catch { response.writeHead(400); response.end(); return }
@@ -350,9 +378,16 @@ export class LoopbackMcp {
     // Notifications and responses get 202 with no body, per the spec.
     const calls = messages.filter(item => item?.method !== undefined && item?.id !== undefined)
     if (calls.length === 0) { response.writeHead(202); response.end(); return }
+    if (this.closed || epoch !== this.bindingEpoch) {
+      const errMessage = this.closed ? 'the session closed' : 'The session state changed while handling the request.'
+      const replies = calls.map(item => ({ jsonrpc: '2.0', id: item.id, error: { code: -32000, message: errMessage } }))
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(Array.isArray(message) ? replies : replies[0]))
+      return
+    }
     const toolsCall = calls.find(item => item.method === 'tools/call')
     if (toolsCall !== undefined) {
-      this.serveCall(toolsCall, response)
+      this.serveCall(toolsCall, response, epoch)
       return
     }
     const replies = calls.map(item => this.answer(item)).filter(Boolean)
@@ -474,6 +509,7 @@ export class LoopbackMcp {
         return { jsonrpc: '2.0', id, result: {} }
       case 'tools/list': {
         const listed = this.liveTools()
+        this.lastServedToolSig = toolSignature(listed)
         this.onToolsListed?.(listed)
         const { tools } = packMcpTools(listed, { schemaBudget: this.schemaBudget, coreTools: this.coreTools })
         return { jsonrpc: '2.0', id, result: { tools } }
@@ -485,14 +521,19 @@ export class LoopbackMcp {
 
   // tools/call answers on an SSE stream: progress notifications keep the agent
   // patient while DSH runs the call, then the result arrives on the same stream.
-  serveCall({ id, params }, response) {
+  serveCall({ id, params }, response, epoch = this.bindingEpoch) {
     const callId = `mcp-${randomUUID()}`
     const progressToken = params?._meta?.progressToken ?? callId
+    const onCall = this.onCall
     response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
     const send = (value) => { try { response.write(`data: ${JSON.stringify(value)}\n\n`) } catch {} }
     const respondImmediately = (result) => {
       send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }], isError: result.isError === true } })
       response.end()
+    }
+    if (this.closed || epoch !== this.bindingEpoch) {
+      respondImmediately({ isError: true, text: this.closed ? 'the session closed' : 'The session state changed while handling the request.' })
+      return
     }
 
     let targetName = params?.name
@@ -544,11 +585,16 @@ export class LoopbackMcp {
     response.on('close', () => {
       if (settled) return
       cleanup()
-      this.onCallClosed?.(callId)
+      if (epoch === this.bindingEpoch) this.onCallClosed?.(callId)
     })
     this.calls.set(callId, entry)
     Promise.resolve()
-      .then(() => this.onCall({ name: targetName, arguments: targetArgs, callId }))
+      .then(() => {
+        if (this.closed || epoch !== this.bindingEpoch) {
+          return { isError: true, text: this.closed ? 'the session closed' : 'The session state changed while handling the request.' }
+        }
+        return onCall({ name: targetName, arguments: targetArgs, callId })
+      })
       .then(entry.settle, error => entry.settle({ isError: true, text: error?.message ?? String(error) }))
   }
 }

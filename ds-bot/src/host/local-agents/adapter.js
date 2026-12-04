@@ -19,7 +19,7 @@ import { textOf } from '../text.js'
 import { httpStatusOfError, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
-import { LoopbackMcp } from './mcp.js'
+import { LoopbackMcp, toolSignature } from './mcp.js'
 
 async function cleanupProbeDir(dir) {
   if (typeof dir !== 'string' || dir === '') return
@@ -55,7 +55,6 @@ const CALL_BATCH_WINDOW_MS = 8
 const MEMORY_CONTEXT_KINDS = new Set([OWN_MEMORY_SOURCE, GROUP_MEMORY_SOURCE, MEMORY_UPDATE_SOURCE, MEMORY_RECALL_SOURCE])
 const isDshOnlyContext = kind => kind === 'skill-catalog' || kind === 'runtime-context'
 const keepCliMessage = message => !isDshOnlyContext(message.source?.kind)
-const toolSignature = tools => (tools ?? []).map(tool => tool.name).sort().join('\0')
 // A local CLI may have already performed actions before its request fails.
 const LOCAL_RETRY_POLICY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'local-agent')
 const APPROVE_TOOL = 'approve_agent_action'
@@ -175,6 +174,7 @@ const RESUME_RETRIED = Symbol('resume retried')
 // Marks the one reconnect of a warm ACP worker that died before confirming a turn.
 const EXIT_RETRIED = Symbol('exit retried')
 const EXIT_ORPHANED = Symbol('exit orphaned')
+const RETRY_MAINTAIN = Symbol('retry maintain')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
 
@@ -201,7 +201,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.globalModelEpoch = 0
     this.modelEpochs = new Map() // route -> monotonic epoch for modelCache writes
     this.closingRoutes = new Map() // route -> in-flight closeRoute promise
-    this.closingSessions = new Map() // sessionId -> in-flight closeLive promise
+    this.closingSessions = new Map() // sessionId -> Set<Promise> of in-flight closeSession/closeLive barriers
+    this.maintainingSessions = new Map() // sessionId -> { promise, isolated, abort }
     this.windows = new Map()   // route\0model -> the window the CLI reported for it
     this.probes = new Map()    // route -> { epoch, promise }
     this.activeProbes = new Set() // active askModels runs, so superseding probes stay protected
@@ -481,7 +482,15 @@ export class LocalAgentAdapter extends LlmAdapter {
           ? new LlmError(`${live.spec.name} stopped: ${reason}.`, code)
           : undefined
         if (error === undefined) this.stopTurn(live, reason)
-        await this.closeLive(live, { idle: true, releaseMcp: true, error }).catch(() => {})
+        await this.closeLive(live, { idle: true, forceCloseMcp: true, error }).catch(() => {})
+      }
+      const routeRequests = [...this.sideRequests].filter(request => request.route === route)
+      for (const request of routeRequests) {
+        request.controller.abort(new LlmError(reason, code))
+      }
+      if (routeRequests.length > 0) {
+        await Promise.all([...new Set(routeRequests.map(request => request.engine))].map(engine => engine.close?.().catch(() => {})))
+        await Promise.all(routeRequests.map(request => request.done.promise))
       }
       const engine = this.engines.get(route)
       if (engine !== undefined) {
@@ -497,122 +506,54 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // The live bridge for one DS Bot Session.
-  async liveFor(options, preset, { checkTools = false } = {}) {
-    const sessionId = String(options.sessionId)
-    const route = options.provider
-    const resolvePreset = typeof preset === 'function'
-      ? preset
-      : preset !== undefined
-        ? () => preset
-        : () => this.deps.presetFor?.(sessionId)
-    let spec = this.specOf(route)
-    if (spec === undefined) {
-      const existing = this.live.get(sessionId)
-      if (existing !== undefined) await this.closeLive(existing)
-      throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
-    }
-    if (spec.kind === 'codex' && this.deps.prepareSecretEnvForSession !== undefined) {
-      await this.deps.prepareSecretEnvForSession(sessionId, options.signal)
-      options.signal?.throwIfAborted()
-    }
-    const closing = this.closingRoutes.get(route)
-    if (closing !== undefined) {
-      await closing.catch(() => {})
-      options.signal?.throwIfAborted()
-    }
-    const closingSession = this.closingSessions.get(sessionId)
-    if (closingSession !== undefined) {
-      await closingSession.catch(() => {})
-      options.signal?.throwIfAborted()
-    }
-    spec = this.specOf(route)
-    if (spec === undefined) {
-      const existing = this.live.get(sessionId)
-      if (existing !== undefined) await this.closeLive(existing)
-      throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
-    }
-    const resolveSecrets = () => spec.kind === 'codex' ? this.deps.secretEnvForSession?.(sessionId) ?? {} : {}
-    let live = this.live.get(sessionId)
-    let orphanedPending
-    let carriedContext
-    if (live !== undefined && !live.dead && live.route === route) {
-      // An agent CLI can exit between the spawn and its first message (a failed
-      // sign-in, for one): the cached bridge is dead, so the next call starts a
-      // new process instead of writing into the one that is gone.
-      if (live.engineSession?.dead === true) {
-        this.rollbackUnread(live, sessionId)
-        live.engineSession = undefined
-        live.pumpToken = {}
-        // The queue belongs to the process that is gone: the retry starts clean
-        // instead of reading its exit as the new turn's failure.
-        live.events.length = 0
-      }
-      // A CLI takes its model and permission mode when its session opens. A
-      // changed secret set also requires replacing the Codex process, even mid-turn.
-      // When the tool set changed and the CLI has no open GET /mcp SSE stream to
-      // receive `notifications/tools/list_changed` (codex app-server opens 0 GET
-      // streams, #2565), recycle an idle resumable session so the next turn cold-
-      // resumes the saved thread/session and re-fetches `tools/list`.
-      const canRecycleForTools = checkTools
-        && (live.spec.kind === 'codex' || live.spec.kind === 'claude')
-        && live.state === 'idle'
-        && live.pending.size === 0
-        && live.engineSession !== undefined
-        && live.cliSessionId !== undefined
-        && live.mcp !== undefined
-        && (live.mcp.streams?.size ?? 0) === 0
-        && live.servedToolSig !== undefined
-      const needsToolRefresh = canRecycleForTools
-        && toolSignature(this.deps.toolsFor?.(options, sessionId)) !== live.servedToolSig
-      const currentPreset = resolvePreset()
-      if (isDeepStrictEqual(live.secrets, resolveSecrets()) && isDeepStrictEqual(live.spec?.env ?? {}, spec.env ?? {})) {
-        if ((live.model === options.model && live.preset === currentPreset && !needsToolRefresh) || live.state !== 'idle') return live
-        if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
-          carriedContext = live.pendingContext.map(entry => ({ ...entry }))
+  registerClosingSession(sessionId, promise) {
+    const key = String(sessionId)
+    let set = this.closingSessions.get(key)
+    if (set === undefined) this.closingSessions.set(key, set = new Set())
+    set.add(promise)
+    return promise.finally(() => {
+      set.delete(promise)
+      if (set.size === 0 && this.closingSessions.get(key) === set) this.closingSessions.delete(key)
+    })
+  }
+
+  async waitForSessionBarriers(sessionId, signal, { skipMaintain, skipClosing } = {}) {
+    const key = String(sessionId)
+    for (;;) {
+      signal?.throwIfAborted()
+      const waits = []
+      const closing = this.closingSessions.get(key)
+      if (closing !== undefined) {
+        for (const promise of closing) {
+          if (promise !== skipClosing) waits.push(promise)
         }
+      }
+      const maintaining = this.maintainingSessions.get(key)
+      if (maintaining !== undefined && maintaining !== skipMaintain) {
+        waits.push(maintaining.promise)
+      }
+      if (waits.length === 0) return
+      if (signal === undefined) {
+        await Promise.allSettled(waits)
       } else {
-        if (live.pending.size > 0 || live.orphanedPending?.size > 0) {
-          orphanedPending = new Map([
-            ...(live.orphanedPending?.entries() ?? []),
-            ...[...live.pending.entries()].map(([id, entry]) => [id, { name: entry.name }]),
+        let onAbort
+        try {
+          await Promise.race([
+            Promise.allSettled(waits),
+            new Promise((_, reject) => {
+              onAbort = () => reject(signal.reason ?? new Error('aborted'))
+              signal.addEventListener('abort', onAbort, { once: true })
+            }),
           ])
-        }
-        if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
-          carriedContext = live.pendingContext.map(entry => ({ ...entry }))
-        }
-        if (live.state !== 'idle') {
-          await Promise.resolve(this.stopTurn(live, 'secret access changed for this conversation')).catch(() => {})
+        } finally {
+          signal.removeEventListener('abort', onAbort)
         }
       }
-      await this.closeLive(live, { idle: true })
-    } else if (live !== undefined) await this.closeLive(live)
-    const closingBeforeSpawn = this.closingRoutes.get(route)
-    if (closingBeforeSpawn !== undefined) {
-      await closingBeforeSpawn.catch(() => {})
-      options.signal?.throwIfAborted()
+      signal?.throwIfAborted()
     }
-    const closingSessionBeforeSpawn = this.closingSessions.get(sessionId)
-    if (closingSessionBeforeSpawn !== undefined) {
-      await closingSessionBeforeSpawn.catch(() => {})
-      options.signal?.throwIfAborted()
-    }
-    spec = this.specOf(route)
-    if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
-    if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
-    const record = this.deps.record(sessionId)
-    const secrets = resolveSecrets()
-    const effectivePreset = resolvePreset()
-    // Codex warm-resumes a loaded thread with its old MCP address (#2110), and all
-    // threads in one app-server share its process environment. Each live Session
-    // gets its own app-server, with its authorized secrets merged into spec.env.
-    const engine = spec.kind === 'codex'
-      ? this.deps.spawnEngine(spec.kind, route, Object.keys(secrets).length === 0 ? spec : { ...spec, env: { ...spec.env, ...secrets } })
-      : this.engine(route)
-    for (const other of this.engines.values()) {
-      if (other !== engine) other.releaseRetainedMcp?.(sessionId)
-    }
+  }
+
+  createLive({ sessionId, route, spec, engine, secrets = {}, record, effectivePreset, model, carriedContext, orphanedPending }) {
     const pendingContext = Array.isArray(record?.pendingContext)
       ? record.pendingContext.filter(entry => !isDshOnlyContext(entry.kind ?? entry.key)).map(entry => ({ ...entry }))
       : []
@@ -623,16 +564,18 @@ export class LocalAgentAdapter extends LlmAdapter {
         pendingContext.push(entry)
       }
     }
-    live = {
+    const live = {
       sessionId, route, spec, engine, secrets, dead: false,
       record,
       cliSessionId: record?.cliSessionId,
       handed: record?.handedId,
       promptHash: record?.promptHash,
-      defaultEffort: record?.model === options.model ? record?.defaultEffort : undefined,
+      defaultEffort: record?.model === model ? record?.defaultEffort : undefined,
       effort: record?.effort,
       engineSession: undefined,
       mcp: undefined,
+      pendingMcp: undefined,
+      mcpInitPromise: undefined,
       events: [],
       waiters: [],
       pending: new Map(),   // dshCallId -> {name, mcpCallId?, reply?}
@@ -652,7 +595,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       handedRolledBack: false,
       idle: undefined,
       cwd: record?.cwd,
-      model: options.model,
+      model,
       preset: effectivePreset,
       forkFrom: record?.forkFrom === true,
       forkFallbackContext: typeof record?.forkFallbackContext === 'string' && record.forkFallbackContext !== '' ? record.forkFallbackContext : undefined,
@@ -724,6 +667,134 @@ export class LocalAgentAdapter extends LlmAdapter {
       else live.events.push(event)
     }
     live.next = () => (live.events.length > 0 ? Promise.resolve(live.events.shift()) : new Promise(resolve => live.waiters.push(resolve)))
+    return live
+  }
+
+  // ---------------------------------------------------------------------------
+  // The live bridge for one DS Bot Session.
+  async liveFor(options, preset, { checkTools = false, skipMaintain } = {}) {
+    const sessionId = String(options.sessionId)
+    const route = options.provider
+    const resolvePreset = typeof preset === 'function'
+      ? preset
+      : preset !== undefined
+        ? () => preset
+        : () => this.deps.presetFor?.(sessionId)
+    let spec = this.specOf(route)
+    if (spec === undefined) {
+      const existing = this.live.get(sessionId)
+      if (existing !== undefined) await this.closeLive(existing)
+      throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
+    }
+    if (spec.kind === 'codex' && this.deps.prepareSecretEnvForSession !== undefined) {
+      await this.deps.prepareSecretEnvForSession(sessionId, options.signal)
+      options.signal?.throwIfAborted()
+    }
+    const closing = this.closingRoutes.get(route)
+    if (closing !== undefined) {
+      await closing.catch(() => {})
+      options.signal?.throwIfAborted()
+    }
+    await this.waitForSessionBarriers(sessionId, options.signal, { skipMaintain })
+    spec = this.specOf(route)
+    if (spec === undefined) {
+      const existing = this.live.get(sessionId)
+      if (existing !== undefined) await this.closeLive(existing)
+      throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
+    }
+    const resolveSecrets = () => spec.kind === 'codex' ? this.deps.secretEnvForSession?.(sessionId) ?? {} : {}
+    let live = this.live.get(sessionId)
+    let orphanedPending
+    let carriedContext
+    if (live !== undefined && !live.dead && live.route === route) {
+      // An agent CLI can exit between the spawn and its first message (a failed
+      // sign-in, for one): the cached bridge is dead, so the next call starts a
+      // new process instead of writing into the one that is gone.
+      if (live.engineSession?.dead === true) {
+        this.rollbackUnread(live, sessionId)
+        live.engineSession = undefined
+        live.pumpToken = {}
+        // The queue belongs to the process that is gone: the retry starts clean
+        // instead of reading its exit as the new turn's failure.
+        live.events.length = 0
+      }
+      // A CLI takes its model and permission mode when its session opens. A
+      // changed secret set also requires replacing the Codex process, even mid-turn.
+      // When the tool set changed and the CLI has no open GET /mcp SSE stream to
+      // receive `notifications/tools/list_changed` (codex app-server opens 0 GET
+      // streams, #2565), recycle an idle resumable session so the next turn cold-
+      // resumes the saved thread/session and re-fetches `tools/list`.
+      const servedSig = live.mcp?.lastServedToolSig ?? live.servedToolSig
+      const canRecycleForTools = checkTools
+        && (live.spec.kind === 'codex' || live.spec.kind === 'claude')
+        && live.state === 'idle'
+        && live.pending.size === 0
+        && live.engineSession !== undefined
+        && live.cliSessionId !== undefined
+        && live.mcp !== undefined
+        && (live.mcp.streams?.size ?? 0) === 0
+        && servedSig !== undefined
+      const needsToolRefresh = canRecycleForTools
+        && toolSignature(this.deps.toolsFor?.(options, sessionId)) !== servedSig
+      const currentPreset = resolvePreset()
+      if (isDeepStrictEqual(live.secrets, resolveSecrets()) && isDeepStrictEqual(live.spec?.env ?? {}, spec.env ?? {})) {
+        if ((live.model === options.model && live.preset === currentPreset && !needsToolRefresh) || live.state !== 'idle') return live
+        if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
+          carriedContext = live.pendingContext.map(entry => ({ ...entry }))
+        }
+      } else {
+        if (live.pending.size > 0 || live.orphanedPending?.size > 0) {
+          orphanedPending = new Map([
+            ...(live.orphanedPending?.entries() ?? []),
+            ...[...live.pending.entries()].map(([id, entry]) => [id, { name: entry.name }]),
+          ])
+        }
+        if (Array.isArray(live.pendingContext) && live.pendingContext.length > 0) {
+          carriedContext = live.pendingContext.map(entry => ({ ...entry }))
+        }
+        if (live.state !== 'idle') {
+          await Promise.resolve(this.stopTurn(live, 'secret access changed for this conversation')).catch(() => {})
+        }
+      }
+      await this.closeLive(live, { idle: true })
+    } else if (live !== undefined) await this.closeLive(live)
+    const closingBeforeSpawn = this.closingRoutes.get(route)
+    if (closingBeforeSpawn !== undefined) {
+      await closingBeforeSpawn.catch(() => {})
+      options.signal?.throwIfAborted()
+    }
+    await this.waitForSessionBarriers(sessionId, options.signal, { skipMaintain })
+    spec = this.specOf(route)
+    if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
+    if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+    const secrets = resolveSecrets()
+    const effectivePreset = resolvePreset()
+    // Codex warm-resumes a loaded thread with its old MCP address (#2110), and all
+    // threads in one app-server share its process environment. Each live Session
+    // gets its own app-server, with its authorized secrets merged into spec.env.
+    const engine = spec.kind === 'codex'
+      ? this.deps.spawnEngine(spec.kind, route, Object.keys(secrets).length === 0 ? spec : { ...spec, env: { ...spec.env, ...secrets } })
+      : this.engine(route)
+    const otherEngines = [...this.engines.values()].filter(other => other !== engine && other.closeRetainedSession !== undefined)
+    if (otherEngines.length > 0) {
+      await Promise.all(otherEngines.map(other => other.closeRetainedSession(sessionId).catch(() => {})))
+      options.signal?.throwIfAborted()
+      await this.waitForSessionBarriers(sessionId, options.signal, { skipMaintain })
+      if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+    }
+    const record = this.deps.record(sessionId)
+    live = this.createLive({
+      sessionId,
+      route,
+      spec,
+      engine,
+      secrets,
+      record,
+      effectivePreset,
+      model: options.model,
+      carriedContext,
+      orphanedPending,
+    })
     this.live.set(sessionId, live)
     return live
   }
@@ -844,53 +915,68 @@ export class LocalAgentAdapter extends LlmAdapter {
       || [...this.activeProbes].some(probe => probe !== except && probe.engine === engine)
   }
 
-  async closeLive(live, { idle = false, releaseMcp = false, error } = {}) {
+  async closeLive(live, { idle = false, releaseMcp = false, forceCloseMcp = false, sessionClosed = false, error } = {}) {
     if (live.dead) return
-    this.flushContext(live)
-    live.dead = true
-    const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
-    clearClockTimeout(live.idle)
-    if (error !== undefined) {
-      live.closeFailure = { type: 'error', error }
-      void this.stopTurn(live, error.message)
-    }
-    if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
-    this.approvalDecisions.delete(String(live.sessionId))
-    const engineSession = live.engineSession
-    live.engine.forget?.(live.sessionId)
-    if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
-    const stillUsed = this.engineInUse(live.engine)
-    if (live.mcp !== undefined) {
-      const retained = idle && !releaseMcp && error === undefined && stillUsed
-        && live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
-          cliSessionId: live.cliSessionId,
-          servedToolSig: live.servedToolSig,
-        }) === true
-      if (!retained) live.mcp.close()
-    }
-    if (!idle || releaseMcp || error !== undefined) {
-      live.engine.releaseRetainedMcp?.(live.sessionId)
-    }
-    if (idle) {
-      // The CLI session survives on the agent side; the process leaves and the
-      // next prompt resumes it.
-      live.engineSession = undefined
-      live.started = false
-    }
-    for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
-    if (!stillUsed) {
-      const prev = this.closingSessions.get(live.sessionId)
-      const closing = (async () => {
-        await live.engine.close?.().catch(() => {})
-        if (prev !== undefined) await prev.catch(() => {})
-      })()
-      this.closingSessions.set(live.sessionId, closing)
-      try {
-        await closing
-      } finally {
-        if (this.closingSessions.get(live.sessionId) === closing) this.closingSessions.delete(live.sessionId)
+    const run = (async () => {
+      // Synchronous teardown runs before the first await so concurrent stream(),
+      // liveFor(), or ensureMcp() calls never observe or reuse this live.
+      this.flushContext(live)
+      live.dead = true
+      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+      clearClockTimeout(live.idle)
+      if (live.pendingMcp !== undefined) {
+        const pendingMcp = live.pendingMcp
+        live.pendingMcp = undefined
+        pendingMcp.close()
       }
-    }
+      if (error !== undefined) {
+        live.closeFailure = { type: 'error', error }
+        void this.stopTurn(live, error.message)
+      }
+      if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
+      this.approvalDecisions.delete(String(live.sessionId))
+      const engineSession = live.engineSession
+      if (engineSession !== undefined) live.engine.abortSession?.(engineSession)
+      if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
+      const stillUsed = this.engineInUse(live.engine)
+      const isSharedAcp = live.spec.kind === 'acp' && !live.spec.sessionPerProcess
+      const wantsRelease = !idle || releaseMcp || error !== undefined
+      if (idle) {
+        // The CLI session survives on the agent side; the process leaves and the
+        // next prompt resumes it.
+        live.engineSession = undefined
+        live.started = false
+      }
+      for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
+
+      let unloaded = sessionClosed
+      if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsed && !unloaded && engineSession !== undefined) {
+        unloaded = await live.engine.closeSession?.(engineSession, { forget: true }).catch(() => false) === true
+      }
+      live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
+
+      const stillUsedAfter = this.engineInUse(live.engine)
+      if (live.mcp !== undefined) {
+        if (forceCloseMcp || !stillUsedAfter) {
+          live.mcp.close()
+        } else if (isSharedAcp && (!wantsRelease || !unloaded)) {
+          const retained = live.engine.retainMcp?.(live.sessionId, engineSession, live.mcp, {
+            cliSessionId: live.cliSessionId,
+            servedToolSig: live.mcp.lastServedToolSig ?? live.servedToolSig,
+          }) === true
+          if (!retained) live.mcp.close()
+        } else {
+          live.mcp.close()
+        }
+      } else if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
+        await live.engine.closeRetainedSession?.(live.sessionId).catch(() => {})
+      }
+
+      if (!stillUsedAfter) {
+        await live.engine.close?.().catch(() => {})
+      }
+    })()
+    return this.registerClosingSession(live.sessionId, run)
   }
 
   // Only driver permission callbacks populate this evidence; MCP/model arguments cannot.
@@ -962,22 +1048,34 @@ export class LocalAgentAdapter extends LlmAdapter {
   // and its record stay, so opening that part again resumes it.
   async closeSession(sessionId, reason = 'the conversation moved on') {
     const key = String(sessionId)
-    const live = this.live.get(key)
-    if (live !== undefined) {
-      this.stopTurn(live, reason)
-      if (live.spec.kind === 'acp' && !live.spec.sessionPerProcess && live.engineSession !== undefined
-        && (live.engine.workerOf?.(live.engineSession) ?? live.engine).caps?.close) {
-        await live.engine.closeSession?.(live.engineSession).catch(() => {})
+    const prev = [...(this.closingSessions.get(key) ?? [])]
+    const run = (async () => {
+      const live = this.live.get(key)
+      if (live !== undefined) {
+        this.stopTurn(live, reason)
+        // Quarantine synchronously before any await so concurrent stream()/liveFor()
+        // serializes behind the barrier instead of reusing a half-closing live.
+        this.live.delete(key)
+        await this.closeLive(live, { idle: true, releaseMcp: true })
+        for (const engine of this.engines.values()) {
+          if (engine !== live.engine && engine.closeRetainedSession !== undefined) {
+            await engine.closeRetainedSession(key).catch(() => {})
+          }
+        }
+        return
       }
-      await this.closeLive(live, { idle: true, releaseMcp: true })
-      return
-    }
-    for (const engine of this.engines.values()) {
-      if (engine.closeRetainedSession !== undefined) await engine.closeRetainedSession(key).catch(() => {})
-      else engine.releaseRetainedMcp?.(key)
-    }
-    const closing = this.closingSessions.get(key)
-    if (closing !== undefined) await closing.catch(() => {})
+      const maintaining = this.maintainingSessions.get(key)
+      if (maintaining?.isolated === true) {
+        maintaining.abort?.(new LlmError(reason, 'LOCAL_AGENT_EXIT'))
+        await maintaining.promise.catch(() => {})
+      }
+      for (const engine of this.engines.values()) {
+        if (engine.closeRetainedSession !== undefined) await engine.closeRetainedSession(key).catch(() => {})
+      }
+    })()
+    const wrapped = this.registerClosingSession(key, run)
+    await wrapped
+    if (prev.length > 0) await Promise.allSettled(prev)
   }
 
   isForkUnsupported(route) {
@@ -1130,7 +1228,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     for (const live of targets) {
       if (live.mcp === undefined) continue
       const sig = toolSignature(live.tools?.())
-      if (live.servedToolSig === sig) continue
+      const servedSig = live.mcp.lastServedToolSig ?? live.servedToolSig
+      if (servedSig === sig) continue
       if ((live.mcp.streams?.size ?? 0) > 0 && live.notifiedToolSig === sig) continue
       // Track SSE notifications separately from `servedToolSig` (which updates only
       // when `tools/list` actually runs): if an SSE client disconnects before
@@ -1144,10 +1243,17 @@ export class LocalAgentAdapter extends LlmAdapter {
   // `tools` lists the current turn's tools; the server outlives the turn that
   // started it, so tools/list reads the latest one.
   async ensureMcp(live, tools, cwd = live.cwd) {
+    const isLiveOwned = () => !live.dead && !this.disposed
+      && (live.sessionId === undefined || this.live.get(live.sessionId) === live)
+    const liveName = live.spec?.name ?? 'local agent'
+    if (!isLiveOwned()) {
+      throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed before MCP started.`, 'LOCAL_AGENT_EXIT'), live)
+    }
     live.tools = tools
     const sig = toolSignature(tools?.())
     if (live.mcp !== undefined) {
-      if (live.servedToolSig !== undefined && live.servedToolSig !== sig) {
+      const servedSig = live.mcp.lastServedToolSig ?? live.servedToolSig
+      if (servedSig !== undefined && servedSig !== sig) {
         if (!((live.mcp.streams?.size ?? 0) > 0 && live.notifiedToolSig === sig)) {
           if (live.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = sig
         }
@@ -1156,75 +1262,110 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       return live.mcp
     }
-    const onCall = ({ name, arguments: args, callId }) => {
-      const argsKey = stableCallArgs(args)
-      if (argsKey !== undefined) {
-        for (const entry of live.pending.values()) {
-          if (entry.name !== name || entry.argsKey !== argsKey) continue
-          if (entry.detached !== true && !DEDUP_OPEN_TOOLS.has(name)) continue
-          return new Promise((resolve) => {
-            entry.waiters.set(callId, resolve)
-            entry.detached = false
-            entry.mcpCallId = callId
+    if (live.mcpInitPromise !== undefined) return live.mcpInitPromise
+    const init = (async () => {
+      const onCall = ({ name, arguments: args, callId }) => {
+        const argsKey = stableCallArgs(args)
+        if (argsKey !== undefined) {
+          for (const entry of live.pending.values()) {
+            if (entry.name !== name || entry.argsKey !== argsKey) continue
+            if (entry.detached !== true && !DEDUP_OPEN_TOOLS.has(name)) continue
+            return new Promise((resolve) => {
+              entry.waiters.set(callId, resolve)
+              entry.detached = false
+              entry.mcpCallId = callId
+            })
+          }
+        }
+        const dshCallId = `dsbot-${callId}`
+        return new Promise((resolve) => {
+          const waiters = new Map([[callId, resolve]])
+          let resolved = false
+          live.pending.set(dshCallId, {
+            name,
+            argsKey,
+            mcpCallId: callId,
+            waiters,
+            detached: false,
+            resolve: (result) => {
+              if (resolved) return
+              resolved = true
+              const pendingWaiters = [...waiters.values()]
+              waiters.clear()
+              for (const waiter of pendingWaiters) waiter(result)
+            },
           })
-        }
-      }
-      const dshCallId = `dsbot-${callId}`
-      return new Promise((resolve) => {
-        const waiters = new Map([[callId, resolve]])
-        let resolved = false
-        live.pending.set(dshCallId, {
-          name,
-          argsKey,
-          mcpCallId: callId,
-          waiters,
-          detached: false,
-          resolve: (result) => {
-            if (resolved) return
-            resolved = true
-            const pendingWaiters = [...waiters.values()]
-            waiters.clear()
-            for (const waiter of pendingWaiters) waiter(result)
-          },
+          live.push({ type: 'call', name, args, dshCallId })
         })
-        live.push({ type: 'call', name, args, dshCallId })
-      })
-    }
-    const mcpOpts = {
-      schemaBudget: live.spec?.mcpSchemaBudget,
-      onToolsListed: (listed) => {
-        const listedSig = toolSignature(listed)
-        live.servedToolSig = listedSig
-        live.notifiedToolSig = listedSig
-      },
-      onStreamsEmpty: () => {
-        live.notifiedToolSig = undefined
-      },
-      onCallClosed: (closedCallId) => {
-        for (const entry of live.pending.values()) {
-          if (!entry.waiters?.delete(closedCallId)) continue
-          if (entry.waiters.size === 0) entry.detached = true
-          break
-        }
-      },
-    }
-    const retained = live.engine?.claimRetainedMcp?.(live.sessionId, { cwd, cliSessionId: live.cliSessionId })
-    if (retained !== undefined) {
-      retained.mcp.rebind(() => live.tools(), onCall, mcpOpts)
-      live.mcp = retained.mcp
-      live.servedToolSig = retained.servedToolSig ?? sig
-      live.notifiedToolSig = undefined
-      if (live.servedToolSig !== sig && (retained.mcp.streams?.size ?? 0) > 0) {
-        if (retained.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = sig
       }
-      return retained.mcp
-    }
-    live.servedToolSig = sig
-    live.notifiedToolSig = undefined
-    const mcp = new LoopbackMcp(() => live.tools(), onCall, mcpOpts)
-    await mcp.listen()
-    live.mcp = mcp
-    return mcp
+      const mcpOpts = {
+        schemaBudget: live.spec?.mcpSchemaBudget,
+        onToolsListed: (listed) => {
+          const listedSig = toolSignature(listed)
+          live.servedToolSig = listedSig
+          live.notifiedToolSig = listedSig
+        },
+        onStreamsEmpty: () => {
+          live.notifiedToolSig = undefined
+        },
+        onCallClosed: (closedCallId) => {
+          for (const entry of live.pending.values()) {
+            if (!entry.waiters?.delete(closedCallId)) continue
+            if (entry.waiters.size === 0) entry.detached = true
+            break
+          }
+        },
+      }
+      const retained = await live.engine?.claimRetainedMcp?.(live.sessionId, {
+        cwd,
+        cliSessionId: live.cliSessionId,
+        canClaim: isLiveOwned,
+      })
+      if (retained !== undefined) {
+        if (!isLiveOwned()) {
+          retained.mcp.close()
+          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed while claiming MCP.`, 'LOCAL_AGENT_EXIT'), live)
+        }
+        const currentSig = toolSignature(live.tools?.())
+        const priorServedSig = retained.mcp.lastServedToolSig ?? retained.servedToolSig
+        retained.mcp.rebind(() => live.tools(), onCall, mcpOpts)
+        live.mcp = retained.mcp
+        live.servedToolSig = priorServedSig ?? currentSig
+        live.notifiedToolSig = undefined
+        if (live.servedToolSig !== currentSig && (retained.mcp.streams?.size ?? 0) > 0) {
+          if (retained.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = currentSig
+        }
+        return retained.mcp
+      }
+      if (!isLiveOwned()) {
+        throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed before MCP started.`, 'LOCAL_AGENT_EXIT'), live)
+      }
+      live.servedToolSig = toolSignature(live.tools?.())
+      live.notifiedToolSig = undefined
+      const mcp = new LoopbackMcp(() => live.tools(), onCall, mcpOpts)
+      live.pendingMcp = mcp
+      try {
+        await mcp.listen()
+      } catch (error) {
+        mcp.close()
+        if (!isLiveOwned()) {
+          throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed while starting MCP.`, 'LOCAL_AGENT_EXIT'), live)
+        }
+        throw error
+      } finally {
+        if (live.pendingMcp === mcp) live.pendingMcp = undefined
+      }
+      if (!isLiveOwned() || live.mcp !== undefined) {
+        mcp.close()
+        throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed while starting MCP.`, 'LOCAL_AGENT_EXIT'), live)
+      }
+      live.mcp = mcp
+      return mcp
+    })().finally(() => {
+      if (live.mcpInitPromise === init) live.mcpInitPromise = undefined
+    })
+    live.mcpInitPromise = init
+    return init
   }
 
   // ---------------------------------------------------------------------------
@@ -1562,8 +1703,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         sentInstructions = true
       }
     }
-    if (live.spec.kind === 'codex' && live.dead) {
-      throw live.closeFailure?.error ?? new LlmError('the Codex session closed before its prompt was sent', 'LOCAL_AGENT_EXIT')
+    if (live.dead) {
+      throw toLlmError(live.closeFailure?.error ?? new LlmError(`the ${live.spec.name} session closed before its prompt was sent`, 'LOCAL_AGENT_EXIT'), live)
     }
     // A card can outlive the CLI's turn: the CLI finished — often by timing out on the
     // call it bridged out — while the user was still deciding. The answer then has to
@@ -2233,58 +2374,194 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Session has no process for is opened for it and let go of after, so the next turn
   // opens it again with its own tools and instructions.
   async maintain(sessionId, signal, work, { retryCliFlags = 2 } = {}) {
-    let live = this.live.get(sessionId)
-    const record = live === undefined ? this.deps.record(sessionId) : undefined
-    if (live === undefined && record?.cliSessionId === undefined) throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
-    if (live?.spec.kind === 'codex' && live.state === 'idle' && live.pending.size === 0) {
-      live = await this.liveFor({ sessionId, provider: live.route, model: live.model, signal })
+    const key = String(sessionId)
+    const prevBarriers = []
+    const existingClosing = this.closingSessions.get(key)
+    if (existingClosing !== undefined) prevBarriers.push(...existingClosing)
+    const existingMaint = this.maintainingSessions.get(key)
+    if (existingMaint !== undefined) prevBarriers.push(existingMaint.promise)
+
+    const entry = {
+      promise: undefined,
+      isolated: false,
+      abort: undefined,
     }
-    let opened = false
-    if (live === undefined || live.engineSession === undefined || live.engineSession.dead === true) {
-      live ??= await this.liveFor({ sessionId, provider: record.route, model: record.model, signal })
-      opened = true
-      try {
-        await this.openFor(live, sessionId)
-      } catch (error) {
-        await this.closeLive(live, { idle: true }).catch(() => {})
-        throw error
-      }
-    }
-    if (live.state !== 'idle' || live.pending.size > 0) {
-      if (opened) {
-        if (live.spec.kind === 'acp' && !live.spec.sessionPerProcess && live.engineSession !== undefined
-          && !live.engine.hasRetainedMcp?.(live.sessionId, { cwd: live.cwd })) {
-          await live.engine.closeSession?.(live.engineSession).catch(() => {})
+    const run = (async () => {
+      if (prevBarriers.length > 0) {
+        if (signal === undefined) {
+          await Promise.allSettled(prevBarriers)
+        } else {
+          let onAbort
+          try {
+            await Promise.race([
+              Promise.allSettled(prevBarriers),
+              new Promise((_, reject) => {
+                onAbort = () => reject(signal.reason ?? new Error('aborted'))
+                signal.addEventListener('abort', onAbort, { once: true })
+              }),
+            ])
+          } finally {
+            signal.removeEventListener('abort', onAbort)
+          }
         }
-        await this.closeLive(live, { idle: true }).catch(() => {})
+        signal?.throwIfAborted()
       }
-      throw new LlmError('the local agent is in the middle of a turn', 'LOCAL_AGENT_BUSY')
-    }
-    // What a finished turn left behind is not this request's answer.
-    live.events.length = 0
-    let retry = false
+      await this.waitForSessionBarriers(key, signal, { skipMaintain: entry })
+      if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
+
+      let live = this.live.get(key)
+      const record = live === undefined ? this.deps.record(key) : undefined
+      if (live === undefined && record?.cliSessionId === undefined) {
+        throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
+      }
+      if (live !== undefined && (live.state !== 'idle' || live.pending.size > 0)) {
+        throw new LlmError('the local agent is in the middle of a turn', 'LOCAL_AGENT_BUSY')
+      }
+
+      const route = live?.route ?? record?.route
+      const spec = route === undefined ? undefined : this.specOf(route)
+      const isSharedAcp = spec?.kind === 'acp' && !spec.sessionPerProcess
+      const isCold = live === undefined || live.engineSession === undefined || live.engineSession.dead === true
+      if (isSharedAcp && isCold) {
+        const priorCliId = live?.cliSessionId ?? record?.cliSessionId
+        const targetCwd = await this.openCwdFor(live ?? { cwd: record?.cwd }, key)
+        signal?.throwIfAborted()
+        const sharedEngine = this.engine(route)
+        const hasRetained = sharedEngine.hasRetainedMcp?.(key, { cwd: targetCwd, cliSessionId: priorCliId }) === true
+        if (!hasRetained) {
+          if (live !== undefined && live.engineSession === undefined && live.mcp === undefined) {
+            await this.closeLive(live, { idle: true }).catch(() => {})
+          }
+          return await this.maintainIsolatedAcp(key, {
+            route,
+            spec,
+            model: live?.model ?? record?.model,
+            cwd: targetCwd,
+            record: live?.record ?? record,
+            sharedEngine,
+            signal,
+            work,
+            entry,
+          })
+        }
+      }
+
+      if (live?.spec.kind === 'codex' && live.state === 'idle' && live.pending.size === 0) {
+        live = await this.liveFor({ sessionId: key, provider: live.route, model: live.model, signal }, undefined, { skipMaintain: entry })
+      }
+      let opened = false
+      if (live === undefined || live.engineSession === undefined || live.engineSession.dead === true) {
+        live ??= await this.liveFor({ sessionId: key, provider: record.route, model: record.model, signal }, undefined, { skipMaintain: entry })
+        opened = true
+        try {
+          await this.openFor(live, key)
+        } catch (error) {
+          await this.closeLive(live, { idle: true }).catch(() => {})
+          throw error
+        }
+      }
+      if (live.state !== 'idle' || live.pending.size > 0) {
+        if (opened) await this.closeLive(live, { idle: true }).catch(() => {})
+        throw new LlmError('the local agent is in the middle of a turn', 'LOCAL_AGENT_BUSY')
+      }
+      // What a finished turn left behind is not this request's answer.
+      live.events.length = 0
+      let retry = false
+      try {
+        signal?.throwIfAborted()
+        return await work(live)
+      } catch (error) {
+        if (retryCliFlags > 0 && live.engineSession?.cliFlagUnsupported === true) {
+          retry = true
+        } else {
+          throw error
+        }
+      } finally {
+        if (live.state !== 'idle') await this.stopTurn(live, 'the request was stopped')
+        live.events.length = 0
+        live.mute = true
+        if (opened || retry) {
+          await this.closeLive(live, { idle: true })
+        }
+      }
+      return RETRY_MAINTAIN
+    })()
+    entry.promise = run
+    this.maintainingSessions.set(key, entry)
     try {
-      signal?.throwIfAborted()
-      return await work(live)
-    } catch (error) {
-      if (retryCliFlags > 0 && live.engineSession?.cliFlagUnsupported === true) {
-        retry = true
-      } else {
-        throw error
+      const result = await run
+      if (result === RETRY_MAINTAIN) {
+        if (this.maintainingSessions.get(key) === entry) this.maintainingSessions.delete(key)
+        return await this.maintain(sessionId, signal, work, { retryCliFlags: retryCliFlags - 1 })
       }
+      return result
     } finally {
-      if (live.state !== 'idle') await this.stopTurn(live, 'the request was stopped')
+      if (this.maintainingSessions.get(key) === entry) this.maintainingSessions.delete(key)
+    }
+  }
+
+  // Runs a cold maintenance request (note/compact) for a shared-process ACP
+  // session in a short-lived isolated worker closed in `finally`, so it never
+  // loads `mcpServers: []` into a warm shared peer whose unload may be unsupported
+  // or fail.
+  async maintainIsolatedAcp(sessionId, { route, spec, model, cwd, record, sharedEngine, signal, work, entry }) {
+    const isolatedWorker = sharedEngine.spawnIsolatedWorker(cwd)
+    const controller = new AbortController()
+    const request = { controller, done: Promise.withResolvers(), engine: isolatedWorker, route, isolated: true }
+    this.sideRequests.add(request)
+    entry.isolated = true
+    entry.abort = reason => controller.abort(reason)
+    const effectiveSignal = AbortSignal.any([controller.signal, ...(signal === undefined ? [] : [signal])])
+    const effectivePreset = this.deps.presetFor?.(sessionId)
+    const live = this.createLive({
+      sessionId,
+      route,
+      spec,
+      engine: isolatedWorker,
+      secrets: {},
+      record,
+      effectivePreset,
+      model,
+    })
+    live.cwd = cwd
+    const onAbort = () => {
+      if (!live.dead) {
+        live.dead = true
+        live.closeFailure = { type: 'error', error: toLlmError(effectiveSignal.reason ?? new Error('aborted'), live) }
+        this.stopTurn(live, effectiveSignal.reason?.message ?? 'the request was stopped')
+        for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure)
+      }
+    }
+    effectiveSignal.addEventListener('abort', onAbort, { once: true })
+    try {
+      effectiveSignal.throwIfAborted()
+      await this.openFor(live, sessionId)
+      effectiveSignal.throwIfAborted()
+      live.events.length = 0
+      return await work(live)
+    } finally {
+      effectiveSignal.removeEventListener('abort', onAbort)
+      this.flushContext(live)
+      live.dead = true
+      const clearClockTimeout = this.deps.clearTimeout ?? clearTimeout
+      clearClockTimeout(live.idle)
+      if (live.state !== 'idle') await Promise.resolve(this.stopTurn(live, 'the request was stopped')).catch(() => {})
       live.events.length = 0
       live.mute = true
-      if (opened || retry) {
-        if (opened && live.spec.kind === 'acp' && !live.spec.sessionPerProcess && live.engineSession !== undefined
-          && !live.engine.hasRetainedMcp?.(live.sessionId, { cwd: live.cwd })) {
-          await live.engine.closeSession?.(live.engineSession).catch(() => {})
+      for (const waiter of live.waiters.splice(0)) waiter(live.closeFailure ?? { type: 'done', reason: 'stop' })
+      const engineSession = live.engineSession
+      live.engineSession = undefined
+      try {
+        if (engineSession !== undefined) {
+          await isolatedWorker.closeSession(engineSession).catch(() => {})
         }
-        await this.closeLive(live, { idle: true })
+      } finally {
+        isolatedWorker.forget(sessionId, { expectedSession: engineSession })
+        await isolatedWorker.close().catch(() => {})
+        this.sideRequests.delete(request)
+        request.done.resolve()
       }
     }
-    return await this.maintain(sessionId, signal, work, { retryCliFlags: retryCliFlags - 1 })
   }
 
   // Opens `live.engineSession` with the latest effective permissions and re-checks
@@ -2535,7 +2812,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     for (const request of requests) request.controller.abort(new LlmError('the local agents adapter is disposed', 'NO_ADAPTER'))
     await Promise.all([...new Set(requests.map(request => request.engine))].map(engine => engine.close?.().catch(() => {})))
     await Promise.all(requests.map(request => request.done.promise))
-    for (const live of Array.from(this.live.values())) await this.closeLive(live)
+    for (const live of Array.from(this.live.values())) await this.closeLive(live, { forceCloseMcp: true })
     for (const engine of Array.from(this.engines.values())) await engine.close?.().catch(() => {})
     this.engines.clear()
   }

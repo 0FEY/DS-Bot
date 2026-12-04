@@ -79,10 +79,13 @@ const crashAfterToolOnce = process.argv.find(arg => arg.startsWith('--crash-afte
 let promptCount = 0
 let busyLoads = process.argv.includes('--load-busy-always') ? Infinity : Number(process.argv.includes('--load-busy-once'))
 const keepLoadedMcp = process.argv.includes('--keep-loaded-mcp')
+const noSessionClose = process.argv.includes('--no-session-close')
+const failSessionClose = process.argv.includes('--fail-session-close')
+const delaySessionCloseMs = Number(process.argv.find(arg => arg.startsWith('--delay-session-close='))?.split('=')[1] ?? 0)
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
-  if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
+  if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params, pid: process.pid })}\n`)
 }
 let initCount = 0
 const authRequired = process.argv.includes('--auth-required')
@@ -94,6 +97,13 @@ const MODES = refuseModes ? [] : agyModes ? ['default', 'accept-edits', 'auto', 
 let refusedModes = 0
 const sessions = new Map()
 const loadedInProcess = new Set()
+const sessionCancelTimers = new WeakMap()
+const clearCancelTimers = (session) => {
+  const timers = session === undefined ? undefined : sessionCancelTimers.get(session)
+  if (timers === undefined) return
+  for (const timer of timers) clearTimeout(timer)
+  timers.clear()
+}
 let nextId = 0
 if (stateFile) {
   try {
@@ -529,7 +539,7 @@ process.stdin.on('data', (chunk) => {
           ...(mcpCapabilities === undefined ? {} : { mcpCapabilities }),
           loadSession: true,
           promptCapabilities: { image: !noImage, audio: false, embeddedContext: false },
-          sessionCapabilities: { close: {} },
+          sessionCapabilities: noSessionClose ? {} : { close: {} },
         }
         reply(id, { protocolVersion: 1, agentCapabilities, authMethods: [] })
         break
@@ -615,6 +625,8 @@ process.stdin.on('data', (chunk) => {
         // A warm load can keep the original MCP connection (including none) until the session is closed.
         const alreadyLoaded = loadedInProcess.has(params.sessionId)
         loadedInProcess.add(params.sessionId)
+        session.generation = (session.generation ?? 0) + 1
+        clearCancelTimers(session)
         if (server !== undefined && (!keepLoadedMcp || !alreadyLoaded)) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
@@ -718,7 +730,7 @@ process.stdin.on('data', (chunk) => {
         if (!['legacy-std', 'legacy-fast', 'fake-large', 'fake-small', 'fake-carbon', 'fake-gpt-medium'].includes(params.modelId)) fail(id, `unknown model ${params.modelId}`)
         else { sessions.get(params.sessionId).model = params.modelId; saveSaved(); reply(id, {}) }
         break
-      case 'session/prompt':
+      case 'session/prompt': {
         promptCount += 1
         record('session/prompt', { ...params, mode: sessions.get(params.sessionId)?.mode })
         if (crashSecondPromptOnce !== undefined && promptCount >= 2 && !existsSync(crashSecondPromptOnce)) {
@@ -726,34 +738,67 @@ process.stdin.on('data', (chunk) => {
           process.stderr.write('panic: stale warm connection\n')
           process.exit(1)
         }
+        const promptSession = sessions.get(params.sessionId)
+        if (promptSession !== undefined) {
+          promptSession.generation = (promptSession.generation ?? 0) + 1
+          clearCancelTimers(promptSession)
+        }
         if (lateCancelReply) {
-          const session = sessions.get(params.sessionId)
-          if (session?.pendingPrompt !== undefined) {
-            reply(session.pendingPrompt, { stopReason: 'cancelled' })
-            delete session.pendingPrompt
+          if (promptSession?.pendingPrompt !== undefined) {
+            reply(promptSession.pendingPrompt, { stopReason: 'cancelled' })
+            delete promptSession.pendingPrompt
           }
         }
-        void runPrompt(sessions.get(params.sessionId) ?? { id: params.sessionId }, params.prompt, id)
+        void runPrompt(promptSession ?? { id: params.sessionId }, params.prompt, id)
           .then(() => { if (exitAfterTurn) setTimeout(() => process.exit(0), 50) })
         break
-      case 'session/close':
+      }
+      case 'session/close': {
         record('session/close', params)
-        sessions.delete(params.sessionId)
-        loadedInProcess.delete(params.sessionId)
-        reply(id, {})
+        const finishClose = () => {
+          if (failSessionClose) {
+            fail(id, 'session/close failed')
+            return
+          }
+          const closing = sessions.get(params.sessionId)
+          clearCancelTimers(closing)
+          if (closing?.pendingPrompt !== undefined) {
+            reply(closing.pendingPrompt, { stopReason: 'cancelled' })
+            delete closing.pendingPrompt
+          }
+          sessions.delete(params.sessionId)
+          loadedInProcess.delete(params.sessionId)
+          reply(id, {})
+        }
+        if (delaySessionCloseMs > 0) setTimeout(finishClose, delaySessionCloseMs)
+        else finishClose()
         break
-      case 'session/cancel':
+      }
+      case 'session/cancel': {
         if (flipOnCancel) flipMode(params.sessionId)
         if (noCancelAck) break
-        setTimeout(() => {
+        const targetSession = sessions.get(params.sessionId)
+        const targetPendingPrompt = targetSession?.pendingPrompt
+        const targetGeneration = targetSession?.generation
+        if (targetSession !== undefined && targetPendingPrompt === undefined) break
+        const timer = setTimeout(() => {
+          sessionCancelTimers.get(targetSession)?.delete(timer)
+          if (targetSession !== undefined) {
+            if (sessions.get(params.sessionId) !== targetSession || !loadedInProcess.has(params.sessionId) || targetSession.generation !== targetGeneration) return
+          }
           update(params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cancelled' } })
-          const session = sessions.get(params.sessionId)
-          if (session?.pendingPrompt !== undefined) {
-            reply(session.pendingPrompt, { stopReason: 'cancelled' })
-            delete session.pendingPrompt
+          if (targetSession !== undefined && targetPendingPrompt !== undefined && targetSession.pendingPrompt === targetPendingPrompt) {
+            reply(targetPendingPrompt, { stopReason: 'cancelled' })
+            delete targetSession.pendingPrompt
           }
         }, 30)
+        if (targetSession !== undefined) {
+          let timers = sessionCancelTimers.get(targetSession)
+          if (timers === undefined) sessionCancelTimers.set(targetSession, timers = new Set())
+          timers.add(timer)
+        }
         break
+      }
       default:
         if (id !== undefined) fail(id, `method not found: ${method}`)
     }
