@@ -1792,7 +1792,10 @@ export function install(rt) {
         })
       }
       if (admitted?.admitted === true) {
-        if (admitted.durable === true
+        const durableStillValid = admitted.durable === true
+          && (admitted.userMessage === true
+            || (admitted.sessionId !== undefined && rt.isSupersededPart?.(admitted.sessionId) !== true))
+        if (durableStillValid
           || (admitted.sessionId !== undefined && await rt.confirmSessionFlushed?.(admitted.sessionId, priorRequestId) === true)) {
           await persistInboundSeen()
         }

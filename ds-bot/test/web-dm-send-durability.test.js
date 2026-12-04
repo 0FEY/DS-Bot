@@ -1565,3 +1565,78 @@ test('Issue #3078: same-host retry with same requestId never acks ok:true from a
   const retryOk = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
   assert.deepEqual(retryOk.body, { ok: true, value: true })
 })
+
+test('Issue #3078: same-host retry fails closed when part switch commits during the await gap after cached inbox-only lookup', async (t) => {
+  // Reproduces Codex R2 P1: findAdmittedForSend() reads an active inbox-only durable
+  // proof ({ durable: true, userMessage: false }), then a real part switch commits
+  // with failed forward() BEFORE confirmSendDurable() runs. confirmSendDurable() must
+  // re-check supersession on inbox-only durability flags instead of short-circuiting.
+  const host = await createRealDshWebHost(t)
+  const state1 = await host.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const oldSid = chief.sessionId
+  const reqId = `await-gap-retire-${randomUUID()}`
+  const body = `AWAIT-GAP-RETIRE-${randomUUID()}`
+
+  const { agent: oldAgent } = await host.root.sessionController.resolveAgent(oldSid)
+  oldAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  assert.equal(await host.rt.confirmSessionFlushed(oldSid, reqId), true)
+
+  const origResolveAgent = host.rt.resolveAgent
+  const origFindAdmitted = host.rt.findAdmittedForSend
+  let forwardFailed = false
+  let switchedDuringAwait = false
+  host.rt.resolveAgent = async (sid, ...rest) => {
+    if (sid !== oldSid && host.rt.pastOwners.has(oldSid)) {
+      forwardFailed = true
+      throw new Error('simulated forward failure during await gap')
+    }
+    return origResolveAgent.call(host.rt, sid, ...rest)
+  }
+  host.rt.findAdmittedForSend = async (args) => {
+    // Cache lookup runs while oldSid is still active and returns durable: true (inbox-only).
+    const res = await origFindAdmitted(args)
+    if (!switchedDuringAwait && args?.requestId === reqId) {
+      switchedDuringAwait = true
+      assert.equal(res.admitted, true)
+      assert.equal(res.durable, true, 'fixture check: lookup must observe active inbox-only durable:true before switch')
+      assert.equal(res.userMessage, false, 'fixture check: inbox-only proof must carry userMessage:false')
+      try {
+        await host.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+      } catch {}
+    }
+    return res
+  }
+
+  let retryFail
+  try {
+    retryFail = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
+  } finally {
+    host.rt.findAdmittedForSend = origFindAdmitted
+    host.rt.resolveAgent = origResolveAgent
+  }
+
+  assert.equal(switchedDuringAwait, true)
+  assert.equal(forwardFailed, true)
+  assert.equal(host.rt.pastOwners.has(oldSid), true)
+  assert.equal(retryFail.status, 200)
+  assert.equal(retryFail.body.ok, false, 'HTTP retry must fail closed when part switch retired oldSid across the await gap')
+  assert.equal(retryFail.body.error.code, 'bot/unavailable')
+  assert.equal(retryFail.body.error.details.requestId, reqId)
+
+  const stateAfter = await host.postBot('state', {})
+  const replacementSid = stateAfter.body.value.bots.find(b => b.id === chief.id)?.sessionId
+  assert.ok(replacementSid && replacementSid !== oldSid)
+  const { agent: newAgent } = await host.root.sessionController.resolveAgent(replacementSid)
+  newAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  assert.equal(await host.rt.confirmSessionFlushed(replacementSid, reqId), true)
+  const retryOk = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
+  assert.deepEqual(retryOk.body, { ok: true, value: true })
+})

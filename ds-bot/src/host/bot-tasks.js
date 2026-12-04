@@ -395,6 +395,7 @@ export function install(rt) {
         admitted: true,
         sessionId: sid,
         durable,
+        userMessage: hit.userMessage === true,
       }
     }
     if (ownerKey !== undefined) {
@@ -510,7 +511,7 @@ export function install(rt) {
           const userMessage = cachedEntry.userMessage === true
           const durable = durableOnColdPart(sid, userMessage)
           noteAdmittedRpc(sid, requestId, { durable, userMessage })
-          return { admitted: true, sessionId: sid, durable }
+          return { admitted: true, sessionId: sid, durable, userMessage }
         }
         continue
       }
@@ -535,7 +536,7 @@ export function install(rt) {
         const userMessage = classified.userMessages.has(requestId)
         const durable = isPersisted && durableOnColdPart(sid, userMessage)
         noteAdmittedRpc(sid, requestId, { durable, userMessage })
-        return { admitted: true, sessionId: sid, durable }
+        return { admitted: true, sessionId: sid, durable, userMessage }
       }
       if (!isPersisted || read.status === 'not_found') {
         const attachedAgent = agents?.get?.(sid)
@@ -1039,6 +1040,7 @@ export function install(rt) {
     shouldSpawnPeerTask: () => false,
     shouldMoveForeground: () => false,
     isLocalCliSession,
+    isSupersededPart,
     isAdmittedOn,
     findAdmittedForSend,
     isAdmittedForSend,
