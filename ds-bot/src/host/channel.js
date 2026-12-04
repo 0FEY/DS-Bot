@@ -2148,6 +2148,8 @@ export function install(rt) {
     return candidates
   }
 
+  const activeHandoffWaiters = new Set()
+
   function waitForHandoffSettlement(deliveredSid, requestId, ref, isInFlight, timeoutMs = 5000) {
     return new Promise((resolve) => {
       let settled = false
@@ -2157,6 +2159,7 @@ export function install(rt) {
       const finish = () => {
         if (settled) return
         settled = true
+        activeHandoffWaiters.delete(finish)
         clearTimeout(timer)
         clearInterval(interval)
         offEvent?.()
@@ -2178,10 +2181,13 @@ export function install(rt) {
           if (ev?.type === 'user/message' || ev?.type === 'agent/inbox/spliced' || ev?.type === 'turn/end') check()
         })
       }
+      activeHandoffWaiters.add(finish)
       interval = setInterval(check, 25)
       interval.unref?.()
+      // Keep the bounded timeout timer ref'd while waiting for an active handoff so
+      // in-process callers (and Node 22's test runner) do not exit the event loop early;
+      // dispose clears every waiter immediately so host shutdown never hangs.
       timer = setTimeout(finish, timeoutMs)
-      timer.unref?.()
       check()
     })
   }
@@ -2826,6 +2832,7 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
+      for (const finish of [...activeHandoffWaiters]) finish()
       staged.clear()
       stagedFiles.clear()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])

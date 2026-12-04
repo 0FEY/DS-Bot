@@ -960,14 +960,15 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
 
     try {
       await forwardFlushHit.promise
-      // Give `observeSession` (which switched to live!) and `tryConfirmReplacements` time
-      // to process the unflushed live events. `channel.js` MUST NOT return HTTP 200 yet!
-      await delay(120)
-      assert.equal(sendSettled, false, 'Web DM send must NOT ack HTTP 200 while replacement flush is still pending')
-      assert.ok(
-        observedEvidenceMeta.some(m => m.status === 'ok' && m.persisted === false && m.source === 'live'),
-        `expected readSessionEvidence to observe live-switched source, got ${JSON.stringify(observedEvidenceMeta)}`,
+      // Wait for `observeSession` (which switched to live!) and `tryConfirmReplacements` to
+      // process the unflushed live events. `channel.js` MUST NOT return HTTP 200 yet!
+      await settle(
+        () => observedEvidenceMeta.some(m => m.status === 'ok' && m.persisted === false && m.source === 'live'),
+        5000,
+        () => `expected readSessionEvidence to observe live-switched source, got ${JSON.stringify(observedEvidenceMeta)}`,
       )
+      await delay(50)
+      assert.equal(sendSettled, false, 'Web DM send must NOT ack HTTP 200 while replacement flush is still pending')
 
       releaseFlush.resolve()
       const res = await sendPromise
