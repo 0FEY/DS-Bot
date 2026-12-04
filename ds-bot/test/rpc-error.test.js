@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { call } from '../src/client/api.js'
-import { DELIVERY_PHASE, classifyRpcFailure, deliveryPhaseOf, isTransportFailure } from '../src/client/rpc-error.js'
+import { DELIVERY_PHASE, classifyRpcFailure, deliveryPhaseOf, isAbortError, isTransportFailure } from '../src/client/rpc-error.js'
 import {
+  beginFailedSendRetry,
   clearFailedSends,
+  createSendRequestId,
+  endFailedSendRetry,
+  finishInFlightSend,
   heldFailedUrls,
   inFlightUrls,
+  isFailedSendRetrying,
+  isSendConfirmed,
   pendingFailedByChat,
   reconcileFailedSends,
   subscribeFailedSends,
   trackFailedUrls,
+  trackInFlightSend,
   trackInFlightUrls,
 } from '../src/client/team-core/drafts.js'
 
@@ -68,8 +75,29 @@ test('call() classifies offline fetch throw as NETWORK transport failure with no
   })
 })
 
-test('call() classifies HTTP 502/503/504 as transport delivered-unknown and HTTP 400 as non-transport not-delivered', async () => {
-  for (const status of [502, 503, 504]) {
+test('call() keeps delivered-unknown when browser goes offline after fetch() starts', async () => {
+  const nav = { onLine: true }
+  await withGlobals({
+    navigator: nav,
+    fetch: async () => {
+      nav.onLine = false
+      throw new TypeError('Failed to fetch')
+    },
+  }, async () => {
+    await assert.rejects(
+      () => call('send', { sessionId: 'bot-1', text: 'hello' }),
+      (error) => {
+        assert.equal(error.code, 'NETWORK')
+        assert.equal(error.transport, true)
+        assert.equal(error.phase, DELIVERY_PHASE.DELIVERED_UNKNOWN)
+        return true
+      },
+    )
+  })
+})
+
+test('call() classifies HTTP 500/502/503/504 as transport delivered-unknown and HTTP 400 as non-transport not-delivered', async () => {
+  for (const status of [500, 502, 503, 504]) {
     await withGlobals({
       fetch: async () => ({ ok: false, status }),
     }, async () => {
@@ -80,6 +108,7 @@ test('call() classifies HTTP 502/503/504 as transport delivered-unknown and HTTP
           assert.equal(error.status, status)
           assert.equal(error.transport, true)
           assert.equal(error.phase, DELIVERY_PHASE.DELIVERED_UNKNOWN)
+          assert.equal(isTransportFailure(error), true)
           return true
         },
       )
@@ -100,7 +129,7 @@ test('call() classifies HTTP 502/503/504 as transport delivered-unknown and HTTP
   })
 })
 
-test('call() catches broken response.json() after HTTP 200 as transport delivered-unknown', async () => {
+test('call() classifies broken response.json() and incomplete HTTP 200 envelopes as transport delivered-unknown', async () => {
   await withGlobals({
     fetch: async () => ({
       ok: true,
@@ -119,6 +148,26 @@ test('call() catches broken response.json() after HTTP 200 as transport delivere
       },
     )
   })
+
+  for (const incomplete of [{}, [], null, { ok: false }, { ok: false, error: {} }, { value: true }]) {
+    await withGlobals({
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => incomplete,
+      }),
+    }, async () => {
+      await assert.rejects(
+        () => call('send', { sessionId: 'bot-1', text: 'hello' }),
+        (error) => {
+          assert.equal(error.code, 'NETWORK')
+          assert.equal(error.transport, true)
+          assert.equal(error.phase, DELIVERY_PHASE.DELIVERED_UNKNOWN)
+          return true
+        },
+      )
+    })
+  }
 })
 
 test('call() preserves AbortError and classifies structured host errors by phase', async () => {
@@ -127,6 +176,23 @@ test('call() preserves AbortError and classifies structured host errors by phase
     fetch: async () => { throw abortError },
   }, async () => {
     await assert.rejects(() => call('send', {}), err => err === abortError)
+  })
+  await withGlobals({
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => { throw abortError },
+    }),
+  }, async () => {
+    await assert.rejects(() => call('send', {}), err => err === abortError)
+  })
+  assert.equal(isAbortError(abortError), true)
+  assert.equal(isTransportFailure(abortError), false)
+  assert.deepEqual(classifyRpcFailure(abortError), {
+    code: null,
+    transport: false,
+    phase: DELIVERY_PHASE.NOT_DELIVERED,
+    aborted: true,
   })
 
   await withGlobals({
@@ -140,6 +206,20 @@ test('call() preserves AbortError and classifies structured host errors by phase
       assert.equal(error.phase, DELIVERY_PHASE.DELIVERED_UNKNOWN)
       assert.equal(isTransportFailure(error), false)
       assert.equal(error.details?.requestId, 'r1')
+      return true
+    })
+  })
+
+  await withGlobals({
+    fetch: async () => ({
+      ok: true,
+      json: async () => ({ ok: false, error: { code: 'bot/internal', message: 'Unexpected host failure' } }),
+    }),
+  }, async () => {
+    await assert.rejects(() => call('send', {}), (error) => {
+      assert.equal(error.code, 'bot/internal')
+      assert.equal(error.phase, DELIVERY_PHASE.DELIVERED_UNKNOWN)
+      assert.equal(deliveryPhaseOf(error), DELIVERY_PHASE.DELIVERED_UNKNOWN)
       return true
     })
   })
@@ -174,7 +254,13 @@ test('call() preserves AbortError and classifies structured host errors by phase
   })
 })
 
-test('reconcileFailedSends clears only matching delivered-unknown entries and protects in-flight URLs', () => {
+test('createSendRequestId returns a UUID v4 compatible with host COMPOSER_REQUEST_ID', () => {
+  const id = createSendRequestId()
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+  assert.notEqual(createSendRequestId(), id)
+})
+
+test('reconcileFailedSends matches strictly by requestId, never lets identical message B or timeless queue rows clear A, and protects in-flight URLs', () => {
   clearFailedSends()
   const revoked = []
   const origUrl = globalThis.URL
@@ -182,42 +268,118 @@ test('reconcileFailedSends clears only matching delivered-unknown entries and pr
   const notified = []
   const off = subscribeFailedSends(key => notified.push(key))
   try {
-    const unknownItem = { isImage: true, previewUrl: 'blob:unknown-img' }
-    const notDeliveredItem = { isImage: false, previewUrl: 'blob:not-delivered' }
-    const inFlightItem = { isImage: true, previewUrl: 'blob:retrying-img' }
+    const unknownItem = { isImage: true, name: 'a.png', mediaType: 'image/png', size: 120, previewUrl: 'blob:unknown-img' }
+    const notDeliveredItem = { isImage: false, name: 'doc.txt', mediaType: 'text/plain', size: 40, previewUrl: 'blob:not-delivered' }
+    const inFlightItem = { isImage: true, name: 'retry.png', mediaType: 'image/png', size: 99, previewUrl: 'blob:retrying-img' }
     trackFailedUrls([unknownItem, notDeliveredItem, inFlightItem], true)
     trackInFlightUrls([inFlightItem], true)
 
     pendingFailedByChat.set('bot-1', [
-      { id: 'f1', text: 'hello', items: [unknownItem], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
-      { id: 'f2', text: 'hello', items: [notDeliveredItem], phase: DELIVERY_PHASE.NOT_DELIVERED, time: 10_000 },
-      { id: 'f3', text: 'retrying', items: [inFlightItem], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+      { id: 'f1', requestId: 'req-a', text: 'hello', items: [unknownItem], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+      { id: 'f2', requestId: 'req-b', text: 'hello', items: [notDeliveredItem], phase: DELIVERY_PHASE.NOT_DELIVERED, time: 10_000 },
+      { id: 'f3', requestId: 'req-c', text: 'retrying', items: [inFlightItem], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
     ])
 
-    // Older message before send timestamp must not clear the entry.
-    assert.equal(reconcileFailedSends('bot-1', [{ text: 'hello', images: 1, fileCount: 0, time: 5_000 }], false), false)
+    // Timeless Queue Dock row without requestId must never clear failed entry A.
+    assert.equal(reconcileFailedSends('bot-1', [{ text: 'hello', images: 1, fileCount: 0, fromQueue: true }], false), false)
     assert.equal(pendingFailedByChat.get('bot-1').length, 3)
 
-    // Matching confirmed message clears f1 (delivered-unknown) and revokes its URL,
-    // while leaving f2 (not-delivered) untouched.
-    assert.equal(reconcileFailedSends('bot-1', [{ text: 'hello', images: 1, fileCount: 0, time: 10_500 }], false), true)
+    // Identical text + same attachment count with a DIFFERENT requestId (independent send B) must never clear A.
+    assert.equal(reconcileFailedSends('bot-1', [{
+      requestId: 'req-other',
+      text: 'hello',
+      images: 1,
+      fileCount: 0,
+      imageList: [{ name: 'a.png', mediaType: 'image/png', bytes: 120 }],
+      time: 10_500,
+    }], false), false)
+    assert.equal(pendingFailedByChat.get('bot-1').length, 3)
+
+    // Exact requestId match clears f1 (delivered-unknown) and revokes its URL, leaving f2 (not-delivered) untouched.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-a', text: 'hello', images: 1, fileCount: 0, time: 10_600 }], false), true)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2', 'f3'])
     assert.deepEqual(revoked, ['blob:unknown-img'])
     assert.equal(heldFailedUrls.has('blob:unknown-img'), false)
     assert.deepEqual(notified, ['bot-1'])
 
-    // Matching f3 while its URL is in-flight clears f3 from FailedSendBar without revoking the live in-flight URL.
-    assert.equal(reconcileFailedSends('bot-1', [{ text: 'retrying', images: 1, fileCount: 0, time: 11_000 }], false), true)
+    // Exact requestId match from a Queue Dock row (even without timestamp) clears f3 without revoking its live in-flight URL.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, fromQueue: true }], false), true)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2'])
     assert.deepEqual(revoked, ['blob:unknown-img'])
     assert.equal(inFlightUrls.has('blob:retrying-img'), true)
 
-    // Trying to reconcile f2 (not-delivered) does not clear it.
-    assert.equal(reconcileFailedSends('bot-1', [{ text: 'hello', images: 0, fileCount: 1, time: 12_000 }], false), false)
+    // Matching requestId of a `not-delivered` entry does not clear it.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-b', text: 'hello', images: 0, fileCount: 1, time: 12_000 }], false), false)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2'])
   } finally {
     off()
     clearFailedSends()
     globalThis.URL = origUrl
+  }
+})
+
+test('reconcileFailedSends legacy fallback without requestId distinguishes attachment identity and independent sibling sends', () => {
+  clearFailedSends()
+  try {
+    const imgA = { isImage: true, name: 'alpha.png', mediaType: 'image/png', size: 100 }
+    pendingFailedByChat.set('bot-legacy', [
+      { id: 'f-text', requestId: 'req-1', text: 'ping', items: [], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+      { id: 'f-att', requestId: 'req-2', text: '', items: [imgA], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+    ])
+
+    // Independent identical text send B succeeds -> its legacy (no-rpcId) echo must NOT clear failed entry A.
+    trackInFlightSend('bot-legacy', { requestId: 'req-b', text: 'ping', items: [], time: 10_200 })
+    assert.deepEqual(finishInFlightSend('bot-legacy', 'req-b', { succeeded: true }), { confirmed: false })
+    assert.equal(reconcileFailedSends('bot-legacy', [{ text: 'ping', images: 0, fileCount: 0, time: 10_300 }], false), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text', 'f-att'])
+
+    // Attachment-only receipt missing concrete attachment metadata (count-only) must NOT clear f-att.
+    assert.equal(reconcileFailedSends('bot-legacy', [{ text: '', images: 1, fileCount: 0, time: 10_400 }], false), false)
+    // Attachment-only receipt with same count but DIFFERENT file name must NOT clear f-att.
+    assert.equal(reconcileFailedSends('bot-legacy', [{
+      text: '',
+      images: 1,
+      fileCount: 0,
+      imageList: [{ name: 'beta.png', mediaType: 'image/png', bytes: 100 }],
+      time: 10_500,
+    }], false), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text', 'f-att'])
+
+    // Concrete attachment identity match clears f-att.
+    assert.equal(reconcileFailedSends('bot-legacy', [{
+      text: '',
+      images: 1,
+      fileCount: 0,
+      imageList: [{ name: 'alpha.png', mediaType: 'image/png', bytes: 100 }],
+      time: 10_600,
+    }], false), true)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text'])
+  } finally {
+    clearFailedSends()
+  }
+})
+
+test('in-flight confirmation and shared retry lock coordinate across SSE-first arrivals and chat switches', () => {
+  clearFailedSends()
+  try {
+    trackInFlightSend('bot-1', { requestId: 'req-early', text: 'fast sse', items: [], time: 20_000 })
+    assert.equal(isSendConfirmed('bot-1', 'req-early'), false)
+
+    // SSE event arrives before the unary RPC settles.
+    reconcileFailedSends('bot-1', [{ requestId: 'req-early', text: 'fast sse', images: 0, fileCount: 0, time: 20_010 }], false)
+    assert.equal(isSendConfirmed('bot-1', 'req-early'), true)
+    assert.deepEqual(finishInFlightSend('bot-1', 'req-early', { succeeded: false }), { confirmed: true })
+
+    // Shared retry lock blocks concurrent retries by entry id or requestId until explicitly ended.
+    const entry = { id: 'fail-1', requestId: 'req-retry' }
+    assert.equal(beginFailedSendRetry('bot-1', entry), true)
+    assert.equal(isFailedSendRetrying(entry), true)
+    assert.equal(beginFailedSendRetry('bot-1', entry), false)
+    assert.equal(beginFailedSendRetry('bot-1', { id: 'fail-other', requestId: 'req-retry' }), false)
+    endFailedSendRetry('bot-1', entry)
+    assert.equal(isFailedSendRetrying(entry), false)
+    assert.equal(beginFailedSendRetry('bot-1', entry), true)
+  } finally {
+    clearFailedSends()
   }
 })

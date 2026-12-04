@@ -11,7 +11,34 @@ import { DELIVERY_PHASE } from '../rpc-error.js'
 export const pendingFailedByChat = new Map()
 export const heldFailedUrls = new Set()
 export const inFlightUrls = new Set()
+export const retryingFailedIds = new Set()
+const retryingRequestIds = new Set()
+const inFlightSendsByChat = new Map()
+const pendingEchoByChat = new Map()
+const confirmedSendsByChat = new Map()
+const rpcIdObservedChats = new Set()
 const failedSendListeners = new Set()
+const MAX_CONFIRMED_PER_CHAT = 256
+const MAX_PENDING_ECHO_PER_CHAT = 32
+
+export function createSendRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID()
+  const hex = (len) => {
+    let out = ''
+    for (let i = 0; i < len; i += 1) out += Math.floor(Math.random() * 16).toString(16)
+    return out
+  }
+  const variant = ['8', '9', 'a', 'b'][Math.floor(Math.random() * 4)]
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${variant}${hex(3)}-${hex(12)}`
+}
+
+function nonEmptyId(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : ''
+}
+
+function extractItemRequestId(item) {
+  return nonEmptyId(item?.requestId ?? item?.rpcId ?? item?.source?.rpcId)
+}
 
 export function subscribeFailedSends(listener) {
   if (typeof listener !== 'function') return () => {}
@@ -23,6 +50,110 @@ export function notifyFailedSends(chatKey = null) {
   for (const listener of Array.from(failedSendListeners)) {
     try { listener(chatKey) } catch { /* listener failure */ }
   }
+}
+
+export function isFailedSendRetrying(entryOrId) {
+  if (typeof entryOrId === 'string') return retryingFailedIds.has(entryOrId)
+  if (!entryOrId || typeof entryOrId !== 'object') return false
+  if (entryOrId.id && retryingFailedIds.has(entryOrId.id)) return true
+  const reqId = nonEmptyId(entryOrId.requestId)
+  return reqId !== '' && retryingRequestIds.has(reqId)
+}
+
+export function beginFailedSendRetry(chatKey, entry) {
+  if (!entry?.id || isFailedSendRetrying(entry)) return false
+  retryingFailedIds.add(entry.id)
+  const reqId = nonEmptyId(entry.requestId)
+  if (reqId !== '') retryingRequestIds.add(reqId)
+  notifyFailedSends(chatKey ?? null)
+  return true
+}
+
+export function endFailedSendRetry(chatKey, entry) {
+  if (!entry?.id) return
+  let changed = retryingFailedIds.delete(entry.id)
+  const reqId = nonEmptyId(entry.requestId)
+  if (reqId !== '' && retryingRequestIds.delete(reqId)) changed = true
+  if (changed) notifyFailedSends(chatKey ?? null)
+}
+
+export function recordConfirmedSend(chatKey, requestId) {
+  const reqId = nonEmptyId(requestId)
+  if (!chatKey || reqId === '') return
+  let confirmed = confirmedSendsByChat.get(chatKey)
+  if (!confirmed) {
+    confirmed = new Set()
+    confirmedSendsByChat.set(chatKey, confirmed)
+  }
+  if (confirmed.has(reqId)) confirmed.delete(reqId)
+  confirmed.add(reqId)
+  while (confirmed.size > MAX_CONFIRMED_PER_CHAT) {
+    const oldest = confirmed.values().next().value
+    if (oldest === undefined) break
+    confirmed.delete(oldest)
+  }
+  const active = inFlightSendsByChat.get(chatKey)?.get(reqId)
+  if (active) active.confirmed = true
+  const echoes = pendingEchoByChat.get(chatKey)
+  if (Array.isArray(echoes) && echoes.length > 0) {
+    const kept = echoes.filter(rec => rec.requestId !== reqId)
+    if (kept.length > 0) pendingEchoByChat.set(chatKey, kept)
+    else pendingEchoByChat.delete(chatKey)
+  }
+}
+
+export function isSendConfirmed(chatKey, requestId) {
+  const reqId = nonEmptyId(requestId)
+  if (!chatKey || reqId === '') return false
+  if (confirmedSendsByChat.get(chatKey)?.has(reqId)) return true
+  return inFlightSendsByChat.get(chatKey)?.get(reqId)?.confirmed === true
+}
+
+export function trackInFlightSend(chatKey, { requestId, text = '', items = [], time = Date.now(), failedEntryId = null } = {}) {
+  const reqId = nonEmptyId(requestId)
+  if (!chatKey || reqId === '') return
+  let map = inFlightSendsByChat.get(chatKey)
+  if (!map) {
+    map = new Map()
+    inFlightSendsByChat.set(chatKey, map)
+  }
+  map.set(reqId, {
+    requestId: reqId,
+    text: typeof text === 'string' ? text : '',
+    items: Array.isArray(items) ? items : [],
+    time: Number.isFinite(time) ? time : Date.now(),
+    failedEntryId: failedEntryId ?? null,
+    confirmed: isSendConfirmed(chatKey, reqId),
+  })
+}
+
+export function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRequestId = null } = {}) {
+  const reqId = nonEmptyId(requestId)
+  const altId = nonEmptyId(confirmedRequestId)
+  if (!chatKey || reqId === '') return { confirmed: false }
+  const map = inFlightSendsByChat.get(chatKey)
+  const record = map?.get(reqId)
+  if (map) {
+    map.delete(reqId)
+    if (map.size === 0) inFlightSendsByChat.delete(chatKey)
+  }
+  const confirmed = Boolean(
+    record?.confirmed === true
+    || isSendConfirmed(chatKey, reqId)
+    || (altId !== '' && isSendConfirmed(chatKey, altId)),
+  )
+  if (succeeded && !confirmed && record) {
+    const echoes = pendingEchoByChat.get(chatKey) ?? []
+    echoes.push({
+      requestId: record.requestId,
+      text: record.text,
+      items: record.items,
+      time: record.time,
+    })
+    if (echoes.length > MAX_PENDING_ECHO_PER_CHAT) echoes.splice(0, echoes.length - MAX_PENDING_ECHO_PER_CHAT)
+    pendingEchoByChat.set(chatKey, echoes)
+  }
+  return { confirmed }
 }
 
 /**
@@ -63,28 +194,140 @@ export function trackInFlightUrls(items, hold) {
   }
 }
 
-export function reconcileFailedSends(chatKey, freshUsers, initial = false) {
+function normalizeEntryAttachment(att) {
+  const name = typeof att?.name === 'string' && att.name.trim() !== ''
+    ? att.name.trim()
+    : (typeof att?.file?.name === 'string' ? att.file.name.trim() : '')
+  const rawMime = att?.mediaType ?? att?.mime ?? att?.mimeType ?? att?.file?.type ?? ''
+  const mediaType = typeof rawMime === 'string' ? rawMime.trim().toLowerCase() : ''
+  const bytes = Number.isFinite(att?.size)
+    ? att.size
+    : (Number.isFinite(att?.bytes)
+      ? att.bytes
+      : (Number.isFinite(att?.file?.size) ? att.file.size : null))
+  return { name, mediaType, bytes }
+}
+
+function normalizeReceiptAttachment(att) {
+  const name = typeof att?.name === 'string' ? att.name.trim() : ''
+  const rawMime = att?.mediaType ?? att?.mime ?? att?.mimeType ?? ''
+  const mediaType = typeof rawMime === 'string' ? rawMime.trim().toLowerCase() : ''
+  const bytes = Number.isFinite(att?.bytes)
+    ? att.bytes
+    : (Number.isFinite(att?.size) ? att.size : null)
+  return { name, mediaType, bytes }
+}
+
+function attachmentListsMatch(entryList, receiptList) {
+  if (entryList.length !== receiptList.length) return false
+  if (entryList.length === 0) return true
+  const remaining = receiptList.map(normalizeReceiptAttachment)
+  for (const rawEntry of entryList) {
+    const expected = normalizeEntryAttachment(rawEntry)
+    if (expected.name === '') return false
+    const idx = remaining.findIndex((actual) => {
+      if (actual.name === '' || actual.name !== expected.name) return false
+      if (expected.bytes !== null && actual.bytes !== null && expected.bytes !== actual.bytes) return false
+      if (expected.mediaType !== '' && actual.mediaType !== '' && expected.mediaType !== actual.mediaType) return false
+      return true
+    })
+    if (idx < 0) return false
+    remaining.splice(idx, 1)
+  }
+  return true
+}
+
+function matchesWeakSendSignature(entry, item) {
+  if (!entry || typeof entry.text !== 'string' || typeof item?.text !== 'string') return false
+  if (entry.text !== item.text) return false
+  if (!Number.isFinite(item.time) || !Number.isFinite(entry.time)) return false
+  if (item.time < entry.time - 2000) return false
+  const entryItems = Array.isArray(entry.items) ? entry.items : []
+  const entryImages = entryItems.filter(att => att?.isImage)
+  const entryFiles = entryItems.filter(att => !att?.isImage)
+  const itemImageMeta = Array.isArray(item.imageList)
+    ? item.imageList
+    : (Array.isArray(item.imageRefs) ? item.imageRefs : null)
+  const itemFileMeta = Array.isArray(item.fileList)
+    ? item.fileList
+    : (Array.isArray(item.fileRefs) ? item.fileRefs : null)
+  const itemImages = item.images ?? itemImageMeta?.length ?? 0
+  const itemFiles = item.fileCount ?? itemFileMeta?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
+  if (entryImages.length !== itemImages || entryFiles.length !== itemFiles) return false
+  if (entryImages.length > 0 && (!itemImageMeta || !attachmentListsMatch(entryImages, itemImageMeta))) return false
+  if (entryFiles.length > 0 && (!itemFileMeta || !attachmentListsMatch(entryFiles, itemFileMeta))) return false
+  return true
+}
+
+export function reconcileFailedSends(chatKey, freshUsers) {
   if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false
   const list = pendingFailedByChat.get(chatKey)
-  if (!Array.isArray(list) || list.length === 0) return false
-  const next = list.slice()
+  const next = Array.isArray(list) ? list.slice() : []
   const removed = []
+
   for (const item of freshUsers) {
-    if (!item || typeof item.text !== 'string') continue
-    const itemImages = item.images ?? item.imageRefs?.length ?? 0
-    const itemFiles = item.fileCount ?? item.fileRefs?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
-    const at = next.findIndex((entry) => {
-      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) return false
-      if (entry.text !== item.text) return false
-      const entryItems = Array.isArray(entry.items) ? entry.items : []
-      const entryImages = entryItems.filter(att => att?.isImage).length
-      const entryFiles = entryItems.length - entryImages
-      if (entryImages !== itemImages || entryFiles !== itemFiles) return false
-      if (Number.isFinite(item.time) && Number.isFinite(entry.time)) return item.time >= entry.time - 2000
-      return !initial
-    })
-    if (at >= 0) removed.push(...next.splice(at, 1))
+    if (!item || typeof item !== 'object') continue
+    const itemRequestId = extractItemRequestId(item)
+    if (itemRequestId !== '') {
+      rpcIdObservedChats.add(chatKey)
+      recordConfirmedSend(chatKey, itemRequestId)
+      const at = next.findIndex(entry => (
+        entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
+        && nonEmptyId(entry.requestId) === itemRequestId
+      ))
+      if (at >= 0) removed.push(...next.splice(at, 1))
+      // Never fall back to fuzzy text matching when the host event carries a distinct requestId.
+      continue
+    }
+
+    // Without a requestId, queue rows lack timestamps and cannot safely prove delivery.
+    if (item.fromQueue === true || !Number.isFinite(item.time) || typeof item.text !== 'string') continue
+
+    // Consume any matching independent succeeded send first so a newer identical message B
+    // never clears an earlier unconfirmed failed entry A.
+    const echoes = pendingEchoByChat.get(chatKey)
+    if (Array.isArray(echoes) && echoes.length > 0) {
+      const echoIdx = echoes.findIndex(rec => matchesWeakSendSignature(rec, item))
+      if (echoIdx >= 0) {
+        echoes.splice(echoIdx, 1)
+        if (echoes.length === 0) pendingEchoByChat.delete(chatKey)
+        continue
+      }
+    }
+
+    // Match an active non-retry in-flight send (handles legacy hosts where SSE arrives
+    // before the RPC disconnects, while preventing B from clearing failed entry A).
+    const activeMap = inFlightSendsByChat.get(chatKey)
+    if (activeMap && activeMap.size > 0) {
+      const activeMatches = []
+      for (const rec of activeMap.values()) {
+        if (rec.confirmed || rec.failedEntryId) continue
+        if (rpcIdObservedChats.has(chatKey) && rec.requestId) continue
+        if (matchesWeakSendSignature(rec, item)) activeMatches.push(rec)
+      }
+      if (activeMatches.length === 1) {
+        activeMatches[0].confirmed = true
+        recordConfirmedSend(chatKey, activeMatches[0].requestId)
+        continue
+      }
+      if (activeMatches.length > 1) continue
+    }
+
+    if (next.length === 0) continue
+    const matchedIndices = []
+    for (let i = 0; i < next.length; i += 1) {
+      const entry = next[i]
+      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) continue
+      if (rpcIdObservedChats.has(chatKey) && nonEmptyId(entry.requestId) !== '') continue
+      if (matchesWeakSendSignature(entry, item)) matchedIndices.push(i)
+    }
+    if (matchedIndices.length === 1) {
+      const [cleared] = next.splice(matchedIndices[0], 1)
+      if (cleared?.requestId) recordConfirmedSend(chatKey, cleared.requestId)
+      removed.push(cleared)
+    }
   }
+
   if (removed.length === 0) return false
   if (next.length > 0) pendingFailedByChat.set(chatKey, next)
   else pendingFailedByChat.delete(chatKey)
@@ -101,10 +344,17 @@ export function reconcileFailedSends(chatKey, freshUsers, initial = false) {
 
 export function pruneFailedSends(chatIds) {
   for (const chatId of chatIds ?? []) {
+    inFlightSendsByChat.delete(chatId)
+    pendingEchoByChat.delete(chatId)
+    confirmedSendsByChat.delete(chatId)
+    rpcIdObservedChats.delete(chatId)
     const list = pendingFailedByChat.get(chatId)
     if (!list) continue
     pendingFailedByChat.delete(chatId)
     for (const entry of list) {
+      retryingFailedIds.delete(entry.id)
+      const reqId = nonEmptyId(entry.requestId)
+      if (reqId !== '') retryingRequestIds.delete(reqId)
       for (const item of entry.items ?? []) {
         if (!item?.previewUrl) continue
         heldFailedUrls.delete(item.previewUrl)
@@ -129,6 +379,12 @@ export function clearFailedSends() {
   pendingFailedByChat.clear()
   heldFailedUrls.clear()
   inFlightUrls.clear()
+  retryingFailedIds.clear()
+  retryingRequestIds.clear()
+  inFlightSendsByChat.clear()
+  pendingEchoByChat.clear()
+  confirmedSendsByChat.clear()
+  rpcIdObservedChats.clear()
   notifyFailedSends(null)
 }
 

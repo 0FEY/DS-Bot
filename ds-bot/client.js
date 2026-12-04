@@ -25711,6 +25711,8 @@ var DELIVERY_PHASE = Object.freeze({
 });
 var TRANSPORT_ERROR_CODES = /* @__PURE__ */ new Set([
   "NETWORK",
+  "HTTP_408",
+  "HTTP_500",
   "HTTP_502",
   "HTTP_503",
   "HTTP_504",
@@ -25719,18 +25721,29 @@ var TRANSPORT_ERROR_CODES = /* @__PURE__ */ new Set([
   "gateway/unavailable",
   "bot/network"
 ]);
+var SERVER_HTTP_ERROR_CODE = /^HTTP_5\d\d$/;
+function isAbortError(error) {
+  return Boolean(error && error.name === "AbortError");
+}
 function isTransportFailure(error) {
-  return Boolean(error && (error.transport === true || TRANSPORT_ERROR_CODES.has(error.code)));
+  if (!error || isAbortError(error)) return false;
+  if (error.transport === true) return true;
+  const code = typeof error.code === "string" ? error.code : "";
+  return TRANSPORT_ERROR_CODES.has(code) || SERVER_HTTP_ERROR_CODE.test(code);
 }
 function deliveryPhaseOf(error) {
+  if (isAbortError(error)) return DELIVERY_PHASE.NOT_DELIVERED;
   if (error?.phase === DELIVERY_PHASE.NOT_DELIVERED || error?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
     return error.phase;
   }
-  if (error?.code === "bot/unavailable") return DELIVERY_PHASE.DELIVERED_UNKNOWN;
+  if (error?.code === "bot/unavailable" || error?.code === "bot/internal") return DELIVERY_PHASE.DELIVERED_UNKNOWN;
   if (isTransportFailure(error)) return DELIVERY_PHASE.DELIVERED_UNKNOWN;
   return DELIVERY_PHASE.NOT_DELIVERED;
 }
 function classifyRpcFailure(error) {
+  if (isAbortError(error)) {
+    return { code: null, transport: false, phase: DELIVERY_PHASE.NOT_DELIVERED, aborted: true };
+  }
   const code = typeof error?.code === "string" && error.code !== "" ? error.code : null;
   const transport = isTransportFailure(error);
   const phase = deliveryPhaseOf(error);
@@ -25739,10 +25752,18 @@ function classifyRpcFailure(error) {
 
 // src/client/api.js
 var ROUTE = "api/bot";
-var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/stale", "bot/browser-off"]);
-var TRANSPORT_HTTP_STATUSES = /* @__PURE__ */ new Set([502, 503, 504]);
+var REFUSALS = /* @__PURE__ */ new Set([
+  "bot/refused",
+  "bot/invalid",
+  "bot/read-only",
+  "bot/not-found",
+  "bot/stale",
+  "bot/browser-off",
+  "bot/forbidden"
+]);
 var GATEWAY_TRANSPORT_CODES = /* @__PURE__ */ new Set(["gateway/internal", "gateway/timeout", "gateway/unavailable"]);
 var call = async (endpoint, payload, signal) => {
+  const offlineBeforeSend = typeof navigator !== "undefined" && navigator.onLine === false;
   let response;
   try {
     response = await fetch(ROUTE, {
@@ -25754,16 +25775,17 @@ var call = async (endpoint, payload, signal) => {
     });
   } catch (error) {
     if (error?.name === "AbortError") throw error;
-    const phase = typeof navigator !== "undefined" && navigator.onLine === false ? DELIVERY_PHASE.NOT_DELIVERED : DELIVERY_PHASE.DELIVERED_UNKNOWN;
+    const phase = offlineBeforeSend ? DELIVERY_PHASE.NOT_DELIVERED : DELIVERY_PHASE.DELIVERED_UNKNOWN;
     noteClientError(endpoint, Object.assign(new Error(`network error: ${error?.message ?? error}`), { code: "NETWORK", transport: true, phase }));
     throw markNoted(Object.assign(new Error(t("Could not reach DSH. Check that it is still running.")), { code: "NETWORK", transport: true, phase, cause: error }));
   }
   if (!response.ok) {
-    const transport = TRANSPORT_HTTP_STATUSES.has(response.status);
+    const status = response.status;
+    const transport = status >= 500 || status === 408;
     const phase = transport ? DELIVERY_PHASE.DELIVERED_UNKNOWN : DELIVERY_PHASE.NOT_DELIVERED;
-    const error = Object.assign(new Error(hostText(`HTTP ${response.status}`)), {
-      code: `HTTP_${response.status}`,
-      status: response.status,
+    const error = Object.assign(new Error(hostText(`HTTP ${status}`)), {
+      code: `HTTP_${status}`,
+      status,
       transport,
       phase
     });
@@ -25779,28 +25801,29 @@ var call = async (endpoint, payload, signal) => {
     noteClientError(endpoint, Object.assign(new Error(`invalid response: ${error?.message ?? error}`), { code: "NETWORK", transport: true, phase }));
     throw markNoted(Object.assign(new Error(t("Lost connection while waiting for a response.")), { code: "NETWORK", transport: true, phase, cause: error }));
   }
-  if (result === null || typeof result !== "object") {
+  const hasStructuredError = result?.error !== null && typeof result?.error === "object" && !Array.isArray(result.error) && typeof result.error.code === "string" && result.error.code !== "";
+  if (result === null || typeof result !== "object" || Array.isArray(result) || typeof result.ok !== "boolean" || result.ok === false && !hasStructuredError) {
     const phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
     const error = Object.assign(new Error(t("Lost connection while waiting for a response.")), { code: "NETWORK", transport: true, phase });
     noteClientError(endpoint, error);
     throw markNoted(error);
   }
   if (!result.ok) {
-    const code = result.error?.code ?? "bot/error";
-    const message = hostText(result.error?.message ?? "Request failed");
+    const code = result.error.code;
+    const message = hostText(result.error.message ?? "Request failed");
     const transport = GATEWAY_TRANSPORT_CODES.has(code);
-    const phase = code === "bot/unavailable" || transport ? DELIVERY_PHASE.DELIVERED_UNKNOWN : REFUSALS.has(code) ? DELIVERY_PHASE.NOT_DELIVERED : void 0;
+    const phase = REFUSALS.has(code) ? DELIVERY_PHASE.NOT_DELIVERED : DELIVERY_PHASE.DELIVERED_UNKNOWN;
     const error = Object.assign(
       new Error(code === "bot/internal" ? `${message} ${t("Settings → Feedback has the details.")}` : message),
       {
         code,
         ...transport ? { transport: true } : {},
-        ...phase !== void 0 ? { phase } : {},
-        ...result.error?.details !== void 0 ? { details: result.error.details } : {}
+        phase,
+        ...result.error.details !== void 0 ? { details: result.error.details } : {}
       }
     );
     if (!REFUSALS.has(code)) {
-      noteClientError(endpoint, Object.assign(new Error(result.error?.message ?? "Request failed"), { code }));
+      noteClientError(endpoint, Object.assign(new Error(result.error.message ?? "Request failed"), { code }));
       markNoted(error);
     }
     throw error;
@@ -32987,7 +33010,31 @@ function requestWindowReload({ reload, onBlocked } = {}) {
 var pendingFailedByChat = /* @__PURE__ */ new Map();
 var heldFailedUrls = /* @__PURE__ */ new Set();
 var inFlightUrls = /* @__PURE__ */ new Set();
+var retryingFailedIds = /* @__PURE__ */ new Set();
+var retryingRequestIds = /* @__PURE__ */ new Set();
+var inFlightSendsByChat = /* @__PURE__ */ new Map();
+var pendingEchoByChat = /* @__PURE__ */ new Map();
+var confirmedSendsByChat = /* @__PURE__ */ new Map();
+var rpcIdObservedChats = /* @__PURE__ */ new Set();
 var failedSendListeners = /* @__PURE__ */ new Set();
+var MAX_CONFIRMED_PER_CHAT = 256;
+var MAX_PENDING_ECHO_PER_CHAT = 32;
+function createSendRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  const hex = (len2) => {
+    let out = "";
+    for (let i = 0; i < len2; i += 1) out += Math.floor(Math.random() * 16).toString(16);
+    return out;
+  };
+  const variant = ["8", "9", "a", "b"][Math.floor(Math.random() * 4)];
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${variant}${hex(3)}-${hex(12)}`;
+}
+function nonEmptyId(value) {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : "";
+}
+function extractItemRequestId(item) {
+  return nonEmptyId(item?.requestId ?? item?.rpcId ?? item?.source?.rpcId);
+}
 function subscribeFailedSends(listener) {
   if (typeof listener !== "function") return () => {
   };
@@ -33003,6 +33050,101 @@ function notifyFailedSends(chatKey = null) {
     } catch {
     }
   }
+}
+function isFailedSendRetrying(entryOrId) {
+  if (typeof entryOrId === "string") return retryingFailedIds.has(entryOrId);
+  if (!entryOrId || typeof entryOrId !== "object") return false;
+  if (entryOrId.id && retryingFailedIds.has(entryOrId.id)) return true;
+  const reqId = nonEmptyId(entryOrId.requestId);
+  return reqId !== "" && retryingRequestIds.has(reqId);
+}
+function beginFailedSendRetry(chatKey, entry) {
+  if (!entry?.id || isFailedSendRetrying(entry)) return false;
+  retryingFailedIds.add(entry.id);
+  const reqId = nonEmptyId(entry.requestId);
+  if (reqId !== "") retryingRequestIds.add(reqId);
+  notifyFailedSends(chatKey ?? null);
+  return true;
+}
+function endFailedSendRetry(chatKey, entry) {
+  if (!entry?.id) return;
+  let changed = retryingFailedIds.delete(entry.id);
+  const reqId = nonEmptyId(entry.requestId);
+  if (reqId !== "" && retryingRequestIds.delete(reqId)) changed = true;
+  if (changed) notifyFailedSends(chatKey ?? null);
+}
+function recordConfirmedSend(chatKey, requestId) {
+  const reqId = nonEmptyId(requestId);
+  if (!chatKey || reqId === "") return;
+  let confirmed = confirmedSendsByChat.get(chatKey);
+  if (!confirmed) {
+    confirmed = /* @__PURE__ */ new Set();
+    confirmedSendsByChat.set(chatKey, confirmed);
+  }
+  if (confirmed.has(reqId)) confirmed.delete(reqId);
+  confirmed.add(reqId);
+  while (confirmed.size > MAX_CONFIRMED_PER_CHAT) {
+    const oldest = confirmed.values().next().value;
+    if (oldest === void 0) break;
+    confirmed.delete(oldest);
+  }
+  const active = inFlightSendsByChat.get(chatKey)?.get(reqId);
+  if (active) active.confirmed = true;
+  const echoes = pendingEchoByChat.get(chatKey);
+  if (Array.isArray(echoes) && echoes.length > 0) {
+    const kept = echoes.filter((rec) => rec.requestId !== reqId);
+    if (kept.length > 0) pendingEchoByChat.set(chatKey, kept);
+    else pendingEchoByChat.delete(chatKey);
+  }
+}
+function isSendConfirmed(chatKey, requestId) {
+  const reqId = nonEmptyId(requestId);
+  if (!chatKey || reqId === "") return false;
+  if (confirmedSendsByChat.get(chatKey)?.has(reqId)) return true;
+  return inFlightSendsByChat.get(chatKey)?.get(reqId)?.confirmed === true;
+}
+function trackInFlightSend(chatKey, { requestId, text = "", items = [], time = Date.now(), failedEntryId = null } = {}) {
+  const reqId = nonEmptyId(requestId);
+  if (!chatKey || reqId === "") return;
+  let map = inFlightSendsByChat.get(chatKey);
+  if (!map) {
+    map = /* @__PURE__ */ new Map();
+    inFlightSendsByChat.set(chatKey, map);
+  }
+  map.set(reqId, {
+    requestId: reqId,
+    text: typeof text === "string" ? text : "",
+    items: Array.isArray(items) ? items : [],
+    time: Number.isFinite(time) ? time : Date.now(),
+    failedEntryId: failedEntryId ?? null,
+    confirmed: isSendConfirmed(chatKey, reqId)
+  });
+}
+function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRequestId = null } = {}) {
+  const reqId = nonEmptyId(requestId);
+  const altId = nonEmptyId(confirmedRequestId);
+  if (!chatKey || reqId === "") return { confirmed: false };
+  const map = inFlightSendsByChat.get(chatKey);
+  const record = map?.get(reqId);
+  if (map) {
+    map.delete(reqId);
+    if (map.size === 0) inFlightSendsByChat.delete(chatKey);
+  }
+  const confirmed = Boolean(
+    record?.confirmed === true || isSendConfirmed(chatKey, reqId) || altId !== "" && isSendConfirmed(chatKey, altId)
+  );
+  if (succeeded && !confirmed && record) {
+    const echoes = pendingEchoByChat.get(chatKey) ?? [];
+    echoes.push({
+      requestId: record.requestId,
+      text: record.text,
+      items: record.items,
+      time: record.time
+    });
+    if (echoes.length > MAX_PENDING_ECHO_PER_CHAT) echoes.splice(0, echoes.length - MAX_PENDING_ECHO_PER_CHAT);
+    pendingEchoByChat.set(chatKey, echoes);
+  }
+  return { confirmed };
 }
 function hasPendingFailedAttachments() {
   for (const list of pendingFailedByChat.values()) {
@@ -33030,27 +33172,108 @@ function trackInFlightUrls(items, hold) {
     else inFlightUrls.delete(item.previewUrl);
   }
 }
-function reconcileFailedSends(chatKey, freshUsers, initial = false) {
+function normalizeEntryAttachment(att) {
+  const name = typeof att?.name === "string" && att.name.trim() !== "" ? att.name.trim() : typeof att?.file?.name === "string" ? att.file.name.trim() : "";
+  const rawMime = att?.mediaType ?? att?.mime ?? att?.mimeType ?? att?.file?.type ?? "";
+  const mediaType = typeof rawMime === "string" ? rawMime.trim().toLowerCase() : "";
+  const bytes = Number.isFinite(att?.size) ? att.size : Number.isFinite(att?.bytes) ? att.bytes : Number.isFinite(att?.file?.size) ? att.file.size : null;
+  return { name, mediaType, bytes };
+}
+function normalizeReceiptAttachment(att) {
+  const name = typeof att?.name === "string" ? att.name.trim() : "";
+  const rawMime = att?.mediaType ?? att?.mime ?? att?.mimeType ?? "";
+  const mediaType = typeof rawMime === "string" ? rawMime.trim().toLowerCase() : "";
+  const bytes = Number.isFinite(att?.bytes) ? att.bytes : Number.isFinite(att?.size) ? att.size : null;
+  return { name, mediaType, bytes };
+}
+function attachmentListsMatch(entryList, receiptList) {
+  if (entryList.length !== receiptList.length) return false;
+  if (entryList.length === 0) return true;
+  const remaining = receiptList.map(normalizeReceiptAttachment);
+  for (const rawEntry of entryList) {
+    const expected2 = normalizeEntryAttachment(rawEntry);
+    if (expected2.name === "") return false;
+    const idx = remaining.findIndex((actual) => {
+      if (actual.name === "" || actual.name !== expected2.name) return false;
+      if (expected2.bytes !== null && actual.bytes !== null && expected2.bytes !== actual.bytes) return false;
+      if (expected2.mediaType !== "" && actual.mediaType !== "" && expected2.mediaType !== actual.mediaType) return false;
+      return true;
+    });
+    if (idx < 0) return false;
+    remaining.splice(idx, 1);
+  }
+  return true;
+}
+function matchesWeakSendSignature(entry, item) {
+  if (!entry || typeof entry.text !== "string" || typeof item?.text !== "string") return false;
+  if (entry.text !== item.text) return false;
+  if (!Number.isFinite(item.time) || !Number.isFinite(entry.time)) return false;
+  if (item.time < entry.time - 2e3) return false;
+  const entryItems = Array.isArray(entry.items) ? entry.items : [];
+  const entryImages = entryItems.filter((att) => att?.isImage);
+  const entryFiles = entryItems.filter((att) => !att?.isImage);
+  const itemImageMeta = Array.isArray(item.imageList) ? item.imageList : Array.isArray(item.imageRefs) ? item.imageRefs : null;
+  const itemFileMeta = Array.isArray(item.fileList) ? item.fileList : Array.isArray(item.fileRefs) ? item.fileRefs : null;
+  const itemImages = item.images ?? itemImageMeta?.length ?? 0;
+  const itemFiles = item.fileCount ?? itemFileMeta?.length ?? (Array.isArray(item.files) ? item.files.length : 0);
+  if (entryImages.length !== itemImages || entryFiles.length !== itemFiles) return false;
+  if (entryImages.length > 0 && (!itemImageMeta || !attachmentListsMatch(entryImages, itemImageMeta))) return false;
+  if (entryFiles.length > 0 && (!itemFileMeta || !attachmentListsMatch(entryFiles, itemFileMeta))) return false;
+  return true;
+}
+function reconcileFailedSends(chatKey, freshUsers) {
   if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false;
   const list = pendingFailedByChat.get(chatKey);
-  if (!Array.isArray(list) || list.length === 0) return false;
-  const next = list.slice();
+  const next = Array.isArray(list) ? list.slice() : [];
   const removed = [];
   for (const item of freshUsers) {
-    if (!item || typeof item.text !== "string") continue;
-    const itemImages = item.images ?? item.imageRefs?.length ?? 0;
-    const itemFiles = item.fileCount ?? item.fileRefs?.length ?? (Array.isArray(item.files) ? item.files.length : 0);
-    const at2 = next.findIndex((entry) => {
-      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) return false;
-      if (entry.text !== item.text) return false;
-      const entryItems = Array.isArray(entry.items) ? entry.items : [];
-      const entryImages = entryItems.filter((att) => att?.isImage).length;
-      const entryFiles = entryItems.length - entryImages;
-      if (entryImages !== itemImages || entryFiles !== itemFiles) return false;
-      if (Number.isFinite(item.time) && Number.isFinite(entry.time)) return item.time >= entry.time - 2e3;
-      return !initial;
-    });
-    if (at2 >= 0) removed.push(...next.splice(at2, 1));
+    if (!item || typeof item !== "object") continue;
+    const itemRequestId = extractItemRequestId(item);
+    if (itemRequestId !== "") {
+      rpcIdObservedChats.add(chatKey);
+      recordConfirmedSend(chatKey, itemRequestId);
+      const at2 = next.findIndex((entry) => entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN && nonEmptyId(entry.requestId) === itemRequestId);
+      if (at2 >= 0) removed.push(...next.splice(at2, 1));
+      continue;
+    }
+    if (item.fromQueue === true || !Number.isFinite(item.time) || typeof item.text !== "string") continue;
+    const echoes = pendingEchoByChat.get(chatKey);
+    if (Array.isArray(echoes) && echoes.length > 0) {
+      const echoIdx = echoes.findIndex((rec) => matchesWeakSendSignature(rec, item));
+      if (echoIdx >= 0) {
+        echoes.splice(echoIdx, 1);
+        if (echoes.length === 0) pendingEchoByChat.delete(chatKey);
+        continue;
+      }
+    }
+    const activeMap = inFlightSendsByChat.get(chatKey);
+    if (activeMap && activeMap.size > 0) {
+      const activeMatches = [];
+      for (const rec of activeMap.values()) {
+        if (rec.confirmed || rec.failedEntryId) continue;
+        if (rpcIdObservedChats.has(chatKey) && rec.requestId) continue;
+        if (matchesWeakSendSignature(rec, item)) activeMatches.push(rec);
+      }
+      if (activeMatches.length === 1) {
+        activeMatches[0].confirmed = true;
+        recordConfirmedSend(chatKey, activeMatches[0].requestId);
+        continue;
+      }
+      if (activeMatches.length > 1) continue;
+    }
+    if (next.length === 0) continue;
+    const matchedIndices = [];
+    for (let i = 0; i < next.length; i += 1) {
+      const entry = next[i];
+      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) continue;
+      if (rpcIdObservedChats.has(chatKey) && nonEmptyId(entry.requestId) !== "") continue;
+      if (matchesWeakSendSignature(entry, item)) matchedIndices.push(i);
+    }
+    if (matchedIndices.length === 1) {
+      const [cleared] = next.splice(matchedIndices[0], 1);
+      if (cleared?.requestId) recordConfirmedSend(chatKey, cleared.requestId);
+      removed.push(cleared);
+    }
   }
   if (removed.length === 0) return false;
   if (next.length > 0) pendingFailedByChat.set(chatKey, next);
@@ -33067,10 +33290,17 @@ function reconcileFailedSends(chatKey, freshUsers, initial = false) {
 }
 function pruneFailedSends(chatIds) {
   for (const chatId of chatIds ?? []) {
+    inFlightSendsByChat.delete(chatId);
+    pendingEchoByChat.delete(chatId);
+    confirmedSendsByChat.delete(chatId);
+    rpcIdObservedChats.delete(chatId);
     const list = pendingFailedByChat.get(chatId);
     if (!list) continue;
     pendingFailedByChat.delete(chatId);
     for (const entry of list) {
+      retryingFailedIds.delete(entry.id);
+      const reqId = nonEmptyId(entry.requestId);
+      if (reqId !== "") retryingRequestIds.delete(reqId);
       for (const item of entry.items ?? []) {
         if (!item?.previewUrl) continue;
         heldFailedUrls.delete(item.previewUrl);
@@ -33094,6 +33324,12 @@ function clearFailedSends() {
   pendingFailedByChat.clear();
   heldFailedUrls.clear();
   inFlightUrls.clear();
+  retryingFailedIds.clear();
+  retryingRequestIds.clear();
+  inFlightSendsByChat.clear();
+  pendingEchoByChat.clear();
+  confirmedSendsByChat.clear();
+  rpcIdObservedChats.clear();
   notifyFailedSends(null);
 }
 function createDraftFiles() {
@@ -34557,6 +34793,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     send: (sessionId, text, options = {}) => after(call2("send", {
       sessionId: partFor(sessionId),
       text,
+      ...typeof options.requestId === "string" && options.requestId.trim() !== "" ? { requestId: options.requestId.trim() } : {},
       ...options.mode === "steer" || options.mode === "queue" ? { mode: options.mode } : {},
       ...options.images?.length ? { images: options.images } : {},
       ...options.files?.length ? { files: options.files } : {}

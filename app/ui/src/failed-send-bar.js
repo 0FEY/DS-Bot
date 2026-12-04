@@ -6,20 +6,52 @@ import { createElement as h } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CloseIcon } from '../../../ds-bot/src/client/icons.js'
 import { DELIVERY_PHASE } from '../../../ds-bot/src/client/rpc-error.js'
-export {
-  pendingFailedByChat,
+import {
+  beginFailedSendRetry,
+  clearFailedSends,
+  createSendRequestId,
+  endFailedSendRetry,
+  finishInFlightSend,
+  hasPendingFailedAttachments,
   heldFailedUrls,
   inFlightUrls,
-  hasPendingFailedAttachments,
-  revokeUrl,
-  trackFailedUrls,
-  trackInFlightUrls,
-  subscribeFailedSends,
+  isFailedSendRetrying,
+  isSendConfirmed,
   notifyFailedSends,
-  reconcileFailedSends,
+  pendingFailedByChat,
   pruneFailedSends,
-  clearFailedSends,
+  reconcileFailedSends,
+  recordConfirmedSend,
+  retryingFailedIds,
+  revokeUrl,
+  subscribeFailedSends,
+  trackFailedUrls,
+  trackInFlightSend,
+  trackInFlightUrls,
 } from '../../../ds-bot/src/client/team-core/drafts.js'
+export {
+  beginFailedSendRetry,
+  clearFailedSends,
+  createSendRequestId,
+  endFailedSendRetry,
+  finishInFlightSend,
+  hasPendingFailedAttachments,
+  heldFailedUrls,
+  inFlightUrls,
+  isFailedSendRetrying,
+  isSendConfirmed,
+  notifyFailedSends,
+  pendingFailedByChat,
+  pruneFailedSends,
+  reconcileFailedSends,
+  recordConfirmedSend,
+  retryingFailedIds,
+  revokeUrl,
+  subscribeFailedSends,
+  trackFailedUrls,
+  trackInFlightSend,
+  trackInFlightUrls,
+}
 
 function previewText(entry) {
   const flat = String(entry?.text ?? '').replace(/\s+/g, ' ').trim()
@@ -40,7 +72,7 @@ export function FailedSendBar({ items, disabled = false, reconnecting = false, r
   if (!Array.isArray(items) || items.length === 0) return null
   return h('div', { className: 'dsb-failed-list', 'data-failed-sends': '', role: 'region', 'aria-label': t('Failed to send') },
     items.map((entry) => {
-      const busy = retryingId === entry.id
+      const busy = retryingId === entry.id || isFailedSendRetrying(entry)
       const attCount = entry.items?.length ?? 0
       const hasText = String(entry.text ?? '').trim() !== ''
       const note = statusNoteOf(entry, reconnecting)

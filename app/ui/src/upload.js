@@ -1,3 +1,8 @@
+import { t } from '../../../ds-bot/src/client/i18n.js'
+import { DELIVERY_PHASE } from '../../../ds-bot/src/client/rpc-error.js'
+
+const GATEWAY_TRANSPORT_CODES = new Set(['gateway/internal', 'gateway/timeout', 'gateway/unavailable'])
+
 /**
  * Uploads one raw binary attachment to `POST api/bot/upload` with real XHR upload progress
  * and AbortSignal support, avoiding base64-in-JSON memory expansion for large files.
@@ -46,33 +51,72 @@ export function uploadAttachment(file, { isImage = false, mediaType = '', name =
     }
     xhr.onload = () => {
       let body = null
-      try { body = JSON.parse(xhr.responseText || '{}') } catch { body = null }
+      const rawText = typeof xhr.responseText === 'string' ? xhr.responseText : ''
+      if (rawText.trim() !== '') {
+        try {
+          const parsed = JSON.parse(rawText)
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed
+        } catch {
+          body = null
+        }
+      }
       if (xhr.status === 404 || xhr.status === 405) {
         finish(() => reject(Object.assign(new Error(`HTTP ${xhr.status}`), { code: 'bot/upload-unavailable', status: xhr.status })))
         return
       }
-      if (xhr.status >= 200 && xhr.status < 300 && body?.ok === true && body.value?.id) {
-        onProgress?.(100)
-        finish(() => resolve(body.value))
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (body?.ok === true && typeof body.value?.id === 'string' && body.value.id !== '') {
+          onProgress?.(100)
+          finish(() => resolve(body.value))
+          return
+        }
+        const hasStructuredError = body?.ok === false
+          && body?.error !== null
+          && typeof body?.error === 'object'
+          && !Array.isArray(body.error)
+          && typeof body.error.code === 'string'
+          && body.error.code !== ''
+        if (!hasStructuredError) {
+          // A truncated or malformed HTTP 2xx body means the transfer/response broke in flight;
+          // upload runs before `send`, so delivery phase remains `not-delivered`.
+          finish(() => reject(Object.assign(new Error(t('Lost connection while waiting for a response.')), {
+            code: 'bot/network',
+            status: xhr.status,
+            transport: true,
+            phase: DELIVERY_PHASE.NOT_DELIVERED,
+          })))
+          return
+        }
+        const code = body.error.code
+        const msg = body.error.message || `HTTP ${xhr.status}`
+        const transport = GATEWAY_TRANSPORT_CODES.has(code)
+        finish(() => reject(Object.assign(new Error(msg), {
+          code,
+          status: xhr.status,
+          ...(transport ? { transport: true } : {}),
+          phase: DELIVERY_PHASE.NOT_DELIVERED,
+        })))
         return
       }
       const msg = body?.error?.message || `HTTP ${xhr.status}`
-      const code = body?.error?.code || 'bot/error'
-      const transport = xhr.status === 502 || xhr.status === 503 || xhr.status === 504
+      const code = body?.error?.code || (xhr.status >= 500 || xhr.status === 408 ? `HTTP_${xhr.status}` : 'bot/error')
+      const transport = xhr.status >= 500 || xhr.status === 408 || GATEWAY_TRANSPORT_CODES.has(code)
       finish(() => reject(Object.assign(new Error(msg), {
         code,
         status: xhr.status,
         ...(transport ? { transport: true } : {}),
-        phase: 'not-delivered',
+        phase: DELIVERY_PHASE.NOT_DELIVERED,
       })))
     }
-    xhr.onerror = () => {
+    const rejectNetwork = () => {
       finish(() => reject(Object.assign(new Error('Upload failed'), {
         code: 'bot/network',
         transport: true,
-        phase: 'not-delivered',
+        phase: DELIVERY_PHASE.NOT_DELIVERED,
       })))
     }
+    xhr.onerror = rejectNetwork
+    xhr.ontimeout = rejectNetwork
     xhr.onabort = () => {
       finish(() => reject(makeAbort()))
     }

@@ -10,6 +10,8 @@ export const DELIVERY_PHASE = Object.freeze({
 
 export const TRANSPORT_ERROR_CODES = new Set([
   'NETWORK',
+  'HTTP_408',
+  'HTTP_500',
   'HTTP_502',
   'HTTP_503',
   'HTTP_504',
@@ -19,20 +21,33 @@ export const TRANSPORT_ERROR_CODES = new Set([
   'bot/network',
 ])
 
+const SERVER_HTTP_ERROR_CODE = /^HTTP_5\d\d$/
+
+export function isAbortError(error) {
+  return Boolean(error && error.name === 'AbortError')
+}
+
 export function isTransportFailure(error) {
-  return Boolean(error && (error.transport === true || TRANSPORT_ERROR_CODES.has(error.code)))
+  if (!error || isAbortError(error)) return false
+  if (error.transport === true) return true
+  const code = typeof error.code === 'string' ? error.code : ''
+  return TRANSPORT_ERROR_CODES.has(code) || SERVER_HTTP_ERROR_CODE.test(code)
 }
 
 export function deliveryPhaseOf(error) {
+  if (isAbortError(error)) return DELIVERY_PHASE.NOT_DELIVERED
   if (error?.phase === DELIVERY_PHASE.NOT_DELIVERED || error?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
     return error.phase
   }
-  if (error?.code === 'bot/unavailable') return DELIVERY_PHASE.DELIVERED_UNKNOWN
+  if (error?.code === 'bot/unavailable' || error?.code === 'bot/internal') return DELIVERY_PHASE.DELIVERED_UNKNOWN
   if (isTransportFailure(error)) return DELIVERY_PHASE.DELIVERED_UNKNOWN
   return DELIVERY_PHASE.NOT_DELIVERED
 }
 
 export function classifyRpcFailure(error) {
+  if (isAbortError(error)) {
+    return { code: null, transport: false, phase: DELIVERY_PHASE.NOT_DELIVERED, aborted: true }
+  }
   const code = typeof error?.code === 'string' && error.code !== '' ? error.code : null
   const transport = isTransportFailure(error)
   const phase = deliveryPhaseOf(error)

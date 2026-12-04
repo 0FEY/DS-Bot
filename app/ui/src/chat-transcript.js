@@ -691,6 +691,7 @@ export const Transcript = memo(function Transcript({
     }
   }
 
+  const subagentContinuable = Boolean(viewingSubagent && viewingSubagent.mode === 'continuable')
   const roomChat = useRoomChat(room?.id, sessionId, feed, keep, onClearPendingUsers)
   const dmChat = useSessionFollow({
     sessionId: viewedSessionId,
@@ -700,7 +701,7 @@ export const Transcript = memo(function Transcript({
     feed,
     readOnly,
     readOnlyUpdatedAt: readOnly ? viewedUpdatedAt : undefined,
-    onUserMessage: viewingSubagent ? undefined : onSessionUser,
+    onUserMessage: !viewingSubagent || subagentContinuable ? onSessionUser : undefined,
     onClassicStats: viewingSubagent ? undefined : classicData?.onStats,
     keep,
   })

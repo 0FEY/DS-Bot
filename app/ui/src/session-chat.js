@@ -171,11 +171,36 @@ function userSummaryOf(event) {
   const { text, attachments } = contentParts(event?.data?.content)
   let images = 0
   let files = 0
+  const imageList = []
+  const fileList = []
   for (const block of attachments) {
-    if (block?.type === 'image') images += 1
-    else if (block?.type === 'file') files += 1
+    if (block?.type === 'image') {
+      images += 1
+      imageList.push({
+        name: typeof block.attachment?.name === 'string' ? block.attachment.name : '',
+        mediaType: block.attachment?.mediaType ?? block.attachment?.mime ?? block.attachment?.mimeType ?? '',
+        bytes: Number.isFinite(block.attachment?.bytes) ? block.attachment.bytes : null,
+      })
+    } else if (block?.type === 'file') {
+      files += 1
+      fileList.push({
+        name: typeof block.attachment?.name === 'string' ? block.attachment.name : '',
+        mediaType: block.attachment?.mediaType ?? block.attachment?.mime ?? block.attachment?.mimeType ?? '',
+        bytes: Number.isFinite(block.attachment?.bytes) ? block.attachment.bytes : null,
+      })
+    }
   }
-  return { text, images, files }
+  const requestId = typeof event?.data?.source?.rpcId === 'string' && event.data.source.rpcId.trim() !== ''
+    ? event.data.source.rpcId.trim()
+    : undefined
+  return {
+    text,
+    images,
+    files,
+    imageList,
+    fileList,
+    ...(requestId ? { requestId } : {}),
+  }
 }
 
 function collectUserEvents(events) {
