@@ -390,9 +390,15 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
   let nextStmtConditional = false
   for (const indexes of statements) {
     if (indexes === undefined) continue
-    const stmtConditional = nextStmtConditional
     const firstTok = tokens[indexes[0]]
     const lastTok = tokens[indexes[indexes.length - 1]]
+    const firstBlockPath = blockPathAt[indexes[0]]
+    const isSlashComment = firstTok?.value === '/'
+      && tokens[indexes[1]]?.value === '/'
+      && tokens[indexes[1]]?.line === firstTok.line
+    const isPythonComment = firstBlockPath.length === 1 && firstTok?.value === '#'
+    if (isSlashComment || isPythonComment) continue
+    const stmtConditional = nextStmtConditional
     const stmtIndent = lineIndents[firstTok.line] ?? 0
     while (indentStack.length > 1 && indentStack[indentStack.length - 1].indent > stmtIndent) {
       indentStack.pop()
@@ -444,7 +450,12 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
               : { blockPath: commonPrefix(prev.blockPath, curBlockPath), indentPath: commonPrefix(prev.indentPath, curIndentPath) })
           } else if (isUnconditionalAssign) {
             const prev = tainted.get(target)
-            if (prev !== undefined && prev.blockPath.includes(curBlockId) && prev.indentPath.includes(curIndentBlockId)) {
+            const braceDominates = prev !== undefined && prev.blockPath.includes(curBlockId)
+            const indentDominates = prev !== undefined && (
+              (prev.blockPath.length > 1 && curBlockPath.length > 1)
+              || prev.indentPath.includes(curIndentBlockId)
+            )
+            if (braceDominates && indentDominates) {
               tainted.delete(target)
             }
           }

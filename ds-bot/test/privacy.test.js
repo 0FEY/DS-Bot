@@ -1994,6 +1994,8 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js reassigned arithmetic', 'let x = "api-"; x = 1; return x + 2'],
     ['js function body independent strings', 'function f() {\n  "api-"\n  "tokens.json"\n}\nreturn f()'],
     ['js function body reassigned arithmetic', 'function f() {\n  let x = "api-"\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body zero-indent comment before reassignment', 'function f() {\n  let x = "api-"\n// Reset counter\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body zero-indent statement before reassignment', 'function f() {\n  let x = "api-"\nconst ok = 0\n  x = 1\n  return x + 2\n}\nreturn f()'],
     ['js callback body independent strings', '[1].map(() => {\n  "api-"\n  "schema.txt"\n})'],
     ['js callback body reassigned arithmetic', '[1].map(() => {\n  let x = "api-"\n  x = 1\n  return x + 2\n})'],
   ]) {
@@ -2045,6 +2047,9 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['python newline expressions', 'python3 -c "\'api-\'\n\'tokens.json\'"'],
     ['python newline assignments', 'python3 -c "x=\'api-\'\ny=\'tokens.json\'"'],
     ['python reassigned arithmetic', 'python3 -c "x=\'api-\'; x=1; y=x+2"'],
+    ['python function zero-indent comment before reassignment', 'python3 -c "def f():\n    x = \'api-\'\n# Reset counter\n    x = 1\n    return x + 2\nprint(f())"'],
+    ['node -e function zero-indent comment before reassignment', 'node -e "function f() {\n  let x = \'api-\'\n// Reset counter\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+    ['node -e function zero-indent statement before reassignment', 'node -e "function f() {\n  let x = \'api-\'\nconst ok = 0\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
   ]) {
     await t.test(label, async () => {
       assert.deepEqual(await run('bash', { command }, 'b', agent), { ran: true })
