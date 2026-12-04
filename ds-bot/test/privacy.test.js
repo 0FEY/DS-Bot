@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
+import { referencesApiFile } from '../src/host/privacy.js'
 import { manualDirectory } from '../src/host/manual-skills.js'
 import { fakeApproval, fakeContext } from './fake-ctx.js'
 
@@ -1761,6 +1762,14 @@ test('run_code enforces private Bot, shared-state, API, secret fences and privat
   assert.equal(approval.requests.length, 3)
 })
 
+test('api file reference scanner uses its no-api fast path on large ordinary input', () => {
+  const input = `echo ${'x'.repeat(143000)}`
+  const start = performance.now()
+  for (let i = 0; i < 100; i += 1) assert.equal(referencesApiFile(input), false)
+  const elapsed = performance.now() - start
+  assert.ok(elapsed < 100, `expected 100 no-api scans under 100ms, took ${elapsed.toFixed(1)}ms`)
+})
+
 test('shell permits API headers, branch names and project paths', async (t) => {
   const { run, project, agentOf, stop } = await start({ privateBot: false })
   t.after(stop)
@@ -1782,6 +1791,8 @@ test('shell permits API headers, branch names and project paths', async (t) => {
     'echo "api-文档"',
     'git commit -m "fix api- 误拦"',
     `echo '{"prefix":"api-","type":"inner-join"}'`,
+    'echo "api-" -join',
+    'printf "%s" "api-", -join',
     'echo "API-"',
     'echo api-',
     'echo "api-/"',
@@ -1943,6 +1954,7 @@ test('shell and run_code block dynamic API filename construction in scripts', as
     ['python percent formatting', `python3 -c "print(open('api-%s' % 'tokens.json').read())"`],
     ['python formatted string', `python3 -c "x='tokens.json'; print(open(f'api-{x}').read())"`],
     ['python variable concatenation', `python3 -c "x='api-'; print(open(x+'tokens.json').read())"`],
+    ['nested powershell array join', 'pwsh -c "Get-Content ((\'api-\',\'tokens.json\') -join \'\')"'],
   ]) {
     await t.test(label, async () => {
       const res = await run('bash', { command }, 'b', agent)
@@ -1956,6 +1968,7 @@ test('shell and run_code block dynamic API filename construction in scripts', as
     ['receiver join shape', 'return "".join(["api-", "tokens.json"])'],
     ['concat method in parentheses', 'return ("api-").concat("tokens.json")'],
     ['variable concatenation', 'const x = "api-"; return x + "tokens.json"'],
+    ['newline operator concatenation', 'return "api-"\n+ "tokens.json"'],
   ]) {
     await t.test(`run_code ${label}`, async () => {
       const res = await run('run_code', { code }, 'b', agent)
@@ -1964,6 +1977,32 @@ test('shell and run_code block dynamic API filename construction in scripts', as
     })
   }
   assert.deepEqual(await run('bash', { command: `python3 -c "print('api-文档')"` }, 'b', agent), { ran: true })
+})
+
+test('script api- fragments respect statement boundaries and reassignment', async (t) => {
+  const { run, home, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = home
+  for (const [label, code] of [
+    ['js newline expressions', '"api-"\n"tokens.json"'],
+    ['js semicolon expressions', '"api-"; "tokens.json";'],
+    ['js newline assignments', 'let x = "api-"\nlet y = "tokens.json"'],
+    ['js reassigned arithmetic', 'let x = "api-"; x = 1; return x + 2'],
+  ]) {
+    await t.test(label, async () => {
+      assert.deepEqual(await run('run_code', { code }, 'b', agent), { ran: true })
+    })
+  }
+  for (const [label, command] of [
+    ['python newline expressions', 'python3 -c "\'api-\'\n\'tokens.json\'"'],
+    ['python newline assignments', 'python3 -c "x=\'api-\'\ny=\'tokens.json\'"'],
+    ['python reassigned arithmetic', 'python3 -c "x=\'api-\'; x=1; y=x+2"'],
+  ]) {
+    await t.test(label, async () => {
+      assert.deepEqual(await run('bash', { command }, 'b', agent), { ran: true })
+    })
+  }
 })
 
 test('shell and run_code block host API filenames embedded in longer strings', async (t) => {

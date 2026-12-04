@@ -55,6 +55,10 @@ const GREP_VALUE_FLAGS = new Set([
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
 const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
 const API_FILE_MAX_LENGTH = Math.max(...API_FILE_NAMES.map(file => file.length))
+const POWERSHELL_COMMAND_RE = /(?:^|[\s;|&(])(?:[A-Za-z0-9_./\\-]*[\\/])?(?:pwsh|powershell)(?:\.exe)?(?=\s|$)/i
+const POWERSHELL_CMDLET_RE = /(?:^|[\s;|&(])(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i
+const POWERSHELL_SYNTAX_RE = /\$env:|\$\{env:|\[[a-z_][\w.]*]::/i
+const hasPowerShellContext = text => POWERSHELL_COMMAND_RE.test(text) || POWERSHELL_CMDLET_RE.test(text) || POWERSHELL_SYNTAX_RE.test(text)
 
 const searchPathPatterns = (name, args) => {
   if (name === 'glob') return typeof args.pattern === 'string' && args.pattern !== '' ? [args.pattern] : []
@@ -89,46 +93,40 @@ function shellQuoteStates(text) {
   return states
 }
 
-function referencesApiFile(text) {
+export function referencesApiFile(text, { powerShell = false } = {}) {
+  if (!/api-/i.test(text)) return false
   // Shell expansions and string operations can extend or trim a filename. Bare
   // `api-` alone is not such evidence; shell syntax after it may still continue it.
   const protectedName = name => API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))
   const quoteStates = shellQuoteStates(text)
   const len = text.length
-  const joinAt = new Uint8Array(len)
-  for (const match of text.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
-    const at = match.index + match[0].length - 5
-    if (quoteStates[at] === 0) joinAt[at] = 1
-  }
-  const boundaryAt = new Uint8Array(len)
-  for (let i = 0; i < len; i += 1) {
-    if (quoteStates[i] === 0 && ';\n|&'.includes(text[i])) boundaryAt[i] = 1
-  }
-  const nextJoin = new Int32Array(len + 1)
-  const nextBoundary = new Int32Array(len + 1)
-  const nextNonSpace = new Int32Array(len + 1)
-  let join = -1
-  let boundary = len
-  for (let i = len; i >= 0; i -= 1) {
-    if (i < len) {
-      if (joinAt[i] === 1) join = i
-      if (boundaryAt[i] === 1) boundary = i
-      nextNonSpace[i] = /\s/.test(text[i]) ? nextNonSpace[i + 1] : i
-    } else {
-      nextNonSpace[i] = len
+  const joinPositions = new Set()
+  if (powerShell || hasPowerShellContext(text)) {
+    for (const match of text.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
+      const at = match.index + match[0].length - 5
+      if (quoteStates[at] === 0) joinPositions.add(at)
     }
-    nextJoin[i] = join
-    nextBoundary[i] = boundary
   }
-  const skipSpace = start => nextNonSpace[start]
+  const skipSpace = (start) => {
+    let i = start
+    while (i < len && /\s/.test(text[i])) i += 1
+    return i
+  }
+  const hasJoinBeforeBoundary = (start) => {
+    if (joinPositions.size === 0) return false
+    for (let i = start; i < len; i += 1) {
+      if (quoteStates[i] === 0 && ';\n|&'.includes(text[i])) return false
+      if (joinPositions.has(i)) return true
+    }
+    return false
+  }
   const hasCompositionAfterQuote = (start) => {
     const i = skipSpace(start)
     if (text[i] === '+') return true
     if (text.slice(i, i + 7).toLowerCase() === '.concat' && text[skipSpace(i + 7)] === '(') return true
     if (text[i] === '.' && (text[skipSpace(i + 1)] === '\'' || text[skipSpace(i + 1)] === '"')) return true
     if (text[i] !== ',') return false
-    const joinPosition = nextJoin[start]
-    return joinPosition !== -1 && joinPosition < nextBoundary[start]
+    return hasJoinBeforeBoundary(start)
   }
   for (const match of text.matchAll(/api-/g)) {
     const at = match.index + match[0].length
@@ -163,9 +161,9 @@ function referencesApiFile(text) {
   return false
 }
 
-function referencesApiFileInCode(code) {
-  if (typeof code !== 'string' || code === '') return false
-  const tokens = scanCodeTokens(code)
+function referencesApiFileInCode(code, { powerShell = false } = {}) {
+  if (typeof code !== 'string' || code === '' || !/api-/i.test(code)) return false
+  const tokens = scanCodeTokens(code, undefined, { lines: true })
   const len = tokens.length
   if (len === 0) return false
   const closeForOpen = new Int32Array(len).fill(-1)
@@ -186,6 +184,28 @@ function referencesApiFileInCode(code) {
     }
   }
 
+  const continuesExpression = (before, after) => ['+', '%', '.', ',', '='].includes(before.value)
+    || ['+', '%', '.', ','].includes(after.value)
+  const statementAt = new Uint32Array(len)
+  let statement = 0
+  let bracketDepth = 0
+  let boundaryBeforeNext = false
+  for (let i = 0; i < len; i += 1) {
+    if (i > 0) {
+      const newlineBoundary = bracketDepth === 0 && tokens[i].line > tokens[i - 1].line && !continuesExpression(tokens[i - 1], tokens[i])
+      if (boundaryBeforeNext || newlineBoundary) {
+        statement += 1
+        boundaryBeforeNext = false
+      }
+    }
+    statementAt[i] = statement
+    const value = tokens[i].value
+    if (tokens[i].kind === 'punct' && value in openBracket) bracketDepth += 1
+    else if (tokens[i].kind === 'punct' && (value === ')' || value === ']' || value === '}')) bracketDepth = Math.max(0, bracketDepth - 1)
+    if (bracketDepth === 0 && value === ';') boundaryBeforeNext = true
+  }
+  const sameStatement = (a, b) => a >= 0 && b >= 0 && a < len && b < len && statementAt[a] === statementAt[b]
+
   const rangeDiff = new Int32Array(len + 1)
   const markRange = (first, last) => {
     if (first < 0 || last < first || first >= len) return
@@ -193,6 +213,7 @@ function referencesApiFileInCode(code) {
     rangeDiff[first] += 1
     rangeDiff[end + 1] -= 1
   }
+  const powerShellContext = powerShell || hasPowerShellContext(code)
   for (let i = 0; i < len; i += 1) {
     const tok = tokens[i]
     if (tok.kind === 'id' && /^(?:join|concat)$/i.test(tok.value)) {
@@ -208,7 +229,7 @@ function referencesApiFileInCode(code) {
         }
       }
     }
-    if (tok.value === '-' && tokens[i + 1]?.kind === 'id' && tokens[i + 1].value.toLowerCase() === 'join') {
+    if (powerShellContext && tok.value === '-' && tokens[i + 1]?.kind === 'id' && tokens[i + 1].value.toLowerCase() === 'join') {
       const before = i - 1
       if ((tokens[before]?.value === ')' || tokens[before]?.value === ']') && openForClose[before] !== -1) {
         markRange(openForClose[before], before)
@@ -237,13 +258,15 @@ function referencesApiFileInCode(code) {
   }
   const composedAt = (idx) => {
     if (inComposition[idx] === 1) return true
-    const nextIdx = nextNonCloser[idx + 1]
+    const nextScanned = nextNonCloser[idx + 1]
+    const nextIdx = sameStatement(idx, nextScanned) ? nextScanned : len
     const next = tokens[nextIdx]
-    const prevIdx = idx > 0 ? prevNonOpener[idx - 1] : -1
+    const prevScanned = idx > 0 ? prevNonOpener[idx - 1] : -1
+    const prevIdx = sameStatement(idx, prevScanned) ? prevScanned : -1
     const prev = prevIdx >= 0 ? tokens[prevIdx] : undefined
     if (next?.kind === 'str' || prev?.kind === 'str') return true
     if (next?.value === '+' || next?.value === '%' || prev?.value === '+' || prev?.value === '%') return true
-    if (next?.value === '.' && tokens[nextIdx + 1]?.kind === 'id' && /^(?:concat|join)$/i.test(tokens[nextIdx + 1].value)) return true
+    if (next?.value === '.' && sameStatement(idx, nextIdx + 1) && tokens[nextIdx + 1]?.kind === 'id' && /^(?:concat|join)$/i.test(tokens[nextIdx + 1].value)) return true
     return false
   }
 
@@ -261,28 +284,46 @@ function referencesApiFileInCode(code) {
     return uses
   }
 
-  const tainted = new Set()
+  const assignmentTargetAt = (eqIdx) => {
+    if (tokens[eqIdx]?.value !== '=') return undefined
+    if (tokens[eqIdx + 1]?.value === '=' || tokens[eqIdx + 1]?.value === '>') return undefined
+    if (['=', '+', '-', '*', '/', '%', '!', '<', '>'].includes(tokens[eqIdx - 1]?.value)) return undefined
+    const targetIdx = eqIdx > 0 ? prevNonOpener[eqIdx - 1] : -1
+    return tokens[targetIdx]?.kind === 'id' ? tokens[targetIdx].value : undefined
+  }
+
+  const statements = []
   for (let i = 0; i < len; i += 1) {
-    const tok = tokens[i]
-    if (tok.kind === 'str') {
-      const uses = apiUse(tok.value)
-      if (uses.some(use => use.dynamicTail)) return true
-      if (uses.some(use => use.bare) && composedAt(i)) return true
-      if (uses.some(use => use.bare)) {
-        const eqIdx = i > 0 ? prevNonOpener[i - 1] : -1
-        if (tokens[eqIdx]?.value === '=') {
-          const idIdx = eqIdx > 0 ? prevNonOpener[eqIdx - 1] : -1
-          if (tokens[idIdx]?.kind === 'id') tainted.add(tokens[idIdx].value)
+    const id = statementAt[i]
+    if (statements[id] === undefined) statements[id] = []
+    statements[id].push(i)
+  }
+
+  const tainted = new Set()
+  for (const indexes of statements) {
+    for (let pos = 0; pos < indexes.length; pos += 1) {
+      const i = indexes[pos]
+      const tok = tokens[i]
+      if (tok.value === '=') {
+        const target = assignmentTargetAt(i)
+        if (target !== undefined) {
+          let rhsHasApi = false
+          let rhsUsesTainted = false
+          for (let rhsPos = pos + 1; rhsPos < indexes.length; rhsPos += 1) {
+            const rhs = tokens[indexes[rhsPos]]
+            if (rhs.kind === 'str' && apiUse(rhs.value).some(use => use.bare)) rhsHasApi = true
+            if (rhs.kind === 'id' && tainted.has(rhs.value)) rhsUsesTainted = true
+          }
+          if (rhsHasApi || rhsUsesTainted) tainted.add(target)
+          else tainted.delete(target)
         }
       }
-    }
-    if (tok.kind === 'id' && tainted.has(tok.value)) {
-      if (composedAt(i)) return true
-      const eqIdx = i > 0 ? prevNonOpener[i - 1] : -1
-      if (tokens[eqIdx]?.value === '=') {
-        const targetIdx = eqIdx > 0 ? prevNonOpener[eqIdx - 1] : -1
-        if (tokens[targetIdx]?.kind === 'id') tainted.add(tokens[targetIdx].value)
+      if (tok.kind === 'str') {
+        const uses = apiUse(tok.value)
+        if (uses.some(use => use.dynamicTail)) return true
+        if (uses.some(use => use.bare) && composedAt(i)) return true
       }
+      if (tok.kind === 'id' && tainted.has(tok.value) && composedAt(i)) return true
     }
   }
   return false
@@ -1495,23 +1536,32 @@ function joinCodeSegments(segments, isResolve) {
 }
 
 // Single-pass O(n) tokenizer for codePathCandidates — never rescans unclosed delimiters.
-function scanCodeTokens(text, vars) {
+function scanCodeTokens(text, vars, { lines = false } = {}) {
   const tokens = []
   const len = text.length
   let i = 0
+  let line = 1
+  const push = (kind, value, startLine, extra) => {
+    const token = extra === undefined ? { kind, value } : { kind, value, ...extra }
+    if (lines) token.line = startLine
+    tokens.push(token)
+  }
   while (i < len) {
     const ch = text[i]
     if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
+      if (ch === '\n') line += 1
       i += 1
       continue
     }
     if (ch === '\'' || ch === '"' || ch === '`') {
       const start = i
+      const startLine = line
       i += 1
       let closed = false
       while (i < len) {
         const sc = text[i]
         if (sc === '\\' && i + 1 < len) {
+          if (text[i + 1] === '\n') line += 1
           i += 2
           continue
         }
@@ -1525,12 +1575,13 @@ function scanCodeTokens(text, vars) {
       }
       if (closed) {
         const unquoted = unquoteCodeLiteralWithMeta(text.slice(start, i), vars)
-        if (unquoted !== undefined) tokens.push({ kind: 'str', value: unquoted.value, hasHome: unquoted.hasHome })
+        if (unquoted !== undefined) push('str', unquoted.value, startLine, { hasHome: unquoted.hasHome })
       }
       continue
     }
     if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
       const start = i
+      const startLine = line
       i += 1
       while (i < len) {
         const ic = text[i]
@@ -1540,17 +1591,17 @@ function scanCodeTokens(text, vars) {
           break
         }
       }
-      tokens.push({ kind: 'id', value: text.slice(start, i) })
+      push('id', text.slice(start, i), startLine)
       continue
     }
     if (ch === '+' || ch === '/' || ch === ',' || ch === '(' || ch === ')'
       || ch === '[' || ch === ']' || ch === '{' || ch === '}'
       || ch === '.' || ch === ':' || ch === '$' || ch === '=') {
-      tokens.push({ kind: 'punct', value: ch })
+      push('punct', ch, line)
       i += 1
       continue
     }
-    tokens.push({ kind: 'other', value: ch })
+    push('other', ch, line)
     i += 1
   }
   return tokens
@@ -2798,6 +2849,7 @@ function extractInlineInterpreterScripts(tokens) {
   const cmd = normalizeCommandName(tokens[cmdIdx].value)
   if (!INLINE_INTERPRETER_RE.test(cmd)) return []
   const scripts = []
+  const powerShell = cmd === 'pwsh' || cmd === 'powershell'
   for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
     const tok = tokens[i]
     if (tok.redir) continue
@@ -2839,7 +2891,7 @@ function extractInlineInterpreterScripts(tokens) {
       }
     }
   }
-  return scripts
+  return scripts.map(script => ({ text: script, powerShell }))
 }
 
 const ALWAYS_RECURSIVE_CMDS = new Set(['rg', 'ag', 'ack', 'fd', 'fdfind', 'find', 'tree', 'du', 'tar', 'rsync'])
@@ -5728,8 +5780,9 @@ export function install(rt) {
         initialLocalVars,
         isCode: name === 'run_code',
       })
-      const scriptTexts = name === 'run_code' || name === 'pwsh' ? [rawText] : cache.getInlineScripts(rawText)
-      const mentionsApiFile = flats.some(flat => referencesApiFile(flat)) || scriptTexts.some(script => referencesApiFileInCode(script))
+      const scriptTexts = name === 'run_code' || name === 'pwsh' ? [{ text: rawText, powerShell: name === 'pwsh' }] : cache.getInlineScripts(rawText)
+      const mentionsApiFile = flats.some(flat => referencesApiFile(flat, { powerShell: name === 'pwsh' }))
+        || scriptTexts.some(script => referencesApiFileInCode(script.text, { powerShell: script.powerShell }))
       if (name !== 'run_code' && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
       for (const file of [...protectedSet.files, ...protectedSet.filePrefixes, ...protectedSet.dirs]) {
         const spelled = asShell(file)
@@ -5967,7 +6020,7 @@ export function install(rt) {
         return
       }
       for (const script of cache.getInlineScripts(rawText)) {
-        if (detectInlineInterpreterHostAccess(script, vars, { homeRoot: rt.home, dshRoots })) {
+        if (detectInlineInterpreterHostAccess(script.text, vars, { homeRoot: rt.home, dshRoots })) {
           throw closedHost()
         }
       }
