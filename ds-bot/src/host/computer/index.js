@@ -178,9 +178,9 @@ export function install(rt) {
   const holds = new Map()
   /** @type {Map<string, {botId:string, sessionId:string, appKey?:string, abort:AbortController}>} callId -> in-flight call */
   const inFlight = new Map()
-  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController, waitingAsk?:boolean, leased?:boolean}>} calls awaiting pre-execute consent, driver setup, or downstream pre-execute hooks */
+  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController, waitingAsk?:boolean, tookAppKey?:string, tookForeground?:boolean, activeAppKey?:string, activeForeground?:boolean}>} calls awaiting pre-execute consent, driver setup, or downstream pre-execute hooks */
   const pendingGates = new Set()
-  /** @type {Map<unknown, {botId:string, sessionId:string, stopEpoch:number, takeoverEpoch:number, handoffConsent?:object, revokeEpochs?:object, fallbackName?:string, awaitingAsk?:boolean}>} exec.token (or callId) -> gate approval snapshot until computerTrack or tools/result */
+  /** @type {Map<unknown, {botId:string, sessionId:string, stopEpoch:number, takeoverEpoch:number, handoffConsent?:object, revokeEpochs?:object, fallbackName?:string, awaitingAsk?:boolean, tookAppKey?:string, tookForeground?:boolean, activeAppKey?:string, activeForeground?:boolean}>} exec.token (or callId) -> gate approval snapshot until computerTrack or tools/result */
   const approvedGates = new Map()
   const gateKeyOf = (exec) => (
     exec?.token !== undefined ? exec.token : (typeof exec?.callId === 'string' ? exec.callId : undefined)
@@ -197,11 +197,24 @@ export function install(rt) {
     if (info !== undefined) approvedGates.delete(key)
     return info
   }
-  const hasOtherActiveLeasedCall = (botId, excludeGate) => (
-    [...inFlight.values()].some(call => call.botId === botId)
-    || [...approvedGates.values()].some(info => info.botId === botId && info.awaitingAsk !== true)
-    || [...pendingGates].some(other => other !== excludeGate && other.botId === botId && other.leased === true)
+  const hasOtherAppLeaseHolder = (botId, appKey, excludeGate) => (
+    [...inFlight.values()].some(call => call.botId === botId && call.kind !== 'observe' && call.appKey === appKey)
+    || [...approvedGates.values()].some(info => info.botId === botId && info.awaitingAsk !== true && info.activeAppKey === appKey)
+    || [...pendingGates].some(other => other !== excludeGate && other.botId === botId && other.activeAppKey === appKey)
   )
+  const hasOtherForegroundLeaseHolder = (botId, excludeGate) => (
+    [...inFlight.values()].some(call => call.botId === botId && call.kind === 'foreground')
+    || [...approvedGates.values()].some(info => info.botId === botId && info.awaitingAsk !== true && info.activeForeground === true)
+    || [...pendingGates].some(other => other !== excludeGate && other.botId === botId && other.activeForeground === true)
+  )
+  const releaseCallLeases = (botId, taken, excludeGate) => {
+    if (taken?.tookAppKey !== undefined && !hasOtherAppLeaseHolder(botId, taken.tookAppKey, excludeGate)) {
+      leases.releaseApp(taken.tookAppKey, botId)
+    }
+    if (taken?.tookForeground === true && !hasOtherForegroundLeaseHolder(botId, excludeGate)) {
+      leases.releaseForeground(botId)
+    }
+  }
   /** @type {Map<string, string>} callId -> unsaved-always notice from pre-execute consent */
   const pendingNotices = new Map()
   const PENDING_NOTICES_MAX = 100
@@ -326,6 +339,8 @@ export function install(rt) {
     for (const key of revokeKeysOf(app)) {
       if ((pendingRevokes.get(appEpochKey(botId, key)) ?? 0) > 0) return true
     }
+    const nameKey = normName(app?.name)
+    if (nameKey !== '' && (pendingRevokes.get(appEpochKey(botId, `selector:${nameKey}`)) ?? 0) > 0) return true
     return false
   }
   const revokeKeysOf = (app) => {
@@ -981,6 +996,9 @@ export function install(rt) {
     const levelReason = levelRefusalReason(bot.id, { kind: callKind, method: callMethod }, bot.name)
     if (levelReason !== undefined) return refuse(levelReason)
     if (levelOf(bot) === 'full') return undefined
+    if (isAppRevoking(bot.id, app)) {
+      return refuse(`${bot.name} no longer has access to ${app.name}.`)
+    }
     const decisions = decisionsOf(bot.id, sessionId)
     const decision = decisions.get(app.key)
     if (decision === 'deny') return refuse(`The user did not allow ${bot.name} to use ${app.name}.`, COMPUTER_USER_DENIED_INFO)
@@ -1303,7 +1321,7 @@ export function install(rt) {
   }
   const consentProblem = (botId, app, consent, { signal, kind = 'background', method = 'the computer action', fallbackName } = {}) => {
     if (consent === undefined || signal?.aborted) return 'The computer-use consent was cancelled before it could be used.'
-    if (revokeEpochAdvanced(botId, app, consent.revoke)) return 'The computer-use consent was revoked or stopped before it could be used.'
+    if (isAppRevoking(botId, app) || revokeEpochAdvanced(botId, app, consent.revoke)) return 'The computer-use consent was revoked or stopped before it could be used.'
     const levelReason = levelRefusalReason(botId, { kind, method }, fallbackName)
     if (levelReason !== undefined) return levelReason
     if (hasDowngradeAfter(botId, consent.seq)) return 'A newer computer-use level replaced the consent before it could be used.'
@@ -1476,6 +1494,7 @@ export function install(rt) {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
     }
+    if (isAppRevoking(bot.id, app)) return deny()
     const stable = hasStableIdentity(app)
     // Legacy DSH can launch the app before returning its bundle ID. A matching
     // path alone cannot authorize that launch.
@@ -1648,7 +1667,7 @@ export function install(rt) {
     const gateTakeoverEpoch = botTakeoverEpochOf(bot.id)
     const gateRevokeEpochs = app !== undefined ? captureRevokeEpochs(bot.id, app) : undefined
     const gateAbort = new AbortController()
-    const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false, leased: false }
+    const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false }
     const previousSignal = exec.signal
     const combinedSignal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
     const gateInterruptedReason = (gateSignal = gateAbort.signal) => {
@@ -1670,6 +1689,12 @@ export function install(rt) {
     try {
       let handoffConsent
       // Every refusal is decided before a lease is taken.
+      if (call.provider === 'cua' && app !== undefined && app.tentative === true && level !== 'full') {
+        const selectorProbe = { key: app.key, name: app.name, id: nonEmpty(app.name), path: nonEmpty(app.name) }
+        if (isAppRevoking(bot.id, selectorProbe)) {
+          return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
+        }
+      }
       if (call.provider === 'cua' && app !== undefined && app.tentative !== true) {
         if (app.unknown === true) {
           return { kind: 'deny', reason: `Access to ${app.name} was revoked. Select it again with getApp.` }
@@ -1754,13 +1779,17 @@ export function install(rt) {
         }
       }
       if (call.kind !== 'observe' && freshPreNextApp !== undefined) {
+        const alreadyHeld = leases.holderOfApp(freshPreNextApp.key)?.botId === bot.id
         leases.takeApp(freshPreNextApp.key, bot.id, sessionId)
         currentCtl.app = freshPreNextApp.name
-        gate.leased = true
+        gate.activeAppKey = freshPreNextApp.key
+        if (!alreadyHeld) gate.tookAppKey = freshPreNextApp.key
       }
       if (call.kind === 'foreground') {
+        const alreadyHeld = leases.holderOfForeground()?.botId === bot.id
         leases.takeForeground(bot.id, sessionId)
-        gate.leased = true
+        gate.activeForeground = true
+        if (!alreadyHeld) gate.tookForeground = true
       }
       if (currentCtl.state === 'idle' || currentCtl.state === 'waiting') {
         currentCtl.state = 'bot'
@@ -1789,6 +1818,10 @@ export function install(rt) {
           revokeEpochs: gateRevokeEpochs,
           fallbackName: bot.name,
           awaitingAsk: false,
+          tookAppKey: gate.tookAppKey,
+          tookForeground: gate.tookForeground,
+          activeAppKey: gate.activeAppKey,
+          activeForeground: gate.activeForeground,
         })
       } else if (isAsk) {
         // Do not hold leases while DSH waits on a downstream approval prompt;
@@ -1808,8 +1841,8 @@ export function install(rt) {
     } finally {
       pendingGates.delete(gate)
       exec.signal = previousSignal
-      if (gate.leased && !keepLease && !hasOtherActiveLeasedCall(bot.id, gate)) {
-        leases.releaseBot(bot.id)
+      if (!keepLease) {
+        releaseCallLeases(bot.id, gate, gate)
       }
       settleControl(bot.id)
     }
@@ -1832,7 +1865,7 @@ export function install(rt) {
   ctx.on('tools/result', (exec) => {
     const leftover = takeApprovedGate(exec)
     if (leftover === undefined) return
-    if (!hasOtherActiveLeasedCall(leftover.botId)) leases.releaseBot(leftover.botId)
+    releaseCallLeases(leftover.botId, leftover)
     settleControl(leftover.botId)
   })
   ctx.on('tools/execute', async function computerTrack(exec, next) {
@@ -1843,9 +1876,7 @@ export function install(rt) {
     if (botId === undefined || !rt.isBotSession(sessionId)) return next()
     const approved = takeApprovedGate(exec)
     const trackRefuse = (reason, info) => {
-      if (!hasOtherActiveLeasedCall(botId)) {
-        leases.releaseBot(botId)
-      }
+      releaseCallLeases(botId, approved)
       settleControl(botId)
       return {
         isError: true,
@@ -2295,6 +2326,7 @@ export function install(rt) {
     const prePath = nonEmpty(initialGrant?.path) ?? nonEmpty(initialGrant?.executablePath)
     const preWanted = normName(initialGrant?.name ?? appKey)
     const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
+    if (preWanted !== '') preAliases.add(`selector:${preWanted}`)
     markRevokeEpoch(botId, preAliases)
     const endPendingRevoke = beginPendingRevoke(botId, preAliases)
     let result

@@ -1094,3 +1094,92 @@ test('new call entering during revoke save is refused, same-callId inFlight call
     assert.match(w1Res.content[0]?.text ?? '', /is using/)
   }
 })
+
+test('macOS getApp refuses during pending revoke at gate, native consent, and handle resolution', async (t) => {
+  const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+  const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  const save = controlTransactionalSaves(rt)
+  const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
+  await save.started
+
+  // 1. computerGate blocks tentative getApp selector matching the revoking app.
+  const gateDecision = await gate(
+    { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-getapp-rev-gate', token: Symbol('tG') },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.equal(gateDecision.kind, 'deny')
+  assert.match(gateDecision.reason, /no longer has access/)
+
+  // 2. Native provider computerConsent callback denies instead of honoring the stale in-memory grant.
+  const consentRes = await consent({
+    agent: { id: 'w1', session: { id: 'w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes', id: 'com.apple.Notes' } }, options: [] }],
+  }, async () => assert.fail('computerConsent should answer'))
+  assert.equal(consentRes.answers[0].selected[0], 'Deny')
+
+  // 3. Even if provider returns a handle directly (cached provider session decision), consentAfterGetApp refuses it.
+  const trackRes = await track(
+    { name: 'cua', arguments: { method: 'getApp', params: { selector: 'OtherAlias' } }, agent: { id: 'w1' }, callId: 'c-getapp-rev-track' },
+    async () => ({ isError: false, value: { appHandle: 'h-rev-pending', pid: 45, name: 'Notes', bundleId: 'com.apple.Notes' } }),
+  )
+  assert.equal(trackRes.isError, true)
+  assert.match(trackRes.content[0]?.text ?? '', /no longer has access/)
+
+  save.release()
+  assert.equal(await revoking, true)
+  save.restore()
+})
+
+test('per-lease cleanup releases ask/throw leases despite concurrent observe and preserves other app turn leases', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Seed a second app (pid 61 -> Safari) alongside Notes (pid 60).
+  await track(
+    { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-seed-apps' },
+    async () => ({
+      isError: false,
+      structuredContent: {
+        windows: [
+          { window_id: 1, pid: 60, name: 'Notes', path: '/Applications/Notes.app' },
+          { window_id: 2, pid: 61, name: 'Safari', path: '/Applications/Safari.app' },
+        ],
+      },
+    }),
+  )
+
+  // Part 1: Concurrent observe call in inFlight does NOT keep an `ask` click's newly-taken leases alive.
+  const obsHold = deferred()
+  const obsStarted = deferred()
+  const obsExec = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-obs-conc', token: Symbol('tObs') }
+  assert.equal((await gate(obsExec, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const obsRun = track(obsExec, async () => { obsStarted.resolve(); await obsHold.promise; return { isError: false, content: [] } })
+  await obsStarted.promise
+
+  const askClick = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-ask-with-obs', token: Symbol('tAskObs') }
+  assert.equal((await gate(askClick, async () => ({ kind: 'ask' }))).kind, 'ask')
+  assert.equal(rt.computerLive().leases.length, 0, 'concurrent observe must not prevent releasing ask leases')
+
+  obsHold.resolve()
+  await obsRun
+
+  // Part 2: w1 holds an earlier turn app lease on Notes (pid 60); a refused click on Safari (pid 61)
+  // releases Safari's lease without releasing Notes's lease.
+  const notesClick = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-notes-ok', token: Symbol('tNotes') }
+  assert.equal((await gate(notesClick, async () => ({ kind: 'allow' }))).kind, 'allow')
+  assert.equal((await track(notesClick, async () => ({ isError: false, content: [] }))).isError, false)
+  assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Notes.app'), true)
+
+  const safariAc = new AbortController()
+  const safariClick = { name: 'cua_driver_native__click', arguments: { pid: 61 }, agent: { id: 'w1' }, callId: 'c-safari-abort', token: Symbol('tSafari'), signal: safariAc.signal }
+  assert.equal((await gate(safariClick, async () => ({ kind: 'allow' }))).kind, 'allow')
+  assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Safari.app'), true)
+  safariAc.abort()
+  const safariRes = await track(safariClick, async () => ({ isError: false, content: [] }))
+  assert.equal(safariRes.isError, true)
+  assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Safari.app'), false, 'aborted Safari call must release Safari lease')
+  assert.equal(rt.computerLive().leases.some(l => l.appKey === '/Applications/Notes.app'), true, 'earlier turn lease on Notes must stay intact')
+})
