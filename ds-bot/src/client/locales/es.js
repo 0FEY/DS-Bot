@@ -6,7 +6,7 @@ export const ES = {
   'This conversation log needs offline repair': 'El registro de esta conversación necesita reparación sin conexión',
   'This conversation log could not be read': 'No se pudo leer el registro de esta conversación',
   'Checking whether this conversation log can be repaired…': 'Comprobando si se puede reparar el registro de esta conversación…',
-  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': 'El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness, guarda una copia de seguridad y ejecuta el comando siguiente para recuperar tu historial.',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.': 'El registro original se conservó en solo lectura. Sal de DeepSeek Harness, ejecuta el comando siguiente para generar una copia .repaired, verifícala con --check y luego respalda el registro original y reemplázalo por el archivo .repaired antes de volver a abrir.',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': 'El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness y ejecuta el comando siguiente para inspeccionar el daño.',
   'Copy check command': 'Copiar comando de comprobación',
   'Copy repair command': 'Copiar comando de reparación',

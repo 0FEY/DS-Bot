@@ -2,6 +2,12 @@
 // errors across host runtime, CLI, and browser UI.
 
 /**
+ * Fixed, sanitized error message returned to remote/paired clients and SSE streams
+ * so local filesystem paths and shell recovery commands never cross trust boundaries.
+ */
+export const REMOTE_CORRUPT_SESSION_MESSAGE = 'This conversation log is corrupt and requires offline repair on the computer.'
+
+/**
  * Detect DSH persistence / format corruption errors across live Error instances,
  * serialized RemoteError payloads, and gateway/internal error objects.
  */

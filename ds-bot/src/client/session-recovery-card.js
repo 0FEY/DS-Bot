@@ -26,7 +26,6 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
   const copyTimerRef = useRef(0)
 
   const openCorrupt = openState === 'error' && isCorruptSessionError(openError)
-  const errorMessage = openCorrupt ? String(openError?.message ?? openError ?? '') : ''
 
   useEffect(() => () => { clearTimeout(copyTimerRef.current) }, [])
 
@@ -35,12 +34,12 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
       lastInspectKeyRef.current = ''
       return undefined
     }
-    const key = `${sessionId}\0${errorMessage}`
+    const key = sessionId
     if (lastInspectKeyRef.current === key) return undefined
     lastInspectKeyRef.current = key
     let cancelled = false
     setInspected({ sessionId, status: 'loading', record: null })
-    void Promise.resolve(actions.inspectSessionRecovery(sessionId, errorMessage)).then(
+    void Promise.resolve(actions.inspectSessionRecovery(sessionId)).then(
       (record) => {
         if (cancelled) return
         setInspected({ sessionId, status: 'done', record: record ?? null })
@@ -51,7 +50,7 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
       },
     )
     return () => { cancelled = true }
-  }, [sessionId, isTeamSession, openCorrupt, errorMessage, actions])
+  }, [sessionId, isTeamSession, openCorrupt, actions])
 
   if (!sessionId || !isTeamSession || openState === 'open') return null
 
@@ -96,10 +95,11 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
   const detail = loading
     ? t('Checking whether this conversation log can be repaired…')
     : repairable
-      ? t('The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.')
+      ? t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.')
       : t('The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.')
 
   const metaParts = []
+  if (record?.shell === 'powershell') metaParts.push('PowerShell')
   if (record?.violationSummary && record.violationSummary !== 'none') metaParts.push(record.violationSummary)
   if (record?.logPath) metaParts.push(record.logPath)
   const headMeta = metaParts.length > 0

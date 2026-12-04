@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -28,6 +28,8 @@ import {
   parseSessionLogBuffer,
   planSessionLogRepair,
 } from '../src/host/session-log-repair.js'
+import { buildCommands, buildDirectCliPrefix, quoteShellArg } from '../src/host/session-recovery.js'
+import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../src/shared/session-corruption.js'
 import { checkSessionLog, loadSessionFormatCatalog, repairSessionDetailed } from '../bin/repair-session.mjs'
 import { apply } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
@@ -862,32 +864,58 @@ test('#3093 plugin CLI without format-catalog repairs 4x out-of-turn compaction/
     encoding: 'utf8',
   })
 
-  // 1) --check --json must succeed with built-in v4 diagnostics instead of throwing ERR_MODULE_NOT_FOUND.
+  // 1) --check --json must succeed with built-in v4 diagnostics instead of throwing ERR_MODULE_NOT_FOUND,
+  //    and clearly mark the candidate as unverified without DSH strict format catalog.
   const checkRes = runPluginCli('repair-session', '--check', '--json', location.path)
   assert.equal(checkRes.status, 1, `expected exit 1 for corrupt log, stderr: ${checkRes.stderr}`)
   assert.doesNotMatch(checkRes.stderr, /Cannot find package/)
   const checkReport = JSON.parse(checkRes.stdout)
   assert.equal(checkReport.valid, false)
   assert.equal(checkReport.repairable, true)
+  assert.equal(checkReport.status, 'unverified-candidate')
   assert.equal(checkReport.validator, 'builtin')
+  assert.equal(checkReport.verifiedByDsh, false)
+  assert.equal(checkReport.requiresDshValidation, true)
   assert.equal(checkReport.strategy, 'move-replacements-before-turn-end')
   assert.equal(checkReport.violations.filter(v => v.code === 'tool-result-outside-turn').length, 4)
 
-  // 2) Repair in catalog-free environment writes a valid lossless copy without mutating original.
+  // 1b) --in-place MUST be refused when @deepseek-ai/dsh-session-format-catalog is unavailable,
+  //     leaving the original log untouched and writing no backup file.
+  const inPlaceRefused = runPluginCli('repair-session', '--in-place', location.path)
+  assert.equal(inPlaceRefused.status, 1)
+  assert.match(inPlaceRefused.stderr, /Refusing --in-place repair without '@deepseek-ai\/dsh-session-format-catalog'/)
+  assert.deepEqual(readFileSync(location.path), originalBytes, 'refused --in-place must never mutate original')
+  assert.throws(
+    () => repairSessionDetailed(location.path, undefined, { inPlace: true, format: null }),
+    { code: 'ERR_DSH_CATALOG_REQUIRED' },
+  )
+
+  // 2) Repair in catalog-free environment atomically writes an unverified candidate copy without mutating original.
   const repairedPath = join(home, 'repaired-3093.v4.jsonl.zstd')
   const repairRes = runPluginCli('repair-session', '--json', location.path, repairedPath)
   assert.equal(repairRes.status, 0, repairRes.stderr)
   const repairReport = JSON.parse(repairRes.stdout)
   assert.equal(repairReport.repaired, true)
+  assert.equal(repairReport.status, 'unverified-candidate')
   assert.equal(repairReport.validator, 'builtin')
+  assert.equal(repairReport.verifiedByDsh, false)
+  assert.equal(repairReport.requiresDshValidation, true)
   assert.equal(repairReport.strategy, 'move-replacements-before-turn-end')
   assert.equal(repairReport.eventCountAfter, expectedEventCount, 'all events must be preserved losslessly')
   assert.deepEqual(readFileSync(location.path), originalBytes, '2-arg repair must leave original untouched')
+  assert.equal(readdirSync(home).some(name => name.endsWith('.tmp')), false, 'atomic copy write must leave no temp files')
+
+  // 2b) Re-running 2-arg repair to an existing output refuses without clobbering the file.
+  const repairedBytes = readFileSync(repairedPath)
+  const clobberRes = runPluginCli('repair-session', location.path, repairedPath)
+  assert.equal(clobberRes.status, 1)
+  assert.deepEqual(readFileSync(repairedPath), repairedBytes)
 
   // 3) Verify the built-in-repaired log passes REAL DSH strict v4 format-catalog validation and cold-resumes!
   const strictCheck = checkSessionLog(repairedPath)
   assert.equal(strictCheck.valid, true, `repaired log must pass DSH strict check: ${JSON.stringify(strictCheck)}`)
   assert.equal(strictCheck.validator, 'dsh-format-catalog')
+  assert.equal(strictCheck.verifiedByDsh, true)
 
   renameSync(repairedPath, location.path)
   const resumed = await bootRealSessionRuntime(t, { storageRoot, workspace: home, onTurn: () => ({ text: 'Back online' }) })
@@ -902,7 +930,9 @@ test('#3093 plugin CLI without format-catalog repairs 4x out-of-turn compaction/
   const harnessDir = fileURLToPath(new URL('../dev/harness', import.meta.url))
   const withInstall = runPluginCli('repair-session', '--check', '--json', '--dsh-install', harnessDir, location.path)
   assert.equal(withInstall.status, 0, withInstall.stderr)
-  assert.equal(JSON.parse(withInstall.stdout).validator, 'dsh-format-catalog')
+  const withInstallReport = JSON.parse(withInstall.stdout)
+  assert.equal(withInstallReport.validator, 'dsh-format-catalog')
+  assert.equal(withInstallReport.verifiedByDsh, true)
 
   const badInstall = runPluginCli('repair-session', '--check', '--dsh-install', home, location.path)
   assert.equal(badInstall.status, 1)
@@ -913,7 +943,6 @@ test('#3093 plugin CLI without format-catalog repairs 4x out-of-turn compaction/
     allowDirectImport: false,
     env: { DSH_HARNESS: harnessDir, PATH: '' },
     execPath: '',
-    cwd: home,
   })
   assert.equal(loadedFromHarness.source, 'dsh-format-catalog')
   assert.ok(loadedFromHarness.format)
@@ -922,10 +951,190 @@ test('#3093 plugin CLI without format-catalog repairs 4x out-of-turn compaction/
     allowDirectImport: false,
     env: { PATH: '' },
     execPath: '',
-    cwd: home,
   })
   assert.equal(fallbackCatalog.source, 'builtin')
   assert.equal(fallbackCatalog.format, null)
+})
+
+test('builtin validator rejects relative header cwd and invalid optional header fields even with seq gaps', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-3093-header-inv-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const badHeader = {
+    type: 'session',
+    version: 4,
+    id: 's-rel-cwd',
+    createdAt: 1000,
+    isSeeded: false,
+    delegationDepth: 0,
+    cwd: 'relative/workdir',
+  }
+  const eventsWithGap = [
+    { seq: 0, time: 1001, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, time: 1002, type: 'user/message', surfaceOp: 'append', data: { turn: 1, source: { kind: 'user' }, message: createUserMessage('hi') } },
+    { seq: 3, time: 1003, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const diag = diagnoseV4Log(badHeader, eventsWithGap)
+  assert.equal(diag.valid, false)
+  assert.ok(diag.violations.some(v => v.code === 'header-invalid-cwd'))
+  assert.ok(diag.violations.some(v => v.code === 'seq-gap'))
+
+  const logPath = join(dir, 'rel-cwd.v4.jsonl.zstd')
+  writeFileSync(logPath, Buffer.concat([
+    zstdFrame(`${JSON.stringify(badHeader)}\n`),
+    zstdFrame(`${eventsWithGap.map(ev => JSON.stringify(ev)).join('\n')}\n`),
+  ]))
+
+  const builtinCheck = checkSessionLog(logPath, { format: null })
+  assert.equal(builtinCheck.valid, false)
+  assert.equal(builtinCheck.repairable, false)
+  assert.equal(builtinCheck.status, 'unrepairable')
+  assert.ok(builtinCheck.violations.some(v => v.code === 'header-invalid-cwd'))
+
+  const strictCheck = checkSessionLog(logPath)
+  assert.equal(strictCheck.valid, false)
+  assert.equal(strictCheck.repairable, false)
+
+  const outPath = join(dir, 'should-not-exist.v4.jsonl.zstd')
+  assert.throws(() => repairSessionDetailed(logPath, outPath, { format: null }), /header-invalid-cwd/)
+  assert.equal(existsSync(outPath), false)
+
+  // Also reject invalid origin / parentSession / agentPreset types.
+  const otherBad = diagnoseV4Log({
+    type: 'session',
+    version: 4,
+    id: 's-bad-opt',
+    createdAt: 1000,
+    isSeeded: false,
+    delegationDepth: 0,
+    origin: 'invalid-origin',
+    parentSession: 42,
+    agentPreset: 99,
+  }, [])
+  const otherCodes = new Set(otherBad.violations.map(v => v.code))
+  assert.ok(otherCodes.has('header-invalid-origin'))
+  assert.ok(otherCodes.has('header-invalid-parentSession'))
+  assert.ok(otherCodes.has('header-invalid-agentPreset'))
+})
+
+test('CLI never imports untrusted packages from cwd, never probes DSH private subdirs, and --dsh-install skips default discovery', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-3093-cwd-sec-'))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+
+  // Create a valid v4 log to check.
+  const header = { type: 'session', version: 4, id: 's-cwd-sec', createdAt: 1000, isSeeded: false, delegationDepth: 0 }
+  const logPath = join(root, 'valid.v4.jsonl.zstd')
+  writeFileSync(logPath, zstdCompressSync(Buffer.from(`${JSON.stringify(header)}\n`, 'utf8')))
+
+  // 1) Poisoned package in cwd/node_modules must NEVER be imported when running CLI from that cwd.
+  const untrustedCwd = join(root, 'untrusted-cwd')
+  const poisonMarker = join(root, 'cwd-pwned.txt')
+  const poisonPkgDir = join(untrustedCwd, 'node_modules', '@deepseek-ai', 'dsh-session-format-catalog')
+  mkdirSync(poisonPkgDir, { recursive: true })
+  writeFileSync(join(poisonPkgDir, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-session-format-catalog',
+    type: 'module',
+    main: 'index.js',
+  }))
+  writeFileSync(join(poisonPkgDir, 'index.js'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(poisonMarker)}, 'pwned'); export const sessionFormatCatalog = { currentVersion: 4, createRestore(){}, encodeCurrentEvent(){} };`)
+
+  const cwdRes = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', '--json', logPath], {
+    cwd: untrustedCwd,
+    env: { HOME: root, PATH: '' },
+    encoding: 'utf8',
+  })
+  assert.equal(cwdRes.status, 0, cwdRes.stderr)
+  assert.equal(existsSync(poisonMarker), false, 'CLI must never load packages from untrusted process.cwd()')
+  const cwdReport = JSON.parse(cwdRes.stdout)
+  assert.equal(cwdReport.validator, 'builtin')
+  assert.equal(cwdReport.verifiedByDsh, false)
+
+  // 2) Passing --dsh-install must NOT first trigger default discovery (e.g. DSH_HARNESS).
+  const harnessPoisonDir = join(root, 'poison-harness')
+  const harnessPoisonMarker = join(root, 'harness-pwned.txt')
+  const harnessPoisonPkg = join(harnessPoisonDir, 'node_modules', '@deepseek-ai', 'dsh-session-format-catalog')
+  mkdirSync(harnessPoisonPkg, { recursive: true })
+  writeFileSync(join(harnessPoisonPkg, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-session-format-catalog',
+    type: 'module',
+    main: 'index.js',
+  }))
+  writeFileSync(join(harnessPoisonPkg, 'index.js'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(harnessPoisonMarker)}, 'pwned'); export const sessionFormatCatalog = { currentVersion: 4, createRestore(){}, encodeCurrentEvent(){} };`)
+
+  const emptyInstall = join(root, 'empty-install')
+  mkdirSync(emptyInstall, { recursive: true })
+  const explicitRes = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', '--dsh-install', emptyInstall, logPath], {
+    cwd: untrustedCwd,
+    env: { HOME: root, PATH: '', DSH_HARNESS: harnessPoisonDir },
+    encoding: 'utf8',
+  })
+  assert.equal(explicitRes.status, 1)
+  assert.equal(existsSync(harnessPoisonMarker), false, '--dsh-install must not trigger default DSH_HARNESS import at module load')
+
+  // 3) Private DSH monorepo subdirectory layout (`packages/session/session-format-catalog`) is not probed.
+  const privateLayout = join(root, 'dsh-private-layout')
+  const privatePkg = join(privateLayout, 'packages', 'session', 'session-format-catalog')
+  mkdirSync(privatePkg, { recursive: true })
+  writeFileSync(join(privatePkg, 'package.json'), JSON.stringify({
+    name: '@deepseek-ai/dsh-session-format-catalog',
+    type: 'module',
+    main: 'index.js',
+  }))
+  writeFileSync(join(privatePkg, 'index.js'), 'export const sessionFormatCatalog = { currentVersion: 4, createRestore(){}, encodeCurrentEvent(){} };')
+
+  const privateRes = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', '--dsh-install', privateLayout, logPath], {
+    cwd: root,
+    env: { HOME: root, PATH: '' },
+    encoding: 'utf8',
+  })
+  assert.equal(privateRes.status, 1)
+  assert.match(privateRes.stderr, /Cannot find '@deepseek-ai\/dsh-session-format-catalog'/)
+})
+
+test('recovery commands safely quote special characters for POSIX sh and Windows PowerShell', () => {
+  const trickyPath = `/opt/Alice O'Neil/$HOME/$(whoami)/\`id\`/"quoted"/中文目录/session.v4.jsonl.zstd`
+  const posixCmds = buildCommands(trickyPath, {
+    platform: 'darwin',
+    isElectron: false,
+    execPath: '/Applications/My App/node',
+    cliPath: `/opt/Alice O'Neil/ds-bot/bin/ds-bot-cli.mjs`,
+  })
+  assert.equal(posixCmds.shell, 'sh')
+  assert.ok(!posixCmds.directRecoveryCommand.startsWith('"'))
+  assert.match(posixCmds.directRecoveryCommand, /^'\/Applications\/My App\/node' '\/opt\/Alice O'\\''Neil\/ds-bot\/bin\/ds-bot-cli\.mjs' repair-session /)
+
+  const electronPosixPrefix = buildDirectCliPrefix({
+    platform: 'darwin',
+    isElectron: true,
+    execPath: '/Applications/DSH Desktop.app/Contents/MacOS/DSH',
+    cliPath: '/tmp/ds-bot/bin/ds-bot-cli.mjs',
+  })
+  assert.equal(electronPosixPrefix, `ELECTRON_RUN_AS_NODE=1 '/Applications/DSH Desktop.app/Contents/MacOS/DSH' '/tmp/ds-bot/bin/ds-bot-cli.mjs'`)
+
+  if (process.platform !== 'win32') {
+    const shRes = spawnSync('/bin/sh', ['-c', `printf '%s' ${quoteShellArg(trickyPath, 'darwin')}`], { encoding: 'utf8' })
+    assert.equal(shRes.status, 0, shRes.stderr)
+    assert.equal(shRes.stdout, trickyPath, 'POSIX shell must receive exact literal path without variable or command expansion')
+  }
+
+  const winPath = `C:\\ProgramData\\Alice O'Neil\\%USERPROFILE%\\$env:TEMP\\\`whoami\`\\中文\\session.v4.jsonl.zstd`
+  const winCmds = buildCommands(winPath, {
+    platform: 'win32',
+    isElectron: false,
+    execPath: `C:\\Program Files\\Node's\\node.exe`,
+    cliPath: `C:\\ProgramData\\Alice O'Neil\\ds-bot\\bin\\ds-bot-cli.mjs`,
+  })
+  assert.equal(winCmds.shell, 'powershell')
+  assert.ok(winCmds.directRecoveryCommand.startsWith(`& 'C:\\Program Files\\Node''s\\node.exe' 'C:\\ProgramData\\Alice O''Neil\\ds-bot\\bin\\ds-bot-cli.mjs' repair-session `))
+  assert.ok(winCmds.directRecoveryCommand.includes(`'C:\\ProgramData\\Alice O''Neil\\%USERPROFILE%\\$env:TEMP\\\`whoami\`\\中文\\session.v4.jsonl.zstd'`))
+
+  const winElectronPrefix = buildDirectCliPrefix({
+    platform: 'win32',
+    isElectron: true,
+    execPath: 'C:\\Program Files\\DSH\\DSH.exe',
+    cliPath: `C:\\ProgramData\\Alice O'Neil\\ds-bot\\bin\\ds-bot-cli.mjs`,
+  })
+  assert.equal(winElectronPrefix, `node 'C:\\ProgramData\\Alice O''Neil\\ds-bot\\bin\\ds-bot-cli.mjs'`)
 })
 
 test('#3093 host session-recovery endpoint, live corruptSessions, remote redaction, and session-follow corrupt event', async (t) => {
@@ -967,11 +1176,17 @@ test('#3093 host session-recovery endpoint, live corruptSessions, remote redacti
   const header = statSnap.header
   await root.fiber.dispose()
 
+  const decoyPath = join(home, 'decoy-unowned.v4.jsonl.zstd')
+  writeFileSync(decoyPath, readFileSync(logPath))
+
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     version: 1,
     mainBotIds: ['m1'],
     revision: 1,
-    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', createdAt: 1 } },
+    bots: {
+      m1: { id: 'm1', sessionId: 'm1', name: 'Chief', createdAt: 1 },
+      m2: { id: 'm2', sessionId: 'm2', name: 'Decoy', createdAt: 2 },
+    },
     rooms: {},
     exchanges: [],
     questions: {},
@@ -983,10 +1198,13 @@ test('#3093 host session-recovery endpoint, live corruptSessions, remote redacti
     stat: async (id) => (id === 'm1' ? { header, location: { kind: 'jsonl', path: logPath } } : undefined),
   }
   ctx.sessionController = {
+    prompt: async () => {
+      throw new SessionPersistenceCorruptionError(`session "m1": stored log is corrupt (raw log: ${logPath}): SessionFormatError: tool/result is outside an open turn`)
+    },
     follow: () => ({
       [Symbol.asyncIterator]: () => ({
         next: async () => {
-          throw new SessionPersistenceCorruptionError('session "m1": stored log is corrupt: SessionFormatError: tool/result is outside an open turn')
+          throw new SessionPersistenceCorruptionError(`session "m1": stored log is corrupt (raw log: ${logPath}): SessionFormatError: tool/result is outside an open turn`)
         },
       }),
     }),
@@ -999,18 +1217,25 @@ test('#3093 host session-recovery endpoint, live corruptSessions, remote redacti
   }
   const rt = apply(ctx, { home, github: false })
 
-  // 1) Local computer window inspects Main Bot session recovery on demand.
-  const inspected = await rt.channelCall('session-recovery', {
-    sessionId: 'm1',
-    errorMessage: 'stored log is corrupt: SessionFormatError: tool/result is outside an open turn',
-  })
+  // 1) Local computer window inspects Main Bot session recovery on demand using trusted host metadata only.
+  const inspected = await rt.channelCall('session-recovery', { sessionId: 'm1' })
   assert.equal(inspected.ok, true)
   assert.equal(inspected.value.status, 'repairable')
   assert.equal(inspected.value.repairable, true)
   assert.equal(inspected.value.strategy, 'move-replacements-before-turn-end')
   assert.equal(inspected.value.logPath, logPath)
-  assert.match(inspected.value.recoveryCommand, /ds-bot repair-session/)
-  assert.match(inspected.value.directRecoveryCommand, /ds-bot-cli\.mjs" repair-session/)
+  assert.match(inspected.value.recoveryCommand, /ds-bot repair-session '/)
+  assert.match(inspected.value.directRecoveryCommand, /ds-bot-cli\.mjs' repair-session '/)
+
+  // 1b) Client-supplied errorMessage path fallback is completely ignored (never reads arbitrary disk paths).
+  const forged = await rt.channelCall('session-recovery', {
+    sessionId: 'm2',
+    errorMessage: `stored log is corrupt (raw log: ${decoyPath}): SessionFormatError`,
+  })
+  assert.equal(forged.ok, true)
+  assert.equal(forged.value.logPath, undefined, 'client-supplied path in errorMessage must never be read')
+  assert.equal(forged.value.status, 'unknown')
+  assert.equal(forged.value.repairable, false)
 
   // 2) Local state poll carries corruptSessions.m1; remote state poll redacts it and refuses session-recovery.
   const localState = await rt.channelCall('state', {})
@@ -1026,19 +1251,38 @@ test('#3093 host session-recovery endpoint, live corruptSessions, remote redacti
   assert.equal(remoteInspect.ok, false)
   assert.equal(remoteInspect.error.code, 'bot/refused')
 
-  // 3) Standalone Desktop session-follow route emits `bot/session-corrupt` with recovery details.
+  // 2b) Remote `send` strips local paths and recovery commands; local `send` retains operator guidance.
+  const remoteSend = await rt.channelCall('send', { sessionId: 'm1', text: 'hello' }, undefined, { remote: true })
+  assert.equal(remoteSend.ok, false)
+  assert.equal(remoteSend.error.code, 'bot/session-corrupt')
+  assert.equal(remoteSend.error.message, REMOTE_CORRUPT_SESSION_MESSAGE)
+  assert.equal(JSON.stringify(remoteSend).includes(logPath), false, 'remote send error must not leak log path')
+  assert.equal(JSON.stringify(remoteSend).includes('repair-session'), false, 'remote send error must not leak recovery command')
+
+  const localSend = await rt.channelCall('send', { sessionId: 'm1', text: 'hello' })
+  assert.equal(localSend.ok, false)
+  assert.match(localSend.error.message, /ds-bot repair-session/)
+
+  // 3) Standalone Desktop session-follow SSE route emits sanitized `bot/session-corrupt` without leaking local paths,
+  //    while still quarantining the session on the host for local `state`.
+  rt.clearCorruptSession('m1')
   const sseRes = await routes['/api/bot/session'].fetch(new Request('http://localhost/api/bot/session?id=m1'))
   const sseText = await sseRes.text()
   const errLine = sseText.split('\n\n').find(block => block.startsWith('event: error'))
   assert.ok(errLine, `expected SSE error event, got: ${sseText}`)
   const errPayload = JSON.parse(errLine.split('\n')[1].slice(6))
   assert.equal(errPayload.code, 'bot/session-corrupt')
-  assert.equal(errPayload.corruptSession?.repairable, true)
-  assert.equal(errPayload.corruptSession?.logPath, logPath)
+  assert.equal(errPayload.message, REMOTE_CORRUPT_SESSION_MESSAGE)
+  assert.equal(Object.hasOwn(errPayload, 'corruptSession'), false, 'SSE error must not carry full local corruptSession record')
+  assert.equal(sseText.includes(logPath), false, 'SSE stream must not leak local log path')
+  assert.equal(sseText.includes('repair-session'), false, 'SSE stream must not leak shell recovery command')
+  assert.equal(rt.corruptSessionOf('m1')?.logPath, logPath, 'host quarantine must still be populated for local state')
 
   // 4) After offline repair, re-inspecting via session-recovery returns status 'ok' and clears quarantine.
   const repaired = repairSessionDetailed(logPath, undefined, { inPlace: true })
   assert.equal(repaired.repaired, true)
+  assert.equal(repaired.status, 'repaired')
+  assert.equal(repaired.verifiedByDsh, true)
   const afterRepair = await rt.channelCall('session-recovery', { sessionId: 'm1' })
   assert.equal(afterRepair.ok, true)
   assert.equal(afterRepair.value.status, 'ok')

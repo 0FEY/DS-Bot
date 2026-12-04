@@ -13,6 +13,7 @@
 //        Server-Sent Events: `frame` (one follow frame), `error` ({ code, message }), `end`
 //   POST api/bot `session-page` { sessionId, parent?, mode?, beforeSeq?, throughSeq?, maxMessages? }
 // Reading never wakes a Session: the follow is passive.
+import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../shared/session-corruption.js'
 import { errorCode } from './channel.js'
 import { redactDeep, streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
@@ -450,11 +451,12 @@ export function install(rt) {
                   const sid = follow.request.address.kind === 'session'
                     ? follow.request.address.sessionId
                     : follow.request.address.childSessionId
-                  const record = await rt.noteCorruptSession?.(sid, error).catch(() => undefined)
+                  await rt.noteCorruptSession?.(sid, error).catch(() => undefined)
+                  // Never leak local paths or shell recovery commands over the SSE stream;
+                  // the computer window reads full recovery details from local `state` / `session-recovery`.
                   write('error', {
                     code: 'bot/session-corrupt',
-                    message: mapped.message,
-                    ...(record === undefined ? {} : { corruptSession: record }),
+                    message: REMOTE_CORRUPT_SESSION_MESSAGE,
                   })
                 } else {
                   const code = errorCode(mapped)

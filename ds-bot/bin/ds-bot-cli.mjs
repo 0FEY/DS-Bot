@@ -361,9 +361,8 @@ export async function main(argv) {
     }
     try {
       const { checkSessionLog, loadSessionFormatCatalog, repairSessionDetailed, summarizeViolations } = await import('./repair-session.mjs')
-      const formatOptions = dshInstall !== undefined
-        ? { format: (await loadSessionFormatCatalog({ dshInstall })).format }
-        : {}
+      const catalog = await loadSessionFormatCatalog({ dshInstall })
+      const formatOptions = { format: catalog.format }
       if (checkOnly) {
         const report = checkSessionLog(positional[0], formatOptions)
         if (asJson) {
@@ -371,7 +370,7 @@ export async function main(argv) {
         } else if (report.valid) {
           console.log(`Session is valid (${report.eventCount} event(s)).`)
           if (report.validator === 'builtin') {
-            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; built-in check is not a substitute for strict DSH validation (pass --dsh-install <path> to validate with DSH).')
           }
         } else {
           console.error(`Session log has ${report.violations.length} violation(s): ${summarizeViolations(report.violations)}`)
@@ -384,12 +383,15 @@ export async function main(argv) {
             if (report.movedBlocks > 0) parts.push(`move ${report.movedBlocks} out-of-turn block(s)`)
             if (report.droppedOrphanToolResults > 0) parts.push(`drop ${report.droppedOrphanToolResults} orphan tool/result row(s)`)
             if (report.seqGapFixed) parts.push('renumber seq gaps')
-            console.error(`Repairable (${report.strategy}): ${parts.join(', ') || report.strategy}.`)
+            const label = report.verifiedByDsh
+              ? `Repairable (${report.strategy})`
+              : `Candidate repair available (${report.strategy}, unverified without DSH format catalog)`
+            console.error(`${label}: ${parts.join(', ') || report.strategy}.`)
           } else {
             console.error(`Not automatically repairable: ${report.reason ?? 'unknown reason'}`)
           }
           if (report.validator === 'builtin') {
-            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; --in-place is disabled until validated with --dsh-install <path>.')
           }
         }
         return report.valid ? 0 : 1
@@ -400,7 +402,7 @@ export async function main(argv) {
       } else if (!details.repaired) {
         console.log('Session already loads. No file written.')
         if (details.validator === 'builtin') {
-          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; built-in check is not a substitute for strict DSH validation.')
         }
       } else {
         const actions = []
@@ -411,12 +413,14 @@ export async function main(argv) {
         if (actions.length === 0) {
           actions.push(`Repaired session (${details.strategy}, ${details.eventCountAfter} event(s))`)
         }
-        const suffix = inPlace
-          ? `Original backup saved at ${details.backupPath}.`
-          : 'Original log unchanged.'
-        console.log(`${actions.join(' ')}. ${suffix}`)
-        if (details.validator === 'builtin') {
-          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+        if (details.status === 'unverified-candidate') {
+          console.log(`Wrote unverified candidate copy to ${details.outputPath} (${actions.join(' ')}). Original log unchanged.`)
+          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; verify this candidate copy with --check --dsh-install <path> and keep a backup before replacing the original log.')
+        } else {
+          const suffix = inPlace
+            ? `Original backup saved at ${details.backupPath}.`
+            : 'Original log unchanged.'
+          console.log(`${actions.join(' ')}. ${suffix}`)
         }
       }
       return 0

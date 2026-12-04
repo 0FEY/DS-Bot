@@ -5,6 +5,7 @@
 // Shared by the offline `ds-bot repair-session` CLI (which additionally gates every write
 // through `@deepseek-ai/dsh-session-format-catalog`) and host-side read-only diagnostics.
 import { readFile } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import * as zlib from 'node:zlib'
 import { extractRawLogPath, isCorruptSessionError } from '../shared/session-corruption.js'
@@ -453,6 +454,17 @@ export function diagnoseV4Log(header, events, { frameIssues = [] } = {}) {
   if (!isNonNegSafeInt(header.createdAt)) add('header-invalid-createdAt', -1, 'session', 'header createdAt must be a non-negative integer')
   if (!isNonNegSafeInt(header.delegationDepth)) add('header-invalid-delegationDepth', -1, 'session', 'header delegationDepth must be a non-negative integer')
   if (typeof header.isSeeded !== 'boolean') add('header-invalid-isSeeded', -1, 'session', 'header isSeeded must be boolean')
+  if (header.cwd !== undefined && (typeof header.cwd !== 'string' || !isAbsolute(header.cwd))) {
+    add('header-invalid-cwd', -1, 'session', 'format v4 header cwd must be absolute')
+  }
+  for (const key of ['parentSession', 'agentPreset']) {
+    if (header[key] !== undefined && typeof header[key] !== 'string') {
+      add(`header-invalid-${key}`, -1, 'session', `format v4 header ${key} must be a string`)
+    }
+  }
+  if (header.origin !== undefined && header.origin !== 'subagent') {
+    add('header-invalid-origin', -1, 'session', 'format v4 header origin must be "subagent"')
+  }
 
   // Build seq lookup so lifecycle & reference checks still run fail-all even if seq gaps exist.
   const eventBySeq = new Map()

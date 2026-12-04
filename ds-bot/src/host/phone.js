@@ -25,6 +25,7 @@ import {
 } from '../../link.js'
 import { BROWSER_ALLOWED } from '../shared/browser-endpoints.js'
 import { computerOnlyError, unclassifiedRemoteError } from '../shared/remote-endpoints.js'
+import { REMOTE_CORRUPT_SESSION_MESSAGE, isCorruptSessionError } from '../shared/session-corruption.js'
 
 const FILE = 'phone.json'
 const SERVER = /^wss?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/i
@@ -134,10 +135,11 @@ const invalid = message => Object.assign(new Error(message), { code: 'bot/invali
 export function remoteState(state, { browser = false } = {}) {
   if (!state || typeof state !== 'object') return state
   let next = state
-  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues')) {
+  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues') || Object.hasOwn(next, 'corruptSessions')) {
     next = { ...next }
     delete next.userQuestions
     delete next.sessionQueues
+    delete next.corruptSessions
   }
   if (next.phone && Object.hasOwn(next.phone, 'pairing')) {
     const phone = { ...next.phone }
@@ -406,11 +408,14 @@ export function install(rt) {
     const wanted = params?.state !== null && typeof params?.state === 'object' && !Array.isArray(params.state) ? params.state : undefined
     const before = rt.state.revision
     const answer = await serve(endpoint, params?.payload ?? null, signal)
-    const result = endpoint === 'state' && answer?.ok === true
-      ? { ...answer, value: remoteState(answer.value, { browser }) }
-      : endpoint === 'folders' && answer?.ok === true
-        ? { ...answer, value: remoteFolders(answer.value) }
-        : answer
+    const sanitizedAnswer = answer?.ok === false && isCorruptSessionError(answer.error)
+      ? { ok: false, error: { code: 'bot/session-corrupt', message: REMOTE_CORRUPT_SESSION_MESSAGE, details: {} } }
+      : answer
+    const result = endpoint === 'state' && sanitizedAnswer?.ok === true
+      ? { ...sanitizedAnswer, value: remoteState(sanitizedAnswer.value, { browser }) }
+      : endpoint === 'folders' && sanitizedAnswer?.ok === true
+        ? { ...sanitizedAnswer, value: remoteFolders(sanitizedAnswer.value) }
+        : sanitizedAnswer
     if (wanted === undefined || result?.ok !== true || rt.state.revision === before) return result
     const state = await serve('state', wanted, signal).then(answer => (answer?.ok === true ? answer.value : undefined), () => undefined)
     return state === undefined ? result : { ...result, state: remoteState(state, { browser }) }

@@ -6,7 +6,7 @@ export const ZH = {
   'This conversation log needs offline repair': '此对话日志需要离线修复',
   'This conversation log could not be read': '无法读取此对话日志',
   'Checking whether this conversation log can be repaired…': '正在检查此对话日志是否可修复…',
-  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': '原日志已以只读方式保留。退出 DeepSeek Harness、备份原文件后，运行下方命令恢复历史记录。',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.': '原日志已只读保留。退出 DeepSeek Harness，运行下方命令生成 .repaired 副本并用 --check 校验，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '原日志已以只读方式保留。退出 DeepSeek Harness 后运行下方命令检查损坏详情。',
   'Copy check command': '复制检查命令',
   'Copy repair command': '复制修复命令',

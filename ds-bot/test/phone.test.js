@@ -7,8 +7,9 @@ import { apply } from '../index.js'
 import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPair, parsePairingUri, randomToken } from '../link.js'
 import { startRelayServer } from '../../link/server/server.ts'
 import { fakeContext } from './fake-ctx.js'
-import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError } from '../src/host/phone.js'
+import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError, remoteState } from '../src/host/phone.js'
 import { COMPUTER_ONLY_ENDPOINTS, COMPUTER_ONLY_PREFIXES, TEAM_COMPUTER_PREFIX_EXCEPTIONS, TEAM_ENDPOINTS, isClassifiedEndpoint, isComputerOnlyEndpoint, isTeamEndpoint } from '../src/shared/remote-endpoints.js'
+import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../src/shared/session-corruption.js'
 
 const TEAM = {
   version: 1,
@@ -574,6 +575,64 @@ test('paired phones and browsers cannot opt into IM-only Antigravity artifacts (
     })
     assert.equal(result.error?.code, 'bot/forbidden', key)
     assert.equal(result.error?.message, 'Image outside workspace', key)
+    await client.close()
+  }
+})
+
+test('paired phones and browsers receive sanitized corrupt-session errors on send and never receive corruptSessions in state', async (t) => {
+  const relay = await startRelayServer()
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-corrupt-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const secretLogPath = join(home, 'private-dsh', 'sessions', 'm1', 'session.v4.jsonl.zstd')
+  const desk = open(home)
+  desk.ctx.sessionPersistence = {
+    stat: async () => ({ location: { kind: 'jsonl', path: secretLogPath } }),
+  }
+  desk.ctx.sessionController = {
+    prompt: async () => {
+      throw Object.assign(
+        new Error(`session "m1": stored log is corrupt (raw log: ${secretLogPath}): SessionFormatError: tool/result is outside an open turn`),
+        { name: 'SessionPersistenceCorruptionError' },
+      )
+    },
+  }
+  t.after(async () => {
+    await desk.ctx.dispose()
+    await relay.close()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  // remoteState helper strips corruptSessions from live feed payloads too.
+  const stripped = remoteState({ corruptSessions: { m1: { logPath: secretLogPath } }, bots: [] })
+  assert.equal(Object.hasOwn(stripped, 'corruptSessions'), false)
+
+  await desk.call('phone-set', { server: relay.url, on: true })
+  await until(() => desk.call('state', {}), state => state.value.phone.status === 'online')
+  for (const key of ['uri', 'browserUri']) {
+    const paired = await desk.call('phone-pair', {})
+    const offer = parsePairingUri(paired.value.pairing[key])
+    const { client } = phone(offer, { pairingCode: offer.code })
+    await client.connect()
+
+    const sendRes = await client.rpc('bot', {
+      endpoint: 'send',
+      payload: { sessionId: 'm1', text: 'hello' },
+    })
+    assert.equal(sendRes.ok, false, key)
+    assert.equal(sendRes.error?.code, 'bot/session-corrupt', key)
+    assert.equal(sendRes.error?.message, REMOTE_CORRUPT_SESSION_MESSAGE, key)
+    assert.equal(JSON.stringify(sendRes).includes(secretLogPath), false, `${key}: must not leak log path`)
+    assert.equal(JSON.stringify(sendRes).includes('repair-session'), false, `${key}: must not leak repair command`)
+
+    const stateRes = await client.rpc('bot', { endpoint: 'state', payload: {} })
+    assert.equal(stateRes.ok, true, key)
+    assert.equal(Object.hasOwn(stateRes.value, 'corruptSessions'), false, `${key}: state must redact corruptSessions`)
+    assert.equal(JSON.stringify(stateRes).includes(secretLogPath), false, `${key}: state must not leak log path`)
+
+    const recoveryRes = await client.rpc('bot', { endpoint: 'session-recovery', payload: { sessionId: 'm1' } })
+    assert.equal(recoveryRes.ok, false, key)
+    assert.equal(recoveryRes.error?.code, 'bot/refused', key)
+
     await client.close()
   }
 })

@@ -6,7 +6,7 @@ export const DE = {
   'This conversation log needs offline repair': 'Dieses Gesprächsprotokoll muss offline repariert werden',
   'This conversation log could not be read': 'Dieses Gesprächsprotokoll konnte nicht gelesen werden',
   'Checking whether this conversation log can be repaired…': 'Prüfe, ob dieses Gesprächsprotokoll repariert werden kann…',
-  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': 'Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, lege eine Sicherungskopie an und führe den folgenden Befehl aus, um den Verlauf wiederherzustellen.',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.': 'Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe sie mit --check, sichere das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die .repaired-Datei.',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': 'Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness und führe den folgenden Befehl aus, um den Schaden zu prüfen.',
   'Copy check command': 'Prüfbefehl kopieren',
   'Copy repair command': 'Reparaturbefehl kopieren',

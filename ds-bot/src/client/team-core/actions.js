@@ -521,10 +521,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     diagnostics: payload => call('diagnostics', payload),
     diagnosticsLog: () => call('diagnostics-log'),
     diagnosticsClear: () => call('diagnostics-clear'),
-    inspectSessionRecovery: (sessionId, errorMessage) => call('session-recovery', {
-      sessionId,
-      ...(typeof errorMessage === 'string' && errorMessage !== '' ? { errorMessage } : {}),
-    }),
+    inspectSessionRecovery: sessionId => call('session-recovery', { sessionId }),
     telemetryStatus: () => call('telemetry-status'),
     telemetryUpdate: patch => after(call('telemetry-update', patch)),
     telemetryResetId: () => call('telemetry-reset-id'),

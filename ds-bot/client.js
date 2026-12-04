@@ -54,7 +54,7 @@ var init_zh = __esm({
       "This conversation log needs offline repair": "此对话日志需要离线修复",
       "This conversation log could not be read": "无法读取此对话日志",
       "Checking whether this conversation log can be repaired…": "正在检查此对话日志是否可修复…",
-      "The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.": "原日志已以只读方式保留。退出 DeepSeek Harness、备份原文件后，运行下方命令恢复历史记录。",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.": "原日志已只读保留。退出 DeepSeek Harness，运行下方命令生成 .repaired 副本并用 --check 校验，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "原日志已以只读方式保留。退出 DeepSeek Harness 后运行下方命令检查损坏详情。",
       "Copy check command": "复制检查命令",
       "Copy repair command": "复制修复命令",
@@ -3845,7 +3845,7 @@ var init_ja = __esm({
       "This conversation log needs offline repair": "この会話ログはオフライン修復が必要です",
       "This conversation log could not be read": "この会話ログを読み込めませんでした",
       "Checking whether this conversation log can be repaired…": "この会話ログを修復できるか確認しています…",
-      "The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、バックアップを取った上で下のコマンドを実行して履歴を復旧してください。",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了して下のコマンドで .repaired コピーを作成し、--check で検証してから、元のログをバックアップして .repaired ファイルで置き換えた後に開き直してください。",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、下のコマンドを実行して破損内容を確認してください。",
       "Copy check command": "確認コマンドをコピー",
       "Copy repair command": "修復コマンドをコピー",
@@ -8090,7 +8090,7 @@ var init_ko = __esm({
       "This conversation log needs offline repair": "이 대화 로그는 오프라인 복구가 필요합니다",
       "This conversation log could not be read": "이 대화 로그를 읽을 수 없습니다",
       "Checking whether this conversation log can be repaired…": "이 대화 로그를 복구할 수 있는지 확인하는 중…",
-      "The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 백업을 보관한 뒤 아래 명령을 실행해 기록을 복구하세요.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 생성한 뒤 --check로 검증하세요. 이후 원본 로그를 백업하고 검증된 .repaired 파일로 교체한 다음 다시 여세요.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료한 뒤 아래 명령을 실행해 손상 내역을 확인하세요.",
       "Copy check command": "검사 명령 복사",
       "Copy repair command": "복구 명령 복사",
@@ -12380,7 +12380,7 @@ var init_es = __esm({
       "This conversation log needs offline repair": "El registro de esta conversación necesita reparación sin conexión",
       "This conversation log could not be read": "No se pudo leer el registro de esta conversación",
       "Checking whether this conversation log can be repaired…": "Comprobando si se puede reparar el registro de esta conversación…",
-      "The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.": "El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness, guarda una copia de seguridad y ejecuta el comando siguiente para recuperar tu historial.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.": "El registro original se conservó en solo lectura. Sal de DeepSeek Harness, ejecuta el comando siguiente para generar una copia .repaired, verifícala con --check y luego respalda el registro original y reemplázalo por el archivo .repaired antes de volver a abrir.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness y ejecuta el comando siguiente para inspeccionar el daño.",
       "Copy check command": "Copiar comando de comprobación",
       "Copy repair command": "Copiar comando de reparación",
@@ -16670,7 +16670,7 @@ var init_fr = __esm({
       "This conversation log needs offline repair": "Le journal de cette conversation nécessite une réparation hors ligne",
       "This conversation log could not be read": "Impossible de lire le journal de cette conversation",
       "Checking whether this conversation log can be repaired…": "Vérification de la réparabilité du journal de cette conversation…",
-      "The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, gardez une sauvegarde et exécutez la commande ci-dessous pour récupérer votre historique.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez-la avec --check, puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired avant de rouvrir.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness et exécutez la commande ci-dessous pour inspecter les dommages.",
       "Copy check command": "Copier la commande de vérification",
       "Copy repair command": "Copier la commande de réparation",
@@ -20915,7 +20915,7 @@ var init_de = __esm({
       "This conversation log needs offline repair": "Dieses Gesprächsprotokoll muss offline repariert werden",
       "This conversation log could not be read": "Dieses Gesprächsprotokoll konnte nicht gelesen werden",
       "Checking whether this conversation log can be repaired…": "Prüfe, ob dieses Gesprächsprotokoll repariert werden kann…",
-      "The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, lege eine Sicherungskopie an und führe den folgenden Befehl aus, um den Verlauf wiederherzustellen.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe sie mit --check, sichere das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die .repaired-Datei.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness und führe den folgenden Befehl aus, um den Schaden zu prüfen.",
       "Copy check command": "Prüfbefehl kopieren",
       "Copy repair command": "Reparaturbefehl kopieren",
@@ -34656,10 +34656,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     diagnostics: (payload) => call2("diagnostics", payload),
     diagnosticsLog: () => call2("diagnostics-log"),
     diagnosticsClear: () => call2("diagnostics-clear"),
-    inspectSessionRecovery: (sessionId, errorMessage) => call2("session-recovery", {
-      sessionId,
-      ...typeof errorMessage === "string" && errorMessage !== "" ? { errorMessage } : {}
-    }),
+    inspectSessionRecovery: (sessionId) => call2("session-recovery", { sessionId }),
     telemetryStatus: () => call2("telemetry-status"),
     telemetryUpdate: (patch) => after(call2("telemetry-update", patch)),
     telemetryResetId: () => call2("telemetry-reset-id"),
@@ -83663,6 +83660,7 @@ var SIDE_CSS = `
 `;
 
 // src/shared/session-corruption.js
+var REMOTE_CORRUPT_SESSION_MESSAGE = "This conversation log is corrupt and requires offline repair on the computer.";
 function isCorruptSessionError(error) {
   if (error === void 0 || error === null) return false;
   if (error.name === "SessionPersistenceCorruptionError" || error.name === "SessionFormatError") return true;
@@ -83692,7 +83690,6 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
   const lastInspectKeyRef = (0, import_react99.useRef)("");
   const copyTimerRef = (0, import_react99.useRef)(0);
   const openCorrupt = openState === "error" && isCorruptSessionError(openError);
-  const errorMessage = openCorrupt ? String(openError?.message ?? openError ?? "") : "";
   (0, import_react99.useEffect)(() => () => {
     clearTimeout(copyTimerRef.current);
   }, []);
@@ -83701,12 +83698,12 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
       lastInspectKeyRef.current = "";
       return void 0;
     }
-    const key = `${sessionId}\0${errorMessage}`;
+    const key = sessionId;
     if (lastInspectKeyRef.current === key) return void 0;
     lastInspectKeyRef.current = key;
     let cancelled = false;
     setInspected({ sessionId, status: "loading", record: null });
-    void Promise.resolve(actions.inspectSessionRecovery(sessionId, errorMessage)).then(
+    void Promise.resolve(actions.inspectSessionRecovery(sessionId)).then(
       (record2) => {
         if (cancelled) return;
         setInspected({ sessionId, status: "done", record: record2 ?? null });
@@ -83719,7 +83716,7 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
     return () => {
       cancelled = true;
     };
-  }, [sessionId, isTeamSession, openCorrupt, errorMessage, actions]);
+  }, [sessionId, isTeamSession, openCorrupt, actions]);
   if (!sessionId || !isTeamSession || openState === "open") return null;
   const localState = inspected?.sessionId === sessionId ? inspected : null;
   const record = localState?.record ?? hostRecord;
@@ -83749,8 +83746,9 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
   const repairCmd = record?.directRecoveryCommand || record?.recoveryCommand || FALLBACK_REPAIR_CMD;
   const primaryCmd = repairable ? repairCmd : checkCmd;
   const title = repairable ? t("This conversation log needs offline repair") : t("This conversation log could not be read");
-  const detail = loading ? t("Checking whether this conversation log can be repaired…") : repairable ? t("The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.") : t("The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.");
+  const detail = loading ? t("Checking whether this conversation log can be repaired…") : repairable ? t("The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.") : t("The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.");
   const metaParts = [];
+  if (record?.shell === "powershell") metaParts.push("PowerShell");
   if (record?.violationSummary && record.violationSummary !== "none") metaParts.push(record.violationSummary);
   if (record?.logPath) metaParts.push(record.logPath);
   const headMeta = metaParts.length > 0 ? (0, import_react99.createElement)("div", { className: "bt-recovery-meta" }, metaParts.join(" · ")) : null;

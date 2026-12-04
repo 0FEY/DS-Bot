@@ -6,7 +6,7 @@ export const KO = {
   'This conversation log needs offline repair': '이 대화 로그는 오프라인 복구가 필요합니다',
   'This conversation log could not be read': '이 대화 로그를 읽을 수 없습니다',
   'Checking whether this conversation log can be repaired…': '이 대화 로그를 복구할 수 있는지 확인하는 중…',
-  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': '원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 백업을 보관한 뒤 아래 명령을 실행해 기록을 복구하세요.',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.': '원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 생성한 뒤 --check로 검증하세요. 이후 원본 로그를 백업하고 검증된 .repaired 파일로 교체한 다음 다시 여세요.',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료한 뒤 아래 명령을 실행해 손상 내역을 확인하세요.',
   'Copy check command': '검사 명령 복사',
   'Copy repair command': '복구 명령 복사',

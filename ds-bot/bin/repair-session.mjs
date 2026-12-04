@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { closeSync, constants as fsConstants, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as zlib from 'node:zlib'
 import {
@@ -82,34 +82,53 @@ function normalizeAnchorFile(candidate) {
   return undefined
 }
 
+/**
+ * Verify that a resolved entrypoint belongs to a package whose nearest `package.json`
+ * actually declares `name === '@deepseek-ai/dsh-session-format-catalog'` before loading it.
+ */
+function verifyFormatCatalogEntry(entryPath) {
+  if (typeof entryPath !== 'string' || entryPath === '') return false
+  let real
+  try {
+    real = realpathSync(entryPath)
+  } catch {
+    return false
+  }
+  let dir = dirname(real)
+  for (;;) {
+    const manifestPath = join(dir, 'package.json')
+    if (existsSync(manifestPath)) {
+      const manifest = readJsonSafe(manifestPath)
+      return manifest?.name === FORMAT_CATALOG_PKG
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return false
+    dir = parent
+  }
+}
+
+function verifiedEntry(entryPath) {
+  return entryPath !== undefined && verifyFormatCatalogEntry(entryPath) ? entryPath : undefined
+}
+
 function findFormatCatalogFromAnchor(candidate) {
   const anchorFile = normalizeAnchorFile(candidate)
   if (anchorFile === undefined) return undefined
-  const anchorDir = dirname(anchorFile)
 
-  // Fast path: direct resolution from the anchor (covers hoisted npm/app/harness installs).
-  const direct = resolvePackageEntry(anchorFile, FORMAT_CATALOG_PKG)
+  // Fast path: public package resolution from the anchor (covers hoisted npm/app/harness installs).
+  const direct = verifiedEntry(resolvePackageEntry(anchorFile, FORMAT_CATALOG_PKG))
   if (direct !== undefined) return direct
 
-  // Check monorepo / CLI install sub-anchors without depending on undocumented internal files.
-  for (const rel of [
-    join('node_modules', '@deepseek-ai', 'dsh', 'package.json'),
-    join('apps', 'cli', 'package.json'),
-    join('packages', 'session', 'session-format-catalog', 'package.json'),
-  ]) {
-    const sub = join(anchorDir, rel)
-    if (!existsSync(sub)) continue
-    const pkg = readJsonSafe(sub)
-    if (pkg?.name === FORMAT_CATALOG_PKG) {
-      const entry = resolvePackageEntry(sub, '.') ?? join(dirname(sub), pkg.main ?? 'lib/index.js')
-      if (existsSync(entry)) return entry
-    }
-    const viaSub = resolvePackageEntry(sub, FORMAT_CATALOG_PKG)
-    if (viaSub !== undefined) return viaSub
+  // Direct package anchor (e.g. `--dsh-install` pointing at the format-catalog package itself).
+  const anchorManifest = existsSync(anchorFile) ? readJsonSafe(anchorFile) : undefined
+  if (anchorManifest?.name === FORMAT_CATALOG_PKG) {
+    const selfEntry = verifiedEntry(resolvePackageEntry(anchorFile, FORMAT_CATALOG_PKG) ?? resolvePackageEntry(anchorFile, '.'))
+    if (selfEntry !== undefined) return selfEntry
   }
 
-  // Bounded BFS over official `@deepseek-ai/dsh*` packages so strict pnpm symlink graphs
-  // (`@deepseek-ai/dsh` -> `dsh-session-persistence-jsonl` / `dsh-session-query` -> catalog) resolve cleanly.
+  // Bounded BFS over public `@deepseek-ai/dsh*` package manifests so strict pnpm symlink graphs
+  // (`@deepseek-ai/dsh` -> `dsh-session-persistence-jsonl` / `dsh-session-query` -> catalog)
+  // resolve cleanly without probing undocumented DSH internal subdirectories.
   const queue = []
   const visited = new Set()
   const enqueueManifest = (manifestPath) => {
@@ -128,7 +147,7 @@ function findFormatCatalogFromAnchor(candidate) {
   }
 
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-    const viaNext = resolvePackageEntry(next.anchor, FORMAT_CATALOG_PKG)
+    const viaNext = verifiedEntry(resolvePackageEntry(next.anchor, FORMAT_CATALOG_PKG))
     if (viaNext !== undefined) return viaNext
     const deps = new Set([
       ...Object.keys(next.manifest?.dependencies ?? {}),
@@ -137,11 +156,11 @@ function findFormatCatalogFromAnchor(candidate) {
     ])
     for (const dep of deps) {
       if (dep === FORMAT_CATALOG_PKG) {
-        const hit = resolvePackageEntry(next.anchor, FORMAT_CATALOG_PKG)
+        const hit = verifiedEntry(resolvePackageEntry(next.anchor, FORMAT_CATALOG_PKG))
         if (hit !== undefined) return hit
         const dir = packageDirFromAnchor(next.anchor, FORMAT_CATALOG_PKG)
         if (dir !== undefined) {
-          const hitFromDir = resolvePackageEntry(join(dir, 'package.json'), '.')
+          const hitFromDir = verifiedEntry(resolvePackageEntry(join(dir, 'package.json'), '.'))
           if (hitFromDir !== undefined) return hitFromDir
         }
         continue
@@ -183,7 +202,7 @@ async function discoverDoctorDshAnchor(env) {
   }
 }
 
-async function collectSearchAnchors({ dshInstall, env, execPath, cwd }) {
+async function collectSearchAnchors({ dshInstall, env, execPath }) {
   const candidates = []
   if (dshInstall !== undefined) {
     candidates.push(resolve(dshInstall))
@@ -191,20 +210,10 @@ async function collectSearchAnchors({ dshInstall, env, execPath, cwd }) {
   }
   if (env?.DSH_INSTALL) candidates.push(env.DSH_INSTALL)
   if (env?.DSH_HARNESS) candidates.push(env.DSH_HARNESS)
-  if (env === process.env) {
+  if (env === process.env && typeof env?.PATH === 'string' && env.PATH.trim() !== '') {
     const doctorAnchor = await discoverDoctorDshAnchor(env)
     if (doctorAnchor !== undefined) candidates.push(doctorAnchor)
   }
-  if (typeof env?.NODE_PATH === 'string' && env.NODE_PATH.trim() !== '') {
-    for (const part of env.NODE_PATH.split(delimiter)) {
-      const trimmed = part.trim()
-      if (trimmed !== '') {
-        candidates.push(trimmed)
-        if (basename(trimmed) === 'node_modules') candidates.push(dirname(trimmed))
-      }
-    }
-  }
-  if (typeof cwd === 'string' && cwd !== '') candidates.push(cwd)
   if (typeof execPath === 'string' && execPath !== '') {
     addAncestorCandidates(candidates, execPath)
     try {
@@ -217,16 +226,16 @@ async function collectSearchAnchors({ dshInstall, env, execPath, cwd }) {
 }
 
 /**
- * Dynamically locate and load `@deepseek-ai/dsh-session-format-catalog` without
- * crashing when `ds-bot` runs from a DSH plugin profile whose own `node_modules`
- * omits DSH's runtime packages. Falls back cleanly to `{ format: null, source: 'builtin' }`
- * unless an explicit `dshInstall` path was passed and failed to provide the package.
+ * Lazily locate and load `@deepseek-ai/dsh-session-format-catalog` from trusted or
+ * explicit sources (`ds-bot`'s own dependency tree, `--dsh-install`, `DSH_INSTALL`,
+ * `DSH_HARNESS`, installed `dsh` in PATH, or the running Node/DSH install prefix).
+ * Never uses `process.cwd()` as an implicit module resolution anchor, and never
+ * probes undocumented DSH internal subdirectories.
  */
 export async function loadSessionFormatCatalog({
   dshInstall,
   env = process.env,
   execPath = process.execPath,
-  cwd = process.cwd(),
   allowDirectImport = true,
 } = {}) {
   if (dshInstall === undefined && allowDirectImport !== false) {
@@ -236,11 +245,11 @@ export async function loadSessionFormatCatalog({
         return { format: mod.sessionFormatCatalog, source: 'dsh-format-catalog', resolvedPath: FORMAT_CATALOG_PKG }
       }
     } catch {
-      // Fall through to DSH installation discovery and built-in v4 validation.
+      // Fall through to trusted DSH installation discovery and built-in v4 diagnostics.
     }
   }
 
-  const candidates = await collectSearchAnchors({ dshInstall, env, execPath, cwd })
+  const candidates = await collectSearchAnchors({ dshInstall, env, execPath })
   for (const candidate of candidates) {
     const entryPath = findFormatCatalogFromAnchor(candidate)
     if (entryPath === undefined) continue
@@ -250,7 +259,7 @@ export async function loadSessionFormatCatalog({
         return { format: mod.sessionFormatCatalog, source: 'dsh-format-catalog', resolvedPath: entryPath }
       }
     } catch {
-      // Keep scanning other candidates.
+      // Keep scanning other trusted candidates.
     }
   }
 
@@ -260,7 +269,40 @@ export async function loadSessionFormatCatalog({
   return { format: null, source: 'builtin', resolvedPath: undefined }
 }
 
-const DEFAULT_CATALOG = await loadSessionFormatCatalog()
+let cachedSyncKey
+let cachedSyncFormat = null
+
+/**
+ * Lazy synchronous fallback for programmatic callers (`checkSessionLog` /
+ * `repairSessionDetailed`) that omit `{ format }`. Never executes at module import
+ * time and never inspects `process.cwd()`.
+ */
+function resolveDefaultFormatSync() {
+  const key = `${process.env.DSH_INSTALL ?? ''}\0${process.env.DSH_HARNESS ?? ''}`
+  if (cachedSyncKey === key) return cachedSyncFormat
+  const candidates = []
+  if (process.env.DSH_INSTALL) candidates.push(process.env.DSH_INSTALL)
+  if (process.env.DSH_HARNESS) candidates.push(process.env.DSH_HARNESS)
+  addAncestorCandidates(candidates, HERE)
+  let found = null
+  for (const candidate of new Set(candidates)) {
+    const entryPath = findFormatCatalogFromAnchor(candidate)
+    if (entryPath === undefined) continue
+    try {
+      const req = createRequire(entryPath)
+      const mod = req(entryPath)
+      if (isFormatCatalog(mod?.sessionFormatCatalog)) {
+        found = mod.sessionFormatCatalog
+        break
+      }
+    } catch {
+      // Continue scanning trusted candidates.
+    }
+  }
+  cachedSyncKey = key
+  cachedSyncFormat = found
+  return found
+}
 
 function validatorName(format) {
   return format ? 'dsh-format-catalog' : 'builtin'
@@ -294,6 +336,45 @@ function writeExclusiveSynced(filePath, bytes) {
     fsyncSync(fd)
   } finally {
     closeSync(fd)
+  }
+}
+
+/**
+ * Atomically create a new file at `targetPath` without overwriting an existing file
+ * and without leaving a partial file behind if writing is interrupted.
+ */
+function writeExclusiveAtomic(targetPath, bytes) {
+  if (existsSync(targetPath)) {
+    throw Object.assign(new Error(`EEXIST: file already exists, open '${targetPath}'`), { code: 'EEXIST' })
+  }
+  const tempPath = join(dirname(targetPath), `.${basename(targetPath)}.repair-${process.pid}-${randomBytes(4).toString('hex')}.tmp`)
+  writeExclusiveSynced(tempPath, bytes)
+  if (process.platform !== 'win32') {
+    try {
+      linkSync(tempPath, targetPath)
+      return
+    } catch (error) {
+      if (error?.code === 'EEXIST') throw error
+      if (error?.code !== 'EPERM' && error?.code !== 'ENOTSUP' && error?.code !== 'EXDEV' && error?.code !== 'ENOSYS') {
+        throw error
+      }
+      if (existsSync(targetPath)) {
+        throw Object.assign(new Error(`EEXIST: file already exists, open '${targetPath}'`), { code: 'EEXIST' })
+      }
+      renameSync(tempPath, targetPath)
+      return
+    } finally {
+      try { unlinkSync(tempPath) } catch { /* already moved or removed */ }
+    }
+  }
+  try {
+    if (existsSync(targetPath)) {
+      throw Object.assign(new Error(`EEXIST: file already exists, open '${targetPath}'`), { code: 'EEXIST' })
+    }
+    renameSync(tempPath, targetPath)
+  } catch (error) {
+    try { unlinkSync(tempPath) } catch { /* ignore */ }
+    throw error
   }
 }
 
@@ -357,11 +438,13 @@ function validateBytes(bytes, { compressed, format }) {
  * diagnostics with DSH's own strict v4 restore validator (when available) or built-in v4
  * round-trip validation, plus repairability preview.
  */
-export function checkSessionLog(input, { format = DEFAULT_CATALOG.format } = {}) {
+export function checkSessionLog(input, { format } = {}) {
   if (typeof zlib.zstdDecompressSync !== 'function' || typeof zlib.zstdCompressSync !== 'function') {
     throw new Error('Session repair requires Node.js with Zstandard support (Node 24 or later recommended).')
   }
-  const validator = validatorName(format)
+  const resolvedFormat = format === undefined ? resolveDefaultFormatSync() : format
+  const verifiedByDsh = Boolean(resolvedFormat)
+  const validator = validatorName(resolvedFormat)
   const originalBytes = readFileSync(input)
   let parsed
   try {
@@ -373,22 +456,24 @@ export function checkSessionLog(input, { format = DEFAULT_CATALOG.format } = {})
       repairable: false,
       status: 'parse-error',
       validator,
+      verifiedByDsh,
+      requiresDshValidation: !verifiedByDsh,
       input,
       eventCount: 0,
       violations: [{ code: 'parse-error', seq: -1, type: 'session', message }],
       reason: message,
     }
   }
-  if (parsed.header?.version !== 4 || (format && format.currentVersion !== 4)) {
+  if (parsed.header?.version !== 4 || (resolvedFormat && resolvedFormat.currentVersion !== 4)) {
     throw new Error('Session repair only supports v4 logs.')
   }
 
   const diag = diagnoseV4Log(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
   let dshError
-  if (format) {
+  if (resolvedFormat) {
     try {
       const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
-      restore(format, parsed.header, rawRows, 'current')
+      restore(resolvedFormat, parsed.header, rawRows, 'current')
     } catch (error) {
       dshError = error
     }
@@ -415,6 +500,8 @@ export function checkSessionLog(input, { format = DEFAULT_CATALOG.format } = {})
       repairable: false,
       status: 'ok',
       validator,
+      verifiedByDsh,
+      requiresDshValidation: !verifiedByDsh,
       input,
       sessionId: parsed.header.id,
       eventCount: parsed.events.length,
@@ -427,9 +514,9 @@ export function checkSessionLog(input, { format = DEFAULT_CATALOG.format } = {})
   let verifyReason = plan.reason
   if (plan.status === 'repairable') {
     try {
-      const repairedRows = encodeRows(plan.events, format)
-      if (format) {
-        restore(format, parsed.header, repairedRows, 'current')
+      const repairedRows = encodeRows(plan.events, resolvedFormat)
+      if (resolvedFormat) {
+        restore(resolvedFormat, parsed.header, repairedRows, 'current')
       } else {
         const bytes = serializeSessionLogRows(parsed.rawHeader, repairedRows, { compressed: parsed.compressed })
         validateBytes(bytes, { compressed: parsed.compressed, format: null })
@@ -440,11 +527,17 @@ export function checkSessionLog(input, { format = DEFAULT_CATALOG.format } = {})
     }
   }
 
+  const status = verifiedRepairable
+    ? (verifiedByDsh ? 'repairable' : 'unverified-candidate')
+    : 'unrepairable'
+
   return {
     valid: false,
     repairable: verifiedRepairable,
-    status: verifiedRepairable ? 'repairable' : 'unrepairable',
+    status,
     validator,
+    verifiedByDsh,
+    requiresDshValidation: !verifiedByDsh,
     input,
     sessionId: parsed.header.id,
     eventCount: parsed.events.length,
@@ -467,28 +560,43 @@ export function checkSessionLog(input, { format = DEFAULT_CATALOG.format } = {})
 
 /**
  * Repair a corrupt v4 session log file and return a detailed summary.
- * - Default (`inPlace: false`): writes a validated repaired copy to `output` (`flag: 'wx'`)
- *   and never modifies `input`.
- * - Explicit `inPlace: true`: writes an fsynced SHA-256-verified `.corrupt-<timestamp>.bak`
- *   backup beside `input` before atomically replacing `input`.
+ * - Default (`inPlace: false`): atomically writes a repaired copy to `output` (never
+ *   overwriting an existing target and never modifying `input`). When `@deepseek-ai/dsh-session-format-catalog`
+ *   is absent (`validator: 'builtin'`), the output is marked `status: 'unverified-candidate'`
+ *   so callers know DSH strict validation is still required before replacing the original.
+ * - Explicit `inPlace: true`: requires strict validation by `@deepseek-ai/dsh-session-format-catalog`
+ *   (refuses when `validator === 'builtin'`), then writes an fsynced SHA-256-verified
+ *   `.corrupt-<timestamp>.bak` backup beside `input` before atomically replacing `input`.
  */
-export function repairSessionDetailed(input, output, { inPlace = false, format = DEFAULT_CATALOG.format } = {}) {
+export function repairSessionDetailed(input, output, { inPlace = false, format } = {}) {
   if (typeof zlib.zstdDecompressSync !== 'function' || typeof zlib.zstdCompressSync !== 'function') {
     throw new Error('Session repair requires Node.js with Zstandard support (Node 24 or later recommended).')
   }
-  const validator = validatorName(format)
+  const resolvedFormat = format === undefined ? resolveDefaultFormatSync() : format
+  const verifiedByDsh = Boolean(resolvedFormat)
+  const validator = validatorName(resolvedFormat)
+
+  if (inPlace && !verifiedByDsh) {
+    throw Object.assign(
+      new Error(
+        `Refusing --in-place repair without '${FORMAT_CATALOG_PKG}': strict DSH validation is required before overwriting the original log. Write a candidate copy with two arguments (\`ds-bot repair-session <log> <output>\`) or pass --dsh-install <path>.`,
+      ),
+      { code: 'ERR_DSH_CATALOG_REQUIRED' },
+    )
+  }
+
   const originalBytes = readFileSync(input)
   const parsed = parseSessionLogBuffer(originalBytes)
-  if (parsed.header?.version !== 4 || (format && format.currentVersion !== 4)) {
+  if (parsed.header?.version !== 4 || (resolvedFormat && resolvedFormat.currentVersion !== 4)) {
     throw new Error('Session repair only supports v4 logs.')
   }
 
   let logValid = false
   let dshError
-  if (format) {
+  if (resolvedFormat) {
     const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
     try {
-      restore(format, parsed.header, rawRows, 'current')
+      restore(resolvedFormat, parsed.header, rawRows, 'current')
       logValid = true
     } catch (error) {
       dshError = error
@@ -503,6 +611,8 @@ export function repairSessionDetailed(input, output, { inPlace = false, format =
       repaired: false,
       status: 'ok',
       validator,
+      verifiedByDsh,
+      requiresDshValidation: !verifiedByDsh,
       input,
       sessionId: parsed.header.id,
       movedBlocks: 0,
@@ -527,16 +637,16 @@ export function repairSessionDetailed(input, output, { inPlace = false, format =
     throw Object.assign(new Error(message), { violations: plan.violations ?? [] })
   }
 
-  const repairedRows = encodeRows(plan.events, format)
-  if (format) restore(format, parsed.header, repairedRows, 'current')
+  const repairedRows = encodeRows(plan.events, resolvedFormat)
+  if (resolvedFormat) restore(resolvedFormat, parsed.header, repairedRows, 'current')
   const bytes = serializeSessionLogRows(parsed.rawHeader, repairedRows, { compressed: parsed.compressed })
-  validateBytes(bytes, { compressed: parsed.compressed, format })
+  validateBytes(bytes, { compressed: parsed.compressed, format: resolvedFormat })
 
   let backupPath
   let outputPath
   if (inPlace) {
     backupPath = createVerifiedBackup(input, originalBytes)
-    const tempPath = `${input}.repair-${process.pid}-${randomBytes(4).toString('hex')}.tmp`
+    const tempPath = join(dirname(input), `.${basename(input)}.repair-${process.pid}-${randomBytes(4).toString('hex')}.tmp`)
     try {
       writeExclusiveSynced(tempPath, bytes)
       renameSync(tempPath, input)
@@ -549,14 +659,16 @@ export function repairSessionDetailed(input, output, { inPlace = false, format =
     if (typeof output !== 'string' || output.length === 0) {
       throw new Error('An output file path is required unless --in-place is passed.')
     }
-    writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 })
+    writeExclusiveAtomic(output, bytes)
     outputPath = output
   }
 
   return {
     repaired: true,
-    status: 'repaired',
+    status: verifiedByDsh ? 'repaired' : 'unverified-candidate',
     validator,
+    verifiedByDsh,
+    requiresDshValidation: !verifiedByDsh,
     strategy: plan.strategy,
     input,
     outputPath,

@@ -12,6 +12,7 @@ import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
+import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../shared/session-corruption.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
 import { windowError } from './session-follow.js'
 
@@ -976,10 +977,7 @@ export function install(rt) {
             || rt.groupOwners.has(sessionId)
             || rt.pastOwners.has(sessionId)
           if (!known) return fail('Unknown Session', 'bot/not-found')
-          const hint = typeof body.errorMessage === 'string' && body.errorMessage.trim() !== ''
-            ? new Error(body.errorMessage.trim())
-            : undefined
-          const record = await rt.inspectCorruptSession?.(sessionId, hint)
+          const record = await rt.inspectCorruptSession?.(sessionId)
           return ok(record ?? { sessionId, status: 'unknown', repairable: false, violations: [], violationSummary: 'none' })
         }
         case 'session-trace':
@@ -1944,6 +1942,9 @@ export function install(rt) {
           return fail(`Unknown endpoint ${endpoint}`, 'bot/not-found')
       }
     } catch (error) {
+      if (remote && (error?.corruptSession !== undefined || rt.isCorruptSessionError?.(error))) {
+        return fail(REMOTE_CORRUPT_SESSION_MESSAGE, 'bot/session-corrupt')
+      }
       const code = errorCode(error)
       const message = error?.message ?? String(error)
       const details = error?.details && typeof error.details === 'object' ? error.details : {}

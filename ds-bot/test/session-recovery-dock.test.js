@@ -47,12 +47,13 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
       status: 'repairable',
       repairable: true,
       strategy: 'move-replacements-before-turn-end',
+      shell: 'sh',
       logPath: '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd',
       violationSummary: '4x tool-result-outside-turn',
-      checkCommand: 'ds-bot repair-session --check "/tmp/dsh/sessions/main-bot.v4.jsonl.zstd"',
-      recoveryCommand: 'ds-bot repair-session "/tmp/dsh/sessions/main-bot.v4.jsonl.zstd" "/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired"',
-      directCheckCommand: '"/Applications/DSH/node" "/tmp/plugin/bin/ds-bot-cli.mjs" repair-session --check "/tmp/dsh/sessions/main-bot.v4.jsonl.zstd"',
-      directRecoveryCommand: '"/Applications/DSH/node" "/tmp/plugin/bin/ds-bot-cli.mjs" repair-session "/tmp/dsh/sessions/main-bot.v4.jsonl.zstd" "/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired"',
+      checkCommand: "ds-bot repair-session --check '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd'",
+      recoveryCommand: "ds-bot repair-session '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd' '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired'",
+      directCheckCommand: "'/Applications/DSH/node' '/tmp/plugin/bin/ds-bot-cli.mjs' repair-session --check '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd'",
+      directRecoveryCommand: "'/Applications/DSH/node' '/tmp/plugin/bin/ds-bot-cli.mjs' repair-session '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd' '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired'",
     }
     const deferred = Promise.withResolvers()
     const props = {
@@ -70,18 +71,17 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
         corruptSessions: {},
       }),
       actions: {
-        inspectSessionRecovery: (sessionId, errorMessage) => {
-          inspectCalls.push({ sessionId, errorMessage })
+        inspectSessionRecovery: (...args) => {
+          inspectCalls.push(args)
           return deferred.promise
         },
       },
     }
 
-    // Initial render kicks off read-only inspection and displays the checking state.
+    // Initial render kicks off read-only inspection without forwarding client error text.
     const loadingTree = render(props)
     assert.equal(inspectCalls.length, 1)
-    assert.equal(inspectCalls[0].sessionId, 'main-bot')
-    assert.match(inspectCalls[0].errorMessage, /tool\/result is outside an open turn/)
+    assert.deepEqual(inspectCalls[0], ['main-bot'])
     assert.match(textOf(loadingTree), /Checking whether this conversation log can be repaired/)
 
     // Once inspection finishes, re-render shows the repairable guidance card & commands.
@@ -91,6 +91,7 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
     const readyTree = render(props)
     assert.equal(inspectCalls.length, 1, 'same session error must not loop inspection calls')
     assert.match(textOf(readyTree), /This conversation log needs offline repair/)
+    assert.match(textOf(readyTree), /\.repaired copy.*--check.*back up the original log.*replace it/i)
     assert.match(textOf(readyTree), /4x tool-result-outside-turn/)
     assert.match(textOf(readyTree), /\/tmp\/dsh\/sessions\/main-bot\.v4\.jsonl\.zstd/)
     const codeNodes = findAll(readyTree, n => n.type === 'code')
@@ -159,4 +160,26 @@ test('SessionRecoveryDock handles unrepairable, repaired-on-disk, standalone hos
     actions: {},
   })
   assert.equal(otherTree, null)
+
+  // 4) Windows PowerShell record labels the target shell explicitly.
+  const psTree = render({
+    sessionId: 'main-bot',
+    useRoster: (sel) => sel({
+      ...rosterBase,
+      corruptSessions: {
+        'main-bot': {
+          sessionId: 'main-bot',
+          status: 'repairable',
+          repairable: true,
+          shell: 'powershell',
+          logPath: 'C:\\ProgramData\\ds-bot\\m1.v4.jsonl.zstd',
+          violationSummary: '1x tool-result-outside-turn',
+          directRecoveryCommand: "& 'C:\\Program Files\\node.exe' 'C:\\ProgramData\\ds-bot\\ds-bot-cli.mjs' repair-session 'C:\\ProgramData\\ds-bot\\m1.v4.jsonl.zstd' 'C:\\ProgramData\\ds-bot\\m1.v4.jsonl.zstd.repaired'",
+        },
+      },
+    }),
+    actions: {},
+  })
+  assert.match(textOf(psTree), /PowerShell/)
+  assert.match(textOf(psTree), /& 'C:\\Program Files\\node\.exe'/)
 })
