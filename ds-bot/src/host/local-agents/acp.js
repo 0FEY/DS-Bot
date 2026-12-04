@@ -220,6 +220,16 @@ export class AcpEngine {
     return session?._peer === undefined || session._peer === this.peer
   }
 
+  retireRetainedForSession(peer, cliSessionId, generation) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return
+    for (const [key, entry] of this.retainedMcps) {
+      if (entry.peer !== peer || entry.cliSessionId !== cliSessionId) continue
+      if (generation !== undefined && entry.generation !== undefined && entry.generation > generation) continue
+      this.retainedMcps.delete(key)
+      entry.mcp?.close()
+    }
+  }
+
   spawnWorker(cwd, { isolated = false, isolatedEfforts = isolated, catalog } = {}) {
     return new AcpEngine(
       this.route,
@@ -849,9 +859,11 @@ export class AcpEngine {
       if (resumeId !== undefined) {
         const gen = this.bumpSessionGeneration(peer, resumeId)
         session._generation = gen
-        if (expectedRetainedEntry !== undefined && this.retainedMcps.get(String(dshSessionId)) === expectedRetainedEntry) {
-          expectedRetainedEntry.generation = gen
+        const retained = this.retainedMcps.get(String(dshSessionId))
+        if (retained !== undefined && retained.peer === peer && retained.cliSessionId === resumeId) {
+          retained.generation = gen
         }
+        openArgs.onGeneration?.({ peer, worker: this, cliSessionId: resumeId, generation: gen })
         if (mcp !== undefined && this.caps.mcpMode !== 'none') {
           onAttach?.({ peer, worker: this, cliSessionId: resumeId, mcp, generation: gen })
         }
@@ -940,7 +952,10 @@ export class AcpEngine {
           && this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) {
           closed = await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 }).then(() => true, () => false)
         }
-        if (closed) onAttach?.(undefined)
+        if (closed) {
+          this.retireRetainedForSession(peer, session.acpSessionId, session._generation)
+          onAttach?.(undefined, { unloaded: true })
+        }
         throw modeRefused(this.engine.name, preset)
       }
       // A model the agent does not take fails the turn: going on would answer with a
@@ -1277,13 +1292,14 @@ export class AcpEngine {
     if (session?.acpSessionId === undefined) return true
     if (!this.isSessionPeerCurrent(session)) return true
     const peer = session._peer ?? this.peer
-    if (!this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) return true
+    if (!this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) return false
     if (!this.caps.close) return false
     try {
       await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 })
       if (peer === this.peer && this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) {
         this.commands.delete(session.acpSessionId)
         this.sessionEfforts.delete(session.acpSessionId)
+        this.retireRetainedForSession(peer, session.acpSessionId, session._generation)
       }
       return true
     } catch {
@@ -1432,13 +1448,14 @@ export class AcpEngine {
     if (target !== this) return target.closeClaimedSession({ ...claimed, worker: target })
     const { peer, cliSessionId, generation } = claimed
     if (target.retired || peer === undefined || target.peer !== peer || peer.closeError !== undefined) return true
-    if (!target.isSessionGenerationCurrent(peer, cliSessionId, generation)) return true
+    if (!target.isSessionGenerationCurrent(peer, cliSessionId, generation)) return false
     if (!target.caps.close || typeof cliSessionId !== 'string' || cliSessionId === '') return false
     try {
       await peer.request('session/close', { sessionId: cliSessionId }, { timeout: 15_000 })
       if (peer === target.peer && target.isSessionGenerationCurrent(peer, cliSessionId, generation)) {
         target.commands.delete(cliSessionId)
         target.sessionEfforts.delete(cliSessionId)
+        target.retireRetainedForSession(peer, cliSessionId, generation)
       }
       return true
     } catch {
@@ -1489,10 +1506,13 @@ export class AcpEngine {
       entry.mcp?.close()
       return true
     }
-    if (alreadyUnloaded || !this.isSessionGenerationCurrent(entry.peer, entry.cliSessionId, entry.generation)) {
+    if (alreadyUnloaded) {
       if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
       entry.mcp?.close()
       return true
+    }
+    if (!this.isSessionGenerationCurrent(entry.peer, entry.cliSessionId, entry.generation)) {
+      return false
     }
     if (!this.caps.close || typeof entry.cliSessionId !== 'string' || entry.cliSessionId === '') {
       return false

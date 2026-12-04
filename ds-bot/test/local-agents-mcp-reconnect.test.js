@@ -1922,3 +1922,295 @@ test('R3 P2-1: spawnIsolatedWorker clones catalog so isolated available_commands
   assert.equal(noteText, 'ok: isolated commands check')
   assert.deepEqual(sharedEngine.catalog.commands, ['status', 'compact'], 'isolated worker available_commands_update must not mutate shared catalog.commands')
 })
+
+// ---------------------------------------------------------------------------
+// Regression tests for Cursor GPT-6.2 Sol Review R4 (P1-1..P1-3)
+// ---------------------------------------------------------------------------
+
+test('R4 P1-1: permission change during shared maintain() retry retires retained entry and falls back to isolated worker without losing MCP', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r4-p1-1-')))
+  const stateFile = join(cwd, 'acp-state.json')
+  const recordFile = join(cwd, 'rpc.jsonl')
+  const records = {}
+  let presetA = 'workspace-write'
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    preset: sessionId => (sessionId === 'a' ? presetA : 'workspace-write'),
+    acpArgs: ['--keep-loaded-mcp', `--state-file=${stateFile}`, '--record', recordFile],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const useTool = async (id, messages, replyId, result) => {
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const reply = toolResult(replyId, call.calls[0].id, result)
+    const answer = await send(id, [...messages, reply])
+    assert.equal(answer.text, `tool said: ${result}`)
+    return [...messages, reply]
+  }
+  const readRpcs = () => {
+    try {
+      return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    } catch {
+      return []
+    }
+  }
+
+  const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'initial A')
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const sharedEngine = liveA.engine
+  const sharedPid = sharedEngine.child.pid
+  const savedCliId = records.a.cliSessionId
+  const mcpA = liveA.mcp
+
+  await adapter.closeLive(liveA, { idle: true })
+  assert.equal(mcpA.server.listening, true)
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+  // Flip preset mid-open on attempt 0 of shared maintain() so openEngineSession tears down
+  // and retries; once session/close unloads savedCliId, attempt 1 must see the retired entry
+  // and fall back to an isolated worker instead of sending an empty-MCP session/load to sharedPid.
+  const origOpen = sharedEngine.open.bind(sharedEngine)
+  let flippedOnce = false
+  sharedEngine.open = async (sessionId, openArgs) => {
+    const session = await origOpen(sessionId, openArgs)
+    if (!flippedOnce && sessionId === 'a' && openArgs.expectedRetainedEntry !== undefined) {
+      flippedOnce = true
+      presetA = 'danger-full-access'
+    }
+    return session
+  }
+
+  const rpcStart = readRpcs().length
+  const noteText = await adapter.note('a', 'handoff during preset flip', AbortSignal.timeout(10_000))
+  assert.equal(noteText, 'ok: handoff during preset flip')
+  assert.equal(flippedOnce, true)
+  assert.equal(mcpA.server.listening, false, 'unloaded retained MCP must be retired and closed')
+  assert.equal(sharedEngine.retainedMcps.has('a'), false)
+
+  const sharedRpcs = readRpcs().slice(rpcStart).filter(entry => entry.pid === sharedPid && entry.params?.sessionId === savedCliId)
+  const closeIdx = sharedRpcs.findIndex(entry => entry.method === 'session/close')
+  assert.notEqual(closeIdx, -1, 'expected permission-change teardown to send session/close on shared peer')
+  const emptyLoadAfterClose = sharedRpcs
+    .slice(closeIdx + 1)
+    .filter(entry => entry.method === 'session/load' && (entry.params?.mcpServers?.length ?? 0) === 0)
+  assert.equal(emptyLoadAfterClose.length, 0, 'retry must never send empty-MCP session/load to shared peer after session/close')
+
+  // Next user turn attaches a fresh MCP on the same shared peer and executes call-tool cleanly (no Not connected).
+  await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'after-permission-retry')
+  assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+  assert.notEqual(adapter.live.get('a')?.mcp, mcpA)
+  assert.equal(adapter.live.get('b')?.engine.child.pid, sharedPid)
+})
+
+for (const closeKind of ['closeSession', 'closeRoute', 'dispose']) {
+  test(`R4 P1-2: explicit ${closeKind}() during paused shared maintain() terminates immediately without spawning an isolated worker`, async (t) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), `dsb-r4-p1-2-${closeKind}-`)))
+    const stateFile = join(cwd, 'acp-state.json')
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', `--state-file=${stateFile}`, '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    const hA1 = [user('m1', 'hello A')]
+    await send('a', hA1)
+    await send('b', [user('m1', 'keep warm B')])
+
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const sharedPid = sharedEngine.child.pid
+    await adapter.closeLive(liveA, { idle: true })
+    assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+    let isolatedSpawns = 0
+    const origSpawnIsolated = sharedEngine.spawnIsolatedWorker.bind(sharedEngine)
+    sharedEngine.spawnIsolatedWorker = (...args) => {
+      isolatedSpawns += 1
+      return origSpawnIsolated(...args)
+    }
+
+    let openEntered
+    let releaseOpen
+    const openPaused = new Promise((resolve) => { openEntered = resolve })
+    const origOpenFor = adapter.openFor.bind(adapter)
+    let intercepted = false
+    adapter.openFor = async (live, sessionId, opts) => {
+      if (!intercepted && sessionId === 'a' && opts?.expectedPeer !== undefined) {
+        intercepted = true
+        openEntered()
+        await new Promise((resolve) => { releaseOpen = resolve })
+      }
+      return origOpenFor(live, sessionId, opts)
+    }
+
+    const notePromise = adapter.note('a', 'cancelled maintenance note', AbortSignal.timeout(10_000))
+    await openPaused
+
+    if (closeKind === 'closeSession') {
+      await adapter.closeSession('a')
+    } else if (closeKind === 'closeRoute') {
+      await adapter.closeRoute('local-acp-fake')
+    } else {
+      await adapter.dispose()
+    }
+
+    const rpcsBeforeResume = readRpcs().length
+    const noteRejected = assert.rejects(
+      notePromise,
+      { code: closeKind === 'dispose' ? 'NO_ADAPTER' : 'LOCAL_AGENT_EXIT' },
+    )
+    releaseOpen()
+
+    await noteRejected
+    assert.equal(isolatedSpawns, 0, `${closeKind}() must never trigger isolated worker fallback`)
+    const promptsAfterResume = readRpcs().slice(rpcsBeforeResume).filter(entry => entry.method === 'session/prompt')
+    assert.equal(promptsAfterResume.length, 0, `${closeKind}() must never dispatch maintenance prompt after resume`)
+
+    if (closeKind === 'closeSession') {
+      assert.equal(adapter.live.get('b')?.engine.child.pid, sharedPid)
+    }
+  })
+}
+
+for (const closeMode of ['no-session-close', 'fail-session-close', 'caps-close']) {
+  test(`R4 P1-3: non-timeout session/load auth failure + concurrent close preserves MCP liveness so next turn succeeds (${closeMode})`, async (t) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), `dsb-r4-p1-3-${closeMode}-`)))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const modeArgs = closeMode === 'no-session-close'
+      ? ['--no-session-close']
+      : closeMode === 'fail-session-close'
+        ? ['--fail-session-close']
+        : []
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile, ...modeArgs],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'initial A')
+    await send('b', [user('m1', 'keep warm B')])
+
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const sharedPid = sharedEngine.child.pid
+    const savedCliId = records.a.cliSessionId
+    const mcpA = liveA.mcp
+
+    await adapter.closeLive(liveA, { idle: true })
+    assert.equal(mcpA.server.listening, true)
+    assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+    // Inject a deterministic non-timeout auth error on the next session/load for savedCliId
+    // and trigger a concurrent closeSession('a') while session/load is in flight.
+    const peer = sharedEngine.peer
+    const origRequest = peer.request.bind(peer)
+    let loadEntered
+    let rejectLoad
+    const loadStarted = new Promise((resolve) => { loadEntered = resolve })
+    let injected = false
+    peer.request = (method, params, opts) => {
+      if (!injected && method === 'session/load' && params?.sessionId === savedCliId) {
+        injected = true
+        loadEntered()
+        return new Promise((_, reject) => {
+          rejectLoad = () => reject(Object.assign(new Error('Unauthorized: authentication failed'), { code: -32001 }))
+        })
+      }
+      return origRequest(method, params, opts)
+    }
+
+    const rpcStart = readRpcs().length
+    const failedTurn = send('a', [...hA1, user('m3', 'auth failure turn')])
+    await loadStarted
+
+    const closing = adapter.closeSession('a')
+    const failedTurnCheck = assert.rejects(failedTurn, /Unauthorized|authentication|closed|moved on/i)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    rejectLoad()
+
+    await closing
+    await failedTurnCheck
+
+    if (closeMode === 'caps-close') {
+      const sentClose = readRpcs().slice(rpcStart).some(entry => entry.method === 'session/close' && entry.params?.sessionId === savedCliId)
+      assert.equal(sentClose, true, 'caps-close must actually send session/close rather than skipping due to bumped generation')
+      assert.equal(mcpA.server.listening, false, 'confirmed unload may close old loopback MCP listener')
+    } else {
+      assert.equal(mcpA.server.listening, true, 'loopback MCP listener must stay open when CLI unload is not confirmed')
+      assert.equal(sharedEngine.retainedMcps.has('a'), true)
+    }
+
+    // Next turn's tool call on the same shared peer must succeed (never `fetch failed`).
+    const hA2 = await useTool('a', [...hA1, user('m4', 'call-tool')], 'm5', 'after-auth-fail-close')
+    assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+    if (closeMode !== 'caps-close') {
+      assert.equal(adapter.live.get('a')?.mcp, mcpA)
+    }
+
+    // Also verify idle close after a non-timeout auth failure retains the MCP listener even with caps-close.
+    const currentMcp = adapter.live.get('a').mcp
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    assert.equal(currentMcp.server.listening, true)
+    let injectedIdle = false
+    peer.request = (method, params, opts) => {
+      if (!injectedIdle && method === 'session/load' && params?.sessionId === savedCliId) {
+        injectedIdle = true
+        return Promise.reject(Object.assign(new Error('Unauthorized: token expired'), { code: -32001 }))
+      }
+      return origRequest(method, params, opts)
+    }
+    await assert.rejects(send('a', [...hA2, user('m6', 'idle auth failure')]), { code: 'LOCAL_AGENT_SIGNIN' })
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    assert.equal(currentMcp.server.listening, true, 'idle close after non-timeout load error must retain MCP listener')
+    assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+    await useTool('a', [...hA2, user('m7', 'call-tool')], 'm8', 'after-idle-auth-fail')
+    assert.equal(adapter.live.get('a')?.mcp, currentMcp)
+    assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+  })
+}
