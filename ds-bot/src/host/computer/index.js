@@ -1079,10 +1079,13 @@ export function install(rt) {
   const driverSessionSeen = new Map()
   const driverSessionKey = (exec) => typeof exec.arguments?.session === 'string' ? exec.arguments.session : ''
   const startDriverSession = async (exec, key) => {
-    driverSessionSeen.set(key, Date.now())
+    driverSessionSeen.delete(key)
     if (key !== '') driverCursorOff.delete(key)
     try {
-      await ctx.tools?.get?.('cua_driver_native__start_session', exec.agent)?.execute(key === '' ? {} : { session: key }, exec)
+      const result = await ctx.tools?.get?.('cua_driver_native__start_session', exec.agent)?.execute(key === '' ? {} : { session: key }, exec)
+      if (!exec.signal?.aborted && result?.isError !== true) {
+        driverSessionSeen.set(key, Date.now())
+      }
     } catch {}
   }
   const ensureDriverSession = async (exec, call) => {
@@ -1102,9 +1105,11 @@ export function install(rt) {
   const ensureDriverCursorOff = async (exec, botId) => {
     const session = driverSessionOf(botId)
     if (driverCursorOff.has(session)) return
-    driverCursorOff.add(session)
     try {
-      await ctx.tools?.get?.('cua_driver_native__set_agent_cursor_enabled', exec.agent)?.execute({ session, enabled: false }, exec)
+      const result = await ctx.tools?.get?.('cua_driver_native__set_agent_cursor_enabled', exec.agent)?.execute({ session, enabled: false }, exec)
+      if (!exec.signal?.aborted && result?.isError !== true) {
+        driverCursorOff.add(session)
+      }
     } catch {}
   }
   const driverCursorPoint = async (exec, botId) => {
@@ -1541,7 +1546,10 @@ export function install(rt) {
       return { kind: 'deny', reason: `${bot.name} cannot use ${app.name}: that application is protected.` }
     }
     const gateStopEpoch = botStopEpochOf(bot.id)
-    const gateInterruptedReason = (gateSignal) => {
+    const gateAbort = new AbortController()
+    const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false }
+    const previousSignal = exec.signal
+    const gateInterruptedReason = (gateSignal = gateAbort.signal) => {
       const currentBot = rt.botOf(bot.id)
       if (controlOf(bot.id).state === 'user') {
         return `The user is operating the computer for ${currentBot?.name ?? bot.name}. Wait until they hand it back.`
@@ -1554,119 +1562,124 @@ export function install(rt) {
       }
       return undefined
     }
-    let handoffConsent
-    // Every refusal is decided before a lease is taken.
-    if (call.provider === 'cua' && app !== undefined && app.tentative !== true) {
-      if (app.unknown === true) {
-        return { kind: 'deny', reason: `Access to ${app.name} was revoked. Select it again with getApp.` }
+    const runDriverConsent = async (persist) => {
+      gate.waitingAsk = true
+      try {
+        return await driverConsent(exec, bot, sessionId, app, persist)
+      } finally {
+        gate.waitingAsk = false
       }
-      // macOS: DS Bot requires its own Always grant or a "This time" for this
-      // Session, so a revoke bites at once. A saved DSH decision can let getApp
-      // through without asking here; then the first real call asks by card.
-      if (level !== 'full') {
-        const decisions = decisionsOf(bot.id, sessionId)
-        const decision = decisions.get(app.key)
-        if (decision === 'deny') {
-          return { kind: 'deny', reason: `The user did not allow ${bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
+    }
+    pendingGates.add(gate)
+    try {
+      let handoffConsent
+      // Every refusal is decided before a lease is taken.
+      if (call.provider === 'cua' && app !== undefined && app.tentative !== true) {
+        if (app.unknown === true) {
+          return { kind: 'deny', reason: `Access to ${app.name} was revoked. Select it again with getApp.` }
         }
-        if (decision !== 'once' && grantFor(bot, app) === undefined) {
-          const verdict = await driverConsent(exec, bot, sessionId, app, hasStableIdentity(app))
+        // macOS: DS Bot requires its own Always grant or a "This time" for this
+        // Session, so a revoke bites at once. A saved DSH decision can let getApp
+        // through without asking here; then the first real call asks by card.
+        if (level !== 'full') {
+          const decisions = decisionsOf(bot.id, sessionId)
+          const decision = decisions.get(app.key)
+          if (decision === 'deny') {
+            return { kind: 'deny', reason: `The user did not allow ${bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
+          }
+          if (decision !== 'once' && grantFor(bot, app) === undefined) {
+            const verdict = await runDriverConsent(hasStableIdentity(app))
+            if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
+            handoffConsent = verdict.consent
+            if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
+          }
+        }
+      }
+      if (call.provider === 'cua-driver') {
+        if (DRIVER_REFUSED.has(call.method)) {
+          return { kind: 'deny', reason: `Bots may not use ${call.method}.` }
+        }
+        if (app === undefined) {
+          if (call.method === 'get_desktop_state') {
+            return { kind: 'deny', reason: 'Bots cannot capture the whole desktop. Call get_window_state for a window from list_windows.' }
+          }
+          if (!DRIVER_GLOBAL.has(call.method)) {
+            return { kind: 'deny', reason: 'Name the window from list_windows first.' }
+          }
+        } else if (app.unknown === true && DRIVER_LISTINGS.has(call.method)) {
+          // A listing filtered by a pid not seen yet is window metadata; its result records the app.
+        } else if (app.unknown === true) {
+          return { kind: 'deny', reason: `${bot.name} does not know ${app.name}. List the windows or apps first.` }
+        } else {
+          const verdict = await runDriverConsent(hasStableIdentity(app))
           if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
           handoffConsent = verdict.consent
           if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
         }
-      }
-    }
-    if (call.provider === 'cua-driver') {
-      if (DRIVER_REFUSED.has(call.method)) {
-        return { kind: 'deny', reason: `Bots may not use ${call.method}.` }
-      }
-      if (app === undefined) {
-        if (call.method === 'get_desktop_state') {
-          return { kind: 'deny', reason: 'Bots cannot capture the whole desktop. Call get_window_state for a window from list_windows.' }
-        }
-        if (!DRIVER_GLOBAL.has(call.method)) {
-          return { kind: 'deny', reason: 'Name the window from list_windows first.' }
-        }
-      } else if (app.unknown === true && DRIVER_LISTINGS.has(call.method)) {
-        // A listing filtered by a pid not seen yet is window metadata; its result records the app.
-      } else if (app.unknown === true) {
-        return { kind: 'deny', reason: `${bot.name} does not know ${app.name}. List the windows or apps first.` }
-      } else {
-        const verdict = await driverConsent(exec, bot, sessionId, app, hasStableIdentity(app))
-        if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
-        handoffConsent = verdict.consent
-        if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
-      }
-      const beforeDriverSetup = gateInterruptedReason()
-      if (beforeDriverSetup !== undefined) return { kind: 'deny', reason: beforeDriverSetup }
-      const gateAbort = new AbortController()
-      const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort }
-      const previousSignal = exec.signal
-      exec.signal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
-      pendingGates.add(gate)
-      try {
+        const beforeDriverSetup = gateInterruptedReason()
+        if (beforeDriverSetup !== undefined) return { kind: 'deny', reason: beforeDriverSetup }
+        exec.signal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
         injectDriverSession(exec, call, bot.id)
         await ensureDriverSession(exec, call)
-        const afterDriverSession = gateInterruptedReason(gateAbort.signal)
+        const afterDriverSession = gateInterruptedReason()
         if (afterDriverSession !== undefined) return { kind: 'deny', reason: afterDriverSession }
         await ensureDriverCursorOff(exec, bot.id)
-        const afterCursorOff = gateInterruptedReason(gateAbort.signal)
+        const afterCursorOff = gateInterruptedReason()
         if (afterCursorOff !== undefined) return { kind: 'deny', reason: afterCursorOff }
-      } finally {
-        pendingGates.delete(gate)
-        exec.signal = previousSignal
       }
-    }
-    const interrupted = gateInterruptedReason()
-    if (interrupted !== undefined) return { kind: 'deny', reason: interrupted }
-    const handoffLevelReason = levelRefusalReason(bot.id, call, bot.name)
-    if (handoffLevelReason !== undefined) return { kind: 'deny', reason: handoffLevelReason }
-    const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
-    if (requiresAppAuth) {
-      const currentBot = rt.botOf(bot.id)
-      if (handoffConsent !== undefined) {
-        const staleHandoff = consentProblem(bot.id, app, handoffConsent, handoffConsent)
-        if (staleHandoff !== undefined) return { kind: 'deny', reason: staleHandoff }
+      const interrupted = gateInterruptedReason()
+      if (interrupted !== undefined) return { kind: 'deny', reason: interrupted }
+      const handoffLevelReason = levelRefusalReason(bot.id, call, bot.name)
+      if (handoffLevelReason !== undefined) return { kind: 'deny', reason: handoffLevelReason }
+      const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
+      if (requiresAppAuth) {
+        const currentBot = rt.botOf(bot.id)
+        if (handoffConsent !== undefined) {
+          const staleHandoff = consentProblem(bot.id, app, handoffConsent, handoffConsent)
+          if (staleHandoff !== undefined) return { kind: 'deny', reason: staleHandoff }
+        }
+        const currentDecisions = decisionsOf(bot.id, sessionId)
+        const currentDecision = currentDecisions.get(app.key)
+        if (currentDecision === 'deny') {
+          return { kind: 'deny', reason: `The user did not allow ${currentBot?.name ?? bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
+        }
+        const stillAuthorized = levelOf(currentBot) === 'full'
+          || currentDecision === 'once'
+          || grantFor(currentBot, app) !== undefined
+        if (!stillAuthorized) {
+          return { kind: 'deny', reason: `${currentBot?.name ?? bot.name} no longer has access to ${app.name}.` }
+        }
       }
-      const currentDecisions = decisionsOf(bot.id, sessionId)
-      const currentDecision = currentDecisions.get(app.key)
-      if (currentDecision === 'deny') {
-        return { kind: 'deny', reason: `The user did not allow ${currentBot?.name ?? bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
+      if (call.kind !== 'observe' && app !== undefined) {
+        const held = leases.holderOfApp(app.key)
+        if (held !== undefined && held.botId !== bot.id) {
+          return { kind: 'deny', reason: `${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using ${app.name}. Try a different app, or wait until it is done.` }
+        }
       }
-      const stillAuthorized = levelOf(currentBot) === 'full'
-        || currentDecision === 'once'
-        || grantFor(currentBot, app) !== undefined
-      if (!stillAuthorized) {
-        return { kind: 'deny', reason: `${currentBot?.name ?? bot.name} no longer has access to ${app.name}.` }
+      const currentCtl = controlOf(bot.id)
+      if (call.kind === 'foreground') {
+        const held = leases.holderOfForeground()
+        if (held !== undefined && held.botId !== bot.id) {
+          return { kind: 'deny', reason: `${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using the foreground. Wait until it is done.` }
+        }
+        if (Date.now() >= currentCtl.allowForegroundUntil && userBusy()) {
+          currentCtl.state = 'waiting'
+          currentCtl.waitingFor = 'user-idle'
+          return { kind: 'deny', reason: 'The user is using the computer right now, so foreground actions wait. Try again later, or wait until they let you continue.' }
+        }
       }
-    }
-    if (call.kind !== 'observe' && app !== undefined) {
-      const held = leases.holderOfApp(app.key)
-      if (held !== undefined && held.botId !== bot.id) {
-        return { kind: 'deny', reason: `${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using ${app.name}. Try a different app, or wait until it is done.` }
+      if (call.kind !== 'observe' && app !== undefined) {
+        leases.takeApp(app.key, bot.id, sessionId)
+        currentCtl.app = app.name
       }
-    }
-    const currentCtl = controlOf(bot.id)
-    if (call.kind === 'foreground') {
-      const held = leases.holderOfForeground()
-      if (held !== undefined && held.botId !== bot.id) {
-        return { kind: 'deny', reason: `${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using the foreground. Wait until it is done.` }
+      if (call.kind === 'foreground') leases.takeForeground(bot.id, sessionId)
+      if (currentCtl.state === 'idle' || currentCtl.state === 'waiting') {
+        currentCtl.state = 'bot'
+        currentCtl.waitingFor = undefined
       }
-      if (Date.now() >= currentCtl.allowForegroundUntil && userBusy()) {
-        currentCtl.state = 'waiting'
-        currentCtl.waitingFor = 'user-idle'
-        return { kind: 'deny', reason: 'The user is using the computer right now, so foreground actions wait. Try again later, or wait until they let you continue.' }
-      }
-    }
-    if (call.kind !== 'observe' && app !== undefined) {
-      leases.takeApp(app.key, bot.id, sessionId)
-      currentCtl.app = app.name
-    }
-    if (call.kind === 'foreground') leases.takeForeground(bot.id, sessionId)
-    if (currentCtl.state === 'idle' || currentCtl.state === 'waiting') {
-      currentCtl.state = 'bot'
-      currentCtl.waitingFor = undefined
+    } finally {
+      pendingGates.delete(gate)
+      exec.signal = previousSignal
     }
     return next()
   })
@@ -1680,6 +1693,7 @@ export function install(rt) {
     }
     for (const gate of pendingGates) {
       if (gate.botId !== botId) continue
+      if (gate.waitingAsk) continue
       if (appKey !== undefined && gate.appKey !== appKey) continue
       gate.abort.abort(new Error('Stopped'))
     }
@@ -2150,7 +2164,7 @@ export function install(rt) {
     }
     return true
   }
-  const stopBot = async (botId) => {
+  const cancelBotComputer = (botId) => {
     markRevokeEpoch(botId)
     abortCalls(botId)
     leases.releaseBot(botId)
@@ -2158,10 +2172,16 @@ export function install(rt) {
     if (ctl.state !== 'user') ctl.state = 'idle'
     ctl.waitingFor = undefined
     for (const ask of [...pendingAsks.values()]) if (ask.botId === botId) ask.resolve('deny')
+  }
+  const stopBotWork = async (botId) => {
     await rt.stopChat?.(botId)
     for (const room of Object.values(state.rooms ?? {})) {
       if (room.members?.includes(botId)) await rt.stopMemberWork?.(room.id, botId)
     }
+  }
+  const stopBot = async (botId) => {
+    cancelBotComputer(botId)
+    await stopBotWork(botId)
     return true
   }
   async function computerEndpoint(endpoint, body, signal) {
@@ -2232,7 +2252,8 @@ export function install(rt) {
             ...[...pendingGates].map(gate => gate.botId),
             ...[...pendingAsks.values()].map(ask => ask.botId),
             ...[...control.entries()].filter(([, ctl]) => ctl.state === 'bot' || ctl.state === 'waiting').map(([id]) => id)])
-          for (const id of ids) await stopBot(id)
+          for (const id of ids) cancelBotComputer(id)
+          for (const id of ids) await stopBotWork(id)
           return true
         }
         return stopBot(String(body.botId ?? ''))

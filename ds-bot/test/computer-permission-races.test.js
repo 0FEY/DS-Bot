@@ -596,3 +596,142 @@ test('revoking app B with a shared executable path does not cancel distinct-ID a
   assert.equal(rt.botOf('w1').computer?.apps?.['com.example.appB'], undefined)
   save.restore()
 })
+
+test('stop all cancels a Bot saving an Always grant after its ask card closes and never reaches next()', async (t) => {
+  const { rt, gate } = await boot(t, { level: 'background' })
+  let reachedNext = false
+  const pending = gate(
+    { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-stop-all-during-grant-save' },
+    async () => { reachedNext = true; return 'allowed' },
+  )
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  const save = controlTransactionalSaves(rt)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await save.started
+  // Ask card is already closed and Bot control settled back to idle while recordGrant is saving.
+  assert.equal(Object.keys(rt.computerLive().asks).length, 0)
+  assert.equal(rt.computerLive().bots.w1?.state ?? 'idle', 'idle')
+  assert.equal(await rt.computerEndpoint('stop', { all: true }), true)
+  save.release()
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.equal(reachedNext, false)
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
+  assert.equal(rt.computerLive().leases.length, 0)
+  save.restore()
+})
+
+test('stop all synchronously cancels all Bots before awaiting stopChat on the first Bot', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  // Add a second Bot w2 on the same runtime.
+  rt.state.bots.w2 = { id: 'w2', name: 'Worker2', role: 'worker', computer: { level: 'full' } }
+  const origSelfOf = rt.selfOf
+  const origIsBotSession = rt.isBotSession
+  rt.selfOf = id => (id === 'w2' ? 'w2' : origSelfOf(id))
+  rt.isBotSession = id => (id === 'w2' ? true : origIsBotSession(id))
+  const w1Started = deferred()
+  const w1Hold = deferred()
+  const w2Started = deferred()
+  const w2Hold = deferred()
+  let w2Signal
+  ctx.tools = {
+    get: (name) => name === 'cua_driver_native__start_session'
+      ? {
+        execute: async (_args, exec) => {
+          if (exec.agent?.id === 'w1') { w1Started.resolve(); await w1Hold.promise }
+          else { w2Signal = exec.signal; w2Started.resolve(); await w2Hold.promise }
+        },
+      }
+      : undefined,
+  }
+  const stopChatHold = deferred()
+  const stopChatEntered = deferred()
+  rt.stopChat = async (botId) => {
+    if (botId === 'w1') {
+      stopChatEntered.resolve()
+      await stopChatHold.promise
+    }
+  }
+  let w1Reached = false
+  let w2Reached = false
+  const p1 = gate(
+    { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-stop-all-multi-1' },
+    async () => { w1Reached = true; return 'allowed' },
+  )
+  const p2 = gate(
+    { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w2' }, callId: 'c-stop-all-multi-2' },
+    async () => { w2Reached = true; return 'allowed' },
+  )
+  await Promise.all([w1Started.promise, w2Started.promise])
+  const stopping = rt.computerEndpoint('stop', { all: true })
+  await stopChatEntered.promise
+  // While stopChat(w1) is still blocked, w2 must ALREADY be cancelled and unable to enter next().
+  assert.equal(w2Signal?.aborted, true)
+  w2Hold.resolve()
+  const outcome2 = await p2
+  assert.equal(outcome2.kind, 'deny')
+  assert.equal(w2Reached, false)
+  stopChatHold.resolve()
+  w1Hold.resolve()
+  const outcome1 = await p1
+  assert.equal(await stopping, true)
+  assert.equal(outcome1.kind, 'deny')
+  assert.equal(w1Reached, false)
+  assert.equal(rt.computerLive().leases.length, 0)
+})
+
+test('aborted driver session init and cursor-off do not poison fresh cache for the next call', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  let startCalls = 0
+  let cursorCalls = 0
+  const firstStartEntered = deferred()
+  const firstStartHold = deferred()
+  ctx.tools = {
+    get: (name) => {
+      if (name === 'cua_driver_native__start_session') {
+        return {
+          execute: async (_args, exec) => {
+            startCalls += 1
+            if (startCalls === 1) {
+              firstStartEntered.resolve()
+              await firstStartHold.promise
+              if (exec.signal?.aborted) throw new Error('aborted')
+            }
+            return { isError: false }
+          },
+        }
+      }
+      if (name === 'cua_driver_native__set_agent_cursor_enabled') {
+        return {
+          execute: async () => {
+            cursorCalls += 1
+            return { isError: false }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const p1 = gate(
+    { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-abort-cache-1' },
+    async () => 'allowed',
+  )
+  await firstStartEntered.promise
+  assert.equal(await rt.computerEndpoint('stop', { botId: 'w1' }), true)
+  firstStartHold.resolve()
+  assert.equal((await p1).kind, 'deny')
+  assert.equal(startCalls, 1)
+  assert.equal(cursorCalls, 0)
+
+  // The next legitimate call must still run start_session and set_agent_cursor_enabled.
+  let reached = false
+  const p2 = await gate(
+    { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-abort-cache-2' },
+    async () => { reached = true; return 'allowed' },
+  )
+  assert.equal(p2, 'allowed')
+  assert.equal(reached, true)
+  assert.equal(startCalls, 2)
+  assert.equal(cursorCalls, 1)
+})
