@@ -1778,6 +1778,10 @@ test('shell permits API headers, branch names and project paths', async (t) => {
     'printf "API-只读\\n"',
     'printf "Header: X-API- test\\n"',
     'printf "X-API-: value\\n"',
+    'printf "api-\\n"',
+    'echo "api-文档"',
+    'git commit -m "fix api- 误拦"',
+    `echo '{"prefix":"api-","type":"inner-join"}'`,
     'echo "API-"',
     'echo api-',
     'echo "api-/"',
@@ -1825,6 +1829,7 @@ test('search tools permit ordinary api- content but still block protected API fi
   for (const [name, args] of [
     ['grep', { pattern: 'api-v2', path: project }],
     ['grep', { pattern: 'api-', path: project }],
+    ['grep', { pattern: 'api-', path: project, include: 'api-*' }],
     ['grep', { pattern: 'x-api-key', path: project }],
     ['grep', { pattern: 'api-tokens\\.json', path: project }],
     ['grep', { pattern: 'mcp\\.json', path: project }],
@@ -1844,9 +1849,26 @@ test('search tools permit ordinary api- content but still block protected API fi
     ['grep', { pattern: 'token', path: team, glob: '../api-tokens*' }],
     ['grep', { pattern: 'x', path: team, glob: '../coordination.sqlite*' }],
     ['grep', { pattern: 'token', path: team, glob: '../api-*' }],
+    ['grep', { pattern: 'token', path: team, include: '../api-tokens*' }],
+    ['grep', { pattern: 'x', path: team, include: '../coordination.sqlite*' }],
+    ['grep', { pattern: 'token', path: team, include: '../api-*' }],
+    ['grep', { pattern: 'token', path: team, include: '*.md', glob: '../api-*' }],
+    ['grep', { pattern: 'token', path: team, include: '../api-*', glob: '*.md' }],
   ]) {
     const res = await run(name, args, 'b', agent)
     assert.equal(res.ran, false, `${name} ${JSON.stringify(args)}`)
+    assert.match(res.error, /API token/)
+  }
+
+
+  writeFileSync(join(team, '..', 'api-tokens.json'), '{}')
+  const fileLink = join(project, 'api-file-link')
+  const dirLink = join(project, 'api-dir-link')
+  symlinkSync(join(team, '..', 'api-tokens.json'), fileLink)
+  symlinkSync(join(team, '..'), dirLink, 'dir')
+  for (const path of [join(team, '..', 'api-tokens.json'), join(team, '..'), fileLink, dirLink]) {
+    const res = await run('grep', { pattern: 'token', path }, 'b', agent)
+    assert.equal(res.ran, false, `grep path must stay protected: ${path}`)
     assert.match(res.error, /API token/)
   }
 })
@@ -1897,6 +1919,8 @@ test('shell and run_code block partial host API filenames that can continue', as
   for (const [label, command] of [
     ['PowerShell concatenation', "Get-Content ('api-' + 'tokens.json')"],
     ['PowerShell array join', "Get-Content (('api-','tokens.json') -join '')"],
+    ['PowerShell static concat', "Get-Content ([string]::Concat('api-', 'tokens.json'))"],
+    ['PowerShell static join', "Get-Content ([string]::Join('', 'api-', 'tokens.json'))"],
     ['nested interpreter concatenation', 'python3 -c "print(open(\'api-\'+\'tokens.json\').read())"'],
   ]) {
     await t.test(label, async () => {
@@ -1905,6 +1929,41 @@ test('shell and run_code block partial host API filenames that can continue', as
       assert.match(res.error, /API token/)
     })
   }
+})
+
+test('shell and run_code block dynamic API filename construction in scripts', async (t) => {
+  const { run, home, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = home
+  for (const [label, command] of [
+    ['python adjacent literals', `python3 -c "print(open('api-' 'tokens.json').read())"`],
+    ['python separator join', `python3 -c "print(open(''.join(['api-', 'tokens.json'])).read())"`],
+    ['node array join', `node -e "console.log(require('fs').readFileSync(['api-', 'tokens.json'].join(''),'utf8'))"`],
+    ['python percent formatting', `python3 -c "print(open('api-%s' % 'tokens.json').read())"`],
+    ['python formatted string', `python3 -c "x='tokens.json'; print(open(f'api-{x}').read())"`],
+    ['python variable concatenation', `python3 -c "x='api-'; print(open(x+'tokens.json').read())"`],
+  ]) {
+    await t.test(label, async () => {
+      const res = await run('bash', { command }, 'b', agent)
+      assert.equal(res.ran, false, command)
+      assert.match(res.error, /API token/)
+    })
+  }
+  for (const [label, code] of [
+    ['parenthesized concatenation', 'return ("api-") + "tokens.json"'],
+    ['array join', 'return ["api-", "tokens.json"].join("")'],
+    ['receiver join shape', 'return "".join(["api-", "tokens.json"])'],
+    ['concat method in parentheses', 'return ("api-").concat("tokens.json")'],
+    ['variable concatenation', 'const x = "api-"; return x + "tokens.json"'],
+  ]) {
+    await t.test(`run_code ${label}`, async () => {
+      const res = await run('run_code', { code }, 'b', agent)
+      assert.equal(res.ran, false, code)
+      assert.match(res.error, /API token/)
+    })
+  }
+  assert.deepEqual(await run('bash', { command: `python3 -c "print('api-文档')"` }, 'b', agent), { ran: true })
 })
 
 test('shell and run_code block host API filenames embedded in longer strings', async (t) => {

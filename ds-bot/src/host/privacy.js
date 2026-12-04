@@ -56,24 +56,79 @@ const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
 const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
 const API_FILE_MAX_LENGTH = Math.max(...API_FILE_NAMES.map(file => file.length))
 
+const searchPathPatterns = (name, args) => {
+  if (name === 'glob') return typeof args.pattern === 'string' && args.pattern !== '' ? [args.pattern] : []
+  return [...new Set([args.include, args.glob].filter(value => typeof value === 'string' && value !== ''))]
+}
+
+function shellQuoteStates(text) {
+  const states = new Uint8Array(text.length + 1)
+  let quote = 0
+  let escaped = false
+  for (let i = 0; i < text.length; i += 1) {
+    states[i] = quote
+    const ch = text[i]
+    if (quote === 1) {
+      if (ch === '\'') quote = 0
+      continue
+    }
+    if (quote === 2) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\' && i + 1 < text.length && '"\\$`'.includes(text[i + 1])) {
+        escaped = true
+      } else if (ch === '"') {
+        quote = 0
+      }
+      continue
+    }
+    if (ch === '\'') quote = 1
+    else if (ch === '"') quote = 2
+  }
+  states[text.length] = quote
+  return states
+}
+
 function referencesApiFile(text) {
   // Shell expansions and string operations can extend or trim a filename. Bare
   // `api-` alone is not such evidence; shell syntax after it may still continue it.
   const protectedName = name => API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))
-  let joinPositions
-  const skipSpace = (start) => {
-    let i = start
-    while (i < text.length && /\s/.test(text[i])) i += 1
-    return i
+  const quoteStates = shellQuoteStates(text)
+  const len = text.length
+  const joinAt = new Uint8Array(len)
+  for (const match of text.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
+    const at = match.index + match[0].length - 5
+    if (quoteStates[at] === 0) joinAt[at] = 1
   }
+  const boundaryAt = new Uint8Array(len)
+  for (let i = 0; i < len; i += 1) {
+    if (quoteStates[i] === 0 && ';\n|&'.includes(text[i])) boundaryAt[i] = 1
+  }
+  const nextJoin = new Int32Array(len + 1)
+  const nextBoundary = new Int32Array(len + 1)
+  const nextNonSpace = new Int32Array(len + 1)
+  let join = -1
+  let boundary = len
+  for (let i = len; i >= 0; i -= 1) {
+    if (i < len) {
+      if (joinAt[i] === 1) join = i
+      if (boundaryAt[i] === 1) boundary = i
+      nextNonSpace[i] = /\s/.test(text[i]) ? nextNonSpace[i + 1] : i
+    } else {
+      nextNonSpace[i] = len
+    }
+    nextJoin[i] = join
+    nextBoundary[i] = boundary
+  }
+  const skipSpace = start => nextNonSpace[start]
   const hasCompositionAfterQuote = (start) => {
     const i = skipSpace(start)
     if (text[i] === '+') return true
     if (text.slice(i, i + 7).toLowerCase() === '.concat' && text[skipSpace(i + 7)] === '(') return true
     if (text[i] === '.' && (text[skipSpace(i + 1)] === '\'' || text[skipSpace(i + 1)] === '"')) return true
     if (text[i] !== ',') return false
-    joinPositions ??= [...text.matchAll(/-join\b/gi)].map(match => match.index)
-    return joinPositions.some(position => position > start)
+    const joinPosition = nextJoin[start]
+    return joinPosition !== -1 && joinPosition < nextBoundary[start]
   }
   for (const match of text.matchAll(/api-/g)) {
     const at = match.index + match[0].length
@@ -83,6 +138,7 @@ function referencesApiFile(text) {
       continue
     }
     if ((text[at] === '\'' || text[at] === '"') && hasCompositionAfterQuote(at + 1)) return true
+    const quotedHere = quoteStates[match.index] !== 0
     let continued = ''
     for (let i = at; i < text.length; i += 1) {
       const ch = text[i]
@@ -92,10 +148,142 @@ function referencesApiFile(text) {
         if (continued.length > API_FILE_MAX_LENGTH) break
         continue
       }
-      if ('*?[{`$\\'.includes(ch)) return true
+      if (ch === '\\') {
+        if (!quotedHere) {
+          if (i + 1 < text.length && /[\w.-]/.test(text[i + 1])) continue
+          return true
+        }
+        break
+      }
+      if ('*?[{`$'.includes(ch)) return true
       break
     }
     if (continued !== '' && protectedName(`api-${continued}`)) return true
+  }
+  return false
+}
+
+function referencesApiFileInCode(code) {
+  if (typeof code !== 'string' || code === '') return false
+  const tokens = scanCodeTokens(code)
+  const len = tokens.length
+  if (len === 0) return false
+  const closeForOpen = new Int32Array(len).fill(-1)
+  const openForClose = new Int32Array(len).fill(-1)
+  const stack = []
+  const openBracket = { '(': ')', '[': ']', '{': '}' }
+  for (let i = 0; i < len; i += 1) {
+    const value = tokens[i].value
+    if (tokens[i].kind === 'punct' && value in openBracket) {
+      stack.push([value, i])
+    } else if (tokens[i].kind === 'punct' && (value === ')' || value === ']' || value === '}')) {
+      const top = stack.at(-1)
+      if (top !== undefined && openBracket[top[0]] === value) {
+        const [, open] = stack.pop()
+        closeForOpen[open] = i
+        openForClose[i] = open
+      }
+    }
+  }
+
+  const rangeDiff = new Int32Array(len + 1)
+  const markRange = (first, last) => {
+    if (first < 0 || last < first || first >= len) return
+    const end = Math.min(last, len - 1)
+    rangeDiff[first] += 1
+    rangeDiff[end + 1] -= 1
+  }
+  for (let i = 0; i < len; i += 1) {
+    const tok = tokens[i]
+    if (tok.kind === 'id' && /^(?:join|concat)$/i.test(tok.value)) {
+      if (tokens[i + 1]?.kind === 'punct' && tokens[i + 1].value === '(' && closeForOpen[i + 1] !== -1) {
+        markRange(i + 1, closeForOpen[i + 1])
+      }
+      if (tokens[i - 1]?.kind === 'punct' && tokens[i - 1].value === '.') {
+        const receiverEnd = i - 2
+        if ((tokens[receiverEnd]?.value === ')' || tokens[receiverEnd]?.value === ']') && openForClose[receiverEnd] !== -1) {
+          markRange(openForClose[receiverEnd], receiverEnd)
+        } else if (tokens[receiverEnd]?.kind === 'str') {
+          markRange(receiverEnd, receiverEnd)
+        }
+      }
+    }
+    if (tok.value === '-' && tokens[i + 1]?.kind === 'id' && tokens[i + 1].value.toLowerCase() === 'join') {
+      const before = i - 1
+      if ((tokens[before]?.value === ')' || tokens[before]?.value === ']') && openForClose[before] !== -1) {
+        markRange(openForClose[before], before)
+      }
+      const after = i + 2
+      if ((tokens[after]?.value === '(' || tokens[after]?.value === '[') && closeForOpen[after] !== -1) {
+        markRange(after, closeForOpen[after])
+      }
+    }
+  }
+  const inComposition = new Uint8Array(len)
+  let depth = 0
+  for (let i = 0; i < len; i += 1) {
+    depth += rangeDiff[i]
+    if (depth > 0) inComposition[i] = 1
+  }
+
+  const nextNonCloser = new Int32Array(len + 1)
+  nextNonCloser[len] = len
+  for (let i = len - 1; i >= 0; i -= 1) {
+    nextNonCloser[i] = (tokens[i].value === ')' || tokens[i].value === ']' || tokens[i].value === '}') ? nextNonCloser[i + 1] : i
+  }
+  const prevNonOpener = new Int32Array(len)
+  for (let i = 0; i < len; i += 1) {
+    prevNonOpener[i] = (tokens[i].value === '(' || tokens[i].value === '[' || tokens[i].value === '{') ? (i > 0 ? prevNonOpener[i - 1] : -1) : i
+  }
+  const composedAt = (idx) => {
+    if (inComposition[idx] === 1) return true
+    const nextIdx = nextNonCloser[idx + 1]
+    const next = tokens[nextIdx]
+    const prevIdx = idx > 0 ? prevNonOpener[idx - 1] : -1
+    const prev = prevIdx >= 0 ? tokens[prevIdx] : undefined
+    if (next?.kind === 'str' || prev?.kind === 'str') return true
+    if (next?.value === '+' || next?.value === '%' || prev?.value === '+' || prev?.value === '%') return true
+    if (next?.value === '.' && tokens[nextIdx + 1]?.kind === 'id' && /^(?:concat|join)$/i.test(tokens[nextIdx + 1].value)) return true
+    return false
+  }
+
+  const apiUse = (value) => {
+    const folded = fold(value)
+    const uses = []
+    for (let at = folded.indexOf('api-'); at !== -1; at = folded.indexOf('api-', at + 1)) {
+      const before = at === 0 ? '' : folded[at - 1]
+      if (before !== '' && /[\w.-]/.test(before)) continue
+      const after = at + 4 >= folded.length ? '' : folded[at + 4]
+      const bare = after === '' || !/[\w.-]/.test(after)
+      const dynamicTail = after === '$' || after === '%' || after === '{'
+      if (bare || dynamicTail) uses.push({ bare, dynamicTail })
+    }
+    return uses
+  }
+
+  const tainted = new Set()
+  for (let i = 0; i < len; i += 1) {
+    const tok = tokens[i]
+    if (tok.kind === 'str') {
+      const uses = apiUse(tok.value)
+      if (uses.some(use => use.dynamicTail)) return true
+      if (uses.some(use => use.bare) && composedAt(i)) return true
+      if (uses.some(use => use.bare)) {
+        const eqIdx = i > 0 ? prevNonOpener[i - 1] : -1
+        if (tokens[eqIdx]?.value === '=') {
+          const idIdx = eqIdx > 0 ? prevNonOpener[eqIdx - 1] : -1
+          if (tokens[idIdx]?.kind === 'id') tainted.add(tokens[idIdx].value)
+        }
+      }
+    }
+    if (tok.kind === 'id' && tainted.has(tok.value)) {
+      if (composedAt(i)) return true
+      const eqIdx = i > 0 ? prevNonOpener[i - 1] : -1
+      if (tokens[eqIdx]?.value === '=') {
+        const targetIdx = eqIdx > 0 ? prevNonOpener[eqIdx - 1] : -1
+        if (tokens[targetIdx]?.kind === 'id') tainted.add(tokens[targetIdx].value)
+      }
+    }
   }
   return false
 }
@@ -5160,8 +5348,7 @@ export function install(rt) {
         const searchBase = (hasDotDotSegment(expandedWhere) || hasDotDotSegment(base))
           ? (walkRealPosixSync(expandedWhere, base) ?? (base === undefined ? resolve(expandedWhere) : resolve(base, expandedWhere)))
           : (base === undefined ? expandedWhere : resolve(base, expandedWhere))
-        const pathPattern = name === 'glob' ? args.pattern : args.glob
-        if (typeof pathPattern === 'string' && pathPattern !== '') {
+        for (const pathPattern of searchPathPatterns(name, args)) {
           const vars = cache.getVars()
           const patMeta = expandShellTokenVariantsWithMeta(pathPattern.replace(/\\/g, '/'), vars, searchBase)
           const expandedPat = patMeta.values[0] ?? pathPattern.replace(/\\/g, '/')
@@ -5499,8 +5686,7 @@ export function install(rt) {
       const searchBase = (hasDotDotSegment(where) || hasDotDotSegment(base))
         ? (walkRealPosixSync(where, base) ?? (base === undefined ? resolve(where) : resolve(base, where)))
         : (base === undefined ? where : resolve(base, where))
-      const pathPattern = name === 'glob' ? args.pattern : args.glob
-      if (typeof pathPattern === 'string' && pathPattern !== '') {
+      for (const pathPattern of searchPathPatterns(name, args)) {
         const vars = cache.getVars()
         const patMeta = expandShellTokenVariantsWithMeta(pathPattern.replace(/\\/g, '/'), vars, searchBase)
         const expandedPat = patMeta.values[0] ?? pathPattern.replace(/\\/g, '/')
@@ -5542,7 +5728,8 @@ export function install(rt) {
         initialLocalVars,
         isCode: name === 'run_code',
       })
-      const mentionsApiFile = flats.some(flat => referencesApiFile(flat))
+      const scriptTexts = name === 'run_code' || name === 'pwsh' ? [rawText] : cache.getInlineScripts(rawText)
+      const mentionsApiFile = flats.some(flat => referencesApiFile(flat)) || scriptTexts.some(script => referencesApiFileInCode(script))
       if (name !== 'run_code' && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
       for (const file of [...protectedSet.files, ...protectedSet.filePrefixes, ...protectedSet.dirs]) {
         const spelled = asShell(file)
@@ -5675,8 +5862,7 @@ export function install(rt) {
       const searchBase = (hasDotDotSegment(where) || hasDotDotSegment(base))
         ? (walkRealPosixSync(where, base) ?? (base === undefined ? resolve(where) : resolve(base, where)))
         : (base === undefined ? where : resolve(base, where))
-      const pathPattern = name === 'glob' ? args.pattern : args.glob
-      if (typeof pathPattern === 'string' && pathPattern !== '') {
+      for (const pathPattern of searchPathPatterns(name, args)) {
         const vars = cache.getVars()
         const patMeta = expandShellTokenVariantsWithMeta(pathPattern.replace(/\\/g, '/'), vars, searchBase)
         const expandedPat = patMeta.values[0] ?? pathPattern.replace(/\\/g, '/')
@@ -5907,9 +6093,8 @@ export function install(rt) {
       await checkKeys(keys)
 
       // `grep`'s `pattern` searches file contents, not file paths; only validate
-      // path-like globs (`glob.pattern` or `grep.glob`).
-      const pathPattern = name === 'glob' ? args.pattern : args.glob
-      if (typeof pathPattern === 'string' && pathPattern !== '') {
+      // path-like globs (`glob.pattern`, `grep.include`, or legacy `grep.glob`).
+      for (const pathPattern of searchPathPatterns(name, args)) {
         const vars = cache.getVars()
         const normalizedPat = pathPattern.replace(/\\/g, '/')
         const patMeta = expandShellTokenVariantsWithMeta(normalizedPat, vars, searchBase)
