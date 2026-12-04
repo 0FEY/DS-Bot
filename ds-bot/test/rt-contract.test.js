@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { install as installPrivacy } from '../src/host/privacy.js'
 import {
+  TYPES_PATH,
   evaluateRtContract,
+  generateRtTypes,
+  isRtTypesFresh,
   loweredBaseline,
   readBaseline,
   scanRtContract,
@@ -12,6 +16,14 @@ import {
 const scan = scanRtContract()
 const baseline = readBaseline()
 const report = evaluateRtContract(scan, baseline)
+
+test('no unanalyzable dynamic rt accesses exist in host code', () => {
+  assert.deepEqual(
+    report.dynamicAccesses,
+    [],
+    `Found non-static dynamic rt accesses:\n${report.dynamicAccesses.join('\n')}\nUse direct rt.<member> access or static string literals so the AST contract guard can verify ownership.`,
+  )
+})
 
 test('every rt.<member> read in host code has a provider or documented external hook', () => {
   assert.deepEqual(
@@ -45,13 +57,32 @@ test('resolved legacy rt.* overwrites ratchet down the baseline', () => {
   )
 })
 
-test('rt-contract AST scanner handles assignments, Object.assign, spreads, defineProperty, destructuring, and reads', () => {
+test('committed src/host/rt-types.d.ts matches generated HostRuntime ownership map', () => {
+  assert.equal(
+    isRtTypesFresh(scan, baseline),
+    true,
+    'src/host/rt-types.d.ts is stale; run `node scripts/rt-contract.mjs --write-types` and commit it.',
+  )
+  const committed = readFileSync(TYPES_PATH, 'utf8')
+  assert.equal(committed, generateRtTypes(scan, baseline))
+  assert.match(committed, /\/\*\* @owner /)
+})
+
+test('production pack tools register rt.usePack and rt.dropPack as consumed members', () => {
+  assert.ok(scan.consumes.usePack?.includes('src/host/tools.js'), 'expected src/host/tools.js to consume rt.usePack')
+  assert.ok(scan.consumes.dropPack?.includes('src/host/tools.js'), 'expected src/host/tools.js to consume rt.dropPack')
+})
+
+test('rt-contract AST scanner handles assignments, Object.assign, spreads, defineProperty, destructuring, static computed keys, and reads', () => {
   const sample = scanSourceRtUsage('src/host/sample.js', `
-    export function install(rt) {
+    export function install(rt, cond) {
       const { alpha, beta } = rt
       rt.direct = 1
+      rt['staticWrite'] = 2
       rt.compound += 2
       rt.optionalRead?.()
+      rt['staticRead']()
+      rt[cond ? 'branchA' : 'branchB']()
       Object.assign(rt, {
         assigned: true,
         ...(typeof rt.condProvided === 'function' ? {} : { condProvided: () => {} }),
@@ -61,17 +92,62 @@ test('rt-contract AST scanner handles assignments, Object.assign, spreads, defin
       return alpha + beta
     }
   `)
+  assert.deepEqual(sample.dynamicAccesses, [])
   assert.deepEqual(
     [...sample.provided].sort(),
-    ['assigned', 'compound', 'condProvided', 'definedProp', 'definedPropsA', 'direct'],
+    ['assigned', 'compound', 'condProvided', 'definedProp', 'definedPropsA', 'direct', 'staticWrite'],
   )
   assert.deepEqual(
     [...sample.consumed].sort(),
-    ['alpha', 'beta', 'compound', 'condProvided', 'optionalRead'],
+    ['alpha', 'beta', 'branchA', 'branchB', 'compound', 'condProvided', 'optionalRead', 'staticRead'],
   )
 })
 
-test('rt-contract evaluator detects dangling reads, new overwrites, stale hooks, and ratchets', () => {
+test('rt-contract AST scanner fails closed on non-static dynamic rt accesses', () => {
+  const sample = scanSourceRtUsage('src/host/dynamic.js', `
+    export function install(rt, key, extra) {
+      const { ...rest } = rt
+      rt[key]()
+      rt[key] = 1
+      Object.assign(rt, extra)
+      Object.defineProperty(rt, key, { value: 1 })
+      Object.defineProperties(rt, extra)
+      return rest
+    }
+  `)
+  assert.equal(sample.dynamicAccesses.length, 6)
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('rest destructuring')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('dynamic computed read')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('dynamic computed write')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('Object.assign(rt, ...)')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('Object.defineProperty(rt, ...)')))
+  assert.ok(sample.dynamicAccesses.some(m => m.includes('Object.defineProperties(rt, ...)')))
+})
+
+test('rt-contract evaluator rejects Object.prototype member names instead of leaking inherited properties', () => {
+  const sample = scanSourceRtUsage('src/host/proto.js', `
+    export function install(rt) {
+      return [rt.constructor, rt.toString, rt.hasOwnProperty, rt['__proto__']]
+    }
+  `)
+  const consumes = Object.create(null)
+  const unprovided = Object.create(null)
+  for (const key of sample.consumed) {
+    consumes[key] = ['src/host/proto.js']
+    unprovided[key] = ['src/host/proto.js']
+  }
+  const res = evaluateRtContract(
+    { provides: {}, consumes, overwrites: {}, unprovided, dynamicAccesses: [] },
+    { overwrites: {}, externalHooks: {} },
+  )
+  assert.equal(res.danglingReads.length, 4)
+  assert.ok(res.danglingReads.some(m => m.includes('rt.constructor')))
+  assert.ok(res.danglingReads.some(m => m.includes('rt.toString')))
+  assert.ok(res.danglingReads.some(m => m.includes('rt.hasOwnProperty')))
+  assert.ok(res.danglingReads.some(m => m.includes('rt.__proto__')))
+})
+
+test('rt-contract evaluator detects dangling reads, new overwrites, stale hooks, dynamic accesses, and ratchets', () => {
   const syntheticScan = {
     provides: {
       foo: ['src/host/a.js'],
@@ -90,6 +166,7 @@ test('rt-contract evaluator detects dangling reads, new overwrites, stale hooks,
       typo: ['src/host/c.js'],
       validExt: ['src/host/c.js'],
     },
+    dynamicAccesses: ['src/host/c.js:10: dynamic computed read on rt'],
   }
   const syntheticBaseline = {
     overwrites: {
@@ -103,6 +180,7 @@ test('rt-contract evaluator detects dangling reads, new overwrites, stale hooks,
   }
 
   const res = evaluateRtContract(syntheticScan, syntheticBaseline)
+  assert.equal(res.dynamicAccesses.length, 1)
   assert.equal(res.danglingReads.length, 1)
   assert.match(res.danglingReads[0], /rt\.typo/)
   assert.equal(res.newOverwrites.length, 1)
@@ -112,8 +190,10 @@ test('rt-contract evaluator detects dangling reads, new overwrites, stale hooks,
   assert.equal(res.staleExternalHooks.length, 2)
 
   const tightened = loweredBaseline(syntheticBaseline, syntheticScan)
-  assert.deepEqual(tightened.overwrites, {})
-  assert.deepEqual(tightened.externalHooks, { validExt: 'test hook' })
+  assert.equal(Object.getPrototypeOf(tightened.overwrites), null)
+  assert.equal(Object.getPrototypeOf(tightened.externalHooks), null)
+  assert.deepEqual({ ...tightened.overwrites }, {})
+  assert.deepEqual({ ...tightened.externalHooks }, { validExt: 'test hook' })
 })
 
 test('privacy.install exports rt.isPrivacyScopedWork for groups visibility filtering', () => {
