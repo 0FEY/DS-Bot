@@ -148,7 +148,7 @@ export function install(rt) {
       return frame
     })
   }
-  const projectEvent = (address, event) => {
+  const projectEvent = (address, event, { live = false } = {}) => {
     if (groupAddress(address)) {
       if ((event?.type === 'agent/inbox/spliced' || event?.type === 'agent/inbox/note-spliced') && Array.isArray(event.data?.inserted)) {
         const id = ownerSession(address)
@@ -189,7 +189,19 @@ export function install(rt) {
     if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return event
     const sessionId = address.kind === 'session' ? address.sessionId : address.childSessionId
     const botMentions = rt.sessionMentionData?.(sessionId, event.seq)
-    return botMentions === undefined ? event : { ...event, botMentions }
+    const rpcId = event.type === 'user/message'
+      && event.data?.source?.kind === 'user'
+      && typeof event.data?.source?.rpcId === 'string'
+      && event.data.source.rpcId.trim() !== ''
+      ? event.data.source.rpcId.trim()
+      : ''
+    const durable = rpcId !== '' && rt.isUserMessageDurable?.(sessionId, rpcId, { liveFrame: live }) === true
+    if (botMentions === undefined && !durable) return event
+    return {
+      ...event,
+      ...(botMentions === undefined ? {} : { botMentions }),
+      ...(durable ? { durable: true } : {}),
+    }
   }
   const projectSource = (id, source, pending = false) => {
     if (source === null || typeof source !== 'object') return source
@@ -427,7 +439,7 @@ export function install(rt) {
                 if (!live) await waitForDemand()
                 const { address } = follow.request
                 const value = frame?.type === 'snapshot' ? withMentionRecords(address, frame, projectText)
-                  : frame?.type === 'event' ? { ...frame, event: projectEvent(address, frame.event) } : projectStream(address, frame, projectText)
+                  : frame?.type === 'event' ? { ...frame, event: projectEvent(address, frame.event, { live }) } : projectStream(address, frame, projectText)
                 if (stop.signal.aborted || !write('frame', value, { live })) break
                 if (frame?.type === 'snapshot') {
                   statsFollow?.baseline(frame)

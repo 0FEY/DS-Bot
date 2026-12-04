@@ -1526,9 +1526,11 @@ export function install(rt) {
                   callerRequestId,
                   body.sessionId,
                 )
-                return isConfirmedDurableNow(confirmed)
-                  ? ok(true)
-                  : fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+                if (isConfirmedDurableNow(confirmed)) {
+                  notifySendConfirmed(confirmed)
+                  return ok(true)
+                }
+                return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
               }
             }
             return missingImage
@@ -1587,6 +1589,7 @@ export function install(rt) {
           if (!isConfirmedDurableNow(confirmed)) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
           }
+          notifySendConfirmed(confirmed)
           return ok(true)
         }
         case 'btw-delete': {
@@ -2413,6 +2416,24 @@ export function install(rt) {
     }
 
     return { durable: false, requestId: confirmedRequestId }
+  }
+
+  function notifySendConfirmed(confirmed) {
+    const reqId = typeof confirmed?.requestId === 'string' && confirmed.requestId.trim() !== ''
+      ? confirmed.requestId.trim()
+      : ''
+    if (reqId === '') return
+    const sid = typeof confirmed?.sessionId === 'string' && confirmed.sessionId !== ''
+      ? confirmed.sessionId
+      : undefined
+    const botId = sid ? (rt.chatOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.botId) : undefined
+    const roomId = sid ? (rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId) : undefined
+    const chatId = botId ?? roomId
+    rt.publishFeed?.('send-confirmed', {
+      requestId: reqId,
+      ...(sid ? { sessionId: sid } : {}),
+      ...(chatId ? { chatId } : {}),
+    })
   }
 
   // Synchronous zero-await check called right before returning HTTP `ok(true)` so a

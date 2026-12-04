@@ -2360,3 +2360,39 @@ test('room-chat differential: incremental deltas match full pages across concurr
     await verifyStep(`fuzz-${step}`)
   }
 })
+
+test('room-chat stamps durable:true only on confirmed settled user items and never on live running-round ledger rows or unconfirmed live session rows', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  const partSid = room.id
+
+  const durableState = new Map([
+    ['req-unflushed', false],
+    ['req-flushed', true],
+    ['req-live-round', true],
+  ])
+  rt.isUserMessageDurable = (sid, rpcId, { liveFrame = false } = {}) => {
+    if (liveFrame) return false
+    return sid === partSid && durableState.get(rpcId) === true
+  }
+
+  history[partSid] = [
+    { seq: 1, time: 100, type: 'user/message', data: { source: { kind: 'user', rpcId: 'req-flushed' }, content: [{ type: 'text', text: 'saved' }] } },
+    { seq: 2, time: 110, type: 'user/message', data: { source: { kind: 'user', rpcId: 'req-unflushed' }, content: [{ type: 'text', text: 'pending-flush' }] } },
+    { seq: 3, time: 120, type: 'tool/call', data: { callId: 'call-live', name: 'group_relay' } },
+  ]
+  ctx.sessions.get = () => ({ seq: 4 })
+  rt.roomProgress.set('call-live', {
+    roomId: room.id,
+    replies: [{ kind: 'user', text: 'mid-round-live', rpcId: 'req-live-round', time: 125, durable: true }],
+  })
+
+  const res = await call('room-chat', { roomId: room.id })
+  assert.equal(res.ok, true)
+  const byReq = new Map(res.value.items.filter(it => it.kind === 'user').map(it => [it.requestId, it]))
+  assert.equal(byReq.get('req-flushed')?.durable, true)
+  assert.equal(byReq.get('req-unflushed')?.durable, undefined)
+  assert.equal(byReq.get('req-live-round')?.live, true)
+  assert.equal(byReq.get('req-live-round')?.durable, undefined, 'live running-round ledger row must never carry durable:true')
+})

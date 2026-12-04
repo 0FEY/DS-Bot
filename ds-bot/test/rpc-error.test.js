@@ -261,7 +261,7 @@ test('createSendRequestId returns a UUID v4 compatible with host COMPOSER_REQUES
   assert.notEqual(createSendRequestId(), id)
 })
 
-test('reconcileFailedSends matches strictly by requestId, never lets identical message B or timeless queue rows clear A, and protects in-flight URLs', () => {
+test('reconcileFailedSends requires durable: true + exact requestId, never lets live/queue/legacy/other-requestId receipts clear A, and protects in-flight URLs', () => {
   clearFailedSends()
   const revoked = []
   const origUrl = globalThis.URL
@@ -281,23 +281,29 @@ test('reconcileFailedSends matches strictly by requestId, never lets identical m
       { id: 'f3', requestId: 'req-c', text: 'retrying', items: [inFlightItem], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
     ])
 
-    // Timeless Queue Dock row without requestId must never clear failed entry A.
-    assert.equal(reconcileFailedSends('bot-1', [{ text: 'hello', images: 1, fileCount: 0, fromQueue: true }], false), false)
+    // Live non-durable SSE receipt carrying matching requestId MUST NOT confirm or clear A.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-a', text: 'hello', images: 1, fileCount: 0, time: 10_500 }]), false)
+    assert.equal(isSendConfirmed('bot-1', 'req-a'), false)
     assert.equal(pendingFailedByChat.get('bot-1').length, 3)
 
-    // Identical text + same attachment count with a DIFFERENT requestId (independent send B) must never clear A.
+    // Timeless Queue Dock row (with or without requestId/durable) must never clear failed entry A.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-a', text: 'hello', images: 1, fileCount: 0, fromQueue: true, durable: true }]), false)
+    assert.equal(pendingFailedByChat.get('bot-1').length, 3)
+
+    // Identical text + same attachment with a DIFFERENT requestId (independent send B) must never clear A.
     assert.equal(reconcileFailedSends('bot-1', [{
       requestId: 'req-other',
+      durable: true,
       text: 'hello',
       images: 1,
       fileCount: 0,
       imageList: [{ name: 'a.png', mediaType: 'image/png', bytes: 120 }],
       time: 10_500,
-    }], false), false)
+    }]), false)
     assert.equal(pendingFailedByChat.get('bot-1').length, 3)
 
-    // Exact requestId match clears f1 (delivered-unknown) and revokes its URL, leaving f2 (not-delivered) untouched.
-    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-a', text: 'hello', images: 1, fileCount: 0, time: 10_600 }], false), true)
+    // Durable exact requestId match clears f1 (delivered-unknown) and revokes its URL, leaving f2 (not-delivered) untouched.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-a', durable: true, text: 'hello', images: 1, fileCount: 0, time: 10_600 }]), true)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2', 'f3'])
     assert.deepEqual(revoked, ['blob:unknown-img'])
     assert.equal(heldFailedUrls.has('blob:unknown-img'), false)
@@ -305,18 +311,18 @@ test('reconcileFailedSends matches strictly by requestId, never lets identical m
 
     // Live queue rows (fromQueue: true) read in-memory agent.inbox before disk flush and
     // must NEVER confirm delivery or clear failed sends, even when carrying a matching requestId.
-    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, fromQueue: true }], false), false)
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, fromQueue: true }]), false)
     assert.equal(isSendConfirmed('bot-1', 'req-c'), false)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2', 'f3'])
 
     // Only a durable (non-queue) receipt with matching requestId clears f3, while still protecting its live in-flight URL.
-    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, time: 11_000 }], false), true)
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', durable: true, text: 'retrying', images: 1, fileCount: 0, time: 11_000 }]), true)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2'])
     assert.deepEqual(revoked, ['blob:unknown-img'])
     assert.equal(inFlightUrls.has('blob:retrying-img'), true)
 
-    // Matching requestId of a `not-delivered` entry does not clear it.
-    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-b', text: 'hello', images: 0, fileCount: 1, time: 12_000 }], false), false)
+    // Matching durable requestId of a `not-delivered` entry does not clear it.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-b', durable: true, text: 'hello', images: 0, fileCount: 1, time: 12_000 }]), false)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2'])
   } finally {
     off()
@@ -325,7 +331,7 @@ test('reconcileFailedSends matches strictly by requestId, never lets identical m
   }
 })
 
-test('reconcileFailedSends legacy fallback without requestId distinguishes attachment identity and independent sibling sends', () => {
+test('R3 P1-2: legacy receipts without requestId never fuzzy-clear failed sends (another client identical text or 600+ replayed receipts)', () => {
   clearFailedSends()
   try {
     const imgA = { isImage: true, name: 'alpha.png', mediaType: 'image/png', size: 100 }
@@ -334,46 +340,71 @@ test('reconcileFailedSends legacy fallback without requestId distinguishes attac
       { id: 'f-att', requestId: 'req-2', text: '', items: [imgA], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
     ])
 
-    // Independent identical text send B succeeds -> its legacy (no-rpcId) echo must NOT clear failed entry A.
-    trackInFlightSend('bot-legacy', { requestId: 'req-b', text: 'ping', items: [], time: 10_200 })
-    assert.deepEqual(finishInFlightSend('bot-legacy', 'req-b', { succeeded: true }), { confirmed: false })
-    assert.equal(reconcileFailedSends('bot-legacy', [{ text: 'ping', images: 0, fileCount: 0, time: 10_300 }], false), false)
-    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text', 'f-att'])
-
-    // Attachment-only receipt missing concrete attachment metadata (count-only) must NOT clear f-att.
-    assert.equal(reconcileFailedSends('bot-legacy', [{ text: '', images: 1, fileCount: 0, time: 10_400 }], false), false)
-    // Attachment-only receipt with same count but DIFFERENT file name must NOT clear f-att.
+    // Another client posts identical text B without requestId on a legacy host: first appearance
+    // MUST NOT clear failed A (even if marked durable and timestamp/text match exactly).
     assert.equal(reconcileFailedSends('bot-legacy', [{
-      text: '',
-      images: 1,
+      sessionId: 's1',
+      seq: 1,
+      durable: true,
+      text: 'ping',
+      images: 0,
       fileCount: 0,
-      imageList: [{ name: 'beta.png', mediaType: 'image/png', bytes: 100 }],
-      time: 10_500,
-    }], false), false)
+      time: 10_050,
+    }]), false)
     assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text', 'f-att'])
 
-    // Concrete attachment identity match clears f-att.
+    // Attachment receipt matching file name/mime/bytes but missing requestId MUST NOT clear f-att.
     assert.equal(reconcileFailedSends('bot-legacy', [{
+      sessionId: 's1',
+      seq: 2,
+      durable: true,
       text: '',
       images: 1,
       fileCount: 0,
       imageList: [{ name: 'alpha.png', mediaType: 'image/png', bytes: 100 }],
-      time: 10_600,
-    }], false), true)
-    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text'])
+      time: 10_100,
+    }]), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text', 'f-att'])
+
+    // Even after 600 distinct legacy receipts (past any LRU dedup window) and replaying B, A remains intact.
+    for (let i = 0; i < 600; i += 1) {
+      assert.equal(reconcileFailedSends('bot-legacy', [{
+        sessionId: 's1',
+        seq: 10 + i,
+        durable: true,
+        text: `other-${i}`,
+        images: 0,
+        fileCount: 0,
+        time: 10_200 + i,
+      }]), false)
+    }
+    assert.equal(reconcileFailedSends('bot-legacy', [{
+      sessionId: 's1',
+      seq: 1,
+      durable: true,
+      text: 'ping',
+      images: 0,
+      fileCount: 0,
+      time: 10_050,
+    }]), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy').map(e => e.id), ['f-text', 'f-att'])
   } finally {
     clearFailedSends()
   }
 })
 
-test('in-flight confirmation and shared retry lock coordinate across SSE-first arrivals and chat switches', () => {
+test('in-flight confirmation and shared retry lock coordinate across durable-first arrivals and chat switches', () => {
   clearFailedSends()
   try {
     trackInFlightSend('bot-1', { requestId: 'req-early', text: 'fast sse', items: [], time: 20_000 })
     assert.equal(isSendConfirmed('bot-1', 'req-early'), false)
 
-    // SSE event arrives before the unary RPC settles.
-    reconcileFailedSends('bot-1', [{ requestId: 'req-early', text: 'fast sse', images: 0, fileCount: 0, time: 20_010 }], false)
+    // Live non-durable SSE event arrives before the unary RPC settles: MUST NOT confirm.
+    reconcileFailedSends('bot-1', [{ requestId: 'req-early', text: 'fast sse', images: 0, fileCount: 0, time: 20_010 }])
+    assert.equal(isSendConfirmed('bot-1', 'req-early'), false)
+
+    // Explicit host durable confirmation (`send-confirmed` / durable receipt) arrives before RPC drops.
+    reconcileFailedSends('bot-1', [{ requestId: 'req-early', durable: true }])
     assert.equal(isSendConfirmed('bot-1', 'req-early'), true)
     assert.deepEqual(finishInFlightSend('bot-1', 'req-early', { succeeded: false }), { confirmed: true })
 
@@ -420,7 +451,7 @@ test('call("send") requires {"ok":true,"value":true} and treats missing or non-t
   })
 })
 
-test('P1-1: roomItems preserves source.rpcId for user/message and mid-round user rows so another client identical text never clears failed A', () => {
+test('P1-1: roomItems preserves source.rpcId and durable flag so only durable matching requestId clears failed A', () => {
   clearFailedSends()
   try {
     pendingFailedByChat.set('room-1', [
@@ -432,19 +463,23 @@ test('P1-1: roomItems preserves source.rpcId for user/message and mid-round user
         seq: 5,
         type: 'user/message',
         time: 10_200,
+        durable: true,
         data: { source: { kind: 'user', rpcId: 'req-room-b' }, content: [{ type: 'text', text: 'same room msg' }] },
       },
       { seq: 6, type: 'tool/call', data: { name: 'group_relay', callId: 'c1' } },
       { seq: 7, type: 'tool/result', data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: '§1§ {"from":1,"anchor":"a1"}' }] } } },
-    ], () => [{ kind: 'user', text: 'same room msg', time: 10_300, requestId: 'req-room-c' }])
+    ], () => [{ kind: 'user', text: 'same room msg', time: 10_300, requestId: 'req-room-c', durable: true }])
 
     assert.equal(otherClientHistory.items[0].requestId, 'req-room-b')
+    assert.equal(otherClientHistory.items[0].durable, true)
     assert.equal(otherClientHistory.items[1].requestId, 'req-room-c')
+    assert.equal(otherClientHistory.items[1].durable, true)
 
-    assert.equal(reconcileFailedSends('room-1', otherClientHistory.items, false), false)
+    assert.equal(reconcileFailedSends('room-1', otherClientHistory.items), false)
     assert.deepEqual(pendingFailedByChat.get('room-1').map(e => e.id), ['f-room-a'])
 
-    const ownReceipt = roomItems([
+    // Unflushed (non-durable) own receipt must NOT clear A.
+    const unflushedOwn = roomItems([
       {
         seq: 8,
         type: 'user/message',
@@ -452,45 +487,25 @@ test('P1-1: roomItems preserves source.rpcId for user/message and mid-round user
         data: { source: { kind: 'user', rpcId: 'req-room-a' }, content: [{ type: 'text', text: 'same room msg' }] },
       },
     ])
-    assert.equal(ownReceipt.items[0].requestId, 'req-room-a')
-    assert.equal(reconcileFailedSends('room-1', ownReceipt.items, false), true)
-    assert.equal(pendingFailedByChat.has('room-1'), false)
-  } finally {
-    clearFailedSends()
-  }
-})
+    assert.equal(unflushedOwn.items[0].requestId, 'req-room-a')
+    assert.equal(unflushedOwn.items[0].durable, undefined)
+    assert.equal(reconcileFailedSends('room-1', unflushedOwn.items), false)
+    assert.deepEqual(pendingFailedByChat.get('room-1').map(e => e.id), ['f-room-a'])
 
-test('P1-2: legacy host receipt replayed after chat switch never clears another failed send', () => {
-  clearFailedSends()
-  try {
-    pendingFailedByChat.set('bot-legacy-replay', [
-      { id: 'f-a', requestId: 'req-a', text: 'same text', items: [], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+    // Durable own receipt clears A cleanly.
+    const ownReceipt = roomItems([
+      {
+        seq: 8,
+        type: 'user/message',
+        time: 10_400,
+        durable: true,
+        data: { source: { kind: 'user', rpcId: 'req-room-a' }, content: [{ type: 'text', text: 'same room msg' }] },
+      },
     ])
-
-    // Identical send B succeeds on a legacy host without rpcId.
-    trackInFlightSend('bot-legacy-replay', { requestId: 'req-b', text: 'same text', items: [], time: 10_200 })
-    assert.deepEqual(finishInFlightSend('bot-legacy-replay', 'req-b', { succeeded: true }), { confirmed: false })
-
-    // First arrival of B (seq 42) consumes B's echo and leaves A intact.
-    const receiptB = { sessionId: 's1', seq: 42, text: 'same text', images: 0, fileCount: 0, time: 10_250 }
-    assert.equal(reconcileFailedSends('bot-legacy-replay', [receiptB], false), false)
-    assert.deepEqual(pendingFailedByChat.get('bot-legacy-replay').map(e => e.id), ['f-a'])
-
-    // Switching away and back replays snapshot containing B (seq 42): must NOT clear A.
-    assert.equal(reconcileFailedSends('bot-legacy-replay', [receiptB], true), false)
-    assert.deepEqual(pendingFailedByChat.get('bot-legacy-replay').map(e => e.id), ['f-a'])
-
-    // Even a synthetic replay without seq/id matching an already-consumed echo must NOT clear A.
-    trackInFlightSend('bot-legacy-replay', { requestId: 'req-c', text: 'same text', items: [], time: 10_400 })
-    finishInFlightSend('bot-legacy-replay', 'req-c', { succeeded: true })
-    const syntheticC = { text: 'same text', images: 0, fileCount: 0, time: 10_450 }
-    assert.equal(reconcileFailedSends('bot-legacy-replay', [syntheticC], false), false)
-    assert.equal(reconcileFailedSends('bot-legacy-replay', [syntheticC], true), false)
-    assert.deepEqual(pendingFailedByChat.get('bot-legacy-replay').map(e => e.id), ['f-a'])
-
-    // An unseen legacy receipt (seq 43) genuinely confirming A still reconciles A cleanly.
-    assert.equal(reconcileFailedSends('bot-legacy-replay', [{ sessionId: 's1', seq: 43, text: 'same text', images: 0, fileCount: 0, time: 10_500 }], false), true)
-    assert.equal(pendingFailedByChat.has('bot-legacy-replay'), false)
+    assert.equal(ownReceipt.items[0].requestId, 'req-room-a')
+    assert.equal(ownReceipt.items[0].durable, true)
+    assert.equal(reconcileFailedSends('room-1', ownReceipt.items), true)
+    assert.equal(pendingFailedByChat.has('room-1'), false)
   } finally {
     clearFailedSends()
   }
@@ -500,8 +515,9 @@ test('P1-3: finishInFlightSend with unconfirm rejects premature confirmation whe
   clearFailedSends()
   try {
     trackInFlightSend('bot-q', { requestId: 'req-q', text: 'queued', items: [], time: 30_000 })
-    // Live queue projection must not confirm req-q.
-    reconcileFailedSends('bot-q', [{ requestId: 'req-q', text: 'queued', fromQueue: true }], false)
+    // Live queue projection and non-durable live SSE must not confirm req-q.
+    reconcileFailedSends('bot-q', [{ requestId: 'req-q', text: 'queued', fromQueue: true }])
+    reconcileFailedSends('bot-q', [{ requestId: 'req-q', text: 'queued' }])
     assert.equal(isSendConfirmed('bot-q', 'req-q'), false)
     assert.deepEqual(finishInFlightSend('bot-q', 'req-q', { succeeded: false, unconfirm: true }), { confirmed: false })
   } finally {

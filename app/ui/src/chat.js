@@ -374,14 +374,17 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
 
   const clearPendingUsers = useCallback((freshUsers, initial) => {
     if (activeChatKeyRef.current) {
-      const durableUsers = Array.isArray(freshUsers) ? freshUsers.filter(item => item && item.fromQueue !== true) : []
-      if (durableUsers.length > 0) reconcileFailedSends(activeChatKeyRef.current, durableUsers, initial)
+      const durableUsers = Array.isArray(freshUsers)
+        ? freshUsers.filter(item => item && item.fromQueue !== true && item.durable === true)
+        : []
+      if (durableUsers.length > 0) reconcileFailedSends(activeChatKeyRef.current, durableUsers)
     }
     setPending((list) => {
       if (list.length === 0) return list
       const next = list.slice()
       const removed = []
       for (const item of freshUsers) {
+        if (item?.pendingAlreadyCleared === true) continue
         const itemRequestId = typeof item?.requestId === 'string' && item.requestId.trim() !== ''
           ? item.requestId.trim()
           : (typeof item?.source?.rpcId === 'string' && item.source.rpcId.trim() !== '' ? item.source.rpcId.trim() : '')
@@ -417,6 +420,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       ...(summary?.sessionId ? { sessionId: summary.sessionId } : {}),
       ...(Number.isSafeInteger(summary?.seq) ? { seq: summary.seq } : {}),
       ...(summary?.requestId ? { requestId: summary.requestId } : {}),
+      ...(summary?.durable === true ? { durable: true } : {}),
+      ...(summary?.pendingAlreadyCleared === true ? { pendingAlreadyCleared: true } : {}),
     }], initial)
   }, [clearPendingUsers])
 
@@ -730,6 +735,22 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? composerSessionId
   activeChatKeyRef.current = activeChatKey
+
+  useEffect(() => {
+    if (!feed || typeof feed.on !== 'function') return undefined
+    return feed.on((event, data) => {
+      if (event !== 'send-confirmed' || typeof data?.requestId !== 'string' || data.requestId.trim() === '') return
+      const reqId = data.requestId.trim()
+      const keys = new Set()
+      if (typeof data.chatId === 'string' && data.chatId !== '') keys.add(data.chatId)
+      if (typeof data.sessionId === 'string' && data.sessionId !== '') keys.add(data.sessionId)
+      if (activeChatKeyRef.current && (keys.has(activeChatKeyRef.current) || keys.has(composerSessionId) || keys.has(activeSessionId))) {
+        keys.add(activeChatKeyRef.current)
+      }
+      const receipt = [{ requestId: reqId, durable: true }]
+      for (const key of keys) reconcileFailedSends(key, receipt)
+    })
+  }, [feed, activeSessionId, composerSessionId])
   const onWithdraw = useCallback(
     text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: composerSessionId, text }),
     [activeChatId, activeChatKey, composerSessionId],

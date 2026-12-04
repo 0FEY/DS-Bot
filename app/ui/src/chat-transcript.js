@@ -320,6 +320,7 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
   const gen = useRef(0)
   const hasLoaded = useRef(false)
   const knownUserIds = useRef(new Set())
+  const knownDurableUserIds = useRef(new Set())
   const onUserMatchRef = useRef(onUserMatch)
   onUserMatchRef.current = onUserMatch
 
@@ -375,14 +376,21 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
         for (const item of pageItems) {
           if (item.kind !== 'user') continue
           const key = userItemKey(item)
-          if (knownUserIds.current.has(key)) continue
+          const alreadySeen = knownUserIds.current.has(key)
+          const newlyDurable = item.durable === true && !knownDurableUserIds.current.has(key)
+          if (alreadySeen && !newlyDurable) continue
           knownUserIds.current.add(key)
-          freshUsers.push(item)
+          if (item.durable === true) knownDurableUserIds.current.add(key)
+          freshUsers.push(alreadySeen ? { ...item, pendingAlreadyCleared: true } : item)
         }
         if (freshUsers.length > 0) onUserMatchRef.current?.(freshUsers, initial)
       } else {
         for (const item of pageItems) {
-          if (item.kind === 'user') knownUserIds.current.add(userItemKey(item))
+          if (item.kind === 'user') {
+            const key = userItemKey(item)
+            knownUserIds.current.add(key)
+            if (item.durable === true) knownDurableUserIds.current.add(key)
+          }
         }
         // Content added above the viewport would push the view down; keep its distance from the end.
         if (scroller) keep.current = scroller.scrollHeight - scroller.scrollTop
@@ -427,6 +435,7 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
     ready.current = Boolean(cached)
     hasLoaded.current = false
     knownUserIds.current.clear()
+    knownDurableUserIds.current.clear()
     if (cached) {
       setView(cached.view)
       void loadRef.current(undefined, undefined, true, { incremental: false })

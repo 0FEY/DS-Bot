@@ -203,6 +203,7 @@ function userSummaryOf(event, sessionId) {
     ...(typeof sessionId === 'string' && sessionId !== '' ? { sessionId } : {}),
     ...(Number.isSafeInteger(event?.seq) ? { seq: event.seq } : {}),
     ...(requestId ? { requestId } : {}),
+    ...(event?.durable === true ? { durable: true } : {}),
   }
 }
 
@@ -284,6 +285,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
   const openedRef = useRef(false)
   const resyncRef = useRef(false)
   const seenUserSeqsRef = useRef(new Set())
+  const seenDurableUserSeqsRef = useRef(new Set())
   const readOnlyUpdatedAtRef = useRef(readOnlyUpdatedAt)
   const onUserRef = useRef(onUserMessage)
   onUserRef.current = onUserMessage
@@ -306,6 +308,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     const initialThinkingAt = cached ? cached.thinkingAt : {}
     const initialQuietSeq = cached ? cached.quietSeq : -1
     seenUserSeqsRef.current = new Set()
+    seenDurableUserSeqsRef.current = new Set()
     logRef.current = initialLog
     thinkingAtRef.current = initialThinkingAt
     quietSeqRef.current = initialQuietSeq
@@ -394,10 +397,13 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         const gapEvents = pages.flat().filter(ev => ev.seq > prevLastSeq && ev.seq < openingFirstSeq)
         const eventSessionId = cur.header?.id ?? sessionId
         for (const userEv of collectUserEvents(gapEvents)) {
-          if (seenUserSeqsRef.current.has(userEv.seq)) continue
+          const alreadySeen = seenUserSeqsRef.current.has(userEv.seq)
+          const newlyDurable = userEv.durable === true && !seenDurableUserSeqsRef.current.has(userEv.seq)
+          if (alreadySeen && !newlyDurable) continue
           seenUserSeqsRef.current.add(userEv.seq)
+          if (userEv.durable === true) seenDurableUserSeqsRef.current.add(userEv.seq)
           const summary = userSummaryOf(userEv, eventSessionId)
-          onUserRef.current?.(summary.text, userEv.time, false, summary)
+          onUserRef.current?.(summary.text, userEv.time, false, alreadySeen ? { ...summary, pendingAlreadyCleared: true } : summary)
         }
         const head = cur.events.filter(ev => ev.seq <= prevLastSeq)
         const tail = cur.events.filter(ev => ev.seq >= openingFirstSeq)
@@ -506,16 +512,22 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           const eventSessionId = data.header?.id ?? logRef.current?.header?.id ?? sessionId
           const users = collectUserEvents(data.records?.map(record => record.event))
           for (const userEv of users) {
-            if (seenUserSeqsRef.current.has(userEv.seq)) continue
+            const alreadySeen = seenUserSeqsRef.current.has(userEv.seq)
+            const newlyDurable = userEv.durable === true && !seenDurableUserSeqsRef.current.has(userEv.seq)
+            if (alreadySeen && !newlyDurable) continue
             seenUserSeqsRef.current.add(userEv.seq)
+            if (userEv.durable === true) seenDurableUserSeqsRef.current.add(userEv.seq)
             const summary = userSummaryOf(userEv, eventSessionId)
-            onUserRef.current?.(summary.text, userEv.time, initial, summary)
+            onUserRef.current?.(summary.text, userEv.time, initial, alreadySeen ? { ...summary, pendingAlreadyCleared: true } : summary)
           }
         } else if (!next.reopen && data?.type === 'event' && data.event?.type === 'user/message' && data.event.data?.source?.kind === 'user') {
-          if (!seenUserSeqsRef.current.has(data.event.seq)) {
+          const alreadySeen = seenUserSeqsRef.current.has(data.event.seq)
+          const newlyDurable = data.event.durable === true && !seenDurableUserSeqsRef.current.has(data.event.seq)
+          if (!alreadySeen || newlyDurable) {
             seenUserSeqsRef.current.add(data.event.seq)
+            if (data.event.durable === true) seenDurableUserSeqsRef.current.add(data.event.seq)
             const summary = userSummaryOf(data.event, logRef.current?.header?.id ?? sessionId)
-            onUserRef.current?.(summary.text, data.event.time, false, summary)
+            onUserRef.current?.(summary.text, data.event.time, false, alreadySeen ? { ...summary, pendingAlreadyCleared: true } : summary)
           }
         }
         if (reloaded) anyReloaded = true

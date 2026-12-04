@@ -19,6 +19,15 @@ import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { createRuntime } from '../index.js'
+import {
+  clearFailedSends,
+  finishInFlightSend,
+  isSendConfirmed,
+  pendingFailedByChat,
+  reconcileFailedSends,
+  trackInFlightSend,
+} from '../src/client/team-core/drafts.js'
+import { DELIVERY_PHASE } from '../src/client/rpc-error.js'
 
 const SessionPersistence = typeof Jsonl.apply === 'function' ? Jsonl : Jsonl.default
 
@@ -228,6 +237,7 @@ async function createRealDshWebHost(t, {
   return {
     root,
     rt,
+    routes,
     baseDir,
     home,
     dshDir,
@@ -1701,4 +1711,174 @@ test('Issue #3078: HTTP and IM durability guards reject inbox-only proof if part
   // Synchronous IM proof validator agrees: retired inbox-only proof is false, userMessage proof is true.
   assert.equal(host.rt.isDurableProofStillValid(oldSid, reqId, false), false)
   assert.equal(host.rt.isDurableProofStillValid(oldSid, reqId, true), true)
+})
+
+async function openSseReader(route, url, signal) {
+  const response = await route.fetch(new Request(url, { method: 'GET', signal }))
+  assert.equal(response.status, 200)
+  const reader = response.body.getReader()
+  const dec = new TextDecoder()
+  const events = []
+  let buf = ''
+  const pump = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        for (;;) {
+          const idx = buf.indexOf('\n\n')
+          if (idx < 0) break
+          const block = buf.slice(0, idx)
+          buf = buf.slice(idx + 2)
+          let evName = ''
+          let dataStr = ''
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) evName = line.slice(6).trim()
+            else if (line.startsWith('data:')) dataStr += line.slice(5).trim()
+          }
+          if (evName && dataStr) {
+            try { events.push({ event: evName, data: JSON.parse(dataStr) }) } catch {}
+          }
+        }
+      }
+    } catch { /* aborted */ }
+  })()
+  return { events, close: async () => { try { await reader.cancel() } catch {}; await pump } }
+}
+
+test('PR #3128 R3 P1-1: live /api/bot/session SSE user/message before disk flush never suppresses or clears FailedSendBar on flush failure, while post-flush send-confirmed and persisted snapshot do', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const host = await createRealDshWebHost(t)
+  const state1 = await host.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const sid = chief.sessionId
+
+  const sessionRoute = host.routes.get('/api/bot/session')
+  const feedRoute = host.routes.get('/api/bot/feed')
+  assert.ok(sessionRoute && feedRoute)
+
+  const sseAbort = new AbortController()
+  const feedAbort = new AbortController()
+  const sessionSse = await openSseReader(sessionRoute, `http://127.0.0.1/api/bot/session?id=${encodeURIComponent(sid)}`, sseAbort.signal)
+  const feedSse = await openSseReader(feedRoute, 'http://127.0.0.1/api/bot/feed', feedAbort.signal)
+  t.after(async () => {
+    sseAbort.abort()
+    feedAbort.abort()
+    await sessionSse.close()
+    await feedSse.close()
+  })
+  await settle(() => sessionSse.events.some(e => e.event === 'frame' && e.data?.type === 'snapshot'), 5000, 'opening snapshot')
+  await settle(() => feedSse.events.some(e => e.event === 'hello'), 5000, 'feed hello')
+
+  // Inject flush failure on real DSH host so memory emits live SSE user/message while disk has old snapshot.
+  const origFlush = host.root.sessions.flush
+  let failFlush = true
+  host.root.sessions.flush = async (session) => {
+    if (failFlush) return false
+    return await origFlush.call(host.root.sessions, session)
+  }
+  t.after(() => { host.root.sessions.flush = origFlush })
+
+  const reqFail = `r3-flush-fail-${randomUUID()}`
+  const bodyFail = `UNFLUSHED-${randomUUID()}`
+  trackInFlightSend(chief.id, { requestId: reqFail, text: bodyFail, items: [], time: Date.now() })
+
+  const sendPromise = host.postBot('send', { sessionId: chief.id, requestId: reqFail, text: bodyFail })
+  await settle(
+    () => sessionSse.events.some(e => e.event === 'frame' && e.data?.type === 'event' && e.data.event?.data?.source?.rpcId === reqFail),
+    5000,
+    'live SSE user/message did not arrive',
+  )
+  const liveFrame = sessionSse.events.find(e => e.event === 'frame' && e.data?.type === 'event' && e.data.event?.data?.source?.rpcId === reqFail)
+  assert.notEqual(liveFrame.data.event.durable, true, 'live SSE user/message must not claim durable:true before flush')
+
+  // Timing 1: HTTP response lost while live SSE frame already arrived -> MUST NOT confirm or skip FailedSendBar.
+  assert.equal(reconcileFailedSends(chief.id, [{
+    requestId: liveFrame.data.event.data.source.rpcId,
+    durable: liveFrame.data.event.durable === true,
+    text: bodyFail,
+    time: liveFrame.data.event.time,
+  }]), false)
+  assert.equal(isSendConfirmed(chief.id, reqFail), false)
+  assert.deepEqual(finishInFlightSend(chief.id, reqFail, { succeeded: false }), { confirmed: false })
+
+  const resFail = await sendPromise
+  assert.equal(resFail.body.ok, false)
+  assert.equal(resFail.body.error.code, 'bot/unavailable')
+  assert.equal(feedSse.events.some(e => e.event === 'send-confirmed' && e.data?.requestId === reqFail), false, 'failed flush must never emit send-confirmed')
+
+  // Timing 2: bot/unavailable processed first, placing entry into FailedSendBar, then late live SSE arrives -> MUST NOT clear.
+  pendingFailedByChat.set(chief.id, [{
+    id: 'fail-unflushed',
+    requestId: reqFail,
+    text: bodyFail,
+    items: [],
+    phase: DELIVERY_PHASE.DELIVERED_UNKNOWN,
+    time: Date.now(),
+  }])
+  assert.equal(reconcileFailedSends(chief.id, [{
+    requestId: liveFrame.data.event.data.source.rpcId,
+    durable: liveFrame.data.event.durable === true,
+    text: bodyFail,
+    time: liveFrame.data.event.time,
+  }]), false)
+  assert.equal(pendingFailedByChat.get(chief.id)?.length, 1)
+
+  // Even reopening /api/bot/session while session is still live in memory must NOT stamp durable:true on the unflushed event!
+  const reopenAbort = new AbortController()
+  const reopened = await openSseReader(sessionRoute, `http://127.0.0.1/api/bot/session?id=${encodeURIComponent(sid)}`, reopenAbort.signal)
+  try {
+    await settle(() => reopened.events.some(e => e.event === 'frame' && e.data?.type === 'snapshot'), 5000, 'reopened snapshot')
+    const snap = reopened.events.find(e => e.event === 'frame' && e.data?.type === 'snapshot').data
+    const unflushedRec = (snap.records ?? []).find(r => r.event?.data?.source?.rpcId === reqFail)
+    if (unflushedRec) {
+      assert.notEqual(unflushedRec.event.durable, true, 'live-memory snapshot must not stamp durable:true on unflushed rpcId')
+    }
+  } finally {
+    reopenAbort.abort()
+    await reopened.close()
+  }
+
+  // Simulated restart from crash disk snapshot right now confirms the message is NOT on disk.
+  const crashDir = host.snapshotCrashDisk()
+  const restarted = await createRealDshWebHost(t, { baseDir: crashDir })
+  const diskEvents = await readAllHistoryEvents(restarted, sid)
+  assert.equal(diskEvents.some(ev => ev?.data?.source?.rpcId === reqFail), false, 'unflushed message must be absent on disk after crash')
+  assert.equal(pendingFailedByChat.get(chief.id)?.length, 1, 'FailedSendBar must still hold the unflushed send after restart')
+
+  // Timing 3: Now flush succeeds -> host emits send-confirmed AND reopened snapshot stamps durable:true -> FailedSendBar clears!
+  failFlush = false
+  const reqOk = `r3-flush-ok-${randomUUID()}`
+  const bodyOk = `FLUSHED-${randomUUID()}`
+  trackInFlightSend(chief.id, { requestId: reqOk, text: bodyOk, items: [], time: Date.now() })
+  const resOk = await host.postBot('send', { sessionId: chief.id, requestId: reqOk, text: bodyOk })
+  assert.deepEqual(resOk.body, { ok: true, value: true })
+  await settle(
+    () => feedSse.events.some(e => e.event === 'send-confirmed' && e.data?.requestId === reqOk),
+    5000,
+    'durable send must emit send-confirmed on feed',
+  )
+  const confirmedEv = feedSse.events.find(e => e.event === 'send-confirmed' && e.data?.requestId === reqOk)
+  assert.equal(confirmedEv.data.chatId, chief.id)
+  assert.equal(confirmedEv.data.sessionId, sid)
+  reconcileFailedSends(chief.id, [{ requestId: confirmedEv.data.requestId, durable: true }])
+  assert.deepEqual(finishInFlightSend(chief.id, reqOk, { succeeded: false }), { confirmed: true })
+
+  // Reopening session after flush succeeded stamps durable:true on reqOk AND on restarted disk snapshot!
+  const postFlushAbort = new AbortController()
+  const postFlush = await openSseReader(sessionRoute, `http://127.0.0.1/api/bot/session?id=${encodeURIComponent(sid)}`, postFlushAbort.signal)
+  try {
+    await settle(() => postFlush.events.some(e => e.event === 'frame' && e.data?.type === 'snapshot'), 5000, 'post-flush snapshot')
+    const snap = postFlush.events.find(e => e.event === 'frame' && e.data?.type === 'snapshot').data
+    const durableRec = (snap.records ?? []).find(r => r.event?.data?.source?.rpcId === reqOk)
+    assert.ok(durableRec)
+    assert.equal(durableRec.event.durable, true, 'post-flush snapshot must stamp durable:true')
+  } finally {
+    postFlushAbort.abort()
+    await postFlush.close()
+  }
 })

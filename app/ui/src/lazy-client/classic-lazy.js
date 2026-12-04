@@ -157,7 +157,9 @@ export function ClassicSessionBar(props) {
   return h(Suspense, { fallback: null }, h(LazyClassicSessionBar, props))
 }
 export function ClassicPromptTrace(props) {
-  if (!props?.active) return null
+  const everOpenedRef = useRef(false)
+  if (props?.active) everOpenedRef.current = true
+  if (!everOpenedRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyClassicPromptTrace, props))
 }
 export function ClassicStatsFooter(props) {

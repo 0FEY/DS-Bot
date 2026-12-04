@@ -143,7 +143,17 @@ function replyItem(reply, id, extra = {}) {
     const requestId = typeof reply.requestId === 'string' && reply.requestId.trim() !== ''
       ? reply.requestId.trim()
       : (typeof reply.rpcId === 'string' && reply.rpcId.trim() !== '' ? reply.rpcId.trim() : '')
-    return { id, kind: 'user', text: String(reply.text ?? ''), time, ...mentions, ...(requestId !== '' ? { requestId } : {}), ...extra }
+    const durable = extra.live !== true && requestId !== '' && reply.durable === true
+    return {
+      id,
+      kind: 'user',
+      text: String(reply.text ?? ''),
+      time,
+      ...mentions,
+      ...(requestId !== '' ? { requestId } : {}),
+      ...(durable ? { durable: true } : {}),
+      ...extra,
+    }
   }
   if (reply.kind === undefined) {
     const files = presentedFileRefs(reply.presented)
@@ -187,6 +197,7 @@ export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = (
         items.push({
           id: `${seq}`, kind: 'user', text: textOf(content),
           ...(requestId !== '' ? { requestId } : {}),
+          ...(requestId !== '' && event.durable === true ? { durable: true } : {}),
           ...mentions,
           ...(imageBlocks.length > 0 ? { images: imageBlocks.length, imageRefs } : {}),
           ...(fileBlocks.length > 0 ? { fileRefs } : {}),
@@ -441,6 +452,18 @@ export function install(rt) {
       for (const item of items) {
         if (!item || typeof item !== 'object') continue
         if (item.sessionId === undefined) item.sessionId = part.sessionId
+        if (item.kind === 'user') {
+          if (item.live === true) {
+            // Running-round ledger rows can project before disk flush; never confirm durability.
+            delete item.durable
+          } else if (typeof item.requestId === 'string' && item.requestId.trim() !== '' && typeof rt.isUserMessageDurable === 'function') {
+            if (rt.isUserMessageDurable(part.sessionId, item.requestId.trim(), { liveFrame: false }) === true) {
+              item.durable = true
+            } else {
+              delete item.durable
+            }
+          }
+        }
         if (typeof item.text === 'string') {
           const text = rt.redactGroupVault?.(part.sessionId, item.text) ?? item.text
           if (text !== item.text) {

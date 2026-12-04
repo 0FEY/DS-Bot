@@ -29,6 +29,7 @@ export function install(rt) {
   const activeAdmissionWaiters = new Set()
   const admittedRpcIds = new Map() // sessionId -> Set<rpcId>
   const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable, durableSessionId, userMessage }>
+  const sessionRpcDurability = new Map() // sessionId -> Map<rpcId, { durable, userMessage }>
   const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
 
   ctx.effect?.(() => () => {
@@ -37,6 +38,7 @@ export function install(rt) {
     stopRetiringTasks()
     admittedRpcIds.clear()
     admittedLogicalRpcIds.clear()
+    sessionRpcDurability.clear()
     inspectedSettledSessionRpcIds.clear()
     archivedTaskSessions.clear()
   }, 'ds-bot: retired bot-tasks cleanup')
@@ -124,15 +126,68 @@ export function install(rt) {
     if (logical.size > 400) logical.delete(logical.keys().next().value)
   }
 
+  const noteSessionRpcDurability = (sessionId, rpcId, { durable = false, userMessage = false } = {}) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof rpcId !== 'string' || rpcId === '') return
+    let map = sessionRpcDurability.get(sessionId)
+    if (map === undefined) {
+      map = new Map()
+      sessionRpcDurability.set(sessionId, map)
+    }
+    const prev = map.get(rpcId)
+    map.delete(rpcId)
+    let nextDurable = prev?.durable === true
+    let nextUserMessage = prev?.userMessage === true
+    if (prev?.durable === true && prev?.userMessage === true) {
+      nextDurable = true
+      nextUserMessage = true
+    } else if (durable === true) {
+      nextDurable = true
+      nextUserMessage = userMessage === true || prev?.userMessage === true
+    }
+    map.set(rpcId, { durable: nextDurable, userMessage: nextUserMessage })
+    if (map.size > 400) {
+      for (const [key, entry] of map) {
+        if (entry.durable === true) {
+          map.delete(key)
+          break
+        }
+      }
+      if (map.size > 2000) map.delete(map.keys().next().value)
+    }
+  }
+
   const noteAdmittedRpc = (sessionId, rpcId, opts) => {
     noteSessionAdmittedRpc(sessionId, rpcId)
+    noteSessionRpcDurability(sessionId, rpcId, opts)
     noteLogicalAdmittedRpc(sessionId, rpcId, opts)
   }
 
   const noteSendPrompted = (sessionId, rpcId) => {
     if (sessionId === undefined || rpcId === undefined) return
     noteLogicalAdmittedRpc(sessionId, rpcId)
+    noteSessionRpcDurability(sessionId, rpcId)
     noteSessionAdmittedRpc(sessionId, rpcId)
+  }
+
+  const isUserMessageDurable = (sessionId, rpcId, { liveFrame = false } = {}) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof rpcId !== 'string' || rpcId === '') return false
+    const perSession = sessionRpcDurability.get(sessionId)?.get(rpcId)
+    if (perSession?.durable === true) {
+      if (perSession.userMessage === true || !isSupersededPart(sessionId)) return true
+    }
+    const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId))
+    const logicalHit = ownerKey === undefined ? undefined : admittedLogicalRpcIds.get(ownerKey)?.get(rpcId)
+    if (logicalHit?.durable === true) {
+      const durableSid = logicalHit.durableSessionId ?? logicalHit.sessionId
+      if (logicalHit.userMessage === true || (typeof durableSid === 'string' && !isSupersededPart(durableSid))) {
+        return true
+      }
+    }
+    if (liveFrame === true) return false
+    if (perSession !== undefined && perSession.durable !== true) return false
+    if (logicalHit !== undefined && logicalHit.durable !== true) return false
+    if (admittedRpcIds.get(sessionId)?.has(rpcId) === true) return false
+    return true
   }
 
   // One pass over an event log that separates two fundamentally different kinds of
@@ -321,7 +376,10 @@ export function install(rt) {
     if (!canVerifyAdmission) {
       try {
         if ((await ctx.sessions.flush(session)) !== true) return false
-        if (requestId !== undefined) noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+        if (requestId !== undefined) {
+          noteSessionRpcDurability(sessionId, requestId, { durable: true })
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+        }
         return true
       } catch {
         return false
@@ -358,6 +416,7 @@ export function install(rt) {
         const beforeLen = before.length
         if ((await ctx.sessions.flush(session)) !== true) return false
         if (hadUserMessageBeforeFlush) {
+          noteSessionRpcDurability(sessionId, requestId, { durable: true, userMessage: true })
           noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: true })
           return true
         }
@@ -366,6 +425,7 @@ export function install(rt) {
           || after.slice(beforeLen).some(ev => ev?.type === 'agent/inbox/spliced')
         if (!spliceMutatedDuringFlush && !hasUserMessageIn(after) && collectAdmittedIdsFromEvents(after).has(requestId)) {
           if (supersededWithInboxOnlyEvidence()) return false
+          noteSessionRpcDurability(sessionId, requestId, { durable: true, userMessage: false })
           noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: false })
           return true
         }
@@ -603,6 +663,7 @@ export function install(rt) {
   const forgetTaskSession = (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return
     admittedRpcIds.delete(sessionId)
+    sessionRpcDurability.delete(sessionId)
     rt.taskOwners?.delete(sessionId)
   }
 
@@ -1065,6 +1126,7 @@ export function install(rt) {
     isSupersededPart,
     isDurableProofStillValid,
     isAdmittedOn,
+    isUserMessageDurable,
     findAdmittedForSend,
     isAdmittedForSend,
     confirmSessionFlushed,

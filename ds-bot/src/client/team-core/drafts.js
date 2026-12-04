@@ -14,14 +14,9 @@ export const inFlightUrls = new Set()
 export const retryingFailedIds = new Set()
 const retryingRequestIds = new Set()
 const inFlightSendsByChat = new Map()
-const pendingEchoByChat = new Map()
 const confirmedSendsByChat = new Map()
-const seenLegacyReceiptsByChat = new Map()
-const rpcIdObservedChats = new Set()
 const failedSendListeners = new Set()
 const MAX_CONFIRMED_PER_CHAT = 256
-const MAX_PENDING_ECHO_PER_CHAT = 32
-const MAX_SEEN_LEGACY_PER_CHAT = 512
 
 export function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID()
@@ -96,12 +91,6 @@ export function recordConfirmedSend(chatKey, requestId) {
   }
   const active = inFlightSendsByChat.get(chatKey)?.get(reqId)
   if (active) active.confirmed = true
-  const echoes = pendingEchoByChat.get(chatKey)
-  if (Array.isArray(echoes) && echoes.length > 0) {
-    const kept = echoes.filter(rec => rec.requestId !== reqId)
-    if (kept.length > 0) pendingEchoByChat.set(chatKey, kept)
-    else pendingEchoByChat.delete(chatKey)
-  }
 }
 
 export function isSendConfirmed(chatKey, requestId) {
@@ -148,22 +137,15 @@ export function finishInFlightSend(chatKey, requestId, { succeeded = false, conf
     }
     return { confirmed: false }
   }
+  if (succeeded) {
+    recordConfirmedSend(chatKey, reqId)
+    return { confirmed: true }
+  }
   const confirmed = Boolean(
     record?.confirmed === true
     || isSendConfirmed(chatKey, reqId)
     || (altId !== '' && isSendConfirmed(chatKey, altId)),
   )
-  if (succeeded && !confirmed && record) {
-    const echoes = pendingEchoByChat.get(chatKey) ?? []
-    echoes.push({
-      requestId: record.requestId,
-      text: record.text,
-      items: record.items,
-      time: record.time,
-    })
-    if (echoes.length > MAX_PENDING_ECHO_PER_CHAT) echoes.splice(0, echoes.length - MAX_PENDING_ECHO_PER_CHAT)
-    pendingEchoByChat.set(chatKey, echoes)
-  }
   return { confirmed }
 }
 
@@ -205,115 +187,6 @@ export function trackInFlightUrls(items, hold) {
   }
 }
 
-function normalizeEntryAttachment(att) {
-  const name = typeof att?.name === 'string' && att.name.trim() !== ''
-    ? att.name.trim()
-    : (typeof att?.file?.name === 'string' ? att.file.name.trim() : '')
-  const rawMime = att?.mediaType ?? att?.mime ?? att?.mimeType ?? att?.file?.type ?? ''
-  const mediaType = typeof rawMime === 'string' ? rawMime.trim().toLowerCase() : ''
-  const bytes = Number.isFinite(att?.size)
-    ? att.size
-    : (Number.isFinite(att?.bytes)
-      ? att.bytes
-      : (Number.isFinite(att?.file?.size) ? att.file.size : null))
-  return { name, mediaType, bytes }
-}
-
-function normalizeReceiptAttachment(att) {
-  const name = typeof att?.name === 'string' ? att.name.trim() : ''
-  const rawMime = att?.mediaType ?? att?.mime ?? att?.mimeType ?? ''
-  const mediaType = typeof rawMime === 'string' ? rawMime.trim().toLowerCase() : ''
-  const bytes = Number.isFinite(att?.bytes)
-    ? att.bytes
-    : (Number.isFinite(att?.size) ? att.size : null)
-  return { name, mediaType, bytes }
-}
-
-function attachmentListsMatch(entryList, receiptList) {
-  if (entryList.length !== receiptList.length) return false
-  if (entryList.length === 0) return true
-  const remaining = receiptList.map(normalizeReceiptAttachment)
-  for (const rawEntry of entryList) {
-    const expected = normalizeEntryAttachment(rawEntry)
-    if (expected.name === '') return false
-    const idx = remaining.findIndex((actual) => {
-      if (actual.name === '' || actual.name !== expected.name) return false
-      if (expected.bytes !== null && actual.bytes !== null && expected.bytes !== actual.bytes) return false
-      if (expected.mediaType !== '' && actual.mediaType !== '' && expected.mediaType !== actual.mediaType) return false
-      return true
-    })
-    if (idx < 0) return false
-    remaining.splice(idx, 1)
-  }
-  return true
-}
-
-function matchesWeakSendSignature(entry, item) {
-  if (!entry || typeof entry.text !== 'string' || typeof item?.text !== 'string') return false
-  if (entry.text !== item.text) return false
-  if (!Number.isFinite(item.time) || !Number.isFinite(entry.time)) return false
-  if (item.time < entry.time - 2000) return false
-  const entryItems = Array.isArray(entry.items) ? entry.items : []
-  const entryImages = entryItems.filter(att => att?.isImage)
-  const entryFiles = entryItems.filter(att => !att?.isImage)
-  const itemImageMeta = Array.isArray(item.imageList)
-    ? item.imageList
-    : (Array.isArray(item.imageRefs) ? item.imageRefs : null)
-  const itemFileMeta = Array.isArray(item.fileList)
-    ? item.fileList
-    : (Array.isArray(item.fileRefs) ? item.fileRefs : null)
-  const itemImages = item.images ?? itemImageMeta?.length ?? 0
-  const itemFiles = item.fileCount ?? itemFileMeta?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
-  if (entryImages.length !== itemImages || entryFiles.length !== itemFiles) return false
-  if (entryImages.length > 0 && (!itemImageMeta || !attachmentListsMatch(entryImages, itemImageMeta))) return false
-  if (entryFiles.length > 0 && (!itemFileMeta || !attachmentListsMatch(entryFiles, itemFileMeta))) return false
-  return true
-}
-
-function attachmentSignature(list, fallbackCount) {
-  if (!Array.isArray(list) || list.length === 0) return String(fallbackCount ?? 0)
-  return list
-    .map((att) => {
-      const n = normalizeReceiptAttachment(att)
-      return `${n.name}|${n.mediaType}|${n.bytes ?? ''}`
-    })
-    .sort()
-    .join(',')
-}
-
-function legacyReceiptIdentity(item) {
-  const sid = nonEmptyId(item?.sessionId)
-  if (Number.isSafeInteger(item?.seq)) return `seq:${sid}:${item.seq}`
-  const id = nonEmptyId(item?.id)
-  if (id !== '') return `id:${sid}:${id}`
-  if (typeof item?.id === 'number' && Number.isFinite(item.id)) return `id:${sid}:${item.id}`
-  const imgMeta = Array.isArray(item.imageList) ? item.imageList : (Array.isArray(item.imageRefs) ? item.imageRefs : null)
-  const fileMeta = Array.isArray(item.fileList) ? item.fileList : (Array.isArray(item.fileRefs) ? item.fileRefs : null)
-  const imgCount = item.images ?? imgMeta?.length ?? 0
-  const fileCount = item.fileCount ?? fileMeta?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
-  return `sig:${sid}:${item.time}:${item.text}:${attachmentSignature(imgMeta, imgCount)}:${attachmentSignature(fileMeta, fileCount)}`
-}
-
-function hasSeenLegacyReceipt(chatKey, key) {
-  return key !== '' && seenLegacyReceiptsByChat.get(chatKey)?.has(key) === true
-}
-
-function markSeenLegacyReceipt(chatKey, key) {
-  if (!chatKey || key === '') return
-  let seen = seenLegacyReceiptsByChat.get(chatKey)
-  if (!seen) {
-    seen = new Set()
-    seenLegacyReceiptsByChat.set(chatKey, seen)
-  }
-  if (seen.has(key)) seen.delete(key)
-  seen.add(key)
-  while (seen.size > MAX_SEEN_LEGACY_PER_CHAT) {
-    const oldest = seen.values().next().value
-    if (oldest === undefined) break
-    seen.delete(oldest)
-  }
-}
-
 export function reconcileFailedSends(chatKey, freshUsers) {
   if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false
   const list = pendingFailedByChat.get(chatKey)
@@ -322,75 +195,25 @@ export function reconcileFailedSends(chatKey, freshUsers) {
 
   for (const item of freshUsers) {
     if (!item || typeof item !== 'object') continue
-    // Live queue projections read in-memory agent.inbox before disk flush; they may clear
-    // optimistic pending bubbles in Chat, but must never confirm durable delivery or clear
-    // failed-send recovery state.
-    if (item.fromQueue === true) continue
+    // Only host-confirmed durable receipts with an exact requestId may confirm delivery or
+    // clear failed-send recovery state:
+    // - Live SSE frames, in-memory queue projections (`fromQueue`), and running-round ledger
+    //   projections may arrive before disk flush (which can still fail with `bot/unavailable`),
+    //   so they drive optimistic pending bubbles separately and never clear recovery entries.
+    // - Legacy hosts that omit `requestId` cannot prove whether a matching message came from
+    //   this failed send or another client/window, so keep the recovery entry visible rather
+    //   than fuzzy-matching by text/time.
+    if (item.fromQueue === true || item.durable !== true) continue
 
     const itemRequestId = extractItemRequestId(item)
-    if (itemRequestId !== '') {
-      rpcIdObservedChats.add(chatKey)
-      recordConfirmedSend(chatKey, itemRequestId)
-      const at = next.findIndex(entry => (
-        entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
-        && nonEmptyId(entry.requestId) === itemRequestId
-      ))
-      if (at >= 0) removed.push(...next.splice(at, 1))
-      // Never fall back to fuzzy text matching when the host event carries a distinct requestId.
-      continue
-    }
+    if (itemRequestId === '') continue
 
-    if (!Number.isFinite(item.time) || typeof item.text !== 'string') continue
-
-    // Deduplicate legacy (no-requestId) receipts across view remounts and chat switches so
-    // replaying an already-consumed history snapshot can never clear another failed send.
-    const receiptKey = legacyReceiptIdentity(item)
-    if (hasSeenLegacyReceipt(chatKey, receiptKey)) continue
-    markSeenLegacyReceipt(chatKey, receiptKey)
-
-    // Consume any matching independent succeeded send first so a newer identical message B
-    // never clears an earlier unconfirmed failed entry A.
-    const echoes = pendingEchoByChat.get(chatKey)
-    if (Array.isArray(echoes) && echoes.length > 0) {
-      const echoIdx = echoes.findIndex(rec => matchesWeakSendSignature(rec, item))
-      if (echoIdx >= 0) {
-        echoes.splice(echoIdx, 1)
-        if (echoes.length === 0) pendingEchoByChat.delete(chatKey)
-        continue
-      }
-    }
-
-    // Match an active non-retry in-flight send (handles legacy hosts where SSE arrives
-    // before the RPC disconnects, while preventing B from clearing failed entry A).
-    const activeMap = inFlightSendsByChat.get(chatKey)
-    if (activeMap && activeMap.size > 0) {
-      const activeMatches = []
-      for (const rec of activeMap.values()) {
-        if (rec.confirmed || rec.failedEntryId) continue
-        if (rpcIdObservedChats.has(chatKey) && rec.requestId) continue
-        if (matchesWeakSendSignature(rec, item)) activeMatches.push(rec)
-      }
-      if (activeMatches.length === 1) {
-        activeMatches[0].confirmed = true
-        recordConfirmedSend(chatKey, activeMatches[0].requestId)
-        continue
-      }
-      if (activeMatches.length > 1) continue
-    }
-
-    if (next.length === 0) continue
-    const matchedIndices = []
-    for (let i = 0; i < next.length; i += 1) {
-      const entry = next[i]
-      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) continue
-      if (rpcIdObservedChats.has(chatKey) && nonEmptyId(entry.requestId) !== '') continue
-      if (matchesWeakSendSignature(entry, item)) matchedIndices.push(i)
-    }
-    if (matchedIndices.length === 1) {
-      const [cleared] = next.splice(matchedIndices[0], 1)
-      if (cleared?.requestId) recordConfirmedSend(chatKey, cleared.requestId)
-      removed.push(cleared)
-    }
+    recordConfirmedSend(chatKey, itemRequestId)
+    const at = next.findIndex(entry => (
+      entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
+      && nonEmptyId(entry.requestId) === itemRequestId
+    ))
+    if (at >= 0) removed.push(...next.splice(at, 1))
   }
 
   if (removed.length === 0) return false
@@ -410,10 +233,7 @@ export function reconcileFailedSends(chatKey, freshUsers) {
 export function pruneFailedSends(chatIds) {
   for (const chatId of chatIds ?? []) {
     inFlightSendsByChat.delete(chatId)
-    pendingEchoByChat.delete(chatId)
     confirmedSendsByChat.delete(chatId)
-    seenLegacyReceiptsByChat.delete(chatId)
-    rpcIdObservedChats.delete(chatId)
     const list = pendingFailedByChat.get(chatId)
     if (!list) continue
     pendingFailedByChat.delete(chatId)
@@ -448,10 +268,7 @@ export function clearFailedSends() {
   retryingFailedIds.clear()
   retryingRequestIds.clear()
   inFlightSendsByChat.clear()
-  pendingEchoByChat.clear()
   confirmedSendsByChat.clear()
-  seenLegacyReceiptsByChat.clear()
-  rpcIdObservedChats.clear()
   notifyFailedSends(null)
 }
 
