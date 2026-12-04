@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, chmodSync } 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
+import { install as installStore } from '../src/host/store.js'
 import { install as installAdapter, inspectDeliveryStatusFromEvents, createPersistedSessionFileProbe } from '../src/host/dsh-adapter.js'
 import { install as installResume } from '../src/host/resume.js'
 import { install as installDelivery } from '../src/host/delivery.js'
@@ -353,15 +354,13 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(await errorProbe('still-absent'), false)
   })
 
-  it('async persisted-session probe coalesces in-flight scans and never caches a miss', async () => {
+  it('async persisted-session probe coalesces concurrent true scans, never caches a miss, and re-probes when a file appears mid-scan', async () => {
     const base = makeHome()
     const root = join(base, 'sessions')
     mkdirSync(join(root, 'one', 'two', 'three'), { recursive: true })
     const probe = createPersistedSessionFileProbe(() => [root])
 
     const first = probe('late-session')
-    const second = probe('late-session')
-    assert.strictEqual(second, first)
     let settled = false
     void first.then(() => { settled = true }, () => { settled = true })
     await new Promise(resolve => setImmediate(resolve))
@@ -371,11 +370,53 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     const sessionDir = join(root, 'one', 'late-session')
     mkdirSync(sessionDir, { recursive: true })
     writeFileSync(join(sessionDir, 'session.v4.jsonl'), '{}\n', 'utf8')
-    const afterCreateA = probe('late-session')
-    const afterCreateB = probe('late-session')
-    assert.strictEqual(afterCreateB, afterCreateA)
-    assert.notStrictEqual(afterCreateA, first)
-    assert.equal(await afterCreateA, true)
+    assert.equal(await probe('late-session'), true)
+
+    // Deterministic mid-probe race: scan #1 starts before the file appears and pauses;
+    // the file is created; callers #2 and #3 join scan #1 while in-flight.
+    // Scan #1 returns false, while callers #2 and #3 share ONE fresh follow-up scan and both return true.
+    let releaseFirstScan
+    let filePresent = false
+    let scanCalls = 0
+    const controlledProbe = createPersistedSessionFileProbe(() => [root], {
+      scan: async () => {
+        const call = ++scanCalls
+        const seenAtStart = filePresent
+        if (call === 1) {
+          await new Promise(resolve => { releaseFirstScan = resolve })
+        }
+        return seenAtStart
+      },
+    })
+
+    const caller1 = controlledProbe('mid-race-session')
+    filePresent = true
+    const caller2 = controlledProbe('mid-race-session')
+    const caller3 = controlledProbe('mid-race-session')
+    assert.equal(scanCalls, 1, 'callers #2 and #3 must join scan #1 while it is still in-flight')
+
+    releaseFirstScan()
+    const [r1, r2, r3] = await Promise.all([caller1, caller2, caller3])
+    assert.equal(r1, false, 'caller #1 started before the file existed')
+    assert.equal(r2, true, 'caller #2 must re-probe after joining a stale false scan')
+    assert.equal(r3, true, 'caller #3 must also observe the file via the shared follow-up scan')
+    assert.equal(scanCalls, 2, 'concurrent joiners share a single fresh follow-up scan')
+
+    // Concurrent true scans coalesce into a single scan without re-probing.
+    let releaseTrueScan
+    let trueScanCalls = 0
+    const coalescedTrueProbe = createPersistedSessionFileProbe(() => [root], {
+      scan: async () => {
+        trueScanCalls += 1
+        await new Promise(resolve => { releaseTrueScan = resolve })
+        return true
+      },
+    })
+    const hit1 = coalescedTrueProbe('hit-session')
+    const hit2 = coalescedTrueProbe('hit-session')
+    releaseTrueScan()
+    assert.deepEqual(await Promise.all([hit1, hit2]), [true, true])
+    assert.equal(trueScanCalls, 1, 'concurrent true probes must coalesce into one scan')
   })
 
   it('D1 fallback buffers note without waking and acks ONLY note seq without touching earlier unread request', async () => {
@@ -1091,6 +1132,289 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(parentAgent.followups.length, 1)
     assert.equal(rt.coordDb.getWork(fgP.workId).status, 'idle')
     assert.equal(rt.coordDb.getWork(grpWork.workId).status, 'waiting')
+    ctx.dispose()
+  })
+
+  it('write-lease loss during await resolveAgent blocks followup, steer, and adoptActiveDelivery even if a newer lease is later reclaimed', async () => {
+    const makeStoreRt = async ({ resolveAgent }) => {
+      const home = makeHome()
+      writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+      const agent = makeFakeAgent('sess-lease')
+      const sent = []
+      agent.send = (msg, target, wake, opts) => { sent.push({ msg, target, wake, opts }) }
+      agent.capabilities = { zeroWakeNote: false, idempotency: true }
+      const ctx = makeFakeCtx({ agentsMap: new Map([['sess-lease', agent]]) })
+      const rt = {
+        ctx,
+        home,
+        statePath: join(home, 'state.json'),
+        autoRoomName: () => 'Room',
+        retitleRoom: async () => {},
+        warn: () => {},
+        resolveAgent,
+      }
+      installStore(rt)
+      installCoordDb(rt)
+      installAdapter(rt)
+      await rt.load()
+      return { home, agent, sent, ctx, rt }
+    }
+
+    // 1. Followup blocked when lock is stolen during resolveAgent AND even after a newer lease is reclaimed via save().
+    let releaseFollowupAgent
+    let followupResolving
+    const followupReady = new Promise(resolve => { followupResolving = resolve })
+    const s1 = await makeStoreRt({
+      resolveAgent: async (id) => {
+        followupResolving()
+        await new Promise(resolve => { releaseFollowupAgent = resolve })
+        return s1.ctx.get('agents').get(id)
+      },
+    })
+    const { work: wFollowup } = s1.rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-lease' })
+    s1.rt.coordDb.receiveMessage({ workId: wFollowup.workId, kind: 'request', bodyPreview: 'Run task', wake: true })
+    const kickFollowup = s1.rt.kickScheduler({ workId: wFollowup.workId })
+    await followupReady
+    // Another process steals state.lock, then releases it and this host reclaims a NEW lease via save().
+    writeFileSync(join(s1.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+    rmSync(join(s1.home, 'state.lock'))
+    s1.rt.state.prefs.marker = 'reclaimed-mid-dispatch'
+    await s1.rt.save({ required: true })
+    releaseFollowupAgent()
+    await kickFollowup
+    assert.equal(s1.agent.followups.length, 0, 'original dispatch must not call followup after its write lease was lost and replaced')
+    assert.equal(s1.rt.hasActiveWorkClaim(wFollowup.workId), false)
+    s1.ctx.dispose()
+
+    // 2. Steer blocked when lock is stolen during resolveAgent.
+    let releaseSteerAgent
+    let steerResolving
+    const steerReady = new Promise(resolve => { steerResolving = resolve })
+    const s2 = await makeStoreRt({
+      resolveAgent: async (id) => {
+        steerResolving()
+        await new Promise(resolve => { releaseSteerAgent = resolve })
+        return s2.ctx.get('agents').get(id)
+      },
+    })
+    const { work: wSteer } = s2.rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-lease' })
+    s2.rt.coordDb.receiveMessage({ workId: wSteer.workId, kind: 'request', bodyPreview: 'Steer task', payload: { steer: true }, wake: true })
+    const kickSteer = s2.rt.kickScheduler({ workId: wSteer.workId })
+    await steerReady
+    writeFileSync(join(s2.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+    releaseSteerAgent()
+    await kickSteer
+    assert.equal(s2.agent.steers.length, 0, 'lost write lease must block agent.steer')
+    assert.equal(s2.agent.followups.length, 0)
+    assert.equal(s2.rt.hasActiveWorkClaim(wSteer.workId), false)
+    s2.ctx.dispose()
+
+    // 3. adoptActiveDelivery wake blocked when lock is stolen during resolveAgent.
+    let releaseAdoptAgent
+    let adoptResolving
+    const adoptReady = new Promise(resolve => { adoptResolving = resolve })
+    const s3 = await makeStoreRt({
+      resolveAgent: async (id) => {
+        adoptResolving()
+        await new Promise(resolve => { releaseAdoptAgent = resolve })
+        return s3.ctx.get('agents').get(id)
+      },
+    })
+    const { work: wAdopt } = s3.rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-lease' })
+    s3.rt.coordDb.receiveMessage({ workId: wAdopt.workId, kind: 'request', bodyPreview: 'Parked delivery', wake: true })
+    const claimed = s3.rt.coordDb.claimReady({ workId: wAdopt.workId })
+    const { deliveryKey } = s3.rt.coordDb.beginDeliveryAttempt({
+      workId: wAdopt.workId,
+      claimToken: claimed.claimToken,
+      throughSeq: claimed.claimedInboxSeq,
+      sessionId: 'sess-lease',
+    })
+    s3.agent.inbox.nextTurn.push({
+      id: 'parked-1',
+      content: [{ type: 'text', text: 'Parked delivery' }],
+      source: { kind: SOURCE_KIND, idempotencyKey: deliveryKey, coordWorkId: wAdopt.workId },
+    })
+    const adoptPromise = s3.rt.adoptActiveDelivery(s3.rt.coordDb.getWork(wAdopt.workId), 'sess-lease', { status: 'queued' })
+    await adoptReady
+    writeFileSync(join(s3.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+    releaseAdoptAgent()
+    const adoptRes = await adoptPromise
+    assert.deepEqual(adoptRes, { adopted: false, woken: false })
+    assert.equal(s3.sent.length, 0, 'lost write lease must block adoptActiveDelivery agent.send wake')
+    assert.equal(s3.agent.followups.length, 0)
+    assert.equal(s3.agent.steers.length, 0)
+    assert.equal(s3.agent.inbox.nextTurn.length, 1, 'parked inbox message must stay untouched on lease loss')
+    assert.equal(s3.rt.hasActiveWorkClaim(wAdopt.workId), false)
+    s3.ctx.dispose()
+  })
+
+  it('read-only to writable recovery restores paused transient retry timers after handle close and after skipped timer firing', async () => {
+    const waitUntil = async (fn, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (fn()) return
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      throw new Error('Timed out waiting for condition')
+    }
+
+    // Scenario A: handle closes on read-only downgrade (clearing retry timer), then becomes writable again.
+    {
+      const home = makeHome()
+      writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+      const agent = makeFakeAgent('sess-retry-a')
+      const ctx = makeFakeCtx({ agentsMap: new Map([['sess-retry-a', agent]]) })
+      const rt = {
+        ctx,
+        home,
+        statePath: join(home, 'state.json'),
+        autoRoomName: () => 'Room',
+        retitleRoom: async () => {},
+        warn: () => {},
+        resolveAgent: async id => ctx.get('agents').get(id),
+        coordinationTransientRetryBackoffMs: 25,
+      }
+      installStore(rt)
+      installCoordDb(rt)
+      installAdapter(rt)
+      await rt.load()
+
+      const { work } = rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-retry-a' })
+      rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'Retry after downgrade', wake: true })
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      // Trigger transient 503 failure -> pauses work and arms transient retry timer.
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-retry-a', turn: 1 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-retry-a', turn: 1, source: agent.followups[0].msg.source })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-retry-a',
+        turn: 1,
+        reasonKind: 'error',
+        failure: { code: 'SERVER', status: 503, message: 'temporary unavailable' },
+        text: '',
+        hadUserMessage: true,
+        toolCount: 0,
+      })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'paused')
+      assert.equal(rt.coordDb.getWork(work.workId).pauseReason, 'transient_failure_retry')
+
+      // Steal lock and force coordDb handle downgrade/close -> clears active retry timer.
+      writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+      assert.equal(rt.coordDb.readonly, true)
+      await new Promise(resolve => setTimeout(resolve, 60))
+      assert.equal(agent.followups.length, 1, 'read-only host must not retry while lock is lost')
+
+      // Release lock and recover writable state -> paused transient retry must restore and dispatch!
+      rmSync(join(home, 'state.lock'))
+      await rt.refresh()
+      await rt.kickScheduler()
+      await waitUntil(() => agent.followups.length === 2)
+      assert.equal(agent.followups.length, 2, 'paused transient retry must re-arm and dispatch after read-only -> writable recovery')
+      ctx.dispose()
+    }
+
+    // Scenario B: retry timer fires DURING read-only window (without closing handle) and skips early;
+    // becoming writable again and kicking scheduler restores and dispatches the paused retry.
+    {
+      const home = makeHome()
+      const agent = makeFakeAgent('sess-retry-b')
+      const ctx = makeFakeCtx({ agentsMap: new Map([['sess-retry-b', agent]]) })
+      let readOnlyReason
+      const rt = {
+        ctx,
+        home,
+        readOnly: () => readOnlyReason,
+        warn: () => {},
+        resolveAgent: async id => ctx.get('agents').get(id),
+        coordinationTransientRetryBackoffMs: 20,
+      }
+      installCoordDb(rt)
+      installAdapter(rt)
+
+      const { work } = rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-retry-b' })
+      rt.coordDb.receiveMessage({ workId: work.workId, kind: 'request', bodyPreview: 'Retry skipped during RO', wake: true })
+      await rt.kickScheduler({ workId: work.workId })
+      assert.equal(agent.followups.length, 1)
+
+      rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-retry-b', turn: 1 })
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-retry-b', turn: 1, source: agent.followups[0].msg.source })
+      rt.notifyTurnLifecycle({
+        type: 'turn/failed',
+        sessionId: 'sess-retry-b',
+        turn: 1,
+        reasonKind: 'error',
+        failure: { code: 'SERVER', status: 503, message: 'temporary unavailable' },
+        text: '',
+        hadUserMessage: true,
+        toolCount: 0,
+      })
+      assert.equal(rt.coordDb.getWork(work.workId).status, 'paused')
+
+      // Flip readOnly BEFORE the 20ms timer fires so the timer fires during read-only and skips early.
+      readOnlyReason = 'locked by another host'
+      await new Promise(resolve => setTimeout(resolve, 60))
+      assert.equal(agent.followups.length, 1, 'timer firing during read-only must skip without dispatching')
+
+      // Become writable again and kick scheduler -> restoreTransientRetries must re-arm and dispatch!
+      readOnlyReason = undefined
+      await rt.kickScheduler()
+      await waitUntil(() => agent.followups.length === 2)
+      assert.equal(agent.followups.length, 2, 'skipped transient retry must be restored once host becomes writable again')
+      ctx.dispose()
+    }
+  })
+
+  it('adoptActiveDelivery catch handles concurrent ELOCKLOST in fallback transaction cleanly', async () => {
+    const home = makeHome()
+    const ctx = makeFakeCtx()
+    let throwLeaseOnTx = false
+    const coordDb = {
+      readonly: false,
+      isClosed: () => false,
+      assertWritable: () => {},
+      getWork: () => ({
+        workId: 'w-adopt-catch',
+        kind: 'task',
+        status: 'running',
+        claimToken: 'ct-1',
+        activeDeliveryKey: 'dk-1',
+        sessionId: 'sess-adopt-catch',
+      }),
+      transaction: () => {
+        if (throwLeaseOnTx) throw Object.assign(new Error('ds-bot lost the state lock'), { code: 'ELOCKLOST' })
+      },
+    }
+    const rt = {
+      ctx,
+      home,
+      coordDb,
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async () => {
+        // Non-lease error inside try; lease is then lost concurrently right when catch opens fallback transaction.
+        throwLeaseOnTx = true
+        throw new Error('hydration transport error')
+      },
+    }
+    installAdapter(rt)
+
+    const result = await rt.adoptActiveDelivery(
+      {
+        workId: 'w-adopt-catch',
+        kind: 'task',
+        status: 'running',
+        claimToken: 'ct-1',
+        activeDeliveryKey: 'dk-1',
+        sessionId: 'sess-adopt-catch',
+        logicalAddress: 'task:w-adopt-catch',
+      },
+      'sess-adopt-catch',
+      { status: 'queued' },
+    )
+    assert.deepEqual(result, { adopted: false, woken: false })
+    assert.equal(rt.hasActiveWorkClaim('w-adopt-catch'), false)
     ctx.dispose()
   })
 })

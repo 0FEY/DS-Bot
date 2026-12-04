@@ -6,7 +6,7 @@
 // atomically via BEGIN IMMEDIATE transactions, while secondary windows open the same
 // file with `{ readonly: true }` and never take write locks or mutate state.
 import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants, copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
+import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { terminalWorkResultText } from './work-result.js'
@@ -467,7 +467,45 @@ export function openCoordinationDb({
     created: [],
     preserved: [],
     backedUp: new Map(),
+    identities: new Map(),
   })
+
+  const readFileIdentity = (filePath) => {
+    let st
+    try {
+      st = lstatSync(filePath, { bigint: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null
+      throw error
+    }
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      isFile: st.isFile(),
+      isSymbolicLink: st.isSymbolicLink(),
+    }
+  }
+
+  const captureCorruptIdentities = (backupCtx) => {
+    for (const suffix of ALL_CORRUPT_SUFFIXES) {
+      if (!backupCtx.identities.has(suffix)) {
+        backupCtx.identities.set(suffix, readFileIdentity(`${dbPath}${suffix}`))
+      }
+    }
+  }
+
+  const sameFileIdentity = (expected, current) => {
+    if (expected === null || current === null) return false
+    if (expected.isSymbolicLink !== current.isSymbolicLink || expected.isFile !== current.isFile) return false
+    if (expected.ino > 0n && current.ino > 0n) {
+      return expected.dev === current.dev && expected.ino === current.ino
+    }
+    return expected.dev === current.dev
+      && expected.size === current.size
+      && expected.mtimeNs === current.mtimeNs
+  }
 
   const cleanupCreatedBackups = (backupCtx) => {
     for (const file of backupCtx.created) {
@@ -516,6 +554,7 @@ export function openCoordinationDb({
   const snapshotCorruptFilesBeforeClose = (corruptCause) => {
     assertWriteFence()
     const backupCtx = createBackupContext()
+    captureCorruptIdentities(backupCtx)
     // Snapshot `-wal` and `-journal` BEFORE `conn.close()`, since SQLite may unlink
     // sidecar files while closing a malformed database handle.
     for (const suffix of ['-wal', '-journal']) {
@@ -545,6 +584,7 @@ export function openCoordinationDb({
     if (inMemory || readonly) return
     assertWriteFence()
     const backupCtx = preSaved ?? createBackupContext()
+    captureCorruptIdentities(backupCtx)
     let currentPath = dbPath
     try {
       for (const suffix of CRITICAL_CORRUPT_SUFFIXES) {
@@ -569,13 +609,31 @@ export function openCoordinationDb({
     }
 
     // Hard precondition satisfied: every existing critical file is verified on disk at its
-    // backup path. Only now remove originals before initializing a fresh ledger.
+    // backup path. Re-verify the write fence and each original file's identity immediately
+    // before unlinking so a takeover mid-backup can never delete a recreated healthy DB.
     for (const suffix of ALL_CORRUPT_SUFFIXES) {
       const src = `${dbPath}${suffix}`
-      if (!existsSync(src)) continue
+      assertWriteFence()
+      const currentIdentity = readFileIdentity(src)
+      if (currentIdentity === null) continue
+      const expectedIdentity = backupCtx.identities.get(suffix) ?? null
+      if (!sameFileIdentity(expectedIdentity, currentIdentity)) {
+        throw new CoordinationError(
+          'coordination/corrupt_reset_failed',
+          `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but refused to remove ${src} because its file identity changed before unlink`,
+          {
+            corruptCause,
+            dbPath,
+            failedPath: src,
+            backups: [...backupCtx.preserved],
+            reason: 'identity_changed',
+          },
+        )
+      }
       try {
         unlinkSync(src)
       } catch (removeError) {
+        if (removeError?.code === 'ENOENT') continue
         throw new CoordinationError(
           'coordination/corrupt_reset_failed',
           `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but failed to remove original file ${src}: ${removeError?.message ?? removeError}`,
@@ -1054,6 +1112,7 @@ export function openCoordinationDb({
       try {
         const result = fn()
         assertWriteFence()
+        ensureOpen()
         db.exec('COMMIT')
         txDepth = 0
         const committed = txSettledEvents
@@ -1076,6 +1135,8 @@ export function openCoordinationDb({
     txDepth += 1
     try {
       const result = fn()
+      assertWriteFence()
+      ensureOpen()
       db.exec(`RELEASE SAVEPOINT ${sp}`)
       txDepth -= 1
       return result
@@ -4752,6 +4813,7 @@ export function openCoordinationDb({
     get readonly() { return readonly },
     get path() { return dbPath },
     isClosed: () => closed,
+    assertWritable: ensureWritable,
     schemaVersion,
     transaction,
     close,

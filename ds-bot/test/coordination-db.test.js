@@ -1045,6 +1045,126 @@ test('install binds writes to the store write lease across lock takeover, reclai
   assert.equal(reopened.getWork(fg.workId).meta?.directTurn, undefined)
 })
 
+test('backupAndClearCorruptFiles re-checks writeFence and (dev, ino) before unlinking so takeover mid-backup never deletes a recreated DB', () => {
+  // 1. Write-lease lost after backup verification and immediately before unlinkSync:
+  const dirLease = tempDir('dsb-coord-corrupt-lease-mid-')
+  const leaseDbPath = join(dirLease, 'coordination.sqlite')
+  writeFileSync(leaseDbPath, 'corrupt header before takeover!!!')
+  const fenceError = Object.assign(new Error('write lease lost before unlink'), { code: 'ELOCKLOST' })
+  let leaseFenceCalls = 0
+  let recreatedByTakeover = false
+  assert.throws(
+    () => openCoordinationDb({
+      path: leaseDbPath,
+      writeFence: () => {
+        leaseFenceCalls += 1
+        // Calls 1..5 cover open entry, openAndInit, PRAGMAs, pre-close snapshot, and post-close backup start.
+        // Call 6 runs right before unlinking the original corrupt file.
+        if (leaseFenceCalls === 6) {
+          rmSync(leaseDbPath)
+          const healthy = openCoordinationDb({ path: leaseDbPath })
+          healthy.createWork({ workId: 'w-healthy-takeover', botId: 'botA', kind: 'task' })
+          healthy.close()
+          recreatedByTakeover = true
+          throw fenceError
+        }
+      },
+    }),
+    err => err === fenceError,
+  )
+  assert.equal(recreatedByTakeover, true)
+  const verifiedLeaseDb = openCoordinationDb({ path: leaseDbPath, readonly: true })
+  assert.equal(verifiedLeaseDb.getWork('w-healthy-takeover')?.workId, 'w-healthy-takeover', 'healthy DB recreated by new host must survive lost-lease unlink guard')
+  verifiedLeaseDb.close()
+
+  // 2. File identity (dev, ino) changed mid-backup even when writeFence does not throw:
+  const dirInode = tempDir('dsb-coord-corrupt-inode-mid-')
+  const inodeDbPath = join(dirInode, 'coordination.sqlite')
+  writeFileSync(inodeDbPath, 'corrupt header before inode replacement!!!')
+  let inodeFenceCalls = 0
+  let replacedInode = false
+  assert.throws(
+    () => openCoordinationDb({
+      path: inodeDbPath,
+      writeFence: () => {
+        inodeFenceCalls += 1
+        if (inodeFenceCalls === 6) {
+          rmSync(inodeDbPath)
+          const healthy = openCoordinationDb({ path: inodeDbPath })
+          healthy.createWork({ workId: 'w-healthy-new-inode', botId: 'botA', kind: 'task' })
+          healthy.close()
+          replacedInode = true
+        }
+      },
+    }),
+    err => err?.code === 'coordination/corrupt_reset_failed' && err?.details?.reason === 'identity_changed',
+  )
+  assert.equal(replacedInode, true)
+  const verifiedInodeDb = openCoordinationDb({ path: inodeDbPath, readonly: true })
+  assert.equal(verifiedInodeDb.getWork('w-healthy-new-inode')?.workId, 'w-healthy-new-inode', 'healthy DB with new inode must not be unlinked')
+  verifiedInodeDb.close()
+})
+
+test('transaction guards COMMIT and RELEASE SAVEPOINT cleanly when callback closes handle and returns normally', async (t) => {
+  // 1. Standalone handle closed inside outer transaction callback -> coordination/closed (not ERR_INVALID_STATE).
+  const dir1 = tempDir('dsb-coord-tx-close-outer-')
+  const db1 = openCoordinationDb({ home: dir1 })
+  assert.throws(
+    () => db1.transaction(() => {
+      db1.createWork({ workId: 'w-outer-closed', botId: 'botA', kind: 'task' })
+      db1.close()
+      return 'normal-return'
+    }),
+    err => err?.code === 'coordination/closed' && err?.code !== 'ERR_INVALID_STATE',
+  )
+  const check1 = openCoordinationDb({ home: dir1, readonly: true })
+  assert.equal(check1.getWork('w-outer-closed'), undefined)
+  check1.close()
+
+  // 2. Standalone handle closed inside nested savepoint callback -> coordination/closed (not ERR_INVALID_STATE).
+  const dir2 = tempDir('dsb-coord-tx-close-nested-')
+  const db2 = openCoordinationDb({ home: dir2 })
+  assert.throws(
+    () => db2.transaction(() => {
+      db2.createWork({ workId: 'w-nested-outer', botId: 'botA', kind: 'task' })
+      db2.transaction(() => {
+        db2.createWork({ workId: 'w-nested-inner', botId: 'botA', kind: 'task' })
+        db2.close()
+        return 'normal-nested-return'
+      })
+    }),
+    err => err?.code === 'coordination/closed' && err?.code !== 'ERR_INVALID_STATE',
+  )
+  const check2 = openCoordinationDb({ home: dir2, readonly: true })
+  assert.equal(check2.getWork('w-nested-outer'), undefined)
+  assert.equal(check2.getWork('w-nested-inner'), undefined)
+  check2.close()
+
+  // 3. Lock lost + inner rt.coordDb read closes handle during nested transaction, callback returns normally -> ELOCKLOST.
+  const dir3 = tempDir('dsb-coord-tx-close-lockloss-')
+  writeFileSync(join(dir3, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home: dir3 })
+  t.after(async () => { await ctx.dispose() })
+  await rt.load()
+
+  assert.throws(
+    () => rt.coordDb.transaction(() => {
+      rt.coordDb.createWork({ workId: 'w-lockloss-outer', botId: 'botA', kind: 'task' })
+      rt.coordDb.transaction(() => {
+        writeFileSync(join(dir3, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-owner', since: Date.now() }))
+        // Reading rt.coordDb downgrades and closes the active writable handle, then callback returns normally.
+        assert.equal(rt.coordDb.readonly, true)
+        return 'returned-after-close'
+      })
+    }),
+    err => err?.code === 'ELOCKLOST' && err?.code !== 'ERR_INVALID_STATE',
+  )
+  rmSync(join(dir3, 'state.lock'))
+  await rt.refresh()
+  assert.equal(rt.coordDb.getWork('w-lockloss-outer'), undefined)
+})
+
 test('crash/restart persistence and idempotent replay across reopened database handles', (t) => {
   const dir = tempDir('dsb-coord-crash-')
 
