@@ -1370,6 +1370,15 @@ test('#2278: wrapped sidebar.workspaces with clobbered actions keeps landOn/open
     })
     await delay(40)
 
+    // Wait past the 250ms verifySidebar check BEFORE mounting React to ensure an already-registered
+    // wrapped sidebar entry does not trigger a spurious shell remount prior to first render.
+    await delay(350)
+    assert.deepEqual(
+      warnings.filter(msg => msg.includes('sidebar entry missing after shell mount')),
+      [],
+      'registered wrapped sidebar.workspaces entry must not remount shell before React mounts',
+    )
+
     const sidebarEntry = host.slots.entries('sidebar.workspaces')[0]
     assert.ok(sidebarEntry, 'wrapped sidebar.workspaces entry should be registered')
     const { injected, props } = buildSlotProps(host, sidebarEntry)
@@ -1377,7 +1386,7 @@ test('#2278: wrapped sidebar.workspaces with clobbered actions keeps landOn/open
       root.render(h(sidebarEntry.component, props))
     })
 
-    // Wait past both the 250ms verifySidebar check and the 400ms useLandOnMainBot landing delay.
+    // Wait past both another verifySidebar interval and the 400ms useLandOnMainBot landing delay.
     await act(async () => { await delay(500) })
     assert.deepEqual(
       warnings.filter(msg => msg.includes('sidebar entry missing after shell mount')),

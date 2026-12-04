@@ -1200,6 +1200,7 @@ export function apply(ctx) {
     settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld })
     return () => { settingsShell?.dispose(); settingsShell = null; offStyles() }
   }, 'ds-bot: settings shell')
+  const sidebarInject = () => ({ actions, hooks: { ...face().hooks, botCompletions } })
   const installShell = () => [
     () => { shellSheets += 1; return () => { shellSheets -= 1 } },
     ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag)),
@@ -1211,7 +1212,7 @@ export function apply(ctx) {
     () => installFrameWatch(frame),
     () => installFrameSync(),
     () => installTheme(),
-    () => shadow('sidebar.workspaces', { priority: BOT_PRIORITY, inject: () => ({ actions, hooks: { ...face().hooks, botCompletions } }) }, SidebarSeat),
+    () => shadow('sidebar.workspaces', { priority: BOT_PRIORITY, inject: sidebarInject }, SidebarSeat),
     () => shadow('sidebar.brand.mark', { priority: BOT_PRIORITY }, BrandMark),
     () => shadow('sidebar.brand.name', { priority: BOT_PRIORITY }, BrandName),
     () => shadow('sidebar.footer.action', { id: 'bot-account', order: -200, inject: face }, FooterAccount),
@@ -1438,7 +1439,10 @@ export function apply(ctx) {
       let landed = false
       let declared = true
       try {
-        landed = ctx.slots.entries('sidebar.workspaces').some(entry => entry.component === SidebarSeat || entry.component === TeamSidebar)
+        landed = ctx.slots.entries('sidebar.workspaces').some(entry =>
+          entry.component === SidebarSeat
+          || entry.component === TeamSidebar
+          || entry.options?.inject === sidebarInject)
         declared = ctx.slots.spec?.('sidebar.workspaces') !== undefined
       } catch {
         declared = false
