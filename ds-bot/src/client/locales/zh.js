@@ -804,6 +804,7 @@ export const ZH = {
   'Delete {name}?': '删除 {name}？',
   'Delete Bot': '删除 Bot',
   'Click again to delete. Its chats are archived.': '再点一次删除，它的对话会归档。',
+  '{names} will have no admin.': '{names} 将没有管理员。',
   'Removes the Bot from the team.': '把这个 Bot 从团队里移除。',
   'Pick a model and {name} can start.': '选好模型，{name} 就能开始工作。',
   'Permissions': '权限',

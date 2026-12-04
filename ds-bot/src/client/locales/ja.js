@@ -898,6 +898,7 @@ export const JA = {
   "Delete {name}?": "{name} を削除しますか？",
   "Delete Bot": "Bot を削除",
   "Click again to delete. Its chats are archived.": "もう一度クリックすると削除します。チャット履歴はアーカイブされます。",
+  "{names} will have no admin.": "{names} の管理者がいなくなります。",
   "Removes the Bot from the team.": "この Bot をチームから削除します。",
   "Pick a model and {name} can start.": "モデルを選択すると {name} が稼働できるようになります。",
   "Permissions": "権限",
