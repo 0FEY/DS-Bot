@@ -963,7 +963,11 @@ export function install(rt) {
         }
         if (reconciled.action === 'adopt_live') {
           liveTaskSessions.add(sessionId)
-          await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+          // Adoption synchronously re-registers the active claim before its first await;
+          // letting the bounded activation/flush/status stages finish in the background
+          // keeps one cold Session from serially blocking recovery of every other work.
+          void rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+            ?.catch(error => rt.warn?.('ds-bot: adopting active delivery for %s failed: %s', work.workId, error?.message ?? error))
         } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
           if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
             rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)

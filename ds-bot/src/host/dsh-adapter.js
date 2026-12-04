@@ -1716,12 +1716,22 @@ export function install(rt) {
       let enqueued = false
       beginWorkDispatch(workId)
       try {
-        await rt.ensureCapabilities?.(item.sessionId)
+        await boundedDispatchStage(
+          Promise.resolve().then(() => rt.ensureCapabilities?.(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+          'capability check',
+          item.sessionId,
+          activationTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseUncommittedClaim(coordDb, claim)
           return { sent: false, held: false, stopped: true }
         }
-        const agent = await rt.resolveAgent(item.sessionId)
+        const agent = await boundedDispatchStage(
+          Promise.resolve().then(() => rt.resolveAgent(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+          'session activation',
+          item.sessionId,
+          activationTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseUncommittedClaim(coordDb, claim)
           return { sent: false, held: false, stopped: true }
@@ -1805,7 +1815,10 @@ export function install(rt) {
       try { works = coordDb.listWorks({ activeOnly: true, limit: null }) } catch { return }
       for (const work of works) {
         for (const item of pendingContinuationsOf(work)) {
-          await pumpDirectContinuation(work.workId, item.idempotencyKey).catch(() => {})
+          // Pumps synchronously claim their Session before their first await. Starting
+          // them without awaiting keeps one cold activation from blocking every other
+          // ready work behind the singleton scheduler pump.
+          void pumpDirectContinuation(work.workId, item.idempotencyKey).catch(() => {})
         }
       }
     })().finally(() => { pendingContinuationScan = null })
@@ -2690,6 +2703,12 @@ export function install(rt) {
         return 'failed'
       }
 
+      const matchesOriginalDelivery = (current) => current !== undefined
+        && current.status === 'running'
+        && current.claimToken === claimToken
+        && current.activeDeliveryKey === deliveryKey
+        && current.sessionId === sessionId
+
       let status
       try {
         status = sendAttempted !== true
@@ -2703,25 +2722,30 @@ export function install(rt) {
       } catch (statusError) {
         if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)
+        let pauseResult
         try {
-          coordDb.pauseWork(work.workId, {
-            status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
-            detail: {
-              sessionId,
-              deliveryKey,
-              dispatchError: String(error?.message ?? error),
-              statusError: String(statusError?.message ?? statusError),
-            },
+          pauseResult = coordDb.transaction(() => {
+            if (!matchesOriginalDelivery(coordDb.getWork(work.workId))) return undefined
+            return coordDb.pauseWork(work.workId, {
+              status: 'needs_verification',
+              reason: 'delivery_status_unreadable',
+              detail: {
+                sessionId,
+                deliveryKey,
+                dispatchError: String(error?.message ?? error),
+                statusError: String(statusError?.message ?? statusError),
+              },
+            })
           })
         } catch (pauseError) {
           if (isStopped(coordDb) || isWriteLeaseLossError(pauseError)) return 'stopped'
           throw pauseError
         }
-        return 'paused'
+        return pauseResult === undefined ? 'reconciled' : 'paused'
       }
 
       if (!hasDispatchLease(coordDb, dispatchLease)) return 'stopped'
+      if (!matchesOriginalDelivery(coordDb.getWork(work.workId))) return 'reconciled'
       if (status.status === 'running' || status.status === 'queued') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
@@ -2732,7 +2756,15 @@ export function install(rt) {
         }
       } else {
         try {
-          coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+          coordDb.transaction(() => {
+            if (!matchesOriginalDelivery(coordDb.getWork(work.workId))) return { action: 'stale_snapshot' }
+            return coordDb.reconcileDeliveryStatus({
+              workId: work.workId,
+              deliveryStatus: status,
+              expectedClaimToken: claimToken,
+              expectedDeliveryKey: deliveryKey,
+            })
+          })
         } catch (reconcileError) {
           if (isStopped(coordDb) || isWriteLeaseLossError(reconcileError)) return 'stopped'
           throw reconcileError
@@ -3631,12 +3663,22 @@ export function install(rt) {
 
     beginWorkDispatch(work.workId)
     try {
-      await rt.ensureCapabilities?.(sessionId)
+      await boundedDispatchStage(
+        Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+        'capability check',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return { adopted: false, woken: false }
       }
-      const agent = await rt.resolveAgent(sessionId)
+      const agent = await boundedDispatchStage(
+        Promise.resolve().then(() => rt.resolveAgent(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
+        'session activation',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return { adopted: false, woken: false }
@@ -3673,7 +3715,12 @@ export function install(rt) {
           if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
           else agent.followup(msg)
         }
-        await ctx.sessions?.flush?.(agent.session)
+        await boundedDispatchStage(
+          Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
+          'session flush',
+          sessionId,
+          flushTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseClaimRecord(sessionId, claimRecord)
           return { adopted: false, woken: false }
@@ -3685,7 +3732,12 @@ export function install(rt) {
       // Message already left the inbox between cold read and hydration: re-query D2 and reconcile.
       releaseClaimRecord(sessionId, claimRecord)
       if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
-      const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
+      const rechecked = await boundedDispatchStage(
+        Promise.resolve().then(() => queryDeliveryStatus(sessionId, { idempotencyKey: key })),
+        'delivery status check',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
       // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
       // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)

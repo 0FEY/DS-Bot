@@ -965,3 +965,65 @@ test('real DSH SessionController: concurrent rt.save() / syncScopedTools during 
   const nextBot = await rt.createBot({ name: 'AfterDispose', role: 'Helper', model: 'pool-test/m1' })
   await waitKickoffs(root, rt, seenPrompts, [rt.chatOf(nextBot.id)])
 })
+
+
+test('real DSH SessionController: cancelled cold activation is not handed out before rollback, and dispose clears hard-cancel timers', async (t) => {
+  const { root, fiber, rt, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let temporary
+  const offCreated = root.on('agent/created', async ({ agent }) => {
+    if (agent?.id !== sid || temporary !== undefined) return
+    temporary = agent
+    entered.resolve()
+    await gate.promise
+  })
+  t.after(() => offCreated())
+
+  const first = rt.resolveAgent(sid, { activationTimeoutMs: 2500, activationCancelTimeoutMs: 1500 })
+  const firstRejection = assert.rejects(first, err => err?.code === 'session/activation-timeout')
+  await entered.promise
+  assert.equal(root.agents.get(sid), temporary, 'DSH exposes the pre-announce registry entry during creation')
+  await firstRejection
+
+  await assert.rejects(
+    rt.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 1500 }),
+    err => err?.code === 'session/activation-timeout',
+    'a retry must wait for rollback instead of adopting the cancelling temporary Agent',
+  )
+  assert.equal(root.agents.get(sid), temporary, 'temporary Agent is still rolling back while the created listener is held')
+
+  gate.resolve()
+  await settle(() => root.agents.get(sid) === undefined, 3000, 'cancelled temporary Agent unregisters')
+  const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered)
+  assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
+
+  // P2: disposing the plugin fiber clears a not-yet-fired hard-cancel timer. The old
+  // activation is left to the owning DSH lifecycle instead of being aborted afterwards.
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  const origResume = root.agents.resume.bind(root.agents)
+  let abortObserved = false
+  root.agents.resume = async (options) => {
+    options?.signal?.addEventListener('abort', () => { abortObserved = true }, { once: true })
+    return new Promise(() => {})
+  }
+  try {
+    const pending = rt.resolveAgent(sid, { activationTimeoutMs: 100, activationCancelTimeoutMs: 30 })
+    pending.catch(() => {})
+    await delay(0)
+    await fiber.dispose()
+    await delay(60)
+    assert.equal(abortObserved, false, 'dispose prevents a stale hard-cancel timer from firing')
+  } finally {
+    root.agents.resume = origResume
+  }
+})

@@ -16,6 +16,7 @@ const DSH_FORK_PKG = '@deepseek-ai/dsh-session/fork'
 const ARCHIVED_IDLE_WAIT_MS = 10_000
 const OWNED_HANDLES = Symbol.for('ds-bot:session-pool-handles')
 const ACTIVE_FOLLOWERS = Symbol.for('ds-bot:session-pool-followers')
+const CANCELLING_ACTIVATIONS = Symbol.for('ds-bot:session-pool-cancelling')
 // Owned live AgentHandles and active follow counts persist across in-place plugin
 // hot reloads in process-global WeakMaps keyed by a host object that outlives the
 // plugin fiber, so neither the DSH root context nor any service is ever mutated
@@ -140,6 +141,10 @@ export function install(rt) {
   // The controller lets a bounded caller cancel the shared activation instead of
   // rejoining a permanently hung cold-session open on every retry.
   const resuming = new Map()
+  // Cancelled activations whose temporary registry entry may still be rolling back.
+  // This map is host-shared because the old runtime's in-flight activation is the
+  // owner that must finish rollback even across an in-place plugin reload.
+  const cancelling = sharedRootMap(ctx, CANCELLING_ACTIVATIONS)
   // In-progress disposals (`sessionId -> Promise<boolean>`); `resolveAgent` awaits
   // these before checking live/resuming so disposal never races with activation.
   const disposing = new Map()
@@ -490,6 +495,49 @@ export function install(rt) {
     }
   }
 
+  const throwIfActivationCancelled = (signal, sessionId) => {
+    if (!signal?.aborted) return
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error(`Session activation for ${sessionId} was cancelled`), { code: 'session/activation-cancelled', sessionId })
+  }
+
+  const registryExitWait = async (sessionId, stale) => {
+    for (;;) {
+      const agents = ownerAgents()
+      if (agents?.get?.(sessionId) !== stale) return
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 20)
+        timer.unref?.()
+      })
+    }
+  }
+
+  const trackCancelledActivation = (sessionId, entry) => {
+    const existing = cancelling.get(sessionId)
+    if (existing !== undefined) return existing
+    const cancellation = {
+      staleAgent: ownerAgents()?.get?.(sessionId),
+      promise: undefined,
+    }
+    cancellation.promise = (async () => {
+      const settled = await entry.promise.then(
+        agent => ({ agent }),
+        error => ({ error }),
+      )
+      // A resume that won the race with cancellation is ready and may be reused;
+      // a failed/cancelled one must first leave the exact temporary registry entry.
+      if (settled.agent !== undefined) return
+      const stale = cancellation.staleAgent ?? ownerAgents()?.get?.(sessionId)
+      if (stale === undefined) return
+      await registryExitWait(sessionId, stale)
+    })().finally(() => {
+      if (cancelling.get(sessionId) === cancellation) cancelling.delete(sessionId)
+    })
+    cancelling.set(sessionId, cancellation)
+    return cancellation
+  }
+
   async function resumeOwnedAgent(sessionId, { signal } = {}) {
     const agents = ownerAgents()
     const query = service('sessionQuery')
@@ -514,13 +562,19 @@ export function install(rt) {
       if (observation.header?.origin === 'subagent') {
         throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
       }
+      throwIfActivationCancelled(signal, sessionId)
       const presetId = observation.projections?.values?.agentPreset ?? undefined
       const composition = await composeAgent(presetId, { fallbackSessionId: sessionId })
+      throwIfActivationCancelled(signal, sessionId)
       assertActiveContext()
+      if (disposing.has(sessionId) || isArchivedSession(sessionId)) {
+        throw Object.assign(new Error(`session "${sessionId}" is no longer resumable`), { code: 'session/not-found' })
+      }
       const published = service('sessions')?.get?.(sessionId)
       if (published?.header?.origin === 'subagent') {
         throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
       }
+      throwIfActivationCancelled(signal, sessionId)
       const handle = await runWithoutInitiator(agents, () => agents.resume({
         resumeSessionId: sessionId,
         agentOptions: agentOptions(),
@@ -538,9 +592,11 @@ export function install(rt) {
       if (error?.code === 'plugin/disposed' || error?.code === 'session/not-found' || error?.code === 'session/subagent-owned') {
         throw error
       }
+      throwIfActivationCancelled(signal, sessionId)
       // Match DSH's `ApiSessionAgentController`: any concurrent activation that
       // already published the Agent wins over a race error (`SessionAlreadyOwnedError`
-      // or registry entry conflict).
+      // or registry entry conflict). A cancelled activation is never adopted from
+      // this fast path: it may still be DSH's temporary pre-rollback entry.
       const raced = agents.get(sessionId)
       if (raced !== undefined) {
         if (raced.session?.header?.origin === 'subagent') {
@@ -564,80 +620,96 @@ export function install(rt) {
 
   async function resolveAgentInner(sessionId, options = {}) {
     assertActiveContext()
-    while (disposing.has(sessionId)) {
-      await disposing.get(sessionId)
-    }
-    assertActiveContext()
-    if (!canOwnAgents()) {
-      const resolved = await ctx.sessionController.resolveAgent(sessionId)
-      if ('error' in resolved) {
-        throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
-      }
-      touchSession(sessionId)
-      rt.hideBotUnusedTools?.(resolved.agent)
-      return resolved.agent
-    }
-    const agents = ownerAgents()
-    const live = agents.get(sessionId)
-    if (live !== undefined) {
-      if (live.session?.header?.origin === 'subagent') {
-        throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
-      }
-      touchSession(sessionId)
-      rt.hideBotUnusedTools?.(live)
-      return live
-    }
-    let pending = resuming.get(sessionId)
-    if (pending === undefined) {
-      const controller = new AbortController()
-      const entry = { controller, startedAt: Date.now() }
-      entry.promise = resumeOwnedAgent(sessionId, { signal: controller.signal }).finally(() => {
-        clearTimeout(entry.cancelTimer)
-        if (resuming.get(sessionId) === entry) resuming.delete(sessionId)
-      })
-      pending = entry
-      resuming.set(sessionId, entry)
-    }
-    const activationCancelTimeoutMs = Number(options.activationCancelTimeoutMs)
-    if (Number.isFinite(activationCancelTimeoutMs) && activationCancelTimeoutMs > 0) {
-      const deadline = pending.startedAt + activationCancelTimeoutMs
-      if (pending.cancelDeadline === undefined || deadline < pending.cancelDeadline) {
-        clearTimeout(pending.cancelTimer)
-        pending.cancelDeadline = deadline
-        pending.cancelTimer = setTimeout(() => {
-          const error = Object.assign(
-            new Error(`Session activation for ${sessionId} did not finish within ${activationCancelTimeoutMs}ms`),
-            { code: 'session/activation-timeout', sessionId, timeoutMs: activationCancelTimeoutMs },
-          )
-          pending.controller.abort(error)
-          // A caller that gives up must not keep the single-flight key pinned if the
-          // backend never honors cancellation. A later retry may still race the first
-          // write open, but the live-owner reconciliation in resumeOwnedAgent makes
-          // that race explicit instead of silently wedging every future wake-up.
-          if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
-        }, Math.max(1, deadline - Date.now()))
-        pending.cancelTimer.unref?.()
-      }
-    }
     const activationTimeoutMs = Number(options.activationTimeoutMs)
     const bounded = Number.isFinite(activationTimeoutMs) && activationTimeoutMs > 0
-    let timer
-    const agent = await (!bounded ? pending.promise : Promise.race([
-      pending.promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          reject(Object.assign(
-            new Error(`Session activation for ${sessionId} did not finish within ${activationTimeoutMs}ms`),
-            { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
-          ))
-        }, activationTimeoutMs)
-        timer.unref?.()
-      }),
-    ])).finally(() => clearTimeout(timer))
-    assertActiveContext()
-    touchSession(sessionId)
-    rt.hideBotUnusedTools?.(agent)
-    return agent
+    const waitBounded = async (promise) => {
+      if (!bounded) return promise
+      let timer
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(Object.assign(
+              new Error(`Session activation for ${sessionId} did not finish within ${activationTimeoutMs}ms`),
+              { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
+            ))
+          }, activationTimeoutMs)
+          timer.unref?.()
+        }),
+      ]).finally(() => clearTimeout(timer))
+    }
+
+    for (;;) {
+      while (disposing.has(sessionId)) {
+        await disposing.get(sessionId)
+      }
+      assertActiveContext()
+      if (!canOwnAgents()) {
+        const resolved = await ctx.sessionController.resolveAgent(sessionId)
+        if ('error' in resolved) {
+          throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+        }
+        touchSession(sessionId)
+        rt.hideBotUnusedTools?.(resolved.agent)
+        return resolved.agent
+      }
+
+      const rollback = cancelling.get(sessionId)
+      if (rollback !== undefined) {
+        await waitBounded(rollback.promise)
+        continue
+      }
+
+      const agents = ownerAgents()
+      const pendingBeforeLookup = resuming.get(sessionId)
+      const live = agents.get(sessionId)
+      // DSH publishes a temporary registry entry before `agent/created` finishes.
+      // While our single-flight is in progress or rolling back, that entry is not
+      // known-ready and must never be handed to a delivery path.
+      if (live !== undefined && pendingBeforeLookup === undefined) {
+        if (live.session?.header?.origin === 'subagent') {
+          throw Object.assign(new Error(`session "${sessionId}" is a subagent session; use subagent delivery`), { code: 'session/subagent-owned' })
+        }
+        touchSession(sessionId)
+        rt.hideBotUnusedTools?.(live)
+        return live
+      }
+
+      let pending = pendingBeforeLookup
+      if (pending === undefined) {
+        const controller = new AbortController()
+        const entry = { controller, startedAt: Date.now() }
+        entry.promise = resumeOwnedAgent(sessionId, { signal: controller.signal }).finally(() => {
+          clearTimeout(entry.cancelTimer)
+          if (resuming.get(sessionId) === entry) resuming.delete(sessionId)
+        })
+        pending = entry
+        resuming.set(sessionId, entry)
+      }
+      const activationCancelTimeoutMs = Number(options.activationCancelTimeoutMs)
+      if (Number.isFinite(activationCancelTimeoutMs) && activationCancelTimeoutMs > 0) {
+        const deadline = pending.startedAt + activationCancelTimeoutMs
+        if (pending.cancelDeadline === undefined || deadline < pending.cancelDeadline) {
+          clearTimeout(pending.cancelTimer)
+          pending.cancelDeadline = deadline
+          pending.cancelTimer = setTimeout(() => {
+            const error = Object.assign(
+              new Error(`Session activation for ${sessionId} did not finish within ${activationCancelTimeoutMs}ms`),
+              { code: 'session/activation-timeout', sessionId, timeoutMs: activationCancelTimeoutMs },
+            )
+            pending.controller.abort(error)
+            trackCancelledActivation(sessionId, pending)
+            if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
+          }, Math.max(1, deadline - Date.now()))
+          pending.cancelTimer.unref?.()
+        }
+      }
+      const agent = await waitBounded(pending.promise)
+      assertActiveContext()
+      touchSession(sessionId)
+      rt.hideBotUnusedTools?.(agent)
+      return agent
+    }
   }
 
   async function createManagedSession(request = {}) {
@@ -903,7 +975,7 @@ export function install(rt) {
 
   function canDisposeSync(sessionId, handle, { archived, force, allowFollowed, graceMs }) {
     if (stopped || owned.get(sessionId) !== handle) return false
-    if (disposing.has(sessionId) || resuming.has(sessionId) || (leases.get(sessionId) ?? 0) > 0) return false
+    if (disposing.has(sessionId) || resuming.has(sessionId) || cancelling.has(sessionId) || (leases.get(sessionId) ?? 0) > 0) return false
     const agents = ownerAgents()
     if (agents?.get?.(sessionId) !== handle.agent) {
       owned.delete(sessionId)
@@ -1213,7 +1285,10 @@ export function install(rt) {
       // maps across in-place plugin hot reloads so the replacement runtime adopts
       // handles and keeps viewed chats protected until their follow streams close.
       lastActiveAt.clear()
+      for (const entry of resuming.values()) clearTimeout(entry.cancelTimer)
       resuming.clear()
+      // Cancelling entries stay owned by the old activation closure and remove
+      // themselves when the temporary registry entry has actually rolled back.
       disposing.clear()
       leases.clear()
       idleUnloading.clear()

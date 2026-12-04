@@ -855,6 +855,7 @@ export function install(rt) {
     try {
       agent = await rt.resolveAgent(sessionId, options)
     } catch (error) {
+      if (error?.code === 'session/activation-timeout' || error?.code === 'coordination/dispatch-timeout') throw error
       rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, rt.redactSecrets(String(error)))
       return
     }
