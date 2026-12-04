@@ -500,9 +500,13 @@ export function install(rt) {
         // answer is mid-consumption. Treating it as absent re-sends it, so it
         // counts as admitted-but-undurable here exactly like the cold-archive
         // fallback below already does, forcing the caller into the retryable
-        // unconfirmed path until the write lands.
+        // unconfirmed path until the write lands. It must NOT be cached into
+        // the admitted-evidence maps, though: the claim is a transient
+        // in-turn fact. If the turn is cancelled before the `user/message`
+        // write lands, the evidence is genuinely gone — but a cached entry
+        // would keep reporting the message as admitted forever, wedging every
+        // redelivery behind a receipt that can never confirm.
         if (isClaimedInTurn(agent, requestId)) {
-          noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
         continue
@@ -577,8 +581,14 @@ export function install(rt) {
       }
       if (!isPersisted || read.status === 'not_found') {
         const attachedAgent = agents?.get?.(sid)
-        if (attachedAgent !== undefined && (isAdmittedOn(attachedAgent, requestId) || isClaimedInTurn(attachedAgent, requestId))) {
+        if (attachedAgent !== undefined && isAdmittedOn(attachedAgent, requestId)) {
           noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        // Same uncacheable-transient rule as the live-agent branch above: a
+        // claim that never becomes a `user/message` is no admission at all,
+        // so it must be re-derived on every scan instead of poisoning the cache.
+        if (attachedAgent !== undefined && isClaimedInTurn(attachedAgent, requestId)) {
           return { admitted: true, sessionId: sid, durable: false }
         }
         const attachedSession = ctx.sessions?.get?.(sid)

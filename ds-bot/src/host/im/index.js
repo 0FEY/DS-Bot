@@ -432,8 +432,8 @@ export function install(rt) {
     }, RUNTIME_SAVE_MS)
     held.timer.unref?.()
   }
-  const queueRuntimeWrite = (id, held, { force = false } = {}) => {
-    held.write = (held.write ?? Promise.resolve()).catch(() => {}).then(() => persistRuntime(id, held, { force }))
+  const queueRuntimeWrite = (id, held, { force = false, clearRuntimeKeys = false } = {}) => {
+    held.write = (held.write ?? Promise.resolve()).catch(() => {}).then(() => persistRuntime(id, held, { force, clearRuntimeKeys }))
     return held.write
   }
   const writeRuntime = (id) => {
@@ -441,7 +441,7 @@ export function install(rt) {
     if (held === undefined || runtimeWritesClosed || rt.readOnly() !== undefined) return Promise.resolve()
     return queueRuntimeWrite(id, held)
   }
-  const persistRuntime = async (id, held, { force = false } = {}) => {
+  const persistRuntime = async (id, held, { force = false, clearRuntimeKeys = false } = {}) => {
     if (!force && runtimeWritesClosed) return
     if (!runtimeOwnsFile(id)) return
     await mkdir(imDir, { recursive: true })
@@ -449,7 +449,15 @@ export function install(rt) {
     // `sent` only exists for platforms that can quote (weixin): a runtime file
     // with no recorded messages is written exactly like an older one, without
     // the empty object. Reading still defaults a missing `sent` to {}.
-    const { runtime, cards, sent } = held.data
+    const { cards, sent } = held.data
+    // `clearRuntimeKeys` writes the adapter-state object minus its cursor keys
+    // WITHOUT mutating the in-memory copy: the account swap's cursor reset is
+    // atomic exactly because no write that executes before it can ever see —
+    // and persist — the cleared state, so a failed reset leaves the disk
+    // carrying the old account's cursor exactly as it was.
+    const runtime = clearRuntimeKeys === true
+      ? Object.fromEntries(Object.entries(held.data.runtime).filter(([key]) => key !== 'offset' && key !== 'cursor'))
+      : held.data.runtime
     const data = Object.keys(sent).length > 0 ? { runtime, cards, sent } : { runtime, cards }
     if (held.data.viewCodeSeq > 0) data.viewCodeSeq = held.data.viewCodeSeq
     data.legacyViewCodeCutoff = held.data.legacyViewCodeCutoff
@@ -1713,6 +1721,16 @@ export function install(rt) {
     const refs = [
       targetRef,
       ...(Array.isArray(stored?.pastTargets) ? stored.pastTargets : []),
+      // Chats removed from the connection leave their routing history behind
+      // exactly for this scan: the answer being confirmed was admitted while
+      // the record still existed, so its session is only findable through the
+      // targets recorded at removal. This is what keeps a deleted group chat's
+      // redelivery retryable instead of falsely reading 'absent'. Only
+      // same-kind removals apply — a group's scan never inherits a direct
+      // chat's default-Bot history.
+      ...(Array.isArray(conn.removedChatTargets)
+        ? conn.removedChatTargets.filter(item => item?.kind === (stored?.kind ?? chat.kind)).map(item => item.ref)
+        : []),
       // The connection's default-Bot history belongs to DIRECT chats only:
       // a group never pointed at those bots, so dragging their archives into
       // a group callback's scan scope lets one corrupt unrelated DM archive
@@ -1830,19 +1848,30 @@ export function install(rt) {
     const data = runtimes.get(conn.id)?.data
     const binding = bindingOf(conn, chat.key)
     const held = data === undefined ? undefined : Object.entries(data.cards).find(([key, entries]) => key.startsWith('v:') && entries.some(entry => entry.code === code && entry.chatKey === chat.key))
+    // Every "no longer answerable" / "stale" branch below is exactly where a
+    // redelivered form reply lands when its own first attempt already answered
+    // the card: the card is gone or settled PRECISELY because that answer
+    // landed. Before any of them may consume the message (and mark it seen),
+    // the deterministic typed-action receipt decides — confirmed means the
+    // answer is durable and the dismissal is safe, unconfirmed throws
+    // retryably so the cursor never advances past it, and only a truly absent
+    // receipt is genuinely stale.
     if (held === undefined) {
-      await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
+      const consumed = await consumedCardAction(conn, chat, undefined, actionId, accountPin)
+      if (consumed !== 'answered') await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
       return true
     }
     const delivery = held[1].find(entry => entry.code === code && entry.chatKey === chat.key)
     if (binding === undefined || delivery.binding !== binding) {
-      await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
+      const consumed = await consumedCardAction(conn, chat, undefined, actionId, accountPin)
+      if (consumed !== 'answered') await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
       return true
     }
     const found = viewById(held[0].slice(2))
     if (found === undefined || openCard(conn, chat.key, held[0]) === undefined
       || found.view.issueDraft !== undefined || !canAnswerCard(found.sessionId, found.view, conn, chat)) {
-      await sendCardReply(conn, chat, text('stale'))
+      const consumed = await consumedCardAction(conn, chat, held[0], actionId, accountPin)
+      if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
       return true
     }
     const parsed = parseImViewForm(found.view.view, answer)
@@ -1852,7 +1881,10 @@ export function install(rt) {
     }
     try {
       const answered = await submitViewCard(conn, chat, held[0], found, parsed, senderId, actionId, accountPin)
-      if (answered === false) await sendCardReply(conn, chat, text('stale'))
+      if (answered === false) {
+        const consumed = await consumedCardAction(conn, chat, held[0], actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
+      }
     } catch (error) {
       if (error?.code !== 'bot/invalid') throw error
       await sendCardReply(conn, chat, `Invalid view answer: ${String(error.message).slice(0, 180)}`)
@@ -2089,28 +2121,44 @@ export function install(rt) {
       // admitted where this chat pointed when it first arrived, so scanning
       // the whole team's cold archives is never needed — and must never
       // happen, because one unrelated Bot's corrupt archive would otherwise
-      // throw here and brick THIS chat's healthy delivery.
+      // throw here and brick THIS chat's healthy delivery. Same-kind removed
+      // chats contribute their removal-time targets as well: a chat deleted
+      // and re-created loses its own pastTargets, but the redelivery of a
+      // message first admitted before the removal can only be found there.
       const relevantRefs = [
         targetRef,
         ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
+        ...(Array.isArray(conn.removedChatTargets)
+          ? conn.removedChatTargets.filter(item => item?.kind === msg.chat.kind).map(item => item.ref)
+          : []),
         ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
       ].filter(ref => ref !== undefined)
-      // Epoch-0 compatibility: a message first delivered before the account
-      // epoch qualified the keys was receipted under the legacy unqualified
-      // request id, so a redelivery of it is only a duplicate when BOTH forms
-      // are scanned — the qualified one first, the legacy one for the upgrade
-      // path.
-      const candidateIds = [`im:${conn.platform}:${inboundKey}`]
-      if (legacyKey !== '') candidateIds.push(`im:${conn.platform}:${legacyKey}`)
-      for (const priorRequestId of candidateIds) {
-        const admitted = await rt.findAdmittedForSend({
+      // A redelivery is judged across EVERY receipt form it could have been
+      // admitted under before any scan error may surface: one corrupt archive
+      // hit while scanning the qualified key must never mask a perfectly
+      // readable receipt sitting under another key — the redelivery would
+      // otherwise retry forever (or worse, once the error turned permanent,
+      // be stepped past even though its admission is right there). Every
+      // scan error is therefore deferred; only when NO key produced any
+      // admission verdict at all does the first error throw.
+      let deferredError
+      const deferScan = async (scan) => {
+        try {
+          return await scan()
+        } catch (error) {
+          if (deferredError === undefined) deferredError = error
+          return undefined
+        }
+      }
+      const confirmCandidate = async (priorRequestId) => {
+        const admitted = await deferScan(() => rt.findAdmittedForSend({
           ref: targetRef,
           refs: relevantRefs,
           requestId: priorRequestId,
           callerSupplied: true,
           targetOnly: true,
-        })
-        if (admitted?.admitted !== true) continue
+        }))
+        if (admitted?.admitted !== true) return false
         let confirmed = admitted.durable === true
           && isDurableImProofValid(admitted.sessionId, priorRequestId, admitted.userMessage === true)
         if (!confirmed && admitted.sessionId !== undefined) {
@@ -2132,6 +2180,36 @@ export function install(rt) {
         await persistInboundSeen()
         return true
       }
+      // A bare number or a `!card` form reply does not carry a platform action
+      // id, but its first attempt was still admitted under the deterministic
+      // typed-action receipt derived from the inbound key. Scanning it here —
+      // BEFORE the dispatch paths below and BEFORE the ordinary enqueue — is
+      // what keeps a redelivery whose card already left the pending list from
+      // falling through into the Bot as a duplicate ordinary message.
+      if (typedActionId !== undefined) {
+        const verdict = await deferScan(() => confirmStaleActionReceipt(conn, msg.chat, typedActionId, accountPin))
+        if (verdict === 'unconfirmed') {
+          throw Object.assign(
+            new Error('the card answer reached DSH but is not durably confirmed yet'),
+            { durable: false },
+          )
+        }
+        if (verdict === 'confirmed') {
+          await persistInboundSeen()
+          return true
+        }
+      }
+      // Epoch-0 compatibility: a message first delivered before the account
+      // epoch qualified the keys was receipted under the legacy unqualified
+      // request id, so a redelivery of it is only a duplicate when BOTH forms
+      // are scanned — the qualified one first, the legacy one for the upgrade
+      // path.
+      const candidateIds = [`im:${conn.platform}:${inboundKey}`]
+      if (legacyKey !== '') candidateIds.push(`im:${conn.platform}:${legacyKey}`)
+      for (const priorRequestId of candidateIds) {
+        if (await confirmCandidate(priorRequestId)) return true
+      }
+      if (deferredError !== undefined) throw deferredError
       return false
     }
     try {
@@ -2236,14 +2314,17 @@ export function install(rt) {
         await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
         return
       }
-      // Epoch-0 compatibility on the ordinary prompt path: a message first
-      // delivered before the account epoch qualified the keys was receipted
-      // under the legacy unqualified request id, which the fresh qualified
-      // request id alone can never match. For those connections the receipt
-      // scan must run BEFORE admission — exactly like the typed-reply guard
-      // above — so the redelivery confirms against either form instead of
-      // enqueueing the same prompt a second time.
-      if (legacyKey !== '' && await checkPriorImAdmission()) return
+      // The receipt scan must run BEFORE admission on the ordinary prompt
+      // path, unconditionally: a redelivery can reach this point for either
+      // receipt form the scan covers. The plain-prompt form covers a message
+      // first delivered before the account epoch qualified the keys (the
+      // legacy unqualified request id, epoch 0) or whose seenInbound evidence
+      // was lost; the typed-action form covers a numeric pick or `!card`
+      // form reply whose card already left the pending list when the flush
+      // failed — without the scan that redelivery would be enqueued as a
+      // DUPLICATE ordinary message, the exact leak the deterministic typed
+      // receipt exists to close.
+      if (await checkPriorImAdmission()) return
       const sessionId = target.botId ?? target.roomId
       let requestId
       try {
@@ -2974,40 +3055,84 @@ export function install(rt) {
           } catch (error) {
             rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
           }
-          // The cursor reset must be durable BEFORE anything else mutates and
-          // before the new runner can ever start: if it cannot be persisted,
-          // the update must fail loudly here — starting the new account on top
-          // of the old account's offset would ack the new account's backlog
-          // without ever delivering it, and a crash before the debounced write
-          // would resurrect the same loss.
-          const data = await dataOf(conn.id)
-          const hadOffset = Object.hasOwn(data.runtime, 'offset')
-          const hadCursor = Object.hasOwn(data.runtime, 'cursor')
-          const prevOffset = data.runtime.offset
-          const prevCursor = data.runtime.cursor
-          delete data.runtime.offset
-          delete data.runtime.cursor
+          // CREDENTIALS BEFORE STATE: every piece of connection state the swap
+          // owns — the account, its epoch, the polling cursor — may only be
+          // committed after the new credentials are stored, and any failure
+          // anywhere rolls the whole swap back to zero mutation. The order
+          // matters: if the cursor reset landed first and the secret write
+          // then failed, the old account's cursor would already be gone while
+          // its credentials are still in place — a half-swapped connection
+          // either re-reads the old account's entire backlog or, worse,
+          // silently acks the new account's backlog on the old state.
+          //
+          // Capture everything the rollback needs BEFORE the first mutation.
+          const previousSecrets = { ...conn.secrets }
+          const previousSecretValues = new Map() // secret name → prior value (undefined: did not exist)
+          const rollbackSecrets = async () => {
+            // Best-effort restore of every overwritten or newly created secret,
+            // in reverse order. This only ever runs after the swap's own writes
+            // already failed, so a rollback failure is logged, not thrown — the
+            // original error must reach the caller either way.
+            for (const field of platform.fields) {
+              if (!field.secret || fields[field.key] === undefined) continue
+              const name = conn.secrets[field.key] ?? secretName(conn, field.key)
+              const prior = previousSecretValues.get(name)
+              try {
+                if (prior === undefined) await rt.secretEndpoint('secret-delete', { name })
+                else await rt.secretEndpoint('secret-set', { name, value: prior, purpose: `${platform.name} IM bot`, scope: [] })
+              } catch (error) {
+                rt.warn('ds-bot: im secret %s could not be rolled back after the failed account swap: %s', name, error)
+              }
+            }
+            conn.secrets = { ...previousSecrets }
+          }
           try {
-            await writeRuntime(conn.id)
+            for (const field of platform.fields) {
+              if (!field.secret || fields[field.key] === undefined) continue
+              const name = conn.secrets[field.key] ?? secretName(conn, field.key)
+              if (!previousSecretValues.has(name)) previousSecretValues.set(name, rt.secretValue(name))
+            }
+            await saveSecrets(conn, platform, fields)
           } catch (error) {
-            // The reset write never landed: the disk still carries the old
-            // account's cursor, so the in-memory copy must be restored to the
-            // same truth — a failure of this endpoint leaves zero partial
-            // mutation anywhere, and a retried update starts from exactly
-            // the state it first found.
-            if (hadOffset) data.runtime.offset = prevOffset
-            else delete data.runtime.offset
-            if (hadCursor) data.runtime.cursor = prevCursor
-            else delete data.runtime.cursor
+            conn.secrets = { ...previousSecrets }
+            await rollbackSecrets()
             throw error
           }
-          // The reset is durable and the old runner is dead: only now may the
-          // connection turn into the new account. The account epoch counts the
-          // swaps so dedupe compatibility with pre-upgrade unqualified keys
-          // (epoch 0) ends the moment an account is actually replaced.
+          try {
+            // The cursor reset is one ATOMIC write: it is queued strictly
+            // behind every runtime write already in flight (so no earlier
+            // write's completion can land after it), it serializes the cursor
+            // keys out of the snapshot WITHOUT touching the in-memory copy
+            // (so no queued write — including one that starts after it — can
+            // ever observe and persist a half-reset state), and the in-memory
+            // copy only catches up once the reset is durable. A failure here
+            // therefore leaves disk AND memory exactly as the old account
+            // left them — zero partial mutation anywhere.
+            const held = await runtimeOf(conn.id)
+            for (;;) {
+              const pending = held.write
+              if (pending === undefined) break
+              await pending.catch(() => {})
+              if (held.write === pending) break
+            }
+            await queueRuntimeWrite(conn.id, held, { force: true, clearRuntimeKeys: true })
+            delete held.data.runtime.offset
+            delete held.data.runtime.cursor
+          } catch (error) {
+            // The reset never landed: the disk still carries the old account's
+            // cursor and the in-memory copy was never touched. Only the
+            // freshly stored credentials have to go back.
+            await rollbackSecrets()
+            throw error
+          }
+          // The credentials are stored, the reset is durable and the old runner
+          // is dead: only now may the connection turn into the new account. The
+          // account epoch counts the swaps so dedupe compatibility with
+          // pre-upgrade unqualified keys (epoch 0) ends the moment an account
+          // is actually replaced. Everything below is synchronous — no failure
+          // can interleave between these fields any longer.
           conn.accountEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
           conn.account = account
-          await saveSecrets(conn, platform, fields)
           for (const field of platform.fields) {
             if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
           }
@@ -3077,6 +3202,11 @@ export function install(rt) {
         held.timer = undefined
       }
       runtimes.delete(id)
+      // Test-only hook: the durability tests need to know the removal has
+      // actually REACHED the write-drain wait — not merely started — before
+      // releasing a parked in-flight write, or the overlap the test means to
+      // prove is a fixed-delay race instead. Production never sets it.
+      rt.imRemoveDrainProbe?.(id)
       for (;;) {
         const pending = held.write
         if (pending === undefined) break
@@ -3181,6 +3311,31 @@ export function install(rt) {
       }
       if (body.remove === true) {
         const chatKey = String(body.chatKey ?? '')
+        // The removed chat's routing history must survive the removal itself:
+        // a card answer or message redelivered AFTER the record went away can
+        // only be judged against the sessions this chat pointed at when it was
+        // first delivered. Without these refs a group chat — which has no
+        // default-Bot fallback at all — scans nothing, reads 'absent' and acks
+        // the cursor past an answer whose durability was never proven.
+        const removedTarget = resolveTarget(conn, chat)
+        const removedRefs = [
+          removedTarget?.botId ?? removedTarget?.roomId,
+          ...(Array.isArray(chat.pastTargets) ? chat.pastTargets : []),
+        ].filter(ref => typeof ref === 'string' && ref !== '')
+        if (removedRefs.length > 0) {
+          // Entries carry the chat kind: a group callback must never scan the
+          // default-Bot history a removed DIRECT chat leaves behind (exactly
+          // the unrelated-archive poison the direct-chat fallback is already
+          // barred from for groups), so each scan only reads same-kind refs.
+          const removed = Array.isArray(conn.removedChatTargets) ? conn.removedChatTargets : (conn.removedChatTargets = [])
+          for (const ref of removedRefs) {
+            const entry = { ref, kind: chat.kind }
+            const at = removed.findIndex(item => item?.ref === ref && item?.kind === chat.kind)
+            if (at !== -1) removed.splice(at, 1)
+            removed.push(entry)
+          }
+          while (removed.length > 16) removed.shift()
+        }
         delete conn.chats[chatKey]
         // The messages kept for quoting belong to that chat only.
         const data = await dataOf(conn.id)

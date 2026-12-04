@@ -301,6 +301,17 @@ export default {
           delete nextTimes[oldKey]
         }
       }
+      // A merge that changed nothing — a batch re-persisting exactly the
+      // tokens and times already on record — must not schedule a write: the
+      // runtime state is byte-identical, and every write it would trigger is
+      // pure wear. (Order is irrelevant here; keys are inserted in the same
+      // deterministic sequence on both sides of the comparison.)
+      const unchanged = (a, b) => {
+        const ka = Object.keys(a)
+        const kb = Object.keys(b)
+        return ka.length === kb.length && ka.every(key => a[key] === b[key])
+      }
+      if (unchanged(next, persistedTokens()) && unchanged(nextTimes, persistedTokenTimes())) return
       setRuntime({ contextTokens: next, contextTokenTimes: nextTimes })
     }
 
@@ -583,7 +594,13 @@ export default {
           // last-wins merge would feed the stale timestamp into the batch.
           // Comparing timestamps keeps the merge itself monotonic: only a
           // contribution at least as new as what is already chosen may
-          // replace it.
+          // replace it. A contribution whose message carries NO timestamp
+          // still publishes the newest token in batch order, but it inherits
+          // the batch-best timestamp already observed for that user instead
+          // of resetting the clock to nothing: an untimed message must never
+          // pull the recorded time backwards, or a later redelivery at an
+          // in-between timestamp would overwrite the newest token after a
+          // restart.
           const merged = new Map()
           for (const contribution of batchTokens) {
             const heldContribution = merged.get(contribution.userId)
@@ -591,10 +608,18 @@ export default {
               || contribution.time === undefined
               || heldContribution.time === undefined
               || contribution.time >= heldContribution.time) {
-              merged.set(contribution.userId, contribution)
+              const time = contribution.time === undefined
+                ? heldContribution?.time
+                : (heldContribution?.time !== undefined ? Math.max(heldContribution.time, contribution.time) : contribution.time)
+              merged.set(contribution.userId, { ...contribution, time })
             }
           }
-          persistTokens(merged.values())
+          // The token merge is a pure function of what the batch delivered:
+          // an empty batch — or one whose contributions merge into exactly
+          // what is already persisted — must not schedule another runtime
+          // write. Idle long polling would otherwise rewrite the unchanged
+          // file forever, wearing the disk for no state change at all.
+          if (merged.size > 0) persistTokens(merged.values())
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
             setRuntime({ cursor: nextCursor })
