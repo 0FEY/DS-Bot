@@ -211,7 +211,7 @@ function referencesApiFileInCode(code, { powerShell = false, comments = undefine
   const continuesExpression = (before, after) => ['+', '%', '.', ',', '='].includes(before.value)
     || ['+', '%', '.', ','].includes(after.value)
   const lineIndents = [0]
-  for (const lineText of code.split('\n')) {
+  for (const lineText of code.split(/\r\n|[\n\r\u2028\u2029]/)) {
     const lead = /^[ \t]*/.exec(lineText)[0]
     lineIndents.push(lead.length)
   }
@@ -1673,22 +1673,57 @@ function joinCodeSegments(segments, isResolve) {
   return acc
 }
 
+const JS_REGEX_PREFIX_CHARS = new Set(['(', '[', '{', '}', ',', ':', '=', ';', '?', '!', '&', '|', '<', '>', '*', '%', '^', '~'])
+const JS_REGEX_PREFIX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'export', 'default'])
+const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with'])
+
 // Single-pass O(n) tokenizer for codePathCandidates — never rescans unclosed delimiters.
 function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}) {
   const tokens = []
   const len = text.length
+  const jsComments = comments === 'js'
+  const isBreak = c => c === '\n' || c === '\r' || (jsComments && (c === '\u2028' || c === '\u2029'))
+  const parenControlStack = []
   let i = 0
   let line = 1
+  let noMoreJsBlockClose = false
+  let noMorePwshBlockClose = false
   const push = (kind, value, startLine, extra) => {
     const token = extra === undefined ? { kind, value } : { kind, value, ...extra }
     if (lines) token.line = startLine
+    if (jsComments) {
+      if (kind === 'punct' && value === '(') {
+        const prev = tokens[tokens.length - 1]
+        parenControlStack.push(prev?.kind === 'id' && JS_CONTROL_PAREN_KEYWORDS.has(prev.value))
+      } else if (kind === 'punct' && value === ')') {
+        token._controlClose = parenControlStack.pop() === true
+      }
+    }
     tokens.push(token)
+  }
+  const canStartJsRegex = () => {
+    const prev = tokens[tokens.length - 1]
+    if (prev === undefined) return true
+    if (prev.kind === 'id') return JS_REGEX_PREFIX_KEYWORDS.has(prev.value)
+    if (prev.kind === 'str') return false
+    if (prev.value === ')') return prev._controlClose === true
+    if (prev.value === '+' || prev.value === '-') {
+      const prev2 = tokens[tokens.length - 2]
+      if (prev2?.value === prev.value && prev2.line === prev.line) return prev.line < line
+      return true
+    }
+    return JS_REGEX_PREFIX_CHARS.has(prev.value)
   }
   while (i < len) {
     const ch = text[i]
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
-      if (ch === '\n') line += 1
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
       i += 1
+      continue
+    }
+    if (isBreak(ch)) {
+      if (ch === '\r' && text[i + 1] === '\n') i += 2
+      else i += 1
+      line += 1
       continue
     }
     if (ch === '\'' || ch === '"' || ch === '`') {
@@ -1699,11 +1734,12 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
       while (i < len) {
         const sc = text[i]
         if (sc === '\\' && i + 1 < len) {
-          if (text[i + 1] === '\n') line += 1
+          if (text[i + 1] === '\r' && text[i + 2] === '\n') { line += 1; i += 3; continue }
+          if (isBreak(text[i + 1])) line += 1
           i += 2
           continue
         }
-        if (sc === '\r' || sc === '\n') break
+        if (isBreak(sc)) break
         if (sc === ch) {
           closed = true
           i += 1
@@ -1717,41 +1753,93 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
       }
       continue
     }
-    if (comments === 'js' && ch === '/' && text[i - 1] !== '\\') {
+    if (jsComments && ch === '/') {
       if (text[i + 1] === '/') {
         i += 2
-        while (i < len && text[i] !== '\n') i += 1
+        while (i < len && !isBreak(text[i])) i += 1
         continue
       }
       if (text[i + 1] === '*') {
-        i += 2
-        while (i < len) {
-          if (text[i] === '*' && text[i + 1] === '/') {
-            i += 2
+        if (!noMoreJsBlockClose) {
+          let j = i + 2
+          let blockLines = 0
+          let closedBlock = false
+          while (j < len) {
+            if (text[j] === '*' && text[j + 1] === '/') {
+              j += 2
+              closedBlock = true
+              break
+            }
+            if (isBreak(text[j])) {
+              if (text[j] === '\r' && text[j + 1] === '\n') j += 2
+              else j += 1
+              blockLines += 1
+              continue
+            }
+            j += 1
+          }
+          if (closedBlock) {
+            i = j
+            line += blockLines
+            continue
+          }
+          noMoreJsBlockClose = true
+        }
+      } else if (canStartJsRegex()) {
+        let j = i + 1
+        let inClass = false
+        let closedRegex = false
+        while (j < len) {
+          const rc = text[j]
+          if (isBreak(rc)) break
+          if (rc === '\\' && j + 1 < len && !isBreak(text[j + 1])) {
+            j += 2
+            continue
+          }
+          if (rc === '[') {
+            inClass = true
+          } else if (rc === ']' && inClass) {
+            inClass = false
+          } else if (rc === '/' && !inClass) {
+            closedRegex = true
+            j += 1
             break
           }
-          if (text[i] === '\n') line += 1
-          i += 1
+          j += 1
         }
-        continue
+        if (closedRegex) {
+          while (j < len && /[a-z]/i.test(text[j])) j += 1
+          push('other', 'regex', line)
+          i = j
+          continue
+        }
       }
     }
     if ((comments === 'hash' || comments === 'pwsh') && ch === '#') {
       i += 1
-      while (i < len && text[i] !== '\n') i += 1
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
       continue
     }
-    if (comments === 'pwsh' && ch === '<' && text[i + 1] === '#') {
-      i += 2
-      while (i < len) {
-        if (text[i] === '#' && text[i + 1] === '>') {
-          i += 2
+    if (comments === 'pwsh' && ch === '<' && text[i + 1] === '#' && !noMorePwshBlockClose) {
+      let j = i + 2
+      let blockLines = 0
+      let closedBlock = false
+      while (j < len) {
+        if (text[j] === '#' && text[j + 1] === '>') {
+          j += 2
+          closedBlock = true
           break
         }
-        if (text[i] === '\n') line += 1
-        i += 1
+        if (text[j] === '\r' && text[j + 1] === '\n') { j += 2; blockLines += 1; continue }
+        if (text[j] === '\n' || text[j] === '\r') blockLines += 1
+        j += 1
       }
-      continue
+      if (closedBlock) {
+        i = j
+        line += blockLines
+        continue
+      }
+      noMorePwshBlockClose = true
     }
     if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
       const start = i
