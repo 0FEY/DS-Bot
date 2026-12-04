@@ -1664,11 +1664,12 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
     }
   }
 
-  // Part 2b (R21 P2-2): Isolate globalOffEpoch independently of pendingGlobalDisableCount & enabled():
-  // set-enabled(false) + set-enabled(true) complete during paused recordGrant -> globalOffEpoch alone vetoes the grant.
+  // Part 2b (R22 P2-2): Pure globalOffEpoch isolation (signal.aborted stays false, enabled() is true,
+  // pendingGlobalDisableCount is 0, pendingAsks is empty — ONLY globalOffEpoch vetoes recordGrant).
   {
-    const { home, rt, gate } = await boot(t, { level: 'background' })
-    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-always-global-toggle' })
+    const { ctx, home, rt } = await boot(t, { level: 'background' })
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const controller = new AbortController()
     const realSave = rt.save
     const started = deferred()
     const release = deferred()
@@ -1682,16 +1683,29 @@ test('R16/R17: revoke synchronously aborts name and bundleId selectors without p
       return realSave.call(rt, opts)
     }
     try {
+      const answering = consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        signal: controller.signal,
+        questions: [{
+          id: 'cua-app-access',
+          intent: { subject: { name: 'Notes', id: 'com.apple.Notes' } },
+          options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+        }],
+      }, async () => ({ answers: [] }))
+      await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+      const ask = Object.values(rt.computerLive().asks)[0]
       assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
       await started.promise
       assert.equal((await rt.computerEndpoint('set-enabled', { enabled: false })).enabled, false)
       assert.equal((await rt.computerEndpoint('set-enabled', { enabled: true })).enabled, true)
+      assert.equal(controller.signal.aborted, false, 'precondition: signal must stay unaborted so only globalOffEpoch vetoes')
+      assert.equal(Object.keys(rt.computerLive().asks).length, 0)
       release.resolve()
-      const outcome = await pending
-      assert.equal(outcome.kind, 'deny')
-      assert.equal(rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'], undefined, 'globalOffEpoch alone must veto Always grant after global off/on')
+      const res = await answering
+      assert.equal(res?.answers?.[0]?.selected?.[0], 'Deny')
+      assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined, 'globalOffEpoch alone must veto Always grant after global off/on')
       const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
-      assert.equal(onDisk.bots.w1.computer?.apps?.['/Applications/Notes.app'], undefined, 'globalOffEpoch alone must prevent writing Always grant to disk')
+      assert.equal(onDisk.bots.w1.computer?.apps?.['com.apple.Notes'], undefined, 'globalOffEpoch alone must prevent writing Always grant to disk')
     } finally {
       rt.save = realSave
     }
@@ -2179,5 +2193,141 @@ test('R21: legacy path-only revoke vetoes bundleId Full card, revoke consent rac
     assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
     const resCal = await track(execCal, async () => ({ isError: false, value: { appHandle: 'h-cal', name: 'Calendar', bundleId: 'com.example.Calendar', running: true } }))
     assert.equal(resCal.isError, false, 'explicit distinct bundleId getApp must not be blocked by revoking unrelated bundleId')
+  }
+})
+
+test('R22: locked DSH bundleId Full card respects path-only revoke, cancelApprovals aborts without poisoning DSH deny cache, and in-progress revoke/name-selector stay isolated', async (t) => {
+  // P1-1: Locked DSH name-only consent on getApp(bundleId) opens ask card -> revoking path-only grant vetoes Full.
+  {
+    const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'Notes', path: notesPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r22-p1-1', token: Symbol('tR22P11') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const flightTask = track(exec, async () => {
+      await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        signal: exec.signal,
+        questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes' } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+      }, async () => ({ answers: [] }))
+      return { isError: true, error: { message: 'cancelled' } }
+    })
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath }), true)
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false, 'path-only revoke must veto locked-DSH bundleId Full card')
+    assert.equal(rt.botOf('w1').computer?.level, 'background')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.level, 'background')
+    await flightTask
+  }
+
+  // P1-2: rt.cancelApprovals() closes open card by aborting exec.signal (not user Deny) so DSH never caches session deny.
+  {
+    const { ctx, rt, gate } = await boot(t, { level: 'background' })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const dshSessionDecisions = new Map()
+    const runDshSelect = async (exec, identity) => {
+      if (dshSessionDecisions.get(identity.id) === 'deny') {
+        throw new Error(`APP_ACCESS_DENIED: The user denied access to ${identity.name}. Do not retry`)
+      }
+      const result = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        signal: exec.signal,
+        questions: [{ id: 'cua-app-access', intent: { subject: { name: identity.name } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+      }, async () => ({ answers: [] }))
+      exec.signal?.throwIfAborted()
+      const chosen = result?.answers?.[0]?.selected?.[0]
+      if (chosen === 'Allow for this session') {
+        dshSessionDecisions.set(identity.id, 'allow')
+        return { isError: false, value: { appHandle: `h-${exec.callId}`, name: identity.name, bundleId: identity.id, running: true } }
+      }
+      dshSessionDecisions.set(identity.id, 'deny')
+      return { isError: true, error: { code: 'APP_ACCESS_DENIED', message: `APP_ACCESS_DENIED: The user denied access to ${identity.name}. Do not retry` } }
+    }
+
+    const exec1 = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-r22-cancel-1', token: Symbol('tR22C1') }
+    assert.equal((await gate(exec1, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let abortedOnCancel = false
+    const task1 = track(exec1, async () => {
+      try {
+        return await runDshSelect(exec1, { id: 'com.apple.Notes', name: 'Notes' })
+      } catch (error) {
+        abortedOnCancel = exec1.signal?.aborted === true
+        throw error
+      }
+    })
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    rt.cancelApprovals('w1')
+    const res1 = await task1
+    assert.equal(abortedOnCancel, true, 'cancelApprovals must abort exec.signal before DSH processes Deny')
+    assert.equal(dshSessionDecisions.get('com.apple.Notes'), undefined, 'cancelApprovals must NOT cache session deny in DSH')
+    assert.equal(res1.error?.info, undefined, 'cancelApprovals must NOT tag CUA_USER_DENIED')
+
+    // Re-request in same Session opens a new ask card and succeeds.
+    const exec2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-r22-cancel-2', token: Symbol('tR22C2') }
+    assert.equal((await gate(exec2, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const task2 = track(exec2, async () => runDshSelect(exec2, { id: 'com.apple.Notes', name: 'Notes' }))
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask2 = Object.values(rt.computerLive().asks)[0]
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'once' }), true)
+    const res2 = await task2
+    assert.equal(res2.isError, false)
+    assert.equal(res2.value?.appHandle, 'h-c-r22-cancel-2')
+  }
+
+  // P2-1a: While revoking distinct-bundleId com.apple.Notes is in progress, a new getApp('com.apple.iCal') passes gate entry.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const save = controlTransactionalSaves(rt)
+    try {
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
+      await save.started
+      const execCal = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.iCal' } }, agent: { id: 'w1' }, callId: 'c-r22-ical', token: Symbol('tR22iCal') }
+      const decision = await gate(execCal, async () => ({ kind: 'allow' }))
+      assert.equal(decision.kind, 'allow', 'in-progress distinct-bundleId revoke must not block unrelated bundleId getApp at gate entry')
+      save.release()
+      assert.equal(await revoking, true)
+    } finally {
+      save.restore()
+    }
+  }
+
+  // P2-1b: Display-name getApp('Notes') resolving to legacy path B is NOT aborted when NotesA (different path A) is revoked.
+  {
+    const pathA = '/Applications/NotesA.app/Contents/MacOS/Notes'
+    const pathB = '/Applications/NotesB.app/Contents/MacOS/Notes'
+    const grantA = { name: 'Notes', path: pathA, grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { [pathA]: grantA } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+    const legacyB = {
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: `Application: ${pathB}\nTask access applies to the selected application instance for this task.`,
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }
+
+    const execB = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-r22-name-pathb', token: Symbol('tR22NameB') }
+    assert.equal((await gate(execB, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const taskB = track(execB, async () => {
+      const ans = await consentHook({ agent: { id: 'w1', session: { id: 'w1' } }, signal: execB.signal, questions: [legacyB] }, async () => ({ answers: [] }))
+      assert.equal(ans?.answers?.[0]?.selected?.[0], 'Allow for this task')
+      return { isError: false, value: { appHandle: 'h-r22-b', name: 'Notes', executablePath: pathB, running: true } }
+    })
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const askB = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: pathA }), true)
+    assert.equal(execB.signal?.aborted, false, 'once legacy consent resolves path B, revoking path A must not abort via stale display-name selector')
+    assert.equal(await rt.computerEndpoint('app-answer', { id: askB.id, answer: 'once' }), true)
+    const resB = await taskB
+    assert.equal(resB.isError, false)
   }
 })
