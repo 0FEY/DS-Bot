@@ -1410,9 +1410,14 @@ export function install(rt) {
     if (!match) return false
     const kind = match[1].toLowerCase()
     if (kind !== 'exception' && kind !== 'error') return false
-    // Strip captured logs and sandbox footers so a caught refusal printed to stdout
-    // cannot disguise a later independent exception as a child refusal echo.
+    // Strip captured logs, sandbox footers, and code-mode middle truncation markers
+    // (`\n[code-mode: <N> characters omitted...]`) so a caught refusal printed to stdout
+    // cannot disguise an independent error, while genuine `maxResultChars` head prefixes
+    // remain recognizable.
     let failure = match[2]
+    const codeModeCapIdx = failure.indexOf('\n[code-mode: ')
+    const cappedByCodeMode = codeModeCapIdx !== -1 && /characters omitted/.test(failure.slice(codeModeCapIdx))
+    if (cappedByCodeMode) failure = failure.slice(0, codeModeCapIdx)
     const logsIdx = failure.indexOf('\nCaptured output:\n')
     if (logsIdx !== -1) failure = failure.slice(0, logsIdx)
     const sandboxIdx = failure.indexOf('\nFile sandbox:')
@@ -1431,35 +1436,34 @@ export function install(rt) {
     }
     if (headline === '') return false
     const probe = childMessage.slice(0, 80)
-    const matchesPossiblyTruncated = (text) => {
-      if (text === '') return false
-      if (probe === '' || text.startsWith(probe) || text.includes(probe)) return true
-      // Under tight `maxResultChars` (e.g. 256), long MCP tool names can truncate the
-      // rendered ToolCallError body mid-message or mid-tool-name with trailing ellipsis
-      // or `[truncated...]`. Strip truncation suffix and match prefixes.
-      const stripped = text
-        .replace(/\s*(?:…|\.{3})\s*(?:\[truncated[^\]]*\]\s*)?$/i, '')
-        .replace(/\s*\[truncated[^\]]*\]\s*$/i, '')
-        .trim()
-      if (stripped === '') return false
-      if (childMessage.startsWith(stripped)) return true
-      const colonIdx = stripped.indexOf(':')
+    const matchesToolCallBody = (body) => {
+      if (body === '') return false
+      if (probe === '' || body.startsWith(probe) || body.includes(probe)) return true
+      if (!cappedByCodeMode) return false
+      if (childMessage.startsWith(body)) return true
+      const colonIdx = body.indexOf(':')
       if (colonIdx !== -1) {
-        const afterColon = stripped.slice(colonIdx + 1).trim()
-        if (afterColon.length >= 4 && childMessage.startsWith(afterColon)) return true
+        const prefix = body.slice(0, colonIdx).trim()
+        const afterColon = body.slice(colonIdx + 1).trim()
+        if (afterColon !== '') return childMessage.startsWith(afterColon)
+        return childTool !== '' && (prefix === childTool || prefix.endsWith(`"${childTool}" failed`) || prefix.endsWith(childTool))
       }
-      if (childTool !== '' && (stripped.includes(childTool) || childTool.startsWith(stripped) || stripped.includes(childTool.slice(0, 24)))) {
-        return true
+      // Cut off before the colon inside a very long tool name.
+      if (childTool !== '') {
+        if (`${childTool}: ${childMessage}`.startsWith(body)) return true
+        if (`tool "${childTool}" failed: ${childMessage}`.startsWith(body)) return true
       }
       return false
     }
     const toolCallErr = /^ToolCallError:\s*([\s\S]*)$/.exec(headline)
     if (toolCallErr) {
-      return matchesPossiblyTruncated(toolCallErr[1].trim())
+      return matchesToolCallBody(toolCallErr[1].trim())
     }
     // Without a `ToolCallError:` wrapper, only accept a bare echo whose headline starts
     // with the child refusal message itself (rejecting ReferenceError/TypeError/etc.).
-    return probe !== '' && (headline.startsWith(probe) || (headline.length < probe.length && childMessage.startsWith(headline.replace(/\s*(?:…|\.{3}).*$/, '').trim())))
+    if (probe !== '' && headline.startsWith(probe)) return true
+    if (cappedByCodeMode && probe !== '' && childMessage.startsWith(headline)) return true
+    return false
   }
   // One concise line describing why a tool call errored: the durable error info's
   // message is not persisted, so the content text is the only source. It goes into the

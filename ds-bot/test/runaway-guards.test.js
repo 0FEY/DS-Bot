@@ -1116,25 +1116,52 @@ test('#3080: multi-block secret split across text parts and truncated long-tool-
   assert.ok(!continued.includes(splitSecret), 'Continue prompt must not leak secret reassembled across text blocks')
   assert.match(continued, /\[secret:SPLIT_CRED\]/)
 
-  // 2. Under tight maxResultChars=256, a long MCP tool name truncating the ToolCallError
-  // refusal body before 80 chars of the child message must still remain neutral.
+  // 2. Under tight maxResultChars=256 using the real `capResultText` `[code-mode: ... characters omitted]`
+  // marker, a long MCP tool name truncating the ToolCallError refusal/restart body must stay neutral.
+  const { capResultText } = await import('../src/host/code-mode.js')
   await emit(sid, turnEndEvent(1, 'completed'))
   await emit(sid, { type: 'turn/start', data: { turn: 2 } })
   const longTool = 'mcp__enterprise_workspace_connector__execute_protected_admin_workflow_action_v2'
+  const childRefusalText = 'The desktop session was restarted while applying permissions; retry the action.'
   for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE + 2; i += 1) {
     const callId = `ptc-trunc-${i}`
     await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"callLong(${i})"}` } })
     await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `trunc-sub-${i}`, name: longTool, arguments: { n: i } } })
     await emit(sid, ptcDispatchEvent({
       parentCallId: callId, subCallId: `trunc-sub-${i}`, name: longTool, isError: true,
-      error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
-      text: 'Error: The user rejected the approval request for this protected workspace operation.',
+      error: { name: 'ComputerUseError', code: 'CUA_SESSION_RESTARTED' },
+      text: `Error: ${childRefusalText}`,
     }))
+    const rawOuter = `Error: code run failed (exception): ToolCallError: ${longTool}: ${childRefusalText}\n    at async eval (<anonymous>:1:1)\n    at async runScript (<anonymous>:12:5)`
     await emit(sid, toolResultEvent(callId, {
       isError: true, turn: 2, step: i,
       error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' },
-      text: `Error: code run failed (exception): ToolCallError: ${longTool}: The user rej… [truncated: 120 more characters]`,
+      text: capResultText(rawOuter, 256),
     }))
     await runPreStep(sid, { turn: 2, step: i + 1 })
   }
+
+  // 3. Conversely, if the script catches the refusal and throws an untruncated ToolCallError
+  // carrying the same tool name with a DIFFERENT reason, it MUST count as a real error step.
+  await emit(sid, turnEndEvent(2, 'completed'))
+  await emit(sid, { type: 'turn/start', data: { turn: 3 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    const callId = `ptc-diff-tce-${i}`
+    await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"catchAndThrowTce(${i})"}` } })
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `diff-sub-${i}`, name: 'mcp_demo', arguments: { n: i } } })
+    await emit(sid, ptcDispatchEvent({
+      parentCallId: callId, subCallId: `diff-sub-${i}`, name: 'mcp_demo', isError: true,
+      error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
+      text: 'Error: The user rejected the tool call.',
+    }))
+    await emit(sid, toolResultEvent(callId, {
+      isError: true, turn: 3, step: i,
+      error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' },
+      text: `Error: code run failed (exception): ToolCallError: mcp_demo: synthetic script bug #${i}`,
+    }))
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 3, step: i + 1 })
+  }
+  const tcePaused = await pauseErrorOf(runPreStep(sid, { turn: 3, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.match(tcePaused.message, /8 consecutive tool-error steps/)
+  assert.match(tcePaused.message, /synthetic script bug/)
 })
