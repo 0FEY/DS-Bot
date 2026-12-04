@@ -686,7 +686,7 @@ export function BackgroundEditor({ value, save, actions, run, Row, Choice, disab
     kind === 'gradient' ? h(Fragment, null,
       h(Row, { label: t('Colors') }, h('span', { className: 'bt-look-pair' }, h(ColorField, { label: t('Start color'), value: value.from, disabled, save: from => set({ from }) }), h(ColorField, { label: t('End color'), value: value.to, disabled, save: to => set({ to }) }))),
       h(Row, { label: t('Angle') }, h(Slider, { label: t('Angle'), value: value.angle ?? 180, min: 0, max: 359, step: 1, disabled, format: angle => `${angle}°`, save: angle => set({ angle }) }))) : null,
-    kind === 'image' ? h(Row, { label: t('Fit') }, h(Choice, { label: t('Fit'), value: value.fit ?? 'cover', options: FITS, disabled, pick: fit => set({ fit }) })) : null,
+    kind === 'image' ? h(Row, { label: t('Image layout') }, h(Choice, { label: t('Image layout'), value: value.fit ?? 'cover', options: FITS, disabled, pick: fit => set({ fit }) })) : null,
     kind === 'image' ? h(Row, { label: t('Blur') }, h(Slider, { label: t('Blur'), value: value.blur ?? 0, min: BLUR.min, max: BLUR.max, step: 1, disabled, format: blur => `${blur} px`, save: blur => set({ blur }) })) : null,
     kind === 'none' ? null : h(Row, { label: t('Dim') }, h(Slider, { label: t('Dim'), value: value.dim ?? 0, min: DIM.min, max: DIM.max, step: 5, disabled, format: dim => `${dim}%`, save: dim => set({ dim }) })),
     kind === 'none' ? null : h(Row, { label: t('Surface opacity') }, h(Slider, { label: t('Surface opacity'), value: value.surface ?? SURFACE.initial, min: SURFACE.min, max: SURFACE.max, step: 2, disabled, format: surface => `${surface}%`, save: surface => set({ surface }) })))
