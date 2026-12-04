@@ -696,6 +696,8 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .d
 .dsb-pv-seg-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .dsb-pv-copy,.dsb-pv-wrap-btn,.dsb-pv-reload-ico,.dsb-pv-open-default,.dsb-pv-reveal-btn{flex:none;min-width:28px;min-height:28px}
 .dsb-pv-wrap-btn[aria-pressed=true],.dsb-pv-interactive-btn[aria-pressed=true]{background:color-mix(in srgb,var(--bt-accent) 14%,transparent);color:var(--bt-accent)}
+.dsb-pv-sideapp-btn{display:inline-flex;align-items:center;gap:5px;flex:none}
+.dsb-pv-sideapp-btn svg{width:13px;height:13px;flex:none}
 .dsb-pv-openapp{flex:none}
 .dsb-pv-html-interactive{background:color-mix(in srgb,var(--bt-warn) 12%,var(--bt-sidebar));color:var(--bt-ink)}
 .dsb-pv-trunc-bar{flex-wrap:wrap}

@@ -26379,21 +26379,21 @@ function migrateStorage(storage = globalThis.localStorage) {
 var SIDE_MIN_CHAT = 420;
 var FILE_TABS_MAX = 8;
 var SOURCE_SHOW_MAX = 512 * 1024;
-var BUILTIN_SIDE_APPS = {
-  details: { id: "details", order: 0, width: { min: 320, initial: 320, max: 520 }, files: false, source: "builtin" },
-  browser: { id: "browser", order: 1, width: { min: 360, initial: 520, max: null }, files: false, source: "builtin" },
-  side: { id: "side", order: 2, width: { min: 320, initial: 320, max: 520 }, files: false, source: "builtin" },
-  workspace: { id: "workspace", order: 3, width: { min: 360, initial: 440, max: null }, files: false, source: "builtin" },
-  canvas: { id: "canvas", order: 4, width: { min: 400, initial: 520, max: null }, files: true, extensions: [".html", ".htm"], source: "builtin" },
-  reader: { id: "reader", order: 5, width: { min: 360, initial: 520, max: 720 }, files: true, extensions: [".md", ".markdown", ".mdx"], source: "builtin" }
-};
+var builtin = (id, order, min, initial, max, extra) => [id, { id, order, width: { min, initial, max }, files: false, source: "builtin", ...extra }];
+var registry = new Map([
+  builtin("details", 0, 320, 320, 520),
+  builtin("browser", 1, 360, 520, null),
+  builtin("side", 2, 320, 320, 520),
+  builtin("workspace", 3, 360, 440, null),
+  builtin("canvas", 4, 400, 520, null, { title: "Canvas", files: true, extensions: [".html", ".htm"] }),
+  builtin("reader", 5, 360, 520, 720, { title: "Reader", files: true, extensions: [".md", ".markdown", ".mdx"] })
+]);
 var normWidth = (w) => {
   const min = Number.isFinite(w?.min) && w.min >= 240 ? Math.round(w.min) : 360;
   const max = w?.max === null ? null : Number.isFinite(w?.max) && w.max >= min ? Math.round(w.max) : null;
   const raw = Number.isFinite(w?.initial) ? Math.round(w.initial) : Math.max(min, 480);
   return { min, initial: max === null ? Math.max(min, raw) : Math.max(min, Math.min(max, raw)), max };
 };
-var registry = new Map(Object.entries(BUILTIN_SIDE_APPS).map(([id, s]) => [id, { ...s, width: { ...s.width } }]));
 var listeners = /* @__PURE__ */ new Set();
 var version = 0;
 var SIDE_APPS = {};
@@ -26414,14 +26414,14 @@ var notify = () => {
   sync();
   for (const fn of [...listeners]) fn();
 };
-function subscribeSideApps(fn) {
+var subscribeSideApps = (fn) => {
   if (typeof fn !== "function") return () => {
   };
   listeners.add(fn);
   return () => {
     listeners.delete(fn);
   };
-}
+};
 var sideAppsVersion = () => version;
 function registerSideApp(spec) {
   const id = typeof spec?.id === "string" ? spec.id.trim() : "";
@@ -26432,13 +26432,15 @@ function registerSideApp(spec) {
     order: Number.isFinite(spec.order) ? spec.order : 100,
     width: normWidth(spec.width),
     files: spec.files === true,
-    ...Array.isArray(spec.extensions) ? { extensions: spec.extensions.map((e) => String(e).toLowerCase()) } : {},
-    ...spec.icon !== void 0 ? { icon: spec.icon } : {},
-    ...spec.label !== void 0 ? { label: spec.label } : {},
-    ...typeof spec.render === "function" ? { render: spec.render } : {},
-    ...typeof spec.pluginId === "string" && spec.pluginId ? { pluginId: spec.pluginId } : {},
     source: spec.source === "builtin" ? "builtin" : "plugin"
   };
+  if (Array.isArray(spec.extensions)) entry.extensions = spec.extensions.map((e) => String(e).toLowerCase());
+  if (typeof spec.title === "string" && spec.title) entry.title = spec.title;
+  if (spec.icon !== void 0) entry.icon = spec.icon;
+  if (spec.label !== void 0) entry.label = spec.label;
+  if (typeof spec.render === "function") entry.render = spec.render;
+  if (typeof spec.onOpen === "function") entry.onOpen = spec.onOpen;
+  if (typeof spec.pluginId === "string" && spec.pluginId) entry.pluginId = spec.pluginId;
   registry.set(id, entry);
   notify();
   let active = true;
@@ -26454,7 +26456,10 @@ function registerSideApp(spec) {
 function attachSideAppView(id, bindings) {
   const cur = registry.get(id);
   if (!cur || !bindings || typeof bindings !== "object") return void 0;
-  const next = { ...cur, ...bindings.icon !== void 0 ? { icon: bindings.icon } : {}, ...bindings.label !== void 0 ? { label: bindings.label } : {}, ...typeof bindings.render === "function" ? { render: bindings.render } : {} };
+  const next = { ...cur };
+  if (bindings.icon !== void 0) next.icon = bindings.icon;
+  if (bindings.label !== void 0) next.label = bindings.label;
+  if (typeof bindings.render === "function") next.render = bindings.render;
   registry.set(id, next);
   notify();
   return next;
@@ -26463,10 +26468,15 @@ var getSideApp = (id) => typeof id === "string" ? registry.get(id) : void 0;
 var listSideApps = () => [...registry.values()].sort((a, b2) => a.order - b2.order || a.id.localeCompare(b2.id));
 var isSideApp = (id) => typeof id === "string" && registry.has(id);
 var isFileApp = (id) => getSideApp(id)?.files === true;
+var menuSideApps = () => listSideApps().filter((app) => app.source === "plugin" && !app.files && typeof app.render === "function");
+function fileAppForPath(filePath) {
+  const ext = /[^./\\](\.[^./\\]+)$/.exec(String(filePath ?? "").trim().toLowerCase())?.[1];
+  return ext ? listSideApps().find((app) => app.files && app.extensions?.includes(ext)) : void 0;
+}
 var panelMinWidthOf = (view) => getSideApp(view)?.width.min ?? 320;
 var defaultWidthOf = (view) => getSideApp(view)?.width.initial ?? 320;
 function widthRangeOf(view, room2) {
-  const { min, max } = (getSideApp(view) ?? BUILTIN_SIDE_APPS.details).width;
+  const { min, max } = (getSideApp(view) ?? registry.get("details")).width;
   const fits = room2 - SIDE_MIN_CHAT;
   return [min, Math.max(min, max === null ? fits : Math.min(max, fits))];
 }
@@ -62112,9 +62122,9 @@ function LanguagePreference({ preferences }) {
 function permissionOptions(catalog, translate) {
   const builtins = { "read-only": ["preset.readOnly", "Read Only"], "workspace-write": ["preset.workspaceWrite", "Workspace Write"], "danger-full-access": ["preset.fullAccess", "Full access"] };
   return (catalog?.defaultOptions ?? []).map(({ value, name }) => {
-    const builtin = builtins[value];
+    const builtin2 = builtins[value];
     const title = name ?? value;
-    const label = builtin && (title === value || title === builtin[1]) ? translate(builtin[0]) : /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(title) ? title.split("-").map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : title;
+    const label = builtin2 && (title === value || title === builtin2[1]) ? translate(builtin2[0]) : /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(title) ? title.split("-").map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : title;
     return { id: value, label };
   });
 }
@@ -83796,7 +83806,8 @@ var SIDE_CSS = `
 // src/client/side-app-styles.js
 var SIDE_APP_CSS = `
 .bt-sapp{min-height:0;flex:1;display:flex;flex-direction:column;min-width:0}
-.bt-sapp-bar{display:flex;align-items:center;gap:8px;flex:none;height:44px;padding:0 10px;border-bottom:.5px solid var(--bt-line);min-width:0}
+.bt-sapp-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;flex:none;min-height:44px;padding:5px 10px;box-sizing:border-box;border-bottom:.5px solid var(--bt-line);min-width:0}
+.bt-sapp-bar>.bt-icon-btn{flex:none}
 .bt-sapp-end{margin-left:auto;flex:none}
 .bt-sapp-live+.bt-sapp-end{margin-left:0}
 .bt-sapp-end[data-copied]{color:var(--bt-green)}
@@ -87303,7 +87314,8 @@ function GroupOverview({ room: room2, roster, actions, usage, useWork, useComput
     ) : null
   ];
 }
-function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer }) {
+function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, extraMenuItems = [], onSelectSideApp = null, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer }) {
+  (0, import_react111.useSyncExternalStore)(subscribeSideApps, sideAppsVersion, sideAppsVersion);
   const owner = roster.byId[sessionId];
   const part = owner ? currentPart(owner) : sessionId;
   const isMainBot2 = isMainOf(roster, owner?.id);
@@ -87377,13 +87389,15 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
       )
     ];
   }
-  const more = drawerMenuKeys({
+  const baseMore = drawerMenuKeys({
     bot: bot !== void 0,
     room: room2 !== void 0,
     canBrowse: bot !== void 0 && roster.browser === true && actions.openBrowser !== void 0,
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true
   }).map((key) => menuItemFor(key, actions, sessionId));
+  const pluginMore = bot !== void 0 || room2 !== void 0 ? sideAppMenuItems(sessionId, actions, (id) => onSelectSideApp ? onSelectSideApp(id) : actions.setPanelView?.(id), extraMenuItems) : [];
+  const more = pluginMore.length > 0 ? baseMore.length > 0 ? [...baseMore, { sep: true }, ...pluginMore] : pluginMore : baseMore;
   const top = (0, import_react111.createElement)(
     "div",
     { className: "bt-drawer-top", "data-move": side2, "data-window-drag": !hasStrip || void 0 },
@@ -88824,6 +88838,30 @@ function menuItemFor(key, actions, subject) {
       return { sep: true };
   }
 }
+function sideAppMenuItems(subject, actions, onView, extraItems = []) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of Array.isArray(extraItems) ? extraItems : []) {
+    if (!item) continue;
+    if (item.key) seen.add(item.key);
+    out.push(item);
+  }
+  for (const app of menuSideApps()) {
+    const key = `side-app:${app.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      icon: typeof app.icon === "function" ? app.icon : FileIcon,
+      label: typeof app.label === "function" ? app.label({ subject }) : app.title ?? app.label ?? app.id,
+      onPick: () => {
+        if (typeof app.onOpen === "function") app.onOpen({ subject, actions });
+        else onView(app.id);
+      }
+    });
+  }
+  return out;
+}
 var sideTitle = (chat) => chat?.entries?.[0]?.question?.trim() || t("Side chat");
 var syncStripOverflow = (box) => {
   if (!box?.dataset) return;
@@ -88840,6 +88878,7 @@ var measureTabSpot = (box, node, isStickyBot) => {
 };
 function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side: side2, workspace, files = [], fileKey = null, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
   const browserId = browserOwner ?? bot?.id ?? subject;
+  (0, import_react116.useSyncExternalStore)(subscribeSideApps, sideAppsVersion, sideAppsVersion);
   const pages = useBrowserPages((map) => map);
   const labels2 = tabLabels(files);
   const wsTabs = workspace?.tabs ?? [];
@@ -88978,7 +89017,7 @@ function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true
   }).map((key) => menuItemFor(key, actions, key === "browser" || key === "new-tab" ? browserId : subject));
-  const extraItems = Array.isArray(workspace?.menuItems) ? workspace.menuItems.filter(Boolean) : [];
+  const extraItems = sideAppMenuItems(subject, actions, onView, workspace?.menuItems);
   const items = extraItems.length > 0 ? baseItems.length > 0 ? [...baseItems, { sep: true }, ...extraItems] : extraItems : baseItems;
   return (0, import_react116.createElement)(
     "div",
@@ -89865,6 +89904,8 @@ function BotPanel({ pane, leaving, covered, room: room2, overlay, roster, action
         startRenaming: pane.renaming,
         startTab: pane.tab,
         hasStrip,
+        extraMenuItems: workspace?.menuItems,
+        onSelectSideApp: switchView,
         roster,
         actions: panelActions,
         useSessions,

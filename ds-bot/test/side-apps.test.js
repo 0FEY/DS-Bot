@@ -146,6 +146,35 @@ test('plugin Side Apps register and unregister dynamically through the unified r
   unsub()
 })
 
+test('menuSideApps lists renderable non-file plugin apps and fileAppForPath resolves workspace file apps', () => {
+  assert.equal(apps.fileAppForPath('demo/index.html')?.id, 'canvas')
+  assert.equal(apps.fileAppForPath('demo/INDEX.HTM')?.id, 'canvas')
+  assert.equal(apps.fileAppForPath('docs/readme.MD')?.id, 'reader')
+  assert.equal(apps.fileAppForPath('docs/guide.mdx')?.id, 'reader')
+  assert.equal(apps.fileAppForPath('src/app.js'), undefined)
+  assert.equal(apps.fileAppForPath('Makefile'), undefined)
+
+  const disposeSlotBridge = apps.registerSideApp({ id: 'plugin:slot-only', label: 'Slot Only' })
+  const disposePluginTool = apps.registerSideApp({
+    id: 'plugin:scratchpad',
+    title: 'Scratchpad',
+    render: () => null,
+  })
+  const disposePluginFile = apps.registerSideApp({
+    id: 'plugin:diagram',
+    title: 'Diagram',
+    files: true,
+    extensions: ['.mmd'],
+    render: () => null,
+  })
+  assert.deepEqual(plain(apps.menuSideApps().map(item => item.id)), ['plugin:scratchpad'])
+  assert.equal(apps.fileAppForPath('arch/flow.mmd')?.id, 'plugin:diagram')
+  disposeSlotBridge()
+  disposePluginTool()
+  disposePluginFile()
+  assert.deepEqual(plain(apps.menuSideApps()), [])
+})
+
 test('a selection finds its lines only when it appears once in the file', () => {
   const source = '# Title\n\nFirst paragraph.\n\nSecond paragraph\nruns on.\n\nFirst paragraph.\n'
   assert.equal(apps.lineRangeOf(source, 'First paragraph.'), null)

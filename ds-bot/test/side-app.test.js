@@ -656,3 +656,33 @@ test('authorized extra project folders open and read normally, and cards invalid
   )
 })
 
+test('side-app-open opens workspace files directly by path and optional authorized root', async (t) => {
+  const root = fixture(t)
+  const extra = fixture(t)
+  const outside = fixture(t)
+  write(root, 'demo/index.html', '<h1>Canvas</h1>')
+  write(extra, 'notes/plan.md', '# Plan\n\nDetails.\n')
+  write(outside, 'secret.md', '# Secret\n')
+  const { rt } = harness({ root })
+  rt.extraDirsOfSession = () => [extra]
+
+  const canvasRes = await rt.sideAppEndpoint('side-app-open', { app: 'canvas', sessionId: 's1', path: 'demo/index.html' })
+  assert.equal(canvasRes.file.app, 'canvas')
+  assert.equal(canvasRes.file.displayPath, 'demo/index.html')
+  assert.equal(canvasRes.file.workspaceTag, rt.sideAppInternals.rootTag(await realpath(root)))
+
+  const readerRes = await rt.sideAppEndpoint('side-app-open', { app: 'reader', sessionId: 's1', path: 'notes/plan.md', root: extra })
+  assert.equal(readerRes.file.app, 'reader')
+  assert.equal(readerRes.file.displayPath, 'notes/plan.md')
+  assert.equal(readerRes.file.workspaceTag, rt.sideAppInternals.rootTag(await realpath(extra)))
+
+  await assert.rejects(
+    rt.sideAppEndpoint('side-app-open', { app: 'reader', sessionId: 's1', path: 'secret.md', root: outside }),
+    error => error?.code === 'bot/forbidden',
+  )
+  await assert.rejects(
+    rt.sideAppEndpoint('side-app-open', { app: 'canvas', sessionId: 's1', path: 'notes/plan.md', root: extra }),
+    error => error?.code === 'bot/invalid',
+  )
+})
+

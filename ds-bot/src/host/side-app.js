@@ -692,13 +692,11 @@ export function install(rt) {
   }
 
   // ---- shared authorization ---------------------------------------------------
-  // Every endpoint re-proves what the descriptor claims: the session is a team
-  // conversation, its current working root still carries the tag the card was
-  // issued with, and the path inside it passes the same checks as the first open.
-  async function authorizeFile(body, { app } = {}) {
-    const file = body?.file
-    if (file === null || typeof file !== 'object') throw invalid('No file named')
-    const sessionId = String(body.sessionId ?? file.sessionId ?? '')
+  // Every endpoint re-proves the session is a team Bot conversation and resolves its
+  // currently allowed working roots. Card-backed calls additionally bind to the card's
+  // original workspaceTag; direct workspace opens validate the requested root/path.
+  async function authorizeSession(rawSessionId) {
+    const sessionId = String(rawSessionId ?? '')
     const past = rt.pastOwners.get(sessionId)
     const ownerBot = rt.chatOwners.get(sessionId) ?? past?.botId
     if (
@@ -719,6 +717,13 @@ export function install(rt) {
     if (agent?.session === undefined) throw notFound('The conversation that wrote this card is no longer here; open the file again from the current chat')
     const roots = await allowedRootsOf(agent.session, authorizingSession)
     if (roots.length === 0) throw invalid('This conversation has no working folder here')
+    return { sessionId, authorizingSession, agent, roots, ownerBot }
+  }
+
+  async function authorizeFile(body, { app } = {}) {
+    const file = body?.file
+    if (file === null || typeof file !== 'object') throw invalid('No file named')
+    const { sessionId, agent, roots, ownerBot } = await authorizeSession(body.sessionId ?? file.sessionId)
     const root = typeof file.workspaceTag === 'string' ? roots.find(candidate => rootTag(candidate) === file.workspaceTag) : undefined
     if (root === undefined) {
       throw workspaceChanged('The working folder changed since this card was written; open the file again')
@@ -732,12 +737,33 @@ export function install(rt) {
     return { sessionId, target, root, agent, app: file.app, ownerBot }
   }
 
+  async function authorizePath(body, { app }) {
+    const rawPath = typeof body?.path === 'string' ? body.path.trim() : ''
+    if (rawPath === '') throw invalid('No file named')
+    const { sessionId, agent, roots, ownerBot } = await authorizeSession(body?.sessionId)
+    let target
+    if (typeof body?.root === 'string' && body.root.trim() !== '') {
+      const requested = await canonicalDir(body.root.trim())
+      const matched = requested !== undefined ? roots.find(candidate => foldKey(candidate) === foldKey(requested)) : undefined
+      if (matched === undefined) throw forbidden('That folder is not part of this working folder')
+      target = await resolveInRoot(matched, rawPath)
+    } else {
+      target = await resolveInAllowedRoots(roots, rawPath)
+    }
+    if ((await rt.privateOwnerOf?.(target.realPath, { self: ownerBot })) !== undefined) {
+      throw forbidden('That file belongs to a private Bot and cannot be opened here')
+    }
+    return { sessionId, target, root: target.root, agent, app, ownerBot }
+  }
+
   // ---- endpoints ---------------------------------------------------------------
 
   async function sideAppOpen(body) {
     const app = body?.app === 'canvas' || body?.app === 'reader' ? body.app : undefined
     if (app === undefined) throw invalid('app must be canvas or reader')
-    const { target } = await authorizeFile(body, { app })
+    const { target } = body?.file !== undefined && body?.file !== null
+      ? await authorizeFile(body, { app })
+      : await authorizePath(body, { app })
     const ext = fileKind(app, target.realPath, target.root)
     const limits = app === 'canvas' ? { limit: HTML_LIMIT, oversized: 'The HTML file is larger than 8 MiB' } : {}
     const { bytes, size } = await readVerified(target.realPath, { anchor: target.root, ...limits })

@@ -11,14 +11,15 @@ export const SOURCE_SHOW_MAX = 512 * 1024
 
 // order: where the App's tabs sit on the strip. width: { min, initial, max } where max
 // is a cap or null for "whatever the window leaves".
-const BUILTIN_SIDE_APPS = {
-  details: { id: 'details', order: 0, width: { min: 320, initial: 320, max: 520 }, files: false, source: 'builtin' },
-  browser: { id: 'browser', order: 1, width: { min: 360, initial: 520, max: null }, files: false, source: 'builtin' },
-  side: { id: 'side', order: 2, width: { min: 320, initial: 320, max: 520 }, files: false, source: 'builtin' },
-  workspace: { id: 'workspace', order: 3, width: { min: 360, initial: 440, max: null }, files: false, source: 'builtin' },
-  canvas: { id: 'canvas', order: 4, width: { min: 400, initial: 520, max: null }, files: true, extensions: ['.html', '.htm'], source: 'builtin' },
-  reader: { id: 'reader', order: 5, width: { min: 360, initial: 520, max: 720 }, files: true, extensions: ['.md', '.markdown', '.mdx'], source: 'builtin' },
-}
+const builtin = (id, order, min, initial, max, extra) => [id, { id, order, width: { min, initial, max }, files: false, source: 'builtin', ...extra }]
+const registry = new Map([
+  builtin('details', 0, 320, 320, 520),
+  builtin('browser', 1, 360, 520, null),
+  builtin('side', 2, 320, 320, 520),
+  builtin('workspace', 3, 360, 440, null),
+  builtin('canvas', 4, 400, 520, null, { title: 'Canvas', files: true, extensions: ['.html', '.htm'] }),
+  builtin('reader', 5, 360, 520, 720, { title: 'Reader', files: true, extensions: ['.md', '.markdown', '.mdx'] }),
+])
 
 const normWidth = (w) => {
   const min = Number.isFinite(w?.min) && w.min >= 240 ? Math.round(w.min) : 360
@@ -27,7 +28,6 @@ const normWidth = (w) => {
   return { min, initial: max === null ? Math.max(min, raw) : Math.max(min, Math.min(max, raw)), max }
 }
 
-const registry = new Map(Object.entries(BUILTIN_SIDE_APPS).map(([id, s]) => [id, { ...s, width: { ...s.width } }]))
 const listeners = new Set()
 let version = 0
 
@@ -42,7 +42,7 @@ sync()
 
 const notify = () => { version += 1; sync(); for (const fn of [...listeners]) fn() }
 
-export function subscribeSideApps(fn) {
+export const subscribeSideApps = (fn) => {
   if (typeof fn !== 'function') return () => {}
   listeners.add(fn)
   return () => { listeners.delete(fn) }
@@ -55,13 +55,15 @@ export function registerSideApp(spec) {
   if (registry.get(id)?.source === 'builtin') throw new Error(`Cannot overwrite built-in Side App "${id}"`)
   const entry = {
     id, order: Number.isFinite(spec.order) ? spec.order : 100, width: normWidth(spec.width), files: spec.files === true,
-    ...(Array.isArray(spec.extensions) ? { extensions: spec.extensions.map(e => String(e).toLowerCase()) } : {}),
-    ...(spec.icon !== undefined ? { icon: spec.icon } : {}),
-    ...(spec.label !== undefined ? { label: spec.label } : {}),
-    ...(typeof spec.render === 'function' ? { render: spec.render } : {}),
-    ...(typeof spec.pluginId === 'string' && spec.pluginId ? { pluginId: spec.pluginId } : {}),
     source: spec.source === 'builtin' ? 'builtin' : 'plugin',
   }
+  if (Array.isArray(spec.extensions)) entry.extensions = spec.extensions.map(e => String(e).toLowerCase())
+  if (typeof spec.title === 'string' && spec.title) entry.title = spec.title
+  if (spec.icon !== undefined) entry.icon = spec.icon
+  if (spec.label !== undefined) entry.label = spec.label
+  if (typeof spec.render === 'function') entry.render = spec.render
+  if (typeof spec.onOpen === 'function') entry.onOpen = spec.onOpen
+  if (typeof spec.pluginId === 'string' && spec.pluginId) entry.pluginId = spec.pluginId
   registry.set(id, entry)
   notify()
   let active = true
@@ -75,7 +77,10 @@ export function registerSideApp(spec) {
 export function attachSideAppView(id, bindings) {
   const cur = registry.get(id)
   if (!cur || !bindings || typeof bindings !== 'object') return undefined
-  const next = { ...cur, ...(bindings.icon !== undefined ? { icon: bindings.icon } : {}), ...(bindings.label !== undefined ? { label: bindings.label } : {}), ...(typeof bindings.render === 'function' ? { render: bindings.render } : {}) }
+  const next = { ...cur }
+  if (bindings.icon !== undefined) next.icon = bindings.icon
+  if (bindings.label !== undefined) next.label = bindings.label
+  if (typeof bindings.render === 'function') next.render = bindings.render
   registry.set(id, next)
   notify()
   return next
@@ -85,6 +90,11 @@ export const getSideApp = id => (typeof id === 'string' ? registry.get(id) : und
 export const listSideApps = () => [...registry.values()].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
 export const isSideApp = id => typeof id === 'string' && registry.has(id)
 export const isFileApp = id => getSideApp(id)?.files === true
+export const menuSideApps = () => listSideApps().filter(app => app.source === 'plugin' && !app.files && typeof app.render === 'function')
+export function fileAppForPath(filePath) {
+  const ext = /[^./\\](\.[^./\\]+)$/.exec(String(filePath ?? '').trim().toLowerCase())?.[1]
+  return ext ? listSideApps().find(app => app.files && app.extensions?.includes(ext)) : undefined
+}
 export const panelMinWidthOf = view => getSideApp(view)?.width.min ?? 320
 export const defaultWidthOf = view => getSideApp(view)?.width.initial ?? 320
 
@@ -93,7 +103,7 @@ export const defaultWidthOf = view => getSideApp(view)?.width.initial ?? 320
  * @returns {[number, number]} the low and high bound; high never drops below low
  */
 export function widthRangeOf(view, room) {
-  const { min, max } = (getSideApp(view) ?? BUILTIN_SIDE_APPS.details).width
+  const { min, max } = (getSideApp(view) ?? registry.get('details')).width
   const fits = room - SIDE_MIN_CHAT
   return [min, Math.max(min, max === null ? fits : Math.min(max, fits))]
 }

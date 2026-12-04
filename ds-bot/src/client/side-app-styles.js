@@ -4,7 +4,8 @@ import { SPRING_TAP } from './motion.js'
 
 export const SIDE_APP_CSS = `
 .bt-sapp{min-height:0;flex:1;display:flex;flex-direction:column;min-width:0}
-.bt-sapp-bar{display:flex;align-items:center;gap:8px;flex:none;height:44px;padding:0 10px;border-bottom:.5px solid var(--bt-line);min-width:0}
+.bt-sapp-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;flex:none;min-height:44px;padding:5px 10px;box-sizing:border-box;border-bottom:.5px solid var(--bt-line);min-width:0}
+.bt-sapp-bar>.bt-icon-btn{flex:none}
 .bt-sapp-end{margin-left:auto;flex:none}
 .bt-sapp-live+.bt-sapp-end{margin-left:0}
 .bt-sapp-end[data-copied]{color:var(--bt-green)}

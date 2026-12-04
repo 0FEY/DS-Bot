@@ -7,6 +7,8 @@ import { call } from '../../../ds-bot/src/client/api.js'
 import { fileSizeText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { hostText, t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, SearchIcon, TerminalIcon } from '../../../ds-bot/src/client/icons.js'
+import { CanvasIcon, ReaderIcon } from '../../../ds-bot/src/client/side-app-icons.js'
+import { fileAppForPath } from '../../../ds-bot/src/client/side-apps.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { ChangesReview } from './changes-review.js'
@@ -456,7 +458,9 @@ export function normalizeRevealPath(raw, rootPath) {
   return collapsed === null ? { status: 'outside', raw: p } : { status: 'ok', path: collapsed }
 }
 
-function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = [], defaultAppId = null, onOpen, onToggleDir, onOpenSearchDir = null, onReveal, onOpenDefault, onOpenInApp, onMentionFile = null, onCopyPath, onCopyRelativePath, onClose }) {
+const sideAppIconOf = app => (typeof app?.icon === 'function' ? app.icon : app?.id === 'canvas' ? CanvasIcon : app?.id === 'reader' ? ReaderIcon : FileIcon)
+
+function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = [], defaultAppId = null, onOpen, onOpenInSideApp = null, onToggleDir, onOpenSearchDir = null, onReveal, onOpenDefault, onOpenInApp, onMentionFile = null, onCopyPath, onCopyRelativePath, onClose }) {
   const open = Boolean(menu)
   const [shown, leaving] = useLinger(open, 120)
   const lastMenuRef = useRef(menu)
@@ -536,6 +540,11 @@ function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = 
     ? [{ key: 'mention', icon: MentionFileIcon, label: t('Mention in chat'), onClick: run(() => onMentionFile(entry.path)) }]
     : []
 
+  const sideApp = !isDir && typeof onOpenInSideApp === 'function' ? fileAppForPath(entry.path) : undefined
+  const sideAppItem = sideApp
+    ? [{ key: `side-app:${sideApp.id}`, icon: sideAppIconOf(sideApp), label: t('Open in {app}', { app: sideApp.title ?? sideApp.id }), onClick: run(() => onOpenInSideApp(sideApp.id, entry.path, activeMenu.root)) }]
+    : []
+
   const items = isDir
     ? [
         isSearchMode && onOpenSearchDir
@@ -550,6 +559,7 @@ function FileTreeContextMenu({ menu, expanded, isSearchMode = false, openApps = 
       ]
     : [
         { key: 'open', icon: FileIcon, label: t('Open'), onClick: run(() => onOpen(entry.path)) },
+        ...sideAppItem,
         ...mentionItem,
         { key: 'reveal', icon: FolderIcon, label: t('Show in folder'), onClick: run(() => onReveal(entry.path, activeMenu.root)) },
         { key: 'open-app', icon: OpenExternalIcon, label: t('Open in default app'), onClick: run(() => onOpenDefault(entry.path, activeMenu.root)) },
@@ -746,7 +756,7 @@ function searchIncompleteMessage(searchState) {
   return t('Results may be incomplete')
 }
 
-function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, refreshNonce = 0, onOpenFile, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
+function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, revealNonce = 0, refreshNonce = 0, onOpenFile, onOpenInSideApp = null, active = true, activeRoot = '', folderScopeKey = '', onActiveRootChange = null, onRootsChange = null }) {
   const [rootInfo, setRootInfo] = useState({ root: '', rootName: '', roots: [], missing: false, truncated: false, total: null })
   const [childrenByPath, setChildrenByPath] = useState({})
   const [truncatedDirs, setTruncatedDirs] = useState(() => new Map())
@@ -1803,6 +1813,7 @@ function FileTree({ sessionId, feed, actions, selectedPath, revealDir = null, re
       openApps,
       defaultAppId: menuDefaultAppId,
       onOpen: openFileTarget,
+      onOpenInSideApp,
       onToggleDir: toggleDir,
       onOpenSearchDir: openSearchDir,
       onReveal: (path, root) => runOpenAction(path, 'reveal', root),
@@ -1826,7 +1837,9 @@ const useNoRoster = selector => selector(EMPTY_ROSTER)
  */
 export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSlots, readOnly = false, visible = true, terminalFocusNonce = 0, onConsumeTerminalFocus = null, refreshNonce = 0 }) {
   const { actions, chat: feed } = team
-  const useRosterHook = typeof team?.useRoster === 'function' ? team.useRoster : useNoRoster
+  const useRosterHook = typeof team?.useRoster === 'function'
+    ? team.useRoster
+    : (typeof team?.hooks?.useRoster === 'function' ? team.hooks.useRoster : useNoRoster)
   const folderScopeKey = useRosterHook((roster) => {
     if (!roster || !sessionId) return ''
     const room = roster.roomsById?.[sessionId]
@@ -1836,6 +1849,14 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       ?? (roster.bots ?? []).find(entry => entry.id === sessionId || entry.sessionId === sessionId || (entry.parts ?? []).includes(sessionId))
     if (bot) return JSON.stringify([bot.workDir ?? '', bot.extraDirs ?? []])
     return ''
+  })
+  const isBotChat = useRosterHook((roster) => {
+    if (!roster || !sessionId) return false
+    if (roster.roomsById?.[sessionId]) return false
+    return Boolean(
+      roster.byId?.[sessionId]
+      ?? (roster.bots ?? []).find(entry => entry.id === sessionId || entry.sessionId === sessionId || (entry.parts ?? []).includes(sessionId)),
+    )
   })
   const [selectedRoot, setSelectedRoot] = useState('')
   const [workspaceRoots, setWorkspaceRoots] = useState([])
@@ -1902,6 +1923,28 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
   const openWorkspaceFile = useCallback((path) => {
     actions.openFile?.(path)
   }, [actions])
+  const openFileInSideApp = useCallback((appId, filePath, root) => {
+    if (!sessionId || typeof actions?.openSideApp !== 'function') return
+    void call('side-app-open', {
+      app: appId,
+      sessionId,
+      path: filePath,
+      ...(typeof root === 'string' && root !== '' ? { root } : {}),
+    }).then((answer) => {
+      const file = answer?.file
+      if (!file) throw new Error('Could not open this file.')
+      return actions.openSideApp(sessionId, {
+        v: 1,
+        app: file.app,
+        sessionId,
+        workspaceTag: file.workspaceTag,
+        displayPath: file.displayPath,
+      })
+    }).catch((failure) => {
+      actions?.reportError?.(failure, 'side-app-open')
+    })
+  }, [sessionId, actions])
+  const canOpenSideApp = isBotChat && typeof actions?.openSideApp === 'function'
   const revealWorkspaceFolder = useCallback((target) => {
     actions.revealFolder?.(target)
   }, [actions])
@@ -2336,6 +2379,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
           revealNonce: panel?.revealNonce ?? 0,
           refreshNonce: fileTreeRefreshNonce,
           onOpenFile: openWorkspaceFile,
+          onOpenInSideApp: canOpenSideApp ? openFileInSideApp : null,
           active: visible && activeTab === 'files',
           activeRoot: selectedRoot,
           folderScopeKey,
@@ -2345,6 +2389,12 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
       : null,
     previewEntries.map((entry) => {
       const state = fileStates[entry.id] ?? { data: null, loading: true, error: '', updated: false }
+      const previewPath = state.data?.path || entry.path
+      const previewRoot = state.data?.root || entry.root || ''
+      const matchedSideApp = canOpenSideApp && !entry.virtual && !state.outsideWorkspace ? fileAppForPath(previewPath) : undefined
+      const sideAppSpec = matchedSideApp
+        ? { id: matchedSideApp.id, title: matchedSideApp.title ?? matchedSideApp.id, icon: sideAppIconOf(matchedSideApp) }
+        : null
       return h('div', {
         key: entry.id,
         className: 'dsb-ws-pane',
@@ -2368,6 +2418,8 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         onRetry: entry.virtual || state.outsideWorkspace ? null : () => loadPreviewEntry(entry, { silent: false, retry: true }),
         onOpenFile: openWorkspaceFile,
         onRevealFolder: revealWorkspaceFolder,
+        sideApp: sideAppSpec,
+        onOpenInSideApp: sideAppSpec ? () => openFileInSideApp(sideAppSpec.id, previewPath, previewRoot) : null,
         onOpenInDefaultApp: entry.virtual || state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'open'),
         onRevealInFolder: entry.virtual || state.outsideWorkspace ? null : () => runPreviewOpenAction(entry, state, 'reveal'),
         openApps: !entry.virtual && entry.id === activePreviewId ? previewOpenApps : [],

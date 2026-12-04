@@ -17,7 +17,7 @@ import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
 import { FileIcon, FolderIcon, SideIcon, TerminalIcon, CheckIcon } from './icons.js'
 import { CanvasIcon, ReaderIcon } from './side-app-icons.js'
 import { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost, useCookieImportFlow } from './cookie-import-ui.js'
-import { attachSideAppView, defaultWidthOf, getSideApp, isFileApp, sideAppsVersion, subscribeSideApps, tabLabels, widthRangeOf } from './side-apps.js'
+import { attachSideAppView, defaultWidthOf, getSideApp, isFileApp, menuSideApps, sideAppsVersion, subscribeSideApps, tabLabels, widthRangeOf } from './side-apps.js'
 import { focusTargetOnClose, openerBeforeOpen } from './panel-focus.js'
 import { CanvasView } from './canvas-app.js'
 import { ReaderView } from './reader-app.js'
@@ -165,6 +165,31 @@ export function menuItemFor(key, actions, subject) {
   }
 }
 
+export function sideAppMenuItems(subject, actions, onView, extraItems = []) {
+  const seen = new Set()
+  const out = []
+  for (const item of Array.isArray(extraItems) ? extraItems : []) {
+    if (!item) continue
+    if (item.key) seen.add(item.key)
+    out.push(item)
+  }
+  for (const app of menuSideApps()) {
+    const key = `side-app:${app.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      key,
+      icon: typeof app.icon === 'function' ? app.icon : FileIcon,
+      label: typeof app.label === 'function' ? app.label({ subject }) : (app.title ?? app.label ?? app.id),
+      onPick: () => {
+        if (typeof app.onOpen === 'function') app.onOpen({ subject, actions })
+        else onView(app.id)
+      },
+    })
+  }
+  return out
+}
+
 // A side chat tab names itself after its first question.
 const sideTitle = chat => chat?.entries?.[0]?.question?.trim() || t('Side chat')
 
@@ -187,6 +212,7 @@ const measureTabSpot = (box, node, isStickyBot) => {
 
 export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side, workspace, files = [], fileKey = null, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
   const browserId = browserOwner ?? bot?.id ?? subject
+  useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const pages = useBrowserPages(map => map)
   const labels = tabLabels(files)
   const wsTabs = workspace?.tabs ?? []
@@ -336,7 +362,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true,
   }).map(key => menuItemFor(key, actions, key === 'browser' || key === 'new-tab' ? browserId : subject))
-  const extraItems = Array.isArray(workspace?.menuItems) ? workspace.menuItems.filter(Boolean) : []
+  const extraItems = sideAppMenuItems(subject, actions, onView, workspace?.menuItems)
   const items = extraItems.length > 0
     ? (baseItems.length > 0 ? [...baseItems, { sep: true }, ...extraItems] : extraItems)
     : baseItems
@@ -1077,6 +1103,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
                 ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
                     h(DetailsDrawer, {
                       sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
+                      extraMenuItems: workspace?.menuItems, onSelectSideApp: switchView,
                       roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
                     }))
                 : null)
