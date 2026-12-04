@@ -68,6 +68,9 @@ function start(team, { home: existingHome, keepHome = false, inflight, models = 
   // Every selection asked for, including the ones a lost Session refused.
   const attempts = []
   const archived = []
+  // Like the real DSH workspace registry: an already archived Session resolves
+  // without writing or stopping again, so repeat archives never double-record.
+  const alreadyArchived = new Set()
   const warnings = []
   let sessions = 0
   ctx.logger.warn = (...args) => warnings.push(format(...args))
@@ -88,6 +91,8 @@ function start(team, { home: existingHome, keepHome = false, inflight, models = 
       },
       archiveSession: async (sessionId, options) => {
         if (archiveError !== undefined) throw archiveError
+        if (alreadyArchived.has(sessionId)) return
+        alreadyArchived.add(sessionId)
         archived.push([sessionId, options])
       },
     },
@@ -662,15 +667,16 @@ test('deleting a group stops the activity of its current Session, every earlier 
   assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
   // `stopActivity` lets DSH's session-stop hook drop the Sessions' armed scheduled
   // tasks; skipping the past parts would orphan the tasks a failed part move left on
-  // them, exactly like a skipped archive. The members' current group Sessions (gm1,
-  // gw2) are archived by dropGroupSession, the relay parts (r3, r1, r2) and the
-  // member's earlier segment (gw1) by deleteRoom itself.
+  // them, exactly like a skipped archive. deleteRoom archives the current Session
+  // (r3), the relay parts (r1, r2), the members' current group Sessions (gm1, gw2)
+  // and the member's earlier segment (gw1) itself, BEFORE the room record leaves the
+  // state, so an archive failure can never orphan them behind a finished deletion.
   assert.deepEqual(archived, [
-    ['gm1', { stopActivity: true }],
-    ['gw2', { stopActivity: true }],
     ['r3', { stopActivity: true }],
     ['r1', { stopActivity: true }],
     ['r2', { stopActivity: true }],
+    ['gm1', { stopActivity: true }],
+    ['gw2', { stopActivity: true }],
     ['gw1', { stopActivity: true }],
   ])
   assert.deepEqual(released, [
@@ -679,6 +685,61 @@ test('deleting a group stops the activity of its current Session, every earlier 
     ['r2', { reason: 'room-deleted' }],
     ['gw1', { reason: 'room-deleted' }],
   ])
+})
+
+test('a group deletion whose archive fails keeps the room record so a retry archives and deletes cleanly', async (t) => {
+  const { call, stop, home, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  archived.length = 0
+  // Archiving the member's earlier segment (gw1) — where a failed part move can leave
+  // armed scheduled tasks — fails once with a transient I/O error. The deletion must
+  // NOT remove the room: otherwise the retry reports the group unknown while gw1's
+  // armed tasks keep firing into it forever.
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  const arm = (broken) => {
+    ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+      if (broken && sessionId === 'gw1') throw new Error('EIO: archive write failed')
+      return realArchive(sessionId, options)
+    }
+  }
+  arm(true)
+  await assert.rejects(rt.deleteRoom('r1'), /EIO: archive write failed/)
+  assert.notEqual(rt.state.rooms.r1, undefined)
+  assert.notEqual(rt.roomOf('r1'), undefined)
+  // Nothing was archived before the failure point was reached? Some Sessions were —
+  // and that is fine: archiving is idempotent, so the retry re-archives them as no-ops
+  // and reaches gw1 again.
+  arm(false)
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  const saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  assert.equal(saved.rooms.r1, undefined)
+  // Every Session — current, both parts, both members' Sessions and the member's
+  // earlier segment — was archived with stopActivity across the two attempts, with
+  // the retry covering the previously failing segment.
+  const archivedIds = new Map(archived.map(([sessionId, options]) => [sessionId, options]))
+  assert.deepEqual([...archivedIds.keys()].sort(), ['gm1', 'gw1', 'gw2', 'r1', 'r2', 'r3'])
+  for (const options of archivedIds.values()) assert.deepEqual(options, { stopActivity: true })
+  assert.equal(archived.filter(([sessionId]) => sessionId === 'gw1').length, 1)
+})
+
+test('a group deletion treats a Session already gone from DSH as archived and still deletes cleanly', async (t) => {
+  const { call, stop, ctx } = start(TEAM_WITH_ROOM_PARTS)
+  t.after(stop)
+  await rt.load()
+  // The room's first part is gone from DSH persistence entirely (a partial manual
+  // cleanup): archiving it raises WorkspaceUnknownSessionError. That is the state the
+  // archive was meant to reach, so it must not block the deletion.
+  const realArchive = ctx.workspaceRegistry.archiveSession
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    if (sessionId === 'r1') {
+      throw Object.assign(new Error(`cannot archive session 'r1': live sessions and session persistence hold no such session`), { name: 'WorkspaceUnknownSessionError', sessionId: 'r1' })
+    }
+    return realArchive(sessionId, options)
+  }
+  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  assert.equal(rt.roomOf('r1'), undefined)
+  assert.equal(rt.state.rooms.r1, undefined)
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {

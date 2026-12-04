@@ -734,6 +734,26 @@ export function createRunCoordinator(rt, auth) {
     for (const resolve of waiters) resolve(toPublicView(tracker.run))
   }
 
+  // A group Run's own prompt that `group_relay` never consumed must die with the Run:
+  // an orchestrator turn that ended without relaying (error, abort, no relay tool)
+  // leaves the post in `rt.roomInbox` forever, and the next Run's relay would drain it
+  // together with its own — one round silently answering two prompts. Entries are
+  // matched strictly by the exact inbox object captured at admission, falling back to
+  // its (session, seq) pair, so no other Run's or user's post can be touched.
+  function purgeOrphanedInboxPosts(tracker) {
+    const entries = tracker.inboxKeys
+    if (!Array.isArray(entries) || entries.length === 0) return
+    const roomId = tracker.run.target.id
+    const posts = rt.roomInbox.get(roomId)
+    if (!Array.isArray(posts) || posts.length === 0) return
+    const kept = posts.filter(post => !entries.some(entry =>
+      (entry.post !== undefined && post === entry.post)
+      || (Number.isInteger(post.eventSeq) && post.eventSession !== undefined && `${post.eventSession}\0${post.eventSeq}` === entry.key)))
+    if (kept.length === posts.length) return
+    if (kept.length > 0) rt.roomInbox.set(roomId, kept)
+    else rt.roomInbox.delete(roomId)
+  }
+
   function finishRun(tracker, status, { error = null, text } = {}) {
     const { run } = tracker
     if (isTerminal(run.status)) return
@@ -741,6 +761,7 @@ export function createRunCoordinator(rt, auth) {
       const id = rt.sessionOfRoom(rt.roomOf(run.target.id))
       text = rt.redactGroupVault(id, text)
       if (error !== null) error = { ...error, message: rt.redactGroupVault(id, error.message) }
+      purgeOrphanedInboxPosts(tracker)
     }
     pendingGroupLaunches.delete(tracker)
     if (tracker.tryLaunch) tracker.tryLaunch = null
@@ -1223,6 +1244,17 @@ export function createRunCoordinator(rt, auth) {
             tracker.sessions.add(sid)
             const room = rt.roomOf(tracker.run.target.id)
             tracker.lastRoomSeq = Math.max(tracker.lastRoomSeq, Number(room?.seq ?? 0))
+            // Remember the exact room-inbox key of this Run's own queued post so a
+            // settling Run can withdraw only that entry: turns.js queues the post into
+            // `rt.roomInbox` synchronously in this same `user/message` event under the
+            // session event's (seq, session) pair. Without it an orphaned prompt leaks
+            // into the next `group_relay`, which would drain two Runs' prompts at once.
+            if (Number.isInteger(event.seq)) {
+              const inboxKey = `${sid}\0${event.seq}`
+              const queuedPost = (rt.roomInbox.get(tracker.run.target.id) ?? [])
+                .find(post => post.eventSession === sid && post.eventSeq === event.seq)
+              tracker.inboxKeys = [...(tracker.inboxKeys ?? []), { key: inboxKey, post: queuedPost }]
+            }
             tracker.priorGroupSecretIds ??= new Set(Array.from(pendingGroupSecrets(tracker.run.target.id), ({ request }) => request.id))
             tracker.run.status = 'running'
             tracker.run.startedAtMs ??= Date.now()
@@ -1267,17 +1299,49 @@ export function createRunCoordinator(rt, auth) {
     }
 
     // Track group relay activity and member replies.
-    const roomDirect = rt.roomOf(sid)
-    if (roomDirect !== undefined) {
-      if (event.type === 'turn/end' || event.type === 'tool/result') tryPendingGroupLaunches(roomDirect.id)
-      const groupTrackers = activeGroupTrackers(roomDirect.id)
+    // `rt.roomOf` only resolves the room's CURRENT part: after a part switch the prior
+    // part's id leaves `roomOwners` for `pastOwners`, so a late `turn/end` of the old
+    // part — which is exactly the event the settle check waits on — would read as no
+    // room at all and wedge every group Run in this room. Fall back to the archived
+    // part owner, and finally to the active tracker that dispatched this session, so
+    // the settlement check always runs.
+    let eventRoom = rt.roomOf(sid)
+    if (eventRoom === undefined) {
+      const past = rt.pastOwners?.get(sid)
+      if (past?.roomId !== undefined) eventRoom = rt.roomOf(past.roomId)
+    }
+    if (eventRoom === undefined) {
+      for (const tracker of active.values()) {
+        if (tracksGroupWork(tracker) && (tracker.run.sessionId === sid || tracker.sessions.has(sid))) {
+          eventRoom = rt.roomOf(tracker.run.target.id)
+          break
+        }
+      }
+    }
+    if (eventRoom !== undefined) {
+      if (event.type === 'turn/end' || event.type === 'tool/result') tryPendingGroupLaunches(eventRoom.id)
+      const groupTrackers = activeGroupTrackers(eventRoom.id)
       for (const tracker of groupTrackers) {
         if (event.type === 'tool/call') {
           tracker.roomHeardActivity = true
+          // Once `group_relay` starts on the orchestrator session it drains the room
+          // inbox synchronously, so a tracker admitted by then owns no orphan anymore:
+          // the round pipeline takes over and an orchestrator error past this point
+          // must not fail the Run.
+          if (event.data?.name === 'group_relay') tracker.relaySeen = true
           syncRoomLines(tracker)
         } else if (event.type === 'tool/result' || event.type === 'turn/end') {
           tracker.roomHeardActivity = true
           syncRoomLines(tracker)
+          // An orchestrator turn that FAILS before its `group_relay` never delivers the
+          // Run's prompt: it stays an orphan in `rt.roomInbox` and no retry re-reads it.
+          // Reporting `completed` with empty output would lie, so the Run fails with the
+          // turn's error instead, and `finishRun` withdraws the orphaned post.
+          if (event.type === 'turn/end' && event.data?.reason?.kind === 'error' && tracker.relaySeen !== true) {
+            const fail = turnFailure(event.data.reason.error)
+            finishRun(tracker, 'failed', { error: { code: fail.code ?? 'bot/turn-failed', message: fail.message || 'The group turn failed before relaying the message' } })
+            continue
+          }
           scheduleGroupSettleCheck(tracker)
         }
       }
