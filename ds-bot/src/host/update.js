@@ -452,7 +452,7 @@ export function install(rt) {
   async function newestFromGitHub(source) {
     if (!source.ref) return null
     if (channel === 'alpha') {
-      const releases = await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases?per_page=20`, { 'user-agent': `${PKG.name}/${PKG.version}` })
+      const releases = await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases?per_page=100`, { 'user-agent': `${PKG.name}/${PKG.version}` })
       if (!Array.isArray(releases)) return null
       let best = null
       for (const release of releases) {

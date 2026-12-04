@@ -11,7 +11,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { accessSync, constants, createWriteStream, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, join, posix } from 'node:path'
-import { defaultUpdateChannel, isEligibleUpdate, isNewer, normalizeUpdateChannel, RELEASES_URL } from './updates.mjs'
+import { defaultUpdateChannel, isEligibleUpdate, isNewer, LATEST_RELEASE_API_URL, normalizeUpdateChannel, RELEASES_URL } from './updates.mjs'
 
 const DEFAULT_BUNDLE_ID = 'io.github.fei2411.dsbot'
 const SUMS_ASSET = 'SHA256SUMS.txt'
@@ -538,21 +538,21 @@ export function createMacUpdater({
       const localHttp = allowLocalHttp()
       let found
 
-      for (const release of releases) {
+      const consider = (release) => {
         if (release === null || typeof release !== 'object' || release.draft === true
-          || (release.prerelease === true && !allowPrerelease)) continue
+          || (release.prerelease === true && !allowPrerelease)) return
         const version = typeof release.tag_name === 'string' ? release.tag_name.replace(/^v/u, '') : ''
-        if (!isEligibleUpdate(version, current, resolvedChannel)) continue
-        if (!Array.isArray(release.assets)) continue
+        if (!isEligibleUpdate(version, current, resolvedChannel)) return
+        if (!Array.isArray(release.assets)) return
         const assetName = `DS-Bot-${version}-mac-${arch}.zip`
-        if (!isSafeSingleName(assetName)) continue
+        if (!isSafeSingleName(assetName)) return
         const zipAsset = release.assets.find(entry => entry?.name === assetName)
         const sumsAsset = release.assets.find(entry => entry?.name === SUMS_ASSET)
-        if (!zipAsset || !sumsAsset) continue
+        if (!zipAsset || !sumsAsset) return
         if (!isAllowedAssetUrl(zipAsset.browser_download_url, localHttp)
           || !isAllowedAssetUrl(sumsAsset.browser_download_url, localHttp)) {
           log.error('DS Bot: update check skipped release with non-HTTPS asset URL')
-          continue
+          return
         }
         const releaseNotes = typeof release.body === 'string' ? release.body : ''
         if (found === undefined || isNewer(version, found.version)) {
@@ -563,6 +563,17 @@ export function createMacUpdater({
             sumsUrl: sumsAsset.browser_download_url,
             releaseNotes,
           }
+        }
+      }
+
+      for (const release of releases) consider(release)
+
+      if (found === undefined && !allowPrerelease && feedUrl === RELEASES_URL && releases.length >= 100) {
+        const latestResponse = await fetch(LATEST_RELEASE_API_URL, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
+        })
+        if (latestResponse.ok && (!latestResponse.url || isAllowedFeedUrl(latestResponse.url))) {
+          consider(await latestResponse.json())
         }
       }
 

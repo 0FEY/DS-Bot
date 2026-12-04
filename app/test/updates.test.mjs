@@ -90,7 +90,7 @@ describe('watchReleases', () => {
     t.after(updates.stop)
     assert.equal(await updates.latest(), null)
     assert.deepEqual(calls[0], {
-      url: 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=20',
+      url: 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
       options: { headers: { accept: 'application/vnd.github+json', 'user-agent': 'DS-Bot/0.1.7' } },
     })
 
@@ -1027,5 +1027,24 @@ describe('update channels and anti-rollback', () => {
     await manual.latest()
     assert.equal(manual.state().channel, 'stable')
     assert.equal(manual.state().phase, 'current')
+  })
+
+  test('watchReleases falls back to /releases/latest on stable channel when 100 prereleases fill page 1', async (t) => {
+    const urls = []
+    const prereleases = Array.from({ length: 100 }, (_, i) => release(`0.4.9-alpha.${i + 1}`, { prerelease: true }))
+    const stableRelease = release('0.4.8', { page: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8' })
+    const fetch = async (url) => {
+      urls.push(String(url))
+      if (String(url).endsWith('/releases/latest')) return releaseResponse(stableRelease)
+      return releaseResponse(prereleases)
+    }
+    const updates = watchReleases({ current: '0.4.7', arch: 'arm64', channel: 'stable', fetch, ask: async () => false, log: quietLog() })
+    t.after(updates.stop)
+    const found = await updates.latest()
+    assert.equal(found?.version, '0.4.8')
+    assert.deepEqual(urls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
   })
 })

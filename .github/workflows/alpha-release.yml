@@ -101,8 +101,16 @@ jobs:
               should_run=false
               echo "origin/dev ($short_sha) has 0 commits ahead of origin/main; skipping Alpha release." | tee -a "$GITHUB_STEP_SUMMARY"
             elif [ -n "$prev_alpha_source" ] && [ "$prev_alpha_source" = "$dev_sha" ]; then
-              should_run=false
-              echo "origin/dev ($short_sha) has no new commits since $prev_alpha_tag; skipping Alpha release." | tee -a "$GITHUB_STEP_SUMMARY"
+              if gh release view "$prev_alpha_tag" >/dev/null 2>&1; then
+                should_run=false
+                echo "origin/dev ($short_sha) has no new commits since $prev_alpha_tag; skipping Alpha release." | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                # Previous run pushed the tag but failed before publishing the GitHub Release;
+                # reuse the exact tag so the retry/next run heals cleanly instead of wedging.
+                tag="$prev_alpha_tag"
+                version="${prev_alpha_tag#v}"
+                echo "Orphaned tag $prev_alpha_tag for $short_sha has no GitHub Release; resuming publish for $tag." | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
             fi
           fi
 
@@ -112,7 +120,7 @@ jobs:
           if [ "$should_run" = "true" ]; then
             build_android=true
             if [ "$FORCE_ANDROID" != "true" ]; then
-              if candidates="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+              if candidates="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
                 --jq '[.[] | {tag_name, draft, prerelease, assets: [.assets[]? | {name, size}]}]' \
                 | node -e '
                   const fs = require("node:fs");
@@ -712,13 +720,24 @@ jobs:
       - name: Stamp detached commit and push Alpha tag
         run: |
           set -euo pipefail
-          node scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add ds-bot/package.json ds-bot/package-lock.json app/package.json app/package-lock.json
-          git commit -m "release: $ALPHA_TAG" -m "Alpha-Source-Sha: $DEV_SHA"
-          git tag "$ALPHA_TAG" HEAD
-          git push origin "refs/tags/$ALPHA_TAG"
+          if git ls-remote --exit-code --tags origin "refs/tags/$ALPHA_TAG" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/$ALPHA_TAG:refs/tags/$ALPHA_TAG" --force
+            existing_sha="$(git rev-parse "refs/tags/$ALPHA_TAG^{commit}")"
+            existing_parent="$(git rev-parse "${existing_sha}^" 2>/dev/null || true)"
+            if [ "$existing_sha" != "$DEV_SHA" ] && [ "$existing_parent" != "$DEV_SHA" ]; then
+              echo "::error::Tag $ALPHA_TAG already exists on remote pointing to $existing_sha (parent ${existing_parent:-none}), not $DEV_SHA."
+              exit 1
+            fi
+            echo "Tag $ALPHA_TAG already exists on remote for $DEV_SHA; reusing idempotently."
+          else
+            node scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ds-bot/package.json ds-bot/package-lock.json app/package.json app/package-lock.json
+            git commit -m "release: $ALPHA_TAG" -m "Alpha-Source-Sha: $DEV_SHA"
+            git tag "$ALPHA_TAG" HEAD
+            git push origin "refs/tags/$ALPHA_TAG"
+          fi
       - name: Build download table and SHA256SUMS.txt
         working-directory: app
         run: |
@@ -744,11 +763,20 @@ jobs:
         working-directory: app
         run: |
           set -euo pipefail
-          gh release create "$ALPHA_TAG" \
-            --prerelease \
-            --latest=false \
-            --title "$ALPHA_TAG (Alpha)" \
-            --notes-file "$RUNNER_TEMP/body.md"
+          if gh release view "$ALPHA_TAG" >/dev/null 2>&1; then
+            echo "Release $ALPHA_TAG already exists; updating notes and re-uploading assets idempotently."
+            gh release edit "$ALPHA_TAG" \
+              --prerelease \
+              --latest=false \
+              --title "$ALPHA_TAG (Alpha)" \
+              --notes-file "$RUNNER_TEMP/body.md"
+          else
+            gh release create "$ALPHA_TAG" \
+              --prerelease \
+              --latest=false \
+              --title "$ALPHA_TAG (Alpha)" \
+              --notes-file "$RUNNER_TEMP/body.md"
+          fi
           node scripts/release-upload.mjs "$ALPHA_TAG" "$RUNNER_TEMP"/packages/* "$RUNNER_TEMP"/attach/*
 
   publish-npm:
@@ -785,8 +813,12 @@ jobs:
             echo "::error::Expected Alpha tarball $tgz not found."
             exit 1
           fi
-          echo "Publishing ds-bot@${ALPHA_VERSION} under npm dist-tag alpha"
-          npm publish "$tgz" --provenance --access public --tag alpha
+          if npm view "ds-bot@${ALPHA_VERSION}" version >/dev/null 2>&1; then
+            echo "ds-bot@${ALPHA_VERSION} is already published on npm; skipping duplicate publish."
+          else
+            echo "Publishing ds-bot@${ALPHA_VERSION} under npm dist-tag alpha"
+            npm publish "$tgz" --provenance --access public --tag alpha
+          fi
 
   publish-macos-x64:
     name: Attach macOS x64 zip to Alpha pre-release
