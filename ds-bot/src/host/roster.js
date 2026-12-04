@@ -1538,6 +1538,7 @@ export function install(rt) {
       ...(room.parts ?? []).map(segment => segment?.sessionId),
       ...Object.values(room.sessions ?? {}),
       ...Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId),
+      ...(Array.isArray(room.pendingArchiveSessions) ? room.pendingArchiveSessions : []),
     ].filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
     const rememberedSids = rememberDeleteRoomSessions(room.id, collectCurrentRoomSessionIds())
     const collectRoomSessionIds = () => {
@@ -1893,10 +1894,18 @@ export function install(rt) {
         for (const room of Object.values(state.rooms)) {
           const rememberIfDeleting = () => {
             if (!deletingRooms.has(room.id)) return
-            rememberDeleteRoomSessions(room.id, [
+            const droppedSids = [
               room.sessions?.[id],
               ...(room.segments?.[id] ?? []).map(segment => segment?.sessionId),
-            ])
+            ].filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
+            if (droppedSids.length === 0) return
+            rememberDeleteRoomSessions(room.id, droppedSids)
+            // Persist alongside `deleteBot`'s state.json commit so even a host restart
+            // before `deleteRoom` retries still archives every stripped member segment.
+            room.pendingArchiveSessions = [...new Set([
+              ...(Array.isArray(room.pendingArchiveSessions) ? room.pendingArchiveSessions : []),
+              ...droppedSids,
+            ])]
           }
           if (!room.members.includes(id)) {
             if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) {
