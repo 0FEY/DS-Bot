@@ -523,12 +523,18 @@ export function install(rt) {
         )
         error.code = readOnlyReason !== undefined ? 'bot/read-only' : (!leaseStillValid ? 'ELOCKLOST' : 'bot/note-not-delivered')
         error.delivered = false
+        error.queued = false
         throw error
       }
       if (!leaseStillValid) {
-        const error = new Error('Not sent: silent note delivery could not be finalized because this host lost the team write lease.')
+        const error = new Error(
+          deliveredNow
+            ? 'Silent note was delivered, but this host lost the team write lease before finalizing history; do not retry blindly.'
+            : 'Silent note was queued in the coordination store, but this host lost the team write lease before delivery could be confirmed; do not retry blindly.',
+        )
         error.code = 'ELOCKLOST'
         error.delivered = deliveredNow
+        error.queued = queuedInDb
         throw error
       }
       void Promise.resolve(rt.recordPairExchange?.({

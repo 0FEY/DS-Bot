@@ -943,4 +943,54 @@ test('release() marks lock released and warns when unlink fails so a live PID ne
   const reclaimed = JSON.parse(readFileSync(path, 'utf8'))
   assert.equal(reclaimed.pid, 202)
   assert.equal(reclaimed.released, undefined)
+
+  // R3 P1-2 regression: once first.release() wrote the tombstone, a second release()
+  // (e.g. from process exit cleanup) must NOT touch `path` or unlink second's live lock,
+  // even if a race let first read its old tombstone right before second claimed.
+  assert.equal(first.release(), true)
+  assert.equal(second.owns(), true, 'second release() after tombstone must never unlink successor live lock')
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+})
+
+test('R3 P1-1: two reclaimers racing over a dead gen-0 guard use generation-stamped O_EXCL without unlinking a live winner', (t) => {
+  const home = tempHome(t)
+  const path = join(home, 'state.lock')
+  writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-gen-T', since: Date.now() - 120_000 }))
+  const gen0Guard = `${path}.reclaim.t-dead-gen-T`
+  writeFileSync(gen0Guard, JSON.stringify({ pid: 99999998, host: hostname(), token: 'dead-gen0-G', targetToken: 'dead-gen-T', at: Date.now() - 120_000 }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(path, old, old)
+  utimesSync(gen0Guard, old, old)
+
+  const winner = homeLock(path, { pid: 303, isAlive: pid => pid === 303 || pid === 202 })
+  const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 || pid === 202 })
+  t.after(() => { winner.release(); loser.release() })
+
+  // Intercept loser right as it tries O_CREAT|O_EXCL on gen-1 guard: let winner claim
+  // completely (acquiring gen-1, replacing dead-gen-T with live pid 303, cleaning up
+  // gen-0 and gen-1), then let loser resume and acquire gen-1. Loser MUST see gen-0
+  // vanished/changed and abort without touching winner's live lock.
+  const originalOpen = fs.openSync
+  let winnerRan = false
+  fs.openSync = (file, ...args) => {
+    if (!winnerRan && file === `${path}.reclaim.t-dead-gen-T.1`) {
+      winnerRan = true
+      fs.openSync = originalOpen
+      syncBuiltinESMExports()
+      assert.equal(winner.claim(), undefined, 'winner must claim through gen-1 guard')
+    }
+    return originalOpen(file, ...args)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.openSync = originalOpen
+    syncBuiltinESMExports()
+  })
+
+  const conflict = loser.claim()
+  assert.equal(winnerRan, true)
+  assert.equal(conflict?.pid, 303, 'loser must see winner as live holder')
+  assert.equal(loser.owns(), false)
+  assert.equal(winner.owns(), true, 'loser must never unlink winner lock after racing dead gen-0 guard')
+  assert.deepEqual(readdirSync(home).filter(name => name.includes('.reclaim')), [])
 })

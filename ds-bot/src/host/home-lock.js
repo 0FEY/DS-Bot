@@ -270,7 +270,8 @@ export function homeLock(path, {
   processStart = processStartDefault,
   onWarn = (...args) => console.warn(...args),
 } = {}) {
-  const token = randomUUID()
+  let token = randomUUID()
+  let tombstoned = false
   let timer
   let ownStart
   let startKnown = false
@@ -379,6 +380,10 @@ export function homeLock(path, {
   }
 
   const tryCreateLock = () => {
+    if (tombstoned) {
+      token = randomUUID()
+      tombstoned = false
+    }
     try {
       writeFileSync(path, JSON.stringify(makeRecord()), { flag: 'wx' })
       activateHeld()
@@ -464,58 +469,19 @@ export function homeLock(path, {
     }
   }
 
-  const tryRemoveDeadGuard = (guardPath, guardHolder, guardStat) => {
-    const clearKey = reclaimGuardKey(guardHolder, guardStat)
-    const clearPath = `${path}.reclaim-clear.${clearKey}`
-    const clearToken = randomUUID()
-    const clearRecord = {
-      pid,
-      host,
-      token: clearToken,
-      targetToken: guardHolder?.token ?? null,
-      at: now(),
-      ...(ownProcessStart() !== undefined ? { pidStart: ownProcessStart() } : {}),
-    }
-    let acquired = false
-    try {
-      acquired = createExclusiveFile(clearPath, clearRecord)
-    } catch {
-      return false
-    }
-    if (!acquired) {
-      const clearHolder = readAt(clearPath)
-      if (!liveAt(clearPath, clearHolder) && ageAt(clearPath) >= staleMs) {
-        const currentClear = readAt(clearPath)
-        if (!liveAt(clearPath, currentClear) && sameLockTarget(clearHolder, currentClear)) {
-          try { unlinkSync(clearPath) } catch {}
-        }
-      }
-      return false
-    }
-    try {
-      const currentGuard = readAt(guardPath)
-      const currentGuardStat = statAt(guardPath)
-      if (!liveAt(guardPath, currentGuard) && sameLockTarget(guardHolder, currentGuard, guardStat, currentGuardStat)) {
-        try {
-          unlinkSync(guardPath)
-          return true
-        } catch (error) {
-          return error?.code === 'ENOENT'
-        }
-      }
-      return false
-    } finally {
-      cleanupGuardFile(clearPath, clearToken)
-    }
-  }
-
-  // Atomically reclaim a dead/stale/released lock file behind a per-target exclusive
-  // guard (`O_CREAT | O_EXCL`). Only the single process that creates the guard may
-  // re-verify `path` still holds the dead target and unlink it — preventing two
-  // concurrent reclaimers from deleting each other's newly acquired live lock.
+  // Atomically reclaim a dead/stale/released lock file behind a per-target,
+  // generation-stamped exclusive guard (`O_CREAT | O_EXCL`).
+  // If a prior reclaimer crashed leaving guard `gen`, contenders never unlink the
+  // dead guard before taking ownership: they race `O_CREAT | O_EXCL` on `gen + 1`,
+  // then re-verify that every earlier dead guard `0..gen-1` still matches its exact
+  // dead snapshot before touching `path`. Because cleanup ALWAYS unlinks `0..gen-1`
+  // BEFORE unlinking `gen`, holding `gen` with intact dead `0..gen-1` guarantees at
+  // most one live reclaimer is ever in the critical section (no second-tier clear lock
+  // and no unlink race).
+  const MAX_RECLAIM_GEN = 16
   const tryReclaimStale = (holder, holderStat) => {
     const guardKey = reclaimGuardKey(holder, holderStat)
-    const guardPath = `${path}.reclaim.${guardKey}`
+    const guardPathFor = gen => (gen === 0 ? `${path}.reclaim.${guardKey}` : `${path}.reclaim.${guardKey}.${gen}`)
     const reclaimToken = randomUUID()
     const guardRecord = {
       pid,
@@ -525,20 +491,38 @@ export function homeLock(path, {
       at: now(),
       ...(ownProcessStart() !== undefined ? { pidStart: ownProcessStart() } : {}),
     }
-    const acquired = createExclusiveFile(guardPath, guardRecord)
-    if (!acquired) {
-      const guardHolder = readAt(guardPath)
+    const deadPriorGuards = []
+    let acquiredGen = -1
+    let liveBlocker
+    for (let gen = 0; gen < MAX_RECLAIM_GEN; gen++) {
+      const gp = guardPathFor(gen)
+      if (createExclusiveFile(gp, guardRecord)) {
+        acquiredGen = gen
+        break
+      }
+      const guardHolder = readAt(gp)
       if (guardHolder === undefined) return 'retry'
-      if (liveAt(guardPath, guardHolder)) {
-        return guardHolder
+      if (liveAt(gp, guardHolder)) {
+        liveBlocker = guardHolder
+        break
       }
-      const guardStat = statAt(guardPath)
-      if (tryRemoveDeadGuard(guardPath, guardHolder, guardStat)) {
-        return 'retry'
-      }
-      return guardHolder ?? {}
+      deadPriorGuards.push({ path: gp, holder: guardHolder, stat: statAt(gp) })
     }
+    if (acquiredGen < 0) return liveBlocker ?? 'retry'
+
+    const ownGuardPath = guardPathFor(acquiredGen)
+    let enteredCritical = false
     try {
+      for (const prior of deadPriorGuards) {
+        const currentPrior = readAt(prior.path)
+        const currentPriorStat = statAt(prior.path)
+        if (currentPrior === undefined
+          || liveAt(prior.path, currentPrior)
+          || !sameLockTarget(prior.holder, currentPrior, prior.stat, currentPriorStat)) {
+          return 'retry'
+        }
+      }
+      enteredCritical = true
       const current = read()
       if (current === undefined) {
         return tryCreateLock() ? 'claimed' : 'retry'
@@ -554,7 +538,18 @@ export function homeLock(path, {
       }
       return 'retry'
     } finally {
-      cleanupGuardFile(guardPath, reclaimToken)
+      if (enteredCritical) {
+        for (const prior of deadPriorGuards) {
+          const currentPrior = readAt(prior.path)
+          const currentPriorStat = statAt(prior.path)
+          if (currentPrior !== undefined
+            && !liveAt(prior.path, currentPrior)
+            && sameLockTarget(prior.holder, currentPrior, prior.stat, currentPriorStat)) {
+            try { unlinkSync(prior.path) } catch {}
+          }
+        }
+      }
+      cleanupGuardFile(ownGuardPath, reclaimToken)
     }
   }
 
@@ -572,15 +567,20 @@ export function homeLock(path, {
       if (reclaimed === 'claimed') return undefined
       if (reclaimed === 'retry') continue
       const latest = read()
-      return latest !== undefined && live(latest) ? latest : (reclaimed ?? latest ?? {})
+      return latest !== undefined && latest !== null && live(latest) ? latest : (reclaimed ?? latest ?? {})
     }
     return read() ?? {}
   }
 
   function release() {
     stop()
+    if (tombstoned) {
+      held.delete(release)
+      return true
+    }
     const current = read()
-    if (current?.token !== token) {
+    if (current?.token !== token || current?.released === true) {
+      if (current?.token === token && current?.released === true) tombstoned = true
       held.delete(release)
       return true
     }
@@ -596,7 +596,9 @@ export function homeLock(path, {
           return true
         }
         unlinkError = error
-        if (read()?.token !== token) {
+        const latest = read()
+        if (latest?.token !== token || latest?.released === true) {
+          if (latest?.token === token && latest?.released === true) tombstoned = true
           held.delete(release)
           return true
         }
@@ -604,13 +606,17 @@ export function homeLock(path, {
     }
     // Unlink failed transiently (e.g. Windows AV holding a handle with EPERM/EBUSY).
     // Mark our lock file as released in place so other processes can reclaim it
-    // immediately even while this process's PID stays alive.
+    // immediately even while this process's PID stays alive, and end this holder's
+    // cleanup responsibility so a subsequent release/exit call can never unlink a
+    // successor's newly acquired lock.
     try {
       const status = markReleasedAt(path, token)
       if (status === 'gone' || status === 'replaced') {
         held.delete(release)
         return true
       }
+      tombstoned = true
+      held.delete(release)
       onWarn?.(
         'ds-bot: failed to remove lock %s (%s); marked lock released so other processes are not blocked',
         path,
