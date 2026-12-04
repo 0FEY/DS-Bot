@@ -1690,28 +1690,66 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
   let noMorePwshBlockClose = false
   let noRegexCloseLine = -1
   let noBracketCloseLine = -1
+  const isMemberPropAt = (idIdx) => {
+    const prev = tokens[idIdx - 1]
+    if (prev === undefined) return false
+    if (prev.kind === 'punct' && prev.value === '.') {
+      const before = tokens[idIdx - 2]
+      return !(before?.kind === 'punct' && before.value === '.')
+    }
+    if (prev.kind === 'other' && prev.value === '#') {
+      const before = tokens[idIdx - 2]
+      return before?.kind === 'punct' && before.value === '.'
+    }
+    return false
+  }
   const push = (kind, value, startLine, extra) => {
     const token = extra === undefined ? { kind, value } : { kind, value, ...extra }
     if (lines) token.line = startLine
     if (jsComments) {
       if (kind === 'punct' && value === '(') {
-        const prev = tokens[tokens.length - 1]
-        const beforePrev = tokens[tokens.length - 2]?.value
-        const isControl = beforePrev !== '.' && beforePrev !== '#' && prev?.kind === 'id' && JS_CONTROL_PAREN_KEYWORDS.has(prev.value)
-        parenControlStack.push(isControl ? prev.value : '')
+        const prevIdx = tokens.length - 1
+        const prev = tokens[prevIdx]
+        const isForAwait = prev?.kind === 'id'
+          && prev.value === 'await'
+          && !isMemberPropAt(prevIdx)
+          && tokens[prevIdx - 1]?.kind === 'id'
+          && tokens[prevIdx - 1].value === 'for'
+          && !isMemberPropAt(prevIdx - 1)
+        const isDirectControl = prev?.kind === 'id'
+          && JS_CONTROL_PAREN_KEYWORDS.has(prev.value)
+          && !isMemberPropAt(prevIdx)
+        const frameKind = isForAwait ? 'for' : (isDirectControl ? (prev.value === 'for' ? 'for' : 'ctrl') : '')
+        parenControlStack.push({ kind: frameKind, sawSemi: false, sawTopEq: false, nested: 0 })
       } else if (kind === 'punct' && value === ')') {
-        token._controlClose = Boolean(parenControlStack.pop())
+        const frame = parenControlStack.pop()
+        token._controlClose = Boolean(frame?.kind)
+      } else {
+        const top = parenControlStack[parenControlStack.length - 1]
+        if (top?.kind === 'for') {
+          if (kind === 'punct' && (value === '{' || value === '[')) top.nested += 1
+          else if (kind === 'punct' && (value === '}' || value === ']') && top.nested > 0) top.nested -= 1
+          else if (top.nested === 0 && kind === 'other' && value === ';') top.sawSemi = true
+          else if (top.nested === 0 && kind === 'punct' && value === '=') top.sawTopEq = true
+        }
       }
     }
     tokens.push(token)
   }
   const canStartJsRegex = () => {
-    const prev = tokens[tokens.length - 1]
+    const prevIdx = tokens.length - 1
+    const prev = tokens[prevIdx]
     if (prev === undefined) return true
     if (prev.kind === 'id') {
-      const beforePrev = tokens[tokens.length - 2]?.value
-      if (beforePrev === '.' || beforePrev === '#') return false
-      if (prev.value === 'of') return parenControlStack[parenControlStack.length - 1] === 'for'
+      if (isMemberPropAt(prevIdx)) return false
+      if (prev.value === 'of') {
+        const frame = parenControlStack[parenControlStack.length - 1]
+        if (frame?.kind !== 'for' || frame.sawSemi || frame.sawTopEq || frame.nested !== 0) return false
+        const lhsEnd = tokens[prevIdx - 1]
+        if (lhsEnd === undefined) return false
+        if (lhsEnd.kind === 'punct' && (lhsEnd.value === ']' || lhsEnd.value === '}')) return true
+        return lhsEnd.kind === 'id' && (isMemberPropAt(prevIdx - 1) || !JS_REGEX_PREFIX_KEYWORDS.has(lhsEnd.value))
+      }
       return JS_REGEX_PREFIX_KEYWORDS.has(prev.value)
     }
     if (prev.kind === 'str') return false
