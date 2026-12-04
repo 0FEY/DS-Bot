@@ -2961,7 +2961,7 @@ test('R8 P1-1/P1-2: wedged session/close recovers session A on isolated worker w
 
     // Reopen session A: must recover via a recovery worker instead of failing forever with LOCAL_AGENT_TIMEOUT.
     await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'recovered-A')
-    const recoveredWorker = adapter.live.get('a')?.engineSession?._recoveryWorker
+    const recoveredWorker = sharedEngine.workerOf(adapter.live.get('a')?.engineSession)
     assert.ok(recoveredWorker !== undefined && recoveredWorker !== sharedEngine, 'session A must recover in a separate worker')
     assert.notEqual(recoveredWorker.child.pid, sharedPid)
     assert.equal(mcpA.server.listening, false, 'old retained MCP on wedged shared peer must close once session A recovers elsewhere')
@@ -3037,7 +3037,7 @@ test('R8 P1-1/P1-2: wedged session/close recovers session A on isolated worker w
     // Reopen A on cwdPerProcess: must recover on recovery worker AND keep routing prompts there (no LOCAL_AGENT_EXIT).
     const hA2 = await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'cwd-recovered-1')
     await useTool('a', [...hA2, user('m5', 'call-tool')], 'm6', 'cwd-recovered-2')
-    const recWorker = adapter.live.get('a')?.engineSession?._recoveryWorker
+    const recWorker = cwdWorker.workerOf(adapter.live.get('a')?.engineSession)
     assert.ok(recWorker !== undefined && recWorker !== cwdWorker)
     assert.notEqual(recWorker.child.pid, sharedPid)
     assert.equal(mcpA.server.listening, false, 'old MCP on wedged cwdWorker must be closed')
@@ -3110,7 +3110,7 @@ test('R8 P1-1/P1-2: wedged session/close recovers session A on isolated worker w
 
     // Recover A on recovery worker.
     const hA2 = await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'recovered-turn-1')
-    const recWorker = adapter.live.get('a')?.engineSession?._recoveryWorker
+    const recWorker = sharedEngine.workerOf(adapter.live.get('a')?.engineSession)
     assert.ok(recWorker !== undefined)
     assert.equal(mcpA.server.listening, false)
 
@@ -3122,7 +3122,7 @@ test('R8 P1-1/P1-2: wedged session/close recovers session A on isolated worker w
     // Idle A and wake up again: must stay on recovery worker, NEVER reattach to old shared PID.
     await adapter.closeLive(adapter.live.get('a'), { idle: true })
     await useTool('a', [...hA2, user('m5', 'call-tool')], 'm6', 'recovered-turn-2')
-    assert.equal(adapter.live.get('a')?.engineSession?._recoveryWorker, recWorker)
+    assert.equal(sharedEngine.workerOf(adapter.live.get('a')?.engineSession), recWorker)
     const sharedLoadsForA = readRpcs().slice(rpcStart).filter(entry => entry.pid === sharedPid && entry.method === 'session/load' && entry.params?.sessionId === savedCliId)
     assert.equal(sharedLoadsForA.length, 0, 'wedged shared PID must remain quarantined even after late session/close error')
   }
@@ -3176,5 +3176,300 @@ test('R8 P1-1/P1-2: wedged session/close recovers session A on isolated worker w
     )
     const afterPrompts = readRpcs().filter(entry => entry.method === 'session/prompt').length
     assert.equal(afterPrompts, beforePrompts, `${failureMode}: CLI must not receive session/prompt`)
+  }
+})
+
+test('R10: recovery worker fallback to shared after crash, nested recovery, late idle close retire, and cwdPerProcess pinned maintenance', async (t) => {
+  // Part 1 (R10 P1-1): Original shared peer finishes late unload, recovery worker crashes -> reopen on shared peer routes prompts to shared peer.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r10-p1-1-')))
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp'],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'init-a')
+    await useTool('b', [user('m1', 'call-tool')], 'm2', 'keep-shared')
+
+    const sharedEngine = adapter.live.get('a').engine
+    const sharedPid = sharedEngine.child.pid
+    const savedCliId = records.a.cliSessionId
+    const sharedPeer = sharedEngine.peer
+
+    let releaseLateClose
+    const origRequest = sharedPeer.request.bind(sharedPeer)
+    sharedPeer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((resolve, reject) => {
+          releaseLateClose = () => { origRequest(method, params, opts).then(resolve, reject) }
+        })
+      }
+      return origRequest(method, params, opts)
+    }
+
+    sharedEngine.closeTimeoutMs = 40
+    sharedEngine.unloadWaitTimeoutMs = 60
+    await adapter.closeSession('a')
+
+    // Recover A on recovery worker.
+    const hA2 = await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'rec-turn')
+    const recWorker = sharedEngine.workerOf(adapter.live.get('a')?.engineSession)
+    assert.ok(recWorker !== undefined)
+
+    // Original shared peer completes unload late (lifts quarantine), then recovery worker crashes.
+    releaseLateClose()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.equal(sharedEngine.isUnloadWedged(sharedPeer, savedCliId), false)
+
+    // Idle A so recovery worker is warm-retained, then crash recovery worker's child process.
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    const exited = new Promise(resolve => recWorker.child.once('close', resolve))
+    recWorker.child.kill('SIGKILL')
+    await exited
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // Reopen A: shared peer is unblocked and recovery worker is dead -> opens back on shared peer and prompts succeed!
+    const hA3 = await useTool('a', [...hA2, user('m5', 'call-tool')], 'm6', 'back-on-shared')
+    assert.equal(sharedEngine.workerOf(adapter.live.get('a')?.engineSession), undefined, 'reopened session must belong to shared peer, not dead recovery worker')
+    assert.equal(sharedEngine.child.pid, sharedPid)
+    assert.equal(sharedEngine.recoveryWorkers.size, 0, 'dead stale recovery worker must be retired once shared peer owns session again')
+    await useTool('a', [...hA3, user('m7', 'call-tool')], 'm8', 'shared-follow-up')
+  }
+
+  // Part 2 (R10 P1-2): Nested recovery when recovery worker R1's own session/close wedges -> routes prompts to R2 and closes cleanly.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r10-p1-2-')))
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp'],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+
+    const wedgePeerClose = (engine, cliSessionId) => {
+      const peer = engine.peer
+      const origRequest = peer.request.bind(peer)
+      peer.request = (method, params, opts) => {
+        if (method === 'session/close' && params?.sessionId === cliSessionId) {
+          return new Promise((_, reject) => {
+            const origClose = peer.close.bind(peer)
+            peer.close = (err) => { origClose(err); reject(err) }
+          })
+        }
+        return origRequest(method, params, opts)
+      }
+      engine.closeTimeoutMs = 40
+      engine.unloadWaitTimeoutMs = 60
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'shared-1')
+    await useTool('b', [user('m1', 'call-tool')], 'm2', 'keep-b')
+
+    const sharedEngine = adapter.live.get('a').engine
+    const savedCliId = records.a.cliSessionId
+    wedgePeerClose(sharedEngine, savedCliId)
+    await adapter.closeSession('a')
+
+    // Recover onto R1.
+    const hA2 = await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'r1-turn')
+    const r1 = sharedEngine.workerOf(adapter.live.get('a')?.engineSession)
+    assert.ok(r1 !== undefined)
+    const r1Pid = r1.child.pid
+
+    // Idle A on R1, then wedge R1's own session/close and trigger explicit closeRetainedSession (leaving R1 wedged).
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    wedgePeerClose(r1, savedCliId)
+    await sharedEngine.closeRetainedSession('a')
+
+    // Reopen A: R1 is wedged -> must spawn nested R2 and route prompts to R2 without LOCAL_AGENT_EXIT.
+    const hA3 = await useTool('a', [...hA2, user('m5', 'call-tool')], 'm6', 'r2-turn-1')
+    const sessionOnR2 = adapter.live.get('a')?.engineSession
+    assert.equal(sharedEngine.workerOf(sessionOnR2), r1)
+    const r2 = r1.workerOf(sessionOnR2)
+    assert.ok(r2 !== undefined && r2 !== r1)
+    assert.notEqual(r2.child.pid, r1Pid)
+    await useTool('a', [...hA3, user('m7', 'call-tool')], 'm8', 'r2-turn-2')
+
+    // Explicit close must retire both R2 and R1 cleanly.
+    await adapter.closeSession('a')
+    assert.equal(r1.recoveryWorkers.size, 0, 'R2 must retire on explicit close')
+    assert.equal(sharedEngine.recoveryWorkers.size, 0, 'R1 must retire once R2 is gone')
+  }
+
+  // Part 3 (R10 P2-1): Explicit close of idle session on recovery worker times out first, then late session/close settles -> retires recovery worker.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r10-p2-1-')))
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp'],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'init-a')
+    await useTool('b', [user('m1', 'call-tool')], 'm2', 'keep-b')
+
+    const sharedEngine = adapter.live.get('a').engine
+    const savedCliId = records.a.cliSessionId
+    const sharedPeer = sharedEngine.peer
+    const origSharedReq = sharedPeer.request.bind(sharedPeer)
+    sharedPeer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((_, reject) => {
+          const origClose = sharedPeer.close.bind(sharedPeer)
+          sharedPeer.close = (err) => { origClose(err); reject(err) }
+        })
+      }
+      return origSharedReq(method, params, opts)
+    }
+    sharedEngine.closeTimeoutMs = 40
+    sharedEngine.unloadWaitTimeoutMs = 60
+    await adapter.closeSession('a')
+
+    // Recover onto R1, then go idle so R1 holds retained MCP.
+    await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'r1-active')
+    const r1 = sharedEngine.workerOf(adapter.live.get('a')?.engineSession)
+    assert.ok(r1 !== undefined)
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    assert.equal(r1.retainedMcps.has('a'), true)
+
+    // Delay R1's session/close past closeTimeoutMs, then resolve it late.
+    let resolveR1Close
+    const r1Peer = r1.peer
+    const origR1Req = r1Peer.request.bind(r1Peer)
+    r1Peer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((resolve) => { resolveR1Close = resolve })
+      }
+      return origR1Req(method, params, opts)
+    }
+    r1.closeTimeoutMs = 40
+    const r1Exited = new Promise(resolve => r1.child.once('close', resolve))
+
+    const closedImmediate = await sharedEngine.closeRetainedSession('a')
+    assert.equal(closedImmediate, false, 'should time out initially while session/close is pending')
+    assert.equal(r1.retired, false)
+
+    // Now the late session/close confirms unload -> must clear keepWarm and retire/exit R1.
+    resolveR1Close({})
+    await r1Exited
+    assert.equal(r1.keepWarm, false)
+    assert.equal(r1.retired, true)
+    assert.equal(sharedEngine.recoveryWorkers.size, 0)
+  }
+
+  // Part 4 (R10 P2-2): cwdPerProcess maintenance (note) reuses recovery worker's retained MCP without LOCAL_AGENT_PEER_MISMATCH or spawning an isolated process.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r10-p2-2-')))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      specPatch: () => ({ cwdPerProcess: true }),
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'cwd-a1')
+    await useTool('b', [user('m1', 'call-tool')], 'm2', 'cwd-b1')
+
+    const coord = adapter.live.get('a').engine
+    const cwdWorker = coord.workers.get(cwd)
+    const savedCliId = records.a.cliSessionId
+    const peer = cwdWorker.peer
+    const origReq = peer.request.bind(peer)
+    peer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((_, reject) => {
+          const origClose = peer.close.bind(peer)
+          peer.close = (err) => { origClose(err); reject(err) }
+        })
+      }
+      return origReq(method, params, opts)
+    }
+    cwdWorker.closeTimeoutMs = 40
+    cwdWorker.unloadWaitTimeoutMs = 60
+    await adapter.closeSession('a')
+
+    // Recover A on recovery worker under cwdWorker, then idle A so recovery worker holds retained MCP.
+    await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'cwd-rec-1')
+    const recWorker = cwdWorker.workerOf(adapter.live.get('a')?.engineSession)
+    assert.ok(recWorker !== undefined)
+    const recPid = recWorker.child.pid
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+
+    // Run maintenance note(): must reuse recWorker's PID without spawning any isolated process.
+    const rpcBeforeNote = readRpcs().length
+    const noteText = await adapter.note('a', 'handoff on recovered cwdPerProcess', AbortSignal.timeout(10_000))
+    assert.equal(noteText, 'ok: handoff on recovered cwdPerProcess')
+    const notePrompts = readRpcs().slice(rpcBeforeNote).filter(entry => entry.method === 'session/prompt')
+    assert.equal(notePrompts.length, 1)
+    assert.equal(notePrompts[0].pid, recPid, 'note() must execute on recovery worker PID instead of spawning an isolated worker')
+    assert.equal(recWorker.retainedMcps.has('a'), true, 'MCP must remain retained on recovery worker after maintenance')
   }
 })
