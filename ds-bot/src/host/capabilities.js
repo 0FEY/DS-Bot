@@ -846,14 +846,14 @@ export function install(rt) {
     void run.then(() => stalled.delete(agent))
     rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, timeoutMs)
   }
-  async function ensureCapabilities(sessionId) {
+  async function ensureCapabilities(sessionId, options = {}) {
     await rt.load()
     const bot = botOfSession(sessionId)
     if (!bot) return
     if ((bot.capabilities ?? []).length === 0 && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
     let agent
     try {
-      agent = await rt.resolveAgent(sessionId)
+      agent = await rt.resolveAgent(sessionId, options)
     } catch (error) {
       rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, rt.redactSecrets(String(error)))
       return

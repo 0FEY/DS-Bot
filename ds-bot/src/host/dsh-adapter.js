@@ -1091,6 +1091,7 @@ export function install(rt) {
   const SCHEDULER_RETRY_MAX_MS = 10_000
   const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
   const DISPATCH_ACTIVATION_TIMEOUT_MS = 30_000
+  const DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS = 120_000
   const DISPATCH_FLUSH_TIMEOUT_MS = 10_000
   let disposed = false
   let pumping = null
@@ -1139,6 +1140,7 @@ export function install(rt) {
   }
   const activationTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS)
   const flushTimeoutMs = () => Math.max(1, Number(rt.dispatchFlushTimeoutMs) || DISPATCH_FLUSH_TIMEOUT_MS)
+  const activationCancelTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationCancelTimeoutMs) || DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS)
   const isCurrentCoordHandle = (db) => {
     if (!db) return false
     if (typeof rt.existingCoordDb === 'function') {
@@ -2499,7 +2501,7 @@ export function install(rt) {
     let sendAttempted = false
     try {
       await boundedDispatchStage(
-        Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId)),
+        Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
         'capability check',
         sessionId,
         activationTimeoutMs(),
@@ -2509,7 +2511,7 @@ export function install(rt) {
         return 'stopped'
       }
       const agent = await boundedDispatchStage(
-        Promise.resolve().then(() => rt.resolveAgent(sessionId)),
+        Promise.resolve().then(() => rt.resolveAgent(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
         'session activation',
         sessionId,
         activationTimeoutMs(),

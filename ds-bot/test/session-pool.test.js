@@ -807,6 +807,33 @@ test('real DSH SessionController: idle unload restores cold SessionSummary via a
   } finally {
     root.agents.resume = origResume
   }
+
+  // 5. A bounded cold resume cancels the shared single-flight instead of letting one
+  // hung activation pin every later wake-up for the same Session.
+  let resumeCalls = 0
+  root.agents.resume = async (options) => {
+    resumeCalls += 1
+    if (resumeCalls > 1) return origResume(options)
+    return new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(options.signal.reason)
+        return
+      }
+      options?.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+    })
+  }
+  try {
+    await assert.rejects(
+      () => rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 30 }),
+      err => err?.code === 'session/activation-timeout' && /did not finish within 30ms/.test(err?.message ?? ''),
+      'bounded cold resume must time out explicitly',
+    )
+    const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+    assert.ok(recovered, 'a later retry starts a fresh activation instead of rejoining the hung one')
+    assert.equal(resumeCalls, 2, 'the timed-out single-flight did not pin the retry')
+  } finally {
+    root.agents.resume = origResume
+  }
 })
 
 test('real DSH SessionController: flush failure aborts unload safely, isCheckingContext holds eviction, idle activity sweep does not trigger keepCurrent, and learning preserves noted across idle unload', async (t) => {

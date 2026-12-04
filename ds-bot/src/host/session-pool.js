@@ -136,7 +136,9 @@ export function install(rt) {
   const owned = sharedRootMap(ctx, OWNED_HANDLES)
   // Last observed activity timestamp (`ms`) for each live Session.
   const lastActiveAt = new Map()
-  // Single-flight in-progress resumes (`sessionId -> Promise<Agent>`).
+  // Single-flight in-progress resumes (`sessionId -> { promise, controller }`).
+  // The controller lets a bounded caller cancel the shared activation instead of
+  // rejoining a permanently hung cold-session open on every retry.
   const resuming = new Map()
   // In-progress disposals (`sessionId -> Promise<boolean>`); `resolveAgent` awaits
   // these before checking live/resuming so disposal never races with activation.
@@ -488,7 +490,7 @@ export function install(rt) {
     }
   }
 
-  async function resumeOwnedAgent(sessionId) {
+  async function resumeOwnedAgent(sessionId, { signal } = {}) {
     const agents = ownerAgents()
     const query = service('sessionQuery')
     const attached = service('sessions')?.get?.(sessionId)
@@ -523,6 +525,7 @@ export function install(rt) {
         resumeSessionId: sessionId,
         agentOptions: agentOptions(),
         setup: composition.setup,
+        ...(signal !== undefined ? { signal } : {}),
       }))
       // Always record the live handle in the shared host-keyed map even if this
       // runtime stopped mid-resume, so the replacement runtime never loses it.
@@ -559,7 +562,7 @@ export function install(rt) {
     }
   }
 
-  async function resolveAgentInner(sessionId) {
+  async function resolveAgentInner(sessionId, options = {}) {
     assertActiveContext()
     while (disposing.has(sessionId)) {
       await disposing.get(sessionId)
@@ -586,12 +589,51 @@ export function install(rt) {
     }
     let pending = resuming.get(sessionId)
     if (pending === undefined) {
-      pending = resumeOwnedAgent(sessionId).finally(() => {
-        if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
+      const controller = new AbortController()
+      const entry = { controller, startedAt: Date.now() }
+      entry.promise = resumeOwnedAgent(sessionId, { signal: controller.signal }).finally(() => {
+        clearTimeout(entry.cancelTimer)
+        if (resuming.get(sessionId) === entry) resuming.delete(sessionId)
       })
-      resuming.set(sessionId, pending)
+      pending = entry
+      resuming.set(sessionId, entry)
     }
-    const agent = await pending
+    const activationCancelTimeoutMs = Number(options.activationCancelTimeoutMs)
+    if (Number.isFinite(activationCancelTimeoutMs) && activationCancelTimeoutMs > 0) {
+      const deadline = pending.startedAt + activationCancelTimeoutMs
+      if (pending.cancelDeadline === undefined || deadline < pending.cancelDeadline) {
+        clearTimeout(pending.cancelTimer)
+        pending.cancelDeadline = deadline
+        pending.cancelTimer = setTimeout(() => {
+          const error = Object.assign(
+            new Error(`Session activation for ${sessionId} did not finish within ${activationCancelTimeoutMs}ms`),
+            { code: 'session/activation-timeout', sessionId, timeoutMs: activationCancelTimeoutMs },
+          )
+          pending.controller.abort(error)
+          // A caller that gives up must not keep the single-flight key pinned if the
+          // backend never honors cancellation. A later retry may still race the first
+          // write open, but the live-owner reconciliation in resumeOwnedAgent makes
+          // that race explicit instead of silently wedging every future wake-up.
+          if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
+        }, Math.max(1, deadline - Date.now()))
+        pending.cancelTimer.unref?.()
+      }
+    }
+    const activationTimeoutMs = Number(options.activationTimeoutMs)
+    const bounded = Number.isFinite(activationTimeoutMs) && activationTimeoutMs > 0
+    let timer
+    const agent = await (!bounded ? pending.promise : Promise.race([
+      pending.promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(
+            new Error(`Session activation for ${sessionId} did not finish within ${activationTimeoutMs}ms`),
+            { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
+          ))
+        }, activationTimeoutMs)
+        timer.unref?.()
+      }),
+    ])).finally(() => clearTimeout(timer))
     assertActiveContext()
     touchSession(sessionId)
     rt.hideBotUnusedTools?.(agent)
@@ -673,9 +715,9 @@ export function install(rt) {
     return undefined
   }
 
-  async function resolveAgent(sessionId) {
+  async function resolveAgent(sessionId, options = {}) {
     try {
-      const agent = await resolveAgentInner(sessionId)
+      const agent = await resolveAgentInner(sessionId, options)
       rt.clearCorruptSession?.(sessionId)
       return agent
     } catch (error) {

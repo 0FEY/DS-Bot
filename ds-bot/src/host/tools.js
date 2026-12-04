@@ -606,7 +606,7 @@ export function install(rt) {
       }
       return err
     }
-    const transientDispatchError = error => error?.code === 'EIO' || error?.code === 'coordination/dispatch-timeout'
+    const transientDispatchError = error => error?.code === 'EIO' || error?.code === 'coordination/dispatch-timeout' || error?.code === 'session/activation-timeout'
 
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
@@ -702,7 +702,7 @@ export function install(rt) {
 
         const transientUserIo = transientDispatchError(userDispatchError) && userDispatchError?.delivered !== true
         const userIoLabel = userDispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
-        const userRetryReason = userDispatchError?.code === 'coordination/dispatch-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
+        const userRetryReason = userDispatchError?.code === 'coordination/dispatch-timeout' || userDispatchError?.code === 'session/activation-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
         if (finalFgStatus === 'needs_verification' || finalFgStatus === 'paused') {
           return userDispatchError !== undefined
             ? `Delivery to ${target.name} hit ${userIoLabel} and could not be verified, so its chat is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution), and do not point the user to ${target.name}'s chat as if it already started.`
@@ -827,7 +827,7 @@ export function install(rt) {
         : finalStatus === 'queued'
           ? 'queued'
           : 'running'
-      const retryReason = dispatchError?.code === 'coordination/dispatch-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
+      const retryReason = dispatchError?.code === 'coordination/dispatch-timeout' || dispatchError?.code === 'session/activation-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
       const queuedReason = transientIo
         ? `queued for retry after ${retryReason}; not delivered yet`
         : `queued while ${target.name} is busy`
