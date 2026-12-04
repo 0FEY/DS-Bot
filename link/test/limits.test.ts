@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -123,11 +123,25 @@ test('DeviceStore throttles lastSeen writes and skips flushing when clean', () =
   const updated = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { lastSeen: number }>
   assert.equal(updated[self.deviceId]?.lastSeen, t0 + 3_600_000)
   assert.notEqual(initialRaw, readFileSync(file, 'utf8'))
+
+  // A transient write failure keeps dirty=true so a subsequent flush persists the update.
+  const blocker = `${file}.tmp`
+  mkdirSync(blocker)
+  store.admit(self.deviceId, 'host', self.publicKey, self.token, t0 + 7_200_000)
+  assert.throws(() => store.flush())
+  rmSync(blocker, { recursive: true, force: true })
+  store.flush()
+  const recovered = JSON.parse(readFileSync(file, 'utf8')) as Record<string, { lastSeen: number }>
+  assert.equal(recovered[self.deviceId]?.lastSeen, t0 + 7_200_000)
 })
 
-test('relay server supports listening on a Unix domain socket and refuses non-socket paths', { skip: process.platform === 'win32' }, async () => {
+test('relay server supports listening on a Unix domain socket and validates socketPath', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'link-unix-'))
   after(() => rmSync(dir, { recursive: true, force: true }))
+  await assert.rejects(startRelayServer({ socketPath: 'relative.sock' }), /Invalid Unix socket path/)
+  await assert.rejects(startRelayServer({ socketPath: join(dir, 'bad:name.sock') }), /Invalid Unix socket path/)
+  await assert.rejects(startRelayServer({ socketPath: join(dir, 'with space.sock') }), /Invalid Unix socket path/)
+
   const regularFile = join(dir, 'keep.txt')
   writeFileSync(regularFile, 'do-not-delete')
   await assert.rejects(startRelayServer({ socketPath: regularFile }), /Refusing to remove non-socket path/)

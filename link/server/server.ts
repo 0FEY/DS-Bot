@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { isAbsolute } from 'node:path'
 import { Gateway, type GatewayOptions } from './gateway.ts'
 import { DeviceStore } from './store.ts'
 import { LINK_PATH } from '../src/frames.ts'
@@ -11,9 +12,13 @@ export { LINK_PATH }
 export interface RelayServerOptions extends Omit<GatewayOptions, 'store' | 'serverVersion'> {
   port?: number
   host?: string
-  /** Optional Unix domain socket path; avoids loopback TCP overhead behind a local TLS proxy. */
+  /**
+   * Optional POSIX Unix domain socket path; avoids loopback TCP overhead behind a local TLS proxy.
+   * Must be an absolute path without `:`, `%`, `?`, `#`, or whitespace (to stay valid in `ws+unix:` URLs).
+   * Pair with `trustProxy: true` and `X-Forwarded-For` so per-address rate limits do not collapse to `"unknown"`.
+   */
   socketPath?: string
-  /** File mode applied to `socketPath` on POSIX hosts (default 0o660). */
+  /** File mode applied to `socketPath` on POSIX hosts (default 0o660; confine parent directory permissions). */
   socketMode?: number
   dataFile?: string
   webDir?: string
@@ -26,6 +31,17 @@ export interface RelayServer {
 }
 
 const VERSION = 'ds-bot-link/0.1.0'
+
+const UNSAFE_SOCKET_PATH = /[:%?#\s]/
+
+function validateSocketPath(socketPath: string): void {
+  if (process.platform === 'win32') {
+    throw new Error('Unix domain socket listening is only supported on POSIX platforms.')
+  }
+  if (!isAbsolute(socketPath) || UNSAFE_SOCKET_PATH.test(socketPath)) {
+    throw new Error(`Invalid Unix socket path "${socketPath}": must be absolute and contain no ":", "%", "?", "#", or whitespace.`)
+  }
+}
 
 function removeStaleSocket(socketPath: string): void {
   let stat
@@ -62,12 +78,16 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
   })
   let url: string
   if (socketPath) {
+    validateSocketPath(socketPath)
+    if (!limits.trustProxy) {
+      console.warn('DS Bot link Server: socketPath is enabled without trustProxy=true; all clients will share one per-address rate-limit bucket ("unknown").')
+    }
     removeStaleSocket(socketPath)
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
       server.listen(socketPath, () => { server.off('error', reject); resolve() })
     })
-    if (process.platform !== 'win32') chmodSync(socketPath, socketMode ?? 0o660)
+    chmodSync(socketPath, socketMode ?? 0o660)
     url = `ws+unix://${socketPath}:${LINK_PATH}`
   } else {
     await new Promise<void>((resolve, reject) => {
@@ -82,11 +102,14 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
     url,
     async close() {
       gateway.close()
-      store.flush()
-      server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-      if (socketPath) {
-        try { removeStaleSocket(socketPath) } catch { /* best-effort cleanup */ }
+      try {
+        store.flush()
+      } finally {
+        server.closeAllConnections()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+        if (socketPath) {
+          try { removeStaleSocket(socketPath) } catch { /* best-effort cleanup */ }
+        }
       }
     },
   }

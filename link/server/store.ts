@@ -92,17 +92,24 @@ export class DeviceStore {
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer)
     this.saveTimer = undefined
     if (this.file === undefined || !this.dirty) return
-    this.dirty = false
     mkdirSync(dirname(this.file), { recursive: true })
     const temp = `${this.file}.tmp`
     writeFileSync(temp, `${JSON.stringify(Object.fromEntries(this.devices))}\n`, { mode: 0o600 })
     renameSync(temp, this.file)
+    this.dirty = false
   }
 
   private scheduleSave(): void {
     this.dirty = true
     if (this.file === undefined || this.saveTimer !== undefined) return
-    this.saveTimer = setTimeout(() => this.flush(), this.saveDebounceMs)
+    this.saveTimer = setTimeout(() => {
+      try {
+        this.flush()
+      } catch {
+        // Keep dirty=true and retry on the next debounce window rather than crashing the relay.
+        this.scheduleSave()
+      }
+    }, this.saveDebounceMs)
     this.saveTimer.unref()
   }
 }

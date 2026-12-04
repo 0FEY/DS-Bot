@@ -8,13 +8,13 @@ const number = (name: string): number | undefined => {
 }
 const ttlDays = number('DSBOT_LINK_DEVICE_TTL_DAYS')
 const mbPerHour = number('DSBOT_LINK_MAX_MB_PER_HOUR')
-const rawSocketMode = env.DSBOT_LINK_SOCKET_MODE ?? env.SOCKET_MODE
+const rawSocketMode = env.DSBOT_LINK_SOCKET_MODE
 const parsedSocketMode = rawSocketMode && /^[0-7]{3,4}$/.test(rawSocketMode) ? parseInt(rawSocketMode, 8) : undefined
 
 const server = await startRelayServer({
   port: Number(env.PORT ?? 8787),
   host: env.HOST ?? '0.0.0.0',
-  socketPath: env.DSBOT_LINK_SOCKET_PATH || env.SOCKET_PATH || undefined,
+  socketPath: env.DSBOT_LINK_SOCKET_PATH || undefined,
   socketMode: parsedSocketMode,
   dataFile: env.DSBOT_LINK_DATA,
   webDir: env.DSBOT_LINK_WEB_DIR,
