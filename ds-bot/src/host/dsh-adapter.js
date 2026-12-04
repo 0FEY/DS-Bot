@@ -1090,6 +1090,8 @@ export function install(rt) {
   const SCHEDULER_RETRY_INITIAL_MS = 2_000
   const SCHEDULER_RETRY_MAX_MS = 10_000
   const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
+  const DISPATCH_ACTIVATION_TIMEOUT_MS = 30_000
+  const DISPATCH_FLUSH_TIMEOUT_MS = 10_000
   let disposed = false
   let pumping = null
   let pendingPumpAll = false
@@ -1120,6 +1122,23 @@ export function install(rt) {
   /** @type {ReturnType<typeof setInterval> | null} */
   let reconcileTimer = null
   const idleWatchers = new Set()
+  const dispatchStageTimeout = (stage, sessionId, timeoutMs) => Object.assign(
+    new Error(`Dispatch ${stage} for ${sessionId} did not finish within ${timeoutMs}ms`),
+    { code: 'coordination/dispatch-timeout', stage, sessionId, timeoutMs },
+  )
+  const boundedDispatchStage = (promise, stage, sessionId, timeoutMs) => {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.resolve(promise)
+    let timer
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(dispatchStageTimeout(stage, sessionId, timeoutMs)), timeoutMs)
+        timer.unref?.()
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  const activationTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS)
+  const flushTimeoutMs = () => Math.max(1, Number(rt.dispatchFlushTimeoutMs) || DISPATCH_FLUSH_TIMEOUT_MS)
   const isCurrentCoordHandle = (db) => {
     if (!db) return false
     if (typeof rt.existingCoordDb === 'function') {
@@ -1722,7 +1741,12 @@ export function install(rt) {
           source: { ...source, coordClaimToken: claim.claimToken, coordDeliveryKey: claim.deliveryKey },
         }), { idempotencyKey: item.idempotencyKey })
         enqueued = true
-        await ctx.sessions?.flush?.(agent.session)
+        await boundedDispatchStage(
+          Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
+          'session flush',
+          item.sessionId,
+          flushTimeoutMs(),
+        )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseClaimRecord(item.sessionId, claim)
           return { sent: false, held: false, stopped: true }
@@ -2474,12 +2498,22 @@ export function install(rt) {
     let enqueued = false
     let sendAttempted = false
     try {
-      await rt.ensureCapabilities?.(sessionId)
+      await boundedDispatchStage(
+        Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId)),
+        'capability check',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
-      const agent = await rt.resolveAgent(sessionId)
+      const agent = await boundedDispatchStage(
+        Promise.resolve().then(() => rt.resolveAgent(sessionId)),
+        'session activation',
+        sessionId,
+        activationTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
@@ -2596,7 +2630,12 @@ export function install(rt) {
         agent.followup(message, { idempotencyKey: deliveryKey })
       }
       enqueued = true
-      await ctx.sessions?.flush?.(agent.session)
+      await boundedDispatchStage(
+        Promise.resolve().then(() => ctx.sessions?.flush?.(agent.session)),
+        'session flush',
+        sessionId,
+        flushTimeoutMs(),
+      )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
@@ -2651,7 +2690,12 @@ export function install(rt) {
 
       let status
       try {
-        status = await queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })
+        status = await boundedDispatchStage(
+          Promise.resolve().then(() => queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })),
+          'delivery status check',
+          sessionId,
+          activationTimeoutMs(),
+        )
       } catch (statusError) {
         if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)

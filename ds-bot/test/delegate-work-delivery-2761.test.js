@@ -536,3 +536,28 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
     'async pre-enqueue failed settlement notifies waiting caller',
   )
 })
+
+test('#3061: a hung session activation cannot wedge the scheduler; delegation retries and dispatches', async (t) => {
+  const rig = await createRig(t, { retryInitialMs: 30 })
+  rig.rt.dispatchActivationTimeoutMs = 50
+  const originalResolve = rig.ctx.sessionController.resolveAgent
+  let hangWriter = true
+  rig.ctx.sessionController.resolveAgent = async (sessionId) => {
+    if (hangWriter && sessionId === 'dm-b') return new Promise(() => {})
+    return originalResolve(sessionId)
+  }
+
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Restart-proof wake regression', when: 'now' })
+  assert.match(receipt, /queued for retry/)
+  const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
+  assert.equal(work.status, 'queued')
+  assert.equal(rig.agents.get('dm-b').calls.length, 0)
+
+  hangWriter = false
+  await settle(
+    () => rig.agents.get('dm-b').calls.filter(([k]) => k === 'followup').length === 1,
+    1500,
+    'timed-out activation retries instead of wedging the scheduler',
+  )
+  assert.equal(rig.rt.coordDb.getWork(work.workId).status, 'running')
+})

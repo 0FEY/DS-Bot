@@ -606,6 +606,7 @@ export function install(rt) {
       }
       return err
     }
+    const transientDispatchError = error => error?.code === 'EIO' || error?.code === 'coordination/dispatch-timeout'
 
     if (writableCoordDb() && typeof rt.kickScheduler === 'function') {
       if (toUser) {
@@ -671,7 +672,7 @@ export function install(rt) {
             || error?.adoptedLive === true
             || fgNow?.status === 'needs_verification'
             || fgNow?.status === 'paused'
-          if (error?.code !== 'EIO' && !heldOrAdopted) {
+          if (!transientDispatchError(error) && !heldOrAdopted) {
             if (error?.delivered !== true && admittedSeq !== undefined && fgNow !== undefined && fgNow.status !== 'running' && fgNow.status !== 'needs_verification' && fgNow.activeDeliveryKey === null) {
               const dropped = rt.coordDb?.dropUnreadInboxSeq?.(fgTarget.workId, admittedSeq)
               if (dropped === true && error?.sendAttempted !== true) markUnsent(error)
@@ -699,15 +700,16 @@ export function install(rt) {
           delivered: typeof rt.markPairExchangeDelivered !== 'function' || userDeliveredNow,
         })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
 
-        const transientUserIo = userDispatchError !== undefined && userDispatchError?.delivered !== true
+        const transientUserIo = transientDispatchError(userDispatchError) && userDispatchError?.delivered !== true
         const userIoLabel = userDispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
+        const userRetryReason = userDispatchError?.code === 'coordination/dispatch-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
         if (finalFgStatus === 'needs_verification' || finalFgStatus === 'paused') {
           return userDispatchError !== undefined
             ? `Delivery to ${target.name} hit ${userIoLabel} and could not be verified, so its chat is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution), and do not point the user to ${target.name}'s chat as if it already started.`
             : `Queued for ${target.name}, whose chat is currently paused waiting for verification (the user must continue or cancel it from the paused work card before it runs). Do not re-send it; tell the user to check ${target.name}'s paused card.`
         }
         if (transientUserIo && finalFgStatus === 'queued') {
-          return `Delegated to ${target.name} (queued for retry after a transient I/O error; not delivered yet). Once delivered, it will answer the user in its own chat and nothing comes back to you; do not re-send it.`
+          return `Delegated to ${target.name} (queued for retry after ${userRetryReason}; not delivered yet). Once delivered, it will answer the user in its own chat and nothing comes back to you; do not re-send it.`
         }
         return `Delegated to ${target.name}. It will answer the user in its own chat; nothing comes back to you, so point the user to ${target.name}'s chat instead of relaying.`
       }
@@ -795,7 +797,7 @@ export function install(rt) {
         const heldOrAdopted = error?.adoptedLive === true
           || w?.status === 'needs_verification'
           || w?.status === 'paused'
-        if (error?.code !== 'EIO' && !heldOrAdopted) {
+        if (!transientDispatchError(error) && !heldOrAdopted) {
           if (error?.delivered !== true && w !== undefined && w.status !== 'running' && w.status !== 'needs_verification' && w.activeDeliveryKey === null) {
             rt.dropWork?.(created.workId)
             if (error?.sendAttempted !== true) markUnsent(error)
@@ -819,21 +821,22 @@ export function install(rt) {
       const theWork = label || ' the work'
       const parentResolved = parentWorkId ? rt.resolveWork?.(parentWorkId) : undefined
       const asker = parentResolved !== undefined && rt.ownsWork?.(sender.id, parentWorkId) ? rt.botOf(parentResolved.work.from)?.name : undefined
-      const transientIo = dispatchError !== undefined && dispatchError?.delivered !== true
+      const transientIo = transientDispatchError(dispatchError) && dispatchError?.delivered !== true
       const receiptState = (finalStatus === 'needs_verification' || finalStatus === 'paused')
         ? 'needs_verification'
         : finalStatus === 'queued'
           ? 'queued'
           : 'running'
+      const retryReason = dispatchError?.code === 'coordination/dispatch-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
       const queuedReason = transientIo
-        ? 'queued for retry after a transient I/O error; not delivered yet'
+        ? `queued for retry after ${retryReason}; not delivered yet`
         : `queued while ${target.name} is busy`
       const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
       const receipts = {
         needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
         queued: when === 'queue'
           ? (transientIo
-            ? `Queued${label} for ${target.name} (kept queued for retry after a transient I/O error; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
+            ? `Queued${label} for ${target.name} (kept queued for retry after ${retryReason}; not delivered yet): it will run and return the result once delivered and done. Do not re-send, wait, or poll.`
             : `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`)
           : `Delegated${label} to ${target.name} (${queuedReason}). Its result returns automatically and closes${theWork} ${transientIo ? 'once delivered and done; do not re-send, wait, or poll' : 'when done; do not wait or poll'}.`,
         running: when === 'queue'
