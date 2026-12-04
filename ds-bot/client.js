@@ -55545,6 +55545,14 @@ function followScroll(scroller, onFrame) {
   };
 }
 var glide = (scroller, by) => scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + by), behavior: reducedMotion() ? "auto" : "smooth" });
+function sameOutline(a, b2) {
+  if (a === b2) return true;
+  if (!a || !b2 || a.length !== b2.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index].text !== b2[index].text || a[index].depth !== b2[index].depth) return false;
+  }
+  return true;
+}
 function ReplyGuide({ box, active }) {
   const [scroller, setScroller] = (0, import_react48.useState)(null);
   const [long, setLong] = (0, import_react48.useState)(false);
@@ -55554,7 +55562,7 @@ function ReplyGuide({ box, active }) {
   const placeRef = (0, import_react48.useRef)(null);
   const pop = (0, import_react48.useRef)(null);
   const trigger = (0, import_react48.useRef)(null);
-  const cachedHeadings = (0, import_react48.useRef)(null);
+  const headingsRef = (0, import_react48.useRef)([]);
   (0, import_react48.useEffect)(() => {
     const node = box.current;
     if (active && node) syncHostAncestors(node);
@@ -55562,7 +55570,7 @@ function ReplyGuide({ box, active }) {
     setScroller(own);
     if (!own) {
       setLong(false);
-      cachedHeadings.current = null;
+      headingsRef.current = [];
       return void 0;
     }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)));
@@ -55572,34 +55580,25 @@ function ReplyGuide({ box, active }) {
   (0, import_react48.useEffect)(() => {
     if (!long || !scroller) {
       setView(null);
-      cachedHeadings.current = null;
+      headingsRef.current = [];
       return void 0;
     }
     return followScroll(scroller, (band, news) => {
       const node = box.current;
       if (!node) return void 0;
       const place = pillPlace(node.getBoundingClientRect(), band, news);
-      let headings2 = [];
-      if (place) {
-        const cached2 = cachedHeadings.current;
-        if (cached2 && cached2.node === node && cached2.headings.length > 0 && cached2.headings.every((el) => el.isConnected)) {
-          headings2 = cached2.headings;
-        } else {
-          headings2 = headingsIn(node);
-          cachedHeadings.current = { node, headings: headings2, outline: outlineOf(headings2) };
-        }
-      } else {
-        cachedHeadings.current = null;
-      }
-      const current2 = sectionAt(headings2.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
+      const headings = place ? headingsIn(node) : [];
+      const outline3 = place ? outlineOf(headings) : [];
+      const current2 = sectionAt(headings.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
       const nextPlace = place ? { top: place.top, left: place.left, maxWidth: maxWidthFor(place, band) } : null;
-      const nextView = place ? { current: current2 } : null;
+      const nextView = place ? { current: current2, outline: outline3 } : null;
       return () => {
+        headingsRef.current = headings;
         if (nextPlace) {
           placeRef.current = nextPlace;
           applyPlace(pill.current, nextPlace);
         }
-        setView((prev) => prev && nextView && prev.current === nextView.current ? prev : nextView);
+        setView((prev) => prev && nextView && prev.current === nextView.current && sameOutline(prev.outline, nextView.outline) ? prev : nextView);
       };
     });
   }, [long, scroller]);
@@ -55636,16 +55635,14 @@ function ReplyGuide({ box, active }) {
     if (shown) applyPlace(pill.current, placeRef.current);
   });
   if (!shown || !scroller) return null;
-  const cached = cachedHeadings.current;
-  const cache = cached && cached.node === box.current && cached.headings.every((el) => el.isConnected) ? cached : null;
-  const headings = cache ? cache.headings : box.current ? headingsIn(box.current) : [];
-  const outline2 = cache ? cache.outline : outlineOf(headings);
+  const outline2 = shown.outline ?? (box.current ? outlineOf(headingsIn(box.current)) : []);
   const toStart = () => {
     setMenu(false);
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP);
   };
   const toSection = (index) => {
     setMenu(false);
+    const headings = box.current ? headingsIn(box.current) : headingsRef.current;
     const heading = headings[index];
     const top = placeRef.current?.top ?? readingBand(scroller).top;
     if (heading) glide(scroller, heading.getBoundingClientRect().top - top - PILL - GAP);

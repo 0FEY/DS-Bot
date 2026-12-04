@@ -244,11 +244,20 @@ export function followScroll(scroller, onFrame) {
 
 const glide = (scroller, by) => scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + by), behavior: reducedMotion() ? 'auto' : 'smooth' })
 
+function sameOutline(a, b) {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index].text !== b[index].text || a[index].depth !== b[index].depth) return false
+  }
+  return true
+}
+
 // The pill for the reply in `box`; `active` is false while it streams or is folded.
 export function ReplyGuide({ box, active }) {
   const [scroller, setScroller] = useState(null)
   const [long, setLong] = useState(false)
-  // React state tracks only presence and the active section index; continuous
+  // React state tracks presence, active section index, and outline content; continuous
   // geometry (top, left, maxWidth) updates the pill element directly so sidebar
   // and panel resizes stay frame-locked without per-pixel re-renders.
   const [view, setView] = useState(null)
@@ -257,44 +266,35 @@ export function ReplyGuide({ box, active }) {
   const placeRef = useRef(null)
   const pop = useRef(null)
   const trigger = useRef(null)
-  const cachedHeadings = useRef(null)
+  const headingsRef = useRef([])
   useEffect(() => {
     const node = box.current
     if (active && node) syncHostAncestors(node)
     const own = active && node ? node.closest('[data-bt-scroll]') : null
     setScroller(own)
-    if (!own) { setLong(false); cachedHeadings.current = null; return undefined }
+    if (!own) { setLong(false); headingsRef.current = []; return undefined }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)))
     const stops = [watchSize(node, check, own), watchSize(own, check)]
     return () => stops.forEach(stop => stop())
   }, [active])
   useEffect(() => {
-    if (!long || !scroller) { setView(null); cachedHeadings.current = null; return undefined }
+    if (!long || !scroller) { setView(null); headingsRef.current = []; return undefined }
     return followScroll(scroller, (band, news) => {
       const node = box.current
       if (!node) return undefined
       const place = pillPlace(node.getBoundingClientRect(), band, news)
-      let headings = []
-      if (place) {
-        const cached = cachedHeadings.current
-        if (cached && cached.node === node && cached.headings.length > 0 && cached.headings.every(el => el.isConnected)) {
-          headings = cached.headings
-        } else {
-          headings = headingsIn(node)
-          cachedHeadings.current = { node, headings, outline: outlineOf(headings) }
-        }
-      } else {
-        cachedHeadings.current = null
-      }
+      const headings = place ? headingsIn(node) : []
+      const outline = place ? outlineOf(headings) : []
       const current = sectionAt(headings.map(heading => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0)
       const nextPlace = place ? { top: place.top, left: place.left, maxWidth: maxWidthFor(place, band) } : null
-      const nextView = place ? { current } : null
+      const nextView = place ? { current, outline } : null
       return () => {
+        headingsRef.current = headings
         if (nextPlace) {
           placeRef.current = nextPlace
           applyPlace(pill.current, nextPlace)
         }
-        setView(prev => (prev && nextView && prev.current === nextView.current ? prev : nextView))
+        setView(prev => (prev && nextView && prev.current === nextView.current && sameOutline(prev.outline, nextView.outline) ? prev : nextView))
       }
     })
   }, [long, scroller])
@@ -321,16 +321,14 @@ export function ReplyGuide({ box, active }) {
     if (shown) applyPlace(pill.current, placeRef.current)
   })
   if (!shown || !scroller) return null
-  const cached = cachedHeadings.current
-  const cache = cached && cached.node === box.current && cached.headings.every(el => el.isConnected) ? cached : null
-  const headings = cache ? cache.headings : (box.current ? headingsIn(box.current) : [])
-  const outline = cache ? cache.outline : outlineOf(headings)
+  const outline = shown.outline ?? (box.current ? outlineOf(headingsIn(box.current)) : [])
   const toStart = () => {
     setMenu(false)
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP)
   }
   const toSection = (index) => {
     setMenu(false)
+    const headings = box.current ? headingsIn(box.current) : headingsRef.current
     const heading = headings[index]
     const top = placeRef.current?.top ?? readingBand(scroller).top
     // The heading lands under the pill, which stays while the reader is inside the reply.

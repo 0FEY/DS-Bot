@@ -349,6 +349,31 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
   assert.equal(findClass(updated, 'bt-reading')?.props.style.left, 400)
   assert.equal(pillNode.style.left, '400px')
 
+  // If an existing connected heading updates its content in place (e.g. lazy KaTeX render)
+  // or a new heading is appended, the pill label and outline refresh on the next measure.
+  stateWrites = 0
+  h2.textContent = 'Rendered Fraction 1/2'
+  const h3 = localDom.window.document.createElement('h2')
+  h3.textContent = 'Appendix'
+  h3.getBoundingClientRect = () => ({ top: 900, bottom: 930, left: 400, right: 900 })
+  box.appendChild(h3)
+  roCallback([{ target: box }])
+  assert.equal(stateWrites, 1, 'in-place heading text or outline change must refresh React state')
+  const refreshed = render()
+  assert.equal(findClass(refreshed, 'bt-reading-label')?.children.join(''), 'Rendered Fraction 1/2')
+  // Opening the menu shows both the updated heading text and the newly added section.
+  findClass(refreshed, 'bt-reading-section').props.onClick()
+  const withMenu = render()
+  const menuLabels = []
+  const collectMenu = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { node.forEach(collectMenu); return }
+    if (node.props?.className === 'bt-menu-label') menuLabels.push(node.children.join(''))
+    collectMenu(node.children)
+  }
+  collectMenu(withMenu)
+  assert.deepEqual(menuLabels, ['Intro', 'Rendered Fraction 1/2', 'Appendix'])
+
   // Cleanup unobserves both box and scroller.
   stateful.unmount()
   assert.equal(observed.size, 0, 'unmount must unobserve all ResizeObserver targets')
