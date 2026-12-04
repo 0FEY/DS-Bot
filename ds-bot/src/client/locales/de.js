@@ -3191,6 +3191,8 @@ export const DE = {
   "Handed you its browser": "Hat dir den Browser übergeben",
   "The model failed ({code} {status})": "Das Modell ist fehlgeschlagen ({code} {status})",
   "The model failed ({code})": "Das Modell ist fehlgeschlagen ({code})",
+  "Needs fix": "Muss behoben werden",
+  "Open chat": "Chat öffnen",
   "Choose a model to start": "Wähle ein Modell, um zu beginnen",
   "Hand-off to {name} paused": "Übergabe an {name} pausiert",
   "Hand-off paused": "Übergabe pausiert",

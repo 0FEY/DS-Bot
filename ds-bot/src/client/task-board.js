@@ -9,8 +9,11 @@ import { BotMark } from './mark.js'
 import { clockLabel } from './text.js'
 import { t } from './i18n.js'
 
-const OPEN = ['active', 'review', 'blocked']
-const STATUS_KEY = { active: 'In progress', review: 'Awaiting review', blocked: 'Blocked', done: 'Done', cancelled: 'Cancelled' }
+export const OPEN = ['active', 'review', 'blocked']
+// The most urgent open status first. A status missing here sorts last, never first.
+const URGENCY = ['blocked', 'review', 'active']
+export const taskUrgency = status => (URGENCY.includes(status) ? URGENCY.indexOf(status) : URGENCY.length)
+export const STATUS_KEY = { active: 'In progress', review: 'Awaiting review', blocked: 'Blocked', done: 'Done', cancelled: 'Cancelled' }
 // A block DS Bot set from how the member's work ended, not one the Bot reported.
 const blockedLine = blocked => blocked.cause === 'stopped' ? t('Stopped by the user')
   : blocked.cause === 'restarted' ? t('Not updated after a restart')

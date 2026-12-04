@@ -3191,6 +3191,8 @@ export const KO = {
   "Handed you its browser": "브라우저 제어를 넘겼습니다",
   "The model failed ({code} {status})": "모델 오류({code} {status})",
   "The model failed ({code})": "모델 오류({code})",
+  "Needs fix": "수정 필요",
+  "Open chat": "채팅 열기",
   "Choose a model to start": "시작하려면 모델을 선택하세요",
   "Hand-off to {name} paused": "{name}에게 맡긴 작업이 일시 중지됨",
   "Hand-off paused": "맡긴 작업이 일시 중지됨",
