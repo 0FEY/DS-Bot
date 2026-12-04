@@ -71,8 +71,11 @@ test('an added server signs in with OAuth, and the ones added before do not chan
   const pending = rt.connectorsInternals.pendings.get(id)
   assert.equal(pending.kind, 'browser')
   assert.equal(new URL(pending.row.url).searchParams.get('client_id'), oauth.CIMD_CLIENT_ID)
-  // The saved metadata is what a later refresh rediscovers the authorization server from.
+  // The saved metadata is what a later refresh rediscovers the authorization server from,
+  // and the pins lock that refresh to the issuer and token endpoint origin this sign-in saw.
   assert.equal(rt.state.connectors[id].oauth.resource, 'https://mcp.box.simular.ai/mcp')
+  assert.equal(rt.state.connectors[id].oauth.issuer, AS.issuer)
+  assert.equal(rt.state.connectors[id].oauth.tokenEndpointOrigin, 'https://as.test')
   assert.equal((await rowOf(id)).readOnly, undefined, 'no read-only switch before the first token')
   await rt.connectorEndpoint('connector-cancel', { id })
 

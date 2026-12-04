@@ -598,7 +598,15 @@ export function install(rt) {
       const discovery = await oauth.discover(remote)
       if (stopped) return
       if (discovery.metadata === undefined) throw new Error('This service does not publish OAuth sign-in metadata')
-      await updateCredentials(id, () => saveState(id, { oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } }))
+      // Pin the authorization server identity this sign-in establishes: a later
+      // refresh must prove continuity against these before any token travels.
+      await updateCredentials(id, () => saveState(id, { oauth: {
+        authorizationServerUrl: discovery.authorizationServerUrl,
+        resource: discovery.resource,
+        scope: discovery.scope,
+        issuer: typeof discovery.metadata.issuer === 'string' ? discovery.metadata.issuer : undefined,
+        tokenEndpointOrigin: oauth.tokenEndpointOrigin(discovery.authorizationServerUrl, discovery.metadata),
+      } }))
       if (stopped) return
       await startBrowserFlow(id, entry, { discovery })
     } catch (error) {

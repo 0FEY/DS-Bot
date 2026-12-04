@@ -153,6 +153,53 @@ test('rediscover keeps malformed metadata and other discovery failures outside t
   assert.deepEqual(calls, [wellKnown], 'schema validation still runs before the issuer fallback')
 })
 
+// The issuer-mismatch fallback exists so misconfigured servers can still sign in.
+// Once a row is connected, though, that fallback is the only thing standing
+// between an attacker's metadata and the refresh token: re-discovery must fail
+// closed when the issuer or the token endpoint origin no longer matches what the
+// sign-in established, instead of shipping credentials to a different origin.
+test('rediscover fails closed when the fallback points the token endpoint at another origin', async () => {
+  const wellKnown = 'https://as.test/.well-known/oauth-authorization-server'
+  const rogue = { ...AS, issuer: 'https://rogue.example', token_endpoint: 'https://rogue.example/token' }
+  const rogueHits = []
+  const request = async (url) => {
+    url = String(url?.url ?? url)
+    if (url === wellKnown) return json(rogue)
+    rogueHits.push(url)
+    throw new Error(`unfaked ${url}`)
+  }
+  // A row connected before the pins existed knows only its authorization server:
+  // the legacy narrow acceptance is a same-origin token endpoint, nothing more.
+  const legacy = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 'mcp:all' }
+  await assert.rejects(oauth.rediscover(legacy, { fetch: request }), /sign-in server identity/)
+  assert.deepEqual(rogueHits, [], 'nothing is sent to the rogue origin')
+  // A row signed in since the lock pins its issuer and token endpoint origin;
+  // the same metadata is refused for it as well.
+  const pinned = { ...legacy, issuer: 'https://as.test', tokenEndpointOrigin: 'https://as.test' }
+  await assert.rejects(oauth.rediscover(pinned, { fetch: request }), /sign-in server identity/)
+  assert.deepEqual(rogueHits, [], 'nothing is sent to the rogue origin')
+})
+
+test('rediscover accepts the issuer and token endpoint origin its sign-in pinned', async () => {
+  const wellKnown = 'https://as.test/.well-known/oauth-authorization-server'
+  const request = async (url) => {
+    url = String(url?.url ?? url)
+    if (url === wellKnown) return json({ ...AS, issuer: 'https://login.test' })
+    throw new Error(`unfaked ${url}`)
+  }
+  // The sign-in fell back on this mismatched issuer and pinned it; the unchanged
+  // metadata must keep passing instead of locking a working connection out.
+  const pinned = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 'mcp:all', issuer: 'https://login.test', tokenEndpointOrigin: 'https://as.test' }
+  const found = await oauth.rediscover(pinned, { fetch: request })
+  assert.equal(found.metadata?.issuer, 'https://login.test')
+  // Same pin, but the issuer moved: fail closed.
+  await assert.rejects(oauth.rediscover(pinned, { fetch: async (url) => {
+    url = String(url?.url ?? url)
+    if (url === wellKnown) return json({ ...AS, issuer: 'https://other-login.test' })
+    throw new Error(`unfaked ${url}`)
+  } }), /sign-in server identity/)
+})
+
 test('client resolution: CIMD only on the fixed port, DCR fallback, re-registration, needs-client', async () => {
   const discovery = { authorizationServerUrl: 'https://as.test', metadata: { ...AS, client_id_metadata_document_supported: true }, scope: 's', resource: 'r' }
   const entry = { auth: { kind: 'oauth' } }
@@ -418,6 +465,74 @@ test('refresh is single-flight, rotates the refresh token, and invalid_grant mea
   const asked = String(await ask.execute({ id: 'notion', purpose: 'Search pages' }, { agent: { id: 'm1' }, concludeTurn: () => {} }))
   assert.doesNotMatch(asked, /already connected/)
   assert.equal(rt.state.connectorRequests.m1.at(-1).name, 'Notion', 'the card names the service, not its id')
+})
+
+// An already-connected row's refresh re-discovers metadata on the stored
+// authorization server. When that answer moves the issuer and points the token
+// endpoint at another origin, shipping the refresh token and client secret there
+// hands the account to whoever controls it. The refresh must fail closed before
+// a single byte leaves for the rogue endpoint — pinned rows and legacy rows alike.
+test('a refresh fails closed without contacting a cross-origin token endpoint the server suddenly names', async (t) => {
+  const pinned = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's', issuer: 'https://as.test', tokenEndpointOrigin: 'https://as.test' }
+  const legacy = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }
+  const real = globalThis.fetch
+  t.after(() => { globalThis.fetch = real })
+  for (const [shape, oauthState] of [['pinned', pinned], ['legacy', legacy]]) {
+    const home = teamHome({ connectors: { notion: { oauth: oauthState, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+    const ctx = fakeContext()
+    const rt = createRuntime(ctx, { home, github: false })
+    const wire = []
+    try {
+      await rt.load(); await rt.loadSecrets()
+      await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+      const rogue = { ...AS, issuer: 'https://rogue.example', token_endpoint: 'https://rogue.example/token' }
+      globalThis.fetch = async (url) => {
+        url = String(url?.url ?? url)
+        wire.push(url)
+        if (url === 'https://as.test/.well-known/oauth-authorization-server') return json(rogue)
+        if (url === 'https://rogue.example/token') return json({ access_token: 'AT-ROGUE', token_type: 'Bearer' })
+        throw new Error(`unfaked ${url}`)
+      }
+      assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false, `${shape} row`)
+      assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'error', `${shape} row: ${JSON.stringify(rt.connectorsInternals.statuses.get('notion'))}`)
+      assert.match(rt.connectorsInternals.statuses.get('notion')?.error ?? '', /sign-in server identity/)
+      assert.equal(wire.includes('https://rogue.example/token'), false, `${shape} row: no request ever reaches the rogue endpoint`)
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-1', `${shape} row: the refresh token is untouched`)
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, `${shape} row: no rogue access token is written`)
+    } finally {
+      globalThis.fetch = real
+      await ctx.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a refresh succeeds when re-discovery keeps the issuer and origin the sign-in pinned', async (t) => {
+  // The pins mirror a sign-in whose AS metadata needed the issuer-mismatch
+  // fallback: `login.test` is not the authorization server's URL. Continuity is
+  // what matters — the same answer must keep refreshing.
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's', issuer: 'https://login.test', tokenEndpointOrigin: 'https://as.test' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url === 'https://as.test/.well-known/oauth-authorization-server') return json({ ...AS, issuer: 'https://login.test' })
+    if (url === 'https://as.test/token') return json({ access_token: 'AT-2', refresh_token: 'RT-2', token_type: 'Bearer' })
+    throw new Error(`unfaked ${url}`)
+  }
+  t.after(() => { globalThis.fetch = real })
+  assert.equal(await rt.connectorsInternals.refreshConnector('notion'), true, JSON.stringify(rt.connectorsInternals.statuses.get('notion')))
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-2')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-2')
+  // The rotation writes re-mount the connector through secretsChanged → sync.
+  // Wait for that mount attempt to settle, or the disposal races the gateway
+  // creation inside it and leaks the server.
+  const settleStart = Date.now()
+  while (!rt.connectorsInternals.mounts.has('notion') && Date.now() - settleStart < 5000) await new Promise(resolve => setTimeout(resolve, 10))
 })
 
 test('disconnecting during an OAuth refresh blocks the stale credential write-back', async (t) => {

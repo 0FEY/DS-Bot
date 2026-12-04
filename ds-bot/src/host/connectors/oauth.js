@@ -165,10 +165,49 @@ export async function refreshTokens(discovery, clientInformation, refreshToken, 
   })
 }
 
+// Where the SDK sends the token request — the only traffic carrying the
+// refresh token and client secret. `metadata.token_endpoint` wins and the SDK
+// defaults to `/token` on the authorization server.
+export const tokenEndpointOrigin = (authorizationServerUrl, metadata) => {
+  const endpoint = typeof metadata?.token_endpoint === 'string' ? metadata.token_endpoint : `${String(authorizationServerUrl).replace(/\/+$/, '')}/token`
+  try { return new URL(endpoint).origin } catch { return undefined }
+}
+
+// The SDK's issuer comparison: exact, tolerating one trailing slash either way.
+const issuersMatch = (a, b) => typeof a === 'string' && typeof b === 'string' && (a === b || (a.endsWith('/') && a.slice(0, -1) === b) || (b.endsWith('/') && b.slice(0, -1) === a))
+
+// Fail-closed: a connected row's refresh must never carry the refresh token or
+// client secret to an origin or issuer the sign-in did not establish.
+const lockError = () => {
+  const error = new Error('The service changed its sign-in server identity. Tokens were not sent. Connect the service again.')
+  error.code = 'oauth-lock'
+  return error
+}
+
 // Re-discovers AS metadata for a stored authorization server (after a restart).
+// The issuer-mismatch fallback (`skipIssuerValidation`) exists for servers whose
+// sign-in metadata is valid but misconfigured; for an already connected row it
+// must never extend trust to a different issuer or a cross-origin token endpoint:
+// the fallback answer is the only proof of what the token request would talk to.
+// Sign-ins from the lock onward pin the issuer and the token endpoint origin;
+// rows connected before that only know the authorization server, so their
+// fallback acceptance is the narrowest one: same-origin token endpoint only.
 export async function rediscover(stored, { fetch: request = fetch } = {}) {
   const send = timed(request)
   const metadata = await authorizationServerMetadata(stored.authorizationServerUrl, send)
+  if (metadata !== undefined) {
+    const endpointOrigin = tokenEndpointOrigin(stored.authorizationServerUrl, metadata)
+    if (typeof stored.issuer === 'string' || typeof stored.tokenEndpointOrigin === 'string') {
+      const issuerMoved = typeof stored.issuer === 'string' && !issuersMatch(metadata.issuer, stored.issuer)
+      const originMoved = typeof stored.tokenEndpointOrigin === 'string' && endpointOrigin !== stored.tokenEndpointOrigin
+      if (issuerMoved || originMoved) throw lockError()
+    } else if (!issuersMatch(metadata.issuer, stored.authorizationServerUrl) && endpointOrigin !== new URL(stored.authorizationServerUrl).origin) {
+      // Legacy row, issuer-mismatch fallback, and the token endpoint left the
+      // authorization server's origin: nothing ties this metadata to the service
+      // the user signed in to.
+      throw lockError()
+    }
+  }
   return { authorizationServerUrl: stored.authorizationServerUrl, metadata, resource: stored.resource, scope: stored.scope }
 }
 
