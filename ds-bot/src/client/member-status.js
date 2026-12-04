@@ -6,6 +6,7 @@ import { Elapsed, Shimmer, workPhrase } from './cells.js'
 import { SPRING_SHAPE, SPRING_TAP, spring, useLinger } from './motion.js'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
 import { t } from './i18n.js'
+import { OPEN, STATUS_KEY, taskUrgency } from './task-board.js'
 
 // -------------------------------------------------------------------------
 // What a group's members are doing: above the group's composer, one capsule for the
@@ -153,9 +154,10 @@ export function MemberDock({ sessionId, useRoster, useWork, useComputer, actions
           model.doing ? h('span', { className: 'bt-mw-doing' }, h(Shimmer, null, model.doing)) : null))))
 }
 
-// The clock stays whole at the end; only what comes before it is cut.
-const stateLine = (className, at, ...what) => h('span', { className },
-  h('span', { className: 'bt-member-what' }, ...what),
+// The clock, and a count after the text, stay whole at the end; only the text is cut.
+const stateLine = (className, at, what, after = null) => h('span', { className },
+  h('span', { className: 'bt-member-what' }, what),
+  after,
   typeof at === 'number' ? h(Elapsed, { at, className: 'bt-member-time' }) : null)
 
 const cardHead = (bot, at, label) => h('div', { className: 'bt-mw-head' },
@@ -217,13 +219,38 @@ export function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) 
       h('button', { type: 'button', className: 'bt-q-submit', disabled: busy, onClick: () => answer('always') }, t('Always'))))
 }
 
-// A member's second line in the group's details: what it is doing here, or its role.
-export function MemberState({ entry, bot }) {
+// A block the Bot reported itself has no task.blocked; updatedAt is not used, since
+// every note refreshes it.
+const taskSince = task => (task.status === 'blocked' && typeof task.blocked?.at === 'number' ? task.blocked.at : task.startedAt)
+
+// A member's open board tasks in this group alone (#473), the most urgent first.
+// Tasks of one status keep the board's order: by startedAt, the task's creation,
+// oldest first.
+export function memberTasks(room, botId) {
+  const open = Object.values(room?.tasks ?? {})
+    .filter(task => task.botId === botId && OPEN.includes(task.status))
+    .sort((a, b) => taskUrgency(a.status) - taskUrgency(b.status) || a.startedAt - b.startedAt)
+  if (open.length === 0) return null
+  return { top: open[0], more: open.length - 1 }
+}
+
+// A member's second line in the group's details: what it is doing here, its most
+// urgent open task here, or its role.
+export function MemberState({ entry, bot, room }) {
   if (entry?.state === 'ask') {
     const at = entry.approvals?.[0]?.at ?? entry.computerAsks?.[0]?.at
     return stateLine('bt-member-state bt-mw-ask', at, t('Waiting for your approval'))
   }
-  if (entry?.state !== 'work') return bot.role ? stateLine('bt-member-state', undefined, bot.role) : null
+  if (entry?.state !== 'work') {
+    const tasks = memberTasks(room, bot.id)
+    if (tasks) {
+      const { top, more } = tasks
+      return stateLine(top.status === 'blocked' ? 'bt-member-state bt-mw-ask' : 'bt-member-state', taskSince(top),
+        `${t(STATUS_KEY[top.status] ?? top.status)} · ${top.goal}`,
+        more > 0 ? h('span', { className: 'bt-member-more' }, `+${more}`) : null)
+    }
+    return bot.role ? stateLine('bt-member-state', undefined, bot.role) : null
+  }
   return stateLine('bt-member-state', entry.doing.since, h(Shimmer, null, `${workPhrase(entry.doing)}…`))
 }
 
@@ -345,6 +372,7 @@ export const MEMBER_CSS = `
 .bt-member-line>.bt-tag{font-size:11px;line-height:15px;padding:0 5px}
 .bt-member-state{display:flex;min-width:0;font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-member-what{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.bt-member-more{flex:none;margin-left:.3em}
 .bt-member-time{flex:none;margin-left:.3em;font-variant-numeric:tabular-nums}
 .bt-member-state.bt-mw-ask{color:var(--bt-warn)}
 .bt-member-stop{flex:none;height:28px;padding:0 11px;border:0;border-radius:999px;background:var(--bt-main);box-shadow:inset 0 0 0 .5px var(--bt-line-2);color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,color .12s ease,${spring(SPRING_TAP, 'scale')}}

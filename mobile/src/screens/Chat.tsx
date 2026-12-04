@@ -79,6 +79,10 @@ function keepScrollOffset(key: string, offset: number): void {
 const reads = new Map<string, Promise<ChatPage>>()
 type ChatKind = 'bot' | 'room' | 'agent'
 const CHAT_READS = { bot: ['chat', 'botId'], room: ['room-chat', 'roomId'], agent: ['agent-chat', 'agentId'] } as const
+const historyHead = (kind: ChatKind, page?: ChatPage) => {
+  if (page === undefined) return undefined
+  return kind === 'room' ? roomHeadPart(page.cursor) : (page.sessionId ?? null)
+}
 const readChat = (call: (endpoint: string, payload?: unknown) => Promise<unknown>, kind: ChatKind, id: string, cursor?: unknown) => {
   const [endpoint, field] = CHAT_READS[kind]
   return call(endpoint, { [field]: id, ...(cursor === undefined ? {} : { cursor }), steps: true }) as Promise<ChatPage>
@@ -147,14 +151,16 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   // Do not announce submit behavior to the keyboard before the phone's choice is loaded.
   const sends = prefs !== null && sendsOnEnter(mode, team?.prefs)
   const cached = pages.get(chatKey)
-  const [pageState, setPageState] = useState<{ key: string; page: ChatPage | null; older: ChatItem[] }>(() => ({
+  const [pageState, setPageState] = useState<{ key: string; page: ChatPage | null; older: ChatItem[]; cursor: unknown }>(() => ({
     key: chatKey,
     page: cached?.page ?? null,
     older: cached?.older ?? [],
+    cursor: cached?.cursor,
   }))
   const page = pageState.key === chatKey ? pageState.page : (cached?.page ?? null)
   const older = pageState.key === chatKey ? pageState.older : (cached?.older ?? [])
-  const history = useRef(createChatHistory(cached?.cursor, room === undefined ? undefined : roomHeadPart(cached?.page.cursor)))
+  const hasOlder = (pageState.key === chatKey ? pageState.cursor : cached?.cursor) != null
+  const history = useRef(createChatHistory(cached?.cursor, historyHead(kind, cached?.page)))
   const [gone, setGone] = useState(false)
   const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({})
   // A failed load clears itself on the next good one.
@@ -170,8 +176,6 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const restoredForRef = useRef<string | null>(null)
   const prevPageItemsLenRef = useRef(0)
   const prevSigRef = useRef('')
-  // A DSH Agent's chat is one Session; a new one starts over, older pages and all.
-  const shownSession = useRef<string | undefined>(cached?.page?.sessionId)
 
   useEffect(() => {
     prevSigRef.current = ''
@@ -202,17 +206,15 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         const sig = `${next.sessionId ?? ''}:${botCount}:${lastBot?.id ?? lastBot?.seq ?? ''}:${lastBot?.text?.length ?? ''}`
         if (prevSigRef.current !== '' && prevSigRef.current !== sig) bumpMarkdownImageCache()
         prevSigRef.current = sig
-        const restart = kind === 'agent' && shownSession.current !== next.sessionId
-        shownSession.current = next.sessionId
-        const refreshed = restart
-          ? createChatHistory(next.cursor, undefined)
-          : refreshChatHistory(history.current, next.cursor, room === undefined ? undefined : roomHeadPart(next.cursor))
+        const refreshed = refreshChatHistory(history.current, next.cursor, historyHead(kind, next))
         const resetHistory = refreshed !== history.current
         history.current = refreshed
         if (resetHistory) setLoadingOlder(false)
+        const cursor = refreshed.cursor
         setPageState(prev => ({
           key: chatKey,
           older: prev.key === chatKey && !resetHistory ? prev.older : [],
+          cursor,
           page: prev.key === chatKey && prev.page !== null && prev.page.sessionId === next.sessionId
             ? { ...next, items: keepSame(prev.page.items, next.items) }
             : next,
@@ -237,9 +239,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   useEffect(() => {
     const gen = ++generation.current
     const kept = pages.get(chatKey)
-    setPageState({ key: chatKey, page: kept?.page ?? null, older: kept?.older ?? [] })
-    history.current = createChatHistory(kept?.cursor, room === undefined ? undefined : roomHeadPart(kept?.page.cursor))
-    shownSession.current = kept?.page?.sessionId
+    setPageState({ key: chatKey, page: kept?.page ?? null, older: kept?.older ?? [], cursor: kept?.cursor })
+    history.current = createChatHistory(kept?.cursor, historyHead(kind, kept?.page))
     setLoadingOlder(false)
     setGone(false)
     const saved = scrollOffsets.get(chatKey) ?? 0
@@ -255,7 +256,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     }
     void loop()
     return () => { clearTimeout(timer); if (generation.current === gen) generation.current += 1 }
-  }, [refresh, chatKey])
+  }, [refresh, chatKey, kind])
 
   // Track newly appended messages while scrolled up reading history.
   const latestItemsLen = page?.items.length ?? 0
@@ -269,7 +270,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
 
   // What this chat shows is kept for the next visit.
   useEffect(() => {
-    if (pageState.page !== null) pages.keep(chatKey, pageState.key, { page: pageState.page, older: pageState.older, cursor: history.current.cursor })
+    if (pageState.page !== null) pages.keep(chatKey, pageState.key, { page: pageState.page, older: pageState.older, cursor: pageState.cursor })
   }, [pageState, chatKey])
 
   // A rollover replaces the history ref so an in-flight page cannot overwrite its cursor.
@@ -283,7 +284,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       const next = await readChat(call, kind, id, active.cursor)
       if (generation.current !== gen || history.current !== active) return
       active.cursor = next.cursor
-      setPageState(prev => (prev.key !== chatKey ? prev : { ...prev, older: [...next.items, ...prev.older] }))
+      setPageState(prev => (prev.key !== chatKey ? prev : { ...prev, older: [...next.items, ...prev.older], cursor: next.cursor }))
     } catch { /* keep the page we have */ }
     finally {
       active.loading = false
@@ -657,7 +658,15 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
                 }}
                 scrollEventThrottle={100}
                 ListHeaderComponent={<Streaming key={sessionId} sessionId={sessionId} p={p} flat={flat} maxWidth={botMax} inRoom={inRoom} />}
-                ListFooterComponent={loadingOlder ? <ActivityIndicator style={{ marginVertical: 12 }} color={p.ink3} /> : undefined}
+                ListFooterComponent={hasOlder
+                  ? loadingOlder
+                    ? <View style={styles.historyFooter}><ActivityIndicator color={p.ink3} /></View>
+                    : (
+                      <Pressable accessibilityRole="button" onPress={() => void loadMore()} style={styles.historyFooter}>
+                        <Text style={[type.small, { color: p.accent }]}>{t('Load earlier')}</Text>
+                      </Pressable>
+                    )
+                  : undefined}
               />}
         {empty && !gone ? <EmptyChat bot={bot} room={room} agent={agent} bots={team?.bots ?? []} p={p} dark={dark} /> : null}
         {awayFromLatest || unreadBelow > 0 ? (
@@ -906,6 +915,7 @@ const styles = StyleSheet.create({
   loading: { flex: 1 },
   list: { flex: 1 },
   listContent: { paddingVertical: 8, paddingHorizontal: 12 },
+  historyFooter: { minHeight: 44, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 },
   reader: { flex: 1 },
   empty: { position: 'absolute', left: 24, right: 24, top: '28%', alignItems: 'center' },
   toLatest: { position: 'absolute', right: 14, bottom: 10, width: 38, height: 38, borderRadius: 19, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', justifyContent: 'center' },

@@ -342,14 +342,23 @@ export function install(rt) {
   // directory is not an error: the fingerprint then binds version + manifest only, and
   // the documentation says so. A directory that resolved but failed to hash IS a
   // security failure and is returned for the caller to fail closed on.
+  const contentHashLimits = {
+    maxFiles: Number.isSafeInteger(rt.config.pluginContentHashLimits?.maxFiles) && rt.config.pluginContentHashLimits.maxFiles > 0
+      ? rt.config.pluginContentHashLimits.maxFiles
+      : CONTENT_HASH_LIMITS.maxFiles,
+    maxBytes: Number.isSafeInteger(rt.config.pluginContentHashLimits?.maxBytes) && rt.config.pluginContentHashLimits.maxBytes > 0
+      ? rt.config.pluginContentHashLimits.maxBytes
+      : CONTENT_HASH_LIMITS.maxBytes,
+  }
+
   async function contentHashForPackage(packageName, spec, { allowOversized = false } = {}) {
     const installedDir = await installedBundleDirOf(packageName)
     const dir = installedDir ?? localPluginDirOf(spec)
     if (!dir) return { contentHash: null, hashError: null, oversized: false }
     try {
-      const limits = allowOversized ? { maxFiles: Infinity, maxBytes: Infinity } : undefined
+      const limits = allowOversized ? { maxFiles: Infinity, maxBytes: Infinity } : contentHashLimits
       const { hash, files, bytes } = await hashPluginTree(dir, limits)
-      const oversized = files > CONTENT_HASH_LIMITS.maxFiles || bytes > CONTENT_HASH_LIMITS.maxBytes
+      const oversized = files > contentHashLimits.maxFiles || bytes > contentHashLimits.maxBytes
       return { contentHash: hash, hashError: null, oversized }
     } catch (error) {
       return { contentHash: null, hashError: error, oversized: false }
