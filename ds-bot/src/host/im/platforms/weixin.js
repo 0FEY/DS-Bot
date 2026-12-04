@@ -258,9 +258,19 @@ export default {
     const publishLive = (userId, token, time, alreadyDelivered) => {
       if (typeof token !== 'string' || token === '') return false
       if (alreadyDelivered) return false
-      if (time !== undefined && liveTokenTimes[userId] !== undefined && time < liveTokenTimes[userId]) return false
+      const prevTime = liveTokenTimes[userId]
+      // The recorded time is strictly monotonically non-decreasing per user:
+      // any message at or below the newest timestamp on record — whether a
+      // cross-restart redelivery or an out-of-order frame — can never move
+      // either the token or its time backwards. A re-publish of the very
+      // token already held is the one tolerated no-op: it changes nothing,
+      // and even it never lowers the recorded time.
+      if (time !== undefined && prevTime !== undefined && time <= prevTime) {
+        if (token === liveTokens[userId]) return false
+        return false
+      }
       liveTokens[userId] = token
-      if (time !== undefined) liveTokenTimes[userId] = time
+      if (time !== undefined) liveTokenTimes[userId] = prevTime !== undefined ? Math.max(prevTime, time) : time
       return true
     }
     // Persist the batch's tokens — newest in batch order per user — together
@@ -272,10 +282,17 @@ export default {
       const nextTimes = { ...persistedTokenTimes() }
       for (const { userId, token, time } of tokens) {
         if (typeof token !== 'string' || token === '') continue
-        if (time !== undefined && nextTimes[userId] !== undefined && time < nextTimes[userId]) continue
+        // Never lower the recorded timestamp and never let an equally-old or
+        // older message republish a different token over the newest one. A
+        // forward-filled re-persist of the identical token (the redelivery
+        // exception at the delivery site) is accepted — it cannot regress
+        // the token — but even then the timestamp only ever moves forward,
+        // so `contextTokenTimes` stays monotonically non-decreasing across
+        // batches and restarts.
+        if (time !== undefined && nextTimes[userId] !== undefined && time <= nextTimes[userId] && token !== next[userId]) continue
         delete next[userId]
         next[userId] = token
-        if (time !== undefined) nextTimes[userId] = time
+        if (time !== undefined) nextTimes[userId] = nextTimes[userId] !== undefined ? Math.max(nextTimes[userId], time) : time
       }
       const keys = Object.keys(next)
       if (keys.length > CONTEXT_TOKENS_MAX) {
@@ -559,9 +576,24 @@ export default {
           // landed survive in the file even when a later user's delivery fails.
           // Newest contribution per user wins within the batch; the monotonic
           // timestamp guard inside persistTokens then refuses anything older
-          // than what the persisted tier already holds.
+          // than what the persisted tier already holds. Batch order is the
+          // server order, so later is normally newer — but a forward-filled
+          // redelivery contribution (same token, older timestamp) can sit
+          // after a genuinely newer message of the same user, and a blind
+          // last-wins merge would feed the stale timestamp into the batch.
+          // Comparing timestamps keeps the merge itself monotonic: only a
+          // contribution at least as new as what is already chosen may
+          // replace it.
           const merged = new Map()
-          for (const contribution of batchTokens) merged.set(contribution.userId, contribution)
+          for (const contribution of batchTokens) {
+            const heldContribution = merged.get(contribution.userId)
+            if (heldContribution === undefined
+              || contribution.time === undefined
+              || heldContribution.time === undefined
+              || contribution.time >= heldContribution.time) {
+              merged.set(contribution.userId, contribution)
+            }
+          }
           persistTokens(merged.values())
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {

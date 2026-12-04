@@ -494,6 +494,17 @@ export function install(rt) {
           noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
+        // A message already CLAIMED by the in-flight turn — spliced out of
+        // the pending inbox but not yet written as its `user/message` — is
+        // admitted evidence too: the card can be gone precisely because this
+        // answer is mid-consumption. Treating it as absent re-sends it, so it
+        // counts as admitted-but-undurable here exactly like the cold-archive
+        // fallback below already does, forcing the caller into the retryable
+        // unconfirmed path until the write lands.
+        if (isClaimedInTurn(agent, requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
         continue
       }
       const session = ctx.sessions?.get?.(sid)

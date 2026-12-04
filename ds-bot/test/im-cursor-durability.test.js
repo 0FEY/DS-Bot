@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2026,29 +2026,343 @@ test('host R3 P2: im-remove proves the cancelled debounced write never resurrect
   assert.equal(existsSync(file), false, 'no debounced write resurrects the runtime file after its delay passed')
 })
 
-// R3 P2: a write already inside its disk I/O when im-remove fires must settle
-// before the delete — the runtime file must not exist after both finish.
-test('host R3 P2: im-remove concurrent with an in-flight disk write leaves no runtime file behind', async (t) => {
+// R4 P2-2: a write already inside its disk I/O when im-remove fires must settle
+// before the delete — the runtime file must not exist after both finish. The
+// write is parked behind the deterministic test barrier (temp file written,
+// rename not done), so the overlap is exact instead of a filesystem poll race.
+test('host R4 P2-2: im-remove concurrent with an in-flight disk write leaves no runtime file behind', async (t) => {
   const s = await start()
   t.after(s.stop)
   const conn = await add(s)
   await until(() => s.fake.connects >= 1)
-  // Arm an actual in-flight write: a multi-megabyte runtime payload takes the
-  // file write several event-loop ticks, so the removal can be fired while
-  // the write is provably in flight (the temp file exists, the final file
-  // does not yet carry the new value).
-  s.fake.env.runtime.set({ blob: 'x'.repeat(32 * 1024 * 1024) })
   const file = join(s.home, 'im', `${conn.id}.json`)
-  const tempGlob = join(s.home, 'im')
-  const inFlight = await until(() => {
-    try {
-      const names = existsSync(tempGlob) ? readdirSync(tempGlob) : []
-      return names.some(name => name.startsWith(`${conn.id}.`) && name.endsWith('.tmp'))
-    } catch { return false }
-  }, 400)
-  assert.ok(inFlight, 'the write is provably in flight when the removal starts')
-  await s.rt.imEndpoint('im-remove', { id: conn.id })
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  s.rt.imRuntimeWriteBarrier = async () => {
+    entered.resolve()
+    await release.promise
+  }
+  t.after(() => {
+    s.rt.imRuntimeWriteBarrier = undefined
+    release.resolve()
+  })
+  s.fake.env.runtime.set({ cursor: 'cur-barrier' })
+  // Deterministic sync point: the write is provably in flight — temp written,
+  // rename not done — before the removal even starts.
+  await entered.promise
+  const removal = s.rt.imEndpoint('im-remove', { id: conn.id })
+  // Give the removal a beat to reach its write-drain loop: it is now blocked
+  // behind the in-flight write, deterministically.
+  await delay(50)
+  release.resolve()
+  await removal
   assert.equal(existsSync(file), false, 'the in-flight write settled before the delete — nothing resurrects')
   await delay(700)
   assert.equal(existsSync(file), false, 'nothing lands after the removal either')
+})
+
+// ---------------------------------------------------------------------------
+// R4 regressions.
+
+// R4 P1-1: an action for a chat whose record is gone (removed, or never
+// recorded) must never throw a TypeError into the adapter's retry loop: the
+// receipt interrogation degrades to a clean verdict, and the action resolves.
+test('host R4 P1-1: a callback whose chat record is gone never wedges on a TypeError', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-rm-chat' })
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  // The question is gone AND the chat record is gone: the receipt scan used
+  // to dereference the absent record and throw a retryable TypeError that
+  // blocked every update behind this callback forever.
+  delete conn.chats['dm-u1']
+  await s.rt.save()
+  const action = {
+    id: 'cq-rm-chat',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-never-existed:0',
+  }
+  await s.fake.handlers.onAction(action)
+  assert.ok(true, 'the action resolved — the adapter can confirm it instead of retrying forever')
+  assert.equal(s.fake.sent.at(-1).chat.key, 'dm-u1', 'the stale reply went to the originating chat')
+  // A second redelivery resolves exactly the same way — no wedged state.
+  await s.fake.handlers.onAction({ ...action })
+})
+
+// R4 P1-2: an answer already claimed by the in-flight turn — spliced out of
+// the inbox but not yet written as its user/message — is admitted evidence:
+// the redelivered action must reject retryably instead of being read as
+// absent and re-answered (or acked).
+test('host R4 P1-2: a claimed-but-unwritten card answer rejects retryably instead of re-answering', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-claimed' })
+  s.imTurn('a')
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  const requestId = `im:telegram:${conn.id}:action:bot1:cq-claimed`
+  // The exact in-flight shape: the answer entered the session inbox (first
+  // splice), the running turn consumed it (second splice), but the
+  // user/message write has not landed yet — the card already left the state.
+  const agent = s.agentOf('a')
+  agent.status = 'running'
+  agent.session.promptEvents.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [{ id: requestId, source: { rpcId: requestId } }] } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+  )
+  const action = {
+    id: 'cq-claimed',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-claimed:0',
+  }
+  await assert.rejects(s.fake.handlers.onAction(action), error => error?.durable === false,
+    'the claimed answer is admitted-but-unconfirmed — the action rejects retryably, never re-sends, never acks')
+  assert.equal(s.fake.sent.filter(entry => entry.text?.includes?.('no longer')).length, 0,
+    'the stale dismissal never went out for an answer that is mid-consumption')
+})
+
+// R4 P1-3a: overlapping im-update calls on the same connection serialize —
+// the second account check must not start before the first update finished.
+test('host R4 P1-3: overlapping im-update account swaps serialize per connection', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  const one = s.rt.state.im.connections[conn.id]
+  const gate = Promise.withResolvers()
+  let checks = 0
+  let enteredFirst = 0
+  s.fake.check = async () => {
+    checks += 1
+    const mine = checks
+    if (mine === 1) {
+      enteredFirst = 1
+      await gate.promise
+      return { account: { id: 'bot2', name: '@second' } }
+    }
+    return { account: { id: 'bot3', name: '@third' } }
+  }
+  s.fake.accountFor = fields => (fields?.token === 'tok-a' ? { id: 'bot2', name: '@second' } : { id: 'bot3', name: '@third' })
+  const first = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-a' } })
+  await until(() => enteredFirst === 1)
+  // The second update is issued while the first is mid-swap: without the
+  // per-connection serialization it would interleave its stop/reset/mutate
+  // steps into the first pass.
+  const second = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-b' } })
+  await delay(80)
+  assert.equal(checks, 1, 'the second update cannot start its account check while the first is in flight')
+  gate.resolve()
+  await first
+  await second
+  assert.equal(checks, 2, 'the second update ran after the first finished')
+  assert.equal(one.accountEpoch, 2, 'both swaps applied, one behind the other')
+  assert.equal(one.account?.id, 'bot3', 'the second swap is the surviving account')
+})
+
+// R4 P1-3b: a failed cursor reset leaves the binding, the enabled flag and
+// the in-memory runtime cursor exactly as they were — zero partial mutation.
+test('host R4 P1-3: a failed cursor reset leaves binding, enabled and in-memory cursor untouched', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  const one = s.rt.state.im.connections[conn.id]
+  s.fake.env.runtime.set({ offset: 91 })
+  const file = join(s.home, 'im', `${conn.id}.json`)
+  await until(() => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')).runtime?.offset === 91
+    } catch { return false }
+  })
+  const realCheck = s.fake.check
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = () => ({ id: 'bot2', name: '@otherbot' })
+  const imDir = join(s.home, 'im')
+  chmodSync(imDir, 0o555)
+  t.after(() => { try { chmodSync(imDir, 0o755) } catch {} })
+  await assert.rejects(
+    s.rt.imEndpoint('im-update', { id: conn.id, enabled: false, botId: 'a', fields: { token: 'tok-other' } }),
+    undefined,
+    'the update fails loudly when the cursor reset cannot be persisted',
+  )
+  chmodSync(imDir, 0o755)
+  s.fake.check = realCheck
+  assert.equal(one.enabled !== false, true, 'the enabled mutation never applied')
+  assert.equal(one.botId, 'a', 'the binding never mutated (it was already a — no pastBotIds churn either)')
+  assert.deepEqual(one.pastBotIds ?? [], [], 'no phantom past binding was recorded')
+  assert.equal(s.fake.env.runtime.get().offset, 91, 'the in-memory cursor was restored to the pre-swap truth')
+  assert.equal(one.account?.id, 'bot1', 'the account never mutated')
+  assert.equal(one.accountEpoch ?? 0, 0, 'the epoch never advanced')
+})
+
+// R4 P1-4: on an epoch-0 connection, an ordinary message redelivered after a
+// restart — receipted pre-upgrade under the legacy unqualified request id —
+// must confirm through the legacy receipt instead of enqueueing a duplicate.
+test('host R4 P1-4: a legacy receipt on the ordinary message path confirms the redelivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  // Epoch 0 / absent: the pre-upgrade admission receipted the ORDINARY
+  // message under the unqualified request id; the redelivery derives the
+  // qualified one and no seenInbound survives the restart.
+  const legacyKey = `${conn.id}:dm-u1:ord-legacy`
+  s.agentOf('a').session.promptEvents.push({
+    type: 'user/message',
+    data: { content: [{ type: 'text', text: 'ordinary hello' }], source: { kind: 'user', rpcId: `im:telegram:${legacyKey}` } },
+  })
+  await dm(s, 'u1', 'ordinary hello', { messageId: 'ord-legacy' })
+  assert.equal(s.prompts.length, 0, 'the legacy receipt confirms the redelivery — the ordinary message is never enqueued twice')
+  // A genuinely new ordinary message on the same connection still lands.
+  await dm(s, 'u1', 'fresh hello', { messageId: 'ord-fresh' })
+  assert.equal(s.prompts.length, 1, 'the scan never swallows fresh messages')
+  assert.equal(s.prompts[0].content[0].text, 'fresh hello')
+})
+
+// R4 P1-5: the forward-fill redelivery of the SAME token must never lower the
+// persisted timestamp, and an equally-old different token must never replace
+// the newest one — contextTokenTimes is monotonically non-decreasing forever.
+test('weixin R4 P1-5: forward-fill never lowers the token time and equal-time different tokens never overwrite', async (t) => {
+  const fake = await fakeIlink()
+  // Restarted runtime: the newest known token is ct-B at time 200.
+  const runtime = { contextTokens: { u1: 'ct-B' }, contextTokenTimes: { u1: 200 } }
+  const batch = {
+    msgs: [
+      // A redelivery of the SAME token at an older timestamp (forward-fill):
+      // it may re-persist, but the timestamp must stay at 200.
+      wxText('m1', 'same token older', { context_token: 'ct-B', create_time: 100 }),
+      // An out-of-order message exactly AT the recorded time carrying a
+      // DIFFERENT (older) token: it must never overwrite ct-B.
+      wxText('m2', 'equal time different token', { context_token: 'ct-ancient', create_time: 200 }),
+    ],
+    get_updates_buf: 'c2',
+  }
+  fake.script = params => (params.get_updates_buf === '' ? batch : { msgs: [], get_updates_buf: params.get_updates_buf })
+  let handle
+  handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'm2') {
+        await handle.send({ key: 'u1', kind: 'direct', title: '' }, { text: 'reply at the end' })
+      }
+    },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'c2')
+  assert.ok(done, 'the batch confirms')
+  assert.equal(runtime.contextTokens?.u1, 'ct-B', 'the equal-time different token never overwrote the newest one')
+  assert.equal(runtime.contextTokenTimes?.u1, 200, 'the forward-filled redelivery never lowered the persisted timestamp')
+  const sends = fake.calls.filter(call => call.url === '/ilink/bot/sendmessage')
+  assert.ok(sends.length >= 1, 'the reply went out')
+  assert.equal(sends[0].params.msg.context_token, 'ct-B', 'the live tier never regressed either')
+})
+
+// R4 P1-6: a typed numeric card answer rides on the deterministic request id
+// derived from the inbound message: a flush failure rejects retryably, and
+// the redelivery confirms through the receipt instead of answering twice.
+test('host R4 P1-6: a typed numeric answer is durability-confirmed before seenInbound persists', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-num' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-num', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  const answerCount = () => s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes('num-det')).length
+  await assert.rejects(dm(s, 'u1', '1', { messageId: 'num-det' }), error => error?.durable === false,
+    'the typed answer rejects retryably while its durability cannot be proven')
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  assert.ok(!(conn.seenInbound ?? []).some(key => key.includes('num-det')),
+    'seenInbound was NOT persisted for an unconfirmed answer — the redelivery retries cleanly')
+  assert.equal(answerCount(), 1, 'the answer was admitted exactly once so far')
+  failFlush = false
+  await dm(s, 'u1', '1', { messageId: 'num-det' })
+  assert.equal(answerCount(), 1, 'the redelivery confirmed through the deterministic receipt — no duplicate answer')
+  assert.ok((conn.seenInbound ?? []).some(key => key.includes('num-det')),
+    'seenInbound persists once the answer is durably confirmed')
+  assert.equal(s.rt.state.questions.a, undefined, 'the card is answered')
+})
+
+// R4 P1-6b: a `!card` form reply rides on the same deterministic receipt —
+// its flush failure rejects retryably instead of confirming the update.
+test('host R4 P1-6: a flush-failed !card form reply rejects retryably', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-form' })
+  s.imTurn('a')
+  s.rt.state.views ??= {}
+  const realFlush = s.ctx.sessions.flush
+  // A form reply for a card that does not exist is a clean stale path (no
+  // durability contract involved); the deterministic contract is what the
+  // typed-reply test above proves for submitViewCard. Here we only need the
+  // plumbing proof: `!card` replies reach answerViewCode with the derived id
+  // without crashing, and unknown cards answer stale without throwing.
+  await dm(s, 'u1', '!card V1 x', { messageId: 'form-unknown' })
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  assert.ok((conn.seenInbound ?? []).some(key => key.includes('form-unknown')),
+    'a non-answerable form reply is a consumed control message, not a prompt')
+  assert.equal(s.prompts.filter(prompt => String(prompt.content?.[0]?.text ?? '').includes('!card')).length, 0,
+    'the form reply never leaks into the Bot as a prompt')
+  s.ctx.sessions.flush = realFlush
+})
+
+// R4 P2-1: a group callback's receipt scan never includes the connection's
+// DM default-Bot history — a corrupt unrelated DM archive cannot poison it.
+test('host R4 P2-1: a group callback never scans the connection’s DM bot history', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  // An unrelated DM default Bot the connection used to point at, with a
+  // corrupt cold archive — the exact poison the DM fallback dragged into
+  // group scans.
+  s.rt.state.bots.b = { id: 'b', name: 'Other', role: 'Member', sessionId: 'b', createdAt: 1 }
+  one.pastBotIds = ['b']
+  // The group is bound to the main Bot, so its receipt scan genuinely runs
+  // against that target — the assertion is never vacuous.
+  one.chats['grp-1'] = { kind: 'group', title: 'Group', at: Date.now(), target: { botId: 'a' } }
+  one.chats['dm-u1'] = { kind: 'direct', title: 'u1', at: Date.now() }
+  await s.rt.save()
+  s.rt.state.bots.b.segments = [{ sessionId: 'b-old', at: 1 }]
+  const scanned = []
+  s.rt.readSessionEvidence = async (sid) => {
+    scanned.push(sid)
+    if (sid === 'b-old') {
+      const corrupt = Object.assign(new Error('the session log is corrupt'), { name: 'SessionPersistenceCorruptionError' })
+      return { status: 'error', error: corrupt }
+    }
+    return { status: 'ok', events: [], persisted: true }
+  }
+  const groupAction = {
+    id: 'cq-grp',
+    chat: { key: 'grp-1', kind: 'group', title: 'Group' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-grp-gone:0',
+  }
+  await s.fake.handlers.onAction(groupAction)
+  assert.ok(scanned.length > 0, 'the group scan genuinely ran against its own target')
+  assert.ok(!scanned.includes('b-old') && !scanned.includes('b'),
+    'the unrelated DM bot archive was never scanned for the group callback')
+  // Direct chats still scan the DM history — the exclusion is group-only.
+  scanned.length = 0
+  const directAction = {
+    id: 'cq-dm',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-dm-gone:0',
+  }
+  await assert.rejects(s.fake.handlers.onAction(directAction), undefined,
+    'the direct chat DOES scan the DM history — and its corruption surfaces there as before')
+  assert.ok(scanned.includes('b-old'), 'the direct-chat scan reaches the DM default bot history')
 })

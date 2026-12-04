@@ -457,6 +457,11 @@ export function install(rt) {
     try {
       await writeFile(temp, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 })
       await chmod(temp, 0o600)
+      // Test-only hook: the durability tests park the write right here —
+      // temp file written, rename not done — to deterministically overlap
+      // im-remove/im-update with an in-flight write instead of racing a
+      // filesystem poll. Production never sets it.
+      if (typeof rt.imRuntimeWriteBarrier === 'function') await rt.imRuntimeWriteBarrier(id, temp)
       await replaceFile(temp, join(imDir, `${id}.json`))
     } catch (error) {
       await rm(temp, { force: true }).catch(() => {})
@@ -1524,6 +1529,10 @@ export function install(rt) {
     return undefined
   }
   const resolveTarget = (conn, chat) => {
+    // A chat record can be absent entirely (removed while an action was in
+    // flight): the lookup must read `undefined` cleanly instead of throwing a
+    // TypeError that poisons the caller's retry loop.
+    if (chat === undefined || chat === null) return undefined
     const target = chat.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)
     if (target?.botId !== undefined && rt.botOf(target.botId) !== undefined) return target
     if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined) return target
@@ -1690,12 +1699,25 @@ export function install(rt) {
     const requestId = cardAnswerRequestId(conn, actionId, accountPin)
     const known = requests.get(requestId)
     if (known?.sessionId !== undefined) return confirmActionAdmission(known.sessionId, requestId)
-    const target = resolveTarget(conn, conn.chats?.[chat.key])
+    // The route record is the in-memory fast path; it is consulted BEFORE
+    // anything touches the chat record, so a redelivery whose chat has since
+    // been removed is still confirmed through it. Beyond that point a missing
+    // chat (removed from the connection, or never recorded) must never throw
+    // a TypeError — the scan simply works with what survives: a direct chat
+    // still falls back to the connection's default Bot, a group without its
+    // record has no target at all and reads 'absent'.
+    if (chat === undefined || chat === null) return 'absent'
+    const stored = conn.chats?.[chat.key]
+    const target = resolveTarget(conn, stored ?? (chat.kind === 'direct' ? { kind: 'direct' } : undefined))
     const targetRef = target?.botId ?? target?.roomId
     const refs = [
       targetRef,
-      ...(Array.isArray(conn.chats?.[chat.key]?.pastTargets) ? conn.chats[chat.key].pastTargets : []),
-      ...(Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
+      ...(Array.isArray(stored?.pastTargets) ? stored.pastTargets : []),
+      // The connection's default-Bot history belongs to DIRECT chats only:
+      // a group never pointed at those bots, so dragging their archives into
+      // a group callback's scan scope lets one corrupt unrelated DM archive
+      // throw into — and poison — the group's receipt verdict.
+      ...((stored?.kind ?? chat.kind) === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
     ].filter(ref => ref !== undefined)
     if (refs.length === 0) return 'absent'
     const admitted = await rt.findAdmittedForSend({
@@ -1789,7 +1811,7 @@ export function install(rt) {
     }
     return 'answered'
   }
-  const answerViewCode = async (conn, chat, body, senderId) => {
+  const answerViewCode = async (conn, chat, body, senderId, actionId, accountPin) => {
     if (!/^[!/]card\b/i.test(body)) {
       const legacy = /^(V([1-9]\d*))(?=\s|$)/i.exec(body)
       if (legacy === null || !isLegacyImViewFormAnswer(body.slice(legacy[0].length))) return false
@@ -1829,7 +1851,7 @@ export function install(rt) {
       return true
     }
     try {
-      const answered = await submitViewCard(conn, chat, held[0], found, parsed, senderId)
+      const answered = await submitViewCard(conn, chat, held[0], found, parsed, senderId, actionId, accountPin)
       if (answered === false) await sendCardReply(conn, chat, text('stale'))
     } catch (error) {
       if (error?.code !== 'bot/invalid') throw error
@@ -1993,7 +2015,7 @@ export function install(rt) {
       if (seenInboundIds.has(inboundKey) || (legacyKey !== '' && seenInboundIds.has(legacyKey))) return Promise.resolve()
       markInboundSeen(inboundKey)
     }
-    const delivery = (async () => processInbound(conn, msg, inboundKey, legacyKey))()
+    const delivery = (async () => processInbound(conn, msg, inboundKey, legacyKey, accountPin))()
     if (inboundKey !== '') {
       inboundInFlight.set(inboundKey, delivery)
       const cleanup = () => { if (inboundInFlight.get(inboundKey) === delivery) inboundInFlight.delete(inboundKey) }
@@ -2006,15 +2028,15 @@ export function install(rt) {
   // chat-recording save before the inner try/catch even starts — must release
   // the in-memory dedupe key, or a redelivery is mistaken for a confirmed
   // duplicate and dropped without ever reaching DSH.
-  const processInbound = async (conn, msg, inboundKey, legacyKey = '') => {
+  const processInbound = async (conn, msg, inboundKey, legacyKey = '', accountPin) => {
     try {
-      return await processInboundInner(conn, msg, inboundKey, legacyKey)
+      return await processInboundInner(conn, msg, inboundKey, legacyKey, accountPin)
     } catch (error) {
       if (inboundKey !== '') seenInboundIds.delete(inboundKey)
       throw error
     }
   }
-  const processInboundInner = async (conn, msg, inboundKey, legacyKey = '') => {
+  const processInboundInner = async (conn, msg, inboundKey, legacyKey = '', accountPin) => {
     if (!paired(conn, msg.sender.id)) {
       if (msg.chat.kind === 'group' && !msg.mentioned) return
       if (!requested(conn, msg)) return
@@ -2037,6 +2059,15 @@ export function install(rt) {
     const body = raw.trim()
     const chat = conn.chats[msg.chat.key]
     const target = resolveTarget(conn, chat)
+    // A plain-text card answer — a typed numeric pick or a `!card` form reply
+    // — has no callback-query id of its own, but it still needs the same
+    // deterministic receipt contract a button action gets, or a redelivery
+    // after a flush failure cannot find its own admission and a `durable:
+    // false` failure cannot retry cleanly. The platform message id behind the
+    // inbound dedupe key is the only stable evidence the redelivery repeats,
+    // so the derived action id rides on it (and on the account pin, exactly
+    // like callback actions do).
+    const typedActionId = inboundKey !== '' ? `inbound:${inboundKey}` : undefined
     const persistInboundSeen = async () => {
       if (inboundKey === '') return
       const seen = Array.isArray(conn.seenInbound) ? conn.seenInbound : (conn.seenInbound = [])
@@ -2112,7 +2143,7 @@ export function install(rt) {
       if (!isReservedCardCommand && /^V[1-9]\d*(?=\s|$)/i.test(trimmedStart)) {
         if (await checkPriorImAdmission()) return
       }
-      if (await answerViewCode(conn, msg.chat, trimmedStart, msg.sender.id)) {
+      if (await answerViewCode(conn, msg.chat, trimmedStart, msg.sender.id, typedActionId, accountPin)) {
         await persistInboundSeen()
         return
       }
@@ -2181,14 +2212,14 @@ export function install(rt) {
             const inRange = picked.length > 0 && (found.question.multiSelect === true || picked.length === 1)
               && picked.every(index => options[index - 1] !== undefined)
             if (inRange) {
-              const answered = await answerQuestionCard(conn, msg.chat, held.cardKey, picked.map(index => options[index - 1].label), msg.sender.id)
+              const answered = await answerQuestionCard(conn, msg.chat, held.cardKey, picked.map(index => options[index - 1].label), msg.sender.id, typedActionId, accountPin)
               if (answered !== false) { await persistInboundSeen(); return }
             }
           }
         } else if (held !== undefined && held.cardKey.startsWith('v:') && picked.length === 1) {
           const found = viewById(held.cardKey.slice(2))
           if (found !== undefined && imViewChoices(found.view.view)[picked[0] - 1] !== undefined) {
-            const answered = await answerViewCard(conn, msg.chat, held.cardKey, picked[0] - 1, msg.sender.id)
+            const answered = await answerViewCard(conn, msg.chat, held.cardKey, picked[0] - 1, msg.sender.id, typedActionId, accountPin)
             if (answered !== false) { await persistInboundSeen(); return }
           }
         } else if (held !== undefined && held.cardKey.startsWith('a:')
@@ -2205,6 +2236,14 @@ export function install(rt) {
         await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
         return
       }
+      // Epoch-0 compatibility on the ordinary prompt path: a message first
+      // delivered before the account epoch qualified the keys was receipted
+      // under the legacy unqualified request id, which the fresh qualified
+      // request id alone can never match. For those connections the receipt
+      // scan must run BEFORE admission — exactly like the typed-reply guard
+      // above — so the redelivery confirms against either form instead of
+      // enqueueing the same prompt a second time.
+      if (legacyKey !== '' && await checkPriorImAdmission()) return
       const sessionId = target.botId ?? target.roomId
       let requestId
       try {
@@ -2850,6 +2889,206 @@ export function install(rt) {
     createdAt: conn.createdAt,
   })
 
+  // Per-connection serialization for the endpoint operations that mutate a
+  // connection across several awaits (account swap, removal). Two overlapping
+  // calls on the same connection interleave their mutation steps — one swap's
+  // stop/reset/mutate sequence torn apart by the other — so they run one
+  // behind the other through this promise queue. The map never shrinks
+  // (ids are never reused), so a finished tail stays as the chain head.
+  const connectionOps = new Map()
+  const serializedConnectionOp = (id, op) => {
+    const tail = connectionOps.get(id) ?? Promise.resolve()
+    const run = tail.then(op, op)
+    connectionOps.set(id, run.catch(() => {}))
+    return run
+  }
+
+  const updateConnection = async (body) => {
+    const conn = connections()[String(body.id ?? '')]
+    if (conn === undefined) throw new Error('No such IM bot')
+    const platform = imPlatform(conn.platform)
+    if (platform === undefined) throw new Error('No such platform')
+    // Validate first, mutate never-yet: while the account swap is in flight
+    // the connection must not half-turn into its new state, and a failed
+    // cursor reset must leave exactly zero mutation behind — in memory or on
+    // disk. The binding and enabled mutations are staged and only applied
+    // together with everything else once the swap's durable point passed
+    // (or immediately, when no swap is happening at all).
+    let nextBotId
+    if (body.botId !== undefined) {
+      const bot = rt.botOf(String(body.botId))
+      if (bot === undefined) throw new Error('Choose a Bot first')
+      nextBotId = bot.id
+    }
+    const nextEnabled = body.enabled !== undefined ? body.enabled === true : undefined
+    let mutationsStaged = false
+    const applyStagedMutations = () => {
+      if (mutationsStaged) return
+      mutationsStaged = true
+      if (nextBotId !== undefined && nextBotId !== conn.botId) {
+        if (typeof conn.botId === 'string' && conn.botId !== '') {
+          const past = Array.isArray(conn.pastBotIds) ? conn.pastBotIds : (conn.pastBotIds = [])
+          const idx = past.indexOf(conn.botId)
+          if (idx !== -1) past.splice(idx, 1)
+          past.push(conn.botId)
+          while (past.length > 16) past.shift()
+        }
+        conn.botId = nextBotId
+      }
+      if (nextEnabled !== undefined) conn.enabled = nextEnabled
+    }
+    if (body.fields !== undefined) {
+      const fields = cleanFields(platform, body.fields, conn.settings)
+      const env = await envFor(conn)
+      const check = { ...fields }
+      for (const field of platform.fields) {
+        if (field.secret && check[field.key] === undefined) check[field.key] = rt.secretValue(conn.secrets[field.key])
+      }
+      // The bot account behind the credentials can change without the
+      // connection id changing (a pasted token for a different Telegram bot):
+      // the persisted update offset of the OLD account must never ack the new
+      // account's backlog, or the new bot's first messages are confirmed
+      // without ever being delivered.
+      const secretSwapped = platform.fields.some(field => field.secret
+        && typeof fields[field.key] === 'string'
+        && fields[field.key] !== rt.secretValue(conn.secrets[field.key]))
+      const previousAccountId = conn.account?.id
+      const { account } = await checkAccount(platform, check, env)
+      const accountSwapped = previousAccountId !== undefined && account?.id !== undefined && account.id !== previousAccountId
+      if (secretSwapped || accountSwapped) {
+        // NOTHING may mutate before the old runner is dead and the reset is
+        // durable. While secrets/conn.account are being updated, a callback
+        // of the old runner reading the fresh connection object would key its
+        // receipts and dedupe entries with the NEW account id — the new
+        // account's own same-id messages would then dedupe against them and
+        // be dropped. `stop` revokes the runner's callbacks and runtime
+        // writes synchronously (adapterAlive goes false), so it must happen
+        // FIRST, before a single field of the connection or its secrets
+        // changes. `swappingConnections` keeps any sync triggered inside the
+        // mutation (secret writes save state) from booting a replacement
+        // runner off the half-mutated connection.
+        swappingConnections.add(conn.id)
+        try {
+          try {
+            if (runners.has(conn.id)) await stop(conn.id)
+          } catch (error) {
+            rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
+          }
+          // The cursor reset must be durable BEFORE anything else mutates and
+          // before the new runner can ever start: if it cannot be persisted,
+          // the update must fail loudly here — starting the new account on top
+          // of the old account's offset would ack the new account's backlog
+          // without ever delivering it, and a crash before the debounced write
+          // would resurrect the same loss.
+          const data = await dataOf(conn.id)
+          const hadOffset = Object.hasOwn(data.runtime, 'offset')
+          const hadCursor = Object.hasOwn(data.runtime, 'cursor')
+          const prevOffset = data.runtime.offset
+          const prevCursor = data.runtime.cursor
+          delete data.runtime.offset
+          delete data.runtime.cursor
+          try {
+            await writeRuntime(conn.id)
+          } catch (error) {
+            // The reset write never landed: the disk still carries the old
+            // account's cursor, so the in-memory copy must be restored to the
+            // same truth — a failure of this endpoint leaves zero partial
+            // mutation anywhere, and a retried update starts from exactly
+            // the state it first found.
+            if (hadOffset) data.runtime.offset = prevOffset
+            else delete data.runtime.offset
+            if (hadCursor) data.runtime.cursor = prevCursor
+            else delete data.runtime.cursor
+            throw error
+          }
+          // The reset is durable and the old runner is dead: only now may the
+          // connection turn into the new account. The account epoch counts the
+          // swaps so dedupe compatibility with pre-upgrade unqualified keys
+          // (epoch 0) ends the moment an account is actually replaced.
+          conn.accountEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
+          conn.account = account
+          await saveSecrets(conn, platform, fields)
+          for (const field of platform.fields) {
+            if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
+          }
+          // Dedupe state is keyed by connection id, not by the account behind
+          // it: the new account's messages and callbacks arrive with the same
+          // chat keys and overlapping platform ids, so every piece of
+          // dedupe evidence of the old account — the in-memory id sets and
+          // the persisted `seenInbound` — must go, or the new account's
+          // first messages are silently dropped as phantom redeliveries.
+          for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
+          for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
+          conn.seenInbound = []
+          // Binding and enabled mutations apply only now — after the durable
+          // point of the swap — so a reset failure above left them untouched.
+          applyStagedMutations()
+        } finally {
+          swappingConnections.delete(conn.id)
+        }
+      } else {
+        conn.account = account
+        await saveSecrets(conn, platform, fields)
+        for (const field of platform.fields) {
+          if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
+        }
+      }
+    }
+    applyStagedMutations()
+    await rt.save()
+    if (runners.has(conn.id)) await stop(conn.id)
+    await sync()
+    return viewOf(conn)
+  }
+
+  const removeConnection = async (body) => {
+    const id = String(body.id ?? '')
+    const conn = connections()[id]
+    if (conn === undefined) throw new Error('No such IM bot')
+    // Revoke the connection's run eligibility synchronously, before the first
+    // await: a sync() that fires while secrets are being deleted must not
+    // restart the runner and receive messages against a half-removed connection.
+    removingConnections.add(id)
+    try {
+      await stop(id)
+      for (const name of Object.values(conn.secrets ?? {})) {
+        await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
+      }
+      delete connections()[id]
+    } catch (error) {
+      // Removal never got to deleting the connection: it is still fully present,
+      // so it must be allowed to run again.
+      if (connections()[id] !== undefined) removingConnections.delete(id)
+      throw error
+    }
+    failedSends.delete(id)
+    sendStatuses.delete(id)
+    for (const entry of pendingSends.get(id)?.values() ?? []) entry.resolve()
+    pendingSends.delete(id)
+    // Settle the runtime file before it goes away: a load still in flight must
+    // finish, the debounced save is cancelled, and whatever write is already
+    // queued has to land (or be skipped) before `rm` — otherwise the file a
+    // removed connection wrote last resurrects on disk after its deletion.
+    while (runtimeLoads.has(id)) await runtimeLoads.get(id).catch(() => {})
+    const held = runtimes.get(id)
+    if (held !== undefined) {
+      if (held.timer !== undefined) {
+        clearTimeout(held.timer)
+        held.timer = undefined
+      }
+      runtimes.delete(id)
+      for (;;) {
+        const pending = held.write
+        if (pending === undefined) break
+        await pending.catch(() => {})
+        if (held.write === pending) break
+      }
+    }
+    await rm(join(imDir, `${id}.json`), { force: true }).catch(() => {})
+    await rt.save()
+    return true
+  }
+
   const endpoints = {
     async 'im-add'(body) {
       const platform = imPlatform(String(body.platform ?? ''))
@@ -2883,151 +3122,20 @@ export function install(rt) {
       return viewOf(conn)
     },
     async 'im-update'(body) {
-      const conn = connections()[String(body.id ?? '')]
-      if (conn === undefined) throw new Error('No such IM bot')
-      const platform = imPlatform(conn.platform)
-      if (platform === undefined) throw new Error('No such platform')
-      if (body.botId !== undefined) {
-        const bot = rt.botOf(String(body.botId))
-        if (bot === undefined) throw new Error('Choose a Bot first')
-        if (typeof conn.botId === 'string' && conn.botId !== '' && conn.botId !== bot.id) {
-          const past = Array.isArray(conn.pastBotIds) ? conn.pastBotIds : (conn.pastBotIds = [])
-          const idx = past.indexOf(conn.botId)
-          if (idx !== -1) past.splice(idx, 1)
-          past.push(conn.botId)
-          while (past.length > 16) past.shift()
-        }
-        conn.botId = bot.id
-      }
-      if (body.enabled !== undefined) conn.enabled = body.enabled === true
-      if (body.fields !== undefined) {
-        const fields = cleanFields(platform, body.fields, conn.settings)
-        const env = await envFor(conn)
-        const check = { ...fields }
-        for (const field of platform.fields) {
-          if (field.secret && check[field.key] === undefined) check[field.key] = rt.secretValue(conn.secrets[field.key])
-        }
-        // The bot account behind the credentials can change without the
-        // connection id changing (a pasted token for a different Telegram bot):
-        // the persisted update offset of the OLD account must never ack the new
-        // account's backlog, or the new bot's first messages are confirmed
-        // without ever being delivered.
-        const secretSwapped = platform.fields.some(field => field.secret
-          && typeof fields[field.key] === 'string'
-          && fields[field.key] !== rt.secretValue(conn.secrets[field.key]))
-        const previousAccountId = conn.account?.id
-        const { account } = await checkAccount(platform, check, env)
-        const accountSwapped = previousAccountId !== undefined && account?.id !== undefined && account.id !== previousAccountId
-        if (secretSwapped || accountSwapped) {
-          // NOTHING may mutate before the old runner is dead and the reset is
-          // durable. While secrets/conn.account are being updated, a callback
-          // of the old runner reading the fresh connection object would key its
-          // receipts and dedupe entries with the NEW account id — the new
-          // account's own same-id messages would then dedupe against them and
-          // be dropped. `stop` revokes the runner's callbacks and runtime
-          // writes synchronously (adapterAlive goes false), so it must happen
-          // FIRST, before a single field of the connection or its secrets
-          // changes. `swappingConnections` keeps any sync triggered inside the
-          // mutation (secret writes save state) from booting a replacement
-          // runner off the half-mutated connection.
-          swappingConnections.add(conn.id)
-          try {
-            try {
-              if (runners.has(conn.id)) await stop(conn.id)
-            } catch (error) {
-              rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
-            }
-            // The cursor reset must be durable BEFORE anything else mutates and
-            // before the new runner can ever start: if it cannot be persisted,
-            // the update must fail loudly here — starting the new account on top
-            // of the old account's offset would ack the new account's backlog
-            // without ever delivering it, and a crash before the debounced write
-            // would resurrect the same loss.
-            const data = await dataOf(conn.id)
-            delete data.runtime.offset
-            delete data.runtime.cursor
-            await writeRuntime(conn.id)
-            // The reset is durable and the old runner is dead: only now may the
-            // connection turn into the new account. The account epoch counts the
-            // swaps so dedupe compatibility with pre-upgrade unqualified keys
-            // (epoch 0) ends the moment an account is actually replaced.
-            conn.accountEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
-            conn.account = account
-            await saveSecrets(conn, platform, fields)
-            for (const field of platform.fields) {
-              if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
-            }
-            // Dedupe state is keyed by connection id, not by the account behind
-            // it: the new account's messages and callbacks arrive with the same
-            // chat keys and overlapping platform ids, so every piece of
-            // dedupe evidence of the old account — the in-memory id sets and
-            // the persisted `seenInbound` — must go, or the new account's
-            // first messages are silently dropped as phantom redeliveries.
-            for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
-            for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
-            conn.seenInbound = []
-          } finally {
-            swappingConnections.delete(conn.id)
-          }
-        } else {
-          conn.account = account
-          await saveSecrets(conn, platform, fields)
-          for (const field of platform.fields) {
-            if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
-          }
-        }
-      }
-      await rt.save()
-      if (runners.has(conn.id)) await stop(conn.id)
-      await sync()
-      return viewOf(conn)
+      // Two updates (or an update racing a removal) on the SAME connection
+      // must never overlap: the account swap is a multi-step mutation of
+      // secrets, binding and cursor, and an interleaved second pass would
+      // stop the first pass's fresh runner or let one swap's cursor reset
+      // land inside the other's epoch migration. Operations on DIFFERENT
+      // connections stay fully parallel — the mutex is per connection id.
+      return serializedConnectionOp(String(body.id ?? ''), () => updateConnection(body))
     },
     async 'im-remove'(body) {
-      const id = String(body.id ?? '')
-      const conn = connections()[id]
-      if (conn === undefined) throw new Error('No such IM bot')
-      // Revoke the connection's run eligibility synchronously, before the first
-      // await: a sync() that fires while secrets are being deleted must not
-      // restart the runner and receive messages against a half-removed connection.
-      removingConnections.add(id)
-      try {
-        await stop(id)
-        for (const name of Object.values(conn.secrets ?? {})) {
-          await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
-        }
-        delete connections()[id]
-      } catch (error) {
-        // Removal never got to deleting the connection: it is still fully present,
-        // so it must be allowed to run again.
-        if (connections()[id] !== undefined) removingConnections.delete(id)
-        throw error
-      }
-      failedSends.delete(id)
-      sendStatuses.delete(id)
-      for (const entry of pendingSends.get(id)?.values() ?? []) entry.resolve()
-      pendingSends.delete(id)
-      // Settle the runtime file before it goes away: a load still in flight must
-      // finish, the debounced save is cancelled, and whatever write is already
-      // queued has to land (or be skipped) before `rm` — otherwise the file a
-      // removed connection wrote last resurrects on disk after its deletion.
-      while (runtimeLoads.has(id)) await runtimeLoads.get(id).catch(() => {})
-      const held = runtimes.get(id)
-      if (held !== undefined) {
-        if (held.timer !== undefined) {
-          clearTimeout(held.timer)
-          held.timer = undefined
-        }
-        runtimes.delete(id)
-        for (;;) {
-          const pending = held.write
-          if (pending === undefined) break
-          await pending.catch(() => {})
-          if (held.write === pending) break
-        }
-      }
-      await rm(join(imDir, `${id}.json`), { force: true }).catch(() => {})
-      await rt.save()
-      return true
+      // Serialized against im-update on the same connection for exactly the
+      // same reason: a removal must never tear the connection down underneath
+      // a half-finished account swap, and a swap must never start against a
+      // connection whose removal is already in flight.
+      return serializedConnectionOp(String(body.id ?? ''), () => removeConnection(body))
     },
     async 'im-pair'(body) {
       const conn = connections()[String(body.id ?? '')]

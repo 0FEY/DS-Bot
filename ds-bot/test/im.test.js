@@ -107,8 +107,21 @@ async function start({ platform = 'telegram', adapter, seed, home, services = {}
     if (!agents.has(id)) agents.set(id, {
       id,
       session: { id, requestHeader: () => undefined },
-      followup(message) { this.lastFollowup = message; this.followed = (this.followed ?? 0) + 1 },
-      steer(message) { this.lastFollowup = message; this.followed = (this.followed ?? 0) + 1 },
+      followup(message) {
+        this.lastFollowup = message
+        this.followed = (this.followed ?? 0) + 1
+        // A followup/steer user message is part of the session transcript the
+        // moment the session flushes, exactly like in production: record it
+        // on the session's events (with its source rpcId) so the real
+        // admission and durability helpers can verify it.
+        const session = this.session
+        if (!Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session.promptEvents.push({ type: 'user/message', data: { content: message.content, source: message.source ?? {} } })
+      },
+      steer(message) { this.followup(message) },
       cancel() { this.cancelled = true },
       inbox: { nextStep: [], nextTurn: [], remove: () => false },
       async whenIdle() {},
@@ -4562,6 +4575,11 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   const restartedAgent = sRestart.agentOf(sRestart.rt.chatOf('a'))
   restartedAgent.session.snapshotEvents = () => [
     { type: 'user/message', seq: 1, data: { id: 'm-num-1', content: [{ type: 'text', text: '1' }], source: { kind: 'user', rpcId: numReqId } } },
+    // Answers the harness itself records on the transcript (the followup
+    // fake) belong to the durable session evidence exactly like in
+    // production — the seeded pre-restart message is prepended, not a wall
+    // that hides everything written after it.
+    ...(restartedAgent.session.promptEvents ?? []),
   ]
   sRestart.ctx.get = (name) => (name === 'agents' ? sRestart.agents : undefined)
   let answeredQ = 0
@@ -4590,12 +4608,24 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
     requestHeader: () => undefined,
     snapshotEvents: () => [],
   }
+  // The replacement agents record followup admissions on their session's
+  // promptEvents exactly like the shared fake does — durability verification
+  // of card answers in the later steps depends on that transcript evidence.
+  const recordingFollowup = function (message) {
+    const session = this.session
+    if (!Array.isArray(session.promptEvents)) {
+      session.promptEvents = []
+      const base = session.snapshotEvents?.() ?? []
+      session.snapshotEvents = () => [...base, ...session.promptEvents]
+    }
+    session.promptEvents.push({ type: 'user/message', data: { content: message.content, source: message.source ?? {} } })
+  }
   sRestart.agents.set('a', {
     id: 'a',
     session: s1Session,
     inbox: { nextStep: [], nextTurn: [], remove: () => false },
-    followup() {},
-    steer() {},
+    followup: recordingFollowup,
+    steer: recordingFollowup,
     cancel() {},
     async whenIdle() {},
   })
@@ -4603,8 +4633,8 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
     id: 'a-moved-fg',
     session: s2Session,
     inbox: { nextStep: [], nextTurn: [], remove: () => false },
-    followup() {},
-    steer() {},
+    followup: recordingFollowup,
+    steer: recordingFollowup,
     cancel() {},
     async whenIdle() {},
   })
