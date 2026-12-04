@@ -303,19 +303,26 @@ test('local CLI Bots disable MCP connector switches with a note while keeping Ma
     [['Mailbox', true, false]],
   )
 
-  // Built-in model routes keep all connectors enabled with their saved offFor state and no note.
-  const modelCard = named(walk(BotSettingsForm({
-    bot: { ...bot, model: 'deepseek/deepseek-chat' },
-    roster: baseRoster,
-    actions,
-    run: value => value,
-  })), 'BotConnectors')
-  const modelTree = walk(modelCard.type(modelCard.props))
-  assert.equal(modelTree.some(node => node.props?.className === 'bt-set-hint'), false)
-  assert.deepEqual(
-    modelTree.filter(node => node.type?.name === 'SwitchRow').map(row => [row.props.label, row.props.on, row.props.disabled]),
-    [['GitHub', true, false], ['Notion', true, false], ['Mailbox', true, false]],
-  )
+  // Built-in and custom DSH model routes (including names like `local-constructor` that
+  // collide with Object.prototype keys) keep all connectors enabled with no local note.
+  for (const model of ['deepseek/deepseek-chat', 'local-constructor/default', 'local-toString/default']) {
+    calls.length = 0
+    const modelCard = named(walk(BotSettingsForm({
+      bot: { ...bot, model },
+      roster: baseRoster,
+      actions,
+      run: value => value,
+    })), 'BotConnectors')
+    const modelTree = walk(modelCard.type(modelCard.props))
+    assert.equal(modelTree.some(node => node.props?.className === 'bt-set-hint'), false, `${model} must not show local-agent hint`)
+    const modelRows = modelTree.filter(node => node.type?.name === 'SwitchRow')
+    assert.deepEqual(
+      modelRows.map(row => [row.props.label, row.props.on, row.props.disabled]),
+      [['GitHub', true, false], ['Notion', true, false], ['Mailbox', true, false]],
+    )
+    modelRows[0].props.onChange(false)
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['github', { offFor: ['b'] }]])
+  }
 })
 
 // One InlineText with working state, so a test can type into it, press keys and blur it.

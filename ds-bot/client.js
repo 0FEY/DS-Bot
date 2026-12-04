@@ -42050,11 +42050,15 @@ var AGENT_BADGES = {
   "iflow": ["IF", "cyan"]
 };
 var CUSTOM = ["AC", "rose"];
-var logoOf = (engine) => cliOf(engine) === void 0 ? void 0 : AGENT_LOGOS[cliOf(engine)];
+var logoOf = (engine) => {
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_LOGOS, cli) ? AGENT_LOGOS[cli] : void 0;
+};
 var badgeOf = (engine) => {
   if (typeof engine !== "string") return void 0;
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM;
-  return cliOf(engine) === void 0 ? void 0 : AGENT_BADGES[cliOf(engine)];
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_BADGES, cli) ? AGENT_BADGES[cli] : void 0;
 };
 var isLocalRoute = (ref) => badgeOf(String(ref ?? "").split("/")[0]) !== void 0;
 var routeOf = (ref) => String(ref ?? "").split("/")[0];
