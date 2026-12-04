@@ -134,7 +134,7 @@ export function install(rt, host) {
       const genAtSave = stateGeneration
       queueMicrotask(() => {
         if (disposed || rt.readOnly?.() !== undefined) return
-        void rt.save()
+        void rt.save({ required: true })
           .then(() => {
             if (stateGeneration === genAtSave) {
               for (const key of settledKeys) knownSendOutcomes.delete(key)
@@ -764,6 +764,12 @@ export function install(rt, host) {
     return true
   }
 
+  const shouldCloseSessionOnGuardError = () => (
+    disposed
+    || rt.readOnly?.() !== undefined
+    || (rt.hasLoaded?.() === true && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined)
+  )
+
   const assertSendReady = (writeLease) => {
     if (disposed) throw new Error('Mail connector is closed')
     const ro = rt.readOnly?.()
@@ -840,7 +846,10 @@ export function install(rt, host) {
       if (committed) return
       committed = true
       apply()
-      if (stagedRulePatch !== undefined) applyRules(stagedRulePatch)
+      if (stagedRulePatch !== undefined) {
+        applyRules(stagedRulePatch)
+        recordRuleRevocations(stagedRulePatch)
+      }
     }
     await rt.save({
       required: true,
@@ -1246,7 +1255,7 @@ export function install(rt, host) {
           try {
             rt.assertTeamWriteLease(writeLease)
           } catch (leaseError) {
-            await closeSession(snapshot.accountId, session)
+            if (shouldCloseSessionOnGuardError()) await closeSession(snapshot.accountId, session)
             throw leaseError
           }
         }
@@ -1275,7 +1284,7 @@ export function install(rt, host) {
         try {
           assertSendReady(writeLease)
         } catch (readyError) {
-          await closeSession(snapshot.accountId, session)
+          if (shouldCloseSessionOnGuardError()) await closeSession(snapshot.accountId, session)
           throw readyError
         }
 
@@ -1302,7 +1311,7 @@ export function install(rt, host) {
           }, { assertBeforeDispatch })
         } catch (error) {
           if (error === preDispatchGuardError) {
-            await closeSession(snapshot.accountId, session)
+            if (shouldCloseSessionOnGuardError()) await closeSession(snapshot.accountId, session)
             throw error
           }
           // Never revert to 'pending' or install allow-rules once session.send() was invoked:

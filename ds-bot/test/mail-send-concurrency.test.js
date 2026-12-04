@@ -1997,3 +1997,285 @@ test('R4 P2-2: mail_send pruning evicts terminal failed records even when they c
   assert.equal(list.some(r => r.id === 'failed-with-sendingAt-1'), false)
   assert.equal(list.some(r => r.id === card22.id), true)
 })
+
+test('R5 P1: a waiting approval card with allow-recipient or no-draft cannot restore rules revoked by another card require-approval', async (t) => {
+  const cardAPaused = Promise.withResolvers()
+  const releaseCardA = Promise.withResolvers()
+  const cardCPaused = Promise.withResolvers()
+  const releaseCardC = Promise.withResolvers()
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send(msg) {
+        if (msg.subject === 'Card A Allow') {
+          cardAPaused.resolve()
+          await releaseCardA.promise
+        } else if (msg.subject === 'Card C NoDraft') {
+          cardCPaused.resolve()
+          await releaseCardC.promise
+        }
+        return { messageId: `<${msg.subject}@mail.test>` }
+      },
+    }),
+  })
+
+  // Seed existing allow-recipient and noDraft rules.
+  await rt.connectorEndpoint('mail-rule-set', { botId: 'm1', addRecipient: 'alice@example.test', noDraft: true })
+  assert.deepEqual(rt.mailView().allowedRecipients, ['alice@example.test'])
+  assert.deepEqual(rt.mailView().noDraftFor, ['m1'])
+
+  // Seed two pending cards manually (both pending before either settles).
+  const cardA = {
+    id: 'card-a-allow',
+    sessionId: 'm1',
+    account: 'm1',
+    to: 'alice@example.test',
+    cc: '',
+    bcc: '',
+    subject: 'Card A Allow',
+    body: 'Body A',
+    attachments: [],
+    status: 'pending',
+    askedAt: Date.now(),
+  }
+  const cardB = {
+    id: 'card-b-revoke',
+    sessionId: 'm1',
+    account: 'm1',
+    to: 'alice@example.test',
+    cc: '',
+    bcc: '',
+    subject: 'Card B Revoke',
+    body: 'Body B',
+    attachments: [],
+    status: 'pending',
+    askedAt: Date.now(),
+  }
+  const cardC = {
+    id: 'card-c-nodraft',
+    sessionId: 'm1',
+    account: 'm1',
+    to: 'bob@example.test',
+    cc: '',
+    bcc: '',
+    subject: 'Card C NoDraft',
+    body: 'Body C',
+    attachments: [],
+    status: 'pending',
+    askedAt: Date.now(),
+  }
+  rt.state.mailRequests = { m1: [cardA, cardB, cardC] }
+  await rt.save({ required: true })
+
+  const pA = rt.connectorEndpoint('mail-send-answer', { requestId: cardA.id, choice: 'send', rule: 'allow-recipient' })
+  const pC = rt.connectorEndpoint('mail-send-answer', { requestId: cardC.id, choice: 'send', rule: 'no-draft' })
+  await Promise.all([cardAPaused.promise, cardCPaused.promise])
+
+  // Card B settles with require-approval, revoking alice@example.test and m1 noDraft.
+  assert.equal(await rt.connectorEndpoint('mail-send-answer', { requestId: cardB.id, choice: 'send', rule: 'require-approval' }), true)
+  assert.deepEqual(rt.mailView().allowedRecipients, [])
+  assert.deepEqual(rt.mailView().noDraftFor, [])
+
+  // Release Card A and Card C: both settle to sent, neither restores revoked rules in memory or on disk.
+  releaseCardA.resolve()
+  releaseCardC.resolve()
+  assert.equal(await pA, true)
+  assert.equal(await pC, true)
+
+  assert.deepEqual(rt.mailView().allowedRecipients, [], 'Card A must not restore revoked allowedRecipients')
+  assert.deepEqual(rt.mailView().noDraftFor, [], 'Card C must not restore revoked noDraftFor')
+  const disk = readDiskState(home)
+  assert.deepEqual(disk.connectors?.mail?.allowedRecipients ?? [], [])
+  assert.deepEqual(disk.connectors?.mail?.noDraftFor ?? [], [])
+  assert.equal(disk.mailRequests.m1.find(r => r.id === cardA.id).status, 'sent')
+  assert.equal(disk.mailRequests.m1.find(r => r.id === cardB.id).status, 'sent')
+  assert.equal(disk.mailRequests.m1.find(r => r.id === cardC.id).status, 'sent')
+})
+
+test('R5 P2-1: failed reconcile save under stolen lock preserves knownSendOutcomes until reclaim persists sent', async (t) => {
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() { return { messageId: '<reclaim-sent@mail.test>' } },
+    }),
+  })
+  const request = await createPendingCard(rt, { to: 'reclaim@example.test', subject: 'Reclaim Preserves Sent' })
+
+  // Fail Phase 4's settlement write so disk keeps pending+sendingAt while knownSendOutcomes remembers 'sent'.
+  const realWriteFile = fsp.writeFile
+  let writes = 0
+  fsp.writeFile = async (file, ...rest) => {
+    if (String(file).startsWith(join(home, 'state.json'))) {
+      writes += 1
+      if (writes === 2) throw Object.assign(new Error('EIO phase 4'), { code: 'EIO' })
+    }
+    return realWriteFile(file, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fsp.writeFile = realWriteFile
+    syncBuiltinESMExports()
+  })
+
+  assert.equal(await rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' }), true)
+  fsp.writeFile = realWriteFile
+  syncBuiltinESMExports()
+
+  // Simulate another live process stealing state.lock RIGHT AFTER onAdopted fires but BEFORE the queued
+  // reconcile save runs: required save must reject so knownSendOutcomes is NOT deleted prematurely.
+  const ext = readDiskState(home)
+  assert.equal(ext.mailRequests.m1.find(r => r.id === request.id).status, 'pending')
+  ext.prefs = { ...ext.prefs, stolenLockStep1: true }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(ext))
+  let stolenOnce = false
+  const offSteal = rt.onAdopted(() => {
+    if (stolenOnce) return
+    stolenOnce = true
+    writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now() + 10_000, token: 'other-host' }))
+  })
+  t.after(() => offSteal())
+
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+  // Let microtask reconcile save run against the stolen lock and reject.
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(readDiskState(home).mailRequests.m1.find(r => r.id === request.id).status, 'pending')
+
+  // Now the other host releases the lock and writes a new external revision; this host reclaims and adopts again.
+  const ext2 = readDiskState(home)
+  ext2.prefs = { ...ext2.prefs, stolenLockStep2: true }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(ext2))
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+  await rt.save({ required: true })
+
+  const diskFinal = readDiskState(home)
+  const reqFinal = diskFinal.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(reqFinal.status, 'sent', 'reclaimed host must still remember sent outcome and persist sent, not failed')
+  assert.equal(reqFinal.sendingAt, undefined)
+  assert.equal(reqFinal.error, undefined)
+})
+
+test('R5 P2-2: stale lease failure on Card A does not close shared Gmail session or abort Card B live POST', async (t) => {
+  const cardAMimePaused = Promise.withResolvers()
+  const releaseCardAMime = Promise.withResolvers()
+  const cardBFetchStarted = Promise.withResolvers()
+  const releaseCardBFetch = Promise.withResolvers()
+  const postedSubjects = []
+  let cardBFetchAborted = false
+
+  class SelectivePausedMailComposer {
+    constructor(opts) {
+      this.opts = opts
+    }
+    compile() {
+      return {
+        build: async () => {
+          if (this.opts.subject === 'Card A Stale') {
+            cardAMimePaused.resolve()
+            return await releaseCardAMime.promise
+          }
+          return Buffer.from(`From: ${GMAIL_ADDRESS}\r\nTo: ${this.opts.to}\r\nSubject: ${this.opts.subject}\r\n\r\n${this.opts.text}`)
+        },
+      }
+    }
+  }
+
+  const home = makeHome({
+    connectors: { mail: { accounts: { g1: GMAIL_ACCOUNT } } },
+  })
+  const { rt } = await setupMailRuntime(t, {
+    home,
+    mailModules: { MailComposer: SelectivePausedMailComposer },
+    mailFetch: async (url, init) => {
+      if (String(url).includes('/messages/send')) {
+        const payload = JSON.parse(String(init.body ?? '{}'))
+        const decoded = Buffer.from(String(payload.raw ?? ''), 'base64url').toString('utf8')
+        const subjectMatch = decoded.match(/Subject: ([^\r\n]+)/)
+        const subject = subjectMatch?.[1] ?? 'unknown'
+        postedSubjects.push(subject)
+        if (subject === 'Card B Live') {
+          cardBFetchStarted.resolve()
+          await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              cardBFetchAborted = true
+              reject(init.signal?.reason ?? new Error('aborted'))
+            }
+            if (init.signal?.aborted) { onAbort(); return }
+            init.signal?.addEventListener?.('abort', onAbort, { once: true })
+            releaseCardBFetch.promise.then(() => {
+              init.signal?.removeEventListener?.('abort', onAbort)
+              resolve()
+            })
+          })
+        }
+        return new Response(JSON.stringify({ id: `gmail-${subject}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  await rt.secretEndpoint('secret-set', {
+    name: mailSecretName(GMAIL_ADDRESS, 'TOKEN'),
+    value: 'GMAIL-ACCESS-TOKEN',
+    label: 'test',
+  })
+
+  const cardA = {
+    id: 'shared-card-a',
+    sessionId: 'm1',
+    account: 'g1',
+    to: 'a@example.test',
+    cc: '',
+    bcc: '',
+    subject: 'Card A Stale',
+    body: 'Body A',
+    attachments: [],
+    status: 'pending',
+    askedAt: Date.now(),
+  }
+  const cardB = {
+    id: 'shared-card-b',
+    sessionId: 'm1',
+    account: 'g1',
+    to: 'b@example.test',
+    cc: '',
+    bcc: '',
+    subject: 'Card B Live',
+    body: 'Body B',
+    attachments: [],
+    status: 'pending',
+    askedAt: Date.now(),
+  }
+  rt.state.mailRequests = { m1: [cardA, cardB] }
+  await rt.save({ required: true })
+
+  // Card A starts and pauses inside MIME build with lease #1.
+  const pA = rt.connectorEndpoint('mail-send-answer', { requestId: cardA.id, choice: 'send' })
+  await cardAMimePaused.promise
+
+  // Rotate the lock (delete + reclaim via refresh) so the host now holds lease #2.
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+
+  // Card B starts with lease #2 on the SAME shared Gmail session and enters POST /messages/send.
+  const pB = rt.connectorEndpoint('mail-send-answer', { requestId: cardB.id, choice: 'send' })
+  await cardBFetchStarted.promise
+
+  // Release Card A's MIME build: Card A fails assertBeforeDispatch with ELOCKLOST (stale lease #1).
+  releaseCardAMime.resolve(Buffer.from(`From: ${GMAIL_ADDRESS}\r\nTo: a@example.test\r\nSubject: Card A Stale\r\n\r\nBody`))
+  await assert.rejects(pA, err => err?.code === 'ELOCKLOST')
+
+  // Card B's in-flight Gmail POST must NOT have been aborted by Card A's stale lease failure.
+  assert.equal(cardBFetchAborted, false, 'Card A stale lease failure must not abort Card B on the shared Gmail session')
+  releaseCardBFetch.resolve()
+  assert.equal(await pB, true)
+  assert.deepEqual(postedSubjects, ['Card B Live'])
+  assert.equal(rt.state.mailRequests.m1.find(r => r.id === cardB.id).status, 'sent')
+})
