@@ -1426,7 +1426,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     '\\*\\*重要！\\*\\*后续',
     '[x](https://example.com "中文**重要！**后续")',
     '[x](<https://example.com/中文**重要！**后续>)',
-    'visit www.这是**「y」**.com',
+    'visit www.这是.com/普通**词**/末尾',
     '![中文**重要！**后续](https://example.com/a.png)',
     '<div>中文**重要！**后续</div>',
     '行内公式 $中文**+1$ 结束',
@@ -1493,7 +1493,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     '',
     '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
     '',
-    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是**「y」**.com 与 ![这是**「y」**](https://example.com/pic.png)。',
+    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是.com/普通**词**/末尾 与 ![这是**「y」**](https://example.com/pic.png)。',
     '',
     '<div>这是**「y」**内容</div>',
     '',
@@ -1532,7 +1532,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     assert.equal(anchors[0]?.getAttribute('title'), '中文**重点！**后续')
     assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
     const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
-    assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
+    assert.ok(autolink?.getAttribute('href')?.endsWith('/%E6%9C%AB%E5%B0%BE'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
     assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是「y」')
     assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
 
@@ -1852,5 +1852,115 @@ test('W6 assistant image blocks and cumulative turn thinking duration work acros
     assert.equal(thinkingRpcCalls.length, 1, 'remounting same paginated turn hits shared LRU cache')
   } finally {
     remountedView.unmount()
+  }
+})
+
+function renderAutolinkSample(text, props) {
+  const view = mountDom(React.createElement(MarkdownText, { text, ...props }))
+  try {
+    return {
+      links: Array.from(view.host.querySelectorAll('a')).map(a => a.getAttribute('href')),
+      code: Array.from(view.host.querySelectorAll('code')).map(code => code.textContent),
+      text: view.host.textContent,
+    }
+  } finally {
+    view.unmount()
+  }
+}
+
+test('desktop GFM bare links stop at CJK punctuation and restore inline code', () => {
+  const url = 'https://github.com/Fei-Craft/DS-Bot/pull/3143'
+  const source = '- **PR Link**：' + url + '（`fix(local-agents): isolate Kimi ACP sessions per process`，`RiomQAQ:fix/3119-kimi-session-per-process` → `Fei-Craft/DS-Bot:dev`，允许维护者编辑）'
+  const code = ['fix(local-agents): isolate Kimi ACP sessions per process', 'RiomQAQ:fix/3119-kimi-session-per-process', 'Fei-Craft/DS-Bot:dev']
+  for (const props of [{}, { onOpenFile() {} }]) {
+    assert.deepEqual(renderAutolinkSample(source, props).links, [url])
+    assert.deepEqual(renderAutolinkSample(source, props).code, code)
+  }
+
+  for (const char of '（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗') {
+    for (const link of ['https://example.com', 'https://example.com/a', 'WWW.example.com/a']) {
+      const href = link.startsWith('WWW') ? 'http://' + link : link
+      for (const [prefix, suffix] of [['', ''], ['', '说明'], ['', '`code`'], ['.', '说明']]) {
+        const input = link + prefix + char + suffix
+        const rendered = renderAutolinkSample(input)
+        assert.deepEqual(rendered.links, [href], input)
+        assert.equal(rendered.text, input.replaceAll('`', ''), input)
+      }
+    }
+  }
+
+  const urlRoot = 'https://example.com'
+  assert.deepEqual(renderAutolinkSample('（见 ' + urlRoot + '/a.）').links, [urlRoot + '/a'])
+  assert.deepEqual(renderAutolinkSample('"' + urlRoot + '/a."文字').links, [urlRoot + '/a'])
+  const direct = renderAutolinkSample(urlRoot + '/a.`code`')
+  assert.deepEqual(direct.links, [urlRoot + '/a'])
+  assert.deepEqual(direct.code, ['code'])
+  assert.deepEqual(renderAutolinkSample('www.example.com（说明）').links, ['http://www.example.com'])
+})
+
+test('desktop GFM fallback handles decoded URL prefixes without swallowing delimiters', () => {
+  // A character reference at the start bypasses the micromark URL construct.
+  for (const [prefix, link] of [['&#104;ttps://example.com', 'https://example.com'], ['&#119;ww.example.com', 'http://www.example.com']]) {
+    for (const char of '（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗`"') {
+      const rendered = renderAutolinkSample('**' + prefix + '/a.' + char + '说明**')
+      assert.deepEqual(rendered.links, [link + '/a'], char)
+      assert.ok(rendered.text.endsWith('/a.' + char + '说明'), char)
+    }
+  }
+  const escapedQuote = renderAutolinkSample('&#104;ttps://example.com/a.&#34;说明，&#119;ww.example.org/次页')
+  assert.deepEqual(escapedQuote.links, ['https://example.com/a', 'http://www.example.org/%E6%AC%A1%E9%A1%B5'])
+  assert.equal(renderAutolinkSample('&#104;ttps://example.com/a\\`说明').links[0], 'https://example.com/a')
+  for (const tail of ['.）', 'Foo_(bar).）', '}）', '~）', '&&（']) {
+    const plain = renderAutolinkSample('https://example.com/a' + tail)
+    const decoded = renderAutolinkSample('&#104;ttps://example.com/a' + tail)
+    assert.deepEqual(decoded, plain, tail)
+  }
+})
+
+test('desktop GFM bare URL boundaries preserve links, code, and other GFM syntax', () => {
+  const url = 'https://example.com'
+  const examples = [
+    'https://zh.wikipedia.org/wiki/中文',
+    url + '/かな/한글?q=测试#章节',
+    url + '/%EF%BC%88x%EF%BC%89',
+    url + '/Foo_(bar)',
+    url + '/a?x=1&y=2#section',
+    url + ':8443/a',
+    url + '/%22%60',
+  ]
+  for (const link of examples) {
+    assert.deepEqual(renderAutolinkSample(link + '。').links, [encodeURI(link).replaceAll('%25', '%')])
+  }
+  const explicit = url + '/詞（消歧義）'
+  const encoded = encodeURI(explicit)
+  assert.deepEqual(renderAutolinkSample('[词](' + explicit + ') <' + explicit + '>').links, [encoded, encoded])
+  const fileLink = mountDom(React.createElement(MarkdownText, {
+    text: '[文档](/Users/Shared/DS%20Bot/url)',
+    onOpenFile() {},
+  }))
+  try {
+    const chip = fileLink.host.querySelector('.dsb-file-ref')
+    assert.equal(chip?.textContent, '文档')
+    assert.equal(chip.getAttribute('title'), '/Users/Shared/DS Bot/url')
+  } finally {
+    fileLink.unmount()
+  }
+  const literal = url + '/a。（示例）'
+  assert.deepEqual(renderAutolinkSample('```text\n' + literal + '\n```').code, [literal + '\n'])
+  // Desktop intentionally links URLs in inline code; its entire literal value still owns the span.
+  assert.deepEqual(renderAutolinkSample('`' + literal + '`').code, [literal])
+  assert.deepEqual(renderAutolinkSample('help@example.com help&#64;example.com').links, ['mailto:help@example.com', 'mailto:help@example.com'])
+  assert.deepEqual(renderAutolinkSample('[bad](javascript:alert%281%29)').links, [''])
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: '~~del~~ ~plain~\n\n| a | b |\n| - | - |\n| c | d |\n\n- [x] checked\n\nref[^1]\n\n[^1]: note',
+  }))
+  try {
+    assert.equal(view.host.querySelector('del')?.textContent, 'del')
+    assert.match(view.host.textContent, /~plain~/)
+    assert.ok(view.host.querySelector('table'))
+    assert.ok(view.host.querySelector('.task-list-item')?.querySelector('input'))
+    assert.ok(view.host.querySelector('[data-footnotes]'))
+  } finally {
+    view.unmount()
   }
 })
