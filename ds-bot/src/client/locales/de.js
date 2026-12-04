@@ -86,6 +86,8 @@ export const DE = {
   'Retry send': 'Erneut senden',
   'Restore failed message to input': 'Fehlgeschlagene Nachricht ins Eingabefeld holen',
   'Dismiss failed message': 'Fehlerhinweis schließen',
+  'Lost connection while waiting for a response.': 'Verbindung beim Warten auf die Antwort unterbrochen.',
+  'Delivery unconfirmed — check before retrying': 'Zustellung unbestätigt — vor dem erneuten Senden prüfen',
   'Skills': 'Skills',
   'Compact conversation': 'Unterhaltung komprimieren',
   'Switch permission preset': 'Berechtigungsprofil wechseln',

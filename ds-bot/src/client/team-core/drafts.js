@@ -2,13 +2,28 @@
 // draft cleanup shared by both hosts.
 import { pruneDrafts } from '../draft-keep.js'
 import { registerReloadGuard } from '../reload-action.js'
+import { DELIVERY_PHASE } from '../rpc-error.js'
 
-// Failed sends held per chat when a send rejects while the user is already typing
-// or after switching away to another chat. Keeps their preview URLs alive until
-// retried, restored into the composer, dismissed, or the owning chat is deleted.
+// Failed sends held per chat when a send fails due to a transport outage, while the
+// user is already typing, or after switching away to another chat. Keeps their preview
+// URLs alive until retried, restored into the composer, confirmed on reconnect,
+// dismissed, or the owning chat is deleted.
 export const pendingFailedByChat = new Map()
 export const heldFailedUrls = new Set()
 export const inFlightUrls = new Set()
+const failedSendListeners = new Set()
+
+export function subscribeFailedSends(listener) {
+  if (typeof listener !== 'function') return () => {}
+  failedSendListeners.add(listener)
+  return () => { failedSendListeners.delete(listener) }
+}
+
+export function notifyFailedSends(chatKey = null) {
+  for (const listener of Array.from(failedSendListeners)) {
+    try { listener(chatKey) } catch { /* listener failure */ }
+  }
+}
 
 /**
  * Whether any chat's failed-send recovery bar currently holds unsent attachments
@@ -48,6 +63,42 @@ export function trackInFlightUrls(items, hold) {
   }
 }
 
+export function reconcileFailedSends(chatKey, freshUsers, initial = false) {
+  if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false
+  const list = pendingFailedByChat.get(chatKey)
+  if (!Array.isArray(list) || list.length === 0) return false
+  const next = list.slice()
+  const removed = []
+  for (const item of freshUsers) {
+    if (!item || typeof item.text !== 'string') continue
+    const itemImages = item.images ?? item.imageRefs?.length ?? 0
+    const itemFiles = item.fileCount ?? item.fileRefs?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
+    const at = next.findIndex((entry) => {
+      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) return false
+      if (entry.text !== item.text) return false
+      const entryItems = Array.isArray(entry.items) ? entry.items : []
+      const entryImages = entryItems.filter(att => att?.isImage).length
+      const entryFiles = entryItems.length - entryImages
+      if (entryImages !== itemImages || entryFiles !== itemFiles) return false
+      if (Number.isFinite(item.time) && Number.isFinite(entry.time)) return item.time >= entry.time - 2000
+      return !initial
+    })
+    if (at >= 0) removed.push(...next.splice(at, 1))
+  }
+  if (removed.length === 0) return false
+  if (next.length > 0) pendingFailedByChat.set(chatKey, next)
+  else pendingFailedByChat.delete(chatKey)
+  for (const entry of removed) {
+    for (const item of entry.items ?? []) {
+      if (!item?.previewUrl) continue
+      heldFailedUrls.delete(item.previewUrl)
+      if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
+    }
+  }
+  notifyFailedSends(chatKey)
+  return true
+}
+
 export function pruneFailedSends(chatIds) {
   for (const chatId of chatIds ?? []) {
     const list = pendingFailedByChat.get(chatId)
@@ -60,6 +111,7 @@ export function pruneFailedSends(chatIds) {
         if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
       }
     }
+    notifyFailedSends(chatId)
   }
 }
 
@@ -77,6 +129,7 @@ export function clearFailedSends() {
   pendingFailedByChat.clear()
   heldFailedUrls.clear()
   inFlightUrls.clear()
+  notifyFailedSends(null)
 }
 
 // Standalone in-memory draft file store matching DSH's conversation draft-file intake.

@@ -152,6 +152,7 @@
 .dsb-failed-preview{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink)}
 .dsb-failed-att{flex:none;padding:1px 6px;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11px;line-height:15px}
 .dsb-failed-err{font-size:12px;line-height:16px;color:var(--bt-danger);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsb-failed-meta{font-size:12px;line-height:16px;color:var(--bt-warn);overflow-wrap:anywhere}
 .dsb-failed-acts{flex:none;display:inline-flex;align-items:center;gap:4px}
 .dsb-failed-btn{height:28px;padding:0 10px;border:0;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease}
 .dsb-failed-btn:hover:not(:disabled){background:var(--bt-active)}

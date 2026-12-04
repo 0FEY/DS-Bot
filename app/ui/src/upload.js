@@ -58,10 +58,20 @@ export function uploadAttachment(file, { isImage = false, mediaType = '', name =
       }
       const msg = body?.error?.message || `HTTP ${xhr.status}`
       const code = body?.error?.code || 'bot/error'
-      finish(() => reject(Object.assign(new Error(msg), { code, status: xhr.status })))
+      const transport = xhr.status === 502 || xhr.status === 503 || xhr.status === 504
+      finish(() => reject(Object.assign(new Error(msg), {
+        code,
+        status: xhr.status,
+        ...(transport ? { transport: true } : {}),
+        phase: 'not-delivered',
+      })))
     }
     xhr.onerror = () => {
-      finish(() => reject(Object.assign(new Error('Upload failed'), { code: 'bot/network' })))
+      finish(() => reject(Object.assign(new Error('Upload failed'), {
+        code: 'bot/network',
+        transport: true,
+        phase: 'not-delivered',
+      })))
     }
     xhr.onabort = () => {
       finish(() => reject(makeAbort()))

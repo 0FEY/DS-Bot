@@ -166,7 +166,10 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
     setHeard(text)
     setPhase('thinking')
     waiting.current = reply.current.split('|')[0]
-    void actions.send(sessionId, text.trim()).catch(() => setPhase('listening'))
+    void actions.send(sessionId, text.trim()).catch((error) => {
+      setNote(error?.message || t('Message could not be sent'))
+      setPhase('listening')
+    })
   }
   const dictation = useDictation((text, final) => {
     setHeard(text)

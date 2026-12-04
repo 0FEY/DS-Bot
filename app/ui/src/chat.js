@@ -16,7 +16,7 @@ import {
   withdrawQueuedText,
 } from './composer-area.js'
 import { formatClassicFileMention } from './composer-menus.js'
-import { revokeUrl } from './failed-send-bar.js'
+import { reconcileFailedSends, revokeUrl } from './failed-send-bar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
 import { queueRowText } from './queue-dock.js'
 import { createClassicSessionData } from './classic-session-data.js'
@@ -345,6 +345,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   const [composerRootEl, setComposerRootEl] = useState(null)
   const scroller = useRef(null)
   const seenQueuedIdsRef = useRef(new Set())
+  const activeChatKeyRef = useRef(null)
 
   useEffect(() => {
     sendGen.current += 1
@@ -374,6 +375,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
   }, [])
 
   const clearPendingUsers = useCallback((freshUsers, initial) => {
+    if (activeChatKeyRef.current) {
+      reconcileFailedSends(activeChatKeyRef.current, freshUsers, initial)
+    }
     setPending((list) => {
       if (list.length === 0) return list
       const next = list.slice()
@@ -687,6 +691,7 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
 
   const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? composerSessionId
+  activeChatKeyRef.current = activeChatKey
   const onWithdraw = useCallback(
     text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: composerSessionId, text }),
     [activeChatId, activeChatKey, composerSessionId],

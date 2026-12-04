@@ -86,6 +86,8 @@ export const JA = {
   'Retry send': '再送信',
   'Restore failed message to input': '送信に失敗したメッセージを入力欄に戻す',
   'Dismiss failed message': '失敗したメッセージを閉じる',
+  'Lost connection while waiting for a response.': '応答の待機中に接続が切れました。',
+  'Delivery unconfirmed — check before retrying': '送信状況を確認できませんでした — 再試行前にご確認ください',
   'Skills': 'スキル',
   'Compact conversation': '会話を圧縮',
   'Switch permission preset': '権限プリセットを切り替え',

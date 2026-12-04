@@ -86,6 +86,8 @@ export const KO = {
   'Retry send': '다시 보내기',
   'Restore failed message to input': '실패한 메시지를 입력창으로 복원',
   'Dismiss failed message': '실패 알림 닫기',
+  'Lost connection while waiting for a response.': '응답을 기다리는 중 연결이 끊겼습니다.',
+  'Delivery unconfirmed — check before retrying': '전송 여부를 확인할 수 없습니다 — 다시 보내기 전에 확인하세요',
   'Skills': '스킬',
   'Compact conversation': '대화 압축',
   'Switch permission preset': '권한 프리셋 변경',

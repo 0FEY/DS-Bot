@@ -127,6 +127,8 @@ var init_zh = __esm({
       "Retry send": "重新发送",
       "Restore failed message to input": "将失败的消息放回输入框",
       "Dismiss failed message": "关闭失败提示",
+      "Lost connection while waiting for a response.": "等待响应时连接中断。",
+      "Delivery unconfirmed — check before retrying": "尚未确认是否送达，重试前请先核对",
       "Skills": "技能",
       "Compact conversation": "压缩对话上下文",
       "Switch permission preset": "切换权限模式",
@@ -3913,6 +3915,8 @@ var init_ja = __esm({
       "Retry send": "再送信",
       "Restore failed message to input": "送信に失敗したメッセージを入力欄に戻す",
       "Dismiss failed message": "失敗したメッセージを閉じる",
+      "Lost connection while waiting for a response.": "応答の待機中に接続が切れました。",
+      "Delivery unconfirmed — check before retrying": "送信状況を確認できませんでした — 再試行前にご確認ください",
       "Skills": "スキル",
       "Compact conversation": "会話を圧縮",
       "Switch permission preset": "権限プリセットを切り替え",
@@ -8146,6 +8150,8 @@ var init_ko = __esm({
       "Retry send": "다시 보내기",
       "Restore failed message to input": "실패한 메시지를 입력창으로 복원",
       "Dismiss failed message": "실패 알림 닫기",
+      "Lost connection while waiting for a response.": "응답을 기다리는 중 연결이 끊겼습니다.",
+      "Delivery unconfirmed — check before retrying": "전송 여부를 확인할 수 없습니다 — 다시 보내기 전에 확인하세요",
       "Skills": "스킬",
       "Compact conversation": "대화 압축",
       "Switch permission preset": "권한 프리셋 변경",
@@ -12424,6 +12430,8 @@ var init_es = __esm({
       "Retry send": "Reintentar envío",
       "Restore failed message to input": "Restaurar el mensaje fallido en el campo de entrada",
       "Dismiss failed message": "Descartar aviso de error",
+      "Lost connection while waiting for a response.": "Se perdió la conexión al esperar la respuesta.",
+      "Delivery unconfirmed — check before retrying": "Entrega sin confirmar: comprueba antes de reintentar",
       "Skills": "Habilidades",
       "Compact conversation": "Compactar conversación",
       "Switch permission preset": "Cambiar preajuste de permisos",
@@ -16702,6 +16710,8 @@ var init_fr = __esm({
       "Retry send": "Réessayer l’envoi",
       "Restore failed message to input": "Restaurer le message en échec dans la saisie",
       "Dismiss failed message": "Fermer l’avis d’échec",
+      "Lost connection while waiting for a response.": "Connexion perdue en attendant la réponse.",
+      "Delivery unconfirmed — check before retrying": "Envoi non confirmé — vérifiez avant de réessayer",
       "Skills": "Compétences",
       "Compact conversation": "Compacter la conversation",
       "Switch permission preset": "Changer le préréglage de permissions",
@@ -20935,6 +20945,8 @@ var init_de = __esm({
       "Retry send": "Erneut senden",
       "Restore failed message to input": "Fehlgeschlagene Nachricht ins Eingabefeld holen",
       "Dismiss failed message": "Fehlerhinweis schließen",
+      "Lost connection while waiting for a response.": "Verbindung beim Warten auf die Antwort unterbrochen.",
+      "Delivery unconfirmed — check before retrying": "Zustellung unbestätigt — vor dem erneuten Senden prüfen",
       "Skills": "Skills",
       "Compact conversation": "Unterhaltung komprimieren",
       "Switch permission preset": "Berechtigungsprofil wechseln",
@@ -25692,9 +25704,44 @@ ${REST_NOTE}`);
   return { url: facts2.length <= URL_LIMIT ? facts2 : build(PASTE_NOTE), inline: false };
 }
 
+// src/client/rpc-error.js
+var DELIVERY_PHASE = Object.freeze({
+  NOT_DELIVERED: "not-delivered",
+  DELIVERED_UNKNOWN: "delivered-unknown"
+});
+var TRANSPORT_ERROR_CODES = /* @__PURE__ */ new Set([
+  "NETWORK",
+  "HTTP_502",
+  "HTTP_503",
+  "HTTP_504",
+  "gateway/internal",
+  "gateway/timeout",
+  "gateway/unavailable",
+  "bot/network"
+]);
+function isTransportFailure(error) {
+  return Boolean(error && (error.transport === true || TRANSPORT_ERROR_CODES.has(error.code)));
+}
+function deliveryPhaseOf(error) {
+  if (error?.phase === DELIVERY_PHASE.NOT_DELIVERED || error?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+    return error.phase;
+  }
+  if (error?.code === "bot/unavailable") return DELIVERY_PHASE.DELIVERED_UNKNOWN;
+  if (isTransportFailure(error)) return DELIVERY_PHASE.DELIVERED_UNKNOWN;
+  return DELIVERY_PHASE.NOT_DELIVERED;
+}
+function classifyRpcFailure(error) {
+  const code = typeof error?.code === "string" && error.code !== "" ? error.code : null;
+  const transport = isTransportFailure(error);
+  const phase = deliveryPhaseOf(error);
+  return { code, transport, phase };
+}
+
 // src/client/api.js
 var ROUTE = "api/bot";
-var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/browser-off"]);
+var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/stale", "bot/browser-off"]);
+var TRANSPORT_HTTP_STATUSES = /* @__PURE__ */ new Set([502, 503, 504]);
+var GATEWAY_TRANSPORT_CODES = /* @__PURE__ */ new Set(["gateway/internal", "gateway/timeout", "gateway/unavailable"]);
 var call = async (endpoint, payload, signal) => {
   let response;
   try {
@@ -25707,21 +25754,50 @@ var call = async (endpoint, payload, signal) => {
     });
   } catch (error) {
     if (error?.name === "AbortError") throw error;
-    noteClientError(endpoint, Object.assign(new Error(`network error: ${error?.message ?? error}`), { code: "NETWORK" }));
-    throw markNoted(Object.assign(new Error(t("Could not reach DSH. Check that it is still running.")), { code: "NETWORK", cause: error }));
+    const phase = typeof navigator !== "undefined" && navigator.onLine === false ? DELIVERY_PHASE.NOT_DELIVERED : DELIVERY_PHASE.DELIVERED_UNKNOWN;
+    noteClientError(endpoint, Object.assign(new Error(`network error: ${error?.message ?? error}`), { code: "NETWORK", transport: true, phase }));
+    throw markNoted(Object.assign(new Error(t("Could not reach DSH. Check that it is still running.")), { code: "NETWORK", transport: true, phase, cause: error }));
   }
   if (!response.ok) {
-    const error = Object.assign(new Error(hostText(`HTTP ${response.status}`)), { code: `HTTP_${response.status}` });
+    const transport = TRANSPORT_HTTP_STATUSES.has(response.status);
+    const phase = transport ? DELIVERY_PHASE.DELIVERED_UNKNOWN : DELIVERY_PHASE.NOT_DELIVERED;
+    const error = Object.assign(new Error(hostText(`HTTP ${response.status}`)), {
+      code: `HTTP_${response.status}`,
+      status: response.status,
+      transport,
+      phase
+    });
     noteClientError(endpoint, error);
     throw error;
   }
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    const phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
+    noteClientError(endpoint, Object.assign(new Error(`invalid response: ${error?.message ?? error}`), { code: "NETWORK", transport: true, phase }));
+    throw markNoted(Object.assign(new Error(t("Lost connection while waiting for a response.")), { code: "NETWORK", transport: true, phase, cause: error }));
+  }
+  if (result === null || typeof result !== "object") {
+    const phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
+    const error = Object.assign(new Error(t("Lost connection while waiting for a response.")), { code: "NETWORK", transport: true, phase });
+    noteClientError(endpoint, error);
+    throw markNoted(error);
+  }
   if (!result.ok) {
     const code = result.error?.code ?? "bot/error";
     const message = hostText(result.error?.message ?? "Request failed");
+    const transport = GATEWAY_TRANSPORT_CODES.has(code);
+    const phase = code === "bot/unavailable" || transport ? DELIVERY_PHASE.DELIVERED_UNKNOWN : REFUSALS.has(code) ? DELIVERY_PHASE.NOT_DELIVERED : void 0;
     const error = Object.assign(
       new Error(code === "bot/internal" ? `${message} ${t("Settings → Feedback has the details.")}` : message),
-      { code, ...result.error?.details !== void 0 ? { details: result.error.details } : {} }
+      {
+        code,
+        ...transport ? { transport: true } : {},
+        ...phase !== void 0 ? { phase } : {},
+        ...result.error?.details !== void 0 ? { details: result.error.details } : {}
+      }
     );
     if (!REFUSALS.has(code)) {
       noteClientError(endpoint, Object.assign(new Error(result.error?.message ?? "Request failed"), { code }));
@@ -32911,6 +32987,23 @@ function requestWindowReload({ reload, onBlocked } = {}) {
 var pendingFailedByChat = /* @__PURE__ */ new Map();
 var heldFailedUrls = /* @__PURE__ */ new Set();
 var inFlightUrls = /* @__PURE__ */ new Set();
+var failedSendListeners = /* @__PURE__ */ new Set();
+function subscribeFailedSends(listener) {
+  if (typeof listener !== "function") return () => {
+  };
+  failedSendListeners.add(listener);
+  return () => {
+    failedSendListeners.delete(listener);
+  };
+}
+function notifyFailedSends(chatKey = null) {
+  for (const listener of Array.from(failedSendListeners)) {
+    try {
+      listener(chatKey);
+    } catch {
+    }
+  }
+}
 function hasPendingFailedAttachments() {
   for (const list of pendingFailedByChat.values()) {
     for (const entry of list ?? []) {
@@ -32937,6 +33030,41 @@ function trackInFlightUrls(items, hold) {
     else inFlightUrls.delete(item.previewUrl);
   }
 }
+function reconcileFailedSends(chatKey, freshUsers, initial = false) {
+  if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false;
+  const list = pendingFailedByChat.get(chatKey);
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const next = list.slice();
+  const removed = [];
+  for (const item of freshUsers) {
+    if (!item || typeof item.text !== "string") continue;
+    const itemImages = item.images ?? item.imageRefs?.length ?? 0;
+    const itemFiles = item.fileCount ?? item.fileRefs?.length ?? (Array.isArray(item.files) ? item.files.length : 0);
+    const at2 = next.findIndex((entry) => {
+      if (entry?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) return false;
+      if (entry.text !== item.text) return false;
+      const entryItems = Array.isArray(entry.items) ? entry.items : [];
+      const entryImages = entryItems.filter((att) => att?.isImage).length;
+      const entryFiles = entryItems.length - entryImages;
+      if (entryImages !== itemImages || entryFiles !== itemFiles) return false;
+      if (Number.isFinite(item.time) && Number.isFinite(entry.time)) return item.time >= entry.time - 2e3;
+      return !initial;
+    });
+    if (at2 >= 0) removed.push(...next.splice(at2, 1));
+  }
+  if (removed.length === 0) return false;
+  if (next.length > 0) pendingFailedByChat.set(chatKey, next);
+  else pendingFailedByChat.delete(chatKey);
+  for (const entry of removed) {
+    for (const item of entry.items ?? []) {
+      if (!item?.previewUrl) continue;
+      heldFailedUrls.delete(item.previewUrl);
+      if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl);
+    }
+  }
+  notifyFailedSends(chatKey);
+  return true;
+}
 function pruneFailedSends(chatIds) {
   for (const chatId of chatIds ?? []) {
     const list = pendingFailedByChat.get(chatId);
@@ -32949,6 +33077,7 @@ function pruneFailedSends(chatIds) {
         if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl);
       }
     }
+    notifyFailedSends(chatId);
   }
 }
 function clearFailedSends() {
@@ -32965,6 +33094,7 @@ function clearFailedSends() {
   pendingFailedByChat.clear();
   heldFailedUrls.clear();
   inFlightUrls.clear();
+  notifyFailedSends(null);
 }
 function createDraftFiles() {
   const store = /* @__PURE__ */ new Map();
@@ -85694,7 +85824,10 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
     setHeard(text);
     setPhase("thinking");
     waiting.current = reply.current.split("|")[0];
-    void actions.send(sessionId, text.trim()).catch(() => setPhase("listening"));
+    void actions.send(sessionId, text.trim()).catch((error) => {
+      setNote(error?.message || t("Message could not be sent"));
+      setPhase("listening");
+    });
   };
   const dictation = useDictation((text, final) => {
     setHeard(text);

@@ -79,6 +79,8 @@ export const ZH = {
   'Retry send': '重新发送',
   'Restore failed message to input': '将失败的消息放回输入框',
   'Dismiss failed message': '关闭失败提示',
+  'Lost connection while waiting for a response.': '等待响应时连接中断。',
+  'Delivery unconfirmed — check before retrying': '尚未确认是否送达，重试前请先核对',
   'Skills': '技能',
   'Compact conversation': '压缩对话上下文',
   'Switch permission preset': '切换权限模式',

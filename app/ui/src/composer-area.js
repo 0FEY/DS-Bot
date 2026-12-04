@@ -20,6 +20,7 @@ import { hasEscapeLayer } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { PasteCard, foldPastedText, pastedName } from '../../../ds-bot/src/client/paste-card.js'
 import { mergeRescuedDraft, readRescuedForChat } from '../../../ds-bot/src/client/question-draft.js'
 import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
+import { classifyRpcFailure } from '../../../ds-bot/src/client/rpc-error.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { matchSideEnter, parseSideLine, submitSide } from '../../../ds-bot/src/client/side-model.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
@@ -38,9 +39,11 @@ import {
   clearFailedSends,
   heldFailedUrls,
   inFlightUrls,
+  notifyFailedSends,
   pendingFailedByChat,
   pruneFailedSends,
   revokeUrl,
+  subscribeFailedSends,
   trackFailedUrls,
   trackInFlightUrls,
 } from './failed-send-bar.js'
@@ -80,10 +83,12 @@ const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
 const EMPTY_WORK = { bots: {}, approvals: [] }
 const EMPTY_SESSIONS = { ids: [], byId: {} }
+const CONNECTED_STATE = Object.freeze({ status: 'connected' })
 const NO_OBJ_HOOK = selector => selector(EMPTY_OBJ)
 const NO_LIST_HOOK = selector => selector(EMPTY_LIST)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_SESSIONS_HOOK = selector => selector(EMPTY_SESSIONS)
+const NO_CONN_HOOK = selector => selector(CONNECTED_STATE)
 
 const MemoMemberDock = memo(MemberDock)
 const MemoModelChoiceDock = memo(ModelChoiceDock)
@@ -668,10 +673,12 @@ export const Composer = memo(function Composer({
   useSessions,
   useSessionQueues,
   useRescuedDrafts,
+  useConnection,
 }) {
   const roster = useRoster(value => value)
   const sessions = (useSessions ?? NO_SESSIONS_HOOK)(value => value)
   const sessionQueue = (useSessionQueues ?? NO_OBJ_HOOK)(map => map?.[sessionId] ?? EMPTY_LIST)
+  const reconnecting = (useConnection ?? NO_CONN_HOOK)(state => (state?.status ?? 'connected') !== 'connected')
   const isRoomChat = Boolean(roster.roomsById?.[sessionId])
   const isBotDm = Boolean(roster.byId?.[sessionId]) && !isRoomChat
   const isTeamChat = Boolean(roster.byId?.[sessionId] || roster.roomsById?.[sessionId])
@@ -880,6 +887,13 @@ export const Composer = memo(function Composer({
     setSessionFeedbackError('')
     setContinuingFailure(false)
   }, [chatKey, draftScopeId])
+
+  useEffect(() => subscribeFailedSends((changedKey) => {
+    if (!mountedRef.current) return
+    if (changedKey === null || changedKey === chatKeyRef.current) {
+      setFailedSends(pendingFailedByChat.get(chatKeyRef.current) ?? [])
+    }
+  }), [])
 
   // Load session controls (model, effort, permissions, plan, todos, goal, context meter).
   // Slash commands & skills load lazily when `/` opens or is submitted so browsing cold
@@ -1425,6 +1439,7 @@ export const Composer = memo(function Composer({
     const next = [...(pendingFailedByChat.get(targetKey) ?? []), entry]
     pendingFailedByChat.set(targetKey, next)
     if (mountedRef.current && chatKeyRef.current === targetKey) setFailedSends(next)
+    notifyFailedSends(targetKey)
   }, [])
 
   const removeFailedSend = useCallback((entryId, { revoke = false, targetKey = chatKeyRef.current } = {}) => {
@@ -1446,6 +1461,7 @@ export const Composer = memo(function Composer({
       }
     }
     if (mountedRef.current && chatKeyRef.current === targetKey) setFailedSends(next)
+    notifyFailedSends(targetKey)
   }, [])
 
   const retryFailedSend = useCallback(async (entry) => {
@@ -1455,17 +1471,31 @@ export const Composer = memo(function Composer({
     setError(null)
     trackInFlightUrls(entry.items, true)
     try {
-      await onSend(entry.text, entry.items)
+      const retryOptions = {
+        ...(entry.mode ? { mode: entry.mode } : {}),
+        limits: attachmentLimitsOf(rosterRef.current),
+      }
+      await onSend(entry.text, entry.items, retryOptions)
       trackInFlightUrls(entry.items, false)
       removeFailedSend(entry.id, { revoke: false, targetKey })
     } catch (failure) {
       trackInFlightUrls(entry.items, false)
       const msg = failure?.message ?? String(failure)
+      const { code: errCode, transport: isTransport, phase } = classifyRpcFailure(failure)
       const next = (pendingFailedByChat.get(targetKey) ?? []).map(item => (
-        item.id === entry.id ? { ...item, error: msg } : item
+        item.id === entry.id
+          ? {
+            ...item,
+            error: msg,
+            ...(errCode ? { code: errCode } : { code: undefined }),
+            phase,
+            transport: isTransport,
+          }
+          : item
       ))
       if (next.length > 0) pendingFailedByChat.set(targetKey, next)
       if (mountedRef.current && chatKeyRef.current === targetKey) setFailedSends(next)
+      notifyFailedSends(targetKey)
     } finally {
       if (mountedRef.current) setRetryingFailedId(cur => (cur === entry.id ? null : cur))
     }
@@ -1541,6 +1571,7 @@ export const Composer = memo(function Composer({
     if (nextList.length > 0) pendingFailedByChat.set(targetKey, nextList)
     else pendingFailedByChat.delete(targetKey)
     setFailedSends(nextList)
+    notifyFailedSends(targetKey)
     setError(null)
     const focusEnd = () => {
       field.current?.focus?.()
@@ -1975,6 +2006,7 @@ export const Composer = memo(function Composer({
     setAttachments([])
     syncSavedQuotes(originChatKey, [])
     const clearedRev = originDraftId ? writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] }) : null
+    const sentAt = Date.now()
     trackInFlightUrls(items, true)
     try {
       const sendOptions = {
@@ -1991,6 +2023,7 @@ export const Composer = memo(function Composer({
     } catch (failure) {
       trackInFlightUrls(items, false)
       const errMsg = failure?.message ?? String(failure)
+      const { code: errCode, transport: isTransport, phase } = classifyRpcFailure(failure)
       const activeBot = rosterRef.current?.byId?.[sessionIdRef.current]
       const activeRoom = rosterRef.current?.roomsById?.[sessionIdRef.current]
       const isSameChat = chatKeyRef.current === originChatKey
@@ -2011,8 +2044,23 @@ export const Composer = memo(function Composer({
           ? { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
           : item
       ))
+      const makeFailedEntry = () => ({
+        id: `fail-${++failedSendSeq}`,
+        text: value,
+        rawText: rawValue,
+        quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
+        items: failedItems,
+        ...(options?.mode ? { mode: options.mode } : {}),
+        error: errMsg,
+        ...(errCode ? { code: errCode } : {}),
+        phase,
+        transport: isTransport,
+        time: sentAt,
+      })
       if (!mountedRef.current || !isSameChat) {
-        if (originDraftId && lruGet(draftRevisions, originDraftId) === clearedRev && !(lruGet(draftQuotesByChat, originChatKey)?.quotes?.length > 0)) {
+        // Transport failures always land in FailedSendBar so returning to this chat surfaces
+        // an explicit failure state with Retry rather than silently downgrading to a draft.
+        if (!isTransport && originDraftId && lruGet(draftRevisions, originDraftId) === clearedRev && !(lruGet(draftQuotesByChat, originChatKey)?.quotes?.length > 0)) {
           writeDraft({
             chatId: originDraftId,
             part: originSessionId,
@@ -2033,33 +2081,15 @@ export const Composer = memo(function Composer({
             }
           }
         } else {
-          // A newer draft was written while this send was in flight: preserve the failed
-          // message in the recovery shelf so neither the new draft nor the failed send is lost.
-          pushFailedSend(originChatKey, {
-            id: `fail-${++failedSendSeq}`,
-            text: value,
-            rawText: rawValue,
-            quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
-            items: failedItems,
-            error: errMsg,
-            time: Date.now(),
-          })
+          pushFailedSend(originChatKey, makeFailedEntry())
         }
         return
       }
       const userAlreadyTyping = textRef.current !== '' || (quotesRef.current?.length ?? 0) > 0 || (attachmentsRef.current?.length ?? 0) > 0
-      if (userAlreadyTyping) {
-        // User already started typing the next message: keep their active draft untouched
-        // and surface the failed message in the recovery shelf with Retry & Restore actions.
-        pushFailedSend(chatKeyRef.current, {
-          id: `fail-${++failedSendSeq}`,
-          text: value,
-          rawText: rawValue,
-          quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
-          items: failedItems,
-          error: errMsg,
-          time: Date.now(),
-        })
+      if (isTransport || userAlreadyTyping) {
+        // Keep transport failures and interrupted drafts visible in the in-conversation
+        // recovery bar with Retry & Restore actions, persisting across chat switches.
+        pushFailedSend(chatKeyRef.current, makeFailedEntry())
         return
       }
       setText(() => {
@@ -2344,6 +2374,7 @@ export const Composer = memo(function Composer({
     h(FailedSendBar, {
       items: failedSends,
       disabled,
+      reconnecting,
       retryingId: retryingFailedId,
       onRetry: entry => { void retryFailedSend(entry) },
       onRestore: restoreFailedSend,
@@ -2585,5 +2616,6 @@ export const ComposerArea = memo(function ComposerArea({
         useSessions: hooks.useSessions,
         useSessionQueues,
         useRescuedDrafts: hooks.useRescuedDrafts,
+        useConnection: hooks.useConnection,
       }))
 })
