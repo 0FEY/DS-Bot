@@ -902,3 +902,110 @@ test('downgrading Full to View during downstream pre-execute or before computerT
     assert.equal(rt.computerLive().leases.length, 0)
   }
 })
+
+test('revoking an existing Always grant during save vetoes handoff, and revoked cua handle fails in Full mode', async (t) => {
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'background',
+    apps: { '/Applications/Notes.app': { name: 'Notes', path: '/Applications/Notes.app', grantedAt: 1 } },
+  })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Part 1: revoke-app begins saving while an already-granted click is awaiting downstream pre-execute.
+  {
+    const downstreamEntered = deferred()
+    const downstreamHold = deferred()
+    const save = controlTransactionalSaves(rt)
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-revoke-existing', token: Symbol('t1') }
+    const pending = gate(exec, async () => {
+      downstreamEntered.resolve()
+      await downstreamHold.promise
+      return { kind: 'allow' }
+    })
+    await downstreamEntered.promise
+    const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: '/Applications/Notes.app' })
+    await save.started
+    // Grant is STILL in memory while revoke save is paused; gateRevokeEpochs must still deny!
+    downstreamHold.resolve()
+    const decision = await pending
+    assert.equal(decision.kind, 'deny')
+    assert.match(decision.reason, /no longer has access/)
+    save.release()
+    assert.equal(await revoking, true)
+    save.restore()
+  }
+
+  // Part 2: In Full mode, a macOS cua handle revoked between gate and computerTrack is refused using fresh app state.
+  {
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' }), true)
+    await track(
+      { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-getapp-full' },
+      async () => ({ isError: false, value: { appHandle: 'h-full-rev', pid: 44, name: 'Notes', bundleId: 'com.apple.Notes' } }),
+    )
+    const exec = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-full-rev' } }, agent: { id: 'w1' }, callId: 'c-full-rev', token: Symbol('t2') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+    let executed = false
+    const result = await track(exec, async () => { executed = true; return { isError: false, content: [] } })
+    assert.equal(executed, false)
+    assert.equal(result.isError, true)
+    assert.match(result.content[0]?.text ?? '', /was revoked/)
+  }
+})
+
+test('refusing one call preserves a concurrent leased gate, token keys avoid collision, and tools/result clears unexecuted ask/allow', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const emitResult = (exec) => {
+    for (const fn of ctx.listeners.get('tools/result') ?? []) fn(exec)
+  }
+
+  // Part 1: call A holds a foreground lease inside downstream pre-execute while call B is refused in track;
+  // refusing B must NOT release A's lease.
+  {
+    const aEntered = deferred()
+    const aHold = deferred()
+    const execA = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'same-id', token: Symbol('tokA') }
+    const execB = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'same-id', token: Symbol('tokB') }
+    const pA = gate(execA, async () => { aEntered.resolve(); await aHold.promise; return { kind: 'allow' } })
+    await aEntered.promise
+    assert.equal(rt.computerLive().leases.length > 0, true)
+
+    // B passes gate with same callId but distinct token, then aborts before computerTrack.
+    const acB = new AbortController()
+    execB.signal = acB.signal
+    assert.equal((await gate(execB, async () => ({ kind: 'allow' }))).kind, 'allow')
+    acB.abort()
+    const resB = await track(execB, async () => ({ isError: false, content: [] }))
+    assert.equal(resB.isError, true)
+    // A's lease must still be held!
+    assert.equal(rt.computerLive().leases.length > 0, true)
+
+    aHold.resolve()
+    assert.equal((await pA).kind, 'allow')
+    // A's approvedGate entry keyed by tokA was NOT clobbered by B's same callId.
+    let aRan = false
+    const resA = await track(execA, async () => { aRan = true; return { isError: false, content: [] } })
+    assert.equal(aRan, true)
+    assert.equal(resA.isError, false)
+  }
+
+  // Part 2: cancel/ask never leaves Bot stuck busy, and tools/result cleans up unexecuted approvedGates.
+  {
+    assert.equal(await rt.computerEndpoint('stop', { botId: 'w1' }), true)
+    assert.equal(rt.isComputerBusy('w1', 'w1'), false)
+    const execCancel = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-cancel', token: Symbol('tokCancel') }
+    assert.equal((await gate(execCancel, async () => ({ kind: 'cancel' }))).kind, 'cancel')
+    assert.equal(rt.isComputerBusy('w1', 'w1'), false)
+
+    const execAsk = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-ask', token: Symbol('tokAsk') }
+    assert.equal((await gate(execAsk, async () => ({ kind: 'ask' }))).kind, 'ask')
+    assert.equal(rt.isComputerBusy('w1', 'w1'), false)
+    emitResult(execAsk)
+
+    const execSkipped = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-skip', token: Symbol('tokSkip') }
+    assert.equal((await gate(execSkipped, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal(rt.isComputerBusy('w1', 'w1'), true)
+    emitResult(execSkipped)
+    assert.equal(rt.isComputerBusy('w1', 'w1'), false)
+  }
+})
