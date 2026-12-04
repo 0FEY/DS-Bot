@@ -1344,12 +1344,18 @@ const NO_SNAPSHOT = () => null
 // `seat` is the shell's settings.launcher seat: at priority -10 the whale wins it
 // over a shell account plugin's own launcher (the Desktop's "··· More"), which comes
 // back in Agent mode; FooterAccount stands in while no seat exists at all.
-export function AccountLauncher({ seat = true, settingsOpen, actions }) {
+export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+  const actions = rawActions && typeof rawActions.openSettings === 'function'
+    ? rawActions
+    : {
+      ...rawActions,
+      ...(typeof seatOpenSettings === 'function' ? { openSettings: (page) => seatOpenSettings(page) } : {}),
+    }
   const [open, setOpen] = useState(false)
   useLayoutEffect(() => {
     if (!seat) return undefined
-    actions.seatAccount(true)
-    return () => actions.seatAccount(false)
+    actions.seatAccount?.(true)
+    return () => actions.seatAccount?.(false)
   }, [seat])
   const [box, setBox] = useState(null)
   const button = useRef(null)
@@ -1604,25 +1610,30 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : ''
   })
   const lastChat = useRef(null)
-  const plan = landingPlan({ mainView, roster, isAgentSession: actions.isAgentSession, last: lastChat.current })
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
+  const plan = landingPlan({ mainView, roster, isAgentSession: actions?.isAgentSession, last: lastChat.current })
   const planRef = useRef(plan)
   planRef.current = plan
+  const canLand = typeof actions?.landOn === 'function'
+  const canOpenSession = typeof actions?.openSession === 'function'
   useEffect(() => {
     const current = planRef.current
     lastChat.current = current.nextLast
     if (current.kind === 'follow-bot') {
-      actions.landOn(current.id)
+      actionsRef.current?.landOn?.(current.id)
       return undefined
     }
     if (current.kind === 'follow-room') {
-      actions.openSession(current.id)
+      actionsRef.current?.openSession?.(current.id)
       return undefined
     }
     if (current.kind !== 'home') return undefined
-    const armedSeq = actions.navSeq?.()
-    const timer = setTimeout(() => actions.landOn(current.id, current.last, armedSeq), current.delay)
+    if (typeof actionsRef.current?.landOn !== 'function') return undefined
+    const armedSeq = actionsRef.current?.navSeq?.()
+    const timer = setTimeout(() => actionsRef.current?.landOn?.(current.id, current.last, armedSeq), current.delay)
     return () => clearTimeout(timer)
-  }, [plan.key])
+  }, [plan.key, canLand, canOpenSession])
 }
 
 // The Plugins icon beside the foot's account gear: it opens the shell's plugin

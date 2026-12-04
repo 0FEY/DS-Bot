@@ -1322,6 +1322,249 @@ test('cold start applies active locale synchronously before first state pull and
   }
 })
 
+test('#2278: wrapped sidebar.workspaces with clobbered actions keeps landOn/openSettings working without spurious shell remounts', async (t) => {
+  const domEnv = installDomGlobals(t)
+  const { window, document } = domEnv
+  const host = await createStrictClientHost(t, { splitDotted: true })
+  const warnings = []
+  t.mock.method(console, 'warn', (...args) => { warnings.push(args.map(String).join(' ')) })
+
+  // Start with no session retained in mainView so `useLandOnMainBot` arms its landing timer.
+  host.sessionList.set({
+    ids: ['bot-main', 'bot-helper', 'room-1'],
+    byId: {
+      'bot-main': { id: 'bot-main', title: 'DeepSeek', retainedBy: {}, updatedAt: 1000, running: false },
+      'bot-helper': { id: 'bot-helper', title: 'Helper', retainedBy: {}, updatedAt: 2000, running: false },
+      'room-1': { id: 'room-1', title: 'Team Room', retainedBy: {}, updatedAt: 3000, running: false },
+    },
+  })
+
+  // Simulate a third-party workspace-browser plugin (e.g. archive-manager) that intercepts
+  // `sidebar.workspaces` registration with a wrapper component and forwards its own `actions`
+  // prop (lacking `landOn` and `openSettings`) onto the wrapped sidebar component.
+  const origRegister = host.slots.register.bind(host.slots)
+  host.slots.register = (options, component) => {
+    if (options.name === 'sidebar.workspaces') {
+      const WorkspaceEnhancer = props => h('div', { 'data-third-party-wrapper': 'true' }, h(component, {
+        ...props,
+        actions: { setSearch() {}, toggleFavorite() {} },
+      }))
+      return origRegister(options, WorkspaceEnhancer)
+    }
+    return origRegister(options, component)
+  }
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const renderErrors = []
+  const root = createRoot(container, {
+    onCaughtError: err => renderErrors.push(err),
+    onUncaughtError: err => renderErrors.push(err),
+  })
+  try {
+    const built = loadBuiltClientBundle(window)
+    const fiber = await host.root.plugin({
+      name: 'ds-bot',
+      inject: built.inject,
+      apply: built.apply,
+    })
+    await delay(40)
+
+    const sidebarEntry = host.slots.entries('sidebar.workspaces')[0]
+    assert.ok(sidebarEntry, 'wrapped sidebar.workspaces entry should be registered')
+    const { injected, props } = buildSlotProps(host, sidebarEntry)
+    act(() => {
+      root.render(h(sidebarEntry.component, props))
+    })
+
+    // Wait past both the 250ms verifySidebar check and the 400ms useLandOnMainBot landing delay.
+    await act(async () => { await delay(500) })
+    assert.deepEqual(
+      warnings.filter(msg => msg.includes('sidebar entry missing after shell mount')),
+      [],
+      'mounted wrapped TeamSidebar must not trigger spurious shell remounts',
+    )
+    assert.ok(
+      host.calls.openedSessions.includes('bot-main'),
+      'useLandOnMainBot must still call DS Bot actions.landOn even when outer wrapper clobbers props.actions',
+    )
+
+    // Open Account menu in TeamSidebar footer and click Settings -> must invoke actions.openSettings('overview').
+    const accountBtn = document.querySelector('button[aria-label="Account"]')
+    assert.ok(accountBtn, 'Account button should render in TeamSidebar footer')
+    act(() => {
+      accountBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    const settingsItem = Array.from(document.querySelectorAll('[role="menuitem"]'))
+      .find(el => el.textContent?.includes('Settings'))
+    assert.ok(settingsItem, 'Settings menu item should render in Account menu')
+    act(() => {
+      settingsItem.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    assert.deepEqual(
+      injected.hooks.ui.getSnapshot().settings,
+      { page: 'overview', id: null },
+      'clicking Settings in wrapped TeamSidebar must open DS Bot settings without TypeError',
+    )
+    assert.deepEqual(renderErrors, [], 'no uncaught React errors should occur')
+
+    act(() => { root.unmount() })
+    await fiber.dispose()
+  } finally {
+    try { act(() => { root.unmount() }) } catch {}
+    container.remove()
+    await host.root.fiber.dispose()
+    domEnv.dispose()
+  }
+})
+
+test('#2278: SettingsShell, AccountLauncher, and Overlays keep actions.openSettings when outer store/wrapper clobbers props.actions', async (t) => {
+  const domEnv = installDomGlobals(t)
+  const { window, document } = domEnv
+  const host = await createStrictClientHost(t, { splitDotted: true })
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const renderErrors = []
+  const root = createRoot(container, {
+    onCaughtError: err => renderErrors.push(err),
+    onUncaughtError: err => renderErrors.push(err),
+  })
+  try {
+    const built = loadBuiltClientBundle(window)
+    const fiber = await host.root.plugin({
+      name: 'ds-bot',
+      inject: built.inject,
+      apply: built.apply,
+    })
+    await delay(40)
+
+    const settingsEntry = host.slots.entries('sidebar.settings')[0]
+    assert.ok(settingsEntry, 'sidebar.settings entry must be registered')
+    const settingsMirror = settingsEntry.options.store.create()
+    const { injected: settingsInject, props: settingsProps } = buildSlotProps(host, settingsEntry)
+    const { actions, hooks } = settingsInject
+
+    // 1. SettingsShell rendered with DSH mirror store `actions` ({ open, close, select, openSection })
+    //    clobbering `props.actions`: clicking a Bot in Settings → Bots must open its config page.
+    act(() => {
+      actions.openSettings('bots')
+      root.render(h(settingsEntry.component, { ...settingsProps, actions: settingsMirror.actions }))
+    })
+    const helperRow = Array.from(document.querySelectorAll('button.bt-set-row'))
+      .find(el => el.textContent?.includes('Helper'))
+    assert.ok(helperRow, 'Bots page should list Helper Bot row')
+    act(() => {
+      helperRow.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    assert.deepEqual(
+      hooks.ui.getSnapshot().settings,
+      { page: 'bots', id: 'bot-helper' },
+      'clicking a Bot row in Settings → Bots must navigate to that Bot even when props.actions was clobbered by store.actions',
+    )
+
+    // Back button inside BotSettingsForm must also navigate back to Bots list cleanly.
+    const backBtn = document.querySelector('button[aria-label="Back to Bots"]')
+    assert.ok(backBtn, 'Bot config page should render Back to Bots button')
+    act(() => {
+      backBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    assert.deepEqual(hooks.ui.getSnapshot().settings, { page: 'bots', id: null })
+
+    // Verify published settings mirror store still works (#2637).
+    act(() => {
+      settingsMirror.actions.openSection('prompt-enhancer')
+    })
+    assert.deepEqual(hooks.ui.getSnapshot().settings, { page: 'dsh', id: 'prompt-enhancer' })
+    act(() => {
+      actions.closeSettings()
+    })
+
+    // 2. settings.launcher (AccountLauncher) with clobbered props.actions still opens Settings.
+    const launcherEntry = host.slots.entries('settings.launcher')[0]
+    assert.ok(launcherEntry, 'settings.launcher entry must be registered')
+    const launcherProps = buildSlotProps(host, launcherEntry).props
+    act(() => {
+      root.render(h(launcherEntry.component, { ...launcherProps, actions: { unrelated() {} } }))
+    })
+    const launcherBtn = document.querySelector('button[aria-label="Account"]')
+    assert.ok(launcherBtn, 'AccountLauncher button should render')
+    act(() => {
+      launcherBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    const launcherSettingsItem = Array.from(document.querySelectorAll('[role="menuitem"]'))
+      .find(el => el.textContent?.includes('Settings'))
+    assert.ok(launcherSettingsItem, 'Settings item should render in AccountLauncher menu')
+    act(() => {
+      launcherSettingsItem.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    assert.deepEqual(hooks.ui.getSnapshot().settings, { page: 'overview', id: null })
+
+    // 3. Fallback Overlays dialog (when settingsShellHeld is false) with clobbered props.actions
+    //    must also open a Bot when clicked in Settings → Bots.
+    const overlayEntry = host.slots.entries('shell.overlay').find(e => e.options.id === 'bot')
+    assert.ok(overlayEntry, 'shell.overlay bot entry must be registered')
+    const overlayProps = buildSlotProps(host, overlayEntry).props
+    act(() => {
+      actions.openSettings('bots')
+      root.render(h(overlayEntry.component, { ...overlayProps, actions: { unrelated() {} } }))
+    })
+    const overlayHelperRow = Array.from(document.querySelectorAll('button.bt-set-row'))
+      .find(el => el.textContent?.includes('Helper'))
+    assert.ok(overlayHelperRow, 'Fallback Overlays Settings dialog should list Helper Bot row')
+    act(() => {
+      overlayHelperRow.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+    })
+    assert.deepEqual(hooks.ui.getSnapshot().settings, { page: 'bots', id: 'bot-helper' })
+    assert.deepEqual(renderErrors, [], 'no uncaught React errors should occur')
+
+    act(() => { root.unmount() })
+    await fiber.dispose()
+  } finally {
+    try { act(() => { root.unmount() }) } catch {}
+    container.remove()
+    await host.root.fiber.dispose()
+    domEnv.dispose()
+  }
+})
+
+test('#2278 / #559 guard: verifySidebar still remounts shell when sidebar.workspaces never registers or mounts', async (t) => {
+  const domEnv = installDomGlobals(t)
+  const host = await createStrictClientHost(t, { splitDotted: true })
+  const warnings = []
+  t.mock.method(console, 'warn', (...args) => { warnings.push(args.map(String).join(' ')) })
+
+  let sidebarAttempts = 0
+  const origRegister = host.slots.register.bind(host.slots)
+  host.slots.register = (options, component) => {
+    if (options.name === 'sidebar.workspaces') {
+      sidebarAttempts += 1
+      if (sidebarAttempts === 1) return () => {}
+    }
+    return origRegister(options, component)
+  }
+
+  try {
+    const built = loadBuiltClientBundle(domEnv.window)
+    const fiber = await host.root.plugin({
+      name: 'ds-bot',
+      inject: built.inject,
+      apply: built.apply,
+    })
+    await delay(350)
+    assert.equal(
+      warnings.filter(msg => msg.includes('sidebar entry missing after shell mount')).length,
+      1,
+      'missing unmounted sidebar entry must still trigger shell remount recovery once',
+    )
+    assert.equal(host.slots.entries('sidebar.workspaces').length, 1, 'remount must land sidebar.workspaces entry on retry')
+    await fiber.dispose()
+  } finally {
+    await host.root.fiber.dispose()
+    domEnv.dispose()
+  }
+})
+
 test('plugin main host entry (plugin.js) mounts under strict sibling-fiber Cordis inject enforcement', async (t) => {
   const home = makeTempDir('ds-bot-plugin-host-smoke-')
   const root = new Context()

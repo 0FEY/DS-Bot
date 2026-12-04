@@ -25873,7 +25873,7 @@ function bodyOf(def, paint, flat = false) {
     return "";
   }
 }
-var eyeMarkup = ([cx, cy, w, h107, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h107 / 2}" width="${w}" height="${h107}" rx="${w / 2}"/></g>`;
+var eyeMarkup = ([cx, cy, w, h108, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h108 / 2}" width="${w}" height="${h108}" rx="${w / 2}"/></g>`;
 var maskBox = (size) => `maskUnits="userSpaceOnUse" x="${-size}" y="${-size}" width="${size * 3}" height="${size * 3}"`;
 var holes = (def, eyes) => `<rect x="${-def.size}" y="${-def.size}" width="${def.size * 3}" height="${def.size * 3}" fill="#fff"/>${eyes}`;
 var MASK_ID = "%MASK%";
@@ -28511,9 +28511,9 @@ var mirror = (made, s) => {
 };
 var at = (keys, k) => keys.map(([t2, v, e]) => [t2 * k, v, e]);
 var HOP = 0.84;
-function hopTracks(h107, pace = 1) {
+function hopTracks(h108, pace = 1) {
   return {
-    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h107, "out"], [0.36, -h107, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
+    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h108, "out"], [0.36, -h108, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
     sq: at([[0, 0], [0.1, 0.09, "out"], [0.2, -0.09, "out"], [0.36, 0, "inOut"], [0.54, 0, "linear"], [0.6, 0.12, "out"], [0.72, -0.035, "inOut"], [0.84, 0, "inOut"]], pace),
     pitch: at([[0, 0], [0.1, 3], [0.3, -4], [0.56, 2.5], [0.76, 0]], pace)
   };
@@ -28906,13 +28906,13 @@ function capsule(W, H) {
 }
 var LID_ROUND = 0.6;
 var EYE_POINTS = 56;
-function liddedEye(w, h107, top, bottom) {
+function liddedEye(w, h108, top, bottom) {
   const r = w / 2;
-  const a = Math.max(0, h107 / 2 - r);
-  const ry2 = Math.min(r, h107 / 2);
+  const a = Math.max(0, h108 / 2 - r);
+  const ry2 = Math.min(r, h108 / 2);
   const deepest = (lid) => [-r, 0, r].map((x) => lid.at(x));
-  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h107 / 2)) : 0;
-  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h107 / 2 - Math.min(...deepest(bottom)))) : 0;
+  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h108 / 2)) : 0;
+  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h108 / 2 - Math.min(...deepest(bottom)))) : 0;
   const body = (x, y) => a > 0 ? Math.hypot(x, Math.max(Math.abs(y) - a, 0)) - r : (Math.hypot(x / r, y / ry2) - 1) * ry2;
   const inside = (x, y) => {
     let d = body(x, y);
@@ -28920,10 +28920,10 @@ function liddedEye(w, h107, top, bottom) {
     if (bottom) d = smoothMax(d, bottom.distance(x, y, -1), kBottom);
     return d;
   };
-  const upper = top ? Math.max(-h107 / 2, top.at(0)) : -h107 / 2;
-  const lower = bottom ? Math.min(h107 / 2, bottom.at(0)) : h107 / 2;
+  const upper = top ? Math.max(-h108 / 2, top.at(0)) : -h108 / 2;
+  const lower = bottom ? Math.min(h108 / 2, bottom.at(0)) : h108 / 2;
   const cy = (upper + lower) / 2;
-  const reach = Math.hypot(w, h107);
+  const reach = Math.hypot(w, h108);
   const points = [];
   for (let i = 0; i < EYE_POINTS; i += 1) {
     const angle = Math.PI + 2 * Math.PI * i / EYE_POINTS;
@@ -28971,8 +28971,8 @@ function lidOf(y0, slope, bow, width) {
 }
 function smoothMax(a, b2, k) {
   if (k <= 0) return Math.max(a, b2);
-  const h107 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.max(a, b2) + h107 * h107 * k / 4;
+  const h108 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.max(a, b2) + h108 * h108 * k / 4;
 }
 function stroke(centerline, width, out) {
   const n = centerline.length / 2;
@@ -29019,11 +29019,11 @@ function eyePolygons(shape, W, H, side2, closed = 0) {
   const out = [];
   if (shape.kind === "capsule") {
     const w = W * shape.w;
-    const h107 = H * shape.h;
+    const h108 = H * shape.h;
     const inner = -side2;
-    const top = shape.top > 0 ? lidOf(-h107 / 2 + shape.top * h107, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
-    const bottom = shape.bottom > 0 ? lidOf(h107 / 2 - shape.bottom * h107, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h107, w) : null;
-    const points = top || bottom ? liddedEye(w, h107, top, bottom) : capsule(w, h107);
+    const top = shape.top > 0 ? lidOf(-h108 / 2 + shape.top * h108, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
+    const bottom = shape.bottom > 0 ? lidOf(h108 / 2 - shape.bottom * h108, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h108, w) : null;
+    const points = top || bottom ? liddedEye(w, h108, top, bottom) : capsule(w, h108);
     for (let i = 0; i < points.length; i += 2) {
       points[i] += shape.dx * W;
       points[i + 1] += shape.dy * H;
@@ -29382,11 +29382,11 @@ var Avatar = class {
       const w = w0 * settle;
       let rest = dt;
       while (rest > 0) {
-        const h107 = Math.min(rest, 1 / 240);
+        const h108 = Math.min(rest, 1 / 240);
         const a = w * w * (spring2.target - spring2.x) - 2 * zeta * w * spring2.v;
-        spring2.v += a * h107;
-        spring2.x += spring2.v * h107;
-        rest -= h107;
+        spring2.v += a * h108;
+        spring2.x += spring2.v * h108;
+        rest -= h108;
       }
       if (Math.abs(spring2.target - spring2.x) > 1e-3 || Math.abs(spring2.v) > 1e-3) moving = true;
       else {
@@ -29724,8 +29724,8 @@ function capsule2(a, b2, r) {
   const ba = sub(b2, a);
   return (p) => {
     const pa = sub(p, a);
-    const h107 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
-    return len(sub(pa, ba.map((v) => v * h107))) - r;
+    const h108 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
+    return len(sub(pa, ba.map((v) => v * h108))) - r;
   };
 }
 function roundCone(a, b2, r1, r2) {
@@ -29765,8 +29765,8 @@ var box2 = (cx, cy, hx, hy) => (x, y) => {
 };
 var circle2 = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) - r;
 var smin = (k, ...parts) => (p) => parts.map((f) => f(p)).reduce((a, b2) => {
-  const h107 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.min(a, b2) - h107 * h107 * k / 4;
+  const h108 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.min(a, b2) - h108 * h108 * k / 4;
 });
 var clipBelow = (f, y) => (p) => Math.max(f(p), y - p[1]);
 function flatten(d) {
@@ -29907,8 +29907,8 @@ function polygonDistance(loops, x, y) {
       const [x2, y2] = loop2[a];
       const dx = x2 - x1;
       const dy = y2 - y1;
-      const h107 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
-      best = Math.min(best, Math.hypot(x - x1 - dx * h107, y - y1 - dy * h107));
+      const h108 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
+      best = Math.min(best, Math.hypot(x - x1 - dx * h108, y - y1 - dy * h108));
       if (y1 > y !== y2 > y && x < x1 + (y - y1) * dx / dy) inside = !inside;
     }
   }
@@ -30033,8 +30033,8 @@ function createModels({ grid = 260 } = {}) {
         const outer = circle2(0.06, 0, 0.88)(x, y);
         const inner = circle2(-0.52, 0.24, 0.69)(x, y);
         const k = 0.14;
-        const h107 = Math.max(k - Math.abs(outer + inner), 0) / k;
-        return Math.max(outer, -inner) + h107 * h107 * k / 4;
+        const h108 = Math.max(k - Math.abs(outer + inner), 0) / k;
+        return Math.max(outer, -inner) + h108 * h108 * k / 4;
       }, 0.14, 0.22),
       eyes: [[0.14, -0.1], [0.48, -0.1]],
       eye: 0.82
@@ -35572,14 +35572,14 @@ var hslOf = (hex) => {
   if (hi === lo) return [0, 0, l];
   const d = hi - lo;
   const s = d / (1 - Math.abs(2 * l - 1));
-  const h107 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
-  return [h107 < 0 ? h107 + 360 : h107, s, l];
+  const h108 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
+  return [h108 < 0 ? h108 + 360 : h108, s, l];
 };
-var hexOfHsl = (h107, s, l) => {
+var hexOfHsl = (h108, s, l) => {
   const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(h107 / 60 % 2 - 1));
+  const x = c * (1 - Math.abs(h108 / 60 % 2 - 1));
   const m = l - c / 2;
-  const rgb = h107 < 60 ? [c, x, 0] : h107 < 120 ? [x, c, 0] : h107 < 180 ? [0, c, x] : h107 < 240 ? [0, x, c] : h107 < 300 ? [x, 0, c] : [c, 0, x];
+  const rgb = h108 < 60 ? [c, x, 0] : h108 < 120 ? [x, c, 0] : h108 < 180 ? [0, c, x] : h108 < 240 ? [0, x, c] : h108 < 300 ? [x, 0, c] : [c, 0, x];
   return toHex(rgb.map((value) => (value + m) * 255));
 };
 var toward = (from, to, ratio) => toHex(channels(from).map((value, index) => value + (channels(to)[index] - value) * ratio));
@@ -36702,12 +36702,12 @@ function liveSprings(apply2) {
     fresh = false;
     last = stamp;
     const steps = Math.ceil(dt * 240);
-    const h107 = dt / steps;
+    const h108 = dt / steps;
     let moving = false;
     for (const [key, value] of values) {
       for (let index = 0; index < steps; index += 1) {
-        value.v += (-value.k * (value.x - value.to) - value.c * value.v) * h107;
-        value.x += value.v * h107;
+        value.v += (-value.k * (value.x - value.to) - value.c * value.v) * h108;
+        value.x += value.v * h108;
       }
       if (Math.abs(value.x - value.to) < 0.05 && Math.abs(value.v) < 1) {
         value.x = value.to;
@@ -51856,14 +51856,14 @@ var hslOf2 = (hex) => {
   if (hi === lo) return [0, 0, l];
   const d = hi - lo;
   const s = d / (1 - Math.abs(2 * l - 1));
-  const h107 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
-  return [h107 < 0 ? h107 + 360 : h107, s, l];
+  const h108 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
+  return [h108 < 0 ? h108 + 360 : h108, s, l];
 };
-var hexOfHsl2 = (h107, s, l) => {
+var hexOfHsl2 = (h108, s, l) => {
   const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(h107 / 60 % 2 - 1));
+  const x = c * (1 - Math.abs(h108 / 60 % 2 - 1));
   const m = l - c / 2;
-  const rgb = h107 < 60 ? [c, x, 0] : h107 < 120 ? [x, c, 0] : h107 < 180 ? [0, c, x] : h107 < 240 ? [0, x, c] : h107 < 300 ? [x, 0, c] : [c, 0, x];
+  const rgb = h108 < 60 ? [c, x, 0] : h108 < 120 ? [x, c, 0] : h108 < 180 ? [0, c, x] : h108 < 240 ? [0, x, c] : h108 < 300 ? [x, 0, c] : [c, 0, x];
   return toHex2(rgb.map((value) => (value + m) * 255));
 };
 var MAP = {
@@ -51944,8 +51944,8 @@ function parseVscodeTheme(text, fallbackLabel = "VS Code theme") {
     else if (textReplaced && contrast(mode.text, mode[key]) < READABLE) mode[key] = canvas;
   }
   const flipped = hexOfHsl2(...(() => {
-    const [h107, s, l] = hslOf2(canvas);
-    return [h107, s, 1 - l];
+    const [h108, s, l] = hslOf2(canvas);
+    return [h108, s, 1 - l];
   })());
   const other = deriveThemeMode(flipped, mode.accent, dark ? "light" : "dark");
   const label = typeof parsed.name === "string" && parsed.name.trim() !== "" ? parsed.name.trim() : fallbackLabel;
@@ -60387,12 +60387,16 @@ function pressesShellShortcut(event, id) {
 var NO_SUBSCRIBE2 = () => () => {
 };
 var NO_SNAPSHOT = () => null;
-function AccountLauncher({ seat = true, settingsOpen, actions }) {
+function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+  const actions = rawActions && typeof rawActions.openSettings === "function" ? rawActions : {
+    ...rawActions,
+    ...typeof seatOpenSettings === "function" ? { openSettings: (page) => seatOpenSettings(page) } : {}
+  };
   const [open, setOpen] = (0, import_react55.useState)(false);
   (0, import_react55.useLayoutEffect)(() => {
     if (!seat) return void 0;
-    actions.seatAccount(true);
-    return () => actions.seatAccount(false);
+    actions.seatAccount?.(true);
+    return () => actions.seatAccount?.(false);
   }, [seat]);
   const [box, setBox] = (0, import_react55.useState)(null);
   const button = (0, import_react55.useRef)(null);
@@ -60652,25 +60656,30 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : "";
   });
   const lastChat = (0, import_react55.useRef)(null);
-  const plan = landingPlan({ mainView, roster, isAgentSession: actions.isAgentSession, last: lastChat.current });
+  const actionsRef = (0, import_react55.useRef)(actions);
+  actionsRef.current = actions;
+  const plan = landingPlan({ mainView, roster, isAgentSession: actions?.isAgentSession, last: lastChat.current });
   const planRef = (0, import_react55.useRef)(plan);
   planRef.current = plan;
+  const canLand = typeof actions?.landOn === "function";
+  const canOpenSession = typeof actions?.openSession === "function";
   (0, import_react55.useEffect)(() => {
     const current2 = planRef.current;
     lastChat.current = current2.nextLast;
     if (current2.kind === "follow-bot") {
-      actions.landOn(current2.id);
+      actionsRef.current?.landOn?.(current2.id);
       return void 0;
     }
     if (current2.kind === "follow-room") {
-      actions.openSession(current2.id);
+      actionsRef.current?.openSession?.(current2.id);
       return void 0;
     }
     if (current2.kind !== "home") return void 0;
-    const armedSeq = actions.navSeq?.();
-    const timer3 = setTimeout(() => actions.landOn(current2.id, current2.last, armedSeq), current2.delay);
+    if (typeof actionsRef.current?.landOn !== "function") return void 0;
+    const armedSeq = actionsRef.current?.navSeq?.();
+    const timer3 = setTimeout(() => actionsRef.current?.landOn?.(current2.id, current2.last, armedSeq), current2.delay);
     return () => clearTimeout(timer3);
-  }, [plan.key]);
+  }, [plan.key, canLand, canOpenSession]);
 }
 function PluginsButton({ actions }) {
   if (!actions.hasPlugins?.()) return null;
@@ -63660,11 +63669,11 @@ var FileIcon2 = icon(["M6 3.5h5.2a1 1 0 0 1 .7.3l2.3 2.3a1 1 0 0 1 .3.7V15a1.5 1
 var PasteIcon = icon(["M7.5 3.75h5a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-1a1 1 0 0 1 1-1z", "M6.5 5.25H6A1.5 1.5 0 0 0 4.5 6.75v8A1.5 1.5 0 0 0 6 16.25h8a1.5 1.5 0 0 0 1.5-1.5v-8A1.5 1.5 0 0 0 14 5.25h-.5"]);
 function siteMatchesHost(site, host) {
   const s = String(site ?? "").replace(/^\.+/, "").toLowerCase();
-  const h107 = String(host ?? "").replace(/^\.+/, "").toLowerCase();
-  if (!s || !h107) return false;
-  if (s === h107) return true;
-  if (s.includes(".") && h107.endsWith(`.${s}`)) return true;
-  if (h107.includes(".") && s.endsWith(`.${h107}`)) return true;
+  const h108 = String(host ?? "").replace(/^\.+/, "").toLowerCase();
+  if (!s || !h108) return false;
+  if (s === h108) return true;
+  if (s.includes(".") && h108.endsWith(`.${s}`)) return true;
+  if (h108.includes(".") && s.endsWith(`.${h108}`)) return true;
   return false;
 }
 var hostOfUrl = (url) => {
@@ -79305,10 +79314,10 @@ function rasterizeToPng(img, { circular = false, side: side2 = 32, inset = 2 } =
     ctx.closePath();
     ctx.clip();
     const w = img.naturalWidth || img.width || side2;
-    const h107 = img.naturalHeight || img.height || side2;
-    const crop = Math.min(w, h107);
+    const h108 = img.naturalHeight || img.height || side2;
+    const crop = Math.min(w, h108);
     const draw = side2 - inset * 2;
-    ctx.drawImage(img, (w - crop) / 2, (h107 - crop) / 2, crop, crop, inset, inset, draw, draw);
+    ctx.drawImage(img, (w - crop) / 2, (h108 - crop) / 2, crop, crop, inset, inset, draw, draw);
     ctx.restore();
   } else {
     const draw = side2 - inset * 2;
@@ -79979,7 +79988,7 @@ function SettingsShell(props) {
   (0, import_react92.useEffect)(() => {
     const appeared = seen.current === void 0 && step !== void 0;
     seen.current = step;
-    if (appeared && settings) actions.closeSettings();
+    if (appeared && settings) actions?.closeSettings?.();
   }, [step, settings]);
   const complete = (id) => {
     finishOnboarding();
@@ -79993,7 +80002,7 @@ function SettingsShell(props) {
   (0, import_react92.useEffect)(() => showing ? actions.holdSettingsLook?.() : void 0, [showing]);
   (0, import_react92.useLayoutEffect)(() => holdSeat?.(), []);
   const open = settings !== null && settings !== void 0;
-  const openSettings = () => actions.openSettings("overview");
+  const openSettings = () => actions?.openSettings?.("overview");
   return (0, import_react92.createElement)(
     import_react92.Fragment,
     null,
@@ -80068,7 +80077,7 @@ function SettingsShell(props) {
       complete: () => complete(step.id),
       openSection: (id) => {
         finishOnboarding();
-        actions.openSettings(...settingsPlace(id));
+        actions?.openSettings?.(...settingsPlace(id));
       }
     }, { only: step.id }) : null
   );
@@ -80342,10 +80351,17 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
   const items = ledgerSource(slots, locale, "settings.general.item", itemRows);
   const steps = ledgerSource(slots, locale, "settings.onboarding", stepRows);
   const seat = seatHold(held);
+  const resolveActions = (incoming) => {
+    const base = face()?.actions;
+    if (typeof base?.openSettings === "function") return base;
+    if (typeof actions?.openSettings === "function") return actions;
+    return incoming ?? base ?? actions;
+  };
   const shellFace = () => {
     const base = face();
     return {
       ...base,
+      actions: resolveActions(base?.actions),
       preferences: settingsPreferences(ctx),
       reconnect: () => callServiceMethod(ctx, "connection", "reconnect"),
       openDesktopUpdate: () => update.open(),
@@ -80364,6 +80380,8 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
       }
     };
   };
+  const BoundSettingsShell = (props) => (0, import_react92.createElement)(SettingsShell, { ...props, actions: resolveActions(props.actions) });
+  BoundSettingsShell.displayName = "DsBot(SettingsShell)";
   const disposers = [
     () => update.dispose(),
     // A profile that turned DSH's shell back on keeps it: the seat's child slots are then
@@ -80378,7 +80396,7 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
           inject: shellFace,
           children: SETTINGS_CHILDREN,
           store: { create: () => mirror2 }
-        }, SettingsShell);
+        }, BoundSettingsShell);
       } catch (error) {
         mirror2.dispose();
         console.warn("[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only", error);
@@ -90321,6 +90339,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
 }
 
 // src/client/index.js
+var import_react118 = require("react");
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
 function apply(ctx) {
@@ -91002,15 +91021,6 @@ ${rules.join("\n")}` : rules.join("\n");
       }
     }), "ds-bot: bot shortcuts");
   });
-  ctx.effect(() => {
-    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, "settings-shell");
-    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld });
-    return () => {
-      settingsShell?.dispose();
-      settingsShell = null;
-      offStyles();
-    };
-  }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
     hooks: { roster, sessionQueues },
@@ -91201,13 +91211,35 @@ ${rules.join("\n")}` : rules.join("\n");
       };
     }, "ds-bot: one right panel");
   });
+  const pinnedComponents = /* @__PURE__ */ new WeakMap();
+  const pinActions = (Comp) => {
+    let Bound = pinnedComponents.get(Comp);
+    if (Bound === void 0) {
+      Bound = (props) => (0, import_react118.createElement)(Comp, { ...props, actions });
+      Bound.displayName = `DsBot(${Comp.displayName || Comp.name || "Slot"})`;
+      pinnedComponents.set(Comp, Bound);
+    }
+    return Bound;
+  };
+  let sidebarMounts = 0;
+  const SidebarSeat = (props) => {
+    (0, import_react118.useLayoutEffect)(() => {
+      sidebarMounts += 1;
+      return () => {
+        sidebarMounts -= 1;
+      };
+    }, []);
+    return (0, import_react118.createElement)(TeamSidebar, { ...props, actions });
+  };
+  SidebarSeat.displayName = "DsBot(TeamSidebar)";
+  pinnedComponents.set(SidebarSeat, SidebarSeat);
   const BOT_PRIORITY = -100;
   const shadow = (name, options, component) => ctx.slots.inject(name, () => ctx.slots.register({
     name,
     ...options,
     ...options.priority === void 0 ? {} : { priority: freePriority(ctx.slots.entries(name), options) }
-  }, component));
-  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), HeaderPill, BOT_PRIORITY));
+  }, options.inject === void 0 ? component : pinActions(component)));
+  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), pinActions(HeaderPill), BOT_PRIORITY));
   let atMenu = null;
   const installAtMenu = () => {
     const fiber = ctx.inject(["inputTriggers"], (scope) => {
@@ -91311,6 +91343,15 @@ ${rules.join("\n")}` : rules.join("\n");
       for (const off of offs) off();
     };
   };
+  ctx.effect(() => {
+    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, "settings-shell");
+    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld });
+    return () => {
+      settingsShell?.dispose();
+      settingsShell = null;
+      offStyles();
+    };
+  }, "ds-bot: settings shell");
   const installShell = () => [
     () => {
       shellSheets += 1;
@@ -91327,7 +91368,7 @@ ${rules.join("\n")}` : rules.join("\n");
     () => installFrameWatch(frame3),
     () => installFrameSync(),
     () => installTheme(),
-    () => shadow("sidebar.workspaces", { priority: BOT_PRIORITY, inject: () => ({ actions, hooks: { ...face().hooks, botCompletions } }) }, TeamSidebar),
+    () => shadow("sidebar.workspaces", { priority: BOT_PRIORITY, inject: () => ({ actions, hooks: { ...face().hooks, botCompletions } }) }, SidebarSeat),
     () => shadow("sidebar.brand.mark", { priority: BOT_PRIORITY }, BrandMark),
     () => shadow("sidebar.brand.name", { priority: BOT_PRIORITY }, BrandName),
     () => shadow("sidebar.footer.action", { id: "bot-account", order: -200, inject: face }, FooterAccount),
@@ -91542,10 +91583,11 @@ ${rules.join("\n")}` : rules.join("\n");
     let verifyAttempts = 0;
     const verifySidebar = () => {
       if (!groupsFor(surface.getSnapshot()).shell) return;
+      if (sidebarMounts > 0) return;
       let landed = false;
       let declared = true;
       try {
-        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === TeamSidebar);
+        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === SidebarSeat || entry.component === TeamSidebar);
         declared = ctx.slots.spec?.("sidebar.workspaces") !== void 0;
       } catch {
         declared = false;
