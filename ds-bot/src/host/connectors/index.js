@@ -423,41 +423,62 @@ export function install(rt) {
         client: rt.secretValue(clientSecretOf(id)),
       }
       const needsWalMarker = extra.oauth !== undefined || extra.client !== undefined
+      const writeSecretDirect = (name, value, hadSecret) => rt.secretEndpoint('secret-set', {
+        name,
+        value,
+        purpose,
+        ...(hadSecret ? {} : { scope: [] }),
+      })
       let rollbackFailed = false
       const restoreSecret = async (name, value) => {
         try {
           if (value === undefined) {
             if (rt.secretValue(name) !== undefined) await rt.secretEndpoint('secret-delete', { name })
           } else if (rt.secretValue(name) !== value) {
-            await writeSecret(name, value, purpose)
+            await writeSecretDirect(name, value, rt.secretValue(name) !== undefined)
           }
         } catch {
           rollbackFailed = true
         }
       }
       const rollback = async () => {
+        // Keep `credentialsTainted: true` in memory BEFORE restoring any secret so
+        // `secrets.js`'s internal `rt.save()` never persists an untainted state row
+        // alongside partially restored secrets. Only clear taint after ALL secrets
+        // have been restored cleanly.
+        if (needsWalMarker) {
+          state.connectors = {
+            ...(state.connectors ?? {}),
+            [id]: { ...(prevConnector ?? {}), credentialsTainted: true },
+          }
+        }
         await restoreSecret(tokenSecretOf(id), prevSecrets.access)
         await restoreSecret(refreshSecretOf(id), prevSecrets.refresh)
         await restoreSecret(clientSecretOf(id), prevSecrets.client)
-        try {
-          if (prevConnector === undefined) {
-            if (state.connectors?.[id] !== undefined) {
-              const next = { ...(state.connectors ?? {}) }
-              delete next[id]
-              state.connectors = next
+        if (!rollbackFailed) {
+          try {
+            if (prevConnector === undefined) {
+              if (state.connectors?.[id] !== undefined) {
+                const next = { ...(state.connectors ?? {}) }
+                delete next[id]
+                state.connectors = next
+                await rt.save()
+              }
+            } else {
+              state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
               await rt.save()
             }
-          } else {
-            state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
-            await rt.save()
+          } catch {
+            rollbackFailed = true
           }
-        } catch {
-          rollbackFailed = true
         }
         if (rollbackFailed) {
           taintedCredentials.add(id)
           if (state.connectors?.[id] !== undefined) {
-            state.connectors = { ...(state.connectors ?? {}), [id]: { ...state.connectors[id], credentialsTainted: true } }
+            state.connectors = {
+              ...(state.connectors ?? {}),
+              [id]: { ...(prevConnector ?? state.connectors[id]), credentialsTainted: true },
+            }
             await rt.save().catch(() => {})
           }
         }
@@ -465,19 +486,36 @@ export function install(rt) {
       // Write-ahead taint marker before mutating secrets when pin/client changes:
       // if the process crashes or rollback fails mid-commit, a cold restart still
       // sees `credentialsTainted: true` on disk and refuses to send mixed credentials.
+      // If writing the WAL marker itself fails (before any secret changed), restore
+      // in-memory state cleanly without tainting the untouched connection.
       if (needsWalMarker) {
-        await saveState(id, { credentialsTainted: true })
-        // If `canCommit()` was lost during the WAL save before any secret changed,
-        // restore previous state and abort cleanly.
+        try {
+          await saveState(id, { credentialsTainted: true })
+        } catch (walError) {
+          if (prevConnector === undefined) {
+            if (state.connectors?.[id] !== undefined) {
+              const next = { ...(state.connectors ?? {}) }
+              delete next[id]
+              state.connectors = next
+            }
+          } else {
+            state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
+          }
+          throw walError
+        }
         if (typeof extra.canCommit === 'function' && !extra.canCommit()) {
           await rollback()
           return false
         }
       }
+      // Point of no return: claim exclusive commit phase synchronously (zero awaits
+      // before the first secret write) so external cancel/re-sign-in waits for this
+      // commit barrier instead of interleaving inside the secrets queue.
+      extra.onCommitStart?.()
       try {
-        await writeSecret(tokenSecretOf(id), tokens.access_token, purpose)
+        await writeSecretDirect(tokenSecretOf(id), tokens.access_token, prevSecrets.access !== undefined)
         if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-          await writeSecret(refreshSecretOf(id), tokens.refresh_token, purpose)
+          await writeSecretDirect(refreshSecretOf(id), tokens.refresh_token, prevSecrets.refresh !== undefined)
         } else if (prevSecrets.refresh !== undefined) {
           await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) })
         }
@@ -485,7 +523,7 @@ export function install(rt) {
         if (extra.client !== undefined) {
           const { clientSecret, ...clientRest } = extra.client
           if (typeof clientSecret === 'string' && clientSecret !== '') {
-            await writeSecret(clientSecretOf(id), clientSecret, purpose)
+            await writeSecretDirect(clientSecretOf(id), clientSecret, prevSecrets.client !== undefined)
           } else if (prevSecrets.client !== undefined) {
             await rt.secretEndpoint('secret-delete', { name: clientSecretOf(id) })
           }
@@ -530,6 +568,14 @@ export function install(rt) {
   })
 
   async function endPending(id, status, expectedPending) {
+    // If an external cancel/re-sign-in arrives after `finishTokens` already crossed
+    // its point of no return into secret writes, wait for the commit barrier to
+    // settle before tearing down so it cannot interleave with the secrets queue.
+    if (expectedPending === undefined) {
+      while (pendings.get(id)?.committing === true && credentialCommits.has(id)) {
+        await credentialCommits.get(id)
+      }
+    }
     const pending = pendings.get(id)
     if (expectedPending !== undefined && pending !== expectedPending) return false
     pendings.delete(id)
@@ -699,6 +745,7 @@ export function install(rt) {
         oauth: oauthPin,
         client: pending.pendingClient,
         canCommit: () => !stopped && pendings.get(id) === pending,
+        onCommitStart: () => { pending.committing = true },
       })
       if (!committed) return
       await endPending(id, undefined, pending)
