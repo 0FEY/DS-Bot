@@ -489,15 +489,50 @@ export function installReview(rt, memory) {
     if (typeof config.memoryReviewRetryMs === 'number' && config.memoryReviewRetryMs >= 0) return config.memoryReviewRetryMs
     return REVIEW_RETRY_BACKOFF_MS[Math.min(count - 1, REVIEW_RETRY_BACKOFF_MS.length - 1)]
   }
+  /** @type {Set<string>} */
+  const activeSessions = new Set()
+  const groupMembersActive = (roomId) => {
+    const room = rt.roomOf(roomId)
+    if (room !== undefined) {
+      for (const sid of Object.values(room.sessions ?? {})) {
+        if (activeSessions.has(sid)) return true
+      }
+    }
+    for (const [sid, owner] of rt.taskOwners ?? []) {
+      if (owner?.roomId === roomId && activeSessions.has(sid)) return true
+    }
+    return false
+  }
+  const groupBusy = roomId => rt.roomActive?.(roomId) === true || groupMembersActive(roomId)
+  // Whether the conversation a timed wake is for is mid-turn right now: a member
+  // who started work before the cooldown expired must not have the review read
+  // its in-flight lines and pass them before the turn settles.
+  const reviewBusy = seen => (seen.roomId === undefined
+    ? seen.sessionId !== undefined && activeSessions.has(seen.sessionId)
+    : groupBusy(seen.roomId))
+
+  // A timed wake — an automatic backoff retry or the one coalesced probe of new
+  // messages that arrived during a cooldown. The wake never bypasses the busy
+  // check a normal idle applies: when the conversation is mid-turn the wake is
+  // simply not queued, and the cooldown is still ended (`until` was zeroed before
+  // the call), so the turn's own idle event schedules the review at once when it
+  // finishes. Because nothing is retained, a skipped wake loses nothing: the same
+  // lines are read then, after the turn, not inside it.
+  function wakeReview(key, seen) {
+    if (stopped) return
+    if (reviewBusy(seen)) return
+    queueReview(seen)
+  }
+
   /** @type {Map<string, {since: number | undefined, through: number | undefined, count: number, until: number}>} */
   const reviewFailures = new Map()
-  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  /** @type {Map<string, {timer: ReturnType<typeof setTimeout>, kind: 'retry' | 'probe'}>} */
   const retryTimers = new Map()
   const clearFailure = (key) => {
     reviewFailures.delete(key)
     const timer = retryTimers.get(key)
     if (timer !== undefined) {
-      clearTimer(timer)
+      clearTimer(timer.timer)
       retryTimers.delete(key)
     }
   }
@@ -515,19 +550,27 @@ export function installReview(rt, memory) {
     const waitMs = retryBackoffFor(count)
     reviewFailures.set(key, { since: meta?.since, through, count, until: clockNow() + waitMs })
     const existing = retryTimers.get(key)
-    if (existing !== undefined) {
-      clearTimer(existing)
+    // A failure before any batch was read — a ledger that transiently cannot be
+    // read — is no reason to drop the one coalesced probe already armed for new
+    // messages: the probe stands for what the conversation holds, not for this
+    // failed attempt, and once retryMax is hit nothing would ever re-arm it, so
+    // cancelling it here would lose the wake for good. The probe keeps its
+    // original time; a failure that did read a batch supersedes it as before.
+    const preBatch = meta?.through === undefined
+    const keepProbe = preBatch && existing?.kind === 'probe'
+    if (existing !== undefined && !keepProbe) {
+      clearTimer(existing.timer)
       retryTimers.delete(key)
     }
-    if (stopped || seen === undefined || count >= retryMax) return
+    if (stopped || seen === undefined || count >= retryMax || keepProbe) return
     const timer = setTimer(() => {
       retryTimers.delete(key)
       const current = reviewFailures.get(key)
       if (current !== undefined) current.until = 0
-      if (!stopped) queueReview(seen)
+      wakeReview(key, seen)
     }, waitMs)
     timer.unref?.()
-    retryTimers.set(key, timer)
+    retryTimers.set(key, { timer, kind: 'retry' })
   }
 
   // A Bot's own chat, kept in its own memory. A context switch during the wait leaves
@@ -630,10 +673,10 @@ export function installReview(rt, memory) {
             retryTimers.delete(key)
             const current = reviewFailures.get(key)
             if (current !== undefined) current.until = 0
-            if (!stopped) queueReview(retrySeen)
+            wakeReview(key, retrySeen)
           }, Math.max(priorFail.until - clockNow(), 1))
           timer.unref?.()
-          retryTimers.set(key, timer)
+          retryTimers.set(key, { timer, kind: 'probe' })
         }
         return
       }
@@ -751,8 +794,8 @@ export function installReview(rt, memory) {
   const reviewTimers = new Map()
   /** @type {Map<string, ReturnType<typeof reviewOf>>} */
   const reviewQueue = new Map()
-  /** @type {Set<string>} */
-  const activeSessions = new Set()
+  /** @type {Set<string>} Keys with a chained execution still pending. */
+  const queuedRuns = new Set()
   let reviewChain = Promise.resolve()
   let reviewsRunning = 0
   let reviewController = new AbortController()
@@ -763,35 +806,33 @@ export function installReview(rt, memory) {
     clearTimer(entry.timer)
     reviewTimers.delete(key)
   }
-  const groupMembersActive = (roomId) => {
-    const room = rt.roomOf(roomId)
-    if (room !== undefined) {
-      for (const sid of Object.values(room.sessions ?? {})) {
-        if (activeSessions.has(sid)) return true
-      }
-    }
-    for (const [sid, owner] of rt.taskOwners ?? []) {
-      if (owner?.roomId === roomId && activeSessions.has(sid)) return true
-    }
-    return false
-  }
-  const groupBusy = roomId => rt.roomActive?.(roomId) === true || groupMembersActive(roomId)
 
   // A conversation waits in the line once: a later turn's copy of a group log joins
-  // the one that already waits.
+  // the one that already waits. A second queueing while an execution is already
+  // chained merges into it and is done; a queueing with none pending — possible
+  // when a busy conversation was skipped instead of executed — chains one, or the
+  // review that only waits in the line would never run.
   function queueReview(seen) {
     if (stopped || !reviewOn()) return
     const prior = reviewQueue.get(seen.key)
     if (prior !== undefined) {
       if (seen.room !== undefined) reviewQueue.set(seen.key, { ...seen, room: joinLogs(prior.room, seen.room) })
-      return
+      if (queuedRuns.has(seen.key)) return
+    } else {
+      reviewQueue.set(seen.key, seen)
     }
-    reviewQueue.set(seen.key, seen)
+    queuedRuns.add(seen.key)
     const { signal } = reviewController
     reviewChain = reviewChain.then(async () => {
+      queuedRuns.delete(seen.key)
       if (signal.aborted) return
       const waited = reviewQueue.get(seen.key)
       if (waited === undefined) return
+      // The busy check is re-run where the review actually starts, not only where
+      // it was queued: a turn that began while the review waited in the chain must
+      // not have its in-flight lines read and passed. The entry stays in the line,
+      // so the turn's idle event picks it up at once when the turn finishes.
+      if (reviewBusy(waited)) return
       reviewQueue.delete(seen.key)
       reviewsRunning += 1
       // One execution's failure metadata: `since` is the effective place the review

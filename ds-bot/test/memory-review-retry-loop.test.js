@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { format } from 'node:util'
 import { createRuntime } from '../index.js'
@@ -140,6 +140,10 @@ function start({
   // or is held (by awaiting); the file is only written once the hook allows it.
   const writeTextReal = async (path, text) => {
     await writeCursor?.(path, text)
+    // Same contract as the host's writeText: the folder is made when missing, so
+    // the first anchor write of a group with no reviewed.json yet does not fail
+    // with ENOENT before the review even reaches the model.
+    mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, text)
   }
   const rt = createRuntime(ctx, {
@@ -432,19 +436,43 @@ test('P1-1: multi-pass overflow with a failing cursor write is bounded and resum
   assert.equal(r.requests.length, 7, 'success clears both the overflow position and the failure state')
 })
 
+// Poll for a condition with a full macrotask at every step — an explicit
+// condition barrier, never a guess at how long some work takes.
+async function until(condition, what) {
+  for (let tries = 0; tries < 2_000; tries += 1) {
+    if (condition()) return
+    await settle(0)
+  }
+  throw new Error(`timed out waiting for ${what}`)
+}
+
 // P1-3: every reviewed.json mutation — cursor advance and archive-time key
 // deletion — goes through one serialized chain. An archive of bot b3 whose write
 // is slow must never overwrite the newer cursor of bot b2's concurrent review.
 test('P1-3: a slow archive write cannot regress a concurrent cursor advance', async (t) => {
   const log = chatLog()
+  // Explicit deferred barriers instead of any wall-clock settling:
+  // - `archiveWriteHeld` proves the archive's delete write is genuinely in flight
+  //   before the review even starts;
+  // - the journal row and the vanished pending file prove the review's memory
+  //   publish is complete, after which nothing but microtasks stands before its
+  //   cursor-write enqueue — so releasing the gate there guarantees the two writes
+  //   genuinely overlap inside the one chain.
   let releaseWrite
+  let archiveWriteHeld
+  const held = new Promise(resolve => { archiveWriteHeld = resolve })
   const gate = new Promise(resolve => { releaseWrite = resolve })
+  const writeOrder = []
   let writes = 0
-  const writeCursor = async () => {
+  const writeCursor = async (path, text) => {
     writes += 1
+    writeOrder.push(JSON.parse(text))
     // The archive's delete write is the first one through the chain; holding it
     // reproduces the race in which it used to land AFTER the review's advance.
-    if (writes === 1) await gate
+    if (writes === 1) {
+      archiveWriteHeld()
+      await gate
+    }
   }
   const r = start({
     cursors: { 'chat:b2': 9, 'chat:b3': 5 },
@@ -459,19 +487,32 @@ test('P1-3: a slow archive write cannot regress a concurrent cursor advance', as
   // Archive b3 first: its key deletion enters the serialized chain first, with the
   // stale snapshot { 'chat:b2': 9 } — and is held inside the write.
   const archiving = r.rt.archiveBotMemory('b3')
+  await held
   // b2's review runs meanwhile and advances 9 -> 11 behind the archive write.
   r.ctx.emit('agent/status', idleOf('b2'))
   r.clock.advance(0)
   await requestsReached(r, 1)
-  // Let the review finish everything up to its own cursor write, which waits
-  // behind the held archive write in the one chain.
-  await settle(100)
+  // Wait until the review's memory publish is durably done: its row is in the
+  // journal and the pending record is gone. From there the cursor-write enqueue is
+  // microtask work only, so the two macrotask drains below guarantee it is queued
+  // behind the held archive write before the gate opens — the overlap is real, not
+  // hoped for by a timeout.
+  const journalPath = join(r.home, 'memory', 'journal.jsonl')
+  const pendingPath = join(r.home, 'memory', 'pending.json')
+  await until(() => existsSync(journalPath) && readFileSync(journalPath, 'utf8').includes('"add"'), 'the review journal row')
+  await until(() => !existsSync(pendingPath), 'the pending record to clear')
+  await settle(0)
+  await settle(0)
   releaseWrite()
   await archiving
   await reviewed(r)
   // Serialization means the archive's older snapshot can never land after the
   // review's newer one: the disk must hold the advanced cursor without chat:b3.
   assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 11 }, 'the archive write must not regress the concurrent cursor advance')
+  // Deterministic write ordering: exactly two writes, the archive's stale snapshot
+  // strictly before the review's advance — and the review's snapshot itself proves
+  // the chain wrote the newest map, not a stale one.
+  assert.deepEqual(writeOrder, [{ 'chat:b2': 9 }, { 'chat:b2': 11 }], 'the archive write must land strictly before the cursor advance, both through the one chain')
   assert.match(r.read('bots', 'b2', 'MEMORY.md'), /Deploy on Fridays only/)
   assert.equal(existsSync(join(r.home, 'memory', 'bots', 'b3', 'MEMORY.md')), false, 'b3 memory is archived away')
 })
@@ -517,6 +558,16 @@ test('P1-4: a group ledger read failure during cooldown keeps the failure record
   await reviewed(r)
   assert.equal(r.requests.length, 1, 'a pre-batch failure must not reset the count: no fresh retry timer may fire')
 
+  // With the ledger healed, an idle carrying the UNCHANGED batch must still not
+  // call the model: this only holds when the failed batch's far end `through`
+  // survived the pre-batch failure — had it been clobbered, the unchanged batch
+  // would look new and probe on its own here.
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await reviewed(r)
+  r.clock.advance(0)
+  await settle(20)
+  assert.equal(r.requests.length, 1, 'the unchanged batch past retryMax must not probe: the preserved failure horizon still covers it')
+
   // A new user line past the preserved failure horizon may probe once. The probe
   // only runs because `through` survived the ledger failure — and it succeeds,
   // advancing the cursor past everything.
@@ -532,4 +583,132 @@ test('P1-4: a group ledger read failure during cooldown keeps the failure record
   assert.match(probePrompt, /needs a rollback plan/, 'the probe prompt contains the backlogged user line')
   assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 }, 'cursor advances past everything once recovered')
   assert.match(r.read('groups', 'r1', 'MEMORY.md'), /rollback plan/)
+})
+
+// R3 P1-1: after retryMax, new messages during the cooldown arm exactly one
+// coalesced probe wake. A transient pre-batch failure — the ledger unreadable —
+// triggered by a further idle before the cooldown ends must NOT cancel that armed
+// probe: the probe stands for the new messages, not for the failed attempt, and
+// with the count at retryMax nothing would ever re-arm it, so cancelling it would
+// lose the wake for good.
+test('R3 P1-1: a transient pre-batch ledger failure does not cancel an armed cooldown probe', async (t) => {
+  const replies = [
+    new Error('model is down'),
+    new Error('model is down'),
+    JSON.stringify({ changes: [{ op: 'add', text: 'The launch needs a rollback plan' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+
+  // Two failing model calls burn the full retry budget of 2.
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 1)
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 2)
+  assert.equal(r.requests.length, 2, 'retry budget exhausted at retryMax = 2')
+
+  // A new user line arrives during the cooldown: the idle itself is suppressed,
+  // but it arms the single coalesced probe wake.
+  const room = r.rt.state.rooms.r1
+  room.log.push({ who: 'User', text: 'The rollback plan must cover the database', seq: 5 })
+  room.seq = 5
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await reviewed(r)
+  assert.equal(r.requests.length, 2, 'the idle during the cooldown is suppressed')
+
+  // Before the cooldown ends, another idle hits a transient ledger read failure —
+  // a failure BEFORE any batch is read. It must leave the armed probe wake in
+  // place.
+  const originalLinesAfter = r.rt.groupLinesAfter
+  r.rt.groupLinesAfter = async () => { throw new Error('transient disk ledger read failed') }
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 3)
+  assert.equal(r.requests.length, 2, 'the pre-batch failure reaches no model call')
+  r.rt.groupLinesAfter = originalLinesAfter
+
+  // The probe wake fires at its original time although the failure count is at
+  // retryMax: exactly one probe runs, reads the backlogged lines, succeeds, and
+  // clears the failure state.
+  r.clock.advance(RETRY_MS + 50)
+  await requestsReached(r, 3)
+  await reviewed(r)
+  assert.equal(r.requests.length, 3, 'the armed probe wake must survive the pre-batch failure and fire once the cooldown ends')
+  const probePrompt = JSON.stringify(r.requests.at(-1))
+  assert.match(probePrompt, /rollback plan must cover the database/, 'the probe prompt contains the new user line')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 }, 'the probe advances the cursor past everything')
+  assert.match(r.read('groups', 'r1', 'MEMORY.md'), /rollback plan/)
+  r.clock.advance(RETRY_MS * 3)
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await reviewed(r)
+  assert.equal(r.requests.length, 3, 'the successful probe clears the failure state for good')
+})
+
+// R3 P1-2: a timed wake — backoff retry or cooldown probe — must never bypass the
+// busy check a normal idle applies. When a member starts a new turn before the
+// cooldown expires, the wake must NOT review mid-turn (reading in-flight lines
+// and passing the cursor over them before the turn settles); the review waits for
+// the turn's own idle and runs then.
+test('R3 P1-2: a timed wake defers to a busy member turn instead of reviewing mid-turn', async (t) => {
+  const replies = [
+    new Error('model is down'),
+    new Error('model is down'),
+    JSON.stringify({ changes: [{ op: 'add', text: 'The launch needs a rollback plan' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+
+  // The first failure arms a backoff retry timer.
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 1)
+  assert.equal(r.requests.length, 1)
+
+  // A member starts a new turn before the backoff ends. When the retry timer
+  // fires mid-turn it must NOT queue the review — and because the wake still ends
+  // the cooldown, the turn's own idle picks the review up at once when it finishes.
+  r.ctx.emit('agent/status', { agent: { id: 'g2' }, status: 'running' })
+  r.clock.advance(RETRY_MS + 50)
+  await reviewed(r)
+  r.clock.advance(0)
+  await settle(20)
+  assert.equal(r.requests.length, 1, 'the retry wake must not review while a member turn is running')
+  r.ctx.emit('agent/status', idleOf('g2'))
+  await failuresReached(r, 2)
+  assert.equal(r.requests.length, 2, 'the review runs as soon as the member turn goes idle')
+
+  // The retry budget is now exhausted. New messages during the cooldown arm the
+  // coalesced probe — but the member turn starts again before the cooldown ends,
+  // so the probe wake must defer exactly the same way.
+  const room = r.rt.state.rooms.r1
+  room.log.push({ who: 'User', text: 'The rollback plan must cover the database', seq: 5 })
+  room.seq = 5
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await reviewed(r)
+  assert.equal(r.requests.length, 2, 'the idle during the cooldown only arms the probe')
+  r.ctx.emit('agent/status', { agent: { id: 'g2' }, status: 'running' })
+  r.clock.advance(RETRY_MS + 50)
+  await reviewed(r)
+  r.clock.advance(0)
+  await settle(20)
+  assert.equal(r.requests.length, 2, 'the probe wake must not review while a member turn is running')
+  assert.deepEqual(JSON.parse(readFileSync(join(r.home, 'memory', 'reviewed.json'), 'utf8')), { 'group:r1': 0 }, 'the cursor never passed any in-flight line: only the first review anchor is on disk')
+
+  // The member turn ends: its idle schedules the review, the cooldown has ended,
+  // and the probe reads the backlog — the same lines, after the turn, not inside it.
+  r.ctx.emit('agent/status', idleOf('g2'))
+  await requestsReached(r, 3)
+  await reviewed(r)
+  assert.equal(r.requests.length, 3, 'the deferred probe runs once the group is idle')
+  const probePrompt = JSON.stringify(r.requests.at(-1))
+  assert.match(probePrompt, /rollback plan must cover the database/, 'the deferred probe reads the backlogged user line')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 }, 'cursor advances past everything once reviewed')
 })
