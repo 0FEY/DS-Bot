@@ -52,7 +52,12 @@ export function install(rt, host) {
   const connecting = new Map()
   const adding = new Map()
   const refreshing = new Map()
+  const inFlightSendRequests = new Set()
   let googleDiscovery
+
+  const conflictError = (message) => Object.assign(new Error(message), { code: 'bot/conflict', status: 409 })
+  const readOnlyError = (reason) => Object.assign(new Error(reason), { code: 'bot/read-only' })
+  const isEvictableRequest = (entry) => entry.status !== 'pending' && entry.status !== 'sending' && !inFlightSendRequests.has(entry.id)
 
   const invalidateSession = async (id) => {
     sessionGen.set(id, (sessionGen.get(id) ?? 0) + 1)
@@ -463,13 +468,13 @@ export function install(rt, host) {
           request.status = 'sent'
           request.settledAt = Date.now()
           list.push(request)
-          while (list.length > MAX_REQUESTS) { const at = list.findIndex(entry => entry.status !== 'pending'); list.splice(at === -1 ? 0 : at, 1) }
+          while (list.length > MAX_REQUESTS) { const at = list.findIndex(isEvictableRequest); list.splice(at === -1 ? 0 : at, 1) }
           await rt.save()
           return `Sent "${request.subject}" to ${request.to} from ${account.address}.`
         }
-        for (const old of list) if (old.status === 'pending') { old.status = 'canceled'; old.settledAt = Date.now() }
+        for (const old of list) if (old.status === 'pending' && !inFlightSendRequests.has(old.id)) { old.status = 'canceled'; old.settledAt = Date.now() }
         list.push(request)
-        while (list.length > MAX_REQUESTS) { const at = list.findIndex(entry => entry.status !== 'pending'); list.splice(at === -1 ? 0 : at, 1) }
+        while (list.length > MAX_REQUESTS) { const at = list.findIndex(isEvictableRequest); list.splice(at === -1 ? 0 : at, 1) }
         await rt.save()
         exec.concludeTurn?.()
         return `The send card for "${request.subject}" is on screen. Nothing is sent until the user presses Send; a note arrives with the answer.`
@@ -626,52 +631,227 @@ export function install(rt, host) {
       return mailView()
     },
     async 'mail-send-answer'(body) {
+      if (disposed) throw new Error('Mail connector is closed')
+      const readOnly = rt.readOnly?.()
+      if (readOnly !== undefined) throw readOnlyError(readOnly)
+      const requestId = String(body.requestId ?? '')
       const found = (() => {
         for (const [botId, list] of Object.entries(state.mailRequests ?? {})) {
-          const request = list.find(entry => entry.id === String(body.requestId ?? ''))
+          const request = list.find(entry => entry.id === requestId)
           if (request !== undefined) return { botId, request }
         }
         return undefined
       })()
-      if (found === undefined || found.request.status !== 'pending') throw new Error('This card was already answered')
+      if (found === undefined) throw conflictError('This card was already answered')
       const { botId, request } = found
-      if (body.fields && typeof body.fields === 'object' && !Array.isArray(body.fields)) {
-        if (typeof body.fields.to === 'string' && body.fields.to.trim() !== '') request.to = body.fields.to.trim()
-        if (typeof body.fields.cc === 'string') request.cc = body.fields.cc.trim()
-        if (typeof body.fields.bcc === 'string') request.bcc = body.fields.bcc.trim()
-        if (typeof body.fields.subject === 'string') request.subject = body.fields.subject.trim()
-        if (typeof body.fields.body === 'string') request.body = body.fields.body
-      }
-      if (typeof body.rule === 'string') {
-        applyRules({ mode: body.rule, botId, recipients: [request.to, request.cc, request.bcc].filter(Boolean).join(', ') })
-      }
-      if (body.choice !== 'send') {
-        request.status = 'canceled'; request.settledAt = Date.now()
-        await rt.save()
-        await tell(botId, `The user canceled sending "${request.subject}". Nothing was sent.`)
-        return true
-      }
-      const account = accounts()[request.account]
-      if (account === undefined) {
-        request.status = 'failed'; request.settledAt = Date.now()
-        await rt.save()
-        await tell(botId, `The account for "${request.subject}" is gone, so nothing was sent.`)
-        return true
-      }
+      if (inFlightSendRequests.has(request.id)) throw conflictError('This card is already being processed')
+      if (request.status === 'sending') throw conflictError('This card is already being sent')
+      if (request.status !== 'pending') throw conflictError('This card was already answered')
+      inFlightSendRequests.add(request.id)
       try {
-        const session = await connect(account)
-        const attachments = await resolveAttachments(request.dir, request.attachments)
-        await session.send({ to: request.to, cc: request.cc || undefined, bcc: request.bcc || undefined, subject: request.subject, text: request.body, attachments, ...(request.replyTo ? { inReplyTo: request.replyTo } : {}) })
-        request.status = 'sent'; request.settledAt = Date.now()
-        await rt.save()
-        await tell(botId, `The user sent "${request.subject}" to ${request.to} from ${account.address}.`)
-      } catch (error) {
-        request.status = 'failed'; request.settledAt = Date.now()
-        request.error = host.reason(error)
-        await rt.save()
-        await tell(botId, `Sending "${request.subject}" failed: ${request.error}. You can try mail_send again.`)
+        // Capture an immutable snapshot synchronously while holding the per-request
+        // lock and before any await so concurrent callers or mutations cannot alter
+        // recipients, subject, body, or attachments mid-flight.
+        const rawFields = body.fields && typeof body.fields === 'object' && !Array.isArray(body.fields) ? body.fields : undefined
+        const snapshot = Object.freeze({
+          to: typeof rawFields?.to === 'string' && rawFields.to.trim() !== '' ? rawFields.to.trim() : String(request.to ?? ''),
+          cc: typeof rawFields?.cc === 'string' ? rawFields.cc.trim() : String(request.cc ?? ''),
+          bcc: typeof rawFields?.bcc === 'string' ? rawFields.bcc.trim() : String(request.bcc ?? ''),
+          subject: typeof rawFields?.subject === 'string' ? rawFields.subject.trim() : String(request.subject ?? ''),
+          body: typeof rawFields?.body === 'string' ? rawFields.body : String(request.body ?? ''),
+          attachments: Object.freeze([...(Array.isArray(request.attachments) ? request.attachments : [])]),
+          dir: request.dir,
+          replyTo: request.replyTo,
+          accountId: request.account,
+        })
+        const ruleMode = typeof body.rule === 'string' ? body.rule : undefined
+
+        const prevRequest = {
+          to: request.to,
+          cc: request.cc,
+          bcc: request.bcc,
+          subject: request.subject,
+          body: request.body,
+          status: request.status,
+          settledAt: request.settledAt,
+          sendingAt: request.sendingAt,
+          error: request.error,
+        }
+        let prevMailSnapshot
+        let rulesApplied = false
+        const applySnapshotFields = () => {
+          request.to = snapshot.to
+          request.cc = snapshot.cc
+          request.bcc = snapshot.bcc
+          request.subject = snapshot.subject
+          request.body = snapshot.body
+        }
+        const applySnapshotAndRules = () => {
+          applySnapshotFields()
+          if (ruleMode !== undefined) {
+            const currentMail = state.connectors?.mail
+            prevMailSnapshot = currentMail === undefined ? undefined : {
+              ...currentMail,
+              ...(Array.isArray(currentMail.allowedRecipients) ? { allowedRecipients: [...currentMail.allowedRecipients] } : {}),
+              ...(Array.isArray(currentMail.noDraftFor) ? { noDraftFor: [...currentMail.noDraftFor] } : {}),
+            }
+            rulesApplied = true
+            applyRules({ mode: ruleMode, botId, recipients: [snapshot.to, snapshot.cc, snapshot.bcc].filter(Boolean).join(', ') })
+          }
+        }
+        const restoreRequestAndRules = () => {
+          request.to = prevRequest.to
+          request.cc = prevRequest.cc
+          request.bcc = prevRequest.bcc
+          request.subject = prevRequest.subject
+          request.body = prevRequest.body
+          request.status = prevRequest.status
+          if (prevRequest.settledAt === undefined) delete request.settledAt
+          else request.settledAt = prevRequest.settledAt
+          if (prevRequest.sendingAt === undefined) delete request.sendingAt
+          else request.sendingAt = prevRequest.sendingAt
+          if (prevRequest.error === undefined) delete request.error
+          else request.error = prevRequest.error
+          if (rulesApplied) {
+            rulesApplied = false
+            if (prevMailSnapshot === undefined) {
+              if (state.connectors && 'mail' in state.connectors) delete state.connectors.mail
+            } else {
+              state.connectors = { ...state.connectors, mail: prevMailSnapshot }
+            }
+          }
+        }
+
+        if (body.choice !== 'send') {
+          applySnapshotAndRules()
+          request.status = 'canceled'
+          request.settledAt = Date.now()
+          try {
+            await rt.save({ required: true })
+          } catch (error) {
+            restoreRequestAndRules()
+            throw error
+          }
+          await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`)
+          return true
+        }
+
+        const account = accounts()[snapshot.accountId]
+        if (account === undefined) {
+          applySnapshotAndRules()
+          request.status = 'failed'
+          request.settledAt = Date.now()
+          try {
+            await rt.save({ required: true })
+          } catch (error) {
+            restoreRequestAndRules()
+            throw error
+          }
+          await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          return true
+        }
+
+        // Phase 1: connect and resolve attachments strictly before persisting 'sending'
+        // or triggering the irreversible external send.
+        let session
+        let attachments
+        try {
+          session = await connect(account)
+          attachments = await resolveAttachments(snapshot.dir, snapshot.attachments)
+        } catch (error) {
+          const liveList = state.mailRequests?.[botId]
+          if (!Array.isArray(liveList) || !liveList.includes(request) || request.status !== 'pending') throw error
+          applySnapshotFields()
+          request.status = 'failed'
+          request.settledAt = Date.now()
+          request.error = host.reason(error)
+          try {
+            await rt.save({ required: true })
+          } catch (saveError) {
+            restoreRequestAndRules()
+            throw saveError
+          }
+          await tell(botId, `Sending "${snapshot.subject}" failed: ${request.error}. You can try mail_send again.`)
+          return true
+        }
+
+        // Phase 2: durable write-ahead marker BEFORE session.send() so a crash or
+        // post-send save failure can never leave the request 'pending' on disk.
+        const readOnlyBeforeWrite = rt.readOnly?.()
+        if (readOnlyBeforeWrite !== undefined) throw readOnlyError(readOnlyBeforeWrite)
+        const liveList = state.mailRequests?.[botId]
+        if (!Array.isArray(liveList) || !liveList.includes(request) || request.status !== 'pending') {
+          throw conflictError('This card was already answered')
+        }
+        const liveAccount = accounts()[snapshot.accountId]
+        if (liveAccount === undefined) {
+          applySnapshotAndRules()
+          request.status = 'failed'
+          request.settledAt = Date.now()
+          try {
+            await rt.save({ required: true })
+          } catch (error) {
+            restoreRequestAndRules()
+            throw error
+          }
+          await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          return true
+        }
+        applySnapshotAndRules()
+        request.status = 'sending'
+        request.sendingAt = Date.now()
+        delete request.error
+        try {
+          await rt.save({ required: true })
+        } catch (error) {
+          restoreRequestAndRules()
+          throw error
+        }
+
+        // Phase 3: irreversible external side effect using only the immutable snapshot.
+        try {
+          await session.send({
+            to: snapshot.to,
+            cc: snapshot.cc || undefined,
+            bcc: snapshot.bcc || undefined,
+            subject: snapshot.subject,
+            text: snapshot.body,
+            attachments,
+            ...(snapshot.replyTo ? { inReplyTo: snapshot.replyTo } : {}),
+          })
+        } catch (error) {
+          // Never revert to 'pending' once session.send() was invoked: the mail server
+          // may have accepted the message before throwing (e.g. post-DATA timeout).
+          request.status = 'failed'
+          request.settledAt = Date.now()
+          delete request.sendingAt
+          request.error = host.reason(error)
+          try {
+            await rt.save({ required: true })
+          } catch (saveError) {
+            rt.warn('ds-bot: mail send %s failed (%s), and saving failed status also failed: %s', request.id, request.error, host.reason(saveError))
+          }
+          await tell(botId, `Sending "${snapshot.subject}" failed: ${request.error}. You can try mail_send again.`)
+          return true
+        }
+
+        // Phase 4: persist terminal 'sent'. If saving fails after the mail was already
+        // transmitted, keep 'sent' in memory (disk already holds 'sending') and warn
+        // rather than rolling back to 'pending'.
+        request.status = 'sent'
+        request.settledAt = Date.now()
+        delete request.sendingAt
+        delete request.error
+        try {
+          await rt.save({ required: true })
+        } catch (saveError) {
+          rt.warn('ds-bot: mail send %s succeeded, but saving final status failed: %s', request.id, host.reason(saveError))
+        }
+        await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`)
+        return true
+      } finally {
+        inFlightSendRequests.delete(request.id)
       }
-      return true
     },
     async 'mail-sign-in-code'(body) {
       return googleCode(body)
@@ -876,7 +1056,7 @@ export function install(rt, host) {
       }
       await Promise.all(live.map(session => session.close?.().catch(() => {})))
     },
-    _internals: { sessions, refreshGoogle, mailSecretName },
+    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests },
   }
 }
 
