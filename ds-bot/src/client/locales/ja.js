@@ -1,6 +1,9 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Could not load earlier messages': '以前のメッセージを読み込めませんでした',
+  'Message is further back; scroll up to load more': 'さらに以前のメッセージです。上にスクロールして読み込んでください',
+  'Message not found in history': '履歴にこのメッセージが見つかりませんでした',
   'Recent Bots': '最近の Bot',
   'Open DS Bot': 'DS Bot を開く',
   'Settings…': '設定…',
@@ -889,6 +892,7 @@ export const JA = {
   "Delete {name}?": "{name} を削除しますか？",
   "Delete Bot": "Bot を削除",
   "Click again to delete. Its chats are archived.": "もう一度クリックすると削除します。チャット履歴はアーカイブされます。",
+  "{names} will have no admin.": "{names} の管理者がいなくなります。",
   "Removes the Bot from the team.": "この Bot をチームから削除します。",
   "Pick a model and {name} can start.": "モデルを選択すると {name} が稼働できるようになります。",
   "Permissions": "権限",

@@ -1,6 +1,9 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Could not load earlier messages': '이전 메시지를 불러올 수 없습니다',
+  'Message is further back; scroll up to load more': '더 이전 기록에 있는 메시지입니다. 위로 스크롤해 더 불러오세요',
+  'Message not found in history': '기록에서 메시지를 찾을 수 없습니다',
   'Recent Bots': '최근 Bot',
   'Open DS Bot': 'DS Bot 열기',
   'Settings…': '설정…',
@@ -906,6 +909,7 @@ export const KO = {
   'Delete {name}?': '{name}을(를) 삭제하시겠습니까?',
   'Delete Bot': 'Bot 삭제',
   'Click again to delete. Its chats are archived.': '삭제하려면 한 번 더 클릭하세요. 대화 내역은 보관됩니다.',
+  '{names} will have no admin.': '{names}에 관리자가 없어집니다.',
   'Removes the Bot from the team.': '이 Bot을 팀에서 제거합니다.',
   'Pick a model and {name} can start.': '모델을 선택하면 {name}이(가) 작업을 시작할 수 있습니다.',
   'Permissions': '권한',

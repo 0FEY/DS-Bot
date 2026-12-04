@@ -1,6 +1,9 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Could not load earlier messages': '无法加载更早的消息',
+  'Message is further back; scroll up to load more': '消息在更早的历史中，向上滚动可继续加载',
+  'Message not found in history': '历史记录中未找到该消息',
   'Recent Bots': '最近的 Bot',
   'Open DS Bot': '打开 DS Bot',
   'Settings…': '设置…',
@@ -795,6 +798,7 @@ export const ZH = {
   'Delete {name}?': '删除 {name}？',
   'Delete Bot': '删除 Bot',
   'Click again to delete. Its chats are archived.': '再点一次删除，它的对话会归档。',
+  '{names} will have no admin.': '{names} 将没有管理员。',
   'Removes the Bot from the team.': '把这个 Bot 从团队里移除。',
   'Pick a model and {name} can start.': '选好模型，{name} 就能开始工作。',
   'Permissions': '权限',

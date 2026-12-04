@@ -109,7 +109,7 @@ export function CommandPalette({ start, token, roster, actions, useSessions }) {
     return {
       key: `${id}:${turn}`, title: bot?.name ?? room?.name ?? t('Bot'), subtitle: snippet,
       avatar: bot ? h(BotAvatar, { bot, size: 24, badge: false, live: false }) : h(RoomAvatar, { room, roster, size: 24 }),
-      run: () => actions.openSession(id, { turn, snippet, role, ...(synthetic ? { synthetic } : {}), ...(room ? { group: true } : {}), ...(messageId ? { messageId } : {}) }),
+      run: () => actions.openSession(id, { turn, snippet, role, ...(synthetic ? { synthetic } : {}), ...(room ? { group: true, sessionIds: [...new Set([room.sessionId, room.id, ...(room.ownParts ?? [])].filter(Boolean))] } : {}), ...(messageId ? { messageId } : {}) }),
     }
   })
   if (messages.length) sections.push([t('Messages'), messages])

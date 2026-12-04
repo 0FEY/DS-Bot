@@ -1,6 +1,9 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'Could not load earlier messages': 'No se pudieron cargar los mensajes anteriores',
+  'Message is further back; scroll up to load more': 'El mensaje está más atrás; desplázate hacia arriba para cargar más',
+  'Message not found in history': 'No se encontró el mensaje en el historial',
   'Recent Bots': 'Bots recientes',
   'Open DS Bot': 'Abrir DS Bot',
   'Settings…': 'Ajustes…',
@@ -906,6 +909,7 @@ export const ES = {
   'Delete {name}?': '¿Eliminar a {name}?',
   'Delete Bot': 'Eliminar Bot',
   'Click again to delete. Its chats are archived.': 'Haz clic de nuevo para eliminar. Sus chats se archivarán.',
+  '{names} will have no admin.': 'Sin administrador: {names}.',
   'Removes the Bot from the team.': 'Elimina al Bot del equipo.',
   'Pick a model and {name} can start.': 'Elige un modelo y {name} podrá empezar.',
   'Permissions': 'Permisos',
