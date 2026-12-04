@@ -427,10 +427,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     return resolved ?? live.cwd
   }
 
+  // The folder a running CLI was started in, or nothing when no process holds one. The saved
+  // record is not the answer here: it is where the last run started, which a Bot that changed its
+  // work folder has moved on from. A process that died on its own still has its live entry until
+  // the idle sweep reaps it, so its engine session decides.
   sessionCwd(sessionId, route) {
-    const live = this.live.get(sessionId)
-    if (live?.route === route && live?.cwd !== undefined) return live.cwd
-    return this.deps.record(sessionId)?.cwd
+    const live = this.live.get(String(sessionId))
+    if (live?.route === route && live?.engineSession !== undefined && live.engineSession.dead !== true && live?.cwd !== undefined) return live.cwd
+    return undefined
   }
 
   async resolveModel(route, model) {
@@ -509,7 +513,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         : () => this.deps.presetFor?.(sessionId)
     let spec = this.specOf(route)
     if (spec === undefined) {
-      const existing = this.live.get(sessionId)
+      const existing = this.live.get(String(sessionId))
       if (existing !== undefined) await this.closeLive(existing)
       throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     }
@@ -529,12 +533,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     spec = this.specOf(route)
     if (spec === undefined) {
-      const existing = this.live.get(sessionId)
+      const existing = this.live.get(String(sessionId))
       if (existing !== undefined) await this.closeLive(existing)
       throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
     }
     const resolveSecrets = () => spec.kind === 'codex' ? this.deps.secretEnvForSession?.(sessionId) ?? {} : {}
-    let live = this.live.get(sessionId)
+    let live = this.live.get(String(sessionId))
     let orphanedPending
     let carriedContext
     if (live !== undefined && !live.dead && live.route === route) {
@@ -721,7 +725,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       else live.events.push(event)
     }
     live.next = () => (live.events.length > 0 ? Promise.resolve(live.events.shift()) : new Promise(resolve => live.waiters.push(resolve)))
-    this.live.set(sessionId, live)
+    this.live.set(String(sessionId), live)
     return live
   }
 
@@ -823,7 +827,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // {used, size, compactions} of a Session's CLI session; `used` is undefined while
   // the CLI has not said how full it is since it last condensed.
   contextOf(sessionId) {
-    const live = this.live.get(sessionId)
+    const live = this.live.get(String(sessionId))
     const record = live === undefined ? this.deps.record(sessionId) : undefined
     const context = live?.context ?? record?.context
     const compactions = live?.compactions ?? record?.compactions ?? 0
@@ -851,7 +855,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.closeFailure = { type: 'error', error }
       void this.stopTurn(live, error.message)
     }
-    if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
+    if (this.live.get(String(live.sessionId)) === live) this.live.delete(String(live.sessionId))
     this.approvalDecisions.delete(String(live.sessionId))
     live.engine.forget?.(live.sessionId)
     if (error !== undefined && Object.hasOwn(live, 'handedBefore')) this.rollbackUnread(live, live.sessionId)
@@ -948,7 +952,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // and its record stay, so opening that part again resumes it.
   async closeSession(sessionId, reason = 'the conversation moved on') {
     const key = String(sessionId)
-    const live = this.live.get(key)
+    const live = this.live.get(String(key))
     if (live !== undefined) {
       this.stopTurn(live, reason)
       await this.closeLive(live, { idle: true })
@@ -969,7 +973,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const fromId = String(fromSessionId ?? '')
     const toId = String(toSessionId ?? '')
     if (fromId === '' || toId === '') return undefined
-    const sourceLive = this.live.get(fromId)
+    const sourceLive = this.live.get(String(fromId))
     const sourceRecord = this.deps.record(fromId)
     const route = sourceLive?.route ?? sourceRecord?.route
     const sourceCliId = sourceLive?.cliSessionId ?? sourceRecord?.cliSessionId
@@ -2171,7 +2175,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   async note(sessionId, text, signal, { interruptSuspended = false } = {}) {
     let promptDispatched = false
     try {
-      const live = interruptSuspended ? this.live.get(sessionId) : undefined
+      const live = interruptSuspended ? this.live.get(String(sessionId)) : undefined
       if (live?.spec.kind === 'codex' && live.state === 'suspended') {
         signal?.throwIfAborted()
         const turnId = live.turnTag
@@ -2198,7 +2202,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Session has no process for is opened for it and let go of after, so the next turn
   // opens it again with its own tools and instructions.
   async maintain(sessionId, signal, work, { retryCliFlags = 2 } = {}) {
-    let live = this.live.get(sessionId)
+    let live = this.live.get(String(sessionId))
     const record = live === undefined ? this.deps.record(sessionId) : undefined
     if (live === undefined && record?.cliSessionId === undefined) throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
     if (live?.spec.kind === 'codex' && live.state === 'idle' && live.pending.size === 0) {
@@ -2427,7 +2431,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // request serves a Bot rather than one of its conversations.
   async ask(sessionId, { system, prompt, signal, route: named, model: namedModel, kind, retryCliFlags = 2 }) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
-    const record = named !== undefined ? { route: named, model: namedModel } : this.live.get(sessionId) ?? this.deps.record(sessionId)
+    const record = named !== undefined ? { route: named, model: namedModel } : this.live.get(String(sessionId)) ?? this.deps.record(sessionId)
     const route = record?.route
     const spec = route === undefined ? undefined : this.specOf(route)
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
