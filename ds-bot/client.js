@@ -59268,6 +59268,17 @@ function renderSidebarEntry(entry, rowProps, markedUnread, onDragStart) {
   return entry.kind === "bot" ? (0, import_react53.createElement)(BotRow, { key: entry.item.id, ...rowProps, bot: entry.item, marked: markedUnread[entry.item.id] === true, onDragStart }) : entry.kind === "room" ? (0, import_react53.createElement)(RoomRow, { key: entry.item.id, ...rowProps, room: entry.item, marked: markedUnread[entry.item.id] === true, onDragStart }) : (0, import_react53.createElement)(AgentRow, { key: entry.item.id, ...rowProps, agent: entry.item, marked: markedUnread[entry.item.id] === true, onDragStart });
 }
 var entrySessionIds = (entry) => entry.kind === "bot" ? [currentPart(entry.item)] : entry.kind === "room" ? [entry.item.sessionId ?? entry.item.id] : entry.item.sessions ?? [];
+function pileFaces(bots, roster, parsedStatuses) {
+  const running = new Map(parsedStatuses.map(([id, run2]) => [id, run2 === 1]));
+  const face = (bot, rank, line) => ({ bot, rank, title: [bot.name, line].filter(Boolean).join(" · ") });
+  return bots.map((bot) => {
+    const w = waitsOf(roster, { botId: bot.id });
+    if (w.blocking) return face(bot, 0, waitLineOf(w.blocking));
+    if (w.any) return face(bot, 1, waitLineOf(w.deferred));
+    if (running.get(currentPart(bot))) return face(bot, 2, t("Working"));
+    return face(bot, 3);
+  }).sort((a, b2) => a.rank - b2.rank).slice(0, 3);
+}
 function SectionBlock({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps;
   const input = (0, import_react53.useRef)(null);
@@ -59328,6 +59339,7 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
   const hasBotUnread = useReadSectionBotCompletions((unread) => [...shownBotParts].some((id) => id !== activeSession && unread[id] === true));
   const hasUnread = hasBotUnread || parsedStatuses.some(([id, , unread]) => unread === 1 && id !== activeSession) || shownEntries.some((entry) => markedUnread[entry.item.id] === true && entry !== activeEntry);
   const statusKind = hasAlert ? "alert" : hasWorking ? "working" : hasUnread ? "unread" : null;
+  const faces = section.collapsed && botsInSec.length > 0 ? pileFaces(botsInSec, roster, parsedStatuses) : [];
   const toggle = () => {
     void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !section.collapsed })).catch((error) => actions.reportError(error, "section"));
   };
@@ -59434,7 +59446,7 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
           section.collapsed && botsInSec.length > 0 ? (0, import_react53.createElement)(
             "span",
             { className: "bt-sec-pile", "aria-hidden": true },
-            botsInSec.slice(0, 3).map((bot) => (0, import_react53.createElement)("span", { key: bot.id, className: "bt-sec-pile-item" }, (0, import_react53.createElement)(BotMark, { bot, size: 18 }))),
+            faces.map(({ bot, title }) => (0, import_react53.createElement)("span", { key: bot.id, className: "bt-sec-pile-item", title }, (0, import_react53.createElement)(BotMark, { bot, size: 18 }))),
             botsInSec.length > 3 ? (0, import_react53.createElement)("span", { className: "bt-sec-pile-more" }, `+${botsInSec.length - 3}`) : null
           ) : null,
           section.collapsed && statusKind ? (0, import_react53.createElement)("span", { className: "bt-sec-status", "data-kind": statusKind, "aria-hidden": true }, statusKind === "alert" ? "?" : null) : null

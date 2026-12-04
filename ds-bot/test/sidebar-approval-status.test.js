@@ -490,6 +490,43 @@ test('a collapsed sidebar section surfaces alert status for pending learning and
   assert.equal(walk(hiddenOnly, node => classes(node).includes('bt-sec-status')).length, 0)
 })
 
+test('a collapsed section pile shows Bots that need the user first, then working Bots, and names their state', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(['approval', 'a1', { botId: 'dee' }]),
+    statusMap: new Map([['cy', { running: true }]]),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'cy', 'ana'])
+  assert.match(faces[0].props.title, /Dee.*Waiting for your approval/)
+  assert.match(faces[1].props.title, /Cy.*Working/)
+  assert.equal(faces[2].props.title, 'Ana')
+  assert.equal(textOf(walk(pile, node => classes(node).includes('bt-sec-pile-more'))), '+1')
+  assert.equal(pile.props['aria-hidden'], true)
+})
+
+test('a collapsed section pile puts a Bot stopped on the user before Bots with only deferred cards', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(
+      ['learning', 'p1', { botId: 'ana' }],
+      ['learning', 'p2', { botId: 'ben' }],
+      ['learning', 'p3', { botId: 'cy' }],
+      ['question', 'q1', { botId: 'dee', sessionId: 'dee' }],
+    ),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'ana', 'ben'])
+  assert.equal(faces[0].props.title, 'Dee · Waiting for your answer')
+  assert.equal(faces[1].props.title, 'Ana · Waiting for your approval')
+})
+
 test('a background task approval does not mask a foreground question, and still shows approval when idle', () => {
   const ops = {
     id: 'ops', name: 'Ops', createdAt: 1,

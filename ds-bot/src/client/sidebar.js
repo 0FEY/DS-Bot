@@ -352,6 +352,20 @@ const entrySessionIds = entry => (
       : entry.item.sessions ?? []
 )
 
+// The folded pile shows who is stopped on the user first, then who has a deferred card, then who
+// is working; ties keep the section order.
+function pileFaces(bots, roster, parsedStatuses) {
+  const running = new Map(parsedStatuses.map(([id, run]) => [id, run === 1]))
+  const face = (bot, rank, line) => ({ bot, rank, title: [bot.name, line].filter(Boolean).join(' · ') })
+  return bots.map((bot) => {
+    const w = waitsOf(roster, { botId: bot.id })
+    if (w.blocking) return face(bot, 0, waitLineOf(w.blocking))
+    if (w.any) return face(bot, 1, waitLineOf(w.deferred))
+    if (running.get(currentPart(bot))) return face(bot, 2, t('Working'))
+    return face(bot, 3)
+  }).sort((a, b) => a.rank - b.rank).slice(0, 3)
+}
+
 function SectionBlock({ section, entries, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps
   const input = useRef(null)
@@ -416,6 +430,7 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
   const hasUnread = hasBotUnread || parsedStatuses.some(([id, , unread]) => unread === 1 && id !== activeSession)
     || shownEntries.some(entry => markedUnread[entry.item.id] === true && entry !== activeEntry)
   const statusKind = hasAlert ? 'alert' : hasWorking ? 'working' : hasUnread ? 'unread' : null
+  const faces = section.collapsed && botsInSec.length > 0 ? pileFaces(botsInSec, roster, parsedStatuses) : []
   const toggle = () => {
     void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !section.collapsed })).catch(error => actions.reportError(error, 'section'))
   }
@@ -479,7 +494,7 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
         h('span', { className: 'bt-sec-tail' },
           section.collapsed && botsInSec.length > 0
             ? h('span', { className: 'bt-sec-pile', 'aria-hidden': true },
-                botsInSec.slice(0, 3).map(bot => h('span', { key: bot.id, className: 'bt-sec-pile-item' }, h(BotMark, { bot, size: 18 }))),
+                faces.map(({ bot, title }) => h('span', { key: bot.id, className: 'bt-sec-pile-item', title }, h(BotMark, { bot, size: 18 }))),
                 botsInSec.length > 3 ? h('span', { className: 'bt-sec-pile-more' }, `+${botsInSec.length - 3}`) : null)
             : null,
           section.collapsed && statusKind
