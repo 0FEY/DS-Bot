@@ -963,10 +963,19 @@ export function install(rt) {
       const identity = getAppIdentity(result)
       const stableKey = stableIdentityOf(identity)
       if (handle !== undefined && (identity.name !== undefined || stableKey !== undefined)) {
+        const apps = appsOfSession(sessionId)
+        const existing = apps.get(`handle:${handle}`)
+        const sameRecordedApp = existing !== undefined && (
+          (identity.id !== undefined && nonEmpty(existing.id) !== undefined)
+            ? nonEmpty(existing.id) === identity.id
+            : (stableKey !== undefined && existing.key === stableKey)
+        )
         const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
           ? flight.selector
           : undefined
         const aliasPaths = [...new Set([
+          ...(sameRecordedApp && Array.isArray(existing.selectorPaths) ? existing.selectorPaths : []),
+          ...(sameRecordedApp ? [nonEmpty(existing.path)] : []),
           nonEmpty(flight?.consent?.path),
           nonEmpty(flight?.consentPath),
           selectorPath,
@@ -979,7 +988,7 @@ export function install(rt) {
           ...(aliasPaths.length > 0 ? { selectorPaths: aliasPaths } : {}),
           pid: result.pid ?? undefined,
         }
-        appsOfSession(sessionId).set(`handle:${handle}`, app)
+        apps.set(`handle:${handle}`, app)
       }
       return
     }
@@ -2648,6 +2657,7 @@ export function install(rt) {
   const revokeApp = async (botId, appKey) => {
     const collectRevokeAliases = (grantId, grantPath, wantedName) => {
       const aliases = new Set([appKey])
+      const grantPathOnly = new Set()
       const addSelectorAlias = (raw) => {
         const norm = normName(raw)
         if (norm !== '') aliases.add(`selector:${norm}`)
@@ -2656,9 +2666,17 @@ export function install(rt) {
       }
       const addPathOnlyAlias = (raw) => {
         const norm = normName(raw)
-        if (norm !== '') aliases.add(`pathonly:${norm}`)
+        if (norm !== '') {
+          const key = `pathonly:${norm}`
+          aliases.add(key)
+          grantPathOnly.add(key)
+        }
         const bundle = typeof raw === 'string' ? raw.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
-        if (bundle !== undefined) aliases.add(`pathonly:${normName(bundle)}`)
+        if (bundle !== undefined) {
+          const key = `pathonly:${normName(bundle)}`
+          aliases.add(key)
+          grantPathOnly.add(key)
+        }
       }
       addSelectorAlias(appKey)
       if (grantId !== undefined) {
@@ -2680,9 +2698,9 @@ export function install(rt) {
         if (candidate === undefined) return false
         if (candidate === appKey || (grantPath !== undefined && candidate === grantPath)) return true
         const candidateNorm = normName(candidate)
-        if (candidateNorm !== '' && aliases.has(`pathonly:${candidateNorm}`)) return true
+        if (candidateNorm !== '' && grantPathOnly.has(`pathonly:${candidateNorm}`)) return true
         const bundle = candidate.match(/^(.*\.app)(?:\/|$)/i)?.[1]
-        if (bundle !== undefined && aliases.has(`pathonly:${normName(bundle)}`)) return true
+        if (bundle !== undefined && grantPathOnly.has(`pathonly:${normName(bundle)}`)) return true
         return false
       }
       const matchesApp = (app) => {
@@ -2707,6 +2725,7 @@ export function install(rt) {
           aliases.add(key)
           for (const revokeKey of revokeKeysOf(app)) {
             if (grantId !== undefined && (revokeKey.startsWith('pathonly:') || revokeKey.startsWith('noid-name:'))) continue
+            if (revokeKey.startsWith('pathonly:') && !grantPathOnly.has(revokeKey)) continue
             if (grantPath !== undefined && revokeKey.startsWith('nopath-name:')) continue
             aliases.add(revokeKey)
           }

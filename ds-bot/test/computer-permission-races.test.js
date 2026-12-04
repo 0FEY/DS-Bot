@@ -2890,3 +2890,66 @@ test('R29: revoking a path-only alias grant clears handle and once decision even
   assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'deny' }), true)
   assert.equal((await getTask2).isError, true)
 })
+
+test('R30: repeat getApp on same handle preserves selectorPaths for same app, and alias revoke does not cascade to sibling bundleId under same canonical .app', async (t) => {
+  const aliasPath = '/Applications/Aliases/SuiteA.app/Contents/MacOS/SuiteA'
+  const canonicalA = '/Applications/Suite.app/Contents/MacOS/SuiteA'
+  const canonicalB = '/Applications/Suite.app/Contents/MacOS/SuiteB'
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'background',
+    apps: {
+      [aliasPath]: { name: 'Suite A Alias', path: aliasPath, grantedAt: 1 },
+    },
+  })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // 1) Acquire handle h-a for App A via aliasPath with 'once', then re-fetch SAME handle via bundleId (no prompt).
+  const execGetA1 = { name: 'cua', arguments: { method: 'getApp', params: { selector: aliasPath } }, agent: { id: 'w1' }, callId: 'c-r30-a1', token: Symbol('tR30A1') }
+  assert.equal((await gate(execGetA1, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTaskA1 = track(execGetA1, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r30-a', name: 'Suite A', bundleId: 'com.suite.a', executablePath: canonicalA, running: true },
+  }))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const askA = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: askA.id, answer: 'once' }), true)
+  assert.equal((await getTaskA1).isError, false)
+
+  // Repeat getApp by bundleId returning the same handle h-r30-a (already 'once' approved, no prompt).
+  const execGetA2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.suite.a' } }, agent: { id: 'w1' }, callId: 'c-r30-a2', token: Symbol('tR30A2') }
+  assert.equal((await gate(execGetA2, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const resA2 = await track(execGetA2, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r30-a', name: 'Suite A', bundleId: 'com.suite.a', executablePath: canonicalA, running: true },
+  }))
+  assert.equal(resA2.isError, false)
+
+  // 2) Record sibling App B (different bundleId, same canonical .app bundle) AFTER App A.
+  const execGetB = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.suite.b' } }, agent: { id: 'w1' }, callId: 'c-r30-b1', token: Symbol('tR30B1') }
+  assert.equal((await gate(execGetB, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTaskB = track(execGetB, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r30-b', name: 'Suite B', bundleId: 'com.suite.b', executablePath: canonicalB, running: true },
+  }))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const askB = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: askB.id, answer: 'once' }), true)
+  assert.equal((await getTaskB).isError, false)
+
+  // 3) Revoke A's alias path-only grant:
+  //    - A's handle h-r30-a MUST be revoked (selectorPaths survived the repeat getApp).
+  //    - B's handle h-r30-b MUST stay valid (fixed grantPathOnly prevents cascading via canonical Suite.app).
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: aliasPath }), true)
+
+  const execUseA = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r30-a', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r30-ua', token: Symbol('tR30UA') }
+  const useAGate = await gate(execUseA, async () => ({ kind: 'allow' }))
+  assert.equal(useAGate.kind, 'deny')
+  assert.match(useAGate.reason, /revoked/i)
+
+  const execUseB = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r30-b', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r30-ub', token: Symbol('tR30UB') }
+  assert.equal((await gate(execUseB, async () => ({ kind: 'allow' }))).kind, 'allow')
+  let ranB = 0
+  const useBRes = await track(execUseB, async () => { ranB += 1; return { isError: false, value: { ok: true } } })
+  assert.equal(useBRes.isError, false)
+  assert.equal(ranB, 1)
+})
