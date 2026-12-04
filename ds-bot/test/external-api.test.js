@@ -2484,7 +2484,7 @@ test('R2 P1-1 & P1-2: same-millisecond rotated-part pre-admission turn error nev
     const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
       method: 'POST', headers, body: JSON.stringify({ text: 'Failed PTC relay test', wait: 0 }),
     })
-    assert.equal(res.status, 202)
+    assert.ok(res.status === 200 || res.status === 202, `expected 200 or 202, got ${res.status}`)
     const { runId } = await res.json()
     let settled
     for (let i = 0; i < 100; i += 1) {

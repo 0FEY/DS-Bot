@@ -878,21 +878,24 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     const { call, stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
     t.after(stop)
     await rt.load()
-    const archivedSet = new Set(['s1', 'r3'])
-    ctx.workspaceRegistry.archivedSessionIds = archivedSet
+    const archivedSet = new Set(['m1', 'r3'])
+    ctx.workspaceRegistry.archivedSessionIds = [...archivedSet]
+    const syncArchived = () => { ctx.workspaceRegistry.archivedSessionIds = [...archivedSet] }
     let releaseFirstUnarchive
     const firstUnarchiveStarted = new Promise((resolve) => {
       const realArchive = ctx.workspaceRegistry.archiveSession
       ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
         await realArchive(sid, opts)
         archivedSet.add(sid)
+        syncArchived()
       }
       ctx.workspaceRegistry.unarchiveSession = async (sid) => {
-        if (sid === 's1') {
+        if (sid === 'm1') {
           resolve()
           await new Promise(r => { releaseFirstUnarchive = r })
         }
         archivedSet.delete(sid)
+        syncArchived()
       }
     })
     // Trigger restoreCurrent() BEFORE deleteRoom() enters rt.deletingRooms.
