@@ -3908,8 +3908,12 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
             entry.external ? h('span', { className: 'dsb-preset-badge' }, entry.kind === 'theme' ? t('Theme') : t('UI')) : null,
             entry.source === 'local' ? h('span', { className: 'dsb-plug-ver' }, t('Local')) : null,
             entry.packageName ? h('span', { className: 'dsb-plug-ver' }, entry.packageName) : null,
-            h('span', { className: 'dsb-ui-plug-status', 'data-status': entry.killed ? 'error' : (entry.consentRequired ? 'waiting' : entry.status) }, uiPluginStatusLabel(entry))),
-          entry.error ? h('span', { className: 'dsb-plug-note', 'data-tone': 'error', role: 'alert' }, entry.error) : null),
+            h('span', { className: 'dsb-ui-plug-status', 'data-status': entry.killed ? 'error' : (entry.consentRequired ? 'warn' : entry.status) }, uiPluginStatusLabel(entry))),
+          entry.error ? h('span', {
+            className: 'dsb-plug-note',
+            'data-tone': entry.consentRequired && !entry.killed ? 'warn' : 'error',
+            ...(entry.consentRequired && !entry.killed ? {} : { role: 'alert' }),
+          }, entry.error) : null),
         entry.consentRequired && !entry.killed
           ? h('div', { className: 'bt-set-control' },
             h('button', {

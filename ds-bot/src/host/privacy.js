@@ -5570,6 +5570,8 @@ export function install(rt) {
       join(rt.home, 'usage.sqlite-wal'),
       join(rt.home, 'usage.sqlite-shm'),
       join(rt.home, 'usage.sqlite-journal'),
+      join(rt.home, 'plugin-kill-list.json'),
+      join(rt.home, 'ui-plugin-consent.json'),
       join(rt.home, '.env'),
       ...dshRoots.flatMap(root => [join(root, '.credentials.yaml'), join(root, '.env')]),
     ].filter(Boolean)
@@ -5727,7 +5729,7 @@ export function install(rt) {
         }
         // Only apply bare-filename substring fallback when cwd is the exact protected root
         // itself (never an ancestor like `$HOME`), and never for generic `.env` prose strings.
-        const homeFileNames = ['secrets.json', 'secrets.lock', 'state.json', 'state.lock', 'chat-index.sqlite', 'usage.sqlite']
+        const homeFileNames = ['secrets.json', 'secrets.lock', 'state.json', 'state.lock', 'chat-index.sqlite', 'usage.sqlite', 'plugin-kill-list.json', 'ui-plugin-consent.json']
         const dshFileNames = ['.credentials.yaml', 'credentials']
         const mentionsHomeFile = flats.some(flat => homeFileNames.some(f => flat.includes(f)))
         const mentionsDshFile = flats.some(flat => dshFileNames.some(f => flat.includes(f)))

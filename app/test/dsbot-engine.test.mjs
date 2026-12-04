@@ -10,7 +10,7 @@ import * as connectionPlugin from '@deepseek-ai/dsh-client-connection'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as enginePlugin from '../engine/index.js'
 import { createUiPluginsResource, discoverUiPlugins, grantLocalUiPluginConsent, inspectPackageUiMeta } from '../engine/ui-plugins.js'
-import { hashUiPluginTree } from '../engine/ui-plugin-gate.js'
+import { hashUiPluginTree, readUiPluginConsentStore, satisfiesSemverRange } from '../engine/ui-plugin-gate.js'
 
 const { createUiResource, resolveDistDir, shouldUseNativeDirectoryPicker } = enginePlugin
 
@@ -725,6 +725,169 @@ describe('dsbot-engine UI static resource', () => {
       ))
       assert.equal(exemptedFileRes.status, 200)
       assert.match(await exemptedFileRes.text(), /incompat-ui-bundle/)
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('drop-in UI plugin gate hashes node_modules entries, enforces version-scoped and post-approval kill-list, serializes concurrent consent, and fails closed on corrupt lock', async () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'ds-bot-ui-gate-deep-'))
+    try {
+      const uiDir = join(pluginRoot, 'ui-plugins')
+      const botHome = join(pluginRoot, 'bot-home')
+      const nmDir = join(uiDir, 'nm-plugin')
+      const verHitDir = join(uiDir, 'ver-hit')
+      const verSafeDir = join(uiDir, 'ver-safe')
+      const verUnknownDir = join(uiDir, 'ver-unknown')
+      const concADir = join(uiDir, 'conc-a')
+      const concBDir = join(uiDir, 'conc-b')
+      const scopedBundleDir = join(pluginRoot, 'scoped-bundle')
+
+      mkdirSync(botHome, { recursive: true })
+      mkdirSync(join(nmDir, 'node_modules', 'pkg'), { recursive: true })
+      mkdirSync(verHitDir, { recursive: true })
+      mkdirSync(verSafeDir, { recursive: true })
+      mkdirSync(verUnknownDir, { recursive: true })
+      mkdirSync(concADir, { recursive: true })
+      mkdirSync(concBDir, { recursive: true })
+      mkdirSync(join(scopedBundleDir, 'ui'), { recursive: true })
+
+      // 1. Entry inside node_modules MUST be hashed and drift-checked on serve & manifest.
+      writeFileSync(join(nmDir, 'manifest.json'), JSON.stringify({
+        id: 'nm-plugin',
+        name: 'NM Plugin',
+        entry: './node_modules/pkg/index.js',
+      }))
+      writeFileSync(join(nmDir, 'node_modules', 'pkg', 'index.js'), 'export function apply() { return "v1" }')
+
+      await grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:nm-plugin' })
+      const nmSnap = await discoverUiPlugins({ uiPluginsDir: uiDir, botHome })
+      const nmDesc = nmSnap.plugins.find(p => p.id === 'local:nm-plugin')
+      assert.equal(nmDesc?.gateStatus, 'granted')
+      assert.ok(nmDesc?.url)
+
+      const authGate = request => (request.headers.get('cookie') === 'dsh=1' ? undefined : new Response('unauthorized', { status: 401 }))
+      const nmResource = createUiPluginsResource({ getSnapshot: async () => nmSnap, authorizeRequest: authGate })
+      assert.equal((await nmResource(new Request(`http://127.0.0.1:4123${nmDesc.url}`, { headers: { cookie: 'dsh=1' } }))).status, 200)
+
+      // Tamper ONLY inside node_modules/pkg/index.js: file serve must 403 and manifest must drift.
+      writeFileSync(join(nmDir, 'node_modules', 'pkg', 'index.js'), 'export function apply() { return "v2-tampered" }')
+      const tamperedNm = await nmResource(new Request(`http://127.0.0.1:4123${nmDesc.url}`, { headers: { cookie: 'dsh=1' } }))
+      assert.equal(tamperedNm.status, 403, 'modifying node_modules entry after approval must fail closed')
+      const driftedNmSnap = await discoverUiPlugins({ uiPluginsDir: uiDir, botHome })
+      const driftedNmDesc = driftedNmSnap.plugins.find(p => p.id === 'local:nm-plugin')
+      assert.equal(driftedNmDesc?.gateStatus, 'consent-required')
+      assert.equal(driftedNmDesc?.consentDrifted, true)
+      assert.equal(driftedNmDesc?.url, undefined)
+
+      // 2. Semver range kill-list matching (exact, range, case-insensitive id, scoped bundle, unknown version).
+      assert.equal(satisfiesSemverRange('1.2.3', '1.2.3'), true)
+      assert.equal(satisfiesSemverRange('1.5.0', '>=1.0.0 <2.0.0'), true)
+      assert.equal(satisfiesSemverRange('2.0.0', '>=1.0.0 <2.0.0'), false)
+      assert.equal(satisfiesSemverRange('1.4.2', '^1.2.0'), true)
+      assert.equal(satisfiesSemverRange('0.2.5', '^0.2.3'), true)
+      assert.equal(satisfiesSemverRange('0.3.0', '^0.2.3'), false)
+      assert.equal(satisfiesSemverRange('1.2.9', '~1.2.3'), true)
+      assert.equal(satisfiesSemverRange('1.3.0', '~1.2.3'), false)
+      assert.equal(satisfiesSemverRange('2.1.0', '1.0.0 || >=2.0.0 <2.5.0'), true)
+      assert.equal(satisfiesSemverRange(null, '>=1.0.0'), false)
+      assert.equal(satisfiesSemverRange(null, '*'), true)
+
+      writeFileSync(join(verHitDir, 'package.json'), JSON.stringify({
+        name: 'Ver-Hit',
+        version: '1.2.3',
+        dsBot: { ui: { id: 'Ver-Hit', entry: './index.js' } },
+      }))
+      writeFileSync(join(verHitDir, 'index.js'), 'export function apply() {}')
+      writeFileSync(join(verSafeDir, 'package.json'), JSON.stringify({
+        name: 'ver-safe',
+        version: '2.0.1',
+        dsBot: { ui: { id: 'ver-safe', entry: './index.js' } },
+      }))
+      writeFileSync(join(verSafeDir, 'index.js'), 'export function apply() {}')
+      writeFileSync(join(verUnknownDir, 'manifest.json'), JSON.stringify({
+        id: 'ver-unknown',
+        entry: './index.js',
+      }))
+      writeFileSync(join(verUnknownDir, 'index.js'), 'export function apply() {}')
+      writeFileSync(join(scopedBundleDir, 'package.json'), JSON.stringify({
+        name: '@Scope/Evil-UI',
+        version: '1.3.0',
+        dsBot: { ui: { entry: './ui/index.js' } },
+      }))
+      writeFileSync(join(scopedBundleDir, 'ui', 'index.js'), 'export function apply() {}')
+
+      writeFileSync(join(botHome, 'plugin-kill-list.json'), JSON.stringify({
+        schemaVersion: 1,
+        sources: {
+          official: {
+            schemaVersion: 1,
+            issuedAt: new Date().toISOString(),
+            entries: [
+              { id: 'local:ver-hit', versions: '>=1.0.0 <2.0.0', reason: 'Bad 1.x range' },
+              { id: 'local:ver-safe', versions: '>=1.0.0 <2.0.0', reason: 'Only 1.x bad' },
+              { id: 'local:ver-unknown', versions: '1.2.3', reason: 'Exact 1.2.3 bad' },
+              { id: '@scope/evil-ui', versions: '^1.2.0', reason: 'Scoped bundle revoked' },
+            ],
+          },
+        },
+      }))
+
+      await assert.rejects(
+        () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:Ver-Hit' }),
+        /Bad 1\.x range/,
+      )
+      await grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:ver-safe' })
+      await grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:ver-unknown' })
+
+      const verSnap = await discoverUiPlugins({
+        uiPluginsDir: uiDir,
+        botHome,
+        bundles: [{ name: '@Scope/Evil-UI', enabled: true }],
+        resolveBundleDir: name => (name === '@Scope/Evil-UI' ? scopedBundleDir : null),
+      })
+      assert.equal(verSnap.plugins.find(p => p.id === 'local:Ver-Hit')?.killed, true)
+      assert.equal(verSnap.plugins.find(p => p.id === 'local:ver-safe')?.gateStatus, 'granted')
+      assert.equal(verSnap.plugins.find(p => p.id === 'local:ver-unknown')?.gateStatus, 'granted')
+      assert.equal(verSnap.plugins.find(p => p.id === 'bundle:@Scope/Evil-UI')?.killed, true)
+
+      // 3. Post-approval kill-list update must block /api/ui-plugins/files/* even against cached snapshot.
+      const verSafeDesc = verSnap.plugins.find(p => p.id === 'local:ver-safe')
+      const verResource = createUiPluginsResource({ getSnapshot: async () => verSnap, authorizeRequest: authGate })
+      assert.equal((await verResource(new Request(`http://127.0.0.1:4123${verSafeDesc.url}`, { headers: { cookie: 'dsh=1' } }))).status, 200)
+      writeFileSync(join(botHome, 'plugin-kill-list.json'), JSON.stringify({
+        schemaVersion: 1,
+        sources: {
+          official: {
+            schemaVersion: 1,
+            issuedAt: new Date().toISOString(),
+            entries: [{ id: 'local:ver-safe', versions: '>=2.0.0', reason: 'Revoked after approval' }],
+          },
+        },
+      }))
+      const postKillRes = await verResource(new Request(`http://127.0.0.1:4123${verSafeDesc.url}`, { headers: { cookie: 'dsh=1' } }))
+      assert.equal(postKillRes.status, 403, 'newly written kill-list entry must block cached file serve')
+      assert.equal((await postKillRes.json()).code, 'killed')
+
+      // 4. Concurrent approvals serialize cleanly without losing either record.
+      writeFileSync(join(concADir, 'manifest.json'), JSON.stringify({ id: 'conc-a', entry: './index.js' }))
+      writeFileSync(join(concADir, 'index.js'), 'export function apply() { return "a" }')
+      writeFileSync(join(concBDir, 'manifest.json'), JSON.stringify({ id: 'conc-b', entry: './index.js' }))
+      writeFileSync(join(concBDir, 'index.js'), 'export function apply() { return "b" }')
+      await Promise.all([
+        grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:conc-a' }),
+        grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:conc-b' }),
+      ])
+      const storedConsent = await readUiPluginConsentStore(botHome)
+      assert.ok(storedConsent['local:conc-a']?.fingerprint, 'concurrent approval A must be preserved')
+      assert.ok(storedConsent['local:conc-b']?.fingerprint, 'concurrent approval B must be preserved')
+
+      // 5. Corrupt state.lock fails closed (refuses consent writes).
+      writeFileSync(join(botHome, 'state.lock'), '{not-valid-json')
+      await assert.rejects(
+        () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:conc-a' }),
+        /read-only/i,
+      )
     } finally {
       rmSync(pluginRoot, { recursive: true, force: true })
     }

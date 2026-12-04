@@ -308,6 +308,9 @@ async function readLocalDropInCandidate(dir, fallbackSlug) {
   if (!PLUGIN_ID_RE.test(rawId)) {
     throw new Error(`Invalid UI plugin id "${rawId}"`)
   }
+  const version = typeof raw?.version === 'string' && raw.version.trim() !== ''
+    ? raw.version.trim()
+    : (typeof spec?.version === 'string' && spec.version.trim() !== '' ? spec.version.trim() : null)
   const id = `local:${rawId}`
   const packageName = !hasManifest && typeof raw?.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : null
   const parsed = await parseUiPluginSpec({
@@ -318,7 +321,7 @@ async function readLocalDropInCandidate(dir, fallbackSlug) {
     source: 'local',
     packageName,
   })
-  return { id, rawId, packageName, parsed }
+  return { id, rawId, packageName, version, parsed }
 }
 
 /**
@@ -369,7 +372,7 @@ export async function discoverUiPlugins({
       try {
         const candidate = await readLocalDropInCandidate(dir, fallbackSlug)
         if (!candidate) continue
-        const { id, rawId, packageName, parsed } = candidate
+        const { id, rawId, packageName, version, parsed } = candidate
         recordId = id
         recordName = parsed.descriptor.name || fallbackSlug
         if (seenIds.has(id)) continue
@@ -377,7 +380,7 @@ export async function discoverUiPlugins({
         const killIds = [id, rawId, ...(packageName ? [packageName] : [])]
         if (parsed.descriptor.kind === 'esm') {
           const { hash: contentHash } = await hashUiPluginTree(parsed.rootDir)
-          const killed = matchUiPluginKillList(killListEntries, { ids: killIds, contentHash })
+          const killed = matchUiPluginKillList(killListEntries, { ids: killIds, version, contentHash })
           if (killed) {
             seenIds.add(id)
             pushed = true
@@ -392,6 +395,7 @@ export async function discoverUiPlugins({
           }
           const fingerprint = uiPluginConsentFingerprint({
             id,
+            version,
             entry: parsed.normalizedEntry,
             pages: parsed.descriptor.pages,
             inject: parsed.descriptor.inject,
@@ -421,9 +425,16 @@ export async function discoverUiPlugins({
             gateStatus: 'granted',
             contentHash,
           })
-          roots.set(id, { rootDir: parsed.rootDir, expectedHash: contentHash, gated: true })
+          roots.set(id, {
+            rootDir: parsed.rootDir,
+            expectedHash: contentHash,
+            gated: true,
+            botHome,
+            killIds,
+            version,
+          })
         } else {
-          const killed = matchUiPluginKillList(killListEntries, { ids: killIds })
+          const killed = matchUiPluginKillList(killListEntries, { ids: killIds, version })
           seenIds.add(id)
           pushed = true
           if (killed) {
@@ -481,7 +492,11 @@ export async function discoverUiPlugins({
           packageName: pkgName,
         })
         seenIds.add(id)
-        const killed = matchUiPluginKillList(killListEntries, { ids: [id, pkgName] })
+        const bundleVersion = typeof meta.pkg?.version === 'string' && meta.pkg.version.trim() !== ''
+          ? meta.pkg.version.trim()
+          : (typeof bundle?.version === 'string' && bundle.version.trim() !== '' ? bundle.version.trim() : null)
+        const bundleKillIds = [id, pkgName]
+        const killed = matchUiPluginKillList(killListEntries, { ids: bundleKillIds, version: bundleVersion })
         if (killed) {
           plugins.push({
             ...stripExecutableFields(parsed.descriptor),
@@ -492,7 +507,16 @@ export async function discoverUiPlugins({
           continue
         }
         plugins.push(parsed.descriptor)
-        if (parsed.descriptor.url) roots.set(id, { rootDir: parsed.rootDir, expectedHash: null, gated: false })
+        if (parsed.descriptor.url) {
+          roots.set(id, {
+            rootDir: parsed.rootDir,
+            expectedHash: null,
+            gated: false,
+            botHome,
+            killIds: bundleKillIds,
+            version: bundleVersion,
+          })
+        }
       } catch (error) {
         seenIds.add(id)
         plugins.push({
@@ -566,13 +590,14 @@ export async function grantLocalUiPluginConsent({ uiPluginsDir, botHome, id, wri
   const { hash: contentHash } = await hashUiPluginTree(matched.parsed.rootDir)
   const killListEntries = await loadUiPluginKillList(botHome)
   const killIds = [matched.id, matched.rawId, ...(matched.packageName ? [matched.packageName] : [])]
-  const killed = matchUiPluginKillList(killListEntries, { ids: killIds, contentHash })
+  const killed = matchUiPluginKillList(killListEntries, { ids: killIds, version: matched.version, contentHash })
   if (killed) {
     throw new UiPluginGateError('killed', killErrorMessage(killed), 403)
   }
 
   const fingerprint = uiPluginConsentFingerprint({
     id: matched.id,
+    version: matched.version,
     entry: matched.parsed.normalizedEntry,
     pages: matched.parsed.descriptor.pages,
     inject: matched.parsed.descriptor.inject,
@@ -603,6 +628,7 @@ function parseEncodedPluginRelPath(rawRel) {
       seg === ''
       || seg === '.'
       || seg === '..'
+      || seg === '.git'
       || seg.includes('/')
       || seg.includes('\\')
       || seg.includes(':')
@@ -748,9 +774,13 @@ export function createUiPluginsResource({ getSnapshot, authorizeRequest, grantCo
     }
 
     if (typeof rootEntry === 'object' && rootEntry?.gated === true && typeof rootEntry.expectedHash === 'string') {
+      // Best-effort pre-serve re-verification (detects drift or newly written kill-list revocations
+      // between manifest fetch and file serve; does not eliminate concurrent-disk-mutation TOCTOU).
+      let liveHash = null
       try {
         const live = await hashUiPluginTree(rootDir)
-        if (live.hash !== rootEntry.expectedHash) {
+        liveHash = live.hash
+        if (liveHash !== rootEntry.expectedHash) {
           return new Response(JSON.stringify({
             error: 'Local UI plugin files changed since last approval.',
             code: 'consent-required',
@@ -763,6 +793,38 @@ export function createUiPluginsResource({ getSnapshot, authorizeRequest, grantCo
         return new Response(JSON.stringify({
           error: error?.message ?? 'Local UI plugin verification failed.',
           code: error?.code ?? 'verification-failed',
+        }), {
+          status: 403,
+          headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      }
+      if (rootEntry.botHome && Array.isArray(rootEntry.killIds)) {
+        const liveKills = await loadUiPluginKillList(rootEntry.botHome)
+        const killed = matchUiPluginKillList(liveKills, {
+          ids: rootEntry.killIds,
+          version: rootEntry.version ?? null,
+          contentHash: liveHash,
+        })
+        if (killed) {
+          return new Response(JSON.stringify({
+            error: killErrorMessage(killed),
+            code: 'killed',
+          }), {
+            status: 403,
+            headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+          })
+        }
+      }
+    } else if (typeof rootEntry === 'object' && rootEntry?.botHome && Array.isArray(rootEntry.killIds)) {
+      const liveKills = await loadUiPluginKillList(rootEntry.botHome)
+      const killed = matchUiPluginKillList(liveKills, {
+        ids: rootEntry.killIds,
+        version: rootEntry.version ?? null,
+      })
+      if (killed) {
+        return new Response(JSON.stringify({
+          error: killErrorMessage(killed),
+          code: 'killed',
         }), {
           status: 403,
           headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },

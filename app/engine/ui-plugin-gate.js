@@ -2,25 +2,30 @@
 //
 // Mirrors `ds-bot/src/host/plugins/{content-hash,consent,kill-list}.js` without cross-package
 // imports so `dsbot-engine` stays self-contained when packed inside `app/node_modules/dsbot-engine`:
-//   - Deterministic SHA-256 over the resolved plugin tree (NFC-sorted, symlink-escape fail-closed,
-//     bounded file/byte limits, rejects special files like FIFOs/sockets).
-//   - Canonical SHA-256 consent fingerprint binding id, entry, pages, inject, and contentHash.
-//   - Additive evaluation against `<DSH_HOME>/bot/plugin-kill-list.json` (written by `ds-bot`).
-//   - Atomic consent persistence in `<DSH_HOME>/bot/ui-plugin-consent.json` with read-only guard.
+//   - Deterministic SHA-256 over the entire resolved drop-in plugin tree (NFC-sorted, symlink-escape
+//     fail-closed, bounded file/byte limits, rejects special files like FIFOs/sockets, and hashes
+//     every directory including `node_modules` so no executable file can hide outside the digest).
+//   - Canonical SHA-256 consent fingerprint binding id, version, entry, pages, inject, and contentHash.
+//   - Additive evaluation against `<DSH_HOME>/bot/plugin-kill-list.json` (by id, contentHash, `*`,
+//     and semver version ranges).
+//   - Serialized, atomic consent persistence in `<DSH_HOME>/bot/ui-plugin-consent.json` with
+//     Windows rename retries and fail-closed read-only lock detection.
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, readFileSync } from 'node:fs'
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, unlink, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { hostname } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export const UI_PLUGIN_HASH_LIMITS = Object.freeze({
   maxFiles: 5000,
   maxBytes: 256 * 1024 * 1024,
 })
 
-const SKIP_DIR_CONTENTS = new Set(['node_modules', '.git'])
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 const CONSENT_FILE = 'ui-plugin-consent.json'
 const KILL_LIST_FILE = 'plugin-kill-list.json'
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const consentWriteChains = new Map()
 
 export class UiPluginGateError extends Error {
   constructor(code, message, status = 403) {
@@ -77,8 +82,9 @@ async function hashFileDigest(filePath, remaining) {
 }
 
 /**
- * Compute a deterministic SHA-256 digest over the resolved UI plugin directory tree.
- * Rejects escaping symlinks, unsupported special files, and oversized trees fail-closed.
+ * Compute a deterministic SHA-256 digest over the entire resolved UI plugin directory tree.
+ * Includes `node_modules` and all subdirectories so no servable file escapes the consent hash;
+ * rejects escaping symlinks, unsupported special files, and oversized trees fail-closed.
  */
 export async function hashUiPluginTree(dir, {
   maxFiles = UI_PLUGIN_HASH_LIMITS.maxFiles,
@@ -132,9 +138,7 @@ export async function hashUiPluginTree(dir, {
       if (stat.isDirectory()) {
         updateField(hash, 'dir')
         updateField(hash, rel)
-        if (!SKIP_DIR_CONTENTS.has(entry.name)) {
-          await walk(full)
-        }
+        await walk(full)
         continue
       }
       if (!stat.isFile()) {
@@ -173,15 +177,176 @@ function canonicalize(value) {
 /**
  * Canonical SHA-256 consent fingerprint for a drop-in local ESM UI plugin.
  */
-export function uiPluginConsentFingerprint({ id, entry, pages, inject, contentHash }) {
+export function uiPluginConsentFingerprint({ id, version = null, entry, pages, inject, contentHash }) {
   const canonical = {
     contentHash: typeof contentHash === 'string' && contentHash ? contentHash.toLowerCase() : null,
     entry: typeof entry === 'string' && entry ? entry : null,
     id: typeof id === 'string' && id ? id : null,
     inject: cleanSortedList(inject),
     pages: cleanSortedList(pages),
+    version: typeof version === 'string' && version.trim() ? version.trim() : null,
   }
   return createHash('sha256').update(canonicalize(canonical), 'utf8').digest('hex')
+}
+
+// --- Lightweight semver range evaluator (node-semver compatible subset for kill-list ranges) ---
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+const PARTIAL_RE = /^v?(\d+|x|X|\*)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+function parseSemver(raw) {
+  if (typeof raw !== 'string') return null
+  const m = SEMVER_RE.exec(raw.trim())
+  if (!m) return null
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3])
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null
+  const prerelease = m[4] ? m[4].split('.').map(p => (/^\d+$/.test(p) ? Number(p) : p)) : []
+  return { major, minor, patch, prerelease }
+}
+
+function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major
+  if (a.minor !== b.minor) return a.minor - b.minor
+  if (a.patch !== b.patch) return a.patch - b.patch
+  const ap = a.prerelease
+  const bp = b.prerelease
+  if (ap.length === 0 && bp.length === 0) return 0
+  if (ap.length === 0) return 1
+  if (bp.length === 0) return -1
+  const len = Math.max(ap.length, bp.length)
+  for (let i = 0; i < len; i += 1) {
+    if (i >= ap.length) return -1
+    if (i >= bp.length) return 1
+    const ai = ap[i]
+    const bi = bp[i]
+    if (ai === bi) continue
+    const aNum = typeof ai === 'number'
+    const bNum = typeof bi === 'number'
+    if (aNum && bNum) return ai - bi
+    if (aNum) return -1
+    if (bNum) return 1
+    return ai < bi ? -1 : 1
+  }
+  return 0
+}
+
+function isWildcard(part) {
+  return part === undefined || part === '*' || part === 'x' || part === 'X'
+}
+
+function parsePartial(raw) {
+  const m = PARTIAL_RE.exec(raw.trim())
+  if (!m) return null
+  const major = isWildcard(m[1]) ? null : Number(m[1])
+  const minor = isWildcard(m[2]) ? null : Number(m[2])
+  const patch = isWildcard(m[3]) ? null : Number(m[3])
+  const prerelease = m[4] ? m[4].split('.').map(p => (/^\d+$/.test(p) ? Number(p) : p)) : []
+  return { major, minor, patch, prerelease }
+}
+
+function makeVer(major, minor, patch, prerelease = []) {
+  return { major, minor, patch, prerelease }
+}
+
+function expandToken(token) {
+  if (!token || token === '*' || token === 'x' || token === 'X') return []
+  const opMatch = /^(<=|>=|<|>|=|\^|~)\s*(.+)$/.exec(token)
+  const op = opMatch ? opMatch[1] : '='
+  const body = opMatch ? opMatch[2] : token
+  const p = parsePartial(body)
+  if (!p) return null
+  if (p.major === null) return op === '=' || op === '>=' || op === '<=' ? [] : null
+
+  const maj = p.major
+  const min = p.minor ?? 0
+  const pat = p.patch ?? 0
+
+  if (op === '^') {
+    const low = makeVer(maj, min, pat, p.prerelease)
+    let high
+    if (maj > 0) high = makeVer(maj + 1, 0, 0, [0])
+    else if (p.minor === null) high = makeVer(1, 0, 0, [0])
+    else if (min > 0) high = makeVer(0, min + 1, 0, [0])
+    else if (p.patch === null) high = makeVer(0, 1, 0, [0])
+    else high = makeVer(0, 0, pat + 1, [0])
+    return [{ op: '>=', ver: low }, { op: '<', ver: high }]
+  }
+  if (op === '~') {
+    const low = makeVer(maj, min, pat, p.prerelease)
+    const high = p.minor === null ? makeVer(maj + 1, 0, 0, [0]) : makeVer(maj, min + 1, 0, [0])
+    return [{ op: '>=', ver: low }, { op: '<', ver: high }]
+  }
+  if (p.minor === null) {
+    if (op === '=') return [{ op: '>=', ver: makeVer(maj, 0, 0) }, { op: '<', ver: makeVer(maj + 1, 0, 0, [0]) }]
+    if (op === '<=') return [{ op: '<', ver: makeVer(maj + 1, 0, 0, [0]) }]
+    if (op === '>') return [{ op: '>=', ver: makeVer(maj + 1, 0, 0) }]
+    if (op === '<') return [{ op: '<', ver: makeVer(maj, 0, 0, [0]) }]
+    return [{ op: '>=', ver: makeVer(maj, 0, 0) }]
+  }
+  if (p.patch === null) {
+    if (op === '=') return [{ op: '>=', ver: makeVer(maj, min, 0) }, { op: '<', ver: makeVer(maj, min + 1, 0, [0]) }]
+    if (op === '<=') return [{ op: '<', ver: makeVer(maj, min + 1, 0, [0]) }]
+    if (op === '>') return [{ op: '>=', ver: makeVer(maj, min + 1, 0) }]
+    if (op === '<') return [{ op: '<', ver: makeVer(maj, min, 0, [0]) }]
+    return [{ op: '>=', ver: makeVer(maj, min, 0) }]
+  }
+  return [{ op, ver: makeVer(maj, min, pat, p.prerelease) }]
+}
+
+function testComparator(v, comp) {
+  const c = compareSemver(v, comp.ver)
+  if (comp.op === '=') return c === 0
+  if (comp.op === '>') return c > 0
+  if (comp.op === '>=') return c >= 0
+  if (comp.op === '<') return c < 0
+  if (comp.op === '<=') return c <= 0
+  return false
+}
+
+function satisfiesClause(v, clause) {
+  const trimmed = clause.trim()
+  if (trimmed === '' || trimmed === '*') return v.prerelease.length === 0
+  const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(trimmed)
+  let comps
+  if (hyphen) {
+    const low = expandToken(`>=${hyphen[1]}`)
+    const high = expandToken(`<=${hyphen[2]}`)
+    if (!low || !high) return false
+    comps = [...low, ...high]
+  } else {
+    // Normalize spaces after operators (`>= 1.0.0` -> `>=1.0.0`).
+    const normalized = trimmed.replace(/([<>]=?|=|\^|~)\s+/g, '$1')
+    const tokens = normalized.split(/\s+/).filter(Boolean)
+    comps = []
+    for (const token of tokens) {
+      const expanded = expandToken(token)
+      if (expanded === null) return false
+      comps.push(...expanded)
+    }
+  }
+  for (const comp of comps) {
+    if (!testComparator(v, comp)) return false
+  }
+  if (v.prerelease.length > 0) {
+    const sameTupleHasPre = comps.some(comp => (
+      comp.ver.prerelease.length > 0
+      && comp.ver.major === v.major
+      && comp.ver.minor === v.minor
+      && comp.ver.patch === v.patch
+    ))
+    if (!sameTupleHasPre) return false
+  }
+  return true
+}
+
+export function satisfiesSemverRange(version, range) {
+  if (typeof range !== 'string' || range.trim() === '') return false
+  if (range.trim() === '*') return true
+  const parsed = parseSemver(version)
+  if (!parsed) return false
+  return range.split('||').some(clause => satisfiesClause(parsed, clause))
 }
 
 /**
@@ -223,9 +388,14 @@ export async function loadUiPluginKillList(botHome) {
 }
 
 /**
- * Match a UI plugin against merged kill-list entries by candidate ids and/or content hash.
+ * Match a UI plugin against merged kill-list entries by candidate ids, content hash, and semver range.
+ * Mirrors `ds-bot/src/host/plugins/kill-list.js` `evaluateKillEntry`:
+ *   1. Exact content-hash match wins regardless of version.
+ *   2. `versions === '*'` kills every version (including unknown versions).
+ *   3. Other `versions` ranges match exact semver only (unknown versions never satisfy them).
+ *   4. An entry with neither `versions` nor `contentHashes` is a blanket kill for that id.
  */
-export function matchUiPluginKillList(entries, { ids = [], contentHash = null } = {}) {
+export function matchUiPluginKillList(entries, { ids = [], version = null, contentHash = null } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return null
   const needles = new Set(ids.map(id => String(id ?? '').trim().toLowerCase()).filter(Boolean))
   const hashNeedle = typeof contentHash === 'string' && SHA256_HEX_RE.test(contentHash.toLowerCase())
@@ -235,8 +405,13 @@ export function matchUiPluginKillList(entries, { ids = [], contentHash = null } 
   for (const entry of entries) {
     if (!needles.has(entry.id)) continue
     if (hashNeedle && entry.contentHashes.includes(hashNeedle)) return entry
-    if (entry.versions === '*') return entry
-    if (!entry.versions && entry.contentHashes.length === 0) return entry
+    if (entry.versions) {
+      if (entry.versions === '*') return entry
+      if (version && satisfiesSemverRange(version, entry.versions)) return entry
+      continue
+    }
+    if (entry.contentHashes.length > 0) continue
+    return entry
   }
   return null
 }
@@ -279,7 +454,8 @@ function pidAlive(pid) {
 }
 
 /**
- * Conservative check for whether another live host process currently owns `<botHome>/state.lock`.
+ * Fail-closed check for whether another host currently owns `<botHome>/state.lock`.
+ * Treats another live PID, another hostname, or an unreadable/corrupt lock file as locked.
  */
 export function isBotHomeLockedByOther(botHome) {
   if (typeof botHome !== 'string' || botHome.trim() === '') return false
@@ -287,37 +463,72 @@ export function isBotHomeLockedByOther(botHome) {
   if (!existsSync(lockPath)) return false
   try {
     const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-    if (typeof lock?.pid === 'number' && lock.pid !== process.pid && pidAlive(lock.pid)) {
+    if (!lock || typeof lock !== 'object') return true
+    if (typeof lock.host === 'string' && lock.host !== '' && lock.host !== hostname()) {
       return true
     }
-  } catch { /* unreadable lock falls through to caller's writable check */ }
-  return false
+    if (typeof lock.pid === 'number' && lock.pid !== process.pid && pidAlive(lock.pid)) {
+      return true
+    }
+    return false
+  } catch {
+    // Fail closed when a lock file exists but cannot be parsed (e.g. concurrent write or corruption).
+    return true
+  }
+}
+
+async function atomicReplace(tempPath, targetPath) {
+  const maxAttempts = process.platform === 'win32' ? 6 : 2
+  let lastError
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await rename(tempPath, targetPath)
+      return
+    } catch (error) {
+      lastError = error
+      if (!RETRYABLE_RENAME_CODES.has(error?.code) || attempt === maxAttempts - 1) throw error
+      await new Promise(resolveDelay => setTimeout(resolveDelay, 25 * (attempt + 1)))
+    }
+  }
+  throw lastError
 }
 
 /**
- * Atomically persist one local UI plugin consent record in `<botHome>/ui-plugin-consent.json`.
+ * Serialized, atomic persistence of one local UI plugin consent record in `<botHome>/ui-plugin-consent.json`.
  */
-export async function writeUiPluginConsentRecord(botHome, id, { fingerprint, contentHash, grantedAt = new Date().toISOString() }, { writable } = {}) {
+export function writeUiPluginConsentRecord(botHome, id, { fingerprint, contentHash, grantedAt = new Date().toISOString() }, { writable } = {}) {
   if (typeof botHome !== 'string' || botHome.trim() === '') {
-    throw new UiPluginGateError('no-bot-home', 'Cannot save UI plugin approval without a Bot data directory.', 500)
-  }
-  const canWrite = typeof writable === 'function' ? writable() : (writable ?? !isBotHomeLockedByOther(botHome))
-  if (!canWrite) {
-    throw new UiPluginGateError('read-only', 'This window is read-only; approve local UI plugins from the active window.', 403)
+    return Promise.reject(new UiPluginGateError('no-bot-home', 'Cannot save UI plugin approval without a Bot data directory.', 500))
   }
   const dir = resolve(botHome)
   const consentPath = join(dir, CONSENT_FILE)
-  const existing = await readUiPluginConsentStore(dir)
-  existing[id] = { fingerprint, contentHash, grantedAt }
-  await mkdir(dir, { recursive: true })
-  const temp = `${consentPath}.tmp-${process.pid}-${randomUUID()}`
-  const payload = `${JSON.stringify({ schemaVersion: 1, plugins: existing }, null, 2)}\n`
-  try {
-    await writeFile(temp, payload, { mode: 0o600 })
-    await rename(temp, consentPath)
-  } catch (error) {
-    try { await unlink(temp) } catch {}
-    throw error
+  const prev = consentWriteChains.get(consentPath) ?? Promise.resolve()
+
+  const run = async () => {
+    const canWrite = typeof writable === 'function' ? writable() : (writable ?? !isBotHomeLockedByOther(dir))
+    if (!canWrite) {
+      throw new UiPluginGateError('read-only', 'This window is read-only; approve local UI plugins from the active window.', 403)
+    }
+    const existing = await readUiPluginConsentStore(dir)
+    existing[id] = { fingerprint, contentHash, grantedAt }
+    await mkdir(dir, { recursive: true })
+    const temp = `${consentPath}.tmp-${process.pid}-${randomUUID()}`
+    const payload = `${JSON.stringify({ schemaVersion: 1, plugins: existing }, null, 2)}\n`
+    try {
+      await writeFile(temp, payload, { mode: 0o600 })
+      await atomicReplace(temp, consentPath)
+    } catch (error) {
+      try { await unlink(temp) } catch {}
+      throw error
+    }
+    return existing[id]
   }
-  return existing[id]
+
+  const next = prev.then(run, run)
+  const tail = next.then(() => {}, () => {})
+  consentWriteChains.set(consentPath, tail)
+  tail.finally(() => {
+    if (consentWriteChains.get(consentPath) === tail) consentWriteChains.delete(consentPath)
+  })
+  return next
 }
