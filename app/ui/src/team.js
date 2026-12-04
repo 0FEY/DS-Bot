@@ -1378,6 +1378,11 @@ export function createTeam() {
       ui,
       onReconcile: sessionStore.onOutlineReconcile,
     })
+    const stopTakeoverNotice = chat.on(event => {
+      if (event === 'team-lock-takeover' && roster.getSnapshot().ready) {
+        actions.notice(t('This window now saves changes to the team.'))
+      }
+    })
     const stopFeed = feed.start()
     const stopApprovalNotices = noticeApprovals({
       work,
@@ -1443,6 +1448,7 @@ export function createTeam() {
       stopBotCompletions()
       resetPull()
       stopFeed()
+      stopTakeoverNotice()
       stopApprovalNotices()
       stopBrowsers()
       for (const cleanup of cleanups) cleanup()

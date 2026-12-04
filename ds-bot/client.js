@@ -1108,6 +1108,7 @@ var init_zh = __esm({
       "Speech recognition": "语音识别",
       "Dictation provider": "听写提供方",
       "Use DeepSeek for dictation": "用 DeepSeek 听写",
+      "Stop using DeepSeek": "停用 DeepSeek",
       "In use": "使用中",
       "Stopped by the security kill list": "已被安全拦截列表停用",
       "Approval needed": "需要重新批准",
@@ -2964,6 +2965,7 @@ var init_zh = __esm({
       "Job not found": "未找到该后台任务",
       "A job id is needed": "缺少后台任务 ID",
       "This window is read-only. Close the other DS Bot window to make changes here.": "当前窗口为只读模式。关闭另一个 DS Bot 窗口后即可在此操作。",
+      "This window now saves changes to the team.": "现在由这个窗口保存团队的更改。",
       "Contact sheet": "缩略图总览",
       // The inbox.
       "Inbox": "收件箱",
@@ -6296,6 +6298,7 @@ var init_ja = __esm({
       "Speech recognition": "音声認識",
       "Dictation provider": "音声入力プロバイダー",
       "Use DeepSeek for dictation": "音声入力に DeepSeek を使う",
+      "Stop using DeepSeek": "DeepSeek の使用を停止",
       "In use": "使用中",
       "Stopped by the security kill list": "セキュリティキルリストによって停止されました",
       "Approval needed": "再承認が必要",
@@ -6998,6 +7001,7 @@ var init_ja = __esm({
       "Job not found": "ジョブが見つかりません",
       "A job id is needed": "ジョブ ID が必要です",
       "This window is read-only. Close the other DS Bot window to make changes here.": "このウィンドウは読み取り専用です。変更するには他の DS Bot ウィンドウを閉じてください。",
+      "This window now saves changes to the team.": "今後はこのウィンドウでチームの変更を保存します。",
       "Contact sheet": "コンタクトシート",
       "Allow agents to choose models for subagents": "エージェントがサブエージェントのモデルを選択することを許可",
       "Automatic": "自動",
@@ -10615,6 +10619,7 @@ var init_ko = __esm({
       "Speech recognition": "음성 인식",
       "Dictation provider": "받아쓰기 제공자",
       "Use DeepSeek for dictation": "받아쓰기에 DeepSeek 사용",
+      "Stop using DeepSeek": "DeepSeek 사용 중지",
       "In use": "사용 중",
       "Stopped by the security kill list": "보안 킬 리스트에 의해 중지됨",
       "Approval needed": "재승인 필요",
@@ -11317,6 +11322,7 @@ var init_ko = __esm({
       "Job not found": "작업을 찾을 수 없습니다",
       "A job id is needed": "작업 ID가 필요합니다",
       "This window is read-only. Close the other DS Bot window to make changes here.": "이 창은 읽기 전용입니다. 여기에서 변경하려면 다른 DS Bot 창을 닫으세요.",
+      "This window now saves changes to the team.": "이제 이 창에서 팀의 변경 사항을 저장합니다.",
       "Contact sheet": "미리보기 시트",
       "Allow agents to choose models for subagents": "에이전트가 서브에이전트 모델을 선택하도록 허용",
       "Automatic": "자동",
@@ -14935,6 +14941,7 @@ var init_es = __esm({
       "Speech recognition": "Reconocimiento de voz",
       "Dictation provider": "Proveedor de dictado",
       "Use DeepSeek for dictation": "Usar DeepSeek para el dictado",
+      "Stop using DeepSeek": "Dejar de usar DeepSeek",
       "In use": "En uso",
       "Stopped by the security kill list": "Detenido por la lista de bloqueo de seguridad",
       "Approval needed": "Requiere aprobación",
@@ -15637,6 +15644,7 @@ var init_es = __esm({
       "Job not found": "Tarea no encontrada",
       "A job id is needed": "Se necesita un ID de tarea",
       "This window is read-only. Close the other DS Bot window to make changes here.": "Esta ventana es de solo lectura. Cierra la otra ventana de DS Bot para hacer cambios aquí.",
+      "This window now saves changes to the team.": "Esta ventana ahora guarda los cambios del equipo.",
       "Contact sheet": "Hoja de contactos",
       "Allow agents to choose models for subagents": "Permitir que los agentes elijan modelos para subagentes",
       "Automatic": "Automático",
@@ -19211,6 +19219,7 @@ var init_fr = __esm({
       "Speech recognition": "Reconnaissance vocale",
       "Dictation provider": "Fournisseur de dictée",
       "Use DeepSeek for dictation": "Utiliser DeepSeek pour la dictée",
+      "Stop using DeepSeek": "Ne plus utiliser DeepSeek",
       "In use": "En cours d’utilisation",
       "Stopped by the security kill list": "Arrêté par la liste de blocage de sécurité",
       "Approval needed": "Approbation requise",
@@ -19913,6 +19922,7 @@ var init_fr = __esm({
       "Job not found": "Tâche introuvable",
       "A job id is needed": "Un identifiant de tâche est requis",
       "This window is read-only. Close the other DS Bot window to make changes here.": "Cette fenêtre est en lecture seule. Fermez l’autre fenêtre DS Bot pour effectuer des modifications ici.",
+      "This window now saves changes to the team.": "Cette fenêtre enregistre désormais les modifications de l’équipe.",
       "Contact sheet": "Planche-contact",
       "Allow agents to choose models for subagents": "Autoriser les agents à choisir des modèles pour les sous-agents",
       "Automatic": "Automatique",
@@ -23530,6 +23540,7 @@ var init_de = __esm({
       "Speech recognition": "Spracherkennung",
       "Dictation provider": "Diktatanbieter",
       "Use DeepSeek for dictation": "DeepSeek für das Diktat verwenden",
+      "Stop using DeepSeek": "DeepSeek nicht mehr verwenden",
       "In use": "In Verwendung",
       "Stopped by the security kill list": "Von der Sicherheits-Kill-Liste gestoppt",
       "Approval needed": "Genehmigung erforderlich",
@@ -24232,6 +24243,7 @@ var init_de = __esm({
       "Job not found": "Aufgabe nicht gefunden",
       "A job id is needed": "Eine Aufgaben-ID ist erforderlich",
       "This window is read-only. Close the other DS Bot window to make changes here.": "Dieses Fenster ist schreibgeschützt. Schließe das andere DS Bot-Fenster, um hier Änderungen vorzunehmen.",
+      "This window now saves changes to the team.": "Änderungen am Team werden jetzt in diesem Fenster gespeichert.",
       "Contact sheet": "Kontaktbogen",
       "Allow agents to choose models for subagents": "Agenten die Modellauswahl für Subagenten erlauben",
       "Automatic": "Automatisch",
@@ -74737,7 +74749,7 @@ function capabilityState(cap) {
   return { state: "off", text: t("Off") };
 }
 function asrState(asr, selection, speechAvailable) {
-  if (!asr) return { state: "off", text: t("Off") };
+  if (!asr || asr.enabled === false) return { state: "off", text: t("Off") };
   const selected = selection?.providerId === ASR_PROVIDER;
   const reason = asr.reason ? hostText(String(asr.reason)) : "";
   const notReady = reason || (speechAvailable === false ? t("Set up voice input") : t("Not ready"));
@@ -74748,6 +74760,13 @@ function asrState(asr, selection, speechAvailable) {
   }
   if (selected) return { state: "ready", text: t("In use") };
   return { state: "off", text: t("Off") };
+}
+function alternativeRecognizer(providers) {
+  const others = (Array.isArray(providers) ? providers : []).filter((item) => item?.id && item.id !== ASR_PROVIDER);
+  const pick2 = others.find((item) => item.location === "host-local") ?? others[0];
+  if (!pick2) return null;
+  const languages = Array.isArray(pick2.languages) ? pick2.languages : [];
+  return { id: String(pick2.id), name: String(pick2.name ?? pick2.id), language: languages.length === 0 || languages.includes("auto") ? "auto" : String(languages[0]) };
 }
 function Pill({ state, text }) {
   return (0, import_react82.createElement)(
@@ -74779,6 +74798,7 @@ function ServicesForm({
   readOnly = false,
   save,
   selectAsr,
+  stopAsr,
   onOpenModels,
   onOpenPlugins,
   onOpenWebSearch,
@@ -74790,7 +74810,8 @@ function ServicesForm({
   const prefs = { ...DEFAULTS, ...status?.preferences };
   const key = status?.key ?? {};
   const asr = status?.speech ?? null;
-  const selected = selection?.providerId === ASR_PROVIDER;
+  const asrOff = asr?.enabled === false;
+  const selected = selection?.providerId === ASR_PROVIDER && !asrOff;
   const ready = status !== null;
   const ocrView = capabilityState(status?.ocr);
   const ttsView = capabilityState(status?.tts);
@@ -74798,6 +74819,7 @@ function ServicesForm({
   const voices = [.../* @__PURE__ */ new Set([...status?.tts?.voices ?? [], prefs.voice])];
   const asrUsable = asr !== null && asr.registered === true && asr.configured !== false && asr.ready !== false && speechAvailable !== false;
   const asrButton = asr === null ? null : !asr.registered ? pluginsAvailable ? (0, import_react82.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: onOpenPlugins }, t("Set up voice input")) : null : !asr.configured ? (0, import_react82.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: onOpenModels }, t("Providers")) : selected && asrUsable ? (0, import_react82.createElement)(Pill, { state: "ready", text: t("In use") }) : (0, import_react82.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: readOnly || asrBusy || !asrUsable, onClick: selectAsr }, asrBusy ? t("Saving…") : t("Use DeepSeek for dictation"));
+  const stopButton = selected ? (0, import_react82.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly || asrBusy, onClick: stopAsr }, t("Stop using DeepSeek")) : null;
   const asrHint = asr !== null && !asr.registered && asr.reason && asrView.state !== "missing" ? hostText(String(asr.reason)) : void 0;
   return (0, import_react82.createElement)(
     "div",
@@ -74880,8 +74902,10 @@ function ServicesForm({
         (0, import_react82.createElement)(
           "div",
           { className: "bt-svc-actions" },
+          asrOff ? (0, import_react82.createElement)(Pill, { state: "off", text: t("Off") }) : null,
           asrView.state === "missing" ? (0, import_react82.createElement)(Pill, { state: "missing", text: asrView.text }) : null,
           asrButton,
+          stopButton,
           asr?.registered && pluginsAvailable ? (0, import_react82.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: onOpenPlugins }, t("Open Plugins")) : null
         )
       )
@@ -74895,10 +74919,16 @@ function DeepSeekServicesPage({ actions, run: run2, Section: Section2, Row: Row4
   const [saved, setSaved] = (0, import_react82.useState)(false);
   const [asrBusy, setAsrBusy] = (0, import_react82.useState)(false);
   const [loadError, setLoadError] = (0, import_react82.useState)("");
+  const [providers, setProviders] = (0, import_react82.useState)(null);
   const alive = (0, import_react82.useRef)(true);
   (0, import_react82.useEffect)(() => () => {
     alive.current = false;
   }, []);
+  const readCatalog = (result) => {
+    if (!alive.current || result?.ok === false) return;
+    setSelection(result.value?.selection ?? null);
+    setProviders(result.value?.providers ?? null);
+  };
   (0, import_react82.useEffect)(() => {
     void Promise.resolve().then(() => actions.deepseekServices()).then((value) => {
       if (alive.current && value) setStatus(value);
@@ -74906,9 +74936,7 @@ function DeepSeekServicesPage({ actions, run: run2, Section: Section2, Row: Row4
       if (alive.current) setLoadError(hostText(failure?.message ?? String(failure)));
     });
     const speech = typeof actions.speech === "function" ? actions.speech() : void 0;
-    if (speech) void Promise.resolve().then(() => speech.catalog()).then((result) => {
-      if (alive.current && result?.ok !== false) setSelection(result.value?.selection ?? null);
-    }).catch(() => {
+    if (speech) void Promise.resolve().then(() => speech.catalog()).then(readCatalog).catch(() => {
     });
   }, []);
   (0, import_react82.useEffect)(() => {
@@ -74935,19 +74963,25 @@ function DeepSeekServicesPage({ actions, run: run2, Section: Section2, Row: Row4
       if (alive.current) setBusy(false);
     });
   };
-  const selectAsr = () => {
+  const applyAsr = (patch, flag) => {
     const speech = typeof actions.speech === "function" ? actions.speech() : void 0;
-    if (!speech || asrBusy) return;
+    if (asrBusy || patch && !speech) return;
     setAsrBusy(true);
-    void run2(Promise.resolve().then(() => speech.configure({ providerId: ASR_PROVIDER, language: "auto" })).then((result) => {
+    const saveFlag = (value) => Promise.resolve().then(() => actions.setDeepseekServices({ asr: value })).then((next) => {
+      if (alive.current && next) setStatus(next);
+    });
+    const configure = () => !patch ? void 0 : Promise.resolve().then(() => speech.configure(patch)).then((result) => {
       if (result?.ok === false) throw new Error(hostText(result?.error?.message ?? t("Could not save. Try again.")));
       return speech.catalog();
-    }).then((result) => {
-      if (alive.current && result?.ok !== false) setSelection(result.value?.selection ?? null);
-    })).finally(() => {
+    }).then(readCatalog);
+    const steps = flag === "on" ? Promise.resolve().then(configure).then(() => saveFlag(true)) : flag === "off" ? saveFlag(false).then(configure) : Promise.resolve().then(configure);
+    void run2(steps).finally(() => {
       if (alive.current) setAsrBusy(false);
     });
   };
+  const asrAlternative = alternativeRecognizer(providers);
+  const selectAsr = () => applyAsr({ providerId: ASR_PROVIDER, language: "auto" }, status?.speech?.enabled === false ? "on" : void 0);
+  const stopAsr = () => applyAsr(asrAlternative ? { providerId: asrAlternative.id, language: asrAlternative.language } : null, "off");
   const speechAvailable = typeof actions.speech === "function" && actions.speech() !== void 0;
   const pluginsAvailable = typeof actions.hasPlugins !== "function" || actions.hasPlugins() !== false;
   return (0, import_react82.createElement)(
@@ -74965,6 +74999,7 @@ function DeepSeekServicesPage({ actions, run: run2, Section: Section2, Row: Row4
       readOnly,
       save,
       selectAsr,
+      stopAsr,
       onOpenModels: () => actions.openModels?.(),
       // DSH's own Web Search API & engine plugin switches live in the nested
       // `plugins` → `dsh` view when available; otherwise fall back to closing

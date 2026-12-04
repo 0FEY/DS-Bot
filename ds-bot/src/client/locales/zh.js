@@ -1037,6 +1037,7 @@ export const ZH = {
   'Speech recognition': '语音识别',
   'Dictation provider': '听写提供方',
   'Use DeepSeek for dictation': '用 DeepSeek 听写',
+  'Stop using DeepSeek': '停用 DeepSeek',
   'In use': '使用中',
   'Stopped by the security kill list': '已被安全拦截列表停用',
   'Approval needed': '需要重新批准',
@@ -2909,6 +2910,7 @@ export const ZH = {
   "Job not found": "未找到该后台任务",
   "A job id is needed": "缺少后台任务 ID",
   "This window is read-only. Close the other DS Bot window to make changes here.": "当前窗口为只读模式。关闭另一个 DS Bot 窗口后即可在此操作。",
+  "This window now saves changes to the team.": "现在由这个窗口保存团队的更改。",
   "Contact sheet": "缩略图总览",
   // The inbox.
   "Inbox": "收件箱",
