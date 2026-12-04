@@ -950,6 +950,10 @@ export function install(rt) {
       }
 
       const interrupted = coordDb.listInterruptedWorks()
+      const interruptedWorkIds = new Set(interrupted.map(work => work.workId))
+      const readyBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
+        .filter(work => !interruptedWorkIds.has(work.workId) && rt.isStartupLegacyTaskWork?.(work) !== true)
+        .map(work => work.workId)
       const deliveryReconciliations = []
       for (const work of interrupted) {
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1014,10 +1018,11 @@ export function install(rt) {
       }
 
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-      // Give already-ready work an immediate scheduler pass before waiting for the
-      // slowest interrupted-delivery D2 probe. Cleanup/retirement still runs only
-      // after those probes reconcile the running rows they may finalize.
-      await rt.kickScheduler?.()
+      // Give work that was already ready before interrupted recovery an immediate
+      // scheduler pass before waiting for the slowest D2 probe. Rows requeued or
+      // retired by startup recovery itself stay behind reconciliation: dispatching
+      // them here can settle a legacy task before its upgrade migration runs.
+      await Promise.all(readyBeforeInterruptedRecovery.map(workId => rt.kickScheduler?.({ workId })))
       await Promise.allSettled(deliveryReconciliations)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       const foreground = await foregroundRecoveries(coordDb)

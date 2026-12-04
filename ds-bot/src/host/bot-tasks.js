@@ -895,17 +895,14 @@ export function install(rt) {
     return retirement
   }
 
-  // Safe upgrade migration: cleanly archive/close any legacy active `bot.tasks[]` in
-  // `state.json` and any legacy non-terminal `task:*` works in `coordination.sqlite`
-  // left behind by v0.3.9–v0.4.3, without losing archived session history or failing boot.
-  async function reconcileTasksAfterRestart(keepSessions = new Set()) {
-    if (rt.readOnly?.() !== undefined || rt.coordDbError?.() != null) {
-      return { retiredStateTasks: 0, retiredCoordWorks: 0 }
-    }
-    const now = Date.now()
-    let retiredStateTasks = 0
+  // The startup recovery scheduler must know which rows this upgrade migration will
+  // retire or rebind before it may dispatch independently ready work ahead of slow D2
+  // probes. Keep the marker derivation shared so the early pass can never race a row
+  // the later migration is about to stop.
+  function startupLegacyTaskMarkers() {
     const legacyTaskIds = new Set()
     const legacyTaskSessionIds = new Set()
+    const ownedSessions = new Map()
     // Build the set of real non-task live sessions (Bot foreground chats + Room/group sessions)
     // WITHOUT consulting `rt.chatOwners` / `rt.taskOwners`, because `store.js:indexSessions()`
     // pre-indexes active legacy `bot.tasks[]` into `chatOwners`/`taskOwners` at startup.
@@ -924,14 +921,45 @@ export function install(rt) {
         if (typeof sid === 'string' && sid !== '') liveNonTaskSessions.add(sid)
       }
     }
+    for (const bot of Object.values(state.bots ?? {})) {
+      if (!Array.isArray(bot.tasks) || bot.tasks.length === 0) continue
+      for (const task of bot.tasks) {
+        if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
+        const owned = ownedTaskSessionIds(task).filter(sid => !liveNonTaskSessions.has(sid) && !isInherited(sid))
+        ownedSessions.set(task, owned)
+        for (const sid of owned) legacyTaskSessionIds.add(sid)
+      }
+    }
+    return { legacyTaskIds, legacyTaskSessionIds, ownedSessions }
+  }
+
+  function startupLegacyWorkMatch(work, markers = startupLegacyTaskMarkers()) {
+    const isLegacyTaskWork = work.workId.startsWith('task:')
+    const targetChat = rt.chatOf?.(work.botId)
+    const linkedTaskId = typeof work.apiMeta?.taskId === 'string'
+      ? work.apiMeta.taskId
+      : (typeof work.meta?.taskId === 'string' ? work.meta.taskId : undefined)
+    const boundToRetiredTaskSession = (linkedTaskId !== undefined && markers.legacyTaskIds.has(linkedTaskId) && work.sessionId !== targetChat)
+      || (typeof work.sessionId === 'string' && markers.legacyTaskSessionIds.has(work.sessionId))
+    return { task: isLegacyTaskWork, handoff: !isLegacyTaskWork && boundToRetiredTaskSession, targetChat }
+  }
+
+  // Safe upgrade migration: cleanly archive/close any legacy active `bot.tasks[]` in
+  // `state.json` and any legacy non-terminal `task:*` works in `coordination.sqlite`
+  // left behind by v0.3.9–v0.4.3, without losing archived session history or failing boot.
+  async function reconcileTasksAfterRestart(keepSessions = new Set()) {
+    if (rt.readOnly?.() !== undefined || rt.coordDbError?.() != null) {
+      return { retiredStateTasks: 0, retiredCoordWorks: 0 }
+    }
+    const now = Date.now()
+    let retiredStateTasks = 0
+    const markers = startupLegacyTaskMarkers()
     const botsWithTasks = []
     for (const bot of Object.values(state.bots ?? {})) {
       if (!Array.isArray(bot.tasks) || bot.tasks.length === 0) continue
       botsWithTasks.push(bot)
       for (const task of bot.tasks) {
-        if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
-        const owned = ownedTaskSessionIds(task).filter(sid => !liveNonTaskSessions.has(sid) && !isInherited(sid))
-        for (const sid of owned) legacyTaskSessionIds.add(sid)
+        const owned = markers.ownedSessions.get(task) ?? []
         if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
         task.status = 'stopped'
         task.retired = true
@@ -965,14 +993,10 @@ export function install(rt) {
         const activeWorks = coordDb.listWorks({ activeOnly: true, limit: null })
         for (const w of activeWorks) {
           if (!w || ['done', 'failed', 'stopped'].includes(w.status)) continue
-          const isLegacyTaskWork = w.workId.startsWith('task:')
-          const targetChat = rt.chatOf?.(w.botId)
-          const linkedTaskId = typeof w.apiMeta?.taskId === 'string'
-            ? w.apiMeta.taskId
-            : (typeof w.meta?.taskId === 'string' ? w.meta.taskId : undefined)
-          const boundToRetiredTaskSession = (linkedTaskId !== undefined && legacyTaskIds.has(linkedTaskId) && w.sessionId !== targetChat)
-            || (typeof w.sessionId === 'string' && legacyTaskSessionIds.has(w.sessionId))
-          const isLegacyHandoffWork = !isLegacyTaskWork && boundToRetiredTaskSession
+          const legacyMatch = startupLegacyWorkMatch(w, markers)
+          const isLegacyTaskWork = legacyMatch.task
+          const isLegacyHandoffWork = legacyMatch.handoff
+          const targetChat = legacyMatch.targetChat
           if (!isLegacyTaskWork && !isLegacyHandoffWork) continue
 
           if (isLegacyTaskWork) {
@@ -1091,6 +1115,10 @@ export function install(rt) {
     forgetBotTasks,
     reconcileEndedTask: async () => false,
     reconcileTasksAfterRestart,
+    isStartupLegacyTaskWork: (work) => {
+      const match = startupLegacyWorkMatch(work)
+      return match.task || match.handoff
+    },
     retireTasks,
     stopRetiringTasks,
     retireSettledTasksAfterIdle: () => {},
