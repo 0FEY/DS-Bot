@@ -1504,4 +1504,30 @@ test('#3093 host session-recovery endpoint, live corruptSessions, remote redacti
   // Only an actual live DSH read/open (`clearCorruptSession`) clears quarantine.
   rt.clearCorruptSession('m1')
   assert.equal(rt.corruptSessionOf('m1'), undefined)
+
+  // 5) An in-flight `session-recovery` inspection started before a live DSH read clears
+  //    quarantine must NOT write quarantine back once its delayed `stat()` resolves.
+  const statStarted = Promise.withResolvers()
+  const delayedStat = Promise.withResolvers()
+  const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
+  const origStat = persistence.stat
+  persistence.stat = async (id) => {
+    if (id === 'm1') {
+      statStarted.resolve()
+      return delayedStat.promise
+    }
+    return origStat(id)
+  }
+  try {
+    const staleInspect = rt.channelCall('session-recovery', { sessionId: 'm1' })
+    await statStarted.promise
+    // Live DSH follow succeeds and clears quarantine while `session-recovery` is mid-flight.
+    rt.clearCorruptSession('m1')
+    delayedStat.resolve({ location: { path: logPath } })
+    const staleRes = await staleInspect
+    assert.equal(staleRes.ok, true)
+    assert.equal(rt.corruptSessionOf('m1'), undefined, 'stale in-flight inspection must not resurrect cleared quarantine')
+  } finally {
+    persistence.stat = origStat
+  }
 })

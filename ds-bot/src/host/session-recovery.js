@@ -151,12 +151,15 @@ export function install(rt) {
   const { ctx } = rt
   const quarantined = new Map()
   const inFlight = new Map()
+  const epochs = new Map()
+  const epochOf = sessionId => epochs.get(sessionId) ?? 0
   let disposed = false
 
   ctx.effect?.(() => () => {
     disposed = true
     inFlight.clear()
     quarantined.clear()
+    epochs.clear()
   }, 'ds-bot: session recovery')
 
   async function resolveLogPath(sessionId, error, { trustErrorPath = false, priorLogPath } = {}) {
@@ -186,6 +189,7 @@ export function install(rt) {
     const existing = inFlight.get(sessionId)
     if (existing !== undefined) return existing
 
+    const startEpoch = epochOf(sessionId)
     const run = (async () => {
       const prior = quarantined.get(sessionId)
       const logPath = await resolveLogPath(sessionId, error, {
@@ -256,6 +260,9 @@ export function install(rt) {
         directRecoveryCommand,
         guidance,
       }
+      if (disposed || epochOf(sessionId) !== startEpoch) {
+        return undefined
+      }
       quarantined.set(sessionId, record)
       rt.publishLocalFeed?.('live', {})
       if (prior === undefined) {
@@ -305,7 +312,10 @@ export function install(rt) {
   }
 
   function clearCorruptSession(sessionId) {
-    if (typeof sessionId === 'string' && sessionId !== '' && quarantined.delete(sessionId)) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    epochs.set(sessionId, epochOf(sessionId) + 1)
+    inFlight.delete(sessionId)
+    if (quarantined.delete(sessionId)) {
       rt.publishLocalFeed?.('live', {})
     }
   }
