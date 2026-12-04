@@ -1,12 +1,10 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
-  'This conversation log looks valid on disk': 'Le journal de cette conversation semble valide sur le disque',
-  'Restart DeepSeek Harness or reload this chat to load the repaired history.': 'Redémarrez DeepSeek Harness ou rechargez cette discussion pour charger l’historique réparé.',
   'This conversation log needs offline repair': 'Le journal de cette conversation nécessite une réparation hors ligne',
   'This conversation log could not be read': 'Impossible de lire le journal de cette conversation',
   'Checking whether this conversation log can be repaired…': 'Vérification de la réparabilité du journal de cette conversation…',
-  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.': 'Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez cette copie avec --check en validation stricte DSH (ajoutez --dsh-install <path> si nécessaire et vérifiez le code de sortie 0), puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired validé avant de rouvrir.',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': 'Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez cette copie avec --check en validation stricte DSH (code de sortie 0 requis), puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired validé avant de rouvrir.',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': 'Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness et exécutez la commande ci-dessous pour inspecter les dommages.',
   'Copy check command': 'Copier la commande de vérification',
   'Copy verify command': 'Copier la commande de validation',

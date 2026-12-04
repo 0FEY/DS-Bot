@@ -93,7 +93,7 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
     const readyTree = render(props)
     assert.equal(inspectCalls.length, 1, 'same session error must not loop inspection calls')
     assert.match(textOf(readyTree), /This conversation log needs offline repair/)
-    assert.match(textOf(readyTree), /\.repaired copy.*--check.*--dsh-install.*exits 0.*back up the original log.*replace it/i)
+    assert.match(textOf(readyTree), /\.repaired copy.*--check.*strict DSH validation exits 0.*back up the original log.*replace it/i)
     assert.match(textOf(readyTree), /4x tool-result-outside-turn/)
     assert.match(textOf(readyTree), /\/tmp\/dsh\/sessions\/main-bot\.v4\.jsonl\.zstd/)
     const codeNodes = findAll(readyTree, n => n.type === 'code')
@@ -185,4 +185,26 @@ test('SessionRecoveryDock handles unrepairable, repaired-on-disk, standalone hos
   })
   assert.match(textOf(psTree), /PowerShell/)
   assert.match(textOf(psTree), /& 'C:\\Program Files\\node\.exe'/)
+
+  // 5) Unverified record (built-in structural check passed while DSH still rejected the log)
+  //    must keep the diagnostic card and check command visible rather than claiming healthy.
+  const unverifiedTree = render({
+    sessionId: 'main-bot',
+    useRoster: (sel) => sel({
+      ...rosterBase,
+      corruptSessions: {
+        'main-bot': {
+          sessionId: 'main-bot',
+          status: 'unverified',
+          repairable: false,
+          logPath: '/tmp/sessions/main-bot.v4.jsonl.zstd',
+          violationSummary: 'none',
+          directCheckCommand: "'/node' '/cli.mjs' repair-session --check '/tmp/sessions/main-bot.v4.jsonl.zstd'",
+        },
+      },
+    }),
+    actions: {},
+  })
+  assert.match(textOf(unverifiedTree), /This conversation log could not be read/)
+  assert.equal(findAll(unverifiedTree, n => n.type === 'button' && textOf(n).includes('Copy check command')).length, 1)
 })

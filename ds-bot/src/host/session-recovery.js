@@ -181,7 +181,7 @@ export function install(rt) {
     return undefined
   }
 
-  async function inspect(sessionId, error, { clearIfHealthy = false, trustErrorPath = false } = {}) {
+  async function inspect(sessionId, error, { trustErrorPath = false } = {}) {
     if (disposed || typeof sessionId !== 'string' || sessionId === '') return undefined
     const existing = inFlight.get(sessionId)
     if (existing !== undefined) return existing
@@ -205,22 +205,16 @@ export function install(rt) {
           }
         }
       }
-      if (clearIfHealthy && inspection?.status === 'ok') {
-        const hadPrior = quarantined.delete(sessionId)
-        if (hadPrior) rt.publishLocalFeed?.('live', {})
-        return {
-          sessionId,
-          status: 'ok',
-          repairable: false,
-          ...(logPath === undefined ? {} : { logPath }),
-          violations: [],
-          violationSummary: 'none',
-        }
-      }
+      // `inspectSessionLogFile` runs DS Bot's built-in structural check only; it cannot
+      // prove DSH's strict format catalog accepts the log (e.g. an unknown event type in a
+      // contiguous v4 log). Never clear quarantine or claim the log is healthy here — only
+      // a live DSH read (`clearCorruptSession`) clears quarantine.
       const violations = Array.isArray(inspection?.violations) ? inspection.violations : []
       const violationSummary = summarizeViolations(violations)
       const repairable = inspection?.status === 'repairable'
-      const status = inspection?.status ?? 'unknown'
+      const status = inspection?.status === 'ok'
+        ? 'unverified'
+        : (inspection?.status ?? 'unknown')
       const {
         shell,
         checkCommand,
@@ -286,13 +280,14 @@ export function install(rt) {
   }
 
   async function noteCorruptSession(sessionId, error) {
-    return inspect(sessionId, error, { clearIfHealthy: false, trustErrorPath: true })
+    return inspect(sessionId, error, { trustErrorPath: true })
   }
 
   // On-demand read-only inspection triggered by the computer UI (`session-recovery` endpoint).
-  // Never accepts a client-supplied error string as a disk path source.
+  // Never accepts a client-supplied error string as a disk path source, and never clears
+  // quarantine based on the built-in structural check alone.
   async function inspectCorruptSession(sessionId) {
-    return inspect(sessionId, undefined, { clearIfHealthy: true, trustErrorPath: false })
+    return inspect(sessionId, undefined, { trustErrorPath: false })
   }
 
   async function decorateCorruptSessionError(sessionId, error) {

@@ -1,12 +1,10 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
-  'This conversation log looks valid on disk': 'Das Gesprächsprotokoll auf der Festplatte ist jetzt gültig',
-  'Restart DeepSeek Harness or reload this chat to load the repaired history.': 'Starte DeepSeek Harness neu oder lade diesen Chat neu, um den reparierten Verlauf zu laden.',
   'This conversation log needs offline repair': 'Dieses Gesprächsprotokoll muss offline repariert werden',
   'This conversation log could not be read': 'Dieses Gesprächsprotokoll konnte nicht gelesen werden',
   'Checking whether this conversation log can be repaired…': 'Prüfe, ob dieses Gesprächsprotokoll repariert werden kann…',
-  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.': 'Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe diese Kopie mit --check per strikter DSH-Validierung (bei Bedarf mit --dsh-install <path>, Exit-Code 0 erforderlich), sichere dann das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die geprüfte .repaired-Datei.',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': 'Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe diese Kopie mit --check per strikter DSH-Validierung (Exit-Code 0 erforderlich), sichere dann das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die geprüfte .repaired-Datei.',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': 'Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness und führe den folgenden Befehl aus, um den Schaden zu prüfen.',
   'Copy check command': 'Prüfbefehl kopieren',
   'Copy verify command': 'Validierungsbefehl kopieren',

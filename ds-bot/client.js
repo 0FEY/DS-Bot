@@ -49,12 +49,10 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
-      "This conversation log looks valid on disk": "磁盘上的对话日志现已有效",
-      "Restart DeepSeek Harness or reload this chat to load the repaired history.": "重启 DeepSeek Harness 或重新打开此对话即可加载修复后的历史记录。",
       "This conversation log needs offline repair": "此对话日志需要离线修复",
       "This conversation log could not be read": "无法读取此对话日志",
       "Checking whether this conversation log can be repaired…": "正在检查此对话日志是否可修复…",
-      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.": "原日志已只读保留。退出 DeepSeek Harness，运行下方命令生成 .repaired 副本，再用 --check 对该副本做 DSH 严格校验（必要时传 --dsh-install <path>，确认退出码为 0），随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "原日志已只读保留。退出 DeepSeek Harness，运行下方命令生成 .repaired 副本，再用 --check 对该副本做 DSH 严格校验并确认退出码为 0，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "原日志已以只读方式保留。退出 DeepSeek Harness 后运行下方命令检查损坏详情。",
       "Copy check command": "复制检查命令",
       "Copy verify command": "复制校验命令",
@@ -3846,12 +3844,10 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
-      "This conversation log looks valid on disk": "ディスク上の会話ログは正常になりました",
-      "Restart DeepSeek Harness or reload this chat to load the repaired history.": "修復された履歴を読み込むには、DeepSeek Harness を再起動するかこのチャットを開き直してください。",
       "This conversation log needs offline repair": "この会話ログはオフライン修復が必要です",
       "This conversation log could not be read": "この会話ログを読み込めませんでした",
       "Checking whether this conversation log can be repaired…": "この会話ログを修復できるか確認しています…",
-      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了して下のコマンドで .repaired コピーを作成し、そのコピーを --check で DSH 厳格検証（必要なら --dsh-install <path> を指定し終了コード 0 を確認）してから、元のログをバックアップして検証済み .repaired ファイルで置き換えた後に開き直してください。",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了して下のコマンドで .repaired コピーを作成し、そのコピーを --check で DSH 厳格検証して終了コード 0 を確認してから、元のログをバックアップして検証済み .repaired ファイルで置き換えた後に開き直してください。",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、下のコマンドを実行して破損内容を確認してください。",
       "Copy check command": "確認コマンドをコピー",
       "Copy verify command": "検証コマンドをコピー",
@@ -8097,12 +8093,10 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
-      "This conversation log looks valid on disk": "디스크의 대화 로그가 정상으로 확인되었습니다",
-      "Restart DeepSeek Harness or reload this chat to load the repaired history.": "복구된 기록을 불러오려면 DeepSeek Harness를 다시 시작하거나 이 대화를 새로고침하세요.",
       "This conversation log needs offline repair": "이 대화 로그는 오프라인 복구가 필요합니다",
       "This conversation log could not be read": "이 대화 로그를 읽을 수 없습니다",
       "Checking whether this conversation log can be repaired…": "이 대화 로그를 복구할 수 있는지 확인하는 중…",
-      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 만든 뒤, --check로 해당 사본의 DSH 엄격 검증을 통과(필요 시 --dsh-install <path> 전달, 종료 코드 0 확인)한 다음 원본 로그를 백업하고 검증된 .repaired 파일로 교체 후 다시 여세요.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 만든 뒤, --check로 해당 사본의 DSH 엄격 검증을 통과(종료 코드 0 확인)한 다음 원본 로그를 백업하고 검증된 .repaired 파일로 교체 후 다시 여세요.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료한 뒤 아래 명령을 실행해 손상 내역을 확인하세요.",
       "Copy check command": "검사 명령 복사",
       "Copy verify command": "검증 명령 복사",
@@ -12393,12 +12387,10 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
-      "This conversation log looks valid on disk": "El registro de esta conversación ya parece válido en disco",
-      "Restart DeepSeek Harness or reload this chat to load the repaired history.": "Reinicia DeepSeek Harness o vuelve a abrir este chat para cargar el historial reparado.",
       "This conversation log needs offline repair": "El registro de esta conversación necesita reparación sin conexión",
       "This conversation log could not be read": "No se pudo leer el registro de esta conversación",
       "Checking whether this conversation log can be repaired…": "Comprobando si se puede reparar el registro de esta conversación…",
-      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.": "El registro original se conservó en solo lectura. Sal de DeepSeek Harness, ejecuta el comando siguiente para generar una copia .repaired, verifica esa copia con --check mediante validación estricta de DSH (pasa --dsh-install <path> si hace falta y confirma código de salida 0), y luego respalda el registro original y reemplázalo por el archivo .repaired verificado antes de volver a abrir.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "El registro original se conservó en solo lectura. Sal de DeepSeek Harness, ejecuta el comando siguiente para generar una copia .repaired, verifica esa copia con --check mediante validación estricta de DSH hasta obtener código de salida 0, y luego respalda el registro original y reemplázalo por el archivo .repaired verificado antes de volver a abrir.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness y ejecuta el comando siguiente para inspeccionar el daño.",
       "Copy check command": "Copiar comando de comprobación",
       "Copy verify command": "Copiar comando de verificación",
@@ -16689,12 +16681,10 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
-      "This conversation log looks valid on disk": "Le journal de cette conversation semble valide sur le disque",
-      "Restart DeepSeek Harness or reload this chat to load the repaired history.": "Redémarrez DeepSeek Harness ou rechargez cette discussion pour charger l’historique réparé.",
       "This conversation log needs offline repair": "Le journal de cette conversation nécessite une réparation hors ligne",
       "This conversation log could not be read": "Impossible de lire le journal de cette conversation",
       "Checking whether this conversation log can be repaired…": "Vérification de la réparabilité du journal de cette conversation…",
-      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez cette copie avec --check en validation stricte DSH (ajoutez --dsh-install <path> si nécessaire et vérifiez le code de sortie 0), puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired validé avant de rouvrir.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez cette copie avec --check en validation stricte DSH (code de sortie 0 requis), puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired validé avant de rouvrir.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness et exécutez la commande ci-dessous pour inspecter les dommages.",
       "Copy check command": "Copier la commande de vérification",
       "Copy verify command": "Copier la commande de validation",
@@ -20940,12 +20930,10 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
-      "This conversation log looks valid on disk": "Das Gesprächsprotokoll auf der Festplatte ist jetzt gültig",
-      "Restart DeepSeek Harness or reload this chat to load the repaired history.": "Starte DeepSeek Harness neu oder lade diesen Chat neu, um den reparierten Verlauf zu laden.",
       "This conversation log needs offline repair": "Dieses Gesprächsprotokoll muss offline repariert werden",
       "This conversation log could not be read": "Dieses Gesprächsprotokoll konnte nicht gelesen werden",
       "Checking whether this conversation log can be repaired…": "Prüfe, ob dieses Gesprächsprotokoll repariert werden kann…",
-      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe diese Kopie mit --check per strikter DSH-Validierung (bei Bedarf mit --dsh-install <path>, Exit-Code 0 erforderlich), sichere dann das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die geprüfte .repaired-Datei.",
+      "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe diese Kopie mit --check per strikter DSH-Validierung (Exit-Code 0 erforderlich), sichere dann das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die geprüfte .repaired-Datei.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness und führe den folgenden Befehl aus, um den Schaden zu prüfen.",
       "Copy check command": "Prüfbefehl kopieren",
       "Copy verify command": "Validierungsbefehl kopieren",
@@ -83997,7 +83985,7 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
   const localState = inspected?.sessionId === sessionId ? inspected : null;
   const record = localState?.record ?? hostRecord;
   const loading = openCorrupt && record === null && typeof actions?.inspectSessionRecovery === "function" && localState?.status !== "done" && localState?.status !== "error";
-  if (!openCorrupt && (record === null || record.status === "ok")) return null;
+  if (!openCorrupt && record === null) return null;
   const copyCommand = (kind, command) => {
     if (!command || !globalThis.navigator?.clipboard?.writeText) return;
     void globalThis.navigator.clipboard.writeText(command).then(() => {
@@ -84007,23 +83995,13 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
     }).catch(() => {
     });
   };
-  if (record?.status === "ok") {
-    return (0, import_react99.createElement)(ActionCard, {
-      mode: "dock",
-      className: "bt-session-recovery",
-      dotTone: "green",
-      titleId,
-      title: t("This conversation log looks valid on disk"),
-      detail: t("Restart DeepSeek Harness or reload this chat to load the repaired history.")
-    });
-  }
   const repairable = record?.repairable === true;
   const checkCmd = record?.directCheckCommand || record?.checkCommand || FALLBACK_CHECK_CMD;
   const verifyCmd = record?.directVerifyRepairedCommand || record?.verifyRepairedCommand || FALLBACK_VERIFY_CMD;
   const repairCmd = record?.directRecoveryCommand || record?.recoveryCommand || FALLBACK_REPAIR_CMD;
   const primaryCmd = repairable ? repairCmd : checkCmd;
   const title = repairable ? t("This conversation log needs offline repair") : t("This conversation log could not be read");
-  const detail = loading ? t("Checking whether this conversation log can be repaired…") : repairable ? t("The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.") : t("The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.");
+  const detail = loading ? t("Checking whether this conversation log can be repaired…") : repairable ? t("The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.") : t("The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.");
   const metaParts = [];
   if (record?.shell === "powershell") metaParts.push("PowerShell");
   if (record?.violationSummary && record.violationSummary !== "none") metaParts.push(record.violationSummary);

@@ -1485,14 +1485,23 @@ test('#3093 host session-recovery endpoint, live corruptSessions, remote redacti
   assert.equal(sseText.includes('repair-session'), false, 'SSE stream must not leak shell recovery command')
   assert.equal(rt.corruptSessionOf('m1')?.logPath, logPath, 'host quarantine must still be populated for local state')
 
-  // 4) After offline repair, re-inspecting via session-recovery returns status 'ok' and clears quarantine.
+  // 4) Even when the built-in structural check finds no known violation (e.g. a contiguous
+  //    v4 log with an unknown event type that DSH's strict catalog still rejects, or a repaired
+  //    file not yet reopened by DSH), `session-recovery` must NOT clear quarantine or claim
+  //    status 'ok'; it returns 'unverified' with diagnostic commands until DSH opens the log
+  //    and calls `clearCorruptSession`.
   const repaired = repairSessionDetailed(logPath, undefined, { inPlace: true })
   assert.equal(repaired.repaired, true)
   assert.equal(repaired.status, 'repaired')
   assert.equal(repaired.verifiedByDsh, true)
   const afterRepair = await rt.channelCall('session-recovery', { sessionId: 'm1' })
   assert.equal(afterRepair.ok, true)
-  assert.equal(afterRepair.value.status, 'ok')
+  assert.equal(afterRepair.value.status, 'unverified')
   assert.equal(afterRepair.value.repairable, false)
+  assert.match(afterRepair.value.checkCommand, /repair-session --check/)
+  assert.equal(rt.corruptSessionOf('m1')?.status, 'unverified', 'built-in check alone must not clear host quarantine')
+
+  // Only an actual live DSH read/open (`clearCorruptSession`) clears quarantine.
+  rt.clearCorruptSession('m1')
   assert.equal(rt.corruptSessionOf('m1'), undefined)
 })

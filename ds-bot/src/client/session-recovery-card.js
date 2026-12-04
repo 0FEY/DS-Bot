@@ -63,7 +63,7 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
     && localState?.status !== 'done'
     && localState?.status !== 'error'
 
-  if (!openCorrupt && (record === null || record.status === 'ok')) return null
+  if (!openCorrupt && record === null) return null
 
   const copyCommand = (kind, command) => {
     if (!command || !globalThis.navigator?.clipboard?.writeText) return
@@ -72,17 +72,6 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
       setCopied(kind)
       copyTimerRef.current = setTimeout(() => setCopied(''), 1500)
     }).catch(() => {})
-  }
-
-  if (record?.status === 'ok') {
-    return h(ActionCard, {
-      mode: 'dock',
-      className: 'bt-session-recovery',
-      dotTone: 'green',
-      titleId,
-      title: t('This conversation log looks valid on disk'),
-      detail: t('Restart DeepSeek Harness or reload this chat to load the repaired history.'),
-    })
   }
 
   const repairable = record?.repairable === true
@@ -97,7 +86,7 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
   const detail = loading
     ? t('Checking whether this conversation log can be repaired…')
     : repairable
-      ? t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.')
+      ? t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.')
       : t('The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.')
 
   const metaParts = []

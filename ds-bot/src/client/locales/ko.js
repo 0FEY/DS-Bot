@@ -1,12 +1,10 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
-  'This conversation log looks valid on disk': '디스크의 대화 로그가 정상으로 확인되었습니다',
-  'Restart DeepSeek Harness or reload this chat to load the repaired history.': '복구된 기록을 불러오려면 DeepSeek Harness를 다시 시작하거나 이 대화를 새로고침하세요.',
   'This conversation log needs offline repair': '이 대화 로그는 오프라인 복구가 필요합니다',
   'This conversation log could not be read': '이 대화 로그를 읽을 수 없습니다',
   'Checking whether this conversation log can be repaired…': '이 대화 로그를 복구할 수 있는지 확인하는 중…',
-  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.': '원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 만든 뒤, --check로 해당 사본의 DSH 엄격 검증을 통과(필요 시 --dsh-install <path> 전달, 종료 코드 0 확인)한 다음 원본 로그를 백업하고 검증된 .repaired 파일로 교체 후 다시 여세요.',
+  'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': '원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 만든 뒤, --check로 해당 사본의 DSH 엄격 검증을 통과(종료 코드 0 확인)한 다음 원본 로그를 백업하고 검증된 .repaired 파일로 교체 후 다시 여세요.',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료한 뒤 아래 명령을 실행해 손상 내역을 확인하세요.',
   'Copy check command': '검사 명령 복사',
   'Copy verify command': '검증 명령 복사',
