@@ -26,12 +26,14 @@ const retiredError = (message = 'Per-Bot background task sessions have been reti
 export function install(rt) {
   const { ctx, state } = rt
   let disposed = false
+  const activeAdmissionWaiters = new Set()
   const admittedRpcIds = new Map() // sessionId -> Set<rpcId>
   const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable, durableSessionId, userMessage }>
   const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
 
   ctx.effect?.(() => () => {
     disposed = true
+    for (const finish of [...activeAdmissionWaiters]) finish()
     stopRetiringTasks()
     admittedRpcIds.clear()
     admittedLogicalRpcIds.clear()
@@ -283,17 +285,20 @@ export function install(rt) {
       const finish = (ok) => {
         if (settled) return
         settled = true
+        activeAdmissionWaiters.delete(onHostDispose)
         clearTimeout(timer)
         offEvent?.()
         offDisposed?.()
         resolve(ok)
       }
+      const onHostDispose = () => finish(holdsRequest())
       const check = () => {
         if (holdsRequest()) return finish(true)
         if (disposed || !isClaimedInTurn(agent, requestId)) return finish(false)
       }
+      activeAdmissionWaiters.add(onHostDispose)
+      // Keep the bounded timeout ref'd while waiting; host dispose cancels it immediately.
       const timer = setTimeout(() => finish(holdsRequest()), timeoutMs)
-      timer.unref?.()
       offEvent = ctx.on('session/event', (evSession, ev) => {
         if (evSession?.id !== sessionId) return
         if (ev?.type === 'user/message' || ev?.type === 'turn/end' || ev?.type === 'agent/inbox/spliced') check()
