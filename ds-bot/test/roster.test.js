@@ -1306,8 +1306,6 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     const archivePaused = new Promise((resolve) => {
       ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
         if (pauseArchive && sid === 'gw1') {
-          diskAtDeleteEntry = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).rooms?.r1?.sessionId
-          memAtDeleteEntry = rt.state.rooms.r1?.sessionId
           resolve()
           await new Promise(r => { releasePauseArchive = r })
           throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
@@ -1316,9 +1314,9 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
       }
     })
     // Hook `fs.renameSync` so `deleteRoom('r1')` is queued in the VERY FIRST microtask
-    // AFTER `state.json` has been atomically replaced with the new part `s1`. Without
-    // synchronous `onReplaced` commit, `deleteRoom` would slip between `renameSync` and
-    // `commit`, leaving disk=`s1` and memory=`r3`.
+    // AFTER `state.json` has been atomically replaced with the new part `s1`. Sample
+    // disk and memory right at that microtask entry (before `deleteRoom` yields) to
+    // lock down the synchronous `onReplaced` commit invariant directly.
     const realRenameSync = fs.renameSync
     let deletingPromise
     let hookedRename = false
@@ -1329,7 +1327,11 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
         if (afterDisk !== undefined && afterDisk !== 'r3') {
           hookedRename = true
           pauseArchive = true
-          queueMicrotask(() => { deletingPromise = rt.deleteRoom('r1') })
+          queueMicrotask(() => {
+            diskAtDeleteEntry = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).rooms?.r1?.sessionId
+            memAtDeleteEntry = rt.state.rooms.r1?.sessionId
+            deletingPromise = rt.deleteRoom('r1')
+          })
         }
       }
       return out
