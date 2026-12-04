@@ -3000,3 +3000,48 @@ test('R31: revoking an alias path-only grant clears all handles of the same bund
   assert.equal(resB.isError, false)
   assert.equal(ranB, 1)
 })
+
+test('R32: revoking an alias path-only grant on Bot Y ignores stale alias-to-bundleId session history from Bot X', async (t) => {
+  const aliasPath = '/Applications/Aliases/CurrentTool.app/Contents/MacOS/CurrentTool'
+  const canonicalA = '/Applications/ToolA.app/Contents/MacOS/ToolA'
+  const canonicalB = '/Applications/ToolB.app/Contents/MacOS/ToolB'
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'full',
+    apps: {
+      [aliasPath]: { name: 'CurrentTool', path: aliasPath, grantedAt: 1 },
+    },
+  })
+  await rt.computerEndpoint('set-level', { botId: 'm1', level: 'full' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  const fetchHandle = async (botId, selector, appHandle, bundleId, executablePath, name, tag) => {
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector } }, agent: { id: botId }, callId: `c-r32-${tag}`, token: Symbol(`tR32${tag}`) }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const res = await track(exec, async () => ({
+      isError: false,
+      value: { appHandle, name, bundleId, executablePath, running: true },
+    }))
+    assert.equal(res.isError, false)
+  }
+
+  // Bot X (m1) previously resolved aliasPath -> Tool B (com.tool.b).
+  await fetchHandle('m1', aliasPath, 'h-r32-x-b', 'com.tool.b', canonicalB, 'Tool B', 'xb')
+  // Alias retargets to Tool A; Bot Y (w1) acquires Tool A via aliasPath AND Tool B via bundleId.
+  await fetchHandle('w1', aliasPath, 'h-r32-y-a', 'com.tool.a', canonicalA, 'Tool A', 'ya')
+  await fetchHandle('w1', 'com.tool.b', 'h-r32-y-b', 'com.tool.b', canonicalB, 'Tool B', 'yb')
+
+  // Revoke aliasPath on Bot Y (w1): w1's handle for A MUST be denied, while w1's handle for B (and m1's handle) MUST stay valid.
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: aliasPath }), true)
+
+  const execYA = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r32-y-a', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r32-uya', token: Symbol('tR32UYA') }
+  const gateYA = await gate(execYA, async () => ({ kind: 'allow' }))
+  assert.equal(gateYA.kind, 'deny')
+  assert.match(gateYA.reason, /revoked/i)
+
+  const execYB = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r32-y-b', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r32-uyb', token: Symbol('tR32UYB') }
+  assert.equal((await gate(execYB, async () => ({ kind: 'allow' }))).kind, 'allow')
+  let ranYB = 0
+  const resYB = await track(execYB, async () => { ranYB += 1; return { isError: false, value: { ok: true } } })
+  assert.equal(resYB.isError, false)
+  assert.equal(ranYB, 1)
+})

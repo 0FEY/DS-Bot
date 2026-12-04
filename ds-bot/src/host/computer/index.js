@@ -2720,7 +2720,8 @@ export function install(rt) {
         return false
       }
       const matchedIds = new Set()
-      for (const map of sessionApps.values()) {
+      for (const [sessionId, map] of sessionApps) {
+        if (rt.botOf(rt.selfOf(sessionId))?.id !== botId) continue
         for (const app of map.values()) {
           if (!matchesApp(app)) continue
           const appId = nonEmpty(app?.id)
@@ -2732,7 +2733,8 @@ export function install(rt) {
         const appId = nonEmpty(app?.id)
         return appId !== undefined && matchedIds.has(appId)
       }
-      for (const map of sessionApps.values()) {
+      for (const [sessionId, map] of sessionApps) {
+        if (rt.botOf(rt.selfOf(sessionId))?.id !== botId) continue
         for (const [key, app] of map) {
           if (!matchesEffectiveApp(app)) continue
           aliases.add(key)
@@ -2806,7 +2808,10 @@ export function install(rt) {
       wanted = normName(grant?.name ?? appKey)
       const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
       abortCalls(botId, aliases)
-      recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
+      recorded = [...sessionApps.entries()]
+        .filter(([sessionId]) => rt.botOf(rt.selfOf(sessionId))?.id === botId)
+        .flatMap(([, map]) => [...map.values()])
+        .find(matchesApp)
       const postUnscoped = grantId === undefined
       endPostPendingRevoke = beginPendingRevoke(botId, aliases, { unscoped: postUnscoped })
       markRevokeEpoch(botId, aliases)
