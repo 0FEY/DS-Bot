@@ -9,7 +9,26 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { homeLock, processStartDefault } from './home-lock.js'
 import { terminalWorkResultText } from './work-result.js'
+
+const activeRecoveryLocks = new Set()
+let cachedOwnProcessStart
+let ownProcessStartResolved = false
+const recoveryProcessStart = (platform, targetPid) => {
+  if (platform === process.platform && targetPid === process.pid) {
+    if (!ownProcessStartResolved) {
+      const start = processStartDefault(platform, targetPid)
+      if (typeof start === 'string') {
+        cachedOwnProcessStart = start
+        ownProcessStartResolved = true
+      }
+      return start
+    }
+    return cachedOwnProcessStart
+  }
+  return processStartDefault(platform, targetPid)
+}
 
 export const SCHEMA_VERSION = 4
 
@@ -437,6 +456,7 @@ export function openCoordinationDb({
   onWarn,
   onWorkSettled,
   writeFence,
+  lstat = lstatSync,
 } = {}) {
   const dbPath = explicitPath ?? (home ? join(home, 'coordination.sqlite') : undefined)
   if (!dbPath) {
@@ -457,6 +477,19 @@ export function openCoordinationDb({
     mkdirSync(dirname(dbPath), { recursive: true })
   }
 
+  const recoverLockPath = !readonly && !inMemory ? `${dbPath}.recover.lock` : undefined
+  const recoverLockKey = recoverLockPath
+    ? (() => {
+        try {
+          return join(realpathSync(dirname(dbPath)), basename(recoverLockPath))
+        } catch {
+          return resolve(recoverLockPath)
+        }
+      })()
+    : undefined
+  let activeRecoverLock = null
+  let recoverLockUnavailableError
+
   const makeCorruptTag = () => {
     const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-')
     return `corrupt-${stamp}-${String(idGenerator()).slice(0, 8)}`
@@ -473,7 +506,7 @@ export function openCoordinationDb({
   const readFileIdentity = (filePath) => {
     let st
     try {
-      st = lstatSync(filePath, { bigint: true })
+      st = lstat(filePath, { bigint: true })
     } catch (error) {
       if (error?.code === 'ENOENT') return null
       throw error
@@ -499,12 +532,8 @@ export function openCoordinationDb({
   const sameFileIdentity = (expected, current) => {
     if (expected === null || current === null) return false
     if (expected.isSymbolicLink !== current.isSymbolicLink || expected.isFile !== current.isFile) return false
-    if (expected.ino > 0n && current.ino > 0n) {
-      return expected.dev === current.dev && expected.ino === current.ino
-    }
-    return expected.dev === current.dev
-      && expected.size === current.size
-      && expected.mtimeNs === current.mtimeNs
+    if (expected.ino <= 0n || current.ino <= 0n) return false
+    return expected.dev === current.dev && expected.ino === current.ino
   }
 
   const cleanupCreatedBackups = (backupCtx) => {
@@ -553,6 +582,9 @@ export function openCoordinationDb({
 
   const snapshotCorruptFilesBeforeClose = (corruptCause) => {
     assertWriteFence()
+    if (recoverLockUnavailableError !== undefined) {
+      throw wrapCorruptBackupError(corruptCause, recoverLockUnavailableError, recoverLockPath)
+    }
     const backupCtx = createBackupContext()
     captureCorruptIdentities(backupCtx)
     // Snapshot `-wal` and `-journal` BEFORE `conn.close()`, since SQLite may unlink
@@ -583,6 +615,9 @@ export function openCoordinationDb({
   const backupAndClearCorruptFiles = (corruptCause, preSaved = undefined) => {
     if (inMemory || readonly) return
     assertWriteFence()
+    if (recoverLockUnavailableError !== undefined) {
+      throw wrapCorruptBackupError(corruptCause, recoverLockUnavailableError, recoverLockPath)
+    }
     const backupCtx = preSaved ?? createBackupContext()
     captureCorruptIdentities(backupCtx)
     let currentPath = dbPath
@@ -609,14 +644,41 @@ export function openCoordinationDb({
     }
 
     // Hard precondition satisfied: every existing critical file is verified on disk at its
-    // backup path. Re-verify the write fence and each original file's identity immediately
-    // before unlinking so a takeover mid-backup can never delete a recreated healthy DB.
+    // backup path. Recovery runs under `${dbPath}.recover.lock` (mutually exclusive with
+    // concurrent writable opens/recreation), and we re-verify the write fence, recovery lock
+    // ownership, and provable non-zero `(dev, ino)` identity before every unlink.
     for (const suffix of ALL_CORRUPT_SUFFIXES) {
       const src = `${dbPath}${suffix}`
       assertWriteFence()
+      if (activeRecoverLock !== null && !activeRecoverLock.owns()) {
+        throw new CoordinationError(
+          'coordination/corrupt_reset_failed',
+          `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but refused to remove ${src} because the recovery lock was lost`,
+          {
+            corruptCause,
+            dbPath,
+            failedPath: src,
+            backups: [...backupCtx.preserved],
+            reason: 'recovery_lock_lost',
+          },
+        )
+      }
       const currentIdentity = readFileIdentity(src)
       if (currentIdentity === null) continue
       const expectedIdentity = backupCtx.identities.get(suffix) ?? null
+      if (expectedIdentity !== null && (expectedIdentity.ino <= 0n || currentIdentity.ino <= 0n)) {
+        throw new CoordinationError(
+          'coordination/corrupt_reset_failed',
+          `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but refused to remove ${src} because its filesystem inode identity cannot be verified`,
+          {
+            corruptCause,
+            dbPath,
+            failedPath: src,
+            backups: [...backupCtx.preserved],
+            reason: 'unverifiable_identity',
+          },
+        )
+      }
       if (!sameFileIdentity(expectedIdentity, currentIdentity)) {
         throw new CoordinationError(
           'coordination/corrupt_reset_failed',
@@ -795,7 +857,58 @@ export function openCoordinationDb({
     }
   }
 
-  let db = openAndInit(true)
+  const withRecoveryLock = (fn) => {
+    if (readonly || inMemory || recoverLockPath === undefined || recoverLockKey === undefined) {
+      return fn()
+    }
+    if (activeRecoveryLocks.has(recoverLockKey)) {
+      throw new CoordinationError(
+        'coordination/recovery_in_progress',
+        `Coordination database at ${dbPath} is currently being opened or recovered by another caller`,
+        { dbPath, lockPath: recoverLockPath },
+      )
+    }
+    const lock = homeLock(recoverLockPath, { now, processStart: recoveryProcessStart })
+    let conflict
+    try {
+      conflict = lock.claim()
+    } catch (error) {
+      if (['EACCES', 'EROFS', 'EPERM'].includes(error?.code) && existsSync(dbPath)) {
+        // Directory is read-only for an existing database: allow opening a healthy DB,
+        // while corrupt recovery fails closed with `coordination/corrupt_backup_failed`.
+        recoverLockUnavailableError = error
+        activeRecoveryLocks.add(recoverLockKey)
+        try {
+          return fn()
+        } finally {
+          activeRecoveryLocks.delete(recoverLockKey)
+        }
+      }
+      throw new CoordinationError(
+        'coordination/open_failed',
+        `Failed to acquire coordination recovery lock at ${recoverLockPath}: ${error?.message ?? error}`,
+        { cause: error, dbPath, lockPath: recoverLockPath },
+      )
+    }
+    if (conflict !== undefined) {
+      throw new CoordinationError(
+        'coordination/recovery_in_progress',
+        `Coordination database at ${dbPath} is currently being opened or recovered by another process (pid ${conflict.pid ?? 'unknown'})`,
+        { dbPath, lockPath: recoverLockPath, holder: conflict },
+      )
+    }
+    activeRecoverLock = lock
+    activeRecoveryLocks.add(recoverLockKey)
+    try {
+      return fn()
+    } finally {
+      activeRecoveryLocks.delete(recoverLockKey)
+      activeRecoverLock = null
+      try { lock.release() } catch {}
+    }
+  }
+
+  let db = withRecoveryLock(() => openAndInit(true))
   const hasInboxArchived = db.prepare('PRAGMA table_info(inbox)').all().some(col => col.name === 'archived')
   let closed = false
   let txDepth = 0

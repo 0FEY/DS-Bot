@@ -1417,4 +1417,346 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(rt.hasActiveWorkClaim('w-adopt-catch'), false)
     ctx.dispose()
   })
+
+  it('dispatchNote refuses to write silent notes on a read-only host, read-only coordDb handle, or after mid-resolveAgent lease loss', async () => {
+    // 1. Real store + SQLite on a read-only host (another live process holds state.lock).
+    {
+      const home = makeHome()
+      writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+      // Seed a coordination.sqlite first so the read-only host opens a real readonly SQLite handle.
+      const seedCtx = makeFakeCtx()
+      const seedRt = { ctx: seedCtx, home, readOnly: () => undefined, warn: () => {} }
+      installCoordDb(seedRt)
+      const { work } = seedRt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-ro-note' })
+      seedCtx.dispose()
+
+      writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-writer', since: Date.now() }))
+      const agent = makeFakeAgent('sess-ro-note', { zeroWakeNote: true })
+      const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap: new Map([['sess-ro-note', agent]]) })
+      const rt = {
+        ctx,
+        home,
+        statePath: join(home, 'state.json'),
+        autoRoomName: () => 'Room',
+        retitleRoom: async () => {},
+        warn: () => {},
+        resolveAgent: async id => ctx.get('agents').get(id),
+      }
+      installStore(rt)
+      installCoordDb(rt)
+      installAdapter(rt)
+      await rt.load()
+      assert.notEqual(rt.readOnly(), undefined, 'host must be in read-only mode')
+      assert.equal(rt.coordDb.readonly, true, 'coordDb must be readonly')
+
+      const res = await rt.dispatchNote(work.workId, 'Read-only host must never deliver silent note', { idempotencyKey: 'ro-note-1' })
+      assert.equal(res.delivered, false)
+      assert.equal(res.queuedInDb, false)
+      assert.equal(agent.notes.length, 0, 'read-only host must never call agent.appendNote')
+      assert.equal(rt.coordDb.listInbox(work.workId, { unreadOnly: true }).length, 0)
+      ctx.dispose()
+    }
+
+    // 2. Standalone readonly coordDb handle (even without installStore) still blocks appendNote.
+    {
+      const home = makeHome()
+      const seedCtx = makeFakeCtx()
+      const seedRt = { ctx: seedCtx, home, readOnly: () => undefined, warn: () => {} }
+      installCoordDb(seedRt)
+      const { work } = seedRt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-ro-handle' })
+      seedCtx.dispose()
+
+      const agent = makeFakeAgent('sess-ro-handle', { zeroWakeNote: true })
+      const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap: new Map([['sess-ro-handle', agent]]) })
+      let roReason = 'external lock'
+      const rt = {
+        ctx,
+        home,
+        readOnly: () => roReason,
+        warn: () => {},
+        resolveAgent: async id => ctx.get('agents').get(id),
+      }
+      installCoordDb(rt)
+      const roHandle = rt.coordDb
+      assert.equal(roHandle.readonly, true)
+      // Simulate caller with a cached readonly handle even if rt.readOnly() is omitted/undefined.
+      roReason = undefined
+      rt.coordDb = roHandle
+      installAdapter(rt)
+
+      const res = await rt.dispatchNote(work.workId, 'Cached readonly handle must never appendNote', { idempotencyKey: 'ro-note-2' })
+      assert.equal(res.delivered, false)
+      assert.equal(res.queuedInDb, false)
+      assert.equal(agent.notes.length, 0)
+      ctx.dispose()
+    }
+
+    // 3. Writable host loses state.lock while awaiting resolveAgent -> refuses to call appendNote.
+    {
+      const home = makeHome()
+      writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+      const agent = makeFakeAgent('sess-note-race', { zeroWakeNote: true })
+      let releaseResolve
+      let resolveEntered
+      const resolveReady = new Promise(resolve => { resolveEntered = resolve })
+      // Not in live agents map so dispatchNote awaits rt.resolveAgent(sessionId).
+      const ctx = makeFakeCtx({ capabilities: { zeroWakeNote: true }, agentsMap: new Map() })
+      const rt = {
+        ctx,
+        home,
+        statePath: join(home, 'state.json'),
+        autoRoomName: () => 'Room',
+        retitleRoom: async () => {},
+        warn: () => {},
+        resolveAgent: async () => {
+          resolveEntered()
+          await new Promise(resolve => { releaseResolve = resolve })
+          return agent
+        },
+      }
+      installStore(rt)
+      installCoordDb(rt)
+      installAdapter(rt)
+      await rt.load()
+
+      const { work } = rt.coordDb.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-note-race' })
+      const notePromise = rt.dispatchNote(work.workId, 'Note racing lease loss', { idempotencyKey: 'race-note-1' })
+      await resolveReady
+      writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-writer', since: Date.now() }))
+      releaseResolve()
+      const res = await notePromise
+      assert.equal(res.delivered, false)
+      assert.equal(agent.notes.length, 0, 'losing write lease during resolveAgent must block appendNote')
+      ctx.dispose()
+    }
+  })
+
+  it('post-flush lock switch aborts delivered marks and SQLite updates in dispatchClaimedWork, adoptActiveDelivery, and pumpDirectContinuation', async () => {
+    const makeFlushStoreRt = async ({ onFlush }) => {
+      const home = makeHome()
+      writeFileSync(join(home, 'state.json'), JSON.stringify({ version: 1, revision: 1, bots: {}, rooms: {}, prefs: {} }))
+      const agent = makeFakeAgent('sess-flush')
+      const sent = []
+      agent.send = (msg, target, wake, opts) => { sent.push({ msg, target, wake, opts }) }
+      agent.capabilities = { zeroWakeNote: false, idempotency: true }
+      const ctx = makeFakeCtx({ agentsMap: new Map([['sess-flush', agent]]) })
+      ctx.sessions.flush = onFlush
+      const deliveredMarks = []
+      const rt = {
+        ctx,
+        home,
+        statePath: join(home, 'state.json'),
+        autoRoomName: () => 'Room',
+        retitleRoom: async () => {},
+        warn: () => {},
+        resolveAgent: async id => ctx.get('agents').get(id),
+        markPairExchangeDelivered: (entry) => { deliveredMarks.push(entry) },
+      }
+      installStore(rt)
+      installCoordDb(rt)
+      installAdapter(rt)
+      await rt.load()
+      return { home, agent, sent, ctx, rt, deliveredMarks }
+    }
+
+    // 1. dispatchClaimedWork: lock is stolen and even reclaimed under a NEW lease during flush() ->
+    //    must abort cleanly without calling markPairExchangeDelivered.
+    {
+      let releaseFlush
+      let flushEntered
+      const flushReady = new Promise(resolve => { flushEntered = resolve })
+      const s = await makeFlushStoreRt({
+        onFlush: async () => {
+          flushEntered()
+          await new Promise(resolve => { releaseFlush = resolve })
+        },
+      })
+      const { work } = s.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: 'sess-flush' })
+      s.rt.coordDb.receiveMessage({
+        workId: work.workId,
+        kind: 'request',
+        senderBotId: 'botA',
+        bodyPreview: 'Deliver with pairExchange',
+        payload: { pairExchange: { id: 'pe-flush-ok', from: 'botA', to: 'botB', work: work.workId } },
+        wake: true,
+      })
+      const kick = s.rt.kickScheduler({ workId: work.workId })
+      await flushReady
+      // Steal lock, then release & reclaim a NEW lease via save() while flush is still awaiting.
+      writeFileSync(join(s.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+      rmSync(join(s.home, 'state.lock'))
+      s.rt.state.prefs.reclaimed = true
+      await s.rt.save({ required: true })
+      releaseFlush()
+      await kick
+      assert.equal(s.deliveredMarks.length, 0, 'original dispatch must not record delivered after lock switched during flush')
+      assert.equal(s.rt.hasActiveWorkClaim(work.workId), false)
+      s.ctx.dispose()
+    }
+
+    // 2. dispatchClaimedWork: lock is stolen AND flush() rejects -> must NOT call markPairExchangeDelivered.
+    {
+      let rejectFlush
+      let flushEntered
+      const flushReady = new Promise(resolve => { flushEntered = resolve })
+      const s = await makeFlushStoreRt({
+        onFlush: async () => {
+          flushEntered()
+          await new Promise((_, reject) => { rejectFlush = reject })
+        },
+      })
+      const { work } = s.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: 'sess-flush' })
+      s.rt.coordDb.receiveMessage({
+        workId: work.workId,
+        kind: 'request',
+        senderBotId: 'botA',
+        bodyPreview: 'Deliver with rejecting flush',
+        payload: { pairExchange: { id: 'pe-flush-err', from: 'botA', to: 'botB', work: work.workId } },
+        wake: true,
+      })
+      const kick = s.rt.kickScheduler({ workId: work.workId })
+      await flushReady
+      writeFileSync(join(s.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+      rejectFlush(new Error('flush IO error after lock loss'))
+      await kick
+      assert.equal(s.deliveredMarks.length, 0, 'post-enqueue flush error after lock loss must not record delivered')
+      assert.equal(s.rt.hasActiveWorkClaim(work.workId), false)
+      s.ctx.dispose()
+    }
+
+    // 3. adoptActiveDelivery: lock switches during post-wake flush() -> must return adopted:false and skip delivered marks.
+    {
+      let releaseFlush
+      let flushEntered
+      const flushReady = new Promise(resolve => { flushEntered = resolve })
+      const s = await makeFlushStoreRt({
+        onFlush: async () => {
+          flushEntered()
+          await new Promise(resolve => { releaseFlush = resolve })
+        },
+      })
+      const { work } = s.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: 'sess-flush' })
+      s.rt.coordDb.receiveMessage({
+        workId: work.workId,
+        kind: 'request',
+        senderBotId: 'botA',
+        bodyPreview: 'Parked delivery for adopt flush race',
+        payload: { pairExchange: { id: 'pe-adopt-flush', from: 'botA', to: 'botB', work: work.workId } },
+        wake: true,
+      })
+      const claimed = s.rt.coordDb.claimReady({ workId: work.workId })
+      const { deliveryKey } = s.rt.coordDb.beginDeliveryAttempt({
+        workId: work.workId,
+        claimToken: claimed.claimToken,
+        throughSeq: claimed.claimedInboxSeq,
+        sessionId: 'sess-flush',
+      })
+      s.agent.inbox.nextTurn.push({
+        id: 'parked-flush-1',
+        content: [{ type: 'text', text: 'Parked delivery for adopt flush race' }],
+        source: { kind: SOURCE_KIND, idempotencyKey: deliveryKey, coordWorkId: work.workId },
+      })
+      const adoptPromise = s.rt.adoptActiveDelivery(s.rt.coordDb.getWork(work.workId), 'sess-flush', { status: 'queued' })
+      await flushReady
+      writeFileSync(join(s.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+      releaseFlush()
+      const res = await adoptPromise
+      assert.deepEqual(res, { adopted: false, woken: false })
+      assert.equal(s.deliveredMarks.length, 0, 'adoptActiveDelivery must not mark delivered after lock switched during flush')
+      assert.equal(s.rt.hasActiveWorkClaim(work.workId), false)
+      s.ctx.dispose()
+    }
+
+    // 4. pumpDirectContinuation: lock switches during flush() -> must NOT mark continuation enqueued in SQLite.
+    {
+      let releaseFlush
+      let flushEntered
+      const flushReady = new Promise(resolve => { flushEntered = resolve })
+      const s = await makeFlushStoreRt({
+        onFlush: async () => {
+          flushEntered()
+          await new Promise(resolve => { releaseFlush = resolve })
+        },
+      })
+      const { work } = s.rt.coordDb.createWork({ botId: 'botB', kind: 'task', sessionId: 'sess-flush' })
+      s.rt.coordDb.updateWorkMeta(work.workId, meta => ({
+        ...meta,
+        pendingDirectContinuations: [{
+          workId: work.workId,
+          sessionId: 'sess-flush',
+          idempotencyKey: 'cont-flush-1',
+          continuationToken: 'tok-flush-1',
+          state: 'pending',
+          content: [{ type: 'text', text: 'Continue after card' }],
+          source: { kind: SOURCE_KIND, idempotencyKey: 'cont-flush-1' },
+        }],
+      }))
+      const pump = s.rt.kickScheduler({ workId: work.workId })
+      await flushReady
+      // Another host takes over state.lock while flush is awaiting.
+      writeFileSync(join(s.home, 'state.lock'), JSON.stringify({ pid: process.ppid, token: 'other-host', since: Date.now() }))
+      releaseFlush()
+      await pump
+      const pending = s.rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations
+      assert.equal(pending?.[0]?.state, 'pending', 'old host must not write enqueued state to SQLite after lease switched during flush')
+      assert.equal(s.rt.hasActiveWorkClaim(work.workId), false)
+      s.ctx.dispose()
+    }
+  })
+
+  it('createPersistedSessionFileProbe coalesces 30 concurrent waiters into ONE shared follow-up scan at 512-entry map capacity', async () => {
+    const base = makeHome()
+    const root = join(base, 'sessions')
+    const fillerResolvers = []
+    let releaseTargetFirst
+    let targetFilePresent = false
+    let targetScanCalls = 0
+    let contenderScanCalls = 0
+
+    const probe = createPersistedSessionFileProbe(() => [root], {
+      scan: async (sessionId) => {
+        if (sessionId === 'target-at-512') {
+          const call = ++targetScanCalls
+          const seenAtStart = targetFilePresent
+          if (call === 1) {
+            await new Promise(resolve => { releaseTargetFirst = resolve })
+          }
+          return seenAtStart
+        }
+        if (sessionId === 'contender-513') {
+          contenderScanCalls += 1
+          return false
+        }
+        return new Promise(resolve => { fillerResolvers.push(resolve) })
+      },
+    })
+
+    // Fill 511 unrelated keys + 1 target key = 512 entries (PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT).
+    const fillers = Array.from({ length: 511 }, (_, i) => probe(`filler-${i}`))
+    const initialCaller = probe('target-at-512')
+    assert.equal(targetScanCalls, 1)
+
+    // File appears while scan #1 is in flight; 30 concurrent waiters join the target key.
+    targetFilePresent = true
+    const waiters = Array.from({ length: 30 }, () => probe('target-at-512'))
+    assert.equal(targetScanCalls, 1, 'all 30 waiters must attach to scan #1 while in-flight')
+
+    // Release scan #1 (returns false) and immediately race an extra key trying to claim slot 512.
+    releaseTargetFirst()
+    const contender = probe('contender-513')
+
+    const [initialResult, waiterResults, contenderResult] = await Promise.all([
+      initialCaller,
+      Promise.all(waiters),
+      contender,
+    ])
+    assert.equal(initialResult, false, 'initial caller started before the file existed')
+    assert.equal(waiterResults.every(res => res === true), true, 'all 30 waiters must observe true from the shared follow-up scan')
+    assert.equal(targetScanCalls, 2, '30 concurrent waiters at 512-entry capacity must share exactly ONE follow-up re-probe')
+    assert.equal(contenderResult, false)
+    assert.equal(contenderScanCalls, 1)
+
+    for (const resolve of fillerResolvers) resolve(false)
+    await Promise.all(fillers)
+  })
 })

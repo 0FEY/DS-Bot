@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, test } from 'node:test'
@@ -1045,64 +1045,175 @@ test('install binds writes to the store write lease across lock takeover, reclai
   assert.equal(reopened.getWork(fg.workId).meta?.directTurn, undefined)
 })
 
-test('backupAndClearCorruptFiles re-checks writeFence and (dev, ino) before unlinking so takeover mid-backup never deletes a recreated DB', () => {
-  // 1. Write-lease lost after backup verification and immediately before unlinkSync:
-  const dirLease = tempDir('dsb-coord-corrupt-lease-mid-')
-  const leaseDbPath = join(dirLease, 'coordination.sqlite')
-  writeFileSync(leaseDbPath, 'corrupt header before takeover!!!')
-  const fenceError = Object.assign(new Error('write lease lost before unlink'), { code: 'ELOCKLOST' })
-  let leaseFenceCalls = 0
-  let recreatedByTakeover = false
-  assert.throws(
-    () => openCoordinationDb({
-      path: leaseDbPath,
-      writeFence: () => {
-        leaseFenceCalls += 1
-        // Calls 1..5 cover open entry, openAndInit, PRAGMAs, pre-close snapshot, and post-close backup start.
-        // Call 6 runs right before unlinking the original corrupt file.
-        if (leaseFenceCalls === 6) {
-          rmSync(leaseDbPath)
-          const healthy = openCoordinationDb({ path: leaseDbPath })
-          healthy.createWork({ workId: 'w-healthy-takeover', botId: 'botA', kind: 'task' })
-          healthy.close()
-          recreatedByTakeover = true
-          throw fenceError
-        }
-      },
-    }),
-    err => err === fenceError,
-  )
-  assert.equal(recreatedByTakeover, true)
-  const verifiedLeaseDb = openCoordinationDb({ path: leaseDbPath, readonly: true })
-  assert.equal(verifiedLeaseDb.getWork('w-healthy-takeover')?.workId, 'w-healthy-takeover', 'healthy DB recreated by new host must survive lost-lease unlink guard')
-  verifiedLeaseDb.close()
+test('corrupt recovery enforces exclusive recover.lock, writeFence, recovery-lock ownership, (dev, ino), and fails closed on ino === 0n', () => {
+  // Helper: seed a valid SQLite file directly (simulating an external/bypassing writer) without touching recover.lock.
+  const writeExternalHealthyDb = (targetPath, marker) => {
+    const raw = new DatabaseSync(targetPath)
+    raw.exec(`CREATE TABLE marker (val TEXT); INSERT INTO marker VALUES ('${marker}');`)
+    raw.close()
+  }
+  const readExternalMarker = (targetPath) => {
+    const raw = new DatabaseSync(targetPath, { readOnly: true })
+    try {
+      return raw.prepare('SELECT val FROM marker').get()?.val
+    } finally {
+      raw.close()
+    }
+  }
 
-  // 2. File identity (dev, ino) changed mid-backup even when writeFence does not throw:
-  const dirInode = tempDir('dsb-coord-corrupt-inode-mid-')
-  const inodeDbPath = join(dirInode, 'coordination.sqlite')
-  writeFileSync(inodeDbPath, 'corrupt header before inode replacement!!!')
-  let inodeFenceCalls = 0
-  let replacedInode = false
-  assert.throws(
-    () => openCoordinationDb({
-      path: inodeDbPath,
+  // 1. Mutual exclusion: while Host A is inside corrupt recovery, a concurrent writable openCoordinationDb
+  //    is blocked by `${dbPath}.recover.lock` and cannot recreate or race with `coordination.sqlite`.
+  {
+    const dir = tempDir('dsb-coord-corrupt-mutex-')
+    const dbPath = join(dir, 'coordination.sqlite')
+    writeFileSync(dbPath, 'corrupt header during mutual exclusion test!!!')
+    let fenceCalls = 0
+    let concurrentBlocked = false
+    const recovered = openCoordinationDb({
+      path: dbPath,
       writeFence: () => {
-        inodeFenceCalls += 1
-        if (inodeFenceCalls === 6) {
-          rmSync(inodeDbPath)
-          const healthy = openCoordinationDb({ path: inodeDbPath })
-          healthy.createWork({ workId: 'w-healthy-new-inode', botId: 'botA', kind: 'task' })
-          healthy.close()
-          replacedInode = true
+        fenceCalls += 1
+        if (fenceCalls === 6) {
+          assert.equal(existsSync(`${dbPath}.recover.lock`), true, 'recover.lock must be held during corrupt cleanup')
+          assert.throws(
+            () => openCoordinationDb({ path: dbPath }),
+            err => err instanceof CoordinationError && err.code === 'coordination/recovery_in_progress',
+          )
+          concurrentBlocked = true
         }
       },
-    }),
-    err => err?.code === 'coordination/corrupt_reset_failed' && err?.details?.reason === 'identity_changed',
-  )
-  assert.equal(replacedInode, true)
-  const verifiedInodeDb = openCoordinationDb({ path: inodeDbPath, readonly: true })
-  assert.equal(verifiedInodeDb.getWork('w-healthy-new-inode')?.workId, 'w-healthy-new-inode', 'healthy DB with new inode must not be unlinked')
-  verifiedInodeDb.close()
+    })
+    recovered.close()
+    assert.equal(concurrentBlocked, true)
+    assert.equal(existsSync(`${dbPath}.recover.lock`), false, 'recover.lock must be released after openCoordinationDb completes')
+  }
+
+  // 2. Live foreign recover.lock blocks writable open; stale dead-PID recover.lock is reclaimed cleanly.
+  {
+    const dir = tempDir('dsb-coord-recover-lock-foreign-')
+    const dbPath = join(dir, 'coordination.sqlite')
+    const lockPath = `${dbPath}.recover.lock`
+    writeFileSync(dbPath, 'corrupt header behind foreign lock!!!')
+    writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-holder', since: Date.now() }))
+    assert.throws(
+      () => openCoordinationDb({ path: dbPath }),
+      err => err instanceof CoordinationError && err.code === 'coordination/recovery_in_progress',
+    )
+    assert.equal(readFileSync(dbPath, 'utf8'), 'corrupt header behind foreign lock!!!', 'foreign recover.lock must prevent modifying dbPath')
+
+    // Replace with a dead-PID stale lock -> openCoordinationDb reclaims it and recovers cleanly.
+    writeFileSync(lockPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-holder', since: Date.now() - 120_000 }))
+    const db = openCoordinationDb({ path: dbPath })
+    db.close()
+    assert.equal(existsSync(lockPath), false, 'reclaimed recover.lock must be removed on close of openAndInit')
+  }
+
+  // 3. Defense-in-depth: write-lease lost immediately before unlinkSync preserves an externally recreated DB.
+  {
+    const dirLease = tempDir('dsb-coord-corrupt-lease-mid-')
+    const leaseDbPath = join(dirLease, 'coordination.sqlite')
+    writeFileSync(leaseDbPath, 'corrupt header before takeover!!!')
+    const fenceError = Object.assign(new Error('write lease lost before unlink'), { code: 'ELOCKLOST' })
+    let leaseFenceCalls = 0
+    let recreatedByTakeover = false
+    assert.throws(
+      () => openCoordinationDb({
+        path: leaseDbPath,
+        writeFence: () => {
+          leaseFenceCalls += 1
+          // Calls 1..5 cover open entry, openAndInit, PRAGMAs, pre-close snapshot, and post-close backup start.
+          // Call 6 runs right before unlinking the original corrupt file.
+          if (leaseFenceCalls === 6) {
+            rmSync(leaseDbPath)
+            writeExternalHealthyDb(leaseDbPath, 'healthy-takeover')
+            recreatedByTakeover = true
+            throw fenceError
+          }
+        },
+      }),
+      err => err === fenceError,
+    )
+    assert.equal(recreatedByTakeover, true)
+    assert.equal(readExternalMarker(leaseDbPath), 'healthy-takeover', 'healthy DB recreated by takeover must survive lost-lease unlink guard')
+    assert.equal(existsSync(`${leaseDbPath}.recover.lock`), false)
+  }
+
+  // 4. Defense-in-depth: file identity (dev, ino) changed mid-backup even when writeFence does not throw.
+  {
+    const dirInode = tempDir('dsb-coord-corrupt-inode-mid-')
+    const inodeDbPath = join(dirInode, 'coordination.sqlite')
+    writeFileSync(inodeDbPath, 'corrupt header before inode replacement!!!')
+    let inodeFenceCalls = 0
+    let replacedInode = false
+    assert.throws(
+      () => openCoordinationDb({
+        path: inodeDbPath,
+        writeFence: () => {
+          inodeFenceCalls += 1
+          if (inodeFenceCalls === 6) {
+            rmSync(inodeDbPath)
+            writeExternalHealthyDb(inodeDbPath, 'healthy-new-inode')
+            replacedInode = true
+          }
+        },
+      }),
+      err => err?.code === 'coordination/corrupt_reset_failed' && err?.details?.reason === 'identity_changed',
+    )
+    assert.equal(replacedInode, true)
+    assert.equal(readExternalMarker(inodeDbPath), 'healthy-new-inode', 'healthy DB with new inode must not be unlinked')
+  }
+
+  // 5. Defense-in-depth: recovery lock replaced before unlink fails closed with recovery_lock_lost.
+  {
+    const dirLockLost = tempDir('dsb-coord-recover-lock-lost-')
+    const dbPath = join(dirLockLost, 'coordination.sqlite')
+    const lockPath = `${dbPath}.recover.lock`
+    writeFileSync(dbPath, 'corrupt header with lost recover lock!!!')
+    let calls = 0
+    assert.throws(
+      () => openCoordinationDb({
+        path: dbPath,
+        writeFence: () => {
+          calls += 1
+          if (calls === 6) {
+            writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-lock', since: Date.now() }))
+          }
+        },
+      }),
+      err => err?.code === 'coordination/corrupt_reset_failed' && err?.details?.reason === 'recovery_lock_lost',
+    )
+    assert.equal(readFileSync(dbPath, 'utf8'), 'corrupt header with lost recover lock!!!', 'losing recover.lock must abort before unlink')
+    rmSync(lockPath, { force: true })
+  }
+
+  // 6. Fail closed when filesystem reports ino === 0n (e.g. Windows/FAT/virtual FS where a same-size/same-mtime
+  //    replacement file is indistinguishable by lstat): refuse to unlink and leave file intact!
+  {
+    const dirZeroIno = tempDir('dsb-coord-corrupt-zero-ino-')
+    const dbPath = join(dirZeroIno, 'coordination.sqlite')
+    const originalPayload = 'corrupt-payload-exact-32-bytes!!'
+    writeFileSync(dbPath, originalPayload)
+    const zeroInoLstat = (filePath, options) => {
+      const real = lstatSync(filePath, options)
+      return {
+        dev: real.dev,
+        ino: 0n,
+        size: real.size,
+        mtimeNs: real.mtimeNs,
+        isFile: () => real.isFile(),
+        isSymbolicLink: () => real.isSymbolicLink(),
+      }
+    }
+    assert.throws(
+      () => openCoordinationDb({ path: dbPath, lstat: zeroInoLstat }),
+      err => err instanceof CoordinationError
+        && err.code === 'coordination/corrupt_reset_failed'
+        && err.details?.reason === 'unverifiable_identity',
+    )
+    assert.equal(readFileSync(dbPath, 'utf8'), originalPayload, 'file must not be unlinked when inode is 0n')
+    assert.equal(readdirSync(dirZeroIno).some(name => name.startsWith('coordination.sqlite.corrupt-')), true, 'backup must still be preserved')
+    assert.equal(existsSync(`${dbPath}.recover.lock`), false)
+  }
 })
 
 test('transaction guards COMMIT and RELEASE SAVEPOINT cleanly when callback closes handle and returns normally', async (t) => {

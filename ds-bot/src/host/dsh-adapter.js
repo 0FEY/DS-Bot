@@ -402,19 +402,45 @@ const scanPersistedSessionFileOnDisk = async (sessionId, roots) => {
 
 export function createPersistedSessionFileProbe(resolveRoots, { scan = scanPersistedSessionFileOnDisk } = {}) {
   const inFlight = new Map()
-  let nextEpoch = 0
 
-  const startScan = (key, sessionId, roots) => {
-    const startedEpoch = ++nextEpoch
-    const run = scan(sessionId, roots)
-    if (inFlight.size >= PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT) {
-      return { startedEpoch, promise: run }
+  const startScan = (key, sessionId, roots, { replaceEntry } = {}) => {
+    const canTrack = replaceEntry !== undefined || inFlight.size < PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT
+    const entry = {
+      waiters: 0,
+      followUp: null,
+      promise: null,
     }
-    const entry = { startedEpoch, promise: null }
-    entry.promise = run.finally(() => {
-      if (inFlight.get(key) === entry) inFlight.delete(key)
-    })
-    inFlight.set(key, entry)
+    let run
+    try {
+      run = Promise.resolve(scan(sessionId, roots))
+    } catch (error) {
+      run = Promise.reject(error)
+    }
+    if (!canTrack) {
+      entry.promise = run
+      return entry
+    }
+    if (replaceEntry === undefined || inFlight.get(key) === replaceEntry) {
+      inFlight.set(key, entry)
+    }
+    entry.promise = run.then(
+      (found) => {
+        if (!found && entry.waiters > 0) {
+          // Atomically replace this key's slot BEFORE releasing it so concurrent waiters
+          // always coalesce onto ONE shared follow-up probe even at the 512-entry cap.
+          const followUp = startScan(key, sessionId, roots, { replaceEntry: entry })
+          followUp.promise.catch(() => {})
+          entry.followUp = followUp
+          return false
+        }
+        if (inFlight.get(key) === entry) inFlight.delete(key)
+        return found
+      },
+      (error) => {
+        if (inFlight.get(key) === entry) inFlight.delete(key)
+        throw error
+      },
+    )
     return entry
   }
 
@@ -429,14 +455,10 @@ export function createPersistedSessionFileProbe(resolveRoots, { scan = scanPersi
     if (existing === undefined) {
       return startScan(key, sessionId, roots).promise
     }
-    const callerEpoch = ++nextEpoch
+    existing.waiters += 1
     return existing.promise.then((found) => {
       if (found) return true
-      const current = inFlight.get(key)
-      if (current !== undefined && current.startedEpoch > callerEpoch) {
-        return current.promise
-      }
-      return startScan(key, sessionId, roots).promise
+      return existing.followUp ? existing.followUp.promise : startScan(key, sessionId, roots).promise
     })
   }
 }
@@ -770,9 +792,40 @@ export function install(rt) {
   })
 
   // D1: Zero-wake silent note delivery.
+  const hasNoteWriteLease = (coordDb, dispatchLease) => {
+    if (disposed || rt.readOnly?.() !== undefined) return false
+    if (coordDb) return hasDispatchLease(coordDb, dispatchLease)
+    if (typeof rt.teamWriteLease === 'function') {
+      if (dispatchLease === undefined) return false
+      if (typeof rt.assertTeamWriteLease === 'function') {
+        try {
+          rt.assertTeamWriteLease(dispatchLease)
+        } catch (error) {
+          if (isWriteLeaseLossError(error)) return false
+          throw error
+        }
+      }
+    }
+    return true
+  }
+
   async function dispatchNote(target, msgSpec, opts = {}) {
-    const coordDb = rt.coordDb
     const idempotencyKey = opts.idempotencyKey ?? opts.dedupKey ?? msgSpec?.source?.idempotencyKey ?? msgSpec?.source?.exchangeId ?? `note_${randomUUID()}`
+    if (disposed || rt.readOnly?.() !== undefined) {
+      return { delivered: false, queuedInDb: false, idempotencyKey }
+    }
+    const dispatchLease = rt.teamWriteLease?.()
+    let coordDb
+    try {
+      coordDb = rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { delivered: false, queuedInDb: false, idempotencyKey }
+      throw error
+    }
+    if (!hasNoteWriteLease(coordDb, dispatchLease)) {
+      return { delivered: false, queuedInDb: false, idempotencyKey }
+    }
+
     let workId = opts.workId
     let sessionId = opts.sessionId
     let work = workId && coordDb && !coordDb.isClosed() ? coordDb.getWork(workId) : undefined
@@ -788,13 +841,18 @@ export function install(rt) {
             : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : undefined)
           const fgBot = fgBotId ? rt.botOf?.(fgBotId) : undefined
           if (fgBot !== undefined) {
-            work = coordDb.ensureForegroundWork({
-              botId: fgBot.id,
-              sessionId: sessionId ?? rt.chatOf?.(fgBot.id) ?? fgBot.sessionId ?? null,
-              privacyScoped: fgBot.private === true,
-              visibility: fgBot.private === true ? 'private' : 'private',
-            }).work
-            workId = work.workId
+            try {
+              work = coordDb.ensureForegroundWork({
+                botId: fgBot.id,
+                sessionId: sessionId ?? rt.chatOf?.(fgBot.id) ?? fgBot.sessionId ?? null,
+                privacyScoped: fgBot.private === true,
+                visibility: fgBot.private === true ? 'private' : 'private',
+              }).work
+              workId = work.workId
+            } catch (error) {
+              if (isWriteLeaseLossError(error)) return { delivered: false, queuedInDb: false, idempotencyKey }
+              throw error
+            }
           }
         }
       }
@@ -811,27 +869,30 @@ export function install(rt) {
       const renderedText = typeof msgSpec === 'string'
         ? msgSpec
         : (typeof msgSpec?.text === 'string' ? msgSpec.text : textOf(msgSpec?.content))
-      const recv = coordDb.receiveMessage({
-        workId,
-        kind: 'note',
-        dedupKey: opts.dedupKey ?? idempotencyKey,
-        senderAddress: opts.senderAddress,
-        senderBotId: opts.senderBotId,
-        bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
-        payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
-        dshIdempotencyKey: idempotencyKey,
-        wake: false,
-      })
-      note = recv?.message
-      queuedInDb = recv?.archived !== true
+      try {
+        const recv = coordDb.receiveMessage({
+          workId,
+          kind: 'note',
+          dedupKey: opts.dedupKey ?? idempotencyKey,
+          senderAddress: opts.senderAddress,
+          senderBotId: opts.senderBotId,
+          bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
+          payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
+          dshIdempotencyKey: idempotencyKey,
+          wake: false,
+        })
+        note = recv?.message
+        queuedInDb = recv?.archived !== true
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return { delivered: false, queuedInDb: false, idempotencyKey }
+        throw error
+      }
     }
 
     if (sessionId) {
-      const dispatchLease = rt.teamWriteLease?.()
-      const wasWritable = !isStopped(coordDb)
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
       const agent = liveAgent ?? (dshCapabilities().zeroWakeNote ? await rt.resolveAgent?.(sessionId).catch(() => undefined) : undefined)
-      if (wasWritable && !hasDispatchLease(coordDb, dispatchLease)) {
+      if (!hasNoteWriteLease(coordDb, dispatchLease)) {
         return { delivered: false, queuedInDb, idempotencyKey }
       }
       if (agent && typeof agent.appendNote === 'function' && (note === undefined || currentNote(work, note))) {
@@ -1544,6 +1605,8 @@ export function install(rt) {
     if (typeof workId !== 'string' || workId === ''
       || typeof idempotencyKey !== 'string' || idempotencyKey === ''
       || typeof continuationToken !== 'string' || continuationToken === '') return
+    const dispatchLease = rt.teamWriteLease?.()
+    if (!hasDispatchLease(coordDb, dispatchLease)) return
     const flushKey = preStepContinuationKey(sessionId, source)
     if (pendingContinuationFlushes.has(flushKey)) return
     const run = (async () => {
@@ -1552,12 +1615,12 @@ export function install(rt) {
       // this very event. Yielding first makes the flush observe the complete live batch.
       await Promise.resolve()
       try {
-        if (isStopped(coordDb)) return
+        if (!hasDispatchLease(coordDb, dispatchLease)) return
         const session = liveSessionForFlush(sessionId)
         if (session === undefined) return
         const flushed = await ctx.sessions?.flush?.(session)
         if (flushed === false) return
-        if (!isStopped(coordDb)) {
+        if (hasDispatchLease(coordDb, dispatchLease)) {
           dropPendingContinuation(coordDb, workId, idempotencyKey, continuationToken)
           preStepAcceptedContinuations.delete(flushKey)
         }
@@ -1660,11 +1723,19 @@ export function install(rt) {
         }), { idempotencyKey: item.idempotencyKey })
         enqueued = true
         await ctx.sessions?.flush?.(agent.session)
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseClaimRecord(item.sessionId, claim)
+          return { sent: false, held: false, stopped: true }
+        }
       } catch (error) {
         if (!enqueued) {
           releaseUncommittedClaim(coordDb, claim)
           if (isStopped(coordDb) || isWriteLeaseLossError(error)) return { sent: false, held: false, stopped: true }
         } else {
+          if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
+            releaseClaimRecord(item.sessionId, claim)
+            return { sent: false, held: false, stopped: true }
+          }
           try {
             markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
           } catch (markError) {
@@ -1674,6 +1745,10 @@ export function install(rt) {
         return { sent: false, held: true, error }
       } finally {
         endWorkDispatch(workId)
+      }
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
+        releaseClaimRecord(item.sessionId, claim)
+        return { sent: false, held: false, stopped: true }
       }
       try {
         markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
@@ -2278,7 +2353,7 @@ export function install(rt) {
   const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId, { consumesInbox } = {}) => {
     if (typeof rt.markPairExchangeDelivered !== 'function') return
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    if (!coordDb || coordDb.isClosed?.()) return
+    if (!coordDb || coordDb.isClosed?.() || isStopped(coordDb)) return
     const work = typeof workOrId === 'string' ? coordDb.getWork(workOrId) : workOrId
     if (!work) return
     if (consumesInbox === false) return
@@ -2522,10 +2597,18 @@ export function install(rt) {
       }
       enqueued = true
       await ctx.sessions?.flush?.(agent.session)
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
+        releaseClaimRecord(sessionId, claimRecord)
+        return 'stopped'
+      }
       markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
       return 'dispatched'
     } catch (error) {
       if (enqueued) {
+        if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return 'stopped'
+        }
         // Message was already enqueued into DSH live inbox before flush threw:
         // keep activeClaims & coordDb delivery intact (never drop or double-deliver).
         markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
@@ -3543,6 +3626,10 @@ export function install(rt) {
           else agent.followup(msg)
         }
         await ctx.sessions?.flush?.(agent.session)
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return { adopted: false, woken: false }
+        }
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
         return { adopted: true, woken: true }
       }
