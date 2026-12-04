@@ -3560,6 +3560,17 @@ test('R11: peer-scoped unload never closes another cwd worker MCP, and returning
     // Returning to cwdA rebinds mcpA and executes team tools without fetch failed!
     activeCwd = cwdA
     await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'cwdA-still-works')
+
+    // R12 P2: When cwdA retains mcpA again, switch to cwdB (so live.mcp !== undefined on cwdB),
+    // restore cwdA's unload capability, and call closeSession('a') ONCE -> must sweep BOTH cwdB and cwdA!
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    activeCwd = cwdB
+    await send('a', [...hA1, user('mb2', 'active with live.mcp on cwdB')])
+    assert.ok(adapter.live.get('a')?.mcp !== undefined)
+    workerA.peer.request = origReqA
+    await adapter.closeSession('a')
+    assert.equal(workerA.retainedMcps.has('a'), false, 'single closeSession() with live.mcp must also sweep retained entry on other cwd worker')
+    assert.equal(mcpA.server.listening, false)
   }
 
   // Part 2 (R11 P2): Returning to shared peer after nested recovery (R1 -> R2) cleans up idle R1/R2 subtree instead of orphaning it.

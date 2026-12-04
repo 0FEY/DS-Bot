@@ -1862,12 +1862,13 @@ export class AcpEngine {
     return this.retainedMcpEntry(dshSessionId, opts) !== undefined
   }
 
-  async closeRetainedSession(dshSessionId, { unloadedTarget, onUnloaded } = {}) {
+  async closeRetainedSession(dshSessionId, { unloadedTarget, excludeMcp, onUnloaded } = {}) {
     if (this.engine.sessionPerProcess) return true
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
       const results = await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key, {
         unloadedTarget,
+        excludeMcp,
         onUnloaded: () => {
           if (this.maybeRetireWorker(worker)) void worker.close().catch(() => {})
           onUnloaded?.()
@@ -1893,6 +1894,7 @@ export class AcpEngine {
       }
       recoveryClosed = await recoveryWorker.closeRetainedSession(key, {
         unloadedTarget,
+        excludeMcp,
         onUnloaded: retireRecoveryIfIdle,
       })
       if (recoveryClosed && recoveryWorker.inFlight === 0 && recoveryWorker.sessions.size === 0
@@ -1907,6 +1909,7 @@ export class AcpEngine {
     }
     const entry = this.retainedMcps.get(key)
     if (entry === undefined) return recoveryClosed
+    if (excludeMcp !== undefined && entry.mcp === excludeMcp) return false
     if (entry.closing !== undefined) {
       if (onUnloaded !== undefined && entry.unloadPromise !== undefined) {
         void entry.unloadPromise.then((unloaded) => { if (unloaded) onUnloaded() })

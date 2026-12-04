@@ -1062,6 +1062,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
 
       const stillUsedAfter = this.engineInUse(live.engine)
+      let retainedCurrentMcp
       if (live.mcp !== undefined) {
         if (forceCloseMcp || !stillUsedAfter) {
           live.mcp.close()
@@ -1077,12 +1078,17 @@ export class LocalAgentAdapter extends LlmAdapter {
                   servedToolSig,
                 }) === true
               : false
-          if (!retained) live.mcp.close()
+          if (retained) retainedCurrentMcp = live.mcp
+          else live.mcp.close()
         } else {
           live.mcp.close()
         }
-      } else if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
-        await live.engine.closeRetainedSession?.(live.sessionId, unloadedTarget !== undefined ? { unloadedTarget } : {}).catch(() => {})
+      }
+      if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
+        const opts = {}
+        if (unloadedTarget !== undefined) opts.unloadedTarget = unloadedTarget
+        if (retainedCurrentMcp !== undefined) opts.excludeMcp = retainedCurrentMcp
+        await live.engine.closeRetainedSession?.(live.sessionId, opts).catch(() => {})
       }
 
       if (!stillUsedAfter) {
