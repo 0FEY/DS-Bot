@@ -1,6 +1,7 @@
-// Concurrency, write-ahead durability, and idempotency tests for mail-send-answer.
+// Concurrency, transactional write-ahead durability, dispose safety, crash recovery,
+// and public channel contract tests for mail-send-answer.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -17,6 +18,14 @@ const ACCOUNT = {
   auth: 'password',
   imap: { host: 'imap.mail.test', port: 993, secure: true },
   smtp: { host: 'smtp.mail.test', port: 465, secure: true },
+}
+
+const GMAIL_ADDRESS = 'sender@gmail.test'
+const GMAIL_ACCOUNT = {
+  id: 'g1',
+  address: GMAIL_ADDRESS,
+  provider: 'gmail',
+  auth: 'google',
 }
 
 const TEAM = {
@@ -39,12 +48,24 @@ const makeHome = (extra = {}) => {
 
 const readDiskState = home => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
 
-async function setupMailRuntime(t, { home = makeHome(), connect, cleanupHome = true } = {}) {
+async function setupMailRuntime(t, { home = makeHome(), connect, mailFetch, cleanupHome = true, captureRoutes = false } = {}) {
   const ctx = fakeContext()
+  const routes = new Map()
+  if (captureRoutes) {
+    const origRegister = ctx.connection.fetch.register
+    ctx.connection.fetch.register = (route) => {
+      routes.set(route.path, route)
+      return origRegister(route)
+    }
+  }
   const delivered = []
   const warnings = []
-  const rt = createRuntime(ctx, { home, github: false, mail: { connect } })
+  const mailConfig = {}
+  if (connect !== undefined) mailConfig.connect = connect
+  if (mailFetch !== undefined) mailConfig.fetch = mailFetch
+  const rt = createRuntime(ctx, { home, github: false, mail: mailConfig })
   t.after(async () => {
+    try { chmodSync(home, 0o700) } catch { /* ignore */ }
     await ctx.dispose()
     if (cleanupHome) rmSync(home, { recursive: true, force: true })
   })
@@ -62,7 +83,7 @@ async function setupMailRuntime(t, { home = makeHome(), connect, cleanupHome = t
     warnings.push(args)
     return origWarn?.(...args)
   }
-  return { rt, ctx, home, delivered, warnings }
+  return { rt, ctx, home, delivered, warnings, routes }
 }
 
 async function createPendingCard(rt, args = {}) {
@@ -97,6 +118,10 @@ test('concurrent double choice: send calls session.send strictly once and reject
   const request = await createPendingCard(rt)
   const first = rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
   await sendStarted.promise
+
+  // During active send, status stays 'pending' with sendingAt set so clients never mislabel it Discarded.
+  assert.equal(request.status, 'pending')
+  assert.equal(typeof request.sendingAt, 'number')
 
   const second = rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
   await assert.rejects(second, err => err?.code === 'bot/conflict' && err?.status === 409)
@@ -303,7 +328,7 @@ test('concurrent send with mutated body.fields is rejected and cannot drift the 
   assert.deepEqual(rt.mailView().allowedRecipients, [])
 })
 
-test('write-ahead sending status persists before session.send and blocks re-send after crash/restart', async (t) => {
+test('write-ahead pending+sendingAt persists before session.send, reconciles to failed on crash-restart, and blocks re-send', async (t) => {
   const home = makeHome()
   t.after(() => rmSync(home, { recursive: true, force: true }))
 
@@ -327,13 +352,23 @@ test('write-ahead sending status persists before session.send and blocks re-send
   })
 
   const request = await createPendingCard(firstRun.rt)
-  const inFlight = firstRun.rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
+  const inFlight = firstRun.rt.connectorEndpoint('mail-send-answer', {
+    requestId: request.id,
+    choice: 'send',
+    fields: { to: 'edited@example.test', subject: 'Edited Subject', body: 'Edited Body' },
+    rule: 'allow-recipient',
+  })
   await sendEntered.promise
 
-  // Disk MUST already contain the durable write-ahead 'sending' state before session.send finishes.
-  const diskDuringSend = readDiskState(home).mailRequests.m1.find(r => r.id === request.id)
-  assert.equal(diskDuringSend.status, 'sending')
-  assert.equal(typeof diskDuringSend.sendingAt, 'number')
+  // Disk MUST already contain durable write-ahead pending + sendingAt (NOT 'sending'
+  // which would mislabel as Discarded in client UI) and MUST NOT yet contain allowRule.
+  const diskDuringSend = readDiskState(home)
+  const reqDuringSend = diskDuringSend.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(reqDuringSend.status, 'pending')
+  assert.equal(typeof reqDuringSend.sendingAt, 'number')
+  assert.equal(reqDuringSend.to, 'edited@example.test')
+  assert.equal(reqDuringSend.subject, 'Edited Subject')
+  assert.deepEqual(diskDuringSend.connectors?.mail?.allowedRecipients ?? [], [])
   assert.equal(firstRuntimeSends, 1)
 
   // Simulate abrupt process crash: dispose first runtime while send never completes,
@@ -354,10 +389,20 @@ test('write-ahead sending status persists before session.send and blocks re-send
     }),
   })
 
+  // Restarted runtime must settle the stranded pending+sendingAt record to 'failed' (never 'sending'/'canceled').
   const reloaded = secondRun.rt.state.mailRequests.m1.find(r => r.id === request.id)
-  assert.equal(reloaded.status, 'sending')
+  assert.equal(reloaded.status, 'failed')
+  assert.equal(typeof reloaded.sendingAt, 'number')
+  assert.equal(reloaded.error, 'Sending was interrupted before confirmation. Check your Sent folder before sending again.')
+  assert.deepEqual(secondRun.rt.mailView().allowedRecipients, [])
 
-  // Restarted runtime must reject both send and cancel on the orphaned 'sending' record.
+  // Wait for background reconciled save to settle and verify disk also reflects 'failed'.
+  await secondRun.rt.save()
+  const diskAfterRestart = readDiskState(home).mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(diskAfterRestart.status, 'failed')
+  assert.equal(diskAfterRestart.error, 'Sending was interrupted before confirmation. Check your Sent folder before sending again.')
+
+  // Restarted runtime must reject both send and cancel on the reconciled record.
   await assert.rejects(
     secondRun.rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' }),
     err => err?.code === 'bot/conflict' && err?.status === 409,
@@ -367,6 +412,31 @@ test('write-ahead sending status persists before session.send and blocks re-send
     err => err?.code === 'bot/conflict' && err?.status === 409,
   )
   assert.equal(secondRuntimeSends, 0)
+})
+
+test('defensive reconciliation in mail-send-answer settles stranded pending+sendingAt and blocks re-send', async (t) => {
+  let sendCalls = 0
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() { sendCalls += 1 },
+    }),
+  })
+
+  const request = await createPendingCard(rt)
+  // Simulate a stranded record injected without going through onAdopted.
+  request.sendingAt = Date.now() - 5_000
+
+  await assert.rejects(
+    rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' }),
+    err => err?.code === 'bot/conflict' && err?.status === 409,
+  )
+  assert.equal(sendCalls, 0)
+  assert.equal(request.status, 'failed')
+  assert.equal(request.error, 'Sending was interrupted before confirmation. Check your Sent folder before sending again.')
+  assert.equal(readDiskState(home).mailRequests.m1.find(r => r.id === request.id).status, 'failed')
 })
 
 test('connect and resolveAttachments failures settle cleanly without calling session.send or leaking lock', async (t) => {
@@ -390,13 +460,14 @@ test('connect and resolveAttachments failures settle cleanly without calling ses
   })
   rt.sessionFolder = () => workDir
 
-  // 1. connect() failure before session.send: status is 'failed' (never 'sending'), lock released.
+  // 1. connect() failure before session.send: status is 'failed' (never sendingAt), lock released.
   const req1 = await createPendingCard(rt)
   assert.equal(await rt.connectorEndpoint('mail-send-answer', { requestId: req1.id, choice: 'send' }), true)
   assert.equal(req1.status, 'failed')
   assert.equal(req1.sendingAt, undefined)
   assert.match(String(req1.error), /ECONNREFUSED/)
   assert.equal(sendCalls, 0)
+  assert.match(delivered.at(-1).text, /Nothing was sent/)
   assert.match(delivered.at(-1).text, /You can try mail_send again/)
 
   // 2. resolveAttachments() failure before session.send: file removed between mail_send and approval.
@@ -415,62 +486,195 @@ test('connect and resolveAttachments failures settle cleanly without calling ses
   assert.equal(sendCalls, 1)
 })
 
-test('write-ahead save failure before session.send restores pending state and allows safe retry on same card', async (t) => {
+test('real store.js: write-ahead save failure leaves live state clean and subsequent unrelated rt.save() never leaks sendingAt or allowRule', async (t) => {
   let sendCalls = 0
-  const { rt } = await setupMailRuntime(t, {
-    connect: async () => ({
-      kind: 'imap',
-      usable: true,
-      async close() {},
-      async send() { sendCalls += 1 },
-    }),
+  let lockDirOnConnect = false
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => {
+      if (lockDirOnConnect) {
+        lockDirOnConnect = false
+        // Cause real store.js writeFile(temp, ...) to fail with EACCES without mocking rt.save.
+        chmodSync(home, 0o500)
+      }
+      return {
+        kind: 'imap',
+        usable: true,
+        async close() {},
+        async send() { sendCalls += 1 },
+      }
+    },
   })
 
-  const request = await createPendingCard(rt, { to: 'orig@example.test', subject: 'Orig' })
-  const origSave = rt.save
-  let failNextRequiredSave = true
-  rt.save = async (opts) => {
-    if (opts?.required === true && failNextRequiredSave) {
-      failNextRequiredSave = false
-      throw new Error('disk full')
-    }
-    return origSave(opts)
-  }
+  const request = await createPendingCard(rt, { to: 'orig@example.test', subject: 'Orig', body: 'Orig body' })
+  lockDirOnConnect = true
 
   await assert.rejects(
     rt.connectorEndpoint('mail-send-answer', {
       requestId: request.id,
       choice: 'send',
-      fields: { to: 'edited@example.test', subject: 'Edited' },
+      fields: { to: 'edited@example.test', subject: 'Edited', body: 'Edited body' },
       rule: 'allow-recipient',
     }),
-    /disk full/,
+    err => err?.code === 'EACCES' || err?.code === 'EPERM' || /permission denied|EACCES|EPERM/i.test(String(err?.message)),
   )
 
-  // Nothing was sent; fields, rules, and status rolled back cleanly to 'pending'; lock released.
+  // Live in-memory state was NEVER dirtied by the failed transactional save.
   assert.equal(sendCalls, 0)
   assert.equal(request.status, 'pending')
   assert.equal(request.sendingAt, undefined)
   assert.equal(request.to, 'orig@example.test')
   assert.equal(request.subject, 'Orig')
+  assert.equal(request.body, 'Orig body')
   assert.deepEqual(rt.mailView().allowedRecipients, [])
 
-  // Retrying the exact same card now succeeds once storage recovers.
+  // Restore directory permissions and execute a completely unrelated real rt.save().
+  chmodSync(home, 0o700)
+  rt.state.prefs = { ...rt.state.prefs, unrelatedFlag: 'clean' }
+  await rt.save()
+
+  // Disk MUST contain the unrelated save, and MUST NOT contain leaked sendingAt, edited fields, or allowRule!
+  const diskAfterUnrelatedSave = readDiskState(home)
+  assert.equal(diskAfterUnrelatedSave.prefs?.unrelatedFlag, 'clean')
+  const diskReq = diskAfterUnrelatedSave.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(diskReq.status, 'pending')
+  assert.equal(diskReq.sendingAt, undefined)
+  assert.equal(diskReq.to, 'orig@example.test')
+  assert.equal(diskReq.subject, 'Orig')
+  assert.deepEqual(diskAfterUnrelatedSave.connectors?.mail?.allowedRecipients ?? [], [])
+
+  // Retrying the exact same card now succeeds cleanly once storage is writable.
   assert.equal(
     await rt.connectorEndpoint('mail-send-answer', {
       requestId: request.id,
       choice: 'send',
-      fields: { to: 'edited@example.test', subject: 'Edited' },
+      fields: { to: 'edited@example.test', subject: 'Edited', body: 'Edited body' },
       rule: 'allow-recipient',
     }),
     true,
   )
   assert.equal(sendCalls, 1)
   assert.equal(request.status, 'sent')
+  assert.equal(request.sendingAt, undefined)
   assert.deepEqual(rt.mailView().allowedRecipients, ['edited@example.test'])
 })
 
-test('post-send rt.save failure keeps status sent in memory, keeps sending on disk, and never reverts to pending', async (t) => {
+test('dispose() during connect() closes any late-returning session and never calls session.send()', async (t) => {
+  const connectStarted = Promise.withResolvers()
+  const releaseConnect = Promise.withResolvers()
+  let sendCalls = 0
+  let closeCalls = 0
+  const { rt, ctx, home } = await setupMailRuntime(t, {
+    connect: async () => {
+      connectStarted.resolve()
+      await releaseConnect.promise
+      return {
+        kind: 'imap',
+        usable: true,
+        async close() { closeCalls += 1 },
+        async send() { sendCalls += 1 },
+      }
+    },
+  })
+
+  const request = await createPendingCard(rt)
+  const pendingSend = rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
+  await connectStarted.promise
+
+  // Dispose connector while connect() is still in flight.
+  await ctx.dispose()
+  releaseConnect.resolve()
+
+  await assert.rejects(pendingSend, /Mail connector is closed/)
+  assert.equal(sendCalls, 0)
+  assert.equal(closeCalls, 1, 'late-returning session must be closed immediately on dispose')
+  assert.equal(request.status, 'pending')
+  assert.equal(request.sendingAt, undefined)
+  assert.equal(readDiskState(home).mailRequests.m1.find(r => r.id === request.id).sendingAt, undefined)
+})
+
+test('dispose() while write-ahead rt.save() is paused aborts commit and never calls Gmail session.send() even with no-op close()', async (t) => {
+  const gmailSendRequests = []
+  const home = makeHome({
+    connectors: { mail: { accounts: { g1: GMAIL_ACCOUNT } } },
+  })
+  const { rt, ctx } = await setupMailRuntime(t, {
+    home,
+    mailFetch: async (url, init) => {
+      if (String(url).includes('/messages/send')) gmailSendRequests.push({ url, init })
+      return new Response(JSON.stringify({ id: 'gmail-msg-1' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  await rt.secretEndpoint('secret-set', {
+    name: mailSecretName(GMAIL_ADDRESS, 'TOKEN'),
+    value: 'GMAIL-ACCESS-TOKEN',
+    label: 'test',
+  })
+
+  const request = await createPendingCard(rt, { account: GMAIL_ADDRESS })
+  const saveEntered = Promise.withResolvers()
+  const releaseSave = Promise.withResolvers()
+  const origSave = rt.save
+  let pausedOnce = false
+  rt.save = async (opts) => {
+    if (opts?.required === true && !pausedOnce) {
+      pausedOnce = true
+      saveEntered.resolve()
+      await releaseSave.promise
+    }
+    return origSave(opts)
+  }
+
+  const pendingSend = rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
+  await saveEntered.promise
+
+  // Dispose runtime while write-ahead rt.save() is paused (Gmail session.close() is a no-op).
+  await ctx.dispose()
+  releaseSave.resolve()
+
+  await assert.rejects(pendingSend, /Mail connector is closed|cannot save|stopped|lock/i)
+  assert.equal(gmailSendRequests.length, 0, 'Gmail transport send must never be called after dispose()')
+  assert.equal(request.sendingAt, undefined, 'uncommitted write-ahead must not mutate live state')
+  assert.equal(readDiskState(home).mailRequests.m1.find(r => r.id === request.id).sendingAt, undefined)
+})
+
+test('dispose() right after write-ahead save resolves still blocks Gmail session.send()', async (t) => {
+  const gmailSendRequests = []
+  const home = makeHome({
+    connectors: { mail: { accounts: { g1: GMAIL_ACCOUNT } } },
+  })
+  const { rt, ctx } = await setupMailRuntime(t, {
+    home,
+    mailFetch: async (url, init) => {
+      if (String(url).includes('/messages/send')) gmailSendRequests.push({ url, init })
+      return new Response(JSON.stringify({ id: 'gmail-msg-2' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  await rt.secretEndpoint('secret-set', {
+    name: mailSecretName(GMAIL_ADDRESS, 'TOKEN'),
+    value: 'GMAIL-ACCESS-TOKEN',
+    label: 'test',
+  })
+
+  const request = await createPendingCard(rt, { account: GMAIL_ADDRESS })
+  const origSave = rt.save
+  let triggerDisposeAfterWrite = true
+  rt.save = async (opts) => {
+    const res = await origSave(opts)
+    if (opts?.required === true && triggerDisposeAfterWrite) {
+      triggerDisposeAfterWrite = false
+      await ctx.dispose()
+    }
+    return res
+  }
+
+  await assert.rejects(
+    rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' }),
+    /Mail connector is closed/,
+  )
+  assert.equal(gmailSendRequests.length, 0, 'post-write-ahead dispose guard must prevent session.send()')
+})
+
+test('post-send rt.save failure keeps status sent in memory, retains write-ahead sendingAt on disk, and never reverts to pending', async (t) => {
   let sendCalls = 0
   const { rt, home, delivered, warnings } = await setupMailRuntime(t, {
     connect: async () => ({
@@ -487,18 +691,29 @@ test('post-send rt.save failure keeps status sent in memory, keeps sending on di
   rt.save = async (opts) => {
     if (opts?.required === true) {
       requiredSaves += 1
-      // First required save is the write-ahead 'sending' commit; let it succeed.
+      // First required save is the write-ahead pending+sendingAt commit; let it succeed.
       // Second required save is the post-send 'sent' commit; fail it.
       if (requiredSaves === 2) throw new Error('EIO post-send write failed')
     }
     return origSave(opts)
   }
 
-  assert.equal(await rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' }), true)
+  assert.equal(
+    await rt.connectorEndpoint('mail-send-answer', {
+      requestId: request.id,
+      choice: 'send',
+      rule: 'allow-recipient',
+    }),
+    true,
+  )
 
   assert.equal(sendCalls, 1)
   assert.equal(request.status, 'sent', 'in-memory status must remain sent after external send succeeded')
-  assert.equal(readDiskState(home).mailRequests.m1.find(r => r.id === request.id).status, 'sending', 'disk must retain write-ahead sending status, never pending')
+  assert.equal(request.sendingAt, undefined)
+  const diskReq = readDiskState(home).mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(diskReq.status, 'pending')
+  assert.equal(typeof diskReq.sendingAt, 'number', 'disk must retain write-ahead sendingAt marker')
+  assert.deepEqual(rt.mailView().allowedRecipients, [], 'unpersisted allowRule must not dirty live state on post-send save failure')
   assert.ok(warnings.some(args => String(args[0]).includes('saving final status failed')))
   assert.equal(delivered.filter(n => n.role === 'mail').length, 1)
   assert.match(delivered[0].text, /The user sent/)
@@ -511,7 +726,7 @@ test('post-send rt.save failure keeps status sent in memory, keeps sending on di
   assert.equal(sendCalls, 1)
 })
 
-test('session.send failure after write-ahead save settles as failed and never reverts to pending', async (t) => {
+test('uncertain session.send() failure does not install allowRule, keeps sendingAt, and warns Bot not to blindly resend', async (t) => {
   let sendCalls = 0
   const { rt, home, delivered } = await setupMailRuntime(t, {
     connect: async () => ({
@@ -520,19 +735,50 @@ test('session.send failure after write-ahead save settles as failed and never re
       async close() {},
       async send() {
         sendCalls += 1
-        throw new Error('550 recipient rejected')
+        throw new Error('550 connection dropped after DATA')
       },
     }),
   })
 
-  const request = await createPendingCard(rt)
-  assert.equal(await rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' }), true)
+  const request = await createPendingCard(rt, { to: 'bob@example.test', subject: 'Invoice #42' })
+  assert.equal(
+    await rt.connectorEndpoint('mail-send-answer', {
+      requestId: request.id,
+      choice: 'send',
+      rule: 'allow-recipient',
+    }),
+    true,
+  )
+
   assert.equal(sendCalls, 1)
   assert.equal(request.status, 'failed')
-  assert.equal(request.sendingAt, undefined)
-  assert.match(String(request.error), /550 recipient rejected/)
-  assert.equal(readDiskState(home).mailRequests.m1.find(r => r.id === request.id).status, 'failed')
-  assert.match(delivered.at(-1).text, /Sending "Quarterly Report" failed/)
+  assert.equal(typeof request.sendingAt, 'number', 'sendingAt must remain on failed post-dispatch record')
+  assert.match(String(request.error), /550 connection dropped after DATA/)
+
+  // Allow-rule MUST NOT be installed when session.send() threw!
+  assert.deepEqual(rt.mailView().allowedRecipients, [])
+  const disk = readDiskState(home)
+  assert.deepEqual(disk.connectors?.mail?.allowedRecipients ?? [], [])
+  const diskReq = disk.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(diskReq.status, 'failed')
+  assert.equal(typeof diskReq.sendingAt, 'number')
+
+  // Bot notification MUST warn about uncertain delivery and MUST NOT tell the Bot to call mail_send again.
+  const noteText = delivered.at(-1).text
+  assert.match(noteText, /failed after dispatch started/i)
+  assert.match(noteText, /Delivery cannot be confirmed/i)
+  assert.match(noteText, /Sent folder/i)
+  assert.doesNotMatch(noteText, /You can try mail_send again/i)
+
+  // A subsequent mail_send to bob@example.test must still show a confirmation card (not auto-send).
+  let concluded = false
+  const sendTool = rt.teamTools.find(d => d.name === 'mail_send')
+  await sendTool.execute(
+    { to: 'bob@example.test', subject: 'Follow-up', body: 'Checking' },
+    { agent: { id: 'm1' }, callId: 'call-followup', concludeTurn: () => { concluded = true } },
+  )
+  assert.equal(concluded, true, 'must still require confirmation card after uncertain failed send')
+  assert.equal(sendCalls, 1)
 
   // Same card cannot be re-submitted after session.send threw.
   await assert.rejects(
@@ -542,9 +788,113 @@ test('session.send failure after write-ahead save settles as failed and never re
   assert.equal(sendCalls, 1)
 })
 
-test('read-only mode rejects upfront and cancel save failure rolls back cleanly without notifying Bot', async (t) => {
+test('uncertain session.send() failure when post-error save also fails still marks status failed in memory', async (t) => {
+  let sendCalls = 0
+  const { rt, home, warnings } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {
+        sendCalls += 1
+        // Make real store.js post-error save fail with EACCES.
+        chmodSync(home, 0o500)
+        throw new Error('ETIMEDOUT after DATA')
+      },
+    }),
+  })
+
+  const request = await createPendingCard(rt)
+  assert.equal(
+    await rt.connectorEndpoint('mail-send-answer', {
+      requestId: request.id,
+      choice: 'send',
+      rule: 'allow-recipient',
+    }),
+    true,
+  )
+
+  chmodSync(home, 0o700)
+  assert.equal(sendCalls, 1)
+  assert.equal(request.status, 'failed')
+  assert.equal(typeof request.sendingAt, 'number')
+  assert.deepEqual(rt.mailView().allowedRecipients, [])
+  assert.ok(warnings.some(args => String(args[0]).includes('saving failed status also failed')))
+  // Disk still holds the write-ahead pending+sendingAt record so restart reconciles to failed.
+  const diskReq = readDiskState(home).mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(diskReq.status, 'pending')
+  assert.equal(typeof diskReq.sendingAt, 'number')
+})
+
+test('mail_send pruning with 20 active/sending requests never evicts or cancels any sending request', async (t) => {
+  const { rt } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {},
+    }),
+  })
+
+  // Seed 20 active write-ahead sending requests (pending + sendingAt).
+  const sendingIds = []
+  rt.state.mailRequests = { m1: [] }
+  for (let i = 0; i < 20; i += 1) {
+    const id = `sending-${i}`
+    sendingIds.push(id)
+    rt.state.mailRequests.m1.push({
+      id,
+      sessionId: 'm1',
+      account: 'm1',
+      to: `user${i}@example.test`,
+      cc: '',
+      bcc: '',
+      subject: `Sending #${i}`,
+      body: 'Body',
+      attachments: [],
+      status: 'pending',
+      askedAt: 1000 + i,
+      sendingAt: 2000 + i,
+    })
+  }
+
+  // Create a 21st card via mail_send: must NOT prune or cancel any of the 20 sending requests.
+  const nextCard = await createPendingCard(rt, { subject: 'Card 21' })
+  const list = rt.state.mailRequests.m1
+  assert.equal(list.length, 21)
+  for (const id of sendingIds) {
+    const entry = list.find(item => item.id === id)
+    assert.ok(entry, `sending request ${id} must not be pruned`)
+    assert.equal(entry.status, 'pending', `sending request ${id} must not be canceled`)
+    assert.equal(typeof entry.sendingAt, 'number')
+  }
+  assert.equal(nextCard.status, 'pending')
+
+  // Even when a settled entry IS present, only the settled entry is pruned while all sending entries survive.
+  list.unshift({
+    id: 'settled-old',
+    sessionId: 'm1',
+    account: 'm1',
+    to: 'done@example.test',
+    cc: '',
+    bcc: '',
+    subject: 'Already Sent',
+    body: 'Done',
+    attachments: [],
+    status: 'sent',
+    askedAt: 1,
+    settledAt: 2,
+  })
+  await createPendingCard(rt, { subject: 'Card 22' })
+  assert.equal(list.some(item => item.id === 'settled-old'), false, 'settled entry should be pruned first')
+  for (const id of sendingIds) {
+    assert.ok(list.some(item => item.id === id), `sending request ${id} must still survive pruning`)
+  }
+})
+
+test('read-only mode rejects upfront and cancel save failure leaves live state clean without notifying Bot', async (t) => {
   let connectCalls = 0
-  const { rt, delivered } = await setupMailRuntime(t, {
+  const { rt, home, delivered } = await setupMailRuntime(t, {
     connect: async () => {
       connectCalls += 1
       return { kind: 'imap', usable: true, async close() {}, async send() {} }
@@ -565,21 +915,14 @@ test('read-only mode rejects upfront and cancel save failure rolls back cleanly 
   assert.equal(request.to, 'keep@example.test')
   rt.readOnly = origReadOnly
 
-  // 2. Cancel save failure rolls back status/rules and does not notify Bot.
-  const origSave = rt.save
-  let failCancelSave = true
-  rt.save = async (opts) => {
-    if (opts?.required === true && failCancelSave) {
-      failCancelSave = false
-      throw new Error('lock lost during cancel')
-    }
-    return origSave(opts)
-  }
-
+  // 2. Real store.js cancel save failure leaves status/rules clean and does not notify Bot.
+  chmodSync(home, 0o500)
   await assert.rejects(
     rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'cancel', rule: 'allow-recipient' }),
-    /lock lost during cancel/,
+    err => err?.code === 'EACCES' || err?.code === 'EPERM' || /permission denied|EACCES|EPERM/i.test(String(err?.message)),
   )
+  chmodSync(home, 0o700)
+
   assert.equal(request.status, 'pending')
   assert.equal(request.settledAt, undefined)
   assert.deepEqual(rt.mailView().allowedRecipients, [])
@@ -623,4 +966,66 @@ test('a new mail_send card while an earlier approval is in connect() does not ca
   assert.equal(firstReq.status, 'sent')
   assert.deepEqual(sentSubjects, ['In-Flight Mail'])
   assert.equal(secondReq.status, 'pending')
+})
+
+test('public channel route returns bot/conflict and bot/read-only envelopes for mail-send-answer', async (t) => {
+  const sendStarted = Promise.withResolvers()
+  const releaseSend = Promise.withResolvers()
+  let sendCalls = 0
+  const { rt, routes } = await setupMailRuntime(t, {
+    captureRoutes: true,
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {
+        sendCalls += 1
+        sendStarted.resolve()
+        await releaseSend.promise
+      },
+    }),
+  })
+
+  const apiRoute = routes.get('/api/bot')
+  assert.ok(apiRoute, 'POST /api/bot channel route must be registered')
+  const postChannel = async (endpoint, payload) => {
+    const res = await apiRoute.fetch(new Request('http://127.0.0.1/api/bot', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint, payload }),
+    }))
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+
+  const request = await createPendingCard(rt)
+
+  // 1. Read-only mode returns { ok: false, error: { code: 'bot/read-only', ... } } over the public channel.
+  const origReadOnly = rt.readOnly
+  rt.readOnly = () => 'Another DS Bot window holds the team'
+  const readOnlyRes = await postChannel('mail-send-answer', { requestId: request.id, choice: 'send' })
+  assert.equal(readOnlyRes.ok, false)
+  assert.equal(readOnlyRes.error.code, 'bot/read-only')
+  assert.match(readOnlyRes.error.message, /Another DS Bot window/)
+  assert.equal(sendCalls, 0)
+  rt.readOnly = origReadOnly
+
+  // 2. Concurrent call while first send is in flight returns { ok: false, error: { code: 'bot/conflict', ... } }.
+  const firstPromise = postChannel('mail-send-answer', { requestId: request.id, choice: 'send' })
+  await sendStarted.promise
+
+  const conflictInFlight = await postChannel('mail-send-answer', { requestId: request.id, choice: 'send' })
+  assert.equal(conflictInFlight.ok, false)
+  assert.equal(conflictInFlight.error.code, 'bot/conflict')
+
+  releaseSend.resolve()
+  const firstRes = await firstPromise
+  assert.deepEqual(firstRes, { ok: true, value: true })
+  assert.equal(sendCalls, 1)
+
+  // 3. Re-submitting an already-answered card via rt.channelCall also returns bot/conflict.
+  const conflictSettled = await rt.channelCall('mail-send-answer', { requestId: request.id, choice: 'send' })
+  assert.equal(conflictSettled.ok, false)
+  assert.equal(conflictSettled.error.code, 'bot/conflict')
+  assert.equal(sendCalls, 1)
 })

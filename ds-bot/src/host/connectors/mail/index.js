@@ -19,6 +19,7 @@ const GOOGLE_TOKEN_ORIGIN = new URL(GOOGLE_TOKEN_ENDPOINT).origin
 const GOOGLE_SCOPES = 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify'
 const GMAIL_VERIFY_TIMEOUT_MS = 20_000
 const MAX_REQUESTS = 20
+const STRANDED_SEND_ERROR = 'Sending was interrupted before confirmation. Check your Sent folder before sending again.'
 
 function parseAddresses(raw) {
   const out = []
@@ -53,11 +54,58 @@ export function install(rt, host) {
   const adding = new Map()
   const refreshing = new Map()
   const inFlightSendRequests = new Set()
+  let disposed = false
   let googleDiscovery
 
   const conflictError = (message) => Object.assign(new Error(message), { code: 'bot/conflict', status: 409 })
   const readOnlyError = (reason) => Object.assign(new Error(reason), { code: 'bot/read-only' })
-  const isEvictableRequest = (entry) => entry.status !== 'pending' && entry.status !== 'sending' && !inFlightSendRequests.has(entry.id)
+  const isEvictableRequest = (entry) => (
+    entry.status !== 'pending'
+    && entry.status !== 'sending'
+    && entry.sendingAt === undefined
+    && !inFlightSendRequests.has(entry.id)
+  )
+  const pruneRequests = (list) => {
+    while (list.length > MAX_REQUESTS) {
+      const at = list.findIndex(isEvictableRequest)
+      if (at === -1) break
+      list.splice(at, 1)
+    }
+  }
+  const isStrandedSend = (entry) => (
+    entry !== null
+    && typeof entry === 'object'
+    && !inFlightSendRequests.has(entry.id)
+    && ((entry.status === 'pending' && entry.sendingAt !== undefined) || entry.status === 'sending')
+  )
+  const reconcileStrandedMailSends = ({ persist = true } = {}) => {
+    if (disposed || rt.readOnly?.() !== undefined) return false
+    let changed = false
+    const now = Date.now()
+    for (const list of Object.values(state.mailRequests ?? {})) {
+      if (!Array.isArray(list)) continue
+      for (const entry of list) {
+        if (!isStrandedSend(entry)) continue
+        entry.status = 'failed'
+        entry.settledAt ??= now
+        entry.error = STRANDED_SEND_ERROR
+        changed = true
+      }
+    }
+    if (changed && persist && typeof rt.save === 'function') {
+      queueMicrotask(() => {
+        if (disposed || rt.readOnly?.() !== undefined) return
+        void rt.save().catch(error => rt.warn('ds-bot: saving reconciled mail sends failed: %s', host.reason(error)))
+      })
+    }
+    return changed
+  }
+  const offAdopted = rt.onAdopted?.(() => { reconcileStrandedMailSends() })
+  const closeSession = async (accountId, session) => {
+    if (session === undefined) return
+    if (sessions.get(accountId) === session) sessions.delete(accountId)
+    await session.close?.().catch(() => {})
+  }
 
   const invalidateSession = async (id) => {
     sessionGen.set(id, (sessionGen.get(id) ?? 0) + 1)
@@ -85,11 +133,16 @@ export function install(rt, host) {
   const googleReady = () => Boolean(googleClient().id && googleClient().secret)
 
   async function openImap(account, password, expectedGen, signal) {
+    if (disposed) throw new Error('Mail connector is closed')
     const factory = rt.config.mail?.connect ?? connectImap
     let session
     session = await factory(account, { password, signal, onGone: () => {
       if (sessions.get(account.id) === session) sessions.delete(account.id)
     } })
+    if (disposed) {
+      await session.close?.().catch(() => {})
+      throw new Error('Mail connector is closed')
+    }
     if (signal?.aborted) {
       await session.close?.().catch(() => {})
       signal.throwIfAborted()
@@ -121,6 +174,7 @@ export function install(rt, host) {
   }
 
   async function connect(account) {
+    if (disposed) throw new Error('Mail connector is closed')
     const key = account.id
     const wantKind = account.auth === 'google' ? 'gmail' : 'imap'
     const live = sessions.get(key)
@@ -128,6 +182,7 @@ export function install(rt, host) {
     if (live !== undefined) {
       sessions.delete(key)
       await live.close?.()
+      if (disposed) throw new Error('Mail connector is closed')
     }
     const gen = sessionGen.get(key) ?? 0
     const inflight = connecting.get(key)
@@ -138,6 +193,7 @@ export function install(rt, host) {
         if (typeof rt.resolveExternalForBot === 'function') {
           await rt.resolveExternalForBot(undefined, { names: [tokenName] }).catch(() => {})
         }
+        if (disposed) throw new Error('Mail connector is closed')
         if ((sessionGen.get(key) ?? 0) !== gen) {
           const latest = accounts()[key]
           if (latest !== undefined) return connect(latest)
@@ -145,6 +201,10 @@ export function install(rt, host) {
         }
         const token = () => rt.secretValue(tokenName)
         const session = connectGmail(account, { token, fetch: rt.config.mail?.fetch, refresh: () => refreshGoogle(accounts()[key] ?? account) })
+        if (disposed) {
+          await session.close?.().catch(() => {})
+          throw new Error('Mail connector is closed')
+        }
         sessions.set(key, session)
         return session
       }
@@ -152,6 +212,7 @@ export function install(rt, host) {
       if (typeof rt.resolveExternalForBot === 'function') {
         await rt.resolveExternalForBot(undefined, { names: [passwordName] }).catch(() => {})
       }
+      if (disposed) throw new Error('Mail connector is closed')
       if ((sessionGen.get(key) ?? 0) !== gen) {
         const latest = accounts()[key]
         if (latest !== undefined) return connect(latest)
@@ -160,6 +221,10 @@ export function install(rt, host) {
       const password = rt.secretValue(passwordName)
       if (password === undefined) throw new Error(`The password for ${account.address} is not saved`)
       const session = await openImap(account, password, gen)
+      if (disposed) {
+        await session?.close?.().catch(() => {})
+        throw new Error('Mail connector is closed')
+      }
       if (session === undefined) {
         const latest = accounts()[key]
         if (latest !== undefined) return connect(latest)
@@ -468,13 +533,18 @@ export function install(rt, host) {
           request.status = 'sent'
           request.settledAt = Date.now()
           list.push(request)
-          while (list.length > MAX_REQUESTS) { const at = list.findIndex(isEvictableRequest); list.splice(at === -1 ? 0 : at, 1) }
+          pruneRequests(list)
           await rt.save()
           return `Sent "${request.subject}" to ${request.to} from ${account.address}.`
         }
-        for (const old of list) if (old.status === 'pending' && !inFlightSendRequests.has(old.id)) { old.status = 'canceled'; old.settledAt = Date.now() }
+        for (const old of list) {
+          if (old.status === 'pending' && old.sendingAt === undefined && !inFlightSendRequests.has(old.id)) {
+            old.status = 'canceled'
+            old.settledAt = Date.now()
+          }
+        }
         list.push(request)
-        while (list.length > MAX_REQUESTS) { const at = list.findIndex(isEvictableRequest); list.splice(at === -1 ? 0 : at, 1) }
+        pruneRequests(list)
         await rt.save()
         exec.concludeTurn?.()
         return `The send card for "${request.subject}" is on screen. Nothing is sent until the user presses Send; a note arrives with the answer.`
@@ -645,8 +715,110 @@ export function install(rt, host) {
       if (found === undefined) throw conflictError('This card was already answered')
       const { botId, request } = found
       if (inFlightSendRequests.has(request.id)) throw conflictError('This card is already being processed')
-      if (request.status === 'sending') throw conflictError('This card is already being sent')
-      if (request.status !== 'pending') throw conflictError('This card was already answered')
+
+      const captureRequestFields = () => ({
+        to: request.to,
+        cc: request.cc,
+        bcc: request.bcc,
+        subject: request.subject,
+        body: request.body,
+        status: request.status,
+        settledAt: request.settledAt,
+        sendingAt: request.sendingAt,
+        error: request.error,
+      })
+      const restoreRequestFields = (prev) => {
+        request.to = prev.to
+        request.cc = prev.cc
+        request.bcc = prev.bcc
+        request.subject = prev.subject
+        request.body = prev.body
+        request.status = prev.status
+        if (prev.settledAt === undefined) delete request.settledAt
+        else request.settledAt = prev.settledAt
+        if (prev.sendingAt === undefined) delete request.sendingAt
+        else request.sendingAt = prev.sendingAt
+        if (prev.error === undefined) delete request.error
+        else request.error = prev.error
+      }
+      const saveRequestTransition = async ({ check, apply, rulePatch }) => {
+        const beforeCommit = () => {
+          if (disposed) throw new Error('Mail connector is closed')
+          const ro = rt.readOnly?.()
+          if (ro !== undefined) throw readOnlyError(ro)
+          check()
+        }
+        const runMutation = () => {
+          apply()
+          if (rulePatch !== undefined) applyRules(rulePatch)
+        }
+        const stage = () => {
+          beforeCommit()
+          const prevReq = captureRequestFields()
+          const hadConnectors = Object.hasOwn(state, 'connectors')
+          const prevConnectors = state.connectors
+          runMutation()
+          return () => {
+            restoreRequestFields(prevReq)
+            if (hadConnectors) state.connectors = prevConnectors
+            else delete state.connectors
+          }
+        }
+        let committed = false
+        const commit = () => {
+          if (committed) return
+          committed = true
+          runMutation()
+        }
+        await rt.save({
+          required: true,
+          syncRename: true,
+          stage,
+          beforeCommit,
+          commit,
+        })
+        // Compatibility fallback for unit tests that stub rt.save with a plain async function
+        // that does not invoke store.js's transactional stage/beforeCommit/commit hooks.
+        if (!committed) {
+          beforeCommit()
+          commit()
+        }
+      }
+
+      // Defensively normalize any stranded write-ahead request from a prior crashed process
+      // that was not already reconciled via onAdopted.
+      if (isStrandedSend(request)) {
+        inFlightSendRequests.add(request.id)
+        try {
+          const settledAt = Date.now()
+          const markStranded = () => {
+            request.status = 'failed'
+            request.settledAt ??= settledAt
+            request.error = STRANDED_SEND_ERROR
+          }
+          try {
+            await saveRequestTransition({
+              check: () => {
+                const liveList = state.mailRequests?.[botId]
+                if (!Array.isArray(liveList) || !liveList.includes(request)) {
+                  throw conflictError('This card was already answered')
+                }
+              },
+              apply: markStranded,
+            })
+          } catch (saveError) {
+            rt.warn('ds-bot: saving reconciled mail send %s failed: %s', request.id, host.reason(saveError))
+            markStranded()
+          }
+        } finally {
+          inFlightSendRequests.delete(request.id)
+        }
+        throw conflictError('This card was already being sent before restart')
+      }
+      if (request.status !== 'pending' || request.sendingAt !== undefined) {
+        throw conflictError('This card was already answered')
+      }
+
       inFlightSendRequests.add(request.id)
       try {
         // Capture an immutable snapshot synchronously while holding the per-request
@@ -664,21 +836,22 @@ export function install(rt, host) {
           replyTo: request.replyTo,
           accountId: request.account,
         })
-        const ruleMode = typeof body.rule === 'string' ? body.rule : undefined
+        const rulePatch = typeof body.rule === 'string'
+          ? { mode: body.rule, botId, recipients: [snapshot.to, snapshot.cc, snapshot.bcc].filter(Boolean).join(', ') }
+          : undefined
 
-        const prevRequest = {
-          to: request.to,
-          cc: request.cc,
-          bcc: request.bcc,
-          subject: request.subject,
-          body: request.body,
-          status: request.status,
-          settledAt: request.settledAt,
-          sendingAt: request.sendingAt,
-          error: request.error,
+        const assertPendingUnstarted = () => {
+          const liveList = state.mailRequests?.[botId]
+          if (!Array.isArray(liveList) || !liveList.includes(request) || request.status !== 'pending' || request.sendingAt !== undefined) {
+            throw conflictError('This card was already answered')
+          }
         }
-        let prevMailSnapshot
-        let rulesApplied = false
+        const assertRequestLive = () => {
+          const liveList = state.mailRequests?.[botId]
+          if (!Array.isArray(liveList) || !liveList.includes(request)) {
+            throw conflictError('This card was already answered')
+          }
+        }
         const applySnapshotFields = () => {
           request.to = snapshot.to
           request.cc = snapshot.cc
@@ -686,126 +859,127 @@ export function install(rt, host) {
           request.subject = snapshot.subject
           request.body = snapshot.body
         }
-        const applySnapshotAndRules = () => {
-          applySnapshotFields()
-          if (ruleMode !== undefined) {
-            const currentMail = state.connectors?.mail
-            prevMailSnapshot = currentMail === undefined ? undefined : {
-              ...currentMail,
-              ...(Array.isArray(currentMail.allowedRecipients) ? { allowedRecipients: [...currentMail.allowedRecipients] } : {}),
-              ...(Array.isArray(currentMail.noDraftFor) ? { noDraftFor: [...currentMail.noDraftFor] } : {}),
-            }
-            rulesApplied = true
-            applyRules({ mode: ruleMode, botId, recipients: [snapshot.to, snapshot.cc, snapshot.bcc].filter(Boolean).join(', ') })
-          }
-        }
-        const restoreRequestAndRules = () => {
-          request.to = prevRequest.to
-          request.cc = prevRequest.cc
-          request.bcc = prevRequest.bcc
-          request.subject = prevRequest.subject
-          request.body = prevRequest.body
-          request.status = prevRequest.status
-          if (prevRequest.settledAt === undefined) delete request.settledAt
-          else request.settledAt = prevRequest.settledAt
-          if (prevRequest.sendingAt === undefined) delete request.sendingAt
-          else request.sendingAt = prevRequest.sendingAt
-          if (prevRequest.error === undefined) delete request.error
-          else request.error = prevRequest.error
-          if (rulesApplied) {
-            rulesApplied = false
-            if (prevMailSnapshot === undefined) {
-              if (state.connectors && 'mail' in state.connectors) delete state.connectors.mail
-            } else {
-              state.connectors = { ...state.connectors, mail: prevMailSnapshot }
-            }
-          }
-        }
 
         if (body.choice !== 'send') {
-          applySnapshotAndRules()
-          request.status = 'canceled'
-          request.settledAt = Date.now()
-          try {
-            await rt.save({ required: true })
-          } catch (error) {
-            restoreRequestAndRules()
-            throw error
-          }
-          await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`)
+          const settledAt = Date.now()
+          await saveRequestTransition({
+            check: assertPendingUnstarted,
+            apply: () => {
+              applySnapshotFields()
+              request.status = 'canceled'
+              request.settledAt = settledAt
+            },
+            rulePatch,
+          })
+          if (!disposed) await tell(botId, `The user canceled sending "${snapshot.subject}". Nothing was sent.`)
           return true
         }
 
         const account = accounts()[snapshot.accountId]
         if (account === undefined) {
-          applySnapshotAndRules()
-          request.status = 'failed'
-          request.settledAt = Date.now()
-          try {
-            await rt.save({ required: true })
-          } catch (error) {
-            restoreRequestAndRules()
-            throw error
-          }
-          await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          const settledAt = Date.now()
+          await saveRequestTransition({
+            check: assertPendingUnstarted,
+            apply: () => {
+              applySnapshotFields()
+              request.status = 'failed'
+              request.settledAt = settledAt
+            },
+          })
+          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
           return true
         }
 
-        // Phase 1: connect and resolve attachments strictly before persisting 'sending'
-        // or triggering the irreversible external send.
+        // Phase 1: connect and resolve attachments strictly before persisting write-ahead
+        // state or triggering the irreversible external send.
         let session
         let attachments
         try {
           session = await connect(account)
-          attachments = await resolveAttachments(snapshot.dir, snapshot.attachments)
-        } catch (error) {
-          const liveList = state.mailRequests?.[botId]
-          if (!Array.isArray(liveList) || !liveList.includes(request) || request.status !== 'pending') throw error
-          applySnapshotFields()
-          request.status = 'failed'
-          request.settledAt = Date.now()
-          request.error = host.reason(error)
-          try {
-            await rt.save({ required: true })
-          } catch (saveError) {
-            restoreRequestAndRules()
-            throw saveError
+          if (disposed) {
+            await closeSession(snapshot.accountId, session)
+            throw new Error('Mail connector is closed')
           }
-          await tell(botId, `Sending "${snapshot.subject}" failed: ${request.error}. You can try mail_send again.`)
+          attachments = await resolveAttachments(snapshot.dir, snapshot.attachments)
+          if (disposed) {
+            await closeSession(snapshot.accountId, session)
+            throw new Error('Mail connector is closed')
+          }
+        } catch (error) {
+          if (disposed) {
+            await closeSession(snapshot.accountId, session)
+            throw new Error('Mail connector is closed')
+          }
+          const liveList = state.mailRequests?.[botId]
+          if (!Array.isArray(liveList) || !liveList.includes(request) || request.status !== 'pending' || request.sendingAt !== undefined) {
+            throw error
+          }
+          const settledAt = Date.now()
+          const reasonText = host.reason(error)
+          await saveRequestTransition({
+            check: assertPendingUnstarted,
+            apply: () => {
+              applySnapshotFields()
+              request.status = 'failed'
+              request.settledAt = settledAt
+              request.error = reasonText
+            },
+          })
+          if (!disposed) {
+            await tell(botId, `Sending "${snapshot.subject}" failed before dispatch: ${reasonText}. Nothing was sent. You can try mail_send again.`)
+          }
           return true
         }
 
-        // Phase 2: durable write-ahead marker BEFORE session.send() so a crash or
-        // post-send save failure can never leave the request 'pending' on disk.
+        // Phase 2: durable transactional write-ahead marker BEFORE session.send().
+        // Keep status = 'pending' and record sendingAt so existing clients do not mislabel
+        // in-flight sends as 'canceled'/'Discarded', while crash recovery and concurrency
+        // guards treat pending + sendingAt as non-resendable. Allow-rules are NOT committed
+        // here; they are persisted only after session.send() succeeds.
+        if (disposed) {
+          await closeSession(snapshot.accountId, session)
+          throw new Error('Mail connector is closed')
+        }
         const readOnlyBeforeWrite = rt.readOnly?.()
         if (readOnlyBeforeWrite !== undefined) throw readOnlyError(readOnlyBeforeWrite)
-        const liveList = state.mailRequests?.[botId]
-        if (!Array.isArray(liveList) || !liveList.includes(request) || request.status !== 'pending') {
-          throw conflictError('This card was already answered')
-        }
+        assertPendingUnstarted()
         const liveAccount = accounts()[snapshot.accountId]
         if (liveAccount === undefined) {
-          applySnapshotAndRules()
-          request.status = 'failed'
-          request.settledAt = Date.now()
-          try {
-            await rt.save({ required: true })
-          } catch (error) {
-            restoreRequestAndRules()
-            throw error
-          }
-          await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
+          await closeSession(snapshot.accountId, session)
+          const settledAt = Date.now()
+          await saveRequestTransition({
+            check: assertPendingUnstarted,
+            apply: () => {
+              applySnapshotFields()
+              request.status = 'failed'
+              request.settledAt = settledAt
+            },
+          })
+          if (!disposed) await tell(botId, `The account for "${snapshot.subject}" is gone, so nothing was sent.`)
           return true
         }
-        applySnapshotAndRules()
-        request.status = 'sending'
-        request.sendingAt = Date.now()
-        delete request.error
+
+        const sendingAt = Date.now()
         try {
-          await rt.save({ required: true })
+          await saveRequestTransition({
+            check: () => {
+              assertPendingUnstarted()
+              if (accounts()[snapshot.accountId] === undefined) throw new Error('The mail account is gone')
+            },
+            apply: () => {
+              applySnapshotFields()
+              request.sendingAt = sendingAt
+              delete request.error
+            },
+          })
         } catch (error) {
-          restoreRequestAndRules()
+          if (disposed) await closeSession(snapshot.accountId, session)
           throw error
+        }
+
+        if (disposed) {
+          await closeSession(snapshot.accountId, session)
+          throw new Error('Mail connector is closed')
         }
 
         // Phase 3: irreversible external side effect using only the immutable snapshot.
@@ -820,34 +994,58 @@ export function install(rt, host) {
             ...(snapshot.replyTo ? { inReplyTo: snapshot.replyTo } : {}),
           })
         } catch (error) {
-          // Never revert to 'pending' once session.send() was invoked: the mail server
-          // may have accepted the message before throwing (e.g. post-DATA timeout).
-          request.status = 'failed'
-          request.settledAt = Date.now()
-          delete request.sendingAt
-          request.error = host.reason(error)
-          try {
-            await rt.save({ required: true })
-          } catch (saveError) {
-            rt.warn('ds-bot: mail send %s failed (%s), and saving failed status also failed: %s', request.id, request.error, host.reason(saveError))
+          // Never revert to 'pending' or install allow-rules once session.send() was invoked:
+          // the mail server may have accepted the message before throwing (e.g. post-DATA timeout).
+          // Keep sendingAt on the failed record so it remains visibly an interrupted/uncertain attempt.
+          const settledAt = Date.now()
+          const reasonText = host.reason(error)
+          const applyFailed = () => {
+            request.status = 'failed'
+            request.settledAt = settledAt
+            request.error = reasonText
           }
-          await tell(botId, `Sending "${snapshot.subject}" failed: ${request.error}. You can try mail_send again.`)
+          try {
+            await saveRequestTransition({
+              check: assertRequestLive,
+              apply: applyFailed,
+            })
+          } catch (saveError) {
+            rt.warn('ds-bot: mail send %s failed (%s), and saving failed status also failed: %s', request.id, reasonText, host.reason(saveError))
+            applyFailed()
+          }
+          if (!disposed) {
+            await tell(
+              botId,
+              `Sending "${snapshot.subject}" failed after dispatch started: ${reasonText}. Delivery cannot be confirmed — check the Sent folder or ask the user before attempting to send again.`,
+            )
+          }
           return true
         }
 
-        // Phase 4: persist terminal 'sent'. If saving fails after the mail was already
-        // transmitted, keep 'sent' in memory (disk already holds 'sending') and warn
-        // rather than rolling back to 'pending'.
-        request.status = 'sent'
-        request.settledAt = Date.now()
-        delete request.sendingAt
-        delete request.error
+        // Phase 4: persist terminal 'sent' together with any allow-rule ONLY after
+        // session.send() succeeded. If saving fails after transmission, keep 'sent' in
+        // memory (disk retains the write-ahead pending + sendingAt marker, which
+        // reconciles to 'failed' on restart) and warn rather than reverting to 'pending'.
+        const settledAt = Date.now()
+        const applySent = () => {
+          request.status = 'sent'
+          request.settledAt = settledAt
+          delete request.sendingAt
+          delete request.error
+        }
         try {
-          await rt.save({ required: true })
+          await saveRequestTransition({
+            check: assertRequestLive,
+            apply: applySent,
+            rulePatch,
+          })
         } catch (saveError) {
           rt.warn('ds-bot: mail send %s succeeded, but saving final status failed: %s', request.id, host.reason(saveError))
+          applySent()
         }
-        await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`)
+        if (!disposed) {
+          await tell(botId, `The user sent "${snapshot.subject}" to ${snapshot.to} from ${liveAccount.address}.`)
+        }
         return true
       } finally {
         inFlightSendRequests.delete(request.id)
@@ -860,7 +1058,6 @@ export function install(rt, host) {
 
   // --- Google sign-in ------------------------------------------------------
 
-  let disposed = false
   const SIGN_IN_TIMEOUT_MS = 10 * 60_000
   const googlePendings = new Map()
   const activeGoogleListeners = new Set()
@@ -1030,18 +1227,23 @@ export function install(rt, host) {
   })
 
   syncTools()
+  if (rt.hasLoaded?.() !== false) reconcileStrandedMailSends()
 
   return {
     hasAccounts,
     mailView,
     connect,
     async endpoint(name, body) {
+      if (disposed) throw new Error('Mail connector is closed')
       await rt.loadSecrets()
+      if (disposed) throw new Error('Mail connector is closed')
       if (!endpoints[name]) throw new Error(`Unknown endpoint ${name}`)
       return endpoints[name](body ?? {})
     },
     async dispose() {
       disposed = true
+      offAdopted?.()
+      connecting.clear()
       const live = [...sessions.values()]
       sessions.clear()
       for (const pending of googlePendings.values()) {
@@ -1056,7 +1258,7 @@ export function install(rt, host) {
       }
       await Promise.all(live.map(session => session.close?.().catch(() => {})))
     },
-    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests },
+    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests, reconcileStrandedMailSends },
   }
 }
 
