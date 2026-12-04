@@ -8,7 +8,7 @@ import { t } from '../i18n.js'
 import { lookOf } from '../mark.js'
 import { needsIdleSample } from '../polling.js'
 import { FILE_TABS_MAX, closeFileTab, isFileApp, isSideApp, openFileTab, parseDescriptor, reopenBody, setTabMode, tabFromDescriptor } from '../side-apps.js'
-import { dropSession } from '../side-file-source.js'
+import { dropSession } from '../side-file-registry.js'
 import { countCards, createSource, heldCardKey } from '../sources.js'
 import { currentPart } from '../text.js'
 

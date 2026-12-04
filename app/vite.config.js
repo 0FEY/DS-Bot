@@ -51,6 +51,7 @@ const EAGER_IMPORTERS = new Set([
   'app/ui/src/chat-transcript.js',
   'app/ui/src/delivered-image.js',
   'app/ui/src/markdown-image.js',
+  'app/ui/src/team.js',
 ])
 const SCOPED_LAZY_ALIASES = new Map([
   ['avatar/live.js', resolve(lazyClientDir, 'avatar-live-lazy.js')],
@@ -66,6 +67,8 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['goal.js', resolve(lazyClientDir, 'goal-lazy.js')],
   ['member-status.js', resolve(lazyClientDir, 'member-status-lazy.js')],
   ['model-menu.js', resolve(lazyClientDir, 'model-menu-lazy.js')],
+  ['side-app-card.js', resolve(lazyClientDir, 'side-app-card-lazy.js')],
+  ['side-layout-ui.js', resolve(lazyClientDir, 'side-layout-ui-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],

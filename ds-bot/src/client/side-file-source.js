@@ -5,6 +5,9 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { call } from './api.js'
 import { fileOf } from './side-apps.js'
+import { dropSession, rememberSession, sessionAt, sessionKey } from './side-file-registry.js'
+
+export { dropSession, sessionKey }
 
 export const POLL_MS = 2000
 const BACKOFF_MAX_MS = 30_000
@@ -77,26 +80,15 @@ export function createFileSession(read) {
 // One session per tab and conversation, for as long as the tab is open. The conversation
 // is part of the key: the same file opened from another conversation (or from an older
 // part with another root) must not inherit what this one read.
-const sessions = new Map()
-const KEY_SEP = '\u0001'
-export const sessionKey = tab => `${tab.sessionId ?? ''}${KEY_SEP}${tab.key}`
 export function sessionFor(tab, readFile = (file, subject, known) => call('side-app-read', { sessionId: subject, file, ...(known ? { knownRevision: known } : {}) })) {
   const key = sessionKey(tab)
-  let session = sessions.get(key)
+  let session = sessionAt(key)
   if (session === undefined) {
-    session = createFileSession(known => readFile(fileOf(tab), tab.sessionId, known))
-    sessions.set(key, session)
+    session = rememberSession(key, createFileSession(known => readFile(fileOf(tab), tab.sessionId, known)))
   }
   return session
 }
-// Closing a tab drops the reading state of that tab in its own conversation only: the
-// same file open in another conversation keeps what it read and what was reviewed.
-export function dropSession(tabKey, sessionId) {
-  const own = key => key.endsWith(`${KEY_SEP}${tabKey}`) && (sessionId === undefined || key.startsWith(`${sessionId}${KEY_SEP}`))
-  for (const key of [...sessions.keys()]) {
-    if (own(key)) { sessions.get(key)?.stop(); sessions.delete(key) }
-  }
-}
+
 /**
  * Keep `tick` going while `active`: once at once, then after each `delay`; paused while
  * the window is hidden, with an immediate check when it returns. Returns the stop.

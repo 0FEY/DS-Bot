@@ -9,6 +9,8 @@ import { reducedMotion, useLinger } from '../../../ds-bot/src/client/motion.js'
 import { openingModel } from '../../../ds-bot/src/client/opening-model.js'
 import { OverlayBoundary } from '../../../ds-bot/src/client/overlay-boundary.js'
 import { settingsOwnsKeyboard } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { SideAppOpens } from '../../../ds-bot/src/client/side-app-opens.js'
+import { effectiveSideLayout } from '../../../ds-bot/src/shared/side-layout.js'
 import { SettingsDialog, preloadSettingsDialog } from './settings-entry-lazy.js'
 import { createChunkLoader, createRetryableLazy, scheduleIdlePreload } from './retryable-lazy.js'
 
@@ -16,6 +18,7 @@ import { createChunkLoader, createRetryableLazy, scheduleIdlePreload } from './r
 const PANEL_LINGER_MS = 300
 const DIALOG_EXIT_MS = 160
 const MENU_EXIT_MS = 120
+const NO_TABS = []
 
 const useDefaultFrame = () => ({ viewport: typeof window === 'undefined' ? 0 : window.innerWidth, sidebarWidth: FALLBACK_SIDEBAR_WIDTH, collapsedWidth: 0 })
 const useDefaultSidebarPref = () => 'open'
@@ -201,11 +204,13 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
     }
   }, [rosterReady])
 
-  const open = ui.details ? { id: ui.details, view: ui.view ?? 'details', renaming: ui.renaming, tab: ui.tab, side: ui.side, task: ui.task } : null
+  const open = ui.details ? { id: ui.details, view: ui.view ?? 'details', renaming: ui.renaming, tab: ui.tab, side: ui.side, task: ui.task, fileTab: ui.fileTab } : null
+  const subject = open ? roster.byId[open.id] ?? roster.roomsById?.[open.id] : undefined
+  const sideLayout = open && open.view !== 'workspace' ? effectiveSideLayout(subject) : 'docked'
   const layout = frameLayout({
     viewport: frameSnap.viewport, sidebarWidth: frameSnap.sidebarWidth,
     pref, drawer: ui.leftDrawer === true,
-    panel: open ? { view: open.view, yielded: ui.panelYield === true } : null,
+    panel: open ? { view: open.view, yielded: ui.panelYield === true, layout: sideLayout } : null,
   })
   const shown = open !== null && layout.panel !== 'folded' ? open : null
   const [kept, setKept] = useState(shown)
@@ -213,7 +218,7 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
     if (shown) { setKept(shown); return undefined }
     const timer = setTimeout(() => setKept(null), reducedMotion() ? 0 : PANEL_LINGER_MS)
     return () => clearTimeout(timer)
-  }, [ui.details, ui.view, ui.renaming, ui.tab, ui.side, ui.task, shown === null])
+  }, [ui.details, ui.view, ui.renaming, ui.tab, ui.side, ui.task, ui.fileTab, shown === null])
   const pane = shown ?? kept
 
   const shellHeld = useReadSettingsShellHeld(value => value)
@@ -349,13 +354,15 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
   return h(Fragment, null,
     h(OverlayBoundary, { key: 'ds-bot:notifications', name: 'notifications', notify: false },
       h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions })),
+    h(OverlayBoundary, { key: 'ds-bot:side-app-opens', name: 'side-app-opens', notify: false },
+      h(SideAppOpens, { useRoster, useSessions, actions })),
     opening ? h(OverlayBoundary, { name: 'opening', reset: opening.id, notify: false },
       createPortal(wrap(h(LazyOpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening })), document.body)) : null,
     pane ? h(OverlayBoundary, {
       name: 'panel', active: shown !== null, notify: shown !== null,
-      reset: `${roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id}:${pane.view}:${pane.tab ?? ''}:${pane.side ?? ''}:${pane.task?.botId ?? ''}:${pane.task?.taskId ?? ''}:${workspace?.active ?? ''}`,
+      reset: `${roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id}:${pane.view}:${pane.tab ?? ''}:${pane.side ?? ''}:${pane.task?.botId ?? ''}:${pane.task?.taskId ?? ''}:${pane.fileTab ?? ''}:${workspace?.active ?? ''}`,
       onDismiss: () => actions.closePanel?.(), actions,
-    }, createPortal(wrap(h(LazyBotPanel, { pane, leaving: shown === null, covered: coversConversation(ui), room: layout.room, overlay: layout.panel === 'overlay', roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace })), document.body)) : null,
+    }, createPortal(wrap(h(LazyBotPanel, { pane, leaving: shown === null, covered: coversConversation(ui), room: layout.room, overlay: layout.panel === 'overlay', floating: layout.panel === 'floating', layout: layout.panel === 'overlay' ? 'docked' : sideLayout, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds, workspace, fileTabs: ui.fileTabs?.[roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id] ?? NO_TABS })), document.body)) : null,
     ui.newChat ? h(OverlayBoundary, {
       name: 'new-chat', reset: `${ui.newChat}:${ui.newChatSection ?? ''}`,
       onDismiss: () => (actions.closeNewChat ?? actions.closeOverlay)?.(), actions,

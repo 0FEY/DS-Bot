@@ -26,7 +26,7 @@ async function load(entry) {
 }
 
 const plain = value => JSON.parse(JSON.stringify(value))
-const apps = await load('side-apps.js')
+const apps = { ...(await load('side-apps.js')), ...(await load('side-app-article.js')) }
 const diff = await load('line-diff.js')
 
 const descriptor = { v: 1, app: 'reader', workspaceTag: 'tag1', displayPath: 'docs/report.md', sessionId: 's1' }

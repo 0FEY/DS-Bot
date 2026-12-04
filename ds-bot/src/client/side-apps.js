@@ -3,13 +3,11 @@
 // layout rules read one table instead of each spelling the views out. The Canvas and
 // Reader Apps live on workspace files; their tabs are plain data kept per subject.
 // Design: docs/plans/2026-11-25-side-app-workbench.md. Everything here is pure.
-import { t } from './i18n.js'
 
 // The window keeps this many chat columns' worth of room: the panel never takes it.
 export const SIDE_MIN_CHAT = 420
 export const FILE_TABS_MAX = 8
 export const SOURCE_SHOW_MAX = 512 * 1024
-export const REPORT_QUOTE_MAX = 2000
 
 // order: where the App's tabs sit on the strip. width: { min, initial, max } where max
 // is a cap or null for "whatever the window leaves".
@@ -145,142 +143,4 @@ export function restoreTabs(value) {
     if (tabs.length >= FILE_TABS_MAX) break
   }
   return tabs
-}
-
-// ---- the reader's selection message ----------------------------------------------
-
-/** Where `quote` sits in `source`: 1-based lines when it matches exactly once, else null. */
-export function lineRangeOf(source, quote) {
-  const needle = String(quote ?? '').trim()
-  if (needle === '' || typeof source !== 'string') return null
-  const first = source.indexOf(needle)
-  if (first < 0 || source.indexOf(needle, first + 1) >= 0) return null
-  const startLine = source.slice(0, first).split('\n').length
-  return [startLine, startLine + needle.split('\n').length - 1]
-}
-
-/**
- * The message a selection in the Reader leaves for the Bot. The path, section and
- * quoted text let the Bot find the passage again; lines appear only when the quote is
- * unique in the file, so nothing is guessed.
- */
-export function revisionMessage({ displayPath, section, quote, source, request }) {
-  const clean = String(quote ?? '').replace(/\r\n?/g, '\n').trim()
-  const clipped = clean.length > REPORT_QUOTE_MAX ? `${clean.slice(0, REPORT_QUOTE_MAX)}…` : clean
-  const range = lineRangeOf(source, clean)
-  const where = [section ? `§${JSON.stringify(section)}` : '', range ? `(lines ${range[0]}-${range[1]})` : ''].filter(Boolean).join(' ')
-  const head = `[Reader revision] ${displayPath}${where ? ` ${where}` : ''}`
-  const quoted = clipped.split('\n').map(line => `> ${line}`).join('\n')
-  const ask = String(request ?? '').trim()
-  return `${head}\n${quoted}${ask ? `\n\n${ask}` : ''}`
-}
-
-// ---- text safety for the reader ----------------------------------------------------
-
-// A fence line as CommonMark reads it: the run may be longer than three, and a line
-// closes the block only when it is the same character, at least as long as the
-// opening run, and carries nothing after the run but whitespace. A backtick opener
-// whose info string still contains a backtick is an inline code span, not a fence.
-function fenceMark(line) {
-  const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-  if (open === null) return null
-  if (open[1][0] === '`' && open[2].includes('`')) return null
-  const bare = /^\s*$/.test(open[2])
-  return { closes: fence => fence.ch === open[1][0] && open[1].length >= fence.len && bare, ch: open[1][0], len: open[1].length }
-}
-
-/**
- * Markdown text the reader may hand to the renderer: raw HTML tags are shown as text
- * and images become their labels, so reading a file never loads a page, a pixel
- * or a remote address. Fenced and inline code stay as written.
- */
-export function readableMarkdown(text) {
-  const lines = String(text ?? '').split('\n')
-  let fence = null
-  return lines.map((line) => {
-    const mark = fenceMark(line)
-    if (mark !== null) {
-      if (fence === null) fence = mark
-      else if (mark.closes(fence)) fence = null
-      return line
-    }
-    if (fence !== null) return line
-    return line.split(/(`+[^`]*`+)/).map((part, index) => {
-      if (index % 2 === 1) return part
-      return part
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => (alt.trim() ? `[${t('Image')}: ${alt.trim()}]` : `[${t('Image')}]`))
-        .replace(/!\[/g, '!\\[')
-        .replace(/<(?=[/!a-zA-Z])/g, '&lt;')
-    }).join('')
-  }).join('\n')
-}
-
-// ---- images next to the article ----------------------------------------------------
-
-// What an article may show: these types, from its own folder or one below it.
-export const READER_IMAGE_TYPES = /\.(png|jpe?g|gif|webp|avif)$/i
-// Past this many pictures an article keeps the rest as their labels.
-export const READER_IMAGES_MAX = 24
-
-/** The workspace path of a relative image in the article's folder subtree, or null. */
-export function siblingImagePath(displayPath, src) {
-  const raw = String(src ?? '').trim().split('#', 1)[0].split('?', 1)[0]
-  if (raw === '' || /^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('/') || raw.startsWith('\\') || raw.startsWith('//')) return null
-  let decoded
-  try { decoded = decodeURIComponent(raw) } catch { return null }
-  if (decoded.includes('\\') || decoded.includes('\0') || !READER_IMAGE_TYPES.test(decoded)) return null
-  const parts = String(displayPath).split('/')
-  parts.pop()
-  const segments = decoded.split('/').filter(part => part !== '' && part !== '.')
-  if (segments.some(part => part === '..')) return null
-  if (segments.length === 0) return null
-  return parts.concat(segments).join('/')
-}
-
-/**
- * The article as parts in reading order: `text` runs the Markdown renderer draws, and
- * `image` entries for a picture that stands alone on its line and points into the
- * article's folder. Any other picture, and any past the cap, stays its label in the text.
- */
-export function readerParts(text, displayPath) {
-  const lines = String(text ?? '').split('\n')
-  const parts = []
-  let run = []
-  let fence = null
-  let images = 0
-  const flush = () => { if (run.length > 0) parts.push({ kind: 'text', text: readableMarkdown(run.join('\n')) }); run = [] }
-  for (const line of lines) {
-    const mark = fenceMark(line)
-    if (mark !== null) {
-      if (fence === null) fence = mark
-      else if (mark.closes(fence)) fence = null
-      run.push(line)
-      continue
-    }
-    const alone = fence === null ? /^\s{0,3}!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)\s*$/.exec(line) : null
-    const path = alone && images < READER_IMAGES_MAX ? siblingImagePath(displayPath, alone[2]) : null
-    if (path === null) { run.push(line); continue }
-    flush()
-    images += 1
-    parts.push({ kind: 'image', path, alt: alone[1].trim() })
-  }
-  flush()
-  return parts
-}
-
-/** A Reader link that stays inside the panel: a relative Markdown file next to this one. */
-export function siblingPath(displayPath, href) {
-  const raw = String(href ?? '').split('#', 1)[0].split('?', 1)[0]
-  if (raw === '' || /^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) return null
-  let decoded
-  try { decoded = decodeURIComponent(raw) } catch { return null }
-  if (decoded.includes('\\')) return null
-  if (!/\.(md|markdown|mdx)$/i.test(decoded)) return null
-  const parts = displayPath.split('/')
-  parts.pop()
-  for (const part of decoded.split('/')) {
-    if (part === '' || part === '.') continue
-    if (part === '..') { if (parts.length === 0) return null; parts.pop() } else parts.push(part)
-  }
-  return parts.length === 0 ? null : parts.join('/')
 }

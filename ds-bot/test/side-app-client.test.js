@@ -10,18 +10,20 @@ import {
   closeFileTab,
   descriptorFromResult,
   fileTabKey,
-  lineRangeOf,
   openFileTab,
   parseDescriptor,
-  readableMarkdown,
   restoreAll,
   restoreTabs,
-  revisionMessage,
-  siblingPath,
   tabFromDescriptor,
   tabLabels,
   widthRangeOf,
 } from '../src/client/side-apps.js'
+import {
+  lineRangeOf,
+  readableMarkdown,
+  revisionMessage,
+  siblingPath,
+} from '../src/client/side-app-article.js'
 import { createFileSession, dropSession, sessionFor, startPolling } from '../src/client/side-file-source.js'
 import { changeRuns, diffLines, foldRows } from '../src/client/line-diff.js'
 
