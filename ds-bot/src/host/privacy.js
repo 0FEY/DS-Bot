@@ -4107,6 +4107,8 @@ export function install(rt) {
     join(rt.home, 'memory', 'pending.json'),
     join(rt.home, 'logs', 'diagnostics.jsonl'),
     join(rt.home, 'telemetry.json'),
+    join(rt.home, 'plugin-kill-list.json'),
+    join(rt.home, 'ui-plugin-consent.json'),
   ].filter(Boolean).map(file => spellings(file, memo))).then(list => list.flat())
 
   // Cross-Bot host directories whose entries may not carry a Bot/Session id in their filename.

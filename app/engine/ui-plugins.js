@@ -1,15 +1,28 @@
-// Local desktop UI & theme plugin discovery and authenticated static serving.
+// Local desktop UI & theme plugin discovery, consent/kill-list gating, and authenticated static serving.
 // Supports:
 //   1. Drop-in plugins under `<DSH_HOME>/ui-plugins/<folder>/` (manifest.json or package.json)
+//      — ESM code plugins fail closed behind content-hash, kill-list, and explicit user consent gates.
+//      — Pure data theme plugins are offline CSSOM-sanitized and still checked against the kill list.
 //   2. Enabled DSH/Bot profile bundles declaring `dsBot.ui` in their package.json
 // All routes require the Host session cookie and strictly confine file reads to each plugin's real root.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { readFile, realpath } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
+import {
+  UiPluginGateError,
+  hashUiPluginTree,
+  loadUiPluginKillList,
+  matchUiPluginKillList,
+  readUiPluginConsentStore,
+  uiPluginConsentFingerprint,
+  writeUiPluginConsentRecord,
+} from './ui-plugin-gate.js'
 
 export const UI_PLUGINS_API_PREFIX = '/api/ui-plugins'
-const UI_PLUGINS_MANIFEST_PATH = `${UI_PLUGINS_API_PREFIX}/manifest`
-const UI_PLUGINS_FILES_PREFIX = `${UI_PLUGINS_API_PREFIX}/files/`
+export const UI_PLUGINS_MANIFEST_PATH = `${UI_PLUGINS_API_PREFIX}/manifest`
+export const UI_PLUGINS_CONSENT_PATH = `${UI_PLUGINS_API_PREFIX}/consent`
+export const UI_PLUGINS_FILES_PREFIX = `${UI_PLUGINS_API_PREFIX}/files/`
+const MAX_CONSENT_BODY_BYTES = 16 * 1024
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
 const THEME_ID_RE = /^[a-z][\w-]{0,31}$/
@@ -158,14 +171,26 @@ export function inspectPackageUiMeta(pkgDir) {
   }
 }
 
-/** Resolve `<DSH_HOME>/ui-plugins` from DSH's profileContext (or an explicit home fallback). */
-export function resolveUiPluginsDir(profileContext, homeFallback = '') {
+/** Resolve `<DSH_HOME>` from DSH's profileContext (or an explicit home fallback). */
+function resolveDshHome(profileContext, homeFallback = '') {
   const home = typeof profileContext?.home === 'string' && profileContext.home.trim() !== ''
     ? profileContext.home.trim()
     : (typeof profileContext?.dir === 'string' && profileContext.dir.trim() !== ''
       ? dirname(dirname(profileContext.dir.trim()))
       : (typeof homeFallback === 'string' ? homeFallback.trim() : ''))
-  return home !== '' ? join(resolve(home), 'ui-plugins') : null
+  return home !== '' ? resolve(home) : null
+}
+
+/** Resolve `<DSH_HOME>/ui-plugins` from DSH's profileContext (or an explicit home fallback). */
+export function resolveUiPluginsDir(profileContext, homeFallback = '') {
+  const home = resolveDshHome(profileContext, homeFallback)
+  return home !== null ? join(home, 'ui-plugins') : null
+}
+
+/** Resolve `<DSH_HOME>/bot` from DSH's profileContext (or an explicit home fallback). */
+export function resolveBotHome(profileContext, homeFallback = '') {
+  const home = resolveDshHome(profileContext, homeFallback)
+  return home !== null ? join(home, 'bot') : null
 }
 
 async function resolveContainedFile(rootDir, relPath) {
@@ -204,6 +229,7 @@ async function parseUiPluginSpec({ id, fallbackName, rootDir, spec, source, pack
 
   let url = null
   let rootReal = null
+  let normalizedEntry = null
   if (hasEntry) {
     const resolved = await resolveContainedFile(rootDir, spec.entry)
     const ext = extname(resolved.normalized).toLowerCase()
@@ -212,6 +238,7 @@ async function parseUiPluginSpec({ id, fallbackName, rootDir, spec, source, pack
     }
     url = pluginFilesUrl(id, resolved.normalized)
     rootReal = resolved.realRoot
+    normalizedEntry = resolved.normalized
   }
 
   let theme = null
@@ -239,6 +266,7 @@ async function parseUiPluginSpec({ id, fallbackName, rootDir, spec, source, pack
       inject,
     },
     rootDir: rootReal ?? resolve(rootDir),
+    normalizedEntry,
   }
 }
 
@@ -255,17 +283,62 @@ export function isBundleEligibleForUi(bundle) {
   return true
 }
 
+function killErrorMessage(match) {
+  return match?.reason ? `Blocked by plugin kill list: ${match.reason}` : 'Blocked by plugin kill list.'
+}
+
+function stripExecutableFields(descriptor) {
+  const { url: _url, theme: _theme, ...rest } = descriptor
+  return rest
+}
+
+async function readLocalDropInCandidate(dir, fallbackSlug) {
+  const hasManifest = existsSync(join(dir, 'manifest.json'))
+  const hasPkg = existsSync(join(dir, 'package.json'))
+  if (!hasManifest && !hasPkg) return null
+  const metaFile = hasManifest ? 'manifest.json' : 'package.json'
+  const containedMeta = await resolveContainedFile(dir, metaFile)
+  const raw = readJsonFile(containedMeta.realTarget)
+  const spec = hasManifest
+    ? raw
+    : (typeof raw?.dsBot?.ui === 'string'
+      ? { entry: raw.dsBot.ui, name: raw.name }
+      : (raw?.dsBot?.ui && typeof raw.dsBot.ui === 'object' ? { name: raw.name, ...raw.dsBot.ui } : raw))
+  const rawId = typeof spec?.id === 'string' && spec.id.trim() !== '' ? spec.id.trim() : fallbackSlug
+  if (!PLUGIN_ID_RE.test(rawId)) {
+    throw new Error(`Invalid UI plugin id "${rawId}"`)
+  }
+  const id = `local:${rawId}`
+  const packageName = !hasManifest && typeof raw?.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : null
+  const parsed = await parseUiPluginSpec({
+    id,
+    fallbackName: fallbackSlug,
+    rootDir: dir,
+    spec,
+    source: 'local',
+    packageName,
+  })
+  return { id, rawId, packageName, parsed }
+}
+
 /**
  * Scan `<DSH_HOME>/ui-plugins/` and enabled profile bundles for desktop UI / theme plugins.
+ * Local drop-in ESM plugins are fail-closed behind content hashing, kill-list checks, and
+ * explicit consent stored under `<botHome>/ui-plugin-consent.json`.
  */
 export async function discoverUiPlugins({
   uiPluginsDir = null,
+  botHome = null,
   bundles = [],
   resolveBundleDir = null,
 } = {}) {
   const plugins = []
   const roots = new Map()
   const seenIds = new Set()
+  const [killListEntries, consentStore] = await Promise.all([
+    loadUiPluginKillList(botHome),
+    readUiPluginConsentStore(botHome),
+  ])
 
   // 1. Local drop-in UI / theme plugins under `<DSH_HOME>/ui-plugins/<folder>/`.
   if (typeof uiPluginsDir === 'string' && uiPluginsDir.trim() !== '' && existsSync(uiPluginsDir)) {
@@ -290,42 +363,92 @@ export async function discoverUiPlugins({
 
       const fallbackSlug = entry.name
       const fallbackId = `local:${fallbackSlug}`
+      let recordId = fallbackId
+      let recordName = fallbackSlug
+      let pushed = false
       try {
-        const metaFile = hasManifest ? 'manifest.json' : 'package.json'
-        const containedMeta = await resolveContainedFile(dir, metaFile)
-        const raw = readJsonFile(containedMeta.realTarget)
-        const spec = hasManifest
-          ? raw
-          : (typeof raw?.dsBot?.ui === 'string'
-            ? { entry: raw.dsBot.ui, name: raw.name }
-            : (raw?.dsBot?.ui && typeof raw.dsBot.ui === 'object' ? { name: raw.name, ...raw.dsBot.ui } : raw))
-        const rawId = typeof spec?.id === 'string' && spec.id.trim() !== '' ? spec.id.trim() : fallbackSlug
-        if (!PLUGIN_ID_RE.test(rawId)) {
-          throw new Error(`Invalid UI plugin id "${rawId}"`)
-        }
-        const id = `local:${rawId}`
+        const candidate = await readLocalDropInCandidate(dir, fallbackSlug)
+        if (!candidate) continue
+        const { id, rawId, packageName, parsed } = candidate
+        recordId = id
+        recordName = parsed.descriptor.name || fallbackSlug
         if (seenIds.has(id)) continue
-        const parsed = await parseUiPluginSpec({
-          id,
-          fallbackName: fallbackSlug,
-          rootDir: dir,
-          spec,
-          source: 'local',
-        })
-        seenIds.add(id)
-        plugins.push(parsed.descriptor)
-        if (parsed.descriptor.url) roots.set(id, parsed.rootDir)
+
+        const killIds = [id, rawId, ...(packageName ? [packageName] : [])]
+        if (parsed.descriptor.kind === 'esm') {
+          const { hash: contentHash } = await hashUiPluginTree(parsed.rootDir)
+          const killed = matchUiPluginKillList(killListEntries, { ids: killIds, contentHash })
+          if (killed) {
+            seenIds.add(id)
+            pushed = true
+            plugins.push({
+              ...stripExecutableFields(parsed.descriptor),
+              gateStatus: 'killed',
+              killed: true,
+              contentHash,
+              error: killErrorMessage(killed),
+            })
+            continue
+          }
+          const fingerprint = uiPluginConsentFingerprint({
+            id,
+            entry: parsed.normalizedEntry,
+            pages: parsed.descriptor.pages,
+            inject: parsed.descriptor.inject,
+            contentHash,
+          })
+          const stored = consentStore[id]
+          if (!stored || stored.fingerprint !== fingerprint) {
+            const drifted = Boolean(stored)
+            seenIds.add(id)
+            pushed = true
+            plugins.push({
+              ...stripExecutableFields(parsed.descriptor),
+              gateStatus: 'consent-required',
+              consentRequired: true,
+              ...(drifted ? { consentDrifted: true } : {}),
+              contentHash,
+              error: drifted
+                ? 'Local UI plugin files changed since last approval. Approve again to run it.'
+                : 'Approval required before this local UI plugin can run.',
+            })
+            continue
+          }
+          seenIds.add(id)
+          pushed = true
+          plugins.push({
+            ...parsed.descriptor,
+            gateStatus: 'granted',
+            contentHash,
+          })
+          roots.set(id, { rootDir: parsed.rootDir, expectedHash: contentHash, gated: true })
+        } else {
+          const killed = matchUiPluginKillList(killListEntries, { ids: killIds })
+          seenIds.add(id)
+          pushed = true
+          if (killed) {
+            plugins.push({
+              ...stripExecutableFields(parsed.descriptor),
+              gateStatus: 'killed',
+              killed: true,
+              error: killErrorMessage(killed),
+            })
+            continue
+          }
+          plugins.push(parsed.descriptor)
+        }
       } catch (error) {
-        if (seenIds.has(fallbackId)) continue
-        seenIds.add(fallbackId)
+        if (pushed || seenIds.has(recordId)) continue
+        seenIds.add(recordId)
         plugins.push({
-          id: fallbackId,
-          name: fallbackSlug,
+          id: recordId,
+          name: recordName,
           source: 'local',
           kind: 'esm',
           dir: resolve(dir),
           pages: [],
           inject: [],
+          gateStatus: 'error',
           error: error?.message ?? String(error),
         })
       }
@@ -358,8 +481,18 @@ export async function discoverUiPlugins({
           packageName: pkgName,
         })
         seenIds.add(id)
+        const killed = matchUiPluginKillList(killListEntries, { ids: [id, pkgName] })
+        if (killed) {
+          plugins.push({
+            ...stripExecutableFields(parsed.descriptor),
+            gateStatus: 'killed',
+            killed: true,
+            error: killErrorMessage(killed),
+          })
+          continue
+        }
         plugins.push(parsed.descriptor)
-        if (parsed.descriptor.url) roots.set(id, parsed.rootDir)
+        if (parsed.descriptor.url) roots.set(id, { rootDir: parsed.rootDir, expectedHash: null, gated: false })
       } catch (error) {
         seenIds.add(id)
         plugins.push({
@@ -382,6 +515,71 @@ export async function discoverUiPlugins({
     plugins,
     roots,
   }
+}
+
+/**
+ * Compute fresh content hash and consent fingerprint server-side for one local drop-in ESM UI plugin,
+ * reject killed or invalid trees, and persist explicit user approval in `<botHome>/ui-plugin-consent.json`.
+ */
+export async function grantLocalUiPluginConsent({ uiPluginsDir, botHome, id, writable } = {}) {
+  const targetId = typeof id === 'string' ? id.trim() : ''
+  if (!targetId.startsWith('local:')) {
+    throw new UiPluginGateError('invalid-id', 'Only local drop-in UI plugins can be approved here.', 400)
+  }
+  if (typeof uiPluginsDir !== 'string' || uiPluginsDir.trim() === '' || !existsSync(uiPluginsDir)) {
+    throw new UiPluginGateError('not-found', `Local UI plugin "${targetId}" was not found.`, 404)
+  }
+
+  let entries = []
+  try {
+    entries = readdirSync(uiPluginsDir, { withFileTypes: true })
+      .filter(entry => !entry.name.startsWith('.') && (entry.isDirectory() || entry.isSymbolicLink()))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  } catch {
+    entries = []
+  }
+
+  let matched = null
+  for (const entry of entries) {
+    const dir = join(uiPluginsDir, entry.name)
+    try {
+      if (!statSync(dir).isDirectory()) continue
+      const candidate = await readLocalDropInCandidate(dir, entry.name)
+      if (candidate && candidate.id === targetId) {
+        matched = candidate
+        break
+      }
+    } catch (error) {
+      if (`local:${entry.name}` === targetId) {
+        throw new UiPluginGateError('invalid-plugin', error?.message ?? String(error), 400)
+      }
+    }
+  }
+
+  if (!matched) {
+    throw new UiPluginGateError('not-found', `Local UI plugin "${targetId}" was not found.`, 404)
+  }
+  if (matched.parsed.descriptor.kind !== 'esm') {
+    return { ok: true, id: targetId, contentHash: null, fingerprint: null }
+  }
+
+  const { hash: contentHash } = await hashUiPluginTree(matched.parsed.rootDir)
+  const killListEntries = await loadUiPluginKillList(botHome)
+  const killIds = [matched.id, matched.rawId, ...(matched.packageName ? [matched.packageName] : [])]
+  const killed = matchUiPluginKillList(killListEntries, { ids: killIds, contentHash })
+  if (killed) {
+    throw new UiPluginGateError('killed', killErrorMessage(killed), 403)
+  }
+
+  const fingerprint = uiPluginConsentFingerprint({
+    id: matched.id,
+    entry: matched.parsed.normalizedEntry,
+    pages: matched.parsed.descriptor.pages,
+    inject: matched.parsed.descriptor.inject,
+    contentHash,
+  })
+  await writeUiPluginConsentRecord(botHome, matched.id, { fingerprint, contentHash }, { writable })
+  return { ok: true, id: matched.id, contentHash, fingerprint }
 }
 
 /**
@@ -418,15 +616,70 @@ function parseEncodedPluginRelPath(rawRel) {
   return { ok: true, relPath: decodedSegments.join('/') }
 }
 
+async function readBoundedJson(request, maxBytes = MAX_CONSENT_BODY_BYTES) {
+  const buf = Buffer.from(await request.arrayBuffer())
+  if (buf.byteLength > maxBytes) {
+    throw new UiPluginGateError('payload-too-large', 'Request body is too large.', 413)
+  }
+  try {
+    return JSON.parse(buf.toString('utf8'))
+  } catch {
+    throw new UiPluginGateError('invalid-json', 'Request body must be valid JSON.', 400)
+  }
+}
+
 /**
- * Create the authenticated Fetch handler for `/api/ui-plugins/manifest` and `/api/ui-plugins/files/*`.
+ * Handle an already-authorized `POST /api/ui-plugins/consent` request (for `ctx.connection.fetch.register`).
  */
-export function createUiPluginsResource({ getSnapshot, authorizeRequest }) {
+export function createUiPluginConsentHandler({ getSnapshot, grantConsent }) {
+  return async (request) => {
+    if (typeof grantConsent !== 'function') {
+      return new Response(JSON.stringify({ error: 'UI plugin consent is not configured.' }), {
+        status: 501,
+        headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    }
+    try {
+      const body = await readBoundedJson(request)
+      const id = typeof body?.id === 'string' ? body.id.trim() : ''
+      if (!id) {
+        throw new UiPluginGateError('invalid-id', 'Missing UI plugin id.', 400)
+      }
+      const result = await grantConsent(id)
+      await getSnapshot({ refresh: true })
+      return new Response(JSON.stringify(result), {
+        status: 200,
+        headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    } catch (error) {
+      const status = error instanceof UiPluginGateError ? error.status : 500
+      return new Response(JSON.stringify({ error: error?.message ?? String(error), code: error?.code ?? 'error' }), {
+        status,
+        headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    }
+  }
+}
+
+/**
+ * Create the authenticated Fetch handler for `/api/ui-plugins/manifest`, `/api/ui-plugins/consent`,
+ * and `/api/ui-plugins/files/*`.
+ */
+export function createUiPluginsResource({ getSnapshot, authorizeRequest, grantConsent = null }) {
+  const handleConsent = createUiPluginConsentHandler({ getSnapshot, grantConsent })
   return async (request, peer) => {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
+    const url = new URL(request.url)
+    const rawPathname = url.pathname
+    const isConsentRoute = rawPathname === UI_PLUGINS_CONSENT_PATH
+
+    if (isConsentRoute) {
+      if (request.method !== 'POST') {
+        return new Response(null, { status: 405, headers: { ...SECURITY_HEADERS, allow: 'POST' } })
+      }
+    } else if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response(null, { status: 405, headers: { ...SECURITY_HEADERS, allow: 'GET, HEAD' } })
     }
-    const url = new URL(request.url)
+
     if (peer !== undefined) {
       if (peer.principal?.kind !== 'owner') {
         return new Response('forbidden', { status: 403, headers: SECURITY_HEADERS })
@@ -440,7 +693,10 @@ export function createUiPluginsResource({ getSnapshot, authorizeRequest }) {
       if (refusal !== undefined) return refusal
     }
 
-    const rawPathname = url.pathname
+    if (isConsentRoute) {
+      return await handleConsent(request)
+    }
+
     if (rawPathname === UI_PLUGINS_MANIFEST_PATH) {
       const snapshot = await getSnapshot({ refresh: true })
       const body = JSON.stringify({
@@ -485,9 +741,33 @@ export function createUiPluginsResource({ getSnapshot, authorizeRequest }) {
     }
 
     const snapshot = await getSnapshot({ refresh: false })
-    const rootDir = snapshot.roots.get(pluginId)
+    const rootEntry = snapshot.roots.get(pluginId)
+    const rootDir = typeof rootEntry === 'string' ? rootEntry : rootEntry?.rootDir
     if (!rootDir) {
       return new Response(null, { status: 404, headers: SECURITY_HEADERS })
+    }
+
+    if (typeof rootEntry === 'object' && rootEntry?.gated === true && typeof rootEntry.expectedHash === 'string') {
+      try {
+        const live = await hashUiPluginTree(rootDir)
+        if (live.hash !== rootEntry.expectedHash) {
+          return new Response(JSON.stringify({
+            error: 'Local UI plugin files changed since last approval.',
+            code: 'consent-required',
+          }), {
+            status: 403,
+            headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+          })
+        }
+      } catch (error) {
+        return new Response(JSON.stringify({
+          error: error?.message ?? 'Local UI plugin verification failed.',
+          code: error?.code ?? 'verification-failed',
+        }), {
+          status: 403,
+          headers: { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      }
     }
 
     try {

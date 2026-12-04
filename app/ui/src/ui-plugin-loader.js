@@ -5,6 +5,7 @@ import { useCallback, useSyncExternalStore } from 'react'
 import { pluginRuntime as defaultRuntime } from './plugin-runtime.js'
 
 const MANIFEST_URL = '/api/ui-plugins/manifest'
+const CONSENT_URL = '/api/ui-plugins/consent'
 
 const state = {
   uiPluginsDir: null,
@@ -42,6 +43,11 @@ function descriptorSignature(desc, epoch) {
     theme: desc.theme ?? null,
     pages: desc.pages ?? [],
     inject: desc.inject ?? [],
+    gateStatus: desc.gateStatus ?? null,
+    consentRequired: desc.consentRequired === true,
+    consentDrifted: desc.consentDrifted === true,
+    killed: desc.killed === true,
+    contentHash: desc.contentHash ?? null,
     error: desc.error ?? null,
   })
 }
@@ -55,6 +61,10 @@ function registerDescriptor(runtime, desc, epoch, importer) {
     external: true,
     ...(desc.packageName ? { packageName: desc.packageName } : {}),
     ...(desc.dir ? { dir: desc.dir } : {}),
+    ...(desc.gateStatus ? { gateStatus: desc.gateStatus } : {}),
+    ...(desc.consentRequired ? { consentRequired: true } : {}),
+    ...(desc.consentDrifted ? { consentDrifted: true } : {}),
+    ...(desc.killed ? { killed: true } : {}),
     pages: Array.isArray(desc.pages) ? desc.pages : [],
     inject: Array.isArray(desc.inject) ? desc.inject : [],
   }
@@ -206,6 +216,27 @@ export function loadExternalUiPlugins(runtime = defaultRuntime, options = {}) {
 export function reloadExternalUiPlugins(runtime = defaultRuntime, options = {}) {
   const onlyId = typeof options?.onlyId === 'string' && options.onlyId.trim() !== '' ? options.onlyId.trim() : null
   return syncExternalUiPlugins(runtime, { ...options, forceReload: onlyId === null, onlyId })
+}
+
+export async function approveExternalUiPlugin(id, runtime = defaultRuntime, {
+  fetchImpl = globalThis.fetch,
+  importer = defaultModuleImporter,
+} = {}) {
+  const targetId = typeof id === 'string' ? id.trim() : ''
+  if (!targetId) throw new Error('Missing UI plugin id.')
+  if (typeof fetchImpl !== 'function') throw new Error('Fetch is unavailable.')
+  const res = await fetchImpl(CONSENT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: targetId }),
+    cache: 'no-store',
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(payload?.error || `HTTP ${res.status}`)
+  }
+  await syncExternalUiPlugins(runtime, { fetchImpl, importer, onlyId: targetId })
+  return payload
 }
 
 export function resetExternalUiPluginsForTest() {

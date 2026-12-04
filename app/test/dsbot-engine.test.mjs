@@ -9,7 +9,8 @@ import { Context } from '@deepseek-ai/cordis'
 import * as connectionPlugin from '@deepseek-ai/dsh-client-connection'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as enginePlugin from '../engine/index.js'
-import { createUiPluginsResource, discoverUiPlugins, inspectPackageUiMeta } from '../engine/ui-plugins.js'
+import { createUiPluginsResource, discoverUiPlugins, grantLocalUiPluginConsent, inspectPackageUiMeta } from '../engine/ui-plugins.js'
+import { hashUiPluginTree } from '../engine/ui-plugin-gate.js'
 
 const { createUiResource, resolveDistDir, shouldUseNativeDirectoryPicker } = enginePlugin
 
@@ -178,7 +179,9 @@ describe('dsbot-engine UI static resource', () => {
       },
     })
     const uiPluginsDir = join(root, 'live-ui-plugins')
+    const botHome = join(root, 'live-bot-home')
     mkdirSync(join(uiPluginsDir, 'demo-skin'), { recursive: true })
+    mkdirSync(botHome, { recursive: true })
     writeFileSync(join(uiPluginsDir, 'demo-skin', 'manifest.json'), JSON.stringify({
       id: 'demo-skin',
       name: 'Demo Skin',
@@ -188,7 +191,7 @@ describe('dsbot-engine UI static resource', () => {
     try {
       const ws = ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
       const conn = ctx.plugin(connectionPlugin, { trustedHosts: [] })
-      const eng = ctx.plugin(enginePlugin, { distDir, uiPluginsDir })
+      const eng = ctx.plugin(enginePlugin, { distDir, uiPluginsDir, botHome })
       await Promise.all([ws.await(), conn.await(), eng.await()])
       // Wait one turn for child plugin (`NativeDirectoryPicker`/`BrowseDirectoryPicker`) mounted inside `eng`.
       await new Promise(resolve => setImmediate(resolve))
@@ -283,9 +286,49 @@ describe('dsbot-engine UI static resource', () => {
         const manifest = await manifestRes.json()
         assert.equal(manifest.plugins.length, 1)
         assert.equal(manifest.plugins[0].id, 'local:demo-skin')
-        const entryRes = await fetch(`${origin}${manifest.plugins[0].url}`, { headers: { cookie } })
+        assert.equal(manifest.plugins[0].gateStatus, 'consent-required', 'drop-in ESM plugin must fail closed before approval')
+        assert.equal(manifest.plugins[0].consentRequired, true)
+        assert.equal(manifest.plugins[0].url, undefined)
+        assert.equal(
+          (await fetch(`${origin}/api/ui-plugins/files/local%3Ademo-skin/index.js`, { headers: { cookie } })).status,
+          404,
+          'unapproved drop-in ESM files must not be served',
+        )
+
+        // Unauthenticated / cross-site consent POST must be rejected.
+        assert.equal((await fetch(`${origin}/api/ui-plugins/consent`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: 'local:demo-skin' }),
+        })).status, 401)
+        assert.equal((await fetch(`${origin}/api/ui-plugins/consent`, {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json', 'sec-fetch-site': 'cross-site' },
+          body: JSON.stringify({ id: 'local:demo-skin' }),
+        })).status, 403)
+
+        // Authenticated owner approval records server-computed hash/fingerprint and unlocks the plugin.
+        const approveRes = await fetch(`${origin}/api/ui-plugins/consent`, {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json' },
+          body: JSON.stringify({ id: 'local:demo-skin' }),
+        })
+        assert.equal(approveRes.status, 200)
+        const approvedManifest = await (await fetch(`${origin}/api/ui-plugins/manifest`, { headers: { cookie } })).json()
+        assert.equal(approvedManifest.plugins[0].gateStatus, 'granted')
+        assert.equal(approvedManifest.plugins[0].url, '/api/ui-plugins/files/local%3Ademo-skin/index.js')
+        const entryRes = await fetch(`${origin}${approvedManifest.plugins[0].url}`, { headers: { cookie } })
         assert.equal(entryRes.status, 200)
         assert.match(await entryRes.text(), /export function apply/)
+
+        // Post-approval file tampering fails closed immediately on file serve and re-enters consent-required.
+        writeFileSync(join(uiPluginsDir, 'demo-skin', 'index.js'), 'export function apply() { return "tampered" }')
+        const tamperedFileRes = await fetch(`${origin}${approvedManifest.plugins[0].url}`, { headers: { cookie } })
+        assert.equal(tamperedFileRes.status, 403, 'tampered local UI plugin must be refused on serve')
+        const driftedManifest = await (await fetch(`${origin}/api/ui-plugins/manifest`, { headers: { cookie } })).json()
+        assert.equal(driftedManifest.plugins[0].gateStatus, 'consent-required')
+        assert.equal(driftedManifest.plugins[0].consentDrifted, true)
+        assert.equal(driftedManifest.plugins[0].url, undefined)
       } finally {
         stopApi?.()
       }
@@ -298,14 +341,17 @@ describe('dsbot-engine UI static resource', () => {
     const pluginRoot = mkdtempSync(join(tmpdir(), 'ds-bot-ui-plugins-'))
     try {
       const uiDir = join(pluginRoot, 'ui-plugins')
+      const botHome = join(pluginRoot, 'bot-home')
       const themeDir = join(uiDir, 'ocean-skin')
       const esmDir = join(uiDir, 'hello-widget')
       const badDir = join(uiDir, 'broken-plugin')
       const symManifestDir = join(uiDir, 'symlink-manifest')
+      const symTreeDir = join(uiDir, 'symlink-tree')
       const bundleDir = join(pluginRoot, 'bundle-with-ui')
       const scopedBundleDir = join(pluginRoot, 'scoped-bundle-with-ui')
       const outsideFile = join(pluginRoot, 'outside.js')
       const outsideManifest = join(pluginRoot, 'outside-manifest.json')
+      mkdirSync(botHome, { recursive: true })
       mkdirSync(themeDir, { recursive: true })
       mkdirSync(esmDir, { recursive: true })
       mkdirSync(badDir, { recursive: true })
@@ -314,11 +360,19 @@ describe('dsbot-engine UI static resource', () => {
       writeFileSync(outsideFile, 'export const leak = true')
       writeFileSync(outsideManifest, JSON.stringify({ id: 'escaped', name: 'Escaped', entry: './index.js' }))
       let createdManifestSymlink = false
+      let createdTreeSymlink = false
       if (process.platform !== 'win32') {
         mkdirSync(symManifestDir, { recursive: true })
+        mkdirSync(symTreeDir, { recursive: true })
         try {
           symlinkSync(outsideManifest, join(symManifestDir, 'manifest.json'))
           createdManifestSymlink = true
+        } catch { /* symlink unsupported */ }
+        writeFileSync(join(symTreeDir, 'manifest.json'), JSON.stringify({ id: 'symlink-tree', entry: './index.js' }))
+        writeFileSync(join(symTreeDir, 'index.js'), 'export function apply() {}')
+        try {
+          symlinkSync(outsideFile, join(symTreeDir, 'escape.js'))
+          createdTreeSymlink = true
         } catch { /* symlink unsupported */ }
       }
 
@@ -341,7 +395,6 @@ describe('dsbot-engine UI static resource', () => {
       }))
       writeFileSync(join(esmDir, 'index.js'), 'export function apply(ctx) { return () => {} }')
       writeFileSync(join(esmDir, 'notes.txt'), 'not allowed mime')
-      try { symlinkSync(outsideFile, join(esmDir, 'escape.js')) } catch { /* Windows without symlink perms */ }
 
       // Broken plugin manifest must surface an error record without aborting other plugins.
       writeFileSync(join(badDir, 'manifest.json'), JSON.stringify({ id: 'broken-plugin', entry: '../outside.js' }))
@@ -361,8 +414,42 @@ describe('dsbot-engine UI static resource', () => {
       assert.equal(inspectPackageUiMeta(bundleDir).hasDshClient, false)
       assert.equal(inspectPackageUiMeta(bundleDir).dsBotUi?.entry, './ui/panel.js')
 
+      // Before explicit approval, drop-in ESM widget requires consent while pure theme and enabled bundles pass.
+      const beforeConsent = await discoverUiPlugins({
+        uiPluginsDir: uiDir,
+        botHome,
+        bundles: [
+          { name: 'community-desktop-ext', enabled: true },
+          { name: '@scope/desktop-skin', enabled: true },
+          { name: 'disabled-desktop-ext', enabled: false },
+        ],
+        resolveBundleDir: (name) => {
+          if (name === 'community-desktop-ext') return bundleDir
+          if (name === '@scope/desktop-skin') return scopedBundleDir
+          return null
+        },
+      })
+      const unapprovedWidget = beforeConsent.plugins.find(p => p.id === 'local:hello-widget')
+      assert.equal(unapprovedWidget?.gateStatus, 'consent-required')
+      assert.equal(unapprovedWidget?.url, undefined)
+      assert.equal(beforeConsent.roots.has('local:hello-widget'), false)
+      if (createdTreeSymlink) {
+        const symTreeRec = beforeConsent.plugins.find(p => p.id === 'local:symlink-tree')
+        assert.equal(symTreeRec?.gateStatus, 'error')
+        assert.match(symTreeRec?.error ?? '', /escapes/i)
+        assert.equal(symTreeRec?.url, undefined)
+        await assert.rejects(
+          () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:symlink-tree' }),
+          /escapes/i,
+        )
+      }
+
+      // Grant consent for local:hello-widget, then re-discover.
+      await grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:hello-widget' })
+
       const snapshot = await discoverUiPlugins({
         uiPluginsDir: uiDir,
+        botHome,
         bundles: [
           { name: 'community-desktop-ext', enabled: true },
           { name: '@scope/desktop-skin', enabled: true },
@@ -375,13 +462,14 @@ describe('dsbot-engine UI static resource', () => {
         },
       })
 
-      const expectedCount = createdManifestSymlink ? 6 : 5
+      const expectedCount = 5 + (createdManifestSymlink ? 1 : 0) + (createdTreeSymlink ? 1 : 0)
       assert.equal(snapshot.plugins.length, expectedCount)
       const ocean = snapshot.plugins.find(p => p.id === 'local:ocean-skin')
       assert.equal(ocean?.kind, 'theme')
       assert.equal(ocean?.theme?.id, 'ocean')
       const widget = snapshot.plugins.find(p => p.id === 'local:hello-widget')
       assert.equal(widget?.kind, 'esm')
+      assert.equal(widget?.gateStatus, 'granted')
       assert.equal(widget?.url, '/api/ui-plugins/files/local%3Ahello-widget/index.js')
       const broken = snapshot.plugins.find(p => p.id === 'local:broken-plugin')
       assert.ok(broken?.error)
@@ -438,9 +526,84 @@ describe('dsbot-engine UI static resource', () => {
       const encBackslashRes = await resource(new Request('http://127.0.0.1:4123/api/ui-plugins/files/local%3Ahello-widget/..%5Coutside.js', { headers: { cookie: 'dsh=1' } }))
       assert.equal(encBackslashRes.status, 403, 'encoded %5C inside relative path segment must return 403')
       if (process.platform !== 'win32') {
+        // Injecting an escaping symlink after approval must fail closed on serve.
+        symlinkSync(outsideFile, join(esmDir, 'escape.js'))
         const symRes = await resource(new Request('http://127.0.0.1:4123/api/ui-plugins/files/local%3Ahello-widget/escape.js', { headers: { cookie: 'dsh=1' } }))
         assert.equal(symRes.status, 403)
       }
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('drop-in UI plugin gate enforces kill-list (by id and contentHash) and read-only consent refusal', async () => {
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'ds-bot-ui-gate-'))
+    try {
+      const uiDir = join(pluginRoot, 'ui-plugins')
+      const botHome = join(pluginRoot, 'bot-home')
+      const byIdDir = join(uiDir, 'bad-by-id')
+      const byHashDir = join(uiDir, 'bad-by-hash')
+      const safeDir = join(uiDir, 'safe-widget')
+      mkdirSync(botHome, { recursive: true })
+      mkdirSync(byIdDir, { recursive: true })
+      mkdirSync(byHashDir, { recursive: true })
+      mkdirSync(safeDir, { recursive: true })
+
+      writeFileSync(join(byIdDir, 'manifest.json'), JSON.stringify({ id: 'bad-by-id', entry: './index.js' }))
+      writeFileSync(join(byIdDir, 'index.js'), 'export function apply() {}')
+      writeFileSync(join(byHashDir, 'manifest.json'), JSON.stringify({ id: 'bad-by-hash', entry: './index.js' }))
+      writeFileSync(join(byHashDir, 'index.js'), 'export function apply() { return "evil" }')
+      writeFileSync(join(safeDir, 'manifest.json'), JSON.stringify({ id: 'safe-widget', entry: './index.js' }))
+      writeFileSync(join(safeDir, 'index.js'), 'export function apply() { return "ok" }')
+
+      const badHash = (await hashUiPluginTree(byHashDir)).hash
+      writeFileSync(join(botHome, 'plugin-kill-list.json'), JSON.stringify({
+        schemaVersion: 1,
+        sources: {
+          official: {
+            schemaVersion: 1,
+            issuedAt: new Date().toISOString(),
+            entries: [
+              { id: 'local:bad-by-id', versions: '*', reason: 'Malicious id' },
+              { id: 'bad-by-hash', contentHashes: [badHash], reason: 'Compromised build' },
+            ],
+          },
+        },
+      }))
+
+      // First approve safe-widget and verify read-only refusal blocks writes.
+      await assert.rejects(
+        () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:safe-widget', writable: false }),
+        /read-only/i,
+      )
+      // Killed plugins cannot be approved.
+      await assert.rejects(
+        () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:bad-by-id' }),
+        /Malicious id/,
+      )
+      await assert.rejects(
+        () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:bad-by-hash' }),
+        /Compromised build/,
+      )
+
+      await grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:safe-widget' })
+      const snapshot = await discoverUiPlugins({ uiPluginsDir: uiDir, botHome })
+      const recById = snapshot.plugins.find(p => p.id === 'local:bad-by-id')
+      const recByHash = snapshot.plugins.find(p => p.id === 'local:bad-by-hash')
+      const recSafe = snapshot.plugins.find(p => p.id === 'local:safe-widget')
+
+      assert.equal(recById?.gateStatus, 'killed')
+      assert.equal(recById?.killed, true)
+      assert.equal(recById?.url, undefined)
+      assert.match(recById?.error ?? '', /Malicious id/)
+
+      assert.equal(recByHash?.gateStatus, 'killed')
+      assert.equal(recByHash?.killed, true)
+      assert.equal(recByHash?.url, undefined)
+      assert.match(recByHash?.error ?? '', /Compromised build/)
+
+      assert.equal(recSafe?.gateStatus, 'granted')
+      assert.equal(recSafe?.url, '/api/ui-plugins/files/local%3Asafe-widget/index.js')
     } finally {
       rmSync(pluginRoot, { recursive: true, force: true })
     }

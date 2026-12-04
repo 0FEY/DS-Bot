@@ -12,8 +12,13 @@ import BrowseDirectoryPicker from '@deepseek-ai/dsh-host-directory-picker-browse
 import NativeDirectoryPicker from '@deepseek-ai/dsh-host-directory-picker-native'
 import {
   UI_PLUGINS_API_PREFIX,
+  UI_PLUGINS_CONSENT_PATH,
+  UI_PLUGINS_MANIFEST_PATH,
+  createUiPluginConsentHandler,
   createUiPluginsResource,
   discoverUiPlugins,
+  grantLocalUiPluginConsent,
+  resolveBotHome,
   resolveUiPluginsDir,
 } from './ui-plugins.js'
 
@@ -327,12 +332,20 @@ export function apply(ctx, config) {
     return appBootPromise
   }
 
-  const getUiSnapshot = async ({ refresh = false } = {}) => {
-    if (!refresh && cachedUiSnapshot !== null) return cachedUiSnapshot
+  const resolveUiPaths = () => {
     const profileContext = ctx.get?.('profileContext') ?? null
     const uiPluginsDir = typeof config?.uiPluginsDir === 'string' && config.uiPluginsDir.trim() !== ''
       ? resolve(config.uiPluginsDir.trim())
       : resolveUiPluginsDir(profileContext, process.env.DSH_HOME ?? '')
+    const botHome = typeof config?.botHome === 'string' && config.botHome.trim() !== ''
+      ? resolve(config.botHome.trim())
+      : resolveBotHome(profileContext, process.env.DSH_HOME ?? '')
+    return { profileContext, uiPluginsDir, botHome }
+  }
+
+  const getUiSnapshot = async ({ refresh = false } = {}) => {
+    if (!refresh && cachedUiSnapshot !== null) return cachedUiSnapshot
+    const { profileContext, uiPluginsDir, botHome } = resolveUiPaths()
     const pm = ctx.get?.('pluginManager') ?? null
     let bundles = []
     if (typeof pm?.listBundles === 'function') {
@@ -349,7 +362,7 @@ export function apply(ctx, config) {
         }
       }
       : null
-    cachedUiSnapshot = await discoverUiPlugins({ uiPluginsDir, bundles, resolveBundleDir })
+    cachedUiSnapshot = await discoverUiPlugins({ uiPluginsDir, botHome, bundles, resolveBundleDir })
     return cachedUiSnapshot
   }
 
@@ -369,14 +382,38 @@ export function apply(ctx, config) {
     return undefined
   }
 
+  const grantConsent = async (id) => {
+    const { uiPluginsDir, botHome } = resolveUiPaths()
+    return await grantLocalUiPluginConsent({ uiPluginsDir, botHome, id })
+  }
   const uiPluginsResource = createUiPluginsResource({
     getSnapshot: getUiSnapshot,
     authorizeRequest: authorizeUiPlugins,
+    grantConsent,
+  })
+  const uiPluginConsentHandler = createUiPluginConsentHandler({
+    getSnapshot: getUiSnapshot,
+    grantConsent,
   })
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'prefix', path: UI_PLUGINS_API_PREFIX, resource: uiPluginsResource }),
-    'dsbot-engine: ui plugins route',
+    () => ctx.webServer.register({ kind: 'exact', path: UI_PLUGINS_MANIFEST_PATH, resource: uiPluginsResource }),
+    'dsbot-engine: ui plugins manifest route',
   )
+  ctx.effect(
+    () => ctx.webServer.register({ kind: 'prefix', path: `${UI_PLUGINS_API_PREFIX}/files`, resource: uiPluginsResource }),
+    'dsbot-engine: ui plugins files route',
+  )
+  if (typeof ctx.connection?.fetch?.register === 'function') {
+    ctx.effect(
+      () => ctx.connection.fetch.register({
+        path: UI_PLUGINS_CONSENT_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: uiPluginConsentHandler,
+      }),
+      'dsbot-engine: ui plugins consent route',
+    )
+  }
   const resource = createUiResource({ distDir, authorizeIndex, uiPluginsResource })
   ctx.effect(() => ctx.webServer.registerFallback({ resource }), 'dsbot-engine: ui dist fallback')
 }

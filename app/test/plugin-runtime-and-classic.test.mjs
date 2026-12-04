@@ -1762,3 +1762,78 @@ test('ClassicSidebar read-only banner, ClassicHeader panel/browser toggles, Agen
   forkBtn.props.onClick()
   assert.deepEqual(forkedIds, ['cs-1'])
 })
+
+test('approveExternalUiPlugin posts consent and transitions drop-in plugin from consentRequired to active', async () => {
+  const loaderMod = await import('../ui/src/ui-plugin-loader.js')
+  const { createPluginRuntime } = await import('../ui/src/plugin-runtime.js')
+  loaderMod.resetExternalUiPluginsForTest()
+  const importer = async () => ({ apply: () => () => {} })
+  const runtime = createPluginRuntime({
+    registerTheme: () => () => {},
+    registerShape: () => () => {},
+    importer,
+  })
+
+  let approved = false
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, method: init?.method ?? 'GET', body: init?.body ?? null })
+    if (url === '/api/ui-plugins/consent' && init?.method === 'POST') {
+      approved = true
+      return { ok: true, status: 200, json: async () => ({ ok: true, id: 'local:gated-widget' }) }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        uiPluginsDir: '/tmp/ui-plugins',
+        plugins: [
+          approved
+            ? {
+              id: 'local:gated-widget',
+              name: 'Gated Widget',
+              source: 'local',
+              kind: 'esm',
+              gateStatus: 'granted',
+              url: '/api/ui-plugins/files/local%3Agated-widget/index.js',
+            }
+            : {
+              id: 'local:gated-widget',
+              name: 'Gated Widget',
+              source: 'local',
+              kind: 'esm',
+              gateStatus: 'consent-required',
+              consentRequired: true,
+              error: 'Approval required before this local UI plugin can run.',
+            },
+          {
+            id: 'local:killed-widget',
+            name: 'Killed Widget',
+            source: 'local',
+            kind: 'esm',
+            gateStatus: 'killed',
+            killed: true,
+            error: 'Blocked by plugin kill list.',
+          },
+        ],
+      }),
+    }
+  }
+  await loaderMod.loadExternalUiPlugins(runtime, { fetchImpl, importer })
+  const before = runtime.getSnapshot()
+  const gatedBefore = before.find(p => p.id === 'local:gated-widget')
+  const killedBefore = before.find(p => p.id === 'local:killed-widget')
+  assert.equal(gatedBefore?.consentRequired, true)
+  assert.equal(gatedBefore?.status, 'error')
+  assert.equal(killedBefore?.killed, true)
+  assert.equal(killedBefore?.status, 'error')
+
+  await loaderMod.approveExternalUiPlugin('local:gated-widget', runtime, { fetchImpl, importer })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const after = runtime.getSnapshot()
+  const gatedAfter = after.find(p => p.id === 'local:gated-widget')
+  assert.equal(gatedAfter?.status, 'active')
+  assert.equal(gatedAfter?.consentRequired, undefined)
+  assert.equal(calls.some(c => c.url === '/api/ui-plugins/consent' && c.method === 'POST'), true)
+  loaderMod.resetExternalUiPluginsForTest()
+})

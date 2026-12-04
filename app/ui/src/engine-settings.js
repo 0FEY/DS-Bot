@@ -38,7 +38,7 @@ import { isBlockedEngineBundle } from '../../../ds-bot/src/shared/engine-bundles
 import { authorizeUrlWithTheme, getDesktopAccountState, publishDesktopAccountState, subscribeDesktopAccountState } from './deepseek-account.js'
 import { pluginRuntime, usePlugins } from './plugin-runtime.js'
 import { writeClipboard } from './primitives.js'
-import { reloadExternalUiPlugins } from './ui-plugin-loader.js'
+import { approveExternalUiPlugin, reloadExternalUiPlugins } from './ui-plugin-loader.js'
 
 // Module-level stale-while-revalidate caches so reopening Engine settings tabs never flashes "Loading…".
 function mergeAccountState(prev, next) {
@@ -3853,13 +3853,30 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     : (showMoreOptional ? [...primaryOptional, ...moreOptional] : primaryOptional)
   const hasMoreToggle = primaryOptional.length > 0 && moreOptional.length > 0
 
-  const uiPluginStatusLabel = (status) => {
+  const uiPluginStatusLabel = (entry) => {
+    if (entry.killed) return t('Stopped')
+    if (entry.consentRequired) return t('Approval needed')
+    const status = entry.status
     if (status === 'active') return t('Active')
     if (status === 'error') return t('Failed to load')
     if (status === 'loading') return t('Loading…')
     if (status === 'idle') return t('Idle')
     if (status === 'disabled') return t('Disabled')
     return t('Waiting')
+  }
+
+  const approveWindowPlugin = async (entry) => {
+    if (readOnly || busyKey) return
+    setError('')
+    setNotice('')
+    setBusyKey(`ui-plugins:approve:${entry.id}`)
+    try {
+      await approveExternalUiPlugin(entry.id, runtime)
+    } catch (err) {
+      if (mounted.current) setError(hostText(err?.message ?? String(err)))
+    } finally {
+      if (mounted.current) setBusyKey('')
+    }
   }
 
   const showWindowPluginsSection = windowPluginRows.length > 0 || Boolean(data?.uiPluginsDir)
@@ -3891,24 +3908,32 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
             entry.external ? h('span', { className: 'dsb-preset-badge' }, entry.kind === 'theme' ? t('Theme') : t('UI')) : null,
             entry.source === 'local' ? h('span', { className: 'dsb-plug-ver' }, t('Local')) : null,
             entry.packageName ? h('span', { className: 'dsb-plug-ver' }, entry.packageName) : null,
-            h('span', { className: 'dsb-ui-plug-status', 'data-status': entry.status }, uiPluginStatusLabel(entry.status))),
+            h('span', { className: 'dsb-ui-plug-status', 'data-status': entry.killed ? 'error' : (entry.consentRequired ? 'waiting' : entry.status) }, uiPluginStatusLabel(entry))),
           entry.error ? h('span', { className: 'dsb-plug-note', 'data-tone': 'error', role: 'alert' }, entry.error) : null),
-        entry.status === 'error'
+        entry.consentRequired && !entry.killed
           ? h('div', { className: 'bt-set-control' },
             h('button', {
               type: 'button',
               className: 'bt-soft bt-soft-sm',
-              onClick: () => {
-                if (entry.external) {
-                  void reloadExternalUiPlugins(runtime, { onlyId: entry.id }).then((meta) => {
-                    if (mounted.current && meta?.error) setError(hostText(meta.error))
-                  })
-                } else {
-                  runtime.retry(entry.id)
-                }
-              },
-            }, t('Retry')))
-          : null))
+              disabled: Boolean(busyKey) || readOnly,
+              onClick: () => { void approveWindowPlugin(entry) },
+            }, busyKey === `ui-plugins:approve:${entry.id}` ? t('Approving…') : t('Approve')))
+          : (entry.status === 'error' && !entry.killed
+            ? h('div', { className: 'bt-set-control' },
+              h('button', {
+                type: 'button',
+                className: 'bt-soft bt-soft-sm',
+                onClick: () => {
+                  if (entry.external) {
+                    void reloadExternalUiPlugins(runtime, { onlyId: entry.id }).then((meta) => {
+                      if (mounted.current && meta?.error) setError(hostText(meta.error))
+                    })
+                  } else {
+                    runtime.retry(entry.id)
+                  }
+                },
+              }, t('Retry')))
+            : null)))
       : h(EngineRow, { label: t('Folder'), hint: data?.uiPluginsDir || undefined })) : null,
     customPlugins.length > 0 ? h(EngineSection, {
       title: t('Custom profile plugins'),
