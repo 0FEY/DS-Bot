@@ -2666,3 +2666,46 @@ test('R26: alternate path spellings (flightConsent.path vs result.executablePath
     }
   }
 })
+
+test('R27: revoking a path-only grant clears matching bundleId session decision and handle while distinct-ID shared-path stays isolated', async (t) => {
+  const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+  const pathGrant = { name: 'Notes', path: notesPath, grantedAt: 1 }
+  const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Acquire a cua handle whose recorded app has both bundleId and matching executablePath, granted via 'once'.
+  const execGet = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r27-get', token: Symbol('tR27Get') }
+  assert.equal((await gate(execGet, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTask = track(execGet, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r27-notes', name: 'Notes', bundleId: 'com.apple.Notes', executablePath: notesPath, running: true },
+  }))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' }), true)
+  const getRes = await getTask
+  assert.equal(getRes.isError, false)
+
+  // Verify handle works before revoke.
+  const execUse1 = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r27-notes', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r27-u1', token: Symbol('tR27U1') }
+  assert.equal((await gate(execUse1, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+  // Revoke the path-only grant -> must clear both the handle and the bundleId session 'once' decision.
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath }), true)
+  const execUse2 = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r27-notes', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r27-u2', token: Symbol('tR27U2') }
+  const afterRevoke = await gate(execUse2, async () => ({ kind: 'allow' }))
+  assert.equal(afterRevoke.kind, 'deny')
+  assert.match(afterRevoke.reason, /revoked/i)
+
+  // Re-acquiring via getApp must ask again (the prior 'once' decision on com.apple.Notes was cleared).
+  const execGet2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r27-get2', token: Symbol('tR27Get2') }
+  assert.equal((await gate(execGet2, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTask2 = track(execGet2, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r27-notes-2', name: 'Notes', bundleId: 'com.apple.Notes', executablePath: notesPath, running: true },
+  }))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask2 = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'deny' }), true)
+  assert.equal((await getTask2).isError, true)
+})

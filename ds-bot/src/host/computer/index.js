@@ -2654,7 +2654,7 @@ export function install(rt) {
         if (appId !== undefined) {
           if (appId === appKey) return true
           if (grantId !== undefined) return appId === grantId
-          return false
+          return appPath !== undefined && (appPath === appKey || (grantPath !== undefined && appPath === grantPath))
         }
         if (grantId !== undefined) return false
         if (appPath !== undefined && (appPath === appKey || (grantPath !== undefined && appPath === grantPath))) return true
