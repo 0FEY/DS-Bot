@@ -955,7 +955,7 @@ export function install(rt) {
   }
   // What a result tells DS Bot about apps: getApp returns the handle plus the app's
   // identity; driver lists name pids.
-  const recordAppResult = async (exec, call, result) => {
+  const recordAppResult = async (exec, call, result, flight) => {
     const sessionId = exec.agent?.id
     if (sessionId === undefined || result === null || typeof result !== 'object') return
     if (call.provider === 'cua' && call.method === 'getApp') {
@@ -963,11 +963,20 @@ export function install(rt) {
       const identity = getAppIdentity(result)
       const stableKey = stableIdentityOf(identity)
       if (handle !== undefined && (identity.name !== undefined || stableKey !== undefined)) {
+        const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
+          ? flight.selector
+          : undefined
+        const aliasPaths = [...new Set([
+          nonEmpty(flight?.consent?.path),
+          nonEmpty(flight?.consentPath),
+          selectorPath,
+        ].filter(p => p !== undefined && p !== identity.executablePath))]
         const app = {
           key: stableKey ?? `handle:${handle}`,
           name: identity.name ?? identity.id ?? identity.executablePath ?? 'app',
           ...(identity.id !== undefined ? { id: identity.id } : {}),
           ...(identity.executablePath !== undefined ? { path: identity.executablePath } : {}),
+          ...(aliasPaths.length > 0 ? { selectorPaths: aliasPaths } : {}),
           pid: result.pid ?? undefined,
         }
         appsOfSession(sessionId).set(`handle:${handle}`, app)
@@ -1081,7 +1090,7 @@ export function install(rt) {
     const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
       ? flight.selector
       : undefined
-    const fallbackPaths = [nonEmpty(flightConsent?.path), selectorPath].filter(p => p !== undefined)
+    const fallbackPaths = [...new Set([nonEmpty(flightConsent?.path), nonEmpty(flight?.consentPath), selectorPath].filter(p => p !== undefined))]
     const extraPathsField = fallbackPaths.length > 0 ? { selectorPaths: fallbackPaths } : {}
     const revokeAppSubject = (app.id !== undefined && app.path === undefined && normName(app.name) !== '')
       ? { ...app, matchNoIdName: true, ...extraPathsField }
@@ -1669,6 +1678,7 @@ export function install(rt) {
             ? { ...app, ...extraSelPathField }
             : app
     if (flight?.sessionId === sessionId) {
+      if (app.path !== undefined) flight.consentPath = app.path
       if (hasStableIdentity(revokeAppSubject)) flight.appKeys.clear()
       for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
       if (selectorId !== undefined) flight.appKeys.add(`selector:${normName(selectorId)}`)
@@ -2264,7 +2274,7 @@ export function install(rt) {
         ? (result.value !== null && typeof result.value === 'object' ? result.value : result)
         : null
       const pendingNotice = takePendingNotice(exec.callId)
-      await recordAppResult(exec, call, payload)
+      await recordAppResult(exec, call, payload, flight)
       // A successful getApp returns its handle whether or not the provider's own
       // consent ran (its session decisions persist for the Bot's whole Session,
       // so a revoked app never asks again). DS Bot decides here by its own rules:
@@ -2666,6 +2676,15 @@ export function install(rt) {
         if (grantId === undefined) aliases.add(`noid-name:${wantedName}`)
       }
       if (grantPath !== undefined) addSelectorAlias(grantPath)
+      const pathMatches = (candidate) => {
+        if (candidate === undefined) return false
+        if (candidate === appKey || (grantPath !== undefined && candidate === grantPath)) return true
+        const candidateNorm = normName(candidate)
+        if (candidateNorm !== '' && aliases.has(`pathonly:${candidateNorm}`)) return true
+        const bundle = candidate.match(/^(.*\.app)(?:\/|$)/i)?.[1]
+        if (bundle !== undefined && aliases.has(`pathonly:${normName(bundle)}`)) return true
+        return false
+      }
       const matchesApp = (app) => {
         if (app.key === appKey) return true
         const appId = nonEmpty(app?.id)
@@ -2673,10 +2692,12 @@ export function install(rt) {
         if (appId !== undefined) {
           if (appId === appKey) return true
           if (grantId !== undefined) return appId === grantId
-          return appPath !== undefined && (appPath === appKey || (grantPath !== undefined && appPath === grantPath))
+          const appPaths = [appPath, ...(Array.isArray(app?.selectorPaths) ? app.selectorPaths : [])].filter(p => p !== undefined)
+          return appPaths.some(pathMatches)
         }
         if (grantId !== undefined) return false
-        if (appPath !== undefined && (appPath === appKey || (grantPath !== undefined && appPath === grantPath))) return true
+        const appPaths = [appPath, ...(Array.isArray(app?.selectorPaths) ? app.selectorPaths : [])].filter(p => p !== undefined)
+        if (appPaths.some(pathMatches)) return true
         if (grantPath === undefined && !hasStableIdentity(app) && wantedName !== '' && normName(app.name) === wantedName) return true
         return false
       }

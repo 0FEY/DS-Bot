@@ -2823,3 +2823,70 @@ test('R28: pending per-bot level downgrade blocks entry and final dispatch while
     rt.save = realSave
   }
 })
+
+test('R29: revoking a path-only alias grant clears handle and once decision even when provider returns canonical executablePath, while bundleId revoke stays isolated', async (t) => {
+  const aliasPath = '/Applications/Aliases/Notes.app/Contents/MacOS/Notes'
+  const canonicalPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'background',
+    apps: {
+      [aliasPath]: { name: 'Alias Notes', path: aliasPath, grantedAt: 1 },
+      'com.example.other': { name: 'Other', id: 'com.example.other', path: aliasPath, grantedAt: 2 },
+    },
+  })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+  // Acquire handle via alias path selector + legacy consent reporting aliasPath,
+  // while getApp returns canonicalPath + bundleId, answered with 'once'.
+  const execGet = { name: 'cua', arguments: { method: 'getApp', params: { selector: aliasPath } }, agent: { id: 'w1' }, callId: 'c-r29-get', token: Symbol('tR29Get') }
+  assert.equal((await gate(execGet, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTask = track(execGet, async () => {
+    const ans = await consent({
+      agent: { id: 'w1' },
+      questions: [{
+        id: 'cua-app-access',
+        question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+        detail: `Application: ${aliasPath}\nTask access applies to the selected application instance.`,
+        options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+      }],
+    }, async () => ({ answers: [{ id: 'cua-app-access', selected: ['Deny'] }] }))
+    assert.equal(ans.answers[0]?.selected[0], 'Allow for this task')
+    return {
+      isError: false,
+      value: { appHandle: 'h-r29-notes', name: 'Notes', bundleId: 'com.apple.Notes', executablePath: canonicalPath, running: true },
+    }
+  })
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask1 = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'once' }), true)
+  assert.equal((await getTask).isError, false)
+
+  // 1) Revoking a distinct bundleId grant that shares the aliasPath must NOT clear Notes' handle or 'once' decision.
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.example.other' }), true)
+  const execUseBefore = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r29-notes', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r29-u1', token: Symbol('tR29U1') }
+  assert.equal((await gate(execUseBefore, async () => ({ kind: 'allow' }))).kind, 'allow')
+  let clicks = 0
+  const useBeforeRes = await track(execUseBefore, async () => { clicks += 1; return { isError: false, value: { ok: true } } })
+  assert.equal(useBeforeRes.isError, false)
+  assert.equal(clicks, 1)
+
+  // 2) Revoking the path-only grant on aliasPath MUST clear both the handle and the 'once' decision.
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: aliasPath }), true)
+  const execUseAfter = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-r29-notes', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-r29-u2', token: Symbol('tR29U2') }
+  const afterGate = await gate(execUseAfter, async () => ({ kind: 'allow' }))
+  assert.equal(afterGate.kind, 'deny')
+  assert.match(afterGate.reason, /revoked/i)
+
+  // Re-acquiring via getApp must prompt again because 'once' on com.apple.Notes was cleared.
+  const execGet2 = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r29-get2', token: Symbol('tR29Get2') }
+  assert.equal((await gate(execGet2, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const getTask2 = track(execGet2, async () => ({
+    isError: false,
+    value: { appHandle: 'h-r29-notes-2', name: 'Notes', bundleId: 'com.apple.Notes', executablePath: canonicalPath, running: true },
+  }))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask2 = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'deny' }), true)
+  assert.equal((await getTask2).isError, true)
+})
