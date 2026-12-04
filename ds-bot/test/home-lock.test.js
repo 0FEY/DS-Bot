@@ -1017,3 +1017,80 @@ test('R4 P2: recovery succeeds in one pass even after >16 crashed reclaim guards
     'all 20 dead prior guards and own gen-20 guard must be cleaned up',
   )
 })
+
+test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard without pidStart past staleMs, and wx fallback error safety', (t) => {
+  // 1. Relative path `./state.lock` must match guard path identically during reclaim.
+  {
+    const home = tempHome(t)
+    const prevCwd = process.cwd()
+    const absPath = join(home, 'state.lock')
+    writeFileSync(absPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-rel-T', since: Date.now() - 120_000 }))
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(absPath, old, old)
+    process.chdir(home)
+    t.after(() => process.chdir(prevCwd))
+    const reclaimer = homeLock('./state.lock', { pid: 505, isAlive: pid => pid === 505 })
+    t.after(() => reclaimer.release())
+    assert.equal(reclaimer.claim(), undefined, 'relative ./state.lock must reclaim dead lock cleanly')
+    assert.equal(reclaimer.owns(), true)
+    assert.equal(JSON.parse(readFileSync(absPath, 'utf8')).pid, 505)
+    assert.deepEqual(readdirSync(home).filter(name => name.includes('.reclaim')), [])
+  }
+
+  // 2. A live same-host reclaim guard whose pidStart probe timed out (no pidStart) must stay
+  //    protected even past staleMs while its PID is still alive.
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    const old = new Date(Date.now() - 120_000)
+    writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-np', since: Date.now() - 120_000 }))
+    const guardPath = `${path}.reclaim.t-dead-np`
+    writeFileSync(guardPath, JSON.stringify({ pid: 606, host: hostname(), token: 'live-g', targetToken: 'dead-np', at: Date.now() - 120_000 }))
+    utimesSync(path, old, old)
+    utimesSync(guardPath, old, old)
+    const contender = homeLock(path, {
+      pid: 707,
+      isAlive: pid => pid === 606 || pid === 707,
+      processStart: () => undefined,
+    })
+    t.after(() => contender.release())
+    const conflict = contender.claim()
+    assert.equal(conflict?.pid, 606, 'live same-host reclaimer guard without pidStart must not be declared dead past staleMs')
+    assert.equal(contender.owns(), false)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'dead-np')
+  }
+
+  // 3. On filesystems where linkSync is unsupported (ENOSYS), wx fallback write error must NOT
+  //    unlink a replacement file that took over `filePath` (different inode).
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    const origLink = fs.linkSync
+    const origWrite = fs.writeSync
+    let linkFailed = false
+    let replaced = false
+    fs.linkSync = () => {
+      linkFailed = true
+      throw Object.assign(new Error('ENOSYS'), { code: 'ENOSYS' })
+    }
+    fs.writeSync = (fd, buf, ...rest) => {
+      if (linkFailed && !replaced && typeof buf === 'string' && buf.includes('"pid":808')) {
+        replaced = true
+        // Simulate another process replacing `path` with a brand-new inode before writeSync fails.
+        fs.unlinkSync(path)
+        writeFileSync(path, JSON.stringify({ pid: 909, host: hostname(), token: 'new-owner-token', since: Date.now() }))
+        throw Object.assign(new Error('EIO'), { code: 'EIO' })
+      }
+      return origWrite(fd, buf, ...rest)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fs.linkSync = origLink
+      fs.writeSync = origWrite
+      syncBuiltinESMExports()
+    })
+    const contender = homeLock(path, { pid: 808, isAlive: pid => pid === 808 || pid === 909 })
+    assert.throws(() => contender.claim(), /EIO/)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'new-owner-token', 'wx fallback error cleanup must never unlink a replacement inode')
+  }
+})

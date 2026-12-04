@@ -21,7 +21,7 @@
 // the lock.
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, ftruncateSync, linkSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs'
+import { closeSync, fstatSync, ftruncateSync, linkSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { hostname } from 'node:os'
 import { basename, dirname, join, win32 } from 'node:path'
@@ -317,7 +317,7 @@ export function homeLock(path, {
     return ownStart
   }
 
-  const liveAt = (filePath, holder) => {
+  const liveAt = (filePath, holder, { isGuard = false } = {}) => {
     if (holder === undefined) return false
     if (holder === null || typeof holder !== 'object') return ageAt(filePath) < staleMs
     if (holder.released === true) return false
@@ -340,6 +340,14 @@ export function homeLock(path, {
       if (start === null) return false
       if (start === undefined) return isAlive(holder.pid)
       return start === holder.pidStart
+    }
+    // Reclaim guards are always short-lived files written by current code: if the
+    // creator's pidStart probe timed out under load, never declare a live same-host
+    // reclaimer dead while its PID is still alive (only confirmed exited/zombie frees it).
+    if (isGuard) {
+      const start = startOf(holder.pid)
+      if (start === null) return false
+      return isAlive(holder.pid)
     }
     // A lock from before process identities: the heartbeat alone decides, as it always did.
     return false
@@ -413,28 +421,41 @@ export function homeLock(path, {
         try { unlinkSync(tmpPath) } catch {}
       }
     }
-    // Fallback for filesystems without hard-link support: write exclusively and
-    // verify our own token still sits at `filePath` (not already superseded).
+    // Fallback for filesystems without hard-link support: write exclusively, guard
+    // error cleanup with (dev, ino) so a superseded replacement can never be unlinked,
+    // and verify our own token + (dev, ino) remain at `filePath` before succeeding.
     let fd
+    let createdStat
     try {
       fd = openSync(filePath, 'wx')
+      createdStat = fstatSync(fd)
     } catch (error) {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch {}
+      }
       if (error?.code === 'EEXIST') return false
       throw error
     }
+    const sameCreatedFile = () => {
+      const cur = statAt(filePath)
+      if (!cur || !createdStat || !createdStat.ino || !cur.ino) return false
+      return cur.dev === createdStat.dev && cur.ino === createdStat.ino
+    }
     try {
       writeSync(fd, serialized, undefined, 'utf8')
-      return true
     } catch (error) {
       try { closeSync(fd) } catch {}
       fd = undefined
-      try { unlinkSync(filePath) } catch {}
+      if (sameCreatedFile()) {
+        try { unlinkSync(filePath) } catch {}
+      }
       throw error
     } finally {
       if (fd !== undefined) {
         try { closeSync(fd) } catch {}
       }
     }
+    return sameCreatedFile() && readAt(filePath)?.token === payload?.token
   }
 
   const tryCreateLock = () => {
@@ -499,31 +520,34 @@ export function homeLock(path, {
     }
   }
 
+  const guardDir = dirname(path)
+  const lockBase = basename(path)
+  const guardPathOf = (guardKey, gen) => join(guardDir, gen === 0 ? `${lockBase}.reclaim.${guardKey}` : `${lockBase}.reclaim.${guardKey}.${gen}`)
+
   // List every existing reclaim guard file for `guardKey` (ignoring `.tmp.` staging
   // files), sorted by generation (`gen = 0` for `.reclaim.<key>`, `gen = N` for
   // `.reclaim.<key>.<N>`). Scanning the directory eliminates any fixed generation cap
   // so recovery succeeds in one pass even after arbitrarily many crashed reclaimers.
   const listGuardsFor = (guardKey) => {
-    const dir = dirname(path)
-    const exact = `${basename(path)}.reclaim.${guardKey}`
+    const exact = `${lockBase}.reclaim.${guardKey}`
     const numberedPrefix = `${exact}.`
     let names
     try {
-      names = readdirSync(dir)
+      names = readdirSync(guardDir)
     } catch {
       return []
     }
     const found = []
     for (const name of names) {
       if (name === exact) {
-        found.push({ gen: 0, path: join(dir, name) })
+        found.push({ gen: 0, path: join(guardDir, name) })
         continue
       }
       if (!name.startsWith(numberedPrefix)) continue
       const suffix = name.slice(numberedPrefix.length)
       if (!/^[1-9]\d*$/.test(suffix)) continue
       const gen = Number(suffix)
-      if (Number.isSafeInteger(gen)) found.push({ gen, path: join(dir, name) })
+      if (Number.isSafeInteger(gen)) found.push({ gen, path: join(guardDir, name) })
     }
     found.sort((a, b) => a.gen - b.gen)
     return found
@@ -538,7 +562,6 @@ export function homeLock(path, {
   // unlinking own guard, guaranteeing at most one live reclaimer in the critical section.
   const tryReclaimStale = (holder, holderStat) => {
     const guardKey = reclaimGuardKey(holder, holderStat)
-    const guardPathFor = gen => (gen === 0 ? `${path}.reclaim.${guardKey}` : `${path}.reclaim.${guardKey}.${gen}`)
     const reclaimToken = randomUUID()
     const guardRecord = {
       pid,
@@ -554,11 +577,11 @@ export function homeLock(path, {
     for (const entry of existing) {
       const guardHolder = readAt(entry.path)
       if (guardHolder === undefined) return 'retry'
-      if (liveAt(entry.path, guardHolder)) return guardHolder
+      if (liveAt(entry.path, guardHolder, { isGuard: true })) return guardHolder
       deadPriorGuards.push({ gen: entry.gen, path: entry.path, holder: guardHolder, stat: statAt(entry.path) })
     }
     const nextGen = existing.length === 0 ? 0 : existing[existing.length - 1].gen + 1
-    const ownGuardPath = guardPathFor(nextGen)
+    const ownGuardPath = guardPathOf(guardKey, nextGen)
     if (!createExclusiveFile(ownGuardPath, guardRecord)) return 'retry'
 
     let enteredCritical = false
@@ -581,7 +604,7 @@ export function homeLock(path, {
         const currentPrior = readAt(prior.path)
         const currentPriorStat = statAt(prior.path)
         if (currentPrior === undefined
-          || liveAt(prior.path, currentPrior)
+          || liveAt(prior.path, currentPrior, { isGuard: true })
           || !sameLockTarget(prior.holder, currentPrior, prior.stat, currentPriorStat)) {
           return 'retry'
         }
@@ -610,7 +633,7 @@ export function homeLock(path, {
           const currentPrior = readAt(prior.path)
           const currentPriorStat = statAt(prior.path)
           if (currentPrior !== undefined
-            && !liveAt(prior.path, currentPrior)
+            && !liveAt(prior.path, currentPrior, { isGuard: true })
             && sameLockTarget(prior.holder, currentPrior, prior.stat, currentPriorStat)) {
             try { unlinkSync(prior.path) } catch {}
           }
