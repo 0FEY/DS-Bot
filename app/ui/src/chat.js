@@ -374,7 +374,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
 
   const clearPendingUsers = useCallback((freshUsers, initial) => {
     if (activeChatKeyRef.current) {
-      reconcileFailedSends(activeChatKeyRef.current, freshUsers, initial)
+      const durableUsers = Array.isArray(freshUsers) ? freshUsers.filter(item => item && item.fromQueue !== true) : []
+      if (durableUsers.length > 0) reconcileFailedSends(activeChatKeyRef.current, durableUsers, initial)
     }
     setPending((list) => {
       if (list.length === 0) return list
@@ -413,6 +414,8 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       fileCount: summary?.files ?? 0,
       ...(Array.isArray(summary?.imageList) ? { imageList: summary.imageList } : {}),
       ...(Array.isArray(summary?.fileList) ? { fileList: summary.fileList } : {}),
+      ...(summary?.sessionId ? { sessionId: summary.sessionId } : {}),
+      ...(Number.isSafeInteger(summary?.seq) ? { seq: summary.seq } : {}),
       ...(summary?.requestId ? { requestId: summary.requestId } : {}),
     }], initial)
   }, [clearPendingUsers])

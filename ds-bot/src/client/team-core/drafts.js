@@ -16,10 +16,12 @@ const retryingRequestIds = new Set()
 const inFlightSendsByChat = new Map()
 const pendingEchoByChat = new Map()
 const confirmedSendsByChat = new Map()
+const seenLegacyReceiptsByChat = new Map()
 const rpcIdObservedChats = new Set()
 const failedSendListeners = new Set()
 const MAX_CONFIRMED_PER_CHAT = 256
 const MAX_PENDING_ECHO_PER_CHAT = 32
+const MAX_SEEN_LEGACY_PER_CHAT = 512
 
 export function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID()
@@ -127,7 +129,7 @@ export function trackInFlightSend(chatKey, { requestId, text = '', items = [], t
   })
 }
 
-export function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRequestId = null } = {}) {
+export function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRequestId = null, unconfirm = false } = {}) {
   const reqId = nonEmptyId(requestId)
   const altId = nonEmptyId(confirmedRequestId)
   if (!chatKey || reqId === '') return { confirmed: false }
@@ -136,6 +138,15 @@ export function finishInFlightSend(chatKey, requestId, { succeeded = false, conf
   if (map) {
     map.delete(reqId)
     if (map.size === 0) inFlightSendsByChat.delete(chatKey)
+  }
+  if (unconfirm) {
+    const confirmedSet = confirmedSendsByChat.get(chatKey)
+    if (confirmedSet) {
+      confirmedSet.delete(reqId)
+      if (altId !== '') confirmedSet.delete(altId)
+      if (confirmedSet.size === 0) confirmedSendsByChat.delete(chatKey)
+    }
+    return { confirmed: false }
   }
   const confirmed = Boolean(
     record?.confirmed === true
@@ -259,6 +270,50 @@ function matchesWeakSendSignature(entry, item) {
   return true
 }
 
+function attachmentSignature(list, fallbackCount) {
+  if (!Array.isArray(list) || list.length === 0) return String(fallbackCount ?? 0)
+  return list
+    .map((att) => {
+      const n = normalizeReceiptAttachment(att)
+      return `${n.name}|${n.mediaType}|${n.bytes ?? ''}`
+    })
+    .sort()
+    .join(',')
+}
+
+function legacyReceiptIdentity(item) {
+  const sid = nonEmptyId(item?.sessionId)
+  if (Number.isSafeInteger(item?.seq)) return `seq:${sid}:${item.seq}`
+  const id = nonEmptyId(item?.id)
+  if (id !== '') return `id:${sid}:${id}`
+  if (typeof item?.id === 'number' && Number.isFinite(item.id)) return `id:${sid}:${item.id}`
+  const imgMeta = Array.isArray(item.imageList) ? item.imageList : (Array.isArray(item.imageRefs) ? item.imageRefs : null)
+  const fileMeta = Array.isArray(item.fileList) ? item.fileList : (Array.isArray(item.fileRefs) ? item.fileRefs : null)
+  const imgCount = item.images ?? imgMeta?.length ?? 0
+  const fileCount = item.fileCount ?? fileMeta?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
+  return `sig:${sid}:${item.time}:${item.text}:${attachmentSignature(imgMeta, imgCount)}:${attachmentSignature(fileMeta, fileCount)}`
+}
+
+function hasSeenLegacyReceipt(chatKey, key) {
+  return key !== '' && seenLegacyReceiptsByChat.get(chatKey)?.has(key) === true
+}
+
+function markSeenLegacyReceipt(chatKey, key) {
+  if (!chatKey || key === '') return
+  let seen = seenLegacyReceiptsByChat.get(chatKey)
+  if (!seen) {
+    seen = new Set()
+    seenLegacyReceiptsByChat.set(chatKey, seen)
+  }
+  if (seen.has(key)) seen.delete(key)
+  seen.add(key)
+  while (seen.size > MAX_SEEN_LEGACY_PER_CHAT) {
+    const oldest = seen.values().next().value
+    if (oldest === undefined) break
+    seen.delete(oldest)
+  }
+}
+
 export function reconcileFailedSends(chatKey, freshUsers) {
   if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false
   const list = pendingFailedByChat.get(chatKey)
@@ -267,6 +322,11 @@ export function reconcileFailedSends(chatKey, freshUsers) {
 
   for (const item of freshUsers) {
     if (!item || typeof item !== 'object') continue
+    // Live queue projections read in-memory agent.inbox before disk flush; they may clear
+    // optimistic pending bubbles in Chat, but must never confirm durable delivery or clear
+    // failed-send recovery state.
+    if (item.fromQueue === true) continue
+
     const itemRequestId = extractItemRequestId(item)
     if (itemRequestId !== '') {
       rpcIdObservedChats.add(chatKey)
@@ -280,8 +340,13 @@ export function reconcileFailedSends(chatKey, freshUsers) {
       continue
     }
 
-    // Without a requestId, queue rows lack timestamps and cannot safely prove delivery.
-    if (item.fromQueue === true || !Number.isFinite(item.time) || typeof item.text !== 'string') continue
+    if (!Number.isFinite(item.time) || typeof item.text !== 'string') continue
+
+    // Deduplicate legacy (no-requestId) receipts across view remounts and chat switches so
+    // replaying an already-consumed history snapshot can never clear another failed send.
+    const receiptKey = legacyReceiptIdentity(item)
+    if (hasSeenLegacyReceipt(chatKey, receiptKey)) continue
+    markSeenLegacyReceipt(chatKey, receiptKey)
 
     // Consume any matching independent succeeded send first so a newer identical message B
     // never clears an earlier unconfirmed failed entry A.
@@ -347,6 +412,7 @@ export function pruneFailedSends(chatIds) {
     inFlightSendsByChat.delete(chatId)
     pendingEchoByChat.delete(chatId)
     confirmedSendsByChat.delete(chatId)
+    seenLegacyReceiptsByChat.delete(chatId)
     rpcIdObservedChats.delete(chatId)
     const list = pendingFailedByChat.get(chatId)
     if (!list) continue
@@ -384,6 +450,7 @@ export function clearFailedSends() {
   inFlightSendsByChat.clear()
   pendingEchoByChat.clear()
   confirmedSendsByChat.clear()
+  seenLegacyReceiptsByChat.clear()
   rpcIdObservedChats.clear()
   notifyFailedSends(null)
 }

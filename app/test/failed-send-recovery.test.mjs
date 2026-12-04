@@ -254,8 +254,10 @@ function sseStream(events) {
   })
 }
 
-function makeTeam({ sendImpl, connection = { status: 'connected' }, running = false, sessionQueues = {}, uploadAttachmentImpl } = {}) {
+function makeTeam({ sendImpl, connection = { status: 'connected' }, running = false, sessionQueues = {}, rooms = [], uploadAttachmentImpl } = {}) {
   const statusMap = new Map([['b1', { running }], ['b2', { running: false }]])
+  const roomsById = Object.fromEntries(rooms.map(room => [room.id, room]))
+  const feedListeners = new Set()
   const roster = {
     ready: true,
     readOnly: null,
@@ -268,8 +270,8 @@ function makeTeam({ sendImpl, connection = { status: 'connected' }, running = fa
       b1: { id: 'b1', name: 'Alpha', color: 'blue', sessionId: 'b1', parts: ['b1'] },
       b2: { id: 'b2', name: 'Beta', color: 'green', sessionId: 'b2', parts: ['b2'] },
     },
-    rooms: [],
-    roomsById: {},
+    rooms,
+    roomsById,
     questions: {},
     views: {},
     exchangeTurns: {},
@@ -277,6 +279,9 @@ function makeTeam({ sendImpl, connection = { status: 'connected' }, running = fa
   return {
     connection,
     sessionQueues,
+    emitFeed(event, data) {
+      for (const fn of [...feedListeners]) fn(event, data)
+    },
     actions: {
       noteSent() { return () => {} },
       noteLive() {},
@@ -296,7 +301,12 @@ function makeTeam({ sendImpl, connection = { status: 'connected' }, running = fa
       useSessionQueues: select => select(sessionQueues),
       useConnection: select => select(connection),
     },
-    chat: { on: () => () => {} },
+    chat: {
+      on(fn) {
+        feedListeners.add(fn)
+        return () => feedListeners.delete(fn)
+      },
+    },
   }
 }
 
@@ -1146,5 +1156,333 @@ test('P2: continuable subagent view reconciles delivered-unknown failed sends on
     }
   } finally {
     sandbox.XMLHttpRequest = origXhr
+  }
+})
+
+test('R2 P1-1: group chat room-chat preserves requestId so identical text from another client never clears failed A', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  let roomPageItems = []
+  const sentRoomPayloads = []
+  sandbox.fetch = async (url, init) => {
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'room-chat') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          value: {
+            roomId: 'r1',
+            items: roomPageItems,
+            cursor: null,
+            tip: { boot: 'b', sessionId: 'r1', part: 0, seq: roomPageItems.length, roomSeq: roomPageItems.length, openCounts: {} },
+            running: false,
+            speaking: null,
+          },
+        }),
+      }
+    }
+    if (body.endpoint === 'send') {
+      sentRoomPayloads.push(body.payload)
+      throw new TypeError('Failed to fetch')
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const team = makeTeam({
+    rooms: [{ id: 'r1', name: 'Launch', members: ['b1', 'b2'], sessionId: 'r1', parts: ['r1'] }],
+  })
+  const inst = mountChat({ sessionId: 'r1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    // Send A in group chat -> fails with delivered-unknown.
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'group hello', selectionStart: 11 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+
+    assert.equal(sentRoomPayloads.length, 1)
+    const reqA = sentRoomPayloads[0].requestId
+    assert.ok(reqA)
+    assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+
+    // Another client posts identical text B with distinct requestId (both top-level & mid-round) -> A MUST remain!
+    const now = Date.now()
+    roomPageItems = [
+      { id: '1', sessionId: 'r1', kind: 'user', text: 'group hello', requestId: 'req-other-client-top', time: now + 50 },
+      { id: 'call-1:0', sessionId: 'r1', kind: 'user', text: 'group hello', requestId: 'req-other-client-mid', time: now + 80, live: true },
+    ]
+    team.emitFeed('room', { roomId: 'r1' })
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1, 'identical group message from another client must not clear failed A')
+
+    // Once A's own requestId lands in room-chat, A clears cleanly.
+    roomPageItems = [
+      ...roomPageItems,
+      { id: '2', sessionId: 'r1', kind: 'user', text: 'group hello', requestId: reqA, time: now + 120 },
+    ]
+    team.emitFeed('room', { roomId: 'r1' })
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0, 'matching room-chat requestId must clear failed A')
+  } finally {
+    inst.unmount()
+    mod.clearFailedSends()
+  }
+})
+
+test('R2 P1-2: legacy host (no rpcId) replaying history snapshot on chat switch never clears another failed send', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  const enc = new TextEncoder()
+  const historyRecords = []
+  let activeB1Controller = null
+  let sendCount = 0
+
+  sandbox.fetch = async (url, init) => {
+    const urlStr = String(url)
+    if (urlStr.startsWith('api/bot/session')) {
+      const sid = new URL(urlStr, 'http://localhost').searchParams.get('id')
+      return {
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            if (sid === 'b1') activeB1Controller = controller
+            controller.enqueue(enc.encode(`event: frame\ndata: ${JSON.stringify({
+              type: 'snapshot',
+              header: { id: sid, cwd: '/tmp' },
+              cursor: sid === 'b1' ? historyRecords.length : 0,
+              records: sid === 'b1' ? historyRecords.slice() : [],
+              hasMore: false,
+            })}\n\n`))
+          },
+        }),
+      }
+    }
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'send') {
+      sendCount += 1
+      if (sendCount === 1) throw new TypeError('Failed to fetch')
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const team = makeTeam()
+  const inst = mountChat({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    // Send A ("same text") -> fails with delivered-unknown.
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'same text', selectionStart: 9 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+
+    // Send B ("same text") -> succeeds on legacy host (no rpcId in SSE event).
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'same text', selectionStart: 9 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+
+    const legacyEventB = {
+      seq: 2,
+      type: 'user/message',
+      time: Date.now(),
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'same text' }] },
+    }
+    historyRecords.push({ event: legacyEventB })
+    activeB1Controller.enqueue(enc.encode(`event: frame\ndata: ${JSON.stringify({ type: 'event', event: legacyEventB })}\n\n`))
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1, 'live legacy echo for B must leave failed A intact')
+
+    // Switch to b2 and back to b1 -> useSessionFollow resets seenUserSeqsRef and replays snapshot containing B (seq 2).
+    tree = inst.render({ sessionId: 'b2', team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', team })
+    await tick()
+    await tick()
+    tree = inst.render({ sessionId: 'b1', team })
+
+    assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1, 'replayed legacy snapshot of B after chat switch must NEVER clear failed A')
+  } finally {
+    try { activeB1Controller?.close() } catch { /* already closed */ }
+    inst.unmount()
+    mod.clearFailedSends()
+  }
+})
+
+test('R2 P1-3: live queue projection while Bot is busy never preempts bot/unavailable failure or skips FailedSendBar', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  let resolveFirstSend
+  const sentPayloads = []
+  let attempt = 0
+
+  sandbox.fetch = async (url, init) => {
+    if (String(url).startsWith('api/bot/session')) {
+      return {
+        ok: true,
+        status: 200,
+        body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]),
+      }
+    }
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'send') {
+      attempt += 1
+      sentPayloads.push(body.payload)
+      if (attempt === 1) {
+        return await new Promise(resolve => { resolveFirstSend = resolve })
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const sessionQueues = {}
+  const team = makeTeam({ running: true, sessionQueues })
+  const inst = mountChat({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'queued while busy', selectionStart: 17 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    tree = inst.render()
+
+    assert.equal(sentPayloads.length, 1)
+    const reqId = sentPayloads[0].requestId
+    assert.ok(reqId)
+
+    // Before disk flush finishes, live agent.inbox projection pushes the queued row carrying reqId.
+    sessionQueues.b1 = [{
+      id: 'q-live-1',
+      content: [{ type: 'text', text: 'queued while busy' }],
+      source: { kind: 'user', rpcId: reqId },
+    }]
+    tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    // Host fails disk persistence and explicitly returns bot/unavailable.
+    resolveFirstSend({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: false,
+        error: {
+          code: 'bot/unavailable',
+          message: 'The message could not be confirmed saved to disk. Retry with the same requestId.',
+          details: { requestId: reqId },
+        },
+      }),
+    })
+    await tick()
+    await tick()
+    tree = inst.render()
+
+    // FailedSendBar MUST still appear so the user keeps a visible recovery/retry entry if host crashes!
+    const failedRows = all(tree, n => n.props?.className === 'dsb-failed-row')
+    assert.equal(failedRows.length, 1, 'live queue projection must not suppress FailedSendBar on bot/unavailable')
+    assert.equal(failedRows[0].props['data-phase'], 'delivered-unknown')
+    assert.ok(textOf(failedRows[0]).includes('queued while busy'))
+
+    // Simulate host crash + restart (queue is empty, disk snapshot has no message): FailedSendBar stays visible.
+    delete sessionQueues.b1
+    tree = inst.render({ sessionId: 'b2', team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', team })
+    await tick()
+    tree = inst.render({ sessionId: 'b1', team })
+    assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+
+    // Retry reuses the same requestId and clears on durable HTTP 200 { ok: true, value: true }.
+    const retryBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Retry send')[0]
+    retryBtn.props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(sentPayloads.length, 2)
+    assert.equal(sentPayloads[1].requestId, reqId)
+    assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0)
+  } finally {
+    inst.unmount()
+    mod.clearFailedSends()
+  }
+})
+
+test('R2 P2: HTTP 200 {"ok":true} missing value: true on send lands in FailedSendBar as delivered-unknown', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  sandbox.fetch = async (url, init) => {
+    if (String(url).startsWith('api/bot/session')) {
+      return {
+        ok: true,
+        status: 200,
+        body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]),
+      }
+    }
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'send') {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const team = makeTeam()
+  const inst = mountChat({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'missing ack value', selectionStart: 17 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+
+    const rows = all(tree, n => n.props?.className === 'dsb-failed-row')
+    assert.equal(rows.length, 1, 'HTTP 200 {"ok":true} without value: true must not silently succeed')
+    assert.equal(rows[0].props['data-phase'], 'delivered-unknown')
+    assert.ok(textOf(rows[0]).includes('Delivery unconfirmed'))
+  } finally {
+    inst.unmount()
+    mod.clearFailedSends()
   }
 })

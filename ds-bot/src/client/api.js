@@ -72,6 +72,7 @@ export const call = async (endpoint, payload, signal) => {
     || Array.isArray(result)
     || typeof result.ok !== 'boolean'
     || (result.ok === false && !hasStructuredError)
+    || (result.ok === true && endpoint === 'send' && result.value !== true)
   ) {
     const phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
     const error = Object.assign(new Error(t('Lost connection while waiting for a response.')), { code: 'NETWORK', transport: true, phase })

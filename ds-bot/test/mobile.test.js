@@ -25,7 +25,23 @@ function start(config = {}) {
   const history = {}
   const inboxes = new Map()
   const inboxOf = (sessionId) => {
-    if (!inboxes.has(sessionId)) inboxes.set(sessionId, { nextTurn: [], nextStep: [], remove: () => false })
+    if (!inboxes.has(sessionId)) {
+      const box = {
+        nextTurn: [],
+        nextStep: [],
+        remove(id) {
+          for (const list of [box.nextStep, box.nextTurn]) {
+            const at = list.findIndex(item => item.id === id)
+            if (at >= 0) {
+              list.splice(at, 1)
+              return true
+            }
+          }
+          return false
+        },
+      }
+      inboxes.set(sessionId, box)
+    }
     return inboxes.get(sessionId)
   }
   let sessions = 0
@@ -101,7 +117,7 @@ function start(config = {}) {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
-  return { ctx, rt, call, emit, relay, answer, sent, history, routes, stop }
+  return { ctx, rt, call, emit, relay, answer, sent, history, routes, inboxOf, stop }
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
@@ -298,6 +314,64 @@ test('a group round logs notices a returning client reads back, and the feed say
   for (let at = 0; at < 40 && !(seen.some(event => event.event === 'room') && seen.filter(event => event.event === 'notice' && event.data.kind === 'group').length === 2); at += 1) seen.push(await next())
   assert.ok(seen.some(event => event.event === 'room' && event.data.roomId === room.id))
   assert.deepEqual(seen.filter(event => event.event === 'notice' && event.data.kind === 'group').map(event => event.data.text), ['Chief here.', 'Writer here.'])
+})
+
+test('room-chat preserves source.rpcId on top-level user/message and live mid-round drained user rows', async (t) => {
+  const { call, emit, relay, answer, sent, history, ctx, rt, inboxOf, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  sent.length = 0
+  for (const def of rt.teamTools) ctx.tools.register(def)
+
+  const initialUser = {
+    seq: 1,
+    type: 'user/message',
+    time: 1000,
+    data: { source: { kind: 'user', rpcId: 'req-room-top' }, content: [{ type: 'text', text: 'Start round' }] },
+  }
+  history[room.id] = [initialUser, relayCall(2, 'call-rpc')]
+  await emit(room.id, initialUser)
+  const running = relay(room.id, 'call-rpc')
+  const first = await turnFor(sent)
+
+  // Queue a mid-round user message with a distinct rpcId into the room agent's inbox so drainRoomInbox logs it into the round.
+  inboxOf(room.id).nextTurn.push({
+    id: 'inbox-mid-1',
+    source: { kind: 'user', rpcId: 'req-room-mid' },
+    content: [{ type: 'text', text: 'Mid-round note' }],
+  })
+  await answer(first.sessionId, first.message.source.exchangeId, 'Chief reply.', 1)
+  const second = await turnFor(sent, first)
+
+  const live = (await call('room-chat', { roomId: room.id })).value
+  const liveUsers = live.items.filter(item => item.kind === 'user')
+  assert.deepEqual(
+    liveUsers.map(item => [item.text, item.requestId]),
+    [['Start round', 'req-room-top'], ['Mid-round note', 'req-room-mid']],
+  )
+
+  await answer(second.sessionId, second.message.source.exchangeId, 'Writer reply.', 2)
+  // After the mid-round user message called members again, answer any remaining turns until the round closes.
+  const answered = [first, second]
+  let doneResult
+  const settled = running.then((res) => { doneResult = res })
+  for (let i = 0; i < 6 && doneResult === undefined; i += 1) {
+    const nextTurn = await Promise.race([
+      settled.then(() => null),
+      turnFor(sent, ...answered).catch(() => null),
+    ])
+    if (!nextTurn || doneResult !== undefined) break
+    answered.push(nextTurn)
+    await answer(nextTurn.sessionId, nextTurn.message.source.exchangeId, `Follow-up ${i}.`, i + 3)
+  }
+  await settled
+  history[room.id].push(relayResult(3, 'call-rpc', doneResult))
+  const done = (await call('room-chat', { roomId: room.id })).value
+  const doneUsers = done.items.filter(item => item.kind === 'user')
+  assert.deepEqual(
+    doneUsers.map(item => [item.text, item.requestId]),
+    [['Start round', 'req-room-top'], ['Mid-round note', 'req-room-mid']],
+  )
 })
 
 test('a Bot\'s own chat message and its question card are notices; a hidden Bot-to-Bot turn is not', async (t) => {

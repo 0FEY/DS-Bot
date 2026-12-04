@@ -32,7 +32,8 @@ import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
 import { openSessionFollow } from './api.js'
 import { claimPrefetchedSessionFollow } from './boot-prefetch.js'
 import { ComputerToolView, isComputerToolName } from './browser-computer-tool-views.js'
-import { ClassicFeedbackActions, ClassicFeedbackDialog, useSessionFeedback } from './classic-feedback.js'
+import { useSessionFeedback } from './classic-feedback.js'
+import { ClassicFeedbackActions, ClassicFeedbackDialog } from './classic-feedback-ui.js'
 import { DeliveredImage } from './delivered-image.js'
 import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
 import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
@@ -167,7 +168,7 @@ export function loadAttachmentImage(sessionId, attachmentId, { parent, mode, anc
   return promise
 }
 
-function userSummaryOf(event) {
+function userSummaryOf(event, sessionId) {
   const { text, attachments } = contentParts(event?.data?.content)
   let images = 0
   let files = 0
@@ -199,6 +200,8 @@ function userSummaryOf(event) {
     files,
     imageList,
     fileList,
+    ...(typeof sessionId === 'string' && sessionId !== '' ? { sessionId } : {}),
+    ...(Number.isSafeInteger(event?.seq) ? { seq: event.seq } : {}),
     ...(requestId ? { requestId } : {}),
   }
 }
@@ -389,10 +392,11 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         flushFramesRef.current?.()
         const cur = logRef.current
         const gapEvents = pages.flat().filter(ev => ev.seq > prevLastSeq && ev.seq < openingFirstSeq)
+        const eventSessionId = cur.header?.id ?? sessionId
         for (const userEv of collectUserEvents(gapEvents)) {
           if (seenUserSeqsRef.current.has(userEv.seq)) continue
           seenUserSeqsRef.current.add(userEv.seq)
-          const summary = userSummaryOf(userEv)
+          const summary = userSummaryOf(userEv, eventSessionId)
           onUserRef.current?.(summary.text, userEv.time, false, summary)
         }
         const head = cur.events.filter(ev => ev.seq <= prevLastSeq)
@@ -499,17 +503,18 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           anySnapshot = true
           const initial = !openedRef.current
           openedRef.current = true
+          const eventSessionId = data.header?.id ?? logRef.current?.header?.id ?? sessionId
           const users = collectUserEvents(data.records?.map(record => record.event))
           for (const userEv of users) {
             if (seenUserSeqsRef.current.has(userEv.seq)) continue
             seenUserSeqsRef.current.add(userEv.seq)
-            const summary = userSummaryOf(userEv)
+            const summary = userSummaryOf(userEv, eventSessionId)
             onUserRef.current?.(summary.text, userEv.time, initial, summary)
           }
         } else if (!next.reopen && data?.type === 'event' && data.event?.type === 'user/message' && data.event.data?.source?.kind === 'user') {
           if (!seenUserSeqsRef.current.has(data.event.seq)) {
             seenUserSeqsRef.current.add(data.event.seq)
-            const summary = userSummaryOf(data.event)
+            const summary = userSummaryOf(data.event, logRef.current?.header?.id ?? sessionId)
             onUserRef.current?.(summary.text, data.event.time, false, summary)
           }
         }

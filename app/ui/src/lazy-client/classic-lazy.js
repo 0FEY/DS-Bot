@@ -1,6 +1,6 @@
 // Desktop-only lazy wrappers for Classic Agent UI modules so Bot-mode cold start never
 // downloads or parses classic-sidebar, classic-controls, classic-questions, or tool views.
-import { createElement as h, Suspense } from 'react'
+import { createElement as h, Suspense, useId, useRef, useState } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadClassicSidebar = createChunkLoader(
@@ -14,6 +14,18 @@ const loadClassicControls = createChunkLoader(
 const loadClassicQuestions = createChunkLoader(
   () => import('../classic-questions.js'),
   /\/classic-questions(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
+const loadClassicSessionUi = createChunkLoader(
+  () => import('../classic-session-ui.js'),
+  /\/classic-session-ui(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
+const loadClassicFeedbackUi = createChunkLoader(
+  () => import('../classic-feedback-ui.js'),
+  /\/classic-feedback-ui(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
+const loadSubagentViewer = createChunkLoader(
+  () => import('../subagent-viewer.js'),
+  /\/subagent-viewer(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
 const loadComputerToolView = createChunkLoader(
   () => import('../browser-computer-tool-views.js'),
@@ -29,6 +41,14 @@ const LazyContextMeter = createRetryableLazy(loadClassicControls, m => m.Context
 const LazyTodoDock = createRetryableLazy(loadClassicControls, m => m.TodoDock)
 const LazyClassicPlanReviewDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewDock)
 const LazyClassicQuestionDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionDock)
+const LazyClassicSessionBar = createRetryableLazy(loadClassicSessionUi, m => m.ClassicSessionBar)
+const LazyClassicPromptTrace = createRetryableLazy(loadClassicSessionUi, m => m.ClassicPromptTrace)
+const LazyClassicStatsFooter = createRetryableLazy(loadClassicSessionUi, m => m.ClassicStatsFooter)
+const LazyClassicFeedbackActions = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicFeedbackActions)
+const LazyClassicFeedbackDialog = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicFeedbackDialog)
+const LazyClassicSessionFeedbackDialog = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicSessionFeedbackDialog)
+const LazySubagentLineageBar = createRetryableLazy(loadSubagentViewer, m => m.SubagentLineageBar)
+const LazySubagentReadOnlyBar = createRetryableLazy(loadSubagentViewer, m => m.SubagentReadOnlyBar)
 const LazyComputerToolView = createRetryableLazy(loadComputerToolView, m => m.ComputerToolView)
 
 export const isComputerToolName = name => name === 'cua' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
@@ -117,4 +137,52 @@ export function ClassicQuestionDock(props) {
   const hasQuestion = useQuestions(list => Array.isArray(list) && list.some(q => q?.sessionId === props.sessionId && q?.kind !== 'plan-review'))
   if (!hasQuestion) return null
   return h(Suspense, { fallback: null }, h(LazyClassicQuestionDock, props))
+}
+
+export function useClassicTab() {
+  const id = useId()
+  const [tab, setTab] = useState('conversation')
+  return {
+    id,
+    tab,
+    setTab,
+    panelProps: panel => ({
+      id: `${id}-panel-${panel}`,
+      role: 'tabpanel',
+      'aria-labelledby': `${id}-tab-${panel}`,
+    }),
+  }
+}
+export function ClassicSessionBar(props) {
+  return h(Suspense, { fallback: null }, h(LazyClassicSessionBar, props))
+}
+export function ClassicPromptTrace(props) {
+  if (!props?.active) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicPromptTrace, props))
+}
+export function ClassicStatsFooter(props) {
+  return h(Suspense, { fallback: null }, h(LazyClassicStatsFooter, props))
+}
+export function SubagentLineageBar(props) {
+  if (!Array.isArray(props?.stack) || props.stack.length === 0) return null
+  return h(Suspense, { fallback: null }, h(LazySubagentLineageBar, props))
+}
+export function SubagentReadOnlyBar(props) {
+  return h(Suspense, { fallback: null }, h(LazySubagentReadOnlyBar, props))
+}
+export function ClassicFeedbackActions(props) {
+  if (!props?.messageId || props.readOnly) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicFeedbackActions, props))
+}
+export function ClassicFeedbackDialog(props) {
+  const everOpenedRef = useRef(false)
+  if (props?.draft) everOpenedRef.current = true
+  if (!everOpenedRef.current) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicFeedbackDialog, props))
+}
+export function ClassicSessionFeedbackDialog(props) {
+  const everOpenedRef = useRef(false)
+  if (props?.open) everOpenedRef.current = true
+  if (!everOpenedRef.current) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicSessionFeedbackDialog, props))
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { call } from '../src/client/api.js'
 import { DELIVERY_PHASE, classifyRpcFailure, deliveryPhaseOf, isAbortError, isTransportFailure } from '../src/client/rpc-error.js'
+import { roomItems } from '../src/host/mobile.js'
 import {
   beginFailedSendRetry,
   clearFailedSends,
@@ -302,8 +303,14 @@ test('reconcileFailedSends matches strictly by requestId, never lets identical m
     assert.equal(heldFailedUrls.has('blob:unknown-img'), false)
     assert.deepEqual(notified, ['bot-1'])
 
-    // Exact requestId match from a Queue Dock row (even without timestamp) clears f3 without revoking its live in-flight URL.
-    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, fromQueue: true }], false), true)
+    // Live queue rows (fromQueue: true) read in-memory agent.inbox before disk flush and
+    // must NEVER confirm delivery or clear failed sends, even when carrying a matching requestId.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, fromQueue: true }], false), false)
+    assert.equal(isSendConfirmed('bot-1', 'req-c'), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2', 'f3'])
+
+    // Only a durable (non-queue) receipt with matching requestId clears f3, while still protecting its live in-flight URL.
+    assert.equal(reconcileFailedSends('bot-1', [{ requestId: 'req-c', text: 'retrying', images: 1, fileCount: 0, time: 11_000 }], false), true)
     assert.deepEqual(pendingFailedByChat.get('bot-1').map(e => e.id), ['f2'])
     assert.deepEqual(revoked, ['blob:unknown-img'])
     assert.equal(inFlightUrls.has('blob:retrying-img'), true)
@@ -379,6 +386,124 @@ test('in-flight confirmation and shared retry lock coordinate across SSE-first a
     endFailedSendRetry('bot-1', entry)
     assert.equal(isFailedSendRetrying(entry), false)
     assert.equal(beginFailedSendRetry('bot-1', entry), true)
+  } finally {
+    clearFailedSends()
+  }
+})
+
+test('call("send") requires {"ok":true,"value":true} and treats missing or non-true value as delivered-unknown transport failure', async () => {
+  for (const body of [{ ok: true }, { ok: true, value: false }, { ok: true, value: null }]) {
+    await withGlobals({
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => body,
+      }),
+    }, async () => {
+      await assert.rejects(() => call('send', { sessionId: 'bot-1', text: 'hello' }), (error) => {
+        assert.equal(error.code, 'NETWORK')
+        assert.equal(error.transport, true)
+        assert.equal(error.phase, DELIVERY_PHASE.DELIVERED_UNKNOWN)
+        return true
+      })
+    })
+  }
+
+  await withGlobals({
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, value: true }),
+    }),
+  }, async () => {
+    assert.equal(await call('send', { sessionId: 'bot-1', text: 'hello' }), true)
+  })
+})
+
+test('P1-1: roomItems preserves source.rpcId for user/message and mid-round user rows so another client identical text never clears failed A', () => {
+  clearFailedSends()
+  try {
+    pendingFailedByChat.set('room-1', [
+      { id: 'f-room-a', requestId: 'req-room-a', text: 'same room msg', items: [], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+    ])
+
+    const otherClientHistory = roomItems([
+      {
+        seq: 5,
+        type: 'user/message',
+        time: 10_200,
+        data: { source: { kind: 'user', rpcId: 'req-room-b' }, content: [{ type: 'text', text: 'same room msg' }] },
+      },
+      { seq: 6, type: 'tool/call', data: { name: 'group_relay', callId: 'c1' } },
+      { seq: 7, type: 'tool/result', data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: '§1§ {"from":1,"anchor":"a1"}' }] } } },
+    ], () => [{ kind: 'user', text: 'same room msg', time: 10_300, requestId: 'req-room-c' }])
+
+    assert.equal(otherClientHistory.items[0].requestId, 'req-room-b')
+    assert.equal(otherClientHistory.items[1].requestId, 'req-room-c')
+
+    assert.equal(reconcileFailedSends('room-1', otherClientHistory.items, false), false)
+    assert.deepEqual(pendingFailedByChat.get('room-1').map(e => e.id), ['f-room-a'])
+
+    const ownReceipt = roomItems([
+      {
+        seq: 8,
+        type: 'user/message',
+        time: 10_400,
+        data: { source: { kind: 'user', rpcId: 'req-room-a' }, content: [{ type: 'text', text: 'same room msg' }] },
+      },
+    ])
+    assert.equal(ownReceipt.items[0].requestId, 'req-room-a')
+    assert.equal(reconcileFailedSends('room-1', ownReceipt.items, false), true)
+    assert.equal(pendingFailedByChat.has('room-1'), false)
+  } finally {
+    clearFailedSends()
+  }
+})
+
+test('P1-2: legacy host receipt replayed after chat switch never clears another failed send', () => {
+  clearFailedSends()
+  try {
+    pendingFailedByChat.set('bot-legacy-replay', [
+      { id: 'f-a', requestId: 'req-a', text: 'same text', items: [], phase: DELIVERY_PHASE.DELIVERED_UNKNOWN, time: 10_000 },
+    ])
+
+    // Identical send B succeeds on a legacy host without rpcId.
+    trackInFlightSend('bot-legacy-replay', { requestId: 'req-b', text: 'same text', items: [], time: 10_200 })
+    assert.deepEqual(finishInFlightSend('bot-legacy-replay', 'req-b', { succeeded: true }), { confirmed: false })
+
+    // First arrival of B (seq 42) consumes B's echo and leaves A intact.
+    const receiptB = { sessionId: 's1', seq: 42, text: 'same text', images: 0, fileCount: 0, time: 10_250 }
+    assert.equal(reconcileFailedSends('bot-legacy-replay', [receiptB], false), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy-replay').map(e => e.id), ['f-a'])
+
+    // Switching away and back replays snapshot containing B (seq 42): must NOT clear A.
+    assert.equal(reconcileFailedSends('bot-legacy-replay', [receiptB], true), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy-replay').map(e => e.id), ['f-a'])
+
+    // Even a synthetic replay without seq/id matching an already-consumed echo must NOT clear A.
+    trackInFlightSend('bot-legacy-replay', { requestId: 'req-c', text: 'same text', items: [], time: 10_400 })
+    finishInFlightSend('bot-legacy-replay', 'req-c', { succeeded: true })
+    const syntheticC = { text: 'same text', images: 0, fileCount: 0, time: 10_450 }
+    assert.equal(reconcileFailedSends('bot-legacy-replay', [syntheticC], false), false)
+    assert.equal(reconcileFailedSends('bot-legacy-replay', [syntheticC], true), false)
+    assert.deepEqual(pendingFailedByChat.get('bot-legacy-replay').map(e => e.id), ['f-a'])
+
+    // An unseen legacy receipt (seq 43) genuinely confirming A still reconciles A cleanly.
+    assert.equal(reconcileFailedSends('bot-legacy-replay', [{ sessionId: 's1', seq: 43, text: 'same text', images: 0, fileCount: 0, time: 10_500 }], false), true)
+    assert.equal(pendingFailedByChat.has('bot-legacy-replay'), false)
+  } finally {
+    clearFailedSends()
+  }
+})
+
+test('P1-3: finishInFlightSend with unconfirm rejects premature confirmation when host explicitly reports bot/unavailable', () => {
+  clearFailedSends()
+  try {
+    trackInFlightSend('bot-q', { requestId: 'req-q', text: 'queued', items: [], time: 30_000 })
+    // Live queue projection must not confirm req-q.
+    reconcileFailedSends('bot-q', [{ requestId: 'req-q', text: 'queued', fromQueue: true }], false)
+    assert.equal(isSendConfirmed('bot-q', 'req-q'), false)
+    assert.deepEqual(finishInFlightSend('bot-q', 'req-q', { succeeded: false, unconfirm: true }), { confirmed: false })
   } finally {
     clearFailedSends()
   }

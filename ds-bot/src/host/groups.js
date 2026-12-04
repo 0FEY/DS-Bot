@@ -294,7 +294,8 @@ export function extractGroupSessionLines(events, botNameOf = () => undefined) {
       if (source?.kind === 'user') {
         const text = [textOf(content), ...files.map(fileLine)].filter(Boolean).join('\n')
         const via = viaOf(source)
-        lines.push({ who: 'User', text, ...(files.length > 0 ? { files } : {}), ...(via === undefined ? {} : { via }), ...time, ...(Number.isInteger(event.seq) ? { eventSeq: event.seq } : {}), ...(typeof event.data?.id === 'string' ? { messageId: event.data.id } : {}) })
+        const rpcId = typeof source.rpcId === 'string' && source.rpcId.trim() !== '' ? source.rpcId.trim() : undefined
+        lines.push({ who: 'User', text, ...(files.length > 0 ? { files } : {}), ...(via === undefined ? {} : { via }), ...(rpcId === undefined ? {} : { rpcId }), ...time, ...(Number.isInteger(event.seq) ? { eventSeq: event.seq } : {}), ...(typeof event.data?.id === 'string' ? { messageId: event.data.id } : {}) })
       } else if (source?.kind === 'schedule') {
         const prompts = reminderPrompts(textOf(content))
         const text = prompts.length > 0 ? prompts.join('\n') : textOf(content)
@@ -329,7 +330,10 @@ export function extractGroupSessionLines(events, botNameOf = () => undefined) {
       if (!reply || typeof reply !== 'object' || reply.kind === 'working' || reply.kind === 'approval') continue
       const time = Number.isFinite(reply.time) ? { time: reply.time } : {}
       if (reply.kind === 'user') {
-        lines.push({ who: 'User', text: reply.text ?? '', ...(reply.via ? { via: reply.via } : {}), ...time })
+        const rpcId = typeof reply.requestId === 'string' && reply.requestId.trim() !== ''
+          ? reply.requestId.trim()
+          : (typeof reply.rpcId === 'string' && reply.rpcId.trim() !== '' ? reply.rpcId.trim() : undefined)
+        lines.push({ who: 'User', text: reply.text ?? '', ...(reply.via ? { via: reply.via } : {}), ...(rpcId === undefined ? {} : { rpcId }), ...time })
       } else if (reply.kind === undefined) {
         const botId = reply.botId
         const who = reply.name ?? botNameOf(botId) ?? 'Bot'
@@ -737,7 +741,10 @@ export function install(rt) {
     const time = record.time
     if (record.kind === undefined) {
       const mentions = record.mentionRefs === undefined ? {} : { mentionRefs: record.mentionRefs }
-      if (record.botId === undefined) return { kind: 'user', text: record.text, time, ...mentions, ...(record.via ? { via: record.via } : {}) }
+      if (record.botId === undefined) {
+        const requestId = typeof record.rpcId === 'string' && record.rpcId.trim() !== '' ? record.rpcId.trim() : undefined
+        return { kind: 'user', text: record.text, time, ...mentions, ...(record.via ? { via: record.via } : {}), ...(requestId === undefined ? {} : { requestId }) }
+      }
       return {
         ...who, text: record.text, time,
         ...mentions,
@@ -3698,7 +3705,8 @@ export function install(rt) {
         const origin = classified !== undefined ? classified.origin : (viaIsIm(line.via) ? rt.captureImOrigin?.(roomSid) : undefined)
         noteRoomUserOrigin(room, origin)
       }
-      say(room, { who: 'User', text: line.text, ...(line.via ? { via: line.via } : {}), ...(line.eventSeq !== undefined ? { eventSeq: line.eventSeq } : {}), ...(line.eventSession !== undefined ? { eventSession: line.eventSession } : {}), ...(line.messageId !== undefined ? { messageId: line.messageId } : {}) })
+      const rpcId = typeof line.source?.rpcId === 'string' && line.source.rpcId.trim() !== '' ? line.source.rpcId.trim() : undefined
+      say(room, { who: 'User', text: line.text, ...(line.via ? { via: line.via } : {}), ...(rpcId === undefined ? {} : { rpcId }), ...(line.eventSeq !== undefined ? { eventSeq: line.eventSeq } : {}), ...(line.eventSession !== undefined ? { eventSession: line.eventSession } : {}), ...(line.messageId !== undefined ? { messageId: line.messageId } : {}) })
       const mentions = mentionsIn(line.text, members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       const speakers = addressedMembers(invite, members)
@@ -4263,7 +4271,8 @@ export function install(rt) {
       if (post.botId !== undefined) continue
       noteRoomUserOrigin(room, viaIsIm(post.via) ? rt.captureImOrigin?.(rt.sessionOfRoom(room)) : undefined)
       const text = [post.text, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
-      say(room, { who: 'User', text, ...(post.files === undefined ? {} : { files: post.files }), ...(post.via === undefined ? {} : { via: post.via }), session: true, ...(post.eventSeq !== undefined ? { eventSeq: post.eventSeq } : {}), ...(post.eventSession !== undefined ? { eventSession: post.eventSession } : {}), ...(post.messageId !== undefined ? { messageId: post.messageId } : {}) }, post.references)
+      const rpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
+      say(room, { who: 'User', text, ...(post.files === undefined ? {} : { files: post.files }), ...(post.via === undefined ? {} : { via: post.via }), ...(rpcId === undefined ? {} : { rpcId }), session: true, ...(post.eventSeq !== undefined ? { eventSeq: post.eventSeq } : {}), ...(post.eventSession !== undefined ? { eventSession: post.eventSession } : {}), ...(post.messageId !== undefined ? { messageId: post.messageId } : {}) }, post.references)
       round.userMessage = true
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)

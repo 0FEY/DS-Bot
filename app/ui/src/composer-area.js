@@ -30,7 +30,7 @@ import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
 import { CardDock } from '../../../ds-bot/src/client/ui/card.js'
 import { ApprovalDock } from './approval-dock.js'
 import { ClassicControls, ClassicGoalDock, ContextMeter, TodoDock } from './classic-controls.js'
-import { ClassicSessionFeedbackDialog } from './classic-feedback.js'
+import { ClassicSessionFeedbackDialog } from './classic-feedback-ui.js'
 import { ClassicPlanReviewDock, ClassicQuestionDock } from './classic-questions.js'
 import { ComposerMenu, activeComposerTrigger, applyTriggerText, buildComposerMenuItems, buildSlashCommands, resolveClassicCommand } from './composer-menus.js'
 import { ImageLightbox } from './image-lightbox.js'
@@ -1523,6 +1523,7 @@ export const Composer = memo(function Composer({
       const { confirmed } = finishInFlightSend(targetKey, retryRequestId, {
         succeeded: false,
         confirmedRequestId: effectiveRequestId,
+        unconfirm: failure?.code === 'bot/unavailable',
       })
       if (confirmed) {
         removeFailedSend(entry.id, { revoke: true, targetKey })
@@ -2090,10 +2091,11 @@ export const Composer = memo(function Composer({
       const { confirmed } = finishInFlightSend(originChatKey, requestId, {
         succeeded: false,
         confirmedRequestId: effectiveRequestId,
+        unconfirm: failure?.code === 'bot/unavailable',
       })
       if (confirmed) {
-        // SSE/queue already confirmed delivery before the unary RPC dropped: do not surface
-        // a failed-send row or restore the message as unsent.
+        // Durable session/room SSE receipt already confirmed delivery before the unary RPC
+        // dropped: do not surface a failed-send row or restore the message as unsent.
         for (const item of items) {
           if (!item.previewUrl) continue
           ownedUrlsRef.current.delete(item.previewUrl)

@@ -25850,7 +25850,7 @@ var call = async (endpoint, payload, signal) => {
     throw markNoted(Object.assign(new Error(t("Lost connection while waiting for a response.")), { code: "NETWORK", transport: true, phase, cause: error }));
   }
   const hasStructuredError = result?.error !== null && typeof result?.error === "object" && !Array.isArray(result.error) && typeof result.error.code === "string" && result.error.code !== "";
-  if (result === null || typeof result !== "object" || Array.isArray(result) || typeof result.ok !== "boolean" || result.ok === false && !hasStructuredError) {
+  if (result === null || typeof result !== "object" || Array.isArray(result) || typeof result.ok !== "boolean" || result.ok === false && !hasStructuredError || result.ok === true && endpoint === "send" && result.value !== true) {
     const phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
     const error = Object.assign(new Error(t("Lost connection while waiting for a response.")), { code: "NETWORK", transport: true, phase });
     noteClientError(endpoint, error);
@@ -33063,10 +33063,12 @@ var retryingRequestIds = /* @__PURE__ */ new Set();
 var inFlightSendsByChat = /* @__PURE__ */ new Map();
 var pendingEchoByChat = /* @__PURE__ */ new Map();
 var confirmedSendsByChat = /* @__PURE__ */ new Map();
+var seenLegacyReceiptsByChat = /* @__PURE__ */ new Map();
 var rpcIdObservedChats = /* @__PURE__ */ new Set();
 var failedSendListeners = /* @__PURE__ */ new Set();
 var MAX_CONFIRMED_PER_CHAT = 256;
 var MAX_PENDING_ECHO_PER_CHAT = 32;
+var MAX_SEEN_LEGACY_PER_CHAT = 512;
 function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
   const hex = (len2) => {
@@ -33168,7 +33170,7 @@ function trackInFlightSend(chatKey, { requestId, text = "", items = [], time = D
     confirmed: isSendConfirmed(chatKey, reqId)
   });
 }
-function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRequestId = null } = {}) {
+function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRequestId = null, unconfirm = false } = {}) {
   const reqId = nonEmptyId(requestId);
   const altId = nonEmptyId(confirmedRequestId);
   if (!chatKey || reqId === "") return { confirmed: false };
@@ -33177,6 +33179,15 @@ function finishInFlightSend(chatKey, requestId, { succeeded = false, confirmedRe
   if (map) {
     map.delete(reqId);
     if (map.size === 0) inFlightSendsByChat.delete(chatKey);
+  }
+  if (unconfirm) {
+    const confirmedSet = confirmedSendsByChat.get(chatKey);
+    if (confirmedSet) {
+      confirmedSet.delete(reqId);
+      if (altId !== "") confirmedSet.delete(altId);
+      if (confirmedSet.size === 0) confirmedSendsByChat.delete(chatKey);
+    }
+    return { confirmed: false };
   }
   const confirmed = Boolean(
     record?.confirmed === true || isSendConfirmed(chatKey, reqId) || altId !== "" && isSendConfirmed(chatKey, altId)
@@ -33269,6 +33280,43 @@ function matchesWeakSendSignature(entry, item) {
   if (entryFiles.length > 0 && (!itemFileMeta || !attachmentListsMatch(entryFiles, itemFileMeta))) return false;
   return true;
 }
+function attachmentSignature(list, fallbackCount) {
+  if (!Array.isArray(list) || list.length === 0) return String(fallbackCount ?? 0);
+  return list.map((att) => {
+    const n = normalizeReceiptAttachment(att);
+    return `${n.name}|${n.mediaType}|${n.bytes ?? ""}`;
+  }).sort().join(",");
+}
+function legacyReceiptIdentity(item) {
+  const sid = nonEmptyId(item?.sessionId);
+  if (Number.isSafeInteger(item?.seq)) return `seq:${sid}:${item.seq}`;
+  const id = nonEmptyId(item?.id);
+  if (id !== "") return `id:${sid}:${id}`;
+  if (typeof item?.id === "number" && Number.isFinite(item.id)) return `id:${sid}:${item.id}`;
+  const imgMeta = Array.isArray(item.imageList) ? item.imageList : Array.isArray(item.imageRefs) ? item.imageRefs : null;
+  const fileMeta = Array.isArray(item.fileList) ? item.fileList : Array.isArray(item.fileRefs) ? item.fileRefs : null;
+  const imgCount = item.images ?? imgMeta?.length ?? 0;
+  const fileCount = item.fileCount ?? fileMeta?.length ?? (Array.isArray(item.files) ? item.files.length : 0);
+  return `sig:${sid}:${item.time}:${item.text}:${attachmentSignature(imgMeta, imgCount)}:${attachmentSignature(fileMeta, fileCount)}`;
+}
+function hasSeenLegacyReceipt(chatKey, key) {
+  return key !== "" && seenLegacyReceiptsByChat.get(chatKey)?.has(key) === true;
+}
+function markSeenLegacyReceipt(chatKey, key) {
+  if (!chatKey || key === "") return;
+  let seen = seenLegacyReceiptsByChat.get(chatKey);
+  if (!seen) {
+    seen = /* @__PURE__ */ new Set();
+    seenLegacyReceiptsByChat.set(chatKey, seen);
+  }
+  if (seen.has(key)) seen.delete(key);
+  seen.add(key);
+  while (seen.size > MAX_SEEN_LEGACY_PER_CHAT) {
+    const oldest = seen.values().next().value;
+    if (oldest === void 0) break;
+    seen.delete(oldest);
+  }
+}
 function reconcileFailedSends(chatKey, freshUsers) {
   if (!chatKey || !Array.isArray(freshUsers) || freshUsers.length === 0) return false;
   const list = pendingFailedByChat.get(chatKey);
@@ -33276,6 +33324,7 @@ function reconcileFailedSends(chatKey, freshUsers) {
   const removed = [];
   for (const item of freshUsers) {
     if (!item || typeof item !== "object") continue;
+    if (item.fromQueue === true) continue;
     const itemRequestId = extractItemRequestId(item);
     if (itemRequestId !== "") {
       rpcIdObservedChats.add(chatKey);
@@ -33284,7 +33333,10 @@ function reconcileFailedSends(chatKey, freshUsers) {
       if (at2 >= 0) removed.push(...next.splice(at2, 1));
       continue;
     }
-    if (item.fromQueue === true || !Number.isFinite(item.time) || typeof item.text !== "string") continue;
+    if (!Number.isFinite(item.time) || typeof item.text !== "string") continue;
+    const receiptKey = legacyReceiptIdentity(item);
+    if (hasSeenLegacyReceipt(chatKey, receiptKey)) continue;
+    markSeenLegacyReceipt(chatKey, receiptKey);
     const echoes = pendingEchoByChat.get(chatKey);
     if (Array.isArray(echoes) && echoes.length > 0) {
       const echoIdx = echoes.findIndex((rec) => matchesWeakSendSignature(rec, item));
@@ -33341,6 +33393,7 @@ function pruneFailedSends(chatIds) {
     inFlightSendsByChat.delete(chatId);
     pendingEchoByChat.delete(chatId);
     confirmedSendsByChat.delete(chatId);
+    seenLegacyReceiptsByChat.delete(chatId);
     rpcIdObservedChats.delete(chatId);
     const list = pendingFailedByChat.get(chatId);
     if (!list) continue;
@@ -33377,6 +33430,7 @@ function clearFailedSends() {
   inFlightSendsByChat.clear();
   pendingEchoByChat.clear();
   confirmedSendsByChat.clear();
+  seenLegacyReceiptsByChat.clear();
   rpcIdObservedChats.clear();
   notifyFailedSends(null);
 }

@@ -2164,6 +2164,7 @@ export function install(rt) {
               ...(images.length > 0 ? { images } : {}),
               ...(files.length > 0 ? { files } : {}),
               ...(viaOf(source) ? { via: viaOf(source) } : {}),
+              ...(typeof source.rpcId === 'string' && source.rpcId.trim() !== '' ? { rpcId: source.rpcId.trim() } : {}),
               // The host identity of the original user message, as the event
               // and the inbox entry share it: the approval review binds
               // ledger lines to their source with it.
