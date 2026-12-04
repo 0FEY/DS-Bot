@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -228,4 +229,216 @@ test('HostProcess reports the termination signal when a running Host is killed',
   } finally {
     await child.stop({ now: true })
   }
+})
+
+const writePathHost = (work) => {
+  const entry = join(work, 'path-host.mjs')
+  writeFileSync(entry, [
+    'process.send({ type: "ready", url: "http://127.0.0.1:0", injections: [{ path: process.env.PATH ?? null, httpProxy: process.env.HTTP_PROXY ?? null }] })',
+    'process.on("message", message => { if (message?.type === "shutdown") process.exit(0) })',
+  ].join('\n'))
+  return entry
+}
+
+test('HostProcess merges a resolved login-shell PATH on macOS with an allow-listed probe env', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-login-path-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const sparse = '/usr/bin:/bin:/usr/sbin:/sbin:/Library/Apple/usr/bin'
+  const proxyUrl = 'http://proxy-user:proxy-secret@127.0.0.1:18080'
+  const failures = []
+  let probes = 0
+  const child = new host.HostProcess({
+    entry: writePathHost(work),
+    cwd: work,
+    env: {
+      ...process.env,
+      PATH: sparse,
+      DS_BOT_RUNTIME_DIR: work,
+      DSH_HOME: work,
+      HTTP_PROXY: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      ALL_PROXY: proxyUrl,
+      NO_PROXY: 'localhost',
+      http_proxy: proxyUrl,
+      https_proxy: proxyUrl,
+      all_proxy: proxyUrl,
+      no_proxy: 'localhost',
+      DEEPSEEK_API_KEY: 'sk-test-secret',
+    },
+    pnpm: '',
+    onFailure: error => failures.push(error),
+    output: () => {},
+    resolveLoginPath: async ({ env, signal }) => {
+      probes += 1
+      assert.equal(env.PATH, sparse)
+      assert.equal(env.NO_COLOR, '1')
+      for (const blocked of [
+        'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+        'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+        'DS_BOT_RUNTIME_DIR', 'DSH_HOME', 'ELECTRON_RUN_AS_NODE', 'DEEPSEEK_API_KEY',
+      ]) {
+        assert.equal(blocked in env, false, `${blocked} must never leak into login-shell probe env`)
+      }
+      assert.equal(signal.aborted, false)
+      return '/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin:/opt/example/nvm/bin'
+    },
+  }, 'darwin')
+  try {
+    const { injections } = await child.start()
+    assert.equal(injections[0].path, '/opt/homebrew/bin:/usr/bin:/opt/example/nvm/bin:/bin:/usr/sbin:/sbin:/Library/Apple/usr/bin')
+    assert.equal(injections[0].httpProxy, proxyUrl, 'Host child must still keep its own proxy env')
+    assert.equal(probes, 1)
+  } finally {
+    await child.stop()
+  }
+  assert.deepEqual(failures, [])
+})
+
+test('HostProcess skips the login-shell probe on macOS when PATH is already rich', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-rich-path-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const rich = '/opt/homebrew/bin:/usr/bin:/bin'
+  let probes = 0
+  const child = new host.HostProcess({
+    entry: writePathHost(work),
+    cwd: work,
+    env: { ...process.env, PATH: rich, DS_BOT_RUNTIME_DIR: work },
+    pnpm: '',
+    onFailure: () => {},
+    output: () => {},
+    resolveLoginPath: async () => { probes += 1; return '/unused/bin' },
+  }, 'darwin')
+  try {
+    const { injections } = await child.start()
+    assert.equal(injections[0].path, rich)
+    assert.equal(probes, 0)
+  } finally {
+    await child.stop()
+  }
+})
+
+test('HostProcess skips the login-shell probe on Windows even when PATH is sparse', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-windows-path-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const sparse = '/usr/bin:/bin'
+  let probes = 0
+  const child = new host.HostProcess({
+    entry: writePathHost(work),
+    cwd: work,
+    env: { ...process.env, PATH: sparse, DS_BOT_RUNTIME_DIR: work },
+    pnpm: '',
+    onFailure: () => {},
+    output: () => {},
+    resolveLoginPath: async () => { probes += 1; return '/unused/bin' },
+  }, 'win32')
+  try {
+    const { injections } = await child.start()
+    assert.equal(injections[0].path, sparse)
+    assert.equal(probes, 0)
+  } finally {
+    await child.stop()
+  }
+})
+
+test('HostProcess skips the login-shell probe on Linux even when PATH is sparse', { skip: process.platform === 'win32' }, async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-linux-path-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const node = join(work, 'primary-runtime', 'dependencies', 'node', 'bin', 'node')
+  mkdirSync(dirname(node), { recursive: true })
+  symlinkSync(process.execPath, node)
+  const sparse = '/usr/bin:/bin'
+  let probes = 0
+  const child = new host.HostProcess({
+    entry: writePathHost(work),
+    cwd: work,
+    env: { ...process.env, PATH: sparse, DS_BOT_RUNTIME_DIR: work },
+    pnpm: '',
+    onFailure: () => {},
+    output: () => {},
+    resolveLoginPath: async () => { probes += 1; return '/unused/bin' },
+  }, 'linux')
+  try {
+    const { injections } = await child.start()
+    assert.equal(injections[0].path, sparse)
+    assert.equal(probes, 0)
+  } finally {
+    await child.stop()
+  }
+})
+
+test('HostProcess stop during a login-shell probe aborts before the Host can spawn', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-probe-stop-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) })
+  const marker = join(work, 'host-spawned')
+  const entry = join(work, 'late-host.mjs')
+  writeFileSync(entry, `
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(marker)}, 'spawned')
+process.send({ type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+process.on('message', message => { if (message?.type === 'shutdown') process.exit(0) })
+`)
+  let releaseProbe
+  let probeSignal
+  let spawns = 0
+  const probe = new Promise((resolve) => { releaseProbe = resolve })
+  const failures = []
+  const child = new host.HostProcess({
+    entry,
+    cwd: work,
+    env: { ...process.env, PATH: '/usr/bin:/bin', DS_BOT_RUNTIME_DIR: work },
+    pnpm: '',
+    onFailure: error => failures.push(error),
+    output: () => {},
+    spawnImpl: (...args) => {
+      spawns += 1
+      return spawn(...args)
+    },
+    resolveLoginPath: ({ signal }) => {
+      probeSignal = signal
+      return probe
+    },
+  }, 'darwin')
+  const started = child.start()
+  const rejection = started.then(
+    () => { throw new Error('the stopped Host start unexpectedly resolved') },
+    error => error)
+  assert.equal(typeof releaseProbe, 'function')
+  await child.stop()
+  assert.equal(probeSignal.aborted, true)
+  const error = await rejection
+  assert.equal(error.message, 'The DSH Host start was stopped')
+  releaseProbe('/late/bin')
+  await probe
+  await new Promise(resolve => { setImmediate(resolve) })
+  assert.equal(spawns, 0, 'a Host child must not spawn after stop during the probe')
+  assert.equal(existsSync(marker), false, 'a Host child must not spawn after stop during the probe')
+  assert.deepEqual(failures, [])
+  await child.stop()
+})
+
+test('HostProcess does not invoke onFailure on synchronous spawn errors', async () => {
+  const failures = []
+  const nonProbe = new host.HostProcess({
+    entry: '/unused/entry.mjs',
+    cwd: 123,
+    env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
+    pnpm: '',
+    onFailure: error => failures.push(error),
+    output: () => {},
+  }, 'darwin')
+  await assert.rejects(() => nonProbe.start(), { code: 'ERR_INVALID_ARG_TYPE' })
+  assert.deepEqual(failures, [], 'synchronous spawn argument errors must only reject start(), not call onFailure')
+
+  const injectedFailures = []
+  const injectedSyncThrow = new host.HostProcess({
+    entry: '/unused/entry.mjs',
+    cwd: tmpdir(),
+    env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin' },
+    pnpm: '',
+    onFailure: error => injectedFailures.push(error),
+    output: () => {},
+    spawnImpl: () => { throw new TypeError('simulated sync spawn throw') },
+  }, 'darwin')
+  await assert.rejects(() => injectedSyncThrow.start(), /simulated sync spawn throw/u)
+  assert.deepEqual(injectedFailures, [])
 })
