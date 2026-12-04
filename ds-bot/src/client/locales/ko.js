@@ -2740,6 +2740,7 @@ export const KO = {
   "File truncated for preview": "미리 보기를 위해 파일 일부만 표시됩니다",
   "Office preview is unavailable on this host": "이 호스트에서는 Office 미리 보기를 사용할 수 없습니다",
   "Binary file cannot be previewed as text": "바이너리 파일은 텍스트로 미리 볼 수 없습니다",
+  "Media format cannot be played in preview": "미리 보기에서 이 미디어 형식을 재생할 수 없습니다",
   "No line differences": "변경된 줄이 없습니다",
   "No changes selected": "선택된 변경 사항이 없습니다",
   "Changed files": "변경된 파일",

@@ -2533,6 +2533,7 @@ export const ZH = {
   "File truncated for preview": "文件较大，仅展示预览片段",
   "Office preview is unavailable on this host": "当前宿主暂不支持 Office 预览",
   "Binary file cannot be previewed as text": "二进制文件不支持文本预览",
+  "Media format cannot be played in preview": "当前预览器不支持播放此媒体格式",
   "No line differences": "没有行级改动",
   "No changes selected": "未选择改动记录",
   "Changed files": "改动的文件",

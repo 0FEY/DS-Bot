@@ -2706,6 +2706,7 @@ export const JA = {
   "File truncated for preview": "プレビュー用に一部のみ表示しています",
   "Office preview is unavailable on this host": "このホストでは Office プレビューを利用できません",
   "Binary file cannot be previewed as text": "バイナリファイルはテキスト表示できません",
+  "Media format cannot be played in preview": "このメディア形式はプレビューで再生できません",
   "No line differences": "行の差分はありません",
   "No changes selected": "変更が選択されていません",
   "Changed files": "変更されたファイル",

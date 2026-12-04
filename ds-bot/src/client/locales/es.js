@@ -2740,6 +2740,7 @@ export const ES = {
   "File truncated for preview": "Archivo truncado para la vista previa",
   "Office preview is unavailable on this host": "Vista previa de Office no disponible en este host",
   "Binary file cannot be previewed as text": "El archivo binario no se puede previsualizar como texto",
+  "Media format cannot be played in preview": "Este formato multimedia no se puede reproducir en la vista previa",
   "No line differences": "Sin diferencias de líneas",
   "No changes selected": "Ningún cambio seleccionado",
   "Changed files": "Archivos modificados",
