@@ -727,6 +727,136 @@ test('cancelling or failing a re-sign-in preserves the previous pin and client, 
   assert.equal(rt.state.connectors.notion.client.tokenEndpointOrigin, 'https://tokens-b.test')
 })
 
+test('R2 regressions: cancelled in-flight exchange never commits, rollback prevents mixed credentials, legacy unscoped client secret is never reused, and replaced sign-in preserves needs-sign-in on cancel', async (t) => {
+  const home = teamHome({
+    connectors: {
+      notion: {
+        oauth: {
+          authorizationServerUrl: 'https://as-a.test',
+          resource: 'https://mcp.notion.com/mcp',
+          scope: 's',
+          issuer: 'https://as-a.test',
+          tokenEndpointOrigin: 'https://as-a.test',
+        },
+        // Legacy unscoped confidential client (no own authorizationServerOrigin/issuer/tokenEndpointOrigin).
+        client: { via: 'dcr', clientId: 'legacy-client', redirectUris: [`http://127.0.0.1:${oauth.FIXED_CALLBACK_PORT}/callback`] },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-OLD', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-OLD', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_CLIENT_SECRET', value: 'LEGACY-SECRET', scope: [] })
+
+  const AS_A = {
+    issuer: 'https://as-a.test',
+    authorization_endpoint: 'https://as-a.test/authorize',
+    token_endpoint: 'https://as-a.test/token',
+    registration_endpoint: 'https://as-a.test/register',
+    response_types_supported: ['code'],
+    code_challenge_methods_supported: ['S256'],
+  }
+  const AS_B = {
+    issuer: 'https://as-b.test',
+    authorization_endpoint: 'https://as-b.test/authorize',
+    token_endpoint: 'https://as-b.test/token',
+    registration_endpoint: 'https://as-b.test/register',
+    response_types_supported: ['code'],
+    code_challenge_methods_supported: ['S256'],
+  }
+
+  let activeAs = 'A'
+  let registerCount = 0
+  let holdExchange = false
+  let exchangeStarted
+  let releaseExchange
+  const real = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    url = String(url?.url ?? url)
+    const meta = activeAs === 'A' ? AS_A : AS_B
+    const asUrl = activeAs === 'A' ? 'https://as-a.test' : 'https://as-b.test'
+    if (url.includes('oauth-protected-resource')) return json({ resource: 'https://mcp.notion.com/mcp', authorization_servers: [asUrl] })
+    if (url.includes('oauth-authorization-server')) return json(meta)
+    if (url === meta.registration_endpoint) {
+      registerCount += 1
+      return json({ client_id: `fresh-${activeAs}-${registerCount}`, client_secret: `FRESH-SECRET-${activeAs}-${registerCount}`, redirect_uris: JSON.parse(init.body).redirect_uris }, 201)
+    }
+    if (url === meta.token_endpoint) {
+      if (holdExchange) {
+        exchangeStarted?.()
+        await new Promise(resolve => { releaseExchange = resolve })
+      }
+      return json({ access_token: `AT-${activeAs}`, refresh_token: `RT-${activeAs}`, token_type: 'Bearer' })
+    }
+    return new Response('', { status: 401 })
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  // 1. connector-client without an active sign-in must reject (cannot silently inherit old client_secret).
+  await assert.rejects(
+    () => rt.connectorEndpoint('connector-client', { id: 'notion', clientId: 'manual-without-pending' }),
+    /Start sign-in/,
+  )
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET')
+
+  // 2. Starting re-sign-in when saved.client is a legacy unscoped confidential client must NOT
+  //    backfill saved.oauth and reuse LEGACY-SECRET: it must register a fresh scoped client.
+  rt.connectorsInternals.statuses.set('notion', { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  assert.equal(registerCount, 1, 'legacy unscoped confidential client must re-register instead of inheriting saved.oauth')
+  assert.notEqual(rt.connectorsInternals.pendings.get('notion')?.clientInformation?.client_secret, 'LEGACY-SECRET')
+
+  // 3. Replacing an active sign-in with a second attempt and then cancelling must preserve the
+  //    original `needs-sign-in` (owner: 'refresh') recovery state (R2 P2).
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  await rt.connectorEndpoint('connector-cancel', { id: 'notion' })
+  assert.deepEqual(
+    rt.connectorsInternals.statuses.get('notion'),
+    { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' },
+  )
+
+  // 4. Cancelling while `oauth.exchange()` is in flight must prevent late commit (R2 P1-2).
+  activeAs = 'B'
+  holdExchange = true
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  const pendingB = rt.connectorsInternals.pendings.get('notion')
+  const started = new Promise(resolve => { exchangeStarted = resolve })
+  const completing = rt.connectorEndpoint('connector-sign-in-code', {
+    id: 'notion',
+    input: `${pendingB.redirectUri}?code=C-LATE&state=${pendingB.expectedState}`,
+  })
+  await started
+  await rt.connectorEndpoint('connector-cancel', { id: 'notion' })
+  releaseExchange()
+  await completing
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-OLD', 'cancelled exchange must not overwrite access token')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-OLD', 'cancelled exchange must not overwrite refresh token')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET', 'cancelled exchange must not overwrite client secret')
+  assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-a.test', 'cancelled exchange must not overwrite pin')
+
+  // 5. Mid-commit failure inside `finishTokens` rolls back written secrets cleanly (R2 P1-1).
+  holdExchange = false
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  const pendingFail = rt.connectorsInternals.pendings.get('notion')
+  const origSave = rt.save
+  rt.save = async () => { throw new Error('disk full during saveState') }
+  try {
+    await rt.connectorEndpoint('connector-sign-in-code', {
+      id: 'notion',
+      input: `${pendingFail.redirectUri}?code=C-FAIL&state=${pendingFail.expectedState}`,
+    })
+  } finally {
+    rt.save = origSave
+  }
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-OLD', 'failed commit must roll back access token')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-OLD', 'failed commit must roll back refresh token')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET', 'failed commit must roll back client secret')
+  assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-a.test', 'failed commit must keep original pin')
+})
+
 test('a refresh succeeds when re-discovery keeps the issuer and origin the sign-in pinned', async (t) => {
   // The pins mirror a sign-in whose AS metadata needed the issuer-mismatch
   // fallback: `login.test` is not the authorization server's URL. Continuity is
