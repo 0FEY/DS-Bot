@@ -55,10 +55,14 @@ const GREP_VALUE_FLAGS = new Set([
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
 const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
 const API_FILE_MAX_LENGTH = Math.max(...API_FILE_NAMES.map(file => file.length))
-const POWERSHELL_COMMAND_RE = /(?:^|[\s;|&(])(?:[A-Za-z0-9_./\\-]*[\\/])?(?:pwsh|powershell)(?:\.exe)?(?=\s|$)/i
-const POWERSHELL_CMDLET_RE = /(?:^|[\s;|&(])(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i
+const POWERSHELL_SEGMENT_HEAD_RE = /^\s*(?:(?:\(|!|then|else|do)\s+)*(?:(?:env|command|exec|nohup|time|nice|timeout|sudo)\s+(?:-[^\s]+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[A-Za-z0-9_./\\-]*[\\/])?(?:pwsh|powershell)(?:\.exe)?(?=\s|$)/i
+const POWERSHELL_CMDLET_HEAD_RE = /^\s*(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i
 const POWERSHELL_SYNTAX_RE = /\$env:|\$\{env:|\[[a-z_][\w.]*]::/i
-const hasPowerShellContext = text => POWERSHELL_COMMAND_RE.test(text) || POWERSHELL_CMDLET_RE.test(text) || POWERSHELL_SYNTAX_RE.test(text)
+const hasPowerShellSegmentContext = segment => POWERSHELL_SEGMENT_HEAD_RE.test(segment)
+  || POWERSHELL_CMDLET_HEAD_RE.test(segment)
+  || POWERSHELL_SYNTAX_RE.test(segment)
+const hasPowerShellCodeContext = code => /(?:^|[;\n|&(\s])(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i.test(code)
+  || POWERSHELL_SYNTAX_RE.test(code)
 
 const searchPathPatterns = (name, args) => {
   if (name === 'glob') return typeof args.pattern === 'string' && args.pattern !== '' ? [args.pattern] : []
@@ -101,10 +105,29 @@ export function referencesApiFile(text, { powerShell = false } = {}) {
   const quoteStates = shellQuoteStates(text)
   const len = text.length
   const joinPositions = new Set()
-  if (powerShell || hasPowerShellContext(text)) {
+  if (powerShell) {
     for (const match of text.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
       const at = match.index + match[0].length - 5
       if (quoteStates[at] === 0) joinPositions.add(at)
+    }
+  } else {
+    // Scope PowerShell `-join` detection to each unquoted shell command segment so
+    // quoted mentions of `pwsh` or a separate later `pwsh` command cannot taint Bash args.
+    let segStart = 0
+    const collectSegmentJoins = (start, end) => {
+      let unquoted = ''
+      for (let k = start; k < end; k += 1) unquoted += quoteStates[k] === 0 ? text[k] : ' '
+      if (!hasPowerShellSegmentContext(unquoted)) return
+      for (const match of unquoted.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
+        const at = start + match.index + match[0].length - 5
+        if (quoteStates[at] === 0) joinPositions.add(at)
+      }
+    }
+    for (let i = 0; i <= len; i += 1) {
+      if (i === len || (quoteStates[i] === 0 && ';\n|&'.includes(text[i]))) {
+        if (i > segStart) collectSegmentJoins(segStart, i)
+        segStart = i + 1
+      }
     }
   }
   const skipSpace = (start) => {
@@ -186,23 +209,40 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
 
   const continuesExpression = (before, after) => ['+', '%', '.', ',', '='].includes(before.value)
     || ['+', '%', '.', ','].includes(after.value)
+  const lineIndents = [0]
+  for (const lineText of code.split('\n')) {
+    const lead = /^[ \t]*/.exec(lineText)[0]
+    lineIndents.push(lead.length)
+  }
   const statementAt = new Uint32Array(len)
+  const braceDepthAt = new Uint32Array(len)
   let statement = 0
-  let bracketDepth = 0
+  let exprDepth = 0
+  let braceDepth = 0
   let boundaryBeforeNext = false
   for (let i = 0; i < len; i += 1) {
-    if (i > 0) {
-      const newlineBoundary = bracketDepth === 0 && tokens[i].line > tokens[i - 1].line && !continuesExpression(tokens[i - 1], tokens[i])
+    const value = tokens[i].value
+    const isPunct = tokens[i].kind === 'punct'
+    if (isPunct && value === '}' && exprDepth === 0) {
+      braceDepth = Math.max(0, braceDepth - 1)
+      statement += 1
+      boundaryBeforeNext = true
+    } else if (i > 0) {
+      const newlineBoundary = exprDepth === 0 && tokens[i].line > tokens[i - 1].line && !continuesExpression(tokens[i - 1], tokens[i])
       if (boundaryBeforeNext || newlineBoundary) {
         statement += 1
         boundaryBeforeNext = false
       }
     }
     statementAt[i] = statement
-    const value = tokens[i].value
-    if (tokens[i].kind === 'punct' && value in openBracket) bracketDepth += 1
-    else if (tokens[i].kind === 'punct' && (value === ')' || value === ']' || value === '}')) bracketDepth = Math.max(0, bracketDepth - 1)
-    if (bracketDepth === 0 && value === ';') boundaryBeforeNext = true
+    braceDepthAt[i] = braceDepth
+    if (isPunct && (value === '(' || value === '[')) exprDepth += 1
+    else if (isPunct && (value === ')' || value === ']')) exprDepth = Math.max(0, exprDepth - 1)
+    else if (isPunct && value === '{' && exprDepth === 0) {
+      braceDepth += 1
+      boundaryBeforeNext = true
+    }
+    if (exprDepth === 0 && value === ';') boundaryBeforeNext = true
   }
   const sameStatement = (a, b) => a >= 0 && b >= 0 && a < len && b < len && statementAt[a] === statementAt[b]
 
@@ -213,7 +253,7 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
     rangeDiff[first] += 1
     rangeDiff[end + 1] -= 1
   }
-  const powerShellContext = powerShell || hasPowerShellContext(code)
+  const powerShellContext = powerShell || hasPowerShellCodeContext(code)
   for (let i = 0; i < len; i += 1) {
     const tok = tokens[i]
     if (tok.kind === 'id' && /^(?:join|concat)$/i.test(tok.value)) {
@@ -299,8 +339,18 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
     statements[id].push(i)
   }
 
-  const tainted = new Set()
+  const CONTROL_HEADER_KEYWORDS = new Set(['if', 'else', 'elif', 'while', 'for', 'try', 'catch', 'finally'])
+  const tainted = new Map()
+  let nextStmtConditional = false
   for (const indexes of statements) {
+    if (indexes === undefined) continue
+    const stmtConditional = nextStmtConditional
+    const firstTok = tokens[indexes[0]]
+    const lastTok = tokens[indexes[indexes.length - 1]]
+    nextStmtConditional = firstTok?.kind === 'id'
+      && CONTROL_HEADER_KEYWORDS.has(firstTok.value)
+      && lastTok?.value !== '{'
+      && lastTok?.value !== ';'
     for (let pos = 0; pos < indexes.length; pos += 1) {
       const i = indexes[pos]
       const tok = tokens[i]
@@ -309,13 +359,39 @@ function referencesApiFileInCode(code, { powerShell = false } = {}) {
         if (target !== undefined) {
           let rhsHasApi = false
           let rhsUsesTainted = false
+          let rhsDepth = 0
           for (let rhsPos = pos + 1; rhsPos < indexes.length; rhsPos += 1) {
-            const rhs = tokens[indexes[rhsPos]]
+            const rhsIdx = indexes[rhsPos]
+            const rhs = tokens[rhsIdx]
+            if (rhs.kind === 'punct') {
+              if (rhs.value === '(' || rhs.value === '[' || rhs.value === '{') {
+                rhsDepth += 1
+              } else if (rhs.value === ')' || rhs.value === ']' || rhs.value === '}') {
+                if (rhsDepth === 0) break
+                rhsDepth -= 1
+              }
+            }
+            if (rhsDepth === 0 && (rhs.value === ',' || rhs.value === ';')) break
             if (rhs.kind === 'str' && apiUse(rhs.value).some(use => use.bare)) rhsHasApi = true
             if (rhs.kind === 'id' && tainted.has(rhs.value)) rhsUsesTainted = true
           }
-          if (rhsHasApi || rhsUsesTainted) tainted.add(target)
-          else tainted.delete(target)
+          const curDepth = braceDepthAt[i]
+          const curIndent = lineIndents[tok.line] ?? 0
+          const isUnconditionalAssign = !stmtConditional && (
+            pos === 1
+            || (pos === 2 && firstTok?.kind === 'id' && (firstTok.value === 'let' || firstTok.value === 'var' || firstTok.value === 'const'))
+          )
+          if (rhsHasApi || rhsUsesTainted) {
+            const prev = tainted.get(target)
+            tainted.set(target, prev === undefined
+              ? { braceDepth: curDepth, indent: curIndent }
+              : { braceDepth: Math.min(prev.braceDepth, curDepth), indent: Math.min(prev.indent, curIndent) })
+          } else if (isUnconditionalAssign) {
+            const prev = tainted.get(target)
+            if (prev !== undefined && curDepth <= prev.braceDepth && curIndent <= prev.indent) {
+              tainted.delete(target)
+            }
+          }
         }
       }
       if (tok.kind === 'str') {

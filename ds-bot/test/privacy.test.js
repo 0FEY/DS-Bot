@@ -1793,6 +1793,8 @@ test('shell permits API headers, branch names and project paths', async (t) => {
     `echo '{"prefix":"api-","type":"inner-join"}'`,
     'echo "api-" -join',
     'printf "%s" "api-", -join',
+    'printf "pwsh" "api-" -join',
+    'echo "api-", -join; pwsh -c "Write-Host ok"',
     'echo "API-"',
     'echo api-',
     'echo "api-/"',
@@ -1989,11 +1991,38 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js semicolon expressions', '"api-"; "tokens.json";'],
     ['js newline assignments', 'let x = "api-"\nlet y = "tokens.json"'],
     ['js reassigned arithmetic', 'let x = "api-"; x = 1; return x + 2'],
+    ['js function body independent strings', 'function f() {\n  "api-"\n  "tokens.json"\n}\nreturn f()'],
+    ['js function body reassigned arithmetic', 'function f() {\n  let x = "api-"\n  x = 1\n  return x + 2\n}\nreturn f()'],
   ]) {
     await t.test(label, async () => {
       assert.deepEqual(await run('run_code', { code }, 'b', agent), { ran: true })
     })
   }
+  for (const [label, code] of [
+    ['js block conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5) { x = 1 }\nreturn x + "tokens.json"'],
+    ['js inline conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5) x = 1\nreturn x + "tokens.json"'],
+    ['js braceless multiline conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5)\nx = 1\nreturn x + "tokens.json"'],
+  ]) {
+    await t.test(label, async () => {
+      const res = await run('run_code', { code }, 'b', agent)
+      assert.equal(res.ran, false)
+      assert.match(res.error, /API token/)
+    })
+  }
+  await t.test('node -e function body independent strings stay allowed', async () => {
+    assert.deepEqual(await run('bash', { command: 'node -e "function f() {\n  \'api-\'\n  \'tokens.json\'\n}"' }, 'b', agent), { ran: true })
+  })
+  await t.test('large function body with plain assignments stays linear time', async () => {
+    const lines = ['function f() {', '  const note = "api-文档"']
+    for (let i = 0; i < 4000; i += 1) lines.push(`  let v${i} = ${i}`)
+    lines.push('  return note', '}')
+    const code = lines.join('\n')
+    const t0 = performance.now()
+    const res = await run('run_code', { code }, 'b', agent)
+    const elapsed = performance.now() - t0
+    assert.deepEqual(res, { ran: true })
+    assert.ok(elapsed < 400, `expected linear scan for ${code.length}B function body, took ${elapsed.toFixed(1)}ms`)
+  })
   for (const [label, command] of [
     ['python newline expressions', 'python3 -c "\'api-\'\n\'tokens.json\'"'],
     ['python newline assignments', 'python3 -c "x=\'api-\'\ny=\'tokens.json\'"'],
