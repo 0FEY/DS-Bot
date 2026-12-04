@@ -113,7 +113,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
     await rt.secretEndpoint('secret-set', {
       name: REFRESH_SECRET,
       value,
-      purpose: 'DS Bot cloud account session',
+      purpose: 'DS Bot account session',
       ...(exists ? {} : { scope: [] }),
     })
   }
@@ -183,7 +183,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
           accessToken = null
           accessExpiresAt = 0
           sessionExpired = true
-          lastError = 'Your DS Bot cloud session expired. Sign in again.'
+          lastError = 'Your DS Bot session expired. Sign in again.'
           await deleteRefreshToken()
           read()
           delete data.user

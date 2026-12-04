@@ -138,7 +138,7 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
   const displayError = error || (status?.error ? hostText(status.error) : '')
 
   return h('div', { className: 'bt-cloud-account' },
-    h(Section, { title: t('DS Bot Cloud') },
+    h(Section, { title: t('DS Bot') },
       signedIn
         ? h('div', { className: 'bt-set-row bt-cloud-profile' },
           h('div', { className: 'bt-cloud-identity' },

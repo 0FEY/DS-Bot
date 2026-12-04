@@ -318,13 +318,13 @@ const MOBILE_ZH: Record<string, string> = {
   'APK file is not in the update cache': '安装包不在更新缓存目录中',
   'An update download is already in progress': '已有更新正在下载中',
   'Invalid relay server address': '中转服务器地址无效',
-  'DS Bot Cloud': 'DS Bot 云账号',
+  'DS Bot': 'DS Bot',
   'Zhihu': '知乎',
   'Signed in': '已登录',
   'Sign out': '退出登录',
-  'Sign in with your DS Bot cloud account to use this Relay Server.': '请先登录 DS Bot 云账号以使用此中转服务器。',
-  'Your DS Bot cloud session expired. Sign in again.': '你的 DS Bot 云账号登录已过期，请重新登录。',
-  'Your DS Bot cloud session is no longer valid. Sign in again.': '你的 DS Bot 云账号登录已失效，请重新登录。',
+  'Sign in with your DS Bot account to use this Relay Server.': '请先登录 DS Bot 账号以使用此中转服务器。',
+  'Your DS Bot session expired. Sign in again.': '你的 DS Bot 登录已过期，请重新登录。',
+  'Your DS Bot session is no longer valid. Sign in again.': '你的 DS Bot 登录已失效，请重新登录。',
 }
 
 const systemZh = (): boolean => {

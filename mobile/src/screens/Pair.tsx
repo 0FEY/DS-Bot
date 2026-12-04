@@ -116,7 +116,7 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
         {error ? <Text style={[typeScale.settingsRow, { color: p.danger, marginTop: 12, textAlign: 'center' }]} accessibilityRole="alert">{error}</Text> : null}
         {needsSignIn || cloudSession !== null ? (
           <View style={[styles.cloudCard, { backgroundColor: p.hover }]}>
-            <Text style={[typeScale.small, { color: p.ink2, fontWeight: '600' }]}>{t('DS Bot Cloud')}</Text>
+            <Text style={[typeScale.small, { color: p.ink2, fontWeight: '600' }]}>{t('DS Bot')}</Text>
             {cloudSession ? (
               <View style={styles.cloudRow}>
                 <Text style={[typeScale.settingsRow, { color: p.ink, flex: 1 }]} numberOfLines={1}>

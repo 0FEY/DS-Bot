@@ -136,7 +136,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
   return h('div', { className: 'bt-phone' },
     h(Section, { title: t('Connection') },
       showCloudRow ? h(Row, {
-        label: t('DS Bot Cloud'),
+        label: t('DS Bot'),
         hint: cloudSignedIn
           ? (cloudAuth.user.displayName || cloudAuth.user.email || t('Signed in'))
           : (phone.authRequired ? t('Sign in required for this Relay Server') : t('Not signed in')),
