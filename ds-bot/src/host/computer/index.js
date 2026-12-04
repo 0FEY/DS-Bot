@@ -1050,6 +1050,15 @@ export function install(rt) {
       ...(identity.id !== undefined ? { id: identity.id } : {}),
       ...(identity.executablePath !== undefined ? { path: identity.executablePath } : {}),
     }
+    const revokeAppSubject = (app.id !== undefined && app.path === undefined && normName(app.name) !== '')
+      ? { ...app, matchNoIdName: true }
+      : (app.id === undefined && app.path !== undefined && normName(app.name) !== '')
+        ? { ...app, matchName: true }
+        : app
+    if (flight !== undefined && hasStableIdentity(revokeAppSubject)) {
+      flight.appKeys.clear()
+      for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
+    }
     // The handle record stays, so a retry on it names why it was refused —
     // protected or denied — instead of looking like a revoke. Structured error info
     // on the envelope marks user-driven refusals for the runaway guard (#3003).
@@ -1072,8 +1081,8 @@ export function install(rt) {
     const callMethod = call?.method ?? exec.name
     const levelReason = levelRefusalReason(bot.id, { kind: callKind, method: callMethod }, bot.name)
     if (levelReason !== undefined) return refuse(levelReason)
-    const revokedInFlight = isAppRevoking(bot.id, app)
-      || revokeEpochAdvanced(bot.id, app, flight?.revokeEpochs)
+    const revokedInFlight = isAppRevoking(bot.id, revokeAppSubject)
+      || revokeEpochAdvanced(bot.id, revokeAppSubject, flight?.revokeEpochs)
     if (revokedInFlight) {
       sessionApps.get(sessionId)?.delete(`handle:${handle}`)
       return refuse(`${bot.name} no longer has access to ${app.name}: access was revoked or stopped.`)
@@ -1099,14 +1108,14 @@ export function install(rt) {
         method: callMethod,
         fallbackName: bot.name,
       })
-      const staleBefore = consentProblem(bot.id, app, consent, consent)
+      const staleBefore = consentProblem(bot.id, revokeAppSubject, consent, consent)
       if (staleBefore !== undefined) return refuse(staleBefore)
       const canPersist = flightConsent.legacy
         ? (app.id !== undefined && app.id === nonEmpty(result.bundleId))
         : stableKey !== undefined
       if (flightConsent.answer === 'always' && canPersist) {
         const granted = await recordGrant(bot, app, flightConsent.path, consent)
-        const staleAfter = consentProblem(bot.id, app, consent, consent)
+        const staleAfter = consentProblem(bot.id, revokeAppSubject, consent, consent)
         if (!granted || staleAfter !== undefined) {
           return refuse(staleAfter ?? 'The computer-use consent was no longer valid when its grant was saved.')
         }
@@ -1119,8 +1128,8 @@ export function install(rt) {
       return undefined
     }
     if (decision === 'once' || grantFor(bot, app) !== undefined) return undefined
-    const verdict = await driverConsent(exec, bot, sessionId, app, stableKey !== undefined)
-    if (verdict.allowed !== true) return refuse(verdict.reason, COMPUTER_USER_DENIED_INFO)
+    const verdict = await driverConsent(exec, bot, sessionId, app, stableKey !== undefined, { revokeApp: revokeAppSubject })
+    if (verdict.allowed !== true) return refuse(verdict.reason, verdict.userDenied === true ? COMPUTER_USER_DENIED_INFO : undefined)
     return verdict.notice !== undefined ? { notice: verdict.notice } : undefined
   }
   // ---- On-screen Bot cursor: where a just-finished action pointed ----
@@ -1695,19 +1704,22 @@ export function install(rt) {
   }, { prepend: true })
   // Windows/Linux (and fallback macOS consent): no consent inside the provider, so
   // the first call that targets an app asks through the same card.
-  const driverConsent = async (exec, bot, sessionId, app, persist = hasStableIdentity(app), { gate, postAskSignal } = {}) => {
+  const driverConsent = async (exec, bot, sessionId, app, persist = hasStableIdentity(app), { gate, postAskSignal, revokeApp = app } = {}) => {
     if (levelOf(bot) === 'full') return { allowed: true }
     if (grantFor(bot, app) !== undefined) return { allowed: true }
     const decisions = decisionsOf(bot.id, sessionId)
     const before = decisions.get(app.key)
     if (before === 'once') return { allowed: true }
-    if (before === 'deny') return { allowed: false, reason: `The user did not allow ${bot.name} to use ${app.name} in this conversation.` }
+    if (before === 'deny') return { allowed: false, userDenied: true, reason: `The user did not allow ${bot.name} to use ${app.name} in this conversation.` }
     let outcome
     if (gate !== undefined) gate.waitingAsk = true
     try {
-      outcome = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, signal: exec.signal })
+      outcome = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, revokeApp, signal: exec.signal })
     } finally {
       if (gate !== undefined) gate.waitingAsk = false
+    }
+    if (outcome.cancelled === true) {
+      return { allowed: false, userDenied: false, reason: 'The computer-use consent was cancelled before it could be used.' }
     }
     const answer = outcome.answer
     // The level may have changed while the card was open. Consent answered under the
@@ -1719,21 +1731,21 @@ export function install(rt) {
       method: currentCall?.method ?? exec.name,
       fallbackName: bot.name,
     })
-    const staleBefore = consentProblem(bot.id, app, consent, consent)
-    if (staleBefore !== undefined) return { allowed: false, reason: staleBefore }
+    const staleBefore = consentProblem(bot.id, revokeApp, consent, consent)
+    if (staleBefore !== undefined) return { allowed: false, userDenied: false, reason: staleBefore }
     const freshBot = rt.botOf(bot.id)
     if (answer === 'full') return { allowed: true, consent }
     const canPersist = persist && hasStableIdentity(app)
     if (answer === 'always' && canPersist) {
       const granted = await recordGrant(freshBot, app, undefined, consent)
-      const staleAfter = consentProblem(bot.id, app, consent, consent)
+      const staleAfter = consentProblem(bot.id, revokeApp, consent, consent)
       if (!granted || staleAfter !== undefined) {
-        return { allowed: false, reason: staleAfter ?? 'The computer-use consent was no longer valid when its grant was saved.' }
+        return { allowed: false, userDenied: false, reason: staleAfter ?? 'The computer-use consent was no longer valid when its grant was saved.' }
       }
       return { allowed: true, consent }
     }
     decisions.set(app.key, answer === 'deny' ? 'deny' : 'once')
-    if (answer === 'deny') return { allowed: false, reason: `The user did not allow ${bot.name} to use ${app.name}.` }
+    if (answer === 'deny') return { allowed: false, userDenied: true, reason: `The user did not allow ${bot.name} to use ${app.name}.` }
     if (answer === 'always') return { allowed: true, notice: unsavedAlwaysNotice(app.name), consent }
     return { allowed: true, consent }
   }
@@ -1849,7 +1861,10 @@ export function install(rt) {
       }
       return undefined
     }
-    const runDriverConsent = (persist) => driverConsent(exec, bot, sessionId, app, persist, { gate, postAskSignal: combinedSignal })
+    const gateRevokeApp = (app !== undefined && app.id !== undefined && app.path === undefined && normName(app.name) !== '')
+      ? { ...app, matchNoIdName: true }
+      : app
+    const runDriverConsent = (persist) => driverConsent(exec, bot, sessionId, app, persist, { gate, postAskSignal: combinedSignal, revokeApp: gateRevokeApp })
     pendingGates.add(gate)
     let keepLease = false
     try {
@@ -1882,7 +1897,7 @@ export function install(rt) {
           }
           if (decision !== 'once' && grantFor(bot, app) === undefined) {
             const verdict = await runDriverConsent(hasStableIdentity(app))
-            if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
+            if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, ...(verdict.userDenied === true ? { info: COMPUTER_USER_DENIED_INFO } : {}) }
             handoffConsent = verdict.consent
             if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
           }
@@ -1907,7 +1922,7 @@ export function install(rt) {
           return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         } else {
           const verdict = await runDriverConsent(hasStableIdentity(app))
-          if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
+          if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, ...(verdict.userDenied === true ? { info: COMPUTER_USER_DENIED_INFO } : {}) }
           handoffConsent = verdict.consent
           if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
         }

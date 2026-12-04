@@ -2331,3 +2331,65 @@ test('R22: locked DSH bundleId Full card respects path-only revoke, cancelApprov
     assert.equal(resB.isError, false)
   }
 })
+
+test('R23: fallback consentAfterGetApp card matches path-only revoke, driverConsent cancelApprovals does not cache deny, and fallback card clears stale name selector', async (t) => {
+  // P1-1: DSH cached session allow bypasses computerConsent and opens fallback card in consentAfterGetApp
+  // with bundleId only (no path) -> revoking path-only grant aborts and vetoes Full persistence.
+  {
+    const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'Notes', path: notesPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r23-p1-1', token: Symbol('tR23P11') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const task = track(exec, async () => ({ isError: false, value: { appHandle: 'h-r23-cache', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }))
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath }), true)
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false, 'path-only revoke must veto fallback consentAfterGetApp Full card')
+    const res = await task
+    assert.equal(res.isError, true)
+    assert.equal(rt.botOf('w1').computer?.level, 'background')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.level, 'background')
+  }
+
+  // P1-2: driverConsent cancelApprovals must NOT tag CUA_USER_DENIED or cache 'deny' in sessionDecisions.
+  {
+    const { rt, gate } = await boot(t, { level: 'background' })
+    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-r23-drv-cancel-1' })
+    assert.ok(ask !== undefined)
+    rt.cancelApprovals('w1')
+    const first = await pending
+    assert.equal(first.kind, 'deny')
+    assert.equal(first.info, undefined, 'cancelApprovals on driverConsent must NOT tag CUA_USER_DENIED')
+
+    // Retrying the same app in the same Session must open a fresh ask card and allow 'once'.
+    const { pending: pending2, ask: ask2 } = await openAsk(rt, gate, { callId: 'c-r23-drv-cancel-2' })
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'once' }), true)
+    assert.equal(await pending2, 'allowed')
+  }
+
+  // P2: Fallback consentAfterGetApp card for getApp('Notes') returning com.other.Notes clears stale
+  // selector:notes so revoking com.apple.Notes does not abort com.other.Notes.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+    const execOther = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-r23-other', token: Symbol('tR23Other') }
+    assert.equal((await gate(execOther, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const taskOther = track(execOther, async () => ({ isError: false, value: { appHandle: 'h-r23-other', name: 'Notes', bundleId: 'com.other.Notes', running: true } }))
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const askOther = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+    assert.equal(execOther.signal?.aborted, false, 'revoking com.apple.Notes must not abort fallback card for com.other.Notes')
+    assert.equal(await rt.computerEndpoint('app-answer', { id: askOther.id, answer: 'once' }), true)
+    const resOther = await taskOther
+    assert.equal(resOther.isError, false)
+    assert.equal(resOther.value?.appHandle, 'h-r23-other')
+  }
+})
