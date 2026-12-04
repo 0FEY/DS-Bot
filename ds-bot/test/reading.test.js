@@ -264,6 +264,13 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
     }]
   }
 
+  const mutated = new Set()
+  let moCallback = null
+  class MockMutationObserver {
+    constructor(cb) { moCallback = cb }
+    observe(target) { mutated.add(target) }
+    disconnect() { mutated.clear() }
+  }
   const mod = { exports: {} }
   runInNewContext(outputFiles[0].text, {
     module: mod,
@@ -271,6 +278,7 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
     document: doc,
     window: localDom.window,
     ResizeObserver: MockResizeObserver,
+    MutationObserver: MockMutationObserver,
     getComputedStyle: node => localDom.window.getComputedStyle(node),
     setTimeout,
     clearTimeout,
@@ -349,16 +357,17 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
   assert.equal(findClass(updated, 'bt-reading')?.props.style.left, 400)
   assert.equal(pillNode.style.left, '400px')
 
-  // If an existing connected heading updates its content in place (e.g. lazy KaTeX render)
-  // or a new heading is appended, the pill label and outline refresh on the next measure.
+  // Equal-height heading replacement or in-place KaTeX update with ZERO resize and ZERO scroll
+  // must still refresh the pill label and TOC menu via MutationObserver.
+  assert.ok(mutated.has(box), 'visible pill must observe heading mutations inside the active reply')
   stateWrites = 0
   h2.textContent = 'Rendered Fraction 1/2'
   const h3 = localDom.window.document.createElement('h2')
   h3.textContent = 'Appendix'
   h3.getBoundingClientRect = () => ({ top: 900, bottom: 930, left: 400, right: 900 })
   box.appendChild(h3)
-  roCallback([{ target: box }])
-  assert.equal(stateWrites, 1, 'in-place heading text or outline change must refresh React state')
+  moCallback([{ type: 'childList', target: box }])
+  assert.equal(stateWrites, 1, 'heading mutation without resize/scroll must refresh React state')
   const refreshed = render()
   assert.equal(findClass(refreshed, 'bt-reading-label')?.children.join(''), 'Rendered Fraction 1/2')
   // Opening the menu shows both the updated heading text and the newly added section.
@@ -374,9 +383,10 @@ test('sidebar resize updates the mounted pill synchronously via ResizeObserver w
   collectMenu(withMenu)
   assert.deepEqual(menuLabels, ['Intro', 'Rendered Fraction 1/2', 'Appendix'])
 
-  // Cleanup unobserves both box and scroller.
+  // Cleanup unobserves ResizeObserver targets and disconnects MutationObserver.
   stateful.unmount()
   assert.equal(observed.size, 0, 'unmount must unobserve all ResizeObserver targets')
+  assert.equal(mutated.size, 0, 'unmount must disconnect MutationObserver')
 })
 
 test('measureScrollers batches all reads before any commit writes across multiple followers', () => {

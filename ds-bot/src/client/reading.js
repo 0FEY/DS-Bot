@@ -298,6 +298,24 @@ export function ReplyGuide({ box, active }) {
       }
     })
   }, [long, scroller])
+  const activePill = view !== null
+  useEffect(() => {
+    const node = box.current
+    if (!long || !scroller || !activePill || !node || typeof MutationObserver !== 'function') return undefined
+    const syncOutline = () => {
+      const headings = headingsIn(node)
+      headingsRef.current = headings
+      const nextOutline = outlineOf(headings)
+      const top = placeRef.current?.top ?? readingBand(scroller).top
+      const nextCurrent = sectionAt(headings.map(heading => heading.getBoundingClientRect().top), top + PILL + SLACK)
+      setView(prev => (prev && (prev.current !== nextCurrent || !sameOutline(prev.outline, nextOutline))
+        ? { current: nextCurrent, outline: nextOutline }
+        : prev))
+    }
+    const observer = new MutationObserver(syncOutline)
+    observer.observe(node, { childList: true, subtree: true, characterData: true })
+    return () => observer.disconnect()
+  }, [long, scroller, activePill])
   useEffect(() => { if (view === null) setMenu(false) }, [view === null])
   useEffect(() => {
     if (!menu) return undefined
@@ -321,7 +339,8 @@ export function ReplyGuide({ box, active }) {
     if (shown) applyPlace(pill.current, placeRef.current)
   })
   if (!shown || !scroller) return null
-  const outline = shown.outline ?? (box.current ? outlineOf(headingsIn(box.current)) : [])
+  const liveHeadings = box.current ? headingsIn(box.current) : headingsRef.current
+  const outline = box.current ? outlineOf(liveHeadings) : (shown.outline ?? [])
   const toStart = () => {
     setMenu(false)
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP)
