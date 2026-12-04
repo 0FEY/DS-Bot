@@ -67,6 +67,7 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['member-status.js', resolve(lazyClientDir, 'member-status-lazy.js')],
   ['model-menu.js', resolve(lazyClientDir, 'model-menu-lazy.js')],
   ['side-app-card.js', resolve(lazyClientDir, 'side-app-card-lazy.js')],
+  ['reload-recovery.js', resolve(lazyClientDir, 'reload-recovery-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
