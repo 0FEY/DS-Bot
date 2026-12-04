@@ -178,8 +178,23 @@ export function install(rt) {
   const holds = new Map()
   /** @type {Map<string, {botId:string, sessionId:string, appKey?:string, abort:AbortController}>} callId -> in-flight call */
   const inFlight = new Map()
-  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController}>} calls awaiting pre-execute consent or driver setup */
+  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController, waitingAsk?:boolean}>} calls awaiting pre-execute consent, driver setup, or downstream pre-execute hooks */
   const pendingGates = new Set()
+  /** @type {Map<string, {botId:string, stopEpoch:number, takeoverEpoch:number}>} callId -> epochs snapshot from computerGate approval until computerTrack starts */
+  const approvedGates = new Map()
+  const APPROVED_GATES_MAX = 200
+  const noteApprovedGate = (callId, info) => {
+    if (typeof callId !== 'string') return
+    approvedGates.delete(callId)
+    approvedGates.set(callId, info)
+    while (approvedGates.size > APPROVED_GATES_MAX) approvedGates.delete(approvedGates.keys().next().value)
+  }
+  const takeApprovedGate = (callId) => {
+    if (typeof callId !== 'string') return undefined
+    const info = approvedGates.get(callId)
+    if (info !== undefined) approvedGates.delete(callId)
+    return info
+  }
   /** @type {Map<string, string>} callId -> unsaved-always notice from pre-execute consent */
   const pendingNotices = new Map()
   const PENDING_NOTICES_MAX = 100
@@ -272,10 +287,15 @@ export function install(rt) {
   // tracks per-app revokes by key/alias without cancelling grants for unrelated apps.
   let revokeEpochSeq = 0
   const botStopEpochs = new Map()
+  const botTakeoverEpochs = new Map()
   const appRevokeEpochs = new Map()
   const botEpochKey = botId => String(botId ?? '')
   const appEpochKey = (botId, appKey) => `${botEpochKey(botId)}\0${appKey}`
   const botStopEpochOf = botId => botStopEpochs.get(botEpochKey(botId)) ?? 0
+  const botTakeoverEpochOf = botId => botTakeoverEpochs.get(botEpochKey(botId)) ?? 0
+  const markTakeoverEpoch = (botId) => {
+    botTakeoverEpochs.set(botEpochKey(botId), ++revokeEpochSeq)
+  }
   const appRevokeEpochOf = (botId, appKey) => appRevokeEpochs.get(appEpochKey(botId, appKey)) ?? 0
   const revokeKeysOf = (app) => {
     const id = nonEmpty(app?.id)
@@ -1081,8 +1101,10 @@ export function install(rt) {
   const startDriverSession = async (exec, key) => {
     driverSessionSeen.delete(key)
     if (key !== '') driverCursorOff.delete(key)
+    const tool = ctx.tools?.get?.('cua_driver_native__start_session', exec.agent)
+    if (typeof tool?.execute !== 'function') return
     try {
-      const result = await ctx.tools?.get?.('cua_driver_native__start_session', exec.agent)?.execute(key === '' ? {} : { session: key }, exec)
+      const result = await tool.execute(key === '' ? {} : { session: key }, exec)
       if (!exec.signal?.aborted && result?.isError !== true) {
         driverSessionSeen.set(key, Date.now())
       }
@@ -1105,8 +1127,10 @@ export function install(rt) {
   const ensureDriverCursorOff = async (exec, botId) => {
     const session = driverSessionOf(botId)
     if (driverCursorOff.has(session)) return
+    const tool = ctx.tools?.get?.('cua_driver_native__set_agent_cursor_enabled', exec.agent)
+    if (typeof tool?.execute !== 'function') return
     try {
-      const result = await ctx.tools?.get?.('cua_driver_native__set_agent_cursor_enabled', exec.agent)?.execute({ session, enabled: false }, exec)
+      const result = await tool.execute({ session, enabled: false }, exec)
       if (!exec.signal?.aborted && result?.isError !== true) {
         driverCursorOff.add(session)
       }
@@ -1477,20 +1501,26 @@ export function install(rt) {
   }, { prepend: true })
   // Windows/Linux (and fallback macOS consent): no consent inside the provider, so
   // the first call that targets an app asks through the same card.
-  const driverConsent = async (exec, bot, sessionId, app, persist = hasStableIdentity(app)) => {
+  const driverConsent = async (exec, bot, sessionId, app, persist = hasStableIdentity(app), { gate, postAskSignal } = {}) => {
     if (levelOf(bot) === 'full') return { allowed: true }
     if (grantFor(bot, app) !== undefined) return { allowed: true }
     const decisions = decisionsOf(bot.id, sessionId)
     const before = decisions.get(app.key)
     if (before === 'once') return { allowed: true }
     if (before === 'deny') return { allowed: false, reason: `The user did not allow ${bot.name} to use ${app.name} in this conversation.` }
-    const outcome = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, signal: exec.signal })
+    let outcome
+    if (gate !== undefined) gate.waitingAsk = true
+    try {
+      outcome = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, signal: exec.signal })
+    } finally {
+      if (gate !== undefined) gate.waitingAsk = false
+    }
     const answer = outcome.answer
     // The level may have changed while the card was open. Consent answered under the
     // old level must not reopen a window after a downgrade.
     const currentCall = classify(exec.name, exec.arguments)
     const consent = consentForGrant(outcome.consent, {
-      signal: exec.signal,
+      signal: postAskSignal ?? exec.signal,
       kind: currentCall?.kind ?? 'foreground',
       method: currentCall?.method ?? exec.name,
       fallbackName: bot.name,
@@ -1546,12 +1576,14 @@ export function install(rt) {
       return { kind: 'deny', reason: `${bot.name} cannot use ${app.name}: that application is protected.` }
     }
     const gateStopEpoch = botStopEpochOf(bot.id)
+    const gateTakeoverEpoch = botTakeoverEpochOf(bot.id)
     const gateAbort = new AbortController()
     const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false }
     const previousSignal = exec.signal
+    const combinedSignal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
     const gateInterruptedReason = (gateSignal = gateAbort.signal) => {
       const currentBot = rt.botOf(bot.id)
-      if (controlOf(bot.id).state === 'user') {
+      if (controlOf(bot.id).state === 'user' || botTakeoverEpochOf(bot.id) !== gateTakeoverEpoch) {
         return `The user is operating the computer for ${currentBot?.name ?? bot.name}. Wait until they hand it back.`
       }
       if (botStopEpochOf(bot.id) !== gateStopEpoch) {
@@ -1562,14 +1594,7 @@ export function install(rt) {
       }
       return undefined
     }
-    const runDriverConsent = async (persist) => {
-      gate.waitingAsk = true
-      try {
-        return await driverConsent(exec, bot, sessionId, app, persist)
-      } finally {
-        gate.waitingAsk = false
-      }
-    }
+    const runDriverConsent = (persist) => driverConsent(exec, bot, sessionId, app, persist, { gate, postAskSignal: combinedSignal })
     pendingGates.add(gate)
     try {
       let handoffConsent
@@ -1618,7 +1643,7 @@ export function install(rt) {
         }
         const beforeDriverSetup = gateInterruptedReason()
         if (beforeDriverSetup !== undefined) return { kind: 'deny', reason: beforeDriverSetup }
-        exec.signal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
+        exec.signal = combinedSignal
         injectDriverSession(exec, call, bot.id)
         await ensureDriverSession(exec, call)
         const afterDriverSession = gateInterruptedReason()
@@ -1677,11 +1702,18 @@ export function install(rt) {
         currentCtl.state = 'bot'
         currentCtl.waitingFor = undefined
       }
+      exec.signal = combinedSignal
+      const decision = await next()
+      const afterNext = gateInterruptedReason()
+      if (afterNext !== undefined) return { kind: 'deny', reason: afterNext }
+      if (decision?.kind !== 'deny') {
+        noteApprovedGate(exec.callId, { botId: bot.id, stopEpoch: gateStopEpoch, takeoverEpoch: gateTakeoverEpoch })
+      }
+      return decision
     } finally {
       pendingGates.delete(gate)
       exec.signal = previousSignal
     }
-    return next()
   })
 
   // ---- In-flight calls: steps, app records, screenshots, abort ----
@@ -1704,6 +1736,18 @@ export function install(rt) {
     if (call === undefined || sessionId === undefined) return next()
     const botId = rt.selfOf(sessionId)
     if (botId === undefined || !rt.isBotSession(sessionId)) return next()
+    const approved = takeApprovedGate(exec.callId)
+    if (
+      controlOf(botId).state === 'user'
+      || exec.signal?.aborted
+      || (approved !== undefined && (
+        approved.botId !== botId
+        || botStopEpochOf(botId) !== approved.stopEpoch
+        || botTakeoverEpochOf(botId) !== approved.takeoverEpoch
+      ))
+    ) {
+      return { isError: true, error: { message: 'The computer-use action was stopped or cancelled before execution.' } }
+    }
     const app = targetAppOf(exec, call)
     const abort = new AbortController()
     const flight = { botId, sessionId, callId: exec.callId, appKey: app?.key, abort, kind: call.kind, method: call.method ?? exec.name }
@@ -1901,6 +1945,7 @@ export function install(rt) {
     return true
   }
   const takeOver = async (botId) => {
+    markTakeoverEpoch(botId)
     abortCalls(botId)
     leases.releaseBot(botId)
     const ctl = controlOf(botId)

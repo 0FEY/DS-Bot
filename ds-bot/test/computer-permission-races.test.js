@@ -617,7 +617,7 @@ test('stop all cancels a Bot saving an Always grant after its ask card closes an
   const outcome = await pending
   assert.equal(outcome.kind, 'deny')
   assert.equal(reachedNext, false)
-  assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
+  assert.equal(rt.botOf('w1').computer?.apps, undefined)
   assert.equal(rt.computerLive().leases.length, 0)
   save.restore()
 })
@@ -733,5 +733,100 @@ test('aborted driver session init and cursor-off do not poison fresh cache for t
   assert.equal(p2, 'allowed')
   assert.equal(reached, true)
   assert.equal(startCalls, 2)
+  assert.equal(cursorCalls, 1)
+})
+
+test('stop all during downstream async pre-execute hook or pre-execute-to-execute gap blocks execution', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Part 1: stop all while downstream pre-execute hook is awaiting denies the gate and never runs execute.
+  {
+    const downstreamEntered = deferred()
+    const downstreamHold = deferred()
+    const stopChatHold = deferred()
+    rt.stopChat = async () => { await stopChatHold.promise }
+    const exec = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-downstream-stop' }
+    const pending = gate(exec, async () => {
+      downstreamEntered.resolve()
+      await downstreamHold.promise
+      return { kind: 'allow' }
+    })
+    await downstreamEntered.promise
+    const stopping = rt.computerEndpoint('stop', { all: true })
+    // Release downstream hook while stopChat is still pending.
+    downstreamHold.resolve()
+    const decision = await pending
+    assert.equal(decision.kind, 'deny')
+    stopChatHold.resolve()
+    assert.equal(await stopping, true)
+  }
+
+  // Part 2: stop all in the microtask gap between gate approval and computerTrack start refuses execution.
+  {
+    rt.stopChat = async () => {}
+    const exec = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-gap-stop' }
+    const decision = await gate(exec, async () => ({ kind: 'allow' }))
+    assert.equal(decision.kind, 'allow')
+    assert.equal(await rt.computerEndpoint('stop', { all: true }), true)
+    let executed = false
+    const result = await track(exec, async () => { executed = true; return { isError: false, value: 'ok' } })
+    assert.equal(executed, false)
+    assert.equal(result.isError, true)
+    assert.match(result.error.message, /stopped or cancelled/)
+  }
+})
+
+test('takeover then handback during Always grant save vetoes the grant and refuses the old call', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'background' })
+  ctx.sessions = { flush: async () => {} }
+  rt.resolveAgent = async () => ({ session: {}, followup() {} })
+  let reachedNext = false
+  const pending = gate(
+    { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-takeover-handback-grant' },
+    async () => { reachedNext = true; return 'allowed' },
+  )
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  const save = controlTransactionalSaves(rt)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await save.started
+  // Take over AND hand back while recordGrant is still writing.
+  assert.equal(await rt.computerEndpoint('takeover', { botId: 'w1' }), true)
+  assert.equal(await rt.computerEndpoint('handback', { botId: 'w1' }), true)
+  save.release()
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.equal(reachedNext, false)
+  assert.equal(rt.botOf('w1').computer?.apps, undefined, 'old Always grant must not persist after takeover during save')
+  assert.equal(rt.computerLive().leases.length, 0)
+  save.restore()
+})
+
+test('unregistered driver setup tools do not populate fresh cache before registration', async (t) => {
+  const { ctx, gate } = await boot(t, { level: 'full' })
+  let registered = false
+  let startCalls = 0
+  let cursorCalls = 0
+  ctx.tools = {
+    get: (name) => {
+      if (!registered) return undefined
+      if (name === 'cua_driver_native__start_session') {
+        return { execute: async () => { startCalls += 1; return { isError: false } } }
+      }
+      if (name === 'cua_driver_native__set_agent_cursor_enabled') {
+        return { execute: async () => { cursorCalls += 1; return { isError: false } } }
+      }
+      return undefined
+    },
+  }
+  assert.equal(await gate({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-unreg-1' }, async () => 'allowed'), 'allowed')
+  assert.equal(startCalls, 0)
+  assert.equal(cursorCalls, 0)
+
+  // Register tools later: next call must still initialize session and disable cursor.
+  registered = true
+  assert.equal(await gate({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-unreg-2' }, async () => 'allowed'), 'allowed')
+  assert.equal(startCalls, 1)
   assert.equal(cursorCalls, 1)
 })
