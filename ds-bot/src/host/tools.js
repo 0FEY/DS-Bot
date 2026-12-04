@@ -2466,15 +2466,21 @@ export function install(rt) {
               held.disposers.push(dispose)
             }
             ;(held.added ??= new Set()).add(def.name)
+            held.foreign?.delete(def.name)
             held.unlisted.add(def.name)
           } catch (error) {
-            if (/already registered/i.test(String(error?.message ?? error))) continue
+            if (/already registered/i.test(String(error?.message ?? error))) {
+              // Another scope holds the name: retrying cannot free it, so it must not keep the
+              // retry timer alive. The next prompt assembly tries again once that scope lets go.
+              ;(held.foreign ??= new Set()).add(def.name)
+              continue
+            }
             if (held.missed?.has(def.name) === true) continue
             ;(held.missed ??= new Set()).add(def.name)
             rt.warn('ds-bot: team tool %s not added to %s: %s', def.name, id, error)
           }
         }
-        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name))) {
+        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name) && !held.foreign?.has(def.name))) {
           retryBotTools(agent, held)
         } else {
           clearTimeout(held.retryTimer)

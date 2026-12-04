@@ -71,8 +71,13 @@ export async function resolveClient(entry, discovery, redirectUri, fixedPort, st
   if (stored?.clientId) {
     const expired = Number.isFinite(stored.secretExpiresAt) && stored.secretExpiresAt * 1000 <= Date.now()
     const uriMissing = Array.isArray(stored.redirectUris) && !stored.redirectUris.includes(redirectUri)
-    // A stored CIMD client still needs the fixed port its document names.
-    const usable = !expired && !uriMissing && (stored.via !== 'cimd' || fixedPort)
+    // A stored CIMD client still needs the fixed port its document names and AS support;
+    // any other stored client must match the discovered trust scope so a client_secret
+    // never travels to a different issuer or token endpoint origin.
+    const scopeOk = stored.via === 'cimd'
+      ? fixedPort && discovery.metadata?.client_id_metadata_document_supported === true
+      : clientScopeMatches(stored, discovery)
+    const usable = !expired && !uriMissing && scopeOk
     // A confidential client signs the token request with its secret, whether it was
     // registered (DCR) or typed in by hand: without it the AS answers bad_client_secret.
     // A CIMD client is public, so a secret left behind by an earlier DCR client must not
@@ -110,6 +115,7 @@ export async function resolveClient(entry, discovery, redirectUri, fixedPort, st
       clientSecret: full.client_secret,
       redirectUris: full.redirect_uris ?? [redirectUri],
       secretExpiresAt: full.client_secret_expires_at,
+      ...clientTrustScope(discovery),
     }
     await persist?.(info)
     return { via: 'dcr', clientInformation: { client_id: full.client_id, ...(full.client_secret ? { client_secret: full.client_secret } : {}) } }
@@ -153,7 +159,18 @@ const invalidGrant = (error) => {
 }
 export { invalidGrant }
 
-export async function refreshTokens(discovery, clientInformation, refreshToken, { scope, fetch: request = fetch } = {}) {
+export async function refreshTokens(discovery, clientInformation, refreshToken, { scope, expectedTokenEndpointOrigin, fetch: request = fetch } = {}) {
+  // Defense-in-depth: verify the exact token endpoint origin the SDK will post
+  // to right before any refresh_token or client_secret leaves the process.
+  const actualOrigin = tokenEndpointOrigin(discovery?.authorizationServerUrl, discovery?.metadata)
+  const allowedOrigin = typeof expectedTokenEndpointOrigin === 'string' && expectedTokenEndpointOrigin !== ''
+    ? expectedTokenEndpointOrigin
+    : typeof discovery?.tokenEndpointOrigin === 'string' && discovery.tokenEndpointOrigin !== ''
+      ? discovery.tokenEndpointOrigin
+      : originOf(discovery?.authorizationServerUrl)
+  if (actualOrigin === undefined || allowedOrigin === undefined || actualOrigin !== allowedOrigin) {
+    throw lockError()
+  }
   const { refreshAuthorization } = await loadMcpClient()
   return refreshAuthorization(discovery.authorizationServerUrl, {
     metadata: discovery.metadata,
@@ -165,11 +182,113 @@ export async function refreshTokens(discovery, clientInformation, refreshToken, 
   })
 }
 
+export const originOf = (url) => {
+  if (typeof url !== 'string' || url === '') return undefined
+  try { return new URL(url).origin } catch { return undefined }
+}
+
+// Where the SDK sends the token request — the only traffic carrying the
+// refresh token and client secret. `metadata.token_endpoint` wins and the SDK
+// defaults to `/token` on the authorization server.
+export const tokenEndpointOrigin = (authorizationServerUrl, metadata) => {
+  try {
+    const endpoint = metadata?.token_endpoint !== undefined
+      ? metadata.token_endpoint
+      : new URL('/token', authorizationServerUrl)
+    return new URL(endpoint).origin
+  } catch {
+    return undefined
+  }
+}
+
+// The SDK's issuer comparison: exact, tolerating one trailing slash either way.
+const issuersMatch = (a, b) => typeof a === 'string' && typeof b === 'string' && (a === b || (a.endsWith('/') && a.slice(0, -1) === b) || (b.endsWith('/') && b.slice(0, -1) === a))
+
+export const clientTrustScope = (discovery) => {
+  const authorizationServerOrigin = originOf(discovery?.authorizationServerUrl)
+  const tokenOrigin = tokenEndpointOrigin(discovery?.authorizationServerUrl, discovery?.metadata)
+  const issuer = typeof discovery?.metadata?.issuer === 'string' && discovery.metadata.issuer !== ''
+    ? discovery.metadata.issuer
+    : undefined
+  return {
+    ...(authorizationServerOrigin !== undefined ? { authorizationServerOrigin } : {}),
+    ...(issuer !== undefined ? { issuer } : {}),
+    ...(tokenOrigin !== undefined ? { tokenEndpointOrigin: tokenOrigin } : {}),
+  }
+}
+
+export const clientScopeMatches = (stored, discovery) => {
+  const current = clientTrustScope(discovery)
+  if (current.authorizationServerOrigin === undefined || current.tokenEndpointOrigin === undefined) return false
+  const hasAsOrigin = typeof stored?.authorizationServerOrigin === 'string' && stored.authorizationServerOrigin !== ''
+  const hasIssuer = typeof stored?.issuer === 'string' && stored.issuer !== ''
+  const hasTokenOrigin = typeof stored?.tokenEndpointOrigin === 'string' && stored.tokenEndpointOrigin !== ''
+  if (!hasAsOrigin && !hasIssuer && !hasTokenOrigin) {
+    // Any confidential client (DCR or manual) without a recorded trust scope
+    // cannot prove its client_secret belongs to this authorization server.
+    if (typeof stored?.clientSecret === 'string' && stored.clientSecret !== '') return false
+    return true
+  }
+  if (hasAsOrigin && stored.authorizationServerOrigin !== current.authorizationServerOrigin) return false
+  if (hasTokenOrigin && stored.tokenEndpointOrigin !== current.tokenEndpointOrigin) return false
+  if (hasIssuer && !issuersMatch(current.issuer, stored.issuer)) return false
+  if (!hasTokenOrigin && hasAsOrigin && current.tokenEndpointOrigin !== stored.authorizationServerOrigin) return false
+  return true
+}
+
+// Fail-closed: a connected row's refresh must never carry the refresh token or
+// client secret to an origin or issuer the sign-in did not establish.
+export const lockError = () => {
+  const error = new Error('The service changed its sign-in server identity. Tokens were not sent. Connect the service again.')
+  error.code = 'oauth-lock'
+  return error
+}
+
+const discoveryError = () => {
+  const error = new Error('Could not verify the sign-in server metadata. Tokens were not sent.')
+  error.code = 'oauth-discovery'
+  return error
+}
+
 // Re-discovers AS metadata for a stored authorization server (after a restart).
+// Sign-ins from the lock onward pin the issuer and the token endpoint origin:
+// re-discovery must load valid metadata and prove both match, failing closed on
+// missing/invalid metadata rather than letting the SDK default to `${asUrl}/token`.
+// Legacy rows connected before pins existed only know the authorization server,
+// so on both strict and fallback paths their token endpoint must stay on the
+// authorization server's own origin; cross-origin token endpoints require a fresh
+// sign-in that establishes an explicit pin.
 export async function rediscover(stored, { fetch: request = fetch } = {}) {
+  const asOrigin = originOf(stored?.authorizationServerUrl)
+  const hasIssuerPin = typeof stored?.issuer === 'string' && stored.issuer !== ''
+  const hasOriginPin = typeof stored?.tokenEndpointOrigin === 'string' && stored.tokenEndpointOrigin !== ''
+  const pinned = hasIssuerPin || hasOriginPin
+  const expectedOrigin = hasOriginPin ? stored.tokenEndpointOrigin : asOrigin
+  if (asOrigin === undefined || expectedOrigin === undefined) throw lockError()
+
   const send = timed(request)
   const metadata = await authorizationServerMetadata(stored.authorizationServerUrl, send)
-  return { authorizationServerUrl: stored.authorizationServerUrl, metadata, resource: stored.resource, scope: stored.scope }
+  if (metadata === undefined) {
+    if (pinned) throw discoveryError()
+    return {
+      authorizationServerUrl: stored.authorizationServerUrl,
+      metadata: undefined,
+      resource: stored.resource,
+      scope: stored.scope,
+      tokenEndpointOrigin: expectedOrigin,
+    }
+  }
+  const endpointOrigin = tokenEndpointOrigin(stored.authorizationServerUrl, metadata)
+  if (endpointOrigin === undefined || endpointOrigin !== expectedOrigin) throw lockError()
+  if (hasIssuerPin && !issuersMatch(metadata.issuer, stored.issuer)) throw lockError()
+  if (hasOriginPin && (typeof metadata.token_endpoint !== 'string' || metadata.token_endpoint === '')) throw lockError()
+  return {
+    authorizationServerUrl: stored.authorizationServerUrl,
+    metadata,
+    resource: stored.resource,
+    scope: stored.scope,
+    tokenEndpointOrigin: expectedOrigin,
+  }
 }
 
 // --- GitHub device flow -------------------------------------------------
