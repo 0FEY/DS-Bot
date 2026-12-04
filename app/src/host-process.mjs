@@ -2,6 +2,7 @@
 // Follows DeepSeek Harness apps/desktop/src/host-process.ts (MIT); see NOTICE.
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { isSparseMacPath, mergeLoginShellPath, resolveLoginShellPath } from './login-shell-env.mjs'
 
 const STDERR_TAIL_CHARS = 8 * 1024
 
@@ -56,10 +57,12 @@ export class HostProcess {
   #stderr = ''
   #stopping = false
   #failed = false
+  #probeAbort
+  #rejectReady
   #messageListeners = new Set()
 
   /**
-   * @param {{ entry: string, cwd: string, env: NodeJS.ProcessEnv, pnpm: string, onFailure: (error: Error) => void, output?: (stream: 'stdout' | 'stderr', text: string) => void, redactOutput?: boolean }} options
+   * @param {{ entry: string, cwd: string, env: NodeJS.ProcessEnv, pnpm: string, onFailure: (error: Error) => void, output?: (stream: 'stdout' | 'stderr', text: string) => void, redactOutput?: boolean, resolveLoginPath?: (options: { env: NodeJS.ProcessEnv, signal: AbortSignal }) => Promise<string | undefined> }} options
    *   `onFailure` receives the first unexpected failure, also after the Host was ready. `output`
    *   takes the Host's output with the launch token hidden (unless `redactOutput: false`); by default it goes to this process's.
    */
@@ -71,33 +74,60 @@ export class HostProcess {
    */
   start() {
     this.#ready ??= new Promise((resolve, reject) => {
-      const { entry, cwd, env, pnpm, output = (stream, text) => { process[stream].write(text) }, redactOutput = true } = this.#options
-      const child = spawn(hostExecutable(env.DS_BOT_RUNTIME_DIR, this.#platform), ['--expose-internals', entry, pnpm], {
-        cwd, env: { ...scrubHostEnv(env), ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      })
-      this.#child = child
-      child.stdout.setEncoding('utf8')
-      child.stderr.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => { output('stdout', redactOutput ? redact(chunk) : chunk) })
-      child.stderr.on('data', (chunk) => {
-        output('stderr', redactOutput ? redact(chunk) : chunk)
-        this.#stderr = (this.#stderr + chunk).slice(-STDERR_TAIL_CHARS)
-      })
-      child.on('message', (message) => {
-        for (const listener of this.#messageListeners) listener(message)
-        if (message?.type === 'ready') resolve({ url: message.url, injections: message.injections })
-        else if (message?.type === 'checked') resolve({ unreadable: message.unreadable })
-        else if (message?.type === 'fatal') this.#fail(new Error(withLogTail(message.message, this.#stderr)), reject)
-      })
-      child.once('error', (error) => { this.#fail(error, reject) })
-      this.#exit = new Promise((done) => {
-        child.once('close', (code, signal) => {
-          this.#fail(new Error(withLogTail(hostStoppedMessage(code, signal), this.#stderr)), reject)
-          done()
-        })
-      })
+      this.#rejectReady = reject
+      void this.#start(resolve, reject).catch((error) => { this.#fail(error, reject) })
     })
     return this.#ready
+  }
+
+  async #start(resolve, reject) {
+    const { entry, cwd, env, pnpm, output = (stream, text) => { process[stream].write(text) }, redactOutput = true, resolveLoginPath = resolveLoginShellPath } = this.#options
+    const baseEnv = scrubHostEnv(env)
+    const childEnv = { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' }
+    if (this.#stopping) {
+      this.#fail(new Error('The DSH Host start was stopped'), reject)
+      return
+    }
+    if (this.#platform === 'darwin' && isSparseMacPath(baseEnv.PATH)) {
+      const probeAbort = new AbortController()
+      this.#probeAbort = probeAbort
+      let loginPath
+      try {
+        loginPath = await resolveLoginPath({ env: baseEnv, signal: probeAbort.signal })
+      } catch { /* a PATH probe must never fail Host startup */ }
+      finally {
+        if (this.#probeAbort === probeAbort) this.#probeAbort = undefined
+      }
+      if (this.#stopping) {
+        this.#fail(new Error('The DSH Host start was stopped'), reject)
+        return
+      }
+      if (typeof loginPath === 'string' && loginPath !== '') childEnv.PATH = mergeLoginShellPath(loginPath, baseEnv.PATH)
+    }
+    const child = spawn(hostExecutable(env.DS_BOT_RUNTIME_DIR, this.#platform), ['--expose-internals', entry, pnpm], {
+      cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    this.#child = child
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { output('stdout', redactOutput ? redact(chunk) : chunk) })
+    child.stderr.on('data', (chunk) => {
+      output('stderr', redactOutput ? redact(chunk) : chunk)
+      this.#stderr = (this.#stderr + chunk).slice(-STDERR_TAIL_CHARS)
+    })
+    child.on('message', (message) => {
+      for (const listener of this.#messageListeners) listener(message)
+      if (message?.type === 'ready') resolve({ url: message.url, injections: message.injections })
+      else if (message?.type === 'checked') resolve({ unreadable: message.unreadable })
+      else if (message?.type === 'fatal') this.#fail(new Error(withLogTail(message.message, this.#stderr)), reject)
+    })
+    child.once('error', (error) => { this.#fail(error, reject) })
+    this.#exit = new Promise((done) => {
+      child.once('close', (code, signal) => {
+        this.#fail(new Error(withLogTail(hostStoppedMessage(code, signal), this.#stderr)), reject)
+        done()
+      })
+    })
   }
 
   onMessage(listener) { this.#messageListeners.add(listener); return () => this.#messageListeners.delete(listener) }
@@ -114,8 +144,14 @@ export class HostProcess {
    */
   async stop({ now = false } = {}) {
     const child = this.#child
-    if (child === undefined) return
+    const probeAbort = this.#probeAbort
+    if (child === undefined && probeAbort === undefined) return
     this.#stopping = true
+    if (probeAbort !== undefined) {
+      probeAbort.abort()
+      if (this.#rejectReady !== undefined) this.#fail(new Error('The DSH Host start was stopped'), this.#rejectReady)
+    }
+    if (child === undefined) return
     if (now) child.kill()
     else {
       if (child.connected) child.send({ type: 'shutdown' }, (error) => { if (error) console.error(error) })
