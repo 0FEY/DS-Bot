@@ -1342,7 +1342,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // The loopback MCP server for one live session; tools/call lands in its event queue.
   // `tools` lists the current turn's tools; the server outlives the turn that
   // started it, so tools/list reads the latest one.
-  async ensureMcp(live, tools, cwd = live.cwd) {
+  async ensureMcp(live, tools, cwd = live.cwd, signal) {
     const isLiveOwned = () => !live.dead && !this.disposed
       && (live.sessionId === undefined
         || (live._registered === true
@@ -1437,7 +1437,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.servedToolSig = priorServedSig ?? currentSig
         live.notifiedToolSig = undefined
         if (live.servedToolSig !== currentSig && (claimed.mcp.streams?.size ?? 0) > 0) {
-          if (claimed.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = currentSig
+          try {
+            if (claimed.mcp.notifyToolsChanged() > 0) live.notifiedToolSig = currentSig
+          } catch {}
         }
         return true
       }
@@ -1445,9 +1447,11 @@ export class LocalAgentAdapter extends LlmAdapter {
       const retained = await live.engine?.claimRetainedMcp?.(live.sessionId, {
         cwd,
         cliSessionId: live.cliSessionId,
+        signal,
         canClaim: isLiveOwned,
         onClaimed: (claimed) => {
           claimedAttached = attachClaimed(claimed)
+          return claimedAttached
         },
       })
       if (retained !== undefined) {
@@ -1479,7 +1483,21 @@ export class LocalAgentAdapter extends LlmAdapter {
           await this.registerClosingSession(live.sessionId, teardown)
           throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed while claiming MCP.`, 'LOCAL_AGENT_EXIT'), live)
         }
-        if (!attachClaimed(retained)) {
+        let fallbackAttached = false
+        try {
+          fallbackAttached = attachClaimed(retained)
+        } catch (error) {
+          const kept = live.engine?.reRetainMcp?.(live.sessionId, retained, retained.mcp, {
+            servedToolSig: retained.mcp.lastServedToolSig ?? retained.servedToolSig,
+          }) === true
+          if (!kept) retained.mcp.close()
+          throw error
+        }
+        if (!fallbackAttached) {
+          const kept = live.engine?.reRetainMcp?.(live.sessionId, retained, retained.mcp, {
+            servedToolSig: retained.mcp.lastServedToolSig ?? retained.servedToolSig,
+          }) === true
+          if (!kept) retained.mcp.close()
           throw toLlmError(live.closeFailure?.error ?? new LlmError(`${liveName} session closed while claiming MCP.`, 'LOCAL_AGENT_EXIT'), live)
         }
         return retained.mcp
@@ -1639,7 +1657,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       ? await this.openCwdFor(live, sessionId)
       : live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId), cwd)
+    const mcp = await this.ensureMcp(live, () => this.deps.toolsFor(options, sessionId), cwd, options.signal)
     const extraDirs = this.deps.extraDirsFor?.(sessionId) ?? []
     const extraDirsSig = JSON.stringify(extraDirs)
     // Claude Code takes extra workspace roots as `--add-dir` spawn flags, so when a
@@ -2007,7 +2025,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   // started, or the prompt is away. The caller waits for it before reading the CLI,
   // so a steer that fails after the finished turn's `done` arrived still gets a turn
   // of its own instead of being read as this turn's end (#1513).
-  sendInput(live, input, signal, effort, settled, flushedContext) {
+  sendInput(live, input, signal, effort, settled, flushedContext, { onDispatch } = {}) {
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     const steerInput = typeof input === 'string' ? input : blocks
     live.mute = false
@@ -2030,19 +2048,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.engine.canSteer?.(live.engineSession) === false) {
         this.discardTurnOutput(live)
         live.continuation = undefined
-        return this.startTurn(live, body, signal, effort)
+        return this.startTurn(live, body, signal, effort, { onDispatch })
       }
       // The turn's id has to be known before the stream reads the CLI, or the finished
       // turn's own `done` would be read as this turn's end.
       const recover = () => {
         this.discardTurnOutput(live)
         live.continuation = undefined
-        return this.startTurn(live, body, signal, effort)
+        return this.startTurn(live, body, signal, effort, { onDispatch })
       }
       try {
         live.turnConfirmed = false
         return Promise.resolve(live.engine.steer?.(live.engineSession, steerInput))
           .then(() => {
+            onDispatch?.()
             const hadFlushed = live.flushedContext !== undefined
             live.turnConfirmed = true
             live.flushedContext = undefined
@@ -2056,7 +2075,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
-    this.startTurn(live, blocks, signal, effort)
+    this.startTurn(live, blocks, signal, effort, { onDispatch })
     return Promise.resolve()
   }
 
@@ -2066,7 +2085,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   // Codex resolves on acceptance; ACP resolves only when the entire turn ends.
-  startTurn(live, input, signal, effort, { preserveReadOnlyRetry = false } = {}) {
+  startTurn(live, input, signal, effort, { preserveReadOnlyRetry = false, onDispatch } = {}) {
     if (live.dead || signal?.aborted) return Promise.resolve()
     if (live.stopped) {
       this.discardTurnOutput(live)
@@ -2085,7 +2104,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     // events carry another id and are dropped instead of answering this one (#1513).
     live.turnTag = undefined
     try {
-      const started = Promise.resolve(live.engine.prompt(live.engineSession, blocks, { signal, effort, onProgress: live.scheduleIdle }))
+      const promptOpts = live.spec.kind === 'acp'
+        ? { signal, effort, onProgress: live.scheduleIdle, onDispatch }
+        : { signal, effort, onProgress: live.scheduleIdle }
+      if (live.spec.kind !== 'acp') onDispatch?.()
+      const started = Promise.resolve(live.engine.prompt(live.engineSession, blocks, promptOpts))
         .then((turnId) => {
           if (live.spec.kind === 'codex') {
             const hadFlushed = live.flushedContext !== undefined
@@ -2525,9 +2548,10 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       return await this.maintain(sessionId, signal, async (live, effectiveSignal) => {
         effectiveSignal?.throwIfAborted()
-        await this.sendInput(live, text, effectiveSignal)
+        await this.sendInput(live, text, effectiveSignal, undefined, undefined, undefined, {
+          onDispatch: () => { promptDispatched = true },
+        })
         effectiveSignal?.throwIfAborted()
-        promptDispatched = true
         return this.meter(live, await this.collect(live, () => this.take(live), effectiveSignal)).text
       })
     } catch (error) {
@@ -2861,6 +2885,9 @@ export class LocalAgentAdapter extends LlmAdapter {
           syncClaimedGeneration(meta)
           live.pendingAttachMeta = meta
         }
+      }
+      if (live.spec.kind === 'acp' && signal !== undefined) {
+        openArgs.signal = signal
       }
       const openAttempt = live.engine.open(sessionId, openArgs)
       live.openPromise = openAttempt

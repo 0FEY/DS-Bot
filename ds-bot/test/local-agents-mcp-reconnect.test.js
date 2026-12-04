@@ -2080,7 +2080,11 @@ for (const closeKind of ['closeSession', 'closeRoute', 'dispose']) {
     const rpcsBeforeResume = readRpcs().length
     const noteRejected = assert.rejects(
       notePromise,
-      { code: closeKind === 'dispose' ? 'NO_ADAPTER' : 'LOCAL_AGENT_EXIT' },
+      (error) => {
+        assert.equal(error?.code, closeKind === 'dispose' ? 'NO_ADAPTER' : 'LOCAL_AGENT_EXIT')
+        assert.equal(error?.reachedCli, false, 'note() closed during holdMode before session/prompt must report reachedCli=false')
+        return true
+      },
     )
     releaseOpen()
 
@@ -2350,7 +2354,11 @@ for (const closeKind of ['closeSession', 'closeRoute', 'dispose']) {
     const notePromise = adapter.note('a', 'must not reach cli', AbortSignal.timeout(10_000))
     const noteRejected = assert.rejects(
       notePromise,
-      { code: closeKind === 'dispose' ? 'NO_ADAPTER' : 'LOCAL_AGENT_EXIT' },
+      (error) => {
+        assert.equal(error?.code, closeKind === 'dispose' ? 'NO_ADAPTER' : 'LOCAL_AGENT_EXIT')
+        assert.equal(error?.reachedCli, false, 'note() closed during holdMode before session/prompt must report reachedCli=false')
+        return true
+      },
     )
     await holdPaused
 
@@ -2510,3 +2518,214 @@ for (const claimMode of ['sync-handoff', 'deferred-without-callback']) {
     assert.ok(closeIdx < loadIdx, `expected session/close (${closeIdx}) strictly before session/load (${loadIdx})`)
   })
 }
+
+test('R6 P1-2: toolsFor throw during claimRetainedMcp keeps retained MCP owned for retry and dispose cleanup', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r6-p1-2-')))
+  const records = {}
+  let failToolsOnce = false
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    toolsFor: () => {
+      if (failToolsOnce) {
+        failToolsOnce = false
+        throw new Error('transient tool catalog failure')
+      }
+      return [{ name: 'message_bot', description: 'Message another Bot', parameters: { type: 'object', properties: { to: { type: 'string' }, message: { type: 'string' } } } }]
+    },
+    acpArgs: ['--keep-loaded-mcp'],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const useTool = async (id, messages, replyId, result) => {
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const reply = toolResult(replyId, call.calls[0].id, result)
+    const answer = await send(id, [...messages, reply])
+    assert.equal(answer.text, `tool said: ${result}`)
+    return [...messages, reply]
+  }
+
+  const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'first')
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const sharedEngine = liveA.engine
+  const sharedPid = sharedEngine.child.pid
+  const mcpA = liveA.mcp
+
+  await adapter.closeLive(liveA, { idle: true })
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+  assert.equal(mcpA.server.listening, true)
+
+  // First reopen throws inside live.tools() during onClaimed: retained entry must stay owned in retainedMcps.
+  failToolsOnce = true
+  await assert.rejects(
+    send('a', [...hA1, user('m3', 'call-tool')]),
+    /transient tool catalog failure/,
+  )
+  assert.equal(sharedEngine.retainedMcps.has('a'), true, 'retained entry must remain owned when onClaimed throws')
+  assert.equal(sharedEngine.retainedMcps.get('a')?.mcp, mcpA)
+  assert.equal(mcpA.server.listening, true)
+
+  // Retry succeeds by reclaiming and rebinding the exact same MCP listener.
+  const hA2 = await useTool('a', [...hA1, user('m4', 'call-tool')], 'm5', 'after-retry')
+  assert.equal(adapter.live.get('a')?.mcp, mcpA, 'retry must reclaim the retained MCP rather than detaching or leaking it')
+  assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+
+  // Repeat failure without retry: dispose() must close the retained MCP listener cleanly.
+  await adapter.closeLive(adapter.live.get('a'), { idle: true })
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+  failToolsOnce = true
+  await assert.rejects(
+    send('a', [...hA2, user('m6', 'call-tool')]),
+    /transient tool catalog failure/,
+  )
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+  await adapter.dispose()
+  assert.equal(mcpA.server.listening, false, 'dispose() must close retained MCP after failed claim')
+})
+
+test('R6 P1-3: local session/close timeout keeps unload barrier active until delayed CLI close finishes', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r6-p1-3-')))
+  const recordFile = join(cwd, 'rpc.jsonl')
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    acpArgs: ['--keep-loaded-mcp', '--delay-session-close=220', '--record', recordFile],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const useTool = async (id, messages, replyId, result) => {
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const reply = toolResult(replyId, call.calls[0].id, result)
+    const answer = await send(id, [...messages, reply])
+    assert.equal(answer.text, `tool said: ${result}`)
+    return [...messages, reply]
+  }
+  const readRpcs = () => {
+    try {
+      return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    } catch {
+      return []
+    }
+  }
+
+  const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'before-slow-close')
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const sharedEngine = liveA.engine
+  const sharedPid = sharedEngine.child.pid
+  const savedCliId = records.a.cliSessionId
+  const mcpA = liveA.mcp
+
+  await adapter.closeLive(liveA, { idle: true })
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+  // Shorten local close timeout below CLI's 220ms session/close delay.
+  sharedEngine.closeTimeoutMs = 40
+  const rpcStart = readRpcs().length
+  const closeStart = Date.now()
+  await adapter.closeSession('a')
+  const closeElapsed = Date.now() - closeStart
+  assert.ok(closeElapsed < 180, `closeSession() should not hang past local closeTimeoutMs (took ${closeElapsed}ms)`)
+  assert.equal(sharedEngine.hasPendingUnload(sharedEngine.peer, savedCliId), true, 'unload barrier must stay active after local close timeout')
+
+  // Immediately reopen while delayed session/close is still running on the CLI.
+  // The reopen must wait for the delayed close, then session/load with a fresh MCP, and team tools must succeed.
+  await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'after-delayed-close')
+  assert.equal(mcpA.server.listening, false, 'old retained MCP must close once delayed session/close completes')
+  assert.notEqual(adapter.live.get('a')?.mcp, mcpA)
+  assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+
+  const sessionRpcs = readRpcs().slice(rpcStart).filter(entry => entry.pid === sharedPid && entry.params?.sessionId === savedCliId)
+  const closeIdx = sessionRpcs.findIndex(entry => entry.method === 'session/close')
+  const loadIdx = sessionRpcs.findIndex(entry => entry.method === 'session/load')
+  assert.notEqual(closeIdx, -1)
+  assert.notEqual(loadIdx, -1)
+  assert.ok(closeIdx < loadIdx, `delayed session/close (${closeIdx}) must precede reopen session/load (${loadIdx})`)
+})
+
+test('R6 P2: cancelling note() aborts in-flight open() config RPC and releases maintenance barrier immediately', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r6-p2-')))
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    acpArgs: ['--keep-loaded-mcp'],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const useTool = async (id, messages, replyId, result) => {
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const reply = toolResult(replyId, call.calls[0].id, result)
+    const answer = await send(id, [...messages, reply])
+    assert.equal(answer.text, `tool said: ${result}`)
+    return [...messages, reply]
+  }
+
+  const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'initial')
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const sharedEngine = liveA.engine
+  const mcpA = liveA.mcp
+  await adapter.closeLive(liveA, { idle: true })
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+
+  // Block the post-session/load mode config RPC until aborted (simulating a hung/slow config reply).
+  const peer = sharedEngine.peer
+  const origRequest = peer.request.bind(peer)
+  let modeRpcEntered
+  const modeRpcStarted = new Promise((resolve) => { modeRpcEntered = resolve })
+  let sawAbortSignal = false
+  let intercepted = false
+  peer.request = (method, params, opts) => {
+    if (!intercepted && method === 'session/set_config_option' && params?.configId === 'mode') {
+      intercepted = true
+      sawAbortSignal = opts?.signal !== undefined
+      modeRpcEntered()
+      return new Promise((_, reject) => {
+        if (opts?.signal?.aborted) { reject(opts.signal.reason ?? new Error('aborted')); return }
+        opts?.signal?.addEventListener('abort', () => reject(opts.signal.reason ?? new Error('aborted')), { once: true })
+      })
+    }
+    return origRequest(method, params, opts)
+  }
+
+  const ac = new AbortController()
+  const startedAt = Date.now()
+  const notePromise = adapter.note('a', 'handoff note', ac.signal)
+  await modeRpcStarted
+  assert.equal(sawAbortSignal, true, 'open() mode config RPC must receive the abort signal')
+
+  ac.abort(new Error('caller cancelled note'))
+  await assert.rejects(notePromise, (error) => {
+    assert.equal(error?.reachedCli, false)
+    return true
+  })
+  const elapsed = Date.now() - startedAt
+  assert.ok(elapsed < 1_000, `note() and maintenance barrier must settle immediately on abort (took ${elapsed}ms)`)
+  assert.equal(adapter.maintainingSessions.has('a'), false, 'maintenance barrier must be released immediately after abort')
+
+  // Retained MCP remains healthy for the next real turn.
+  assert.equal(sharedEngine.retainedMcps.has('a'), true)
+  await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'after-aborted-note')
+  assert.equal(adapter.live.get('a')?.mcp, mcpA)
+})
