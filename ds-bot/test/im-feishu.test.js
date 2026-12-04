@@ -793,6 +793,47 @@ test('a fenced near-limit card does not swallow the answer', async (t) => {
   assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
   assert.ok(body.includes('Which branch?'), 'the question stays')
   assert.ok(body.endsWith('\n— Yes'), 'the answer stays outside the code block')
-  assert.ok(!/```/.test(body.slice(0, -'\n— Yes'.length)), 'no half-open fence is left behind')
-  assert.ok(!body.includes('"**FLAG"'), 'the code line is not cut mid-literal')
+  const kept = body.slice(0, -'\n— Yes'.length)
+  assert.equal((kept.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
+  assert.ok(kept.includes('flag = "**FLAGS**"'), 'the command the card asks about stays whole')
+})
+
+test('a card that holds inline triple backticks keeps its body', async (t) => {
+  // A backtick fence cannot carry a backtick in its info string (CommonMark §4.5), so
+  // ```npm test``` is an inline code span. Read as an opening fence it made the edit cut
+  // everything from it onwards, and a card that was never even trimmed lost its body.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const card = 'Run this?\n```npm test```\n1. Yes\n2. No'
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_11', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_11')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.equal(body, `${card}\n— Yes`, 'the whole card is written back')
+})
+
+test('a CRLF card ending in a code block closes the fence again', async (t) => {
+  // The closing fence was matched with the `\r` still on the line, so a card written on
+  // Windows looked open even when it was closed, and the answer landed inside the block.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const fenced = '\r\n```sh\r\ngit status\r\n```'
+  const prefix = 'Run it?\r\n'
+  const card = prefix + 'z'.repeat(3999 - prefix.length - fenced.length) + fenced
+  assert.equal(Array.from(card).length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_12', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_12')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.endsWith('\n— Yes'), 'the answer stays outside the code block')
+  const keptCrlf = body.slice(0, -'\n— Yes'.length)
+  assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
+  assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
 })

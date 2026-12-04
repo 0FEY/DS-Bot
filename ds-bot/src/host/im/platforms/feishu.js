@@ -681,31 +681,57 @@ function editedBody(text, sentLength) {
   if (room <= 0) return Array.from(tail).slice(-TEXT_LIMIT).join('')
   const head = chunkMarkdown(sent, TEXT_LIMIT).at(-1) ?? ''
   let kept = Array.from(head).slice(0, room).join('')
-  // Trimming the settled chunk to make room for the answer can remove the closing fence
-  // of a card that ends in a code block, swallowing the answer into the fence and
-  // truncating the code line. Drop the whole fenced block instead of leaving it open.
-  const openAt = openFenceStart(kept)
-  if (openAt !== null) kept = Array.from(head.slice(0, openAt).trimEnd()).slice(0, room).join('')
+  // Reserving room for the answer can cut away the closing fence of a card that ends in a
+  // code block. Only that case is repaired: the block has to be closed in `head` and left
+  // open by the trim. A card that was already inside a fence (opened in an earlier chunk),
+  // and a card the trim never touched, are left exactly as they were.
+  const before = openFence(head)
+  const after = openFence(kept)
+  if (before === null && after !== null) kept = keepFence(head, after, room)
   return kept + tail
 }
 
-// Offset of the last fence still open at the end of `text`, or null when all are closed.
-function openFenceStart(text) {
+// The last fence still open at the end of `text`, with where its line starts, or null
+// when every block is closed. A closing fence repeats the marker and carries no info
+// string; a backtick fence whose info string holds a backtick (```` ```npm test``` ````)
+// is an inline code span and opens nothing (CommonMark §4.5). Lines are matched without
+// their CR so a card written on Windows closes where it looks closed.
+function openFence(text) {
   let open = null
   let start = null
   let offset = 0
-  for (const line of text.split('\n')) {
-    const fence = /^([ \t]*)(`{3,}|~{3,})(.*)$/.exec(line)
+  for (const raw of text.split('\n')) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw.endsWith('\r') ? raw.slice(0, -1) : raw)
     if (fence) {
       if (!open) {
-        open = fence[2]
-        start = offset
-      } else if (fence[2][0] === open[0] && fence[2].length >= open.length && fence[3].trim() === '') {
+        if (fence[1][0] === '~' || !fence[2].includes('`')) {
+          open = fence[1]
+          start = offset
+        }
+      } else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') {
         open = null
         start = null
       }
     }
-    offset += line.length + 1
+    offset += raw.length + 1
   }
-  return start
+  return start === null ? null : { start, marker: open }
+}
+
+// The trim cut into a block that was closed before it. The block is what the card asks
+// about — an approval card without its command is worthless — so it is carried whole and
+// the prose before it gives way. When the block alone is over budget it is closed again
+// on a whole line, and only a block with no room left at all is dropped.
+function keepFence(head, { start, marker }, room) {
+  const block = Array.from(head.slice(start))
+  if (block.length <= room) {
+    const prefix = Array.from(head.slice(0, start)).slice(0, room - block.length).join('')
+    // A fence has to start its own line, so the prose stops at the last line break.
+    return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block.join('')
+  }
+  const closing = `\n${marker}`
+  const body = Array.from(head.slice(start)).slice(0, room - closing.length).join('')
+  const cut = body.lastIndexOf('\n')
+  if (cut > 0) return body.slice(0, cut) + closing
+  return Array.from(head.slice(0, start).trimEnd()).slice(0, room).join('')
 }
