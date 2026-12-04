@@ -830,3 +830,75 @@ test('unregistered driver setup tools do not populate fresh cache before registr
   assert.equal(startCalls, 1)
   assert.equal(cursorCalls, 1)
 })
+
+test('stop all catches approved-not-yet-executing calls even after a concurrent observe ends, and track refusal carries content', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Observe call #1 finishes and calls settleControl while observe call #2 is approved
+  // by computerGate and waiting to enter computerTrack.
+  const obs1 = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-obs-1' }
+  const obs2 = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'c-obs-2' }
+  assert.equal((await gate(obs1, async () => ({ kind: 'allow' }))).kind, 'allow')
+  const obs1Hold = deferred()
+  const obs1Started = deferred()
+  const obs1Run = track(obs1, async () => { obs1Started.resolve(); await obs1Hold.promise; return { isError: false, content: [] } })
+  await obs1Started.promise
+
+  assert.equal((await gate(obs2, async () => ({ kind: 'allow' }))).kind, 'allow')
+  obs1Hold.resolve()
+  await obs1Run
+
+  // Even after obs1 finished, obs2 is still tracked via approvedGates so Stop all cancels it.
+  assert.equal(rt.computerLive().bots.w1.state, 'bot')
+  assert.equal(await rt.computerEndpoint('stop', { all: true }), true)
+  let obs2Executed = false
+  const obs2Result = await track(obs2, async () => { obs2Executed = true; return { isError: false, content: [] } })
+  assert.equal(obs2Executed, false)
+  assert.equal(obs2Result.isError, true)
+  assert.equal(Array.isArray(obs2Result.content), true)
+  assert.equal(obs2Result.content[0]?.type, 'text')
+  assert.match(obs2Result.content[0]?.text ?? '', /stopped or cancelled/)
+  assert.equal(rt.computerLive().bots.w1.state, 'idle')
+})
+
+test('downgrading Full to View during downstream pre-execute or before computerTrack refuses click before execution', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Part 1: Full -> View committed while downstream pre-execute hook is awaiting.
+  {
+    const downstreamEntered = deferred()
+    const downstreamHold = deferred()
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-down-pre' }
+    const pending = gate(exec, async () => {
+      downstreamEntered.resolve()
+      await downstreamHold.promise
+      return { kind: 'allow' }
+    })
+    await downstreamEntered.promise
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' }), true)
+    downstreamHold.resolve()
+    const decision = await pending
+    assert.equal(decision.kind, 'deny')
+    assert.match(decision.reason, /cannot run click/)
+    assert.equal(rt.computerLive().leases.length, 0)
+  }
+
+  // Part 2: Full -> View committed in the gap between gate approval and computerTrack entry.
+  {
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' }), true)
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-down-gap' }
+    const decision = await gate(exec, async () => ({ kind: 'allow' }))
+    assert.equal(decision.kind, 'allow')
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' }), true)
+    let executed = false
+    const result = await track(exec, async () => { executed = true; return { isError: false, content: [] } })
+    assert.equal(executed, false)
+    assert.equal(result.isError, true)
+    assert.equal(Array.isArray(result.content), true)
+    assert.equal(result.content[0]?.type, 'text')
+    assert.match(result.content[0]?.text ?? '', /cannot run click/)
+    assert.equal(rt.computerLive().leases.length, 0)
+  }
+})

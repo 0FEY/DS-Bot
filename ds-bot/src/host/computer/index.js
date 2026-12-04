@@ -408,7 +408,13 @@ export function install(rt) {
     if (entry === undefined || entry.state === 'user') return
     if (pendingAsks.size > 0 && [...pendingAsks.values()].some(ask => ask.botId === botId)) return
     if (entry.state !== 'bot' && entry.state !== 'waiting') return
-    if (leases.ofBot(botId).length === 0 && ![...inFlight.values()].some(call => call.botId === botId)) entry.state = 'idle'
+    if (
+      leases.ofBot(botId).length === 0
+      && ![...inFlight.values()].some(call => call.botId === botId)
+      && ![...approvedGates.values()].some(info => info.botId === botId)
+    ) {
+      entry.state = 'idle'
+    }
   }
   const noteStep = (botId, step) => {
     const entry = controlOf(botId)
@@ -1547,6 +1553,29 @@ export function install(rt) {
   // ---- User-presence gating (the desktop app reports idle seconds) ----
   const userBusy = () => userActive !== undefined && Date.now() - userActive.at < USER_ACTIVE_STALE_MS && userActive.idleSeconds * 1000 < IDLE_GATE_MS
 
+  const handoffRefusalReason = (botId, sessionId, call, app, handoffConsent, fallbackName) => {
+    const levelReason = levelRefusalReason(botId, call, fallbackName)
+    if (levelReason !== undefined) return { reason: levelReason }
+    const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
+    if (!requiresAppAuth) return undefined
+    const currentBot = rt.botOf(botId)
+    if (handoffConsent !== undefined) {
+      const staleHandoff = consentProblem(botId, app, handoffConsent, handoffConsent)
+      if (staleHandoff !== undefined) return { reason: staleHandoff }
+    }
+    const currentDecisions = decisionsOf(botId, sessionId)
+    const currentDecision = currentDecisions.get(app.key)
+    if (currentDecision === 'deny') {
+      return { reason: `The user did not allow ${currentBot?.name ?? fallbackName} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
+    }
+    const stillAuthorized = levelOf(currentBot) === 'full'
+      || currentDecision === 'once'
+      || grantFor(currentBot, app) !== undefined
+    if (!stillAuthorized) {
+      return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
+    }
+    return undefined
+  }
   // ---- The guard ----
   ctx.on('tools/pre-execute', async function computerGate(exec, next) {
     if (!isComputerTool(exec.name)) return next()
@@ -1654,26 +1683,9 @@ export function install(rt) {
       }
       const interrupted = gateInterruptedReason()
       if (interrupted !== undefined) return { kind: 'deny', reason: interrupted }
-      const handoffLevelReason = levelRefusalReason(bot.id, call, bot.name)
-      if (handoffLevelReason !== undefined) return { kind: 'deny', reason: handoffLevelReason }
-      const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
-      if (requiresAppAuth) {
-        const currentBot = rt.botOf(bot.id)
-        if (handoffConsent !== undefined) {
-          const staleHandoff = consentProblem(bot.id, app, handoffConsent, handoffConsent)
-          if (staleHandoff !== undefined) return { kind: 'deny', reason: staleHandoff }
-        }
-        const currentDecisions = decisionsOf(bot.id, sessionId)
-        const currentDecision = currentDecisions.get(app.key)
-        if (currentDecision === 'deny') {
-          return { kind: 'deny', reason: `The user did not allow ${currentBot?.name ?? bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
-        }
-        const stillAuthorized = levelOf(currentBot) === 'full'
-          || currentDecision === 'once'
-          || grantFor(currentBot, app) !== undefined
-        if (!stillAuthorized) {
-          return { kind: 'deny', reason: `${currentBot?.name ?? bot.name} no longer has access to ${app.name}.` }
-        }
+      const handoffRefusal = handoffRefusalReason(bot.id, sessionId, call, app, handoffConsent, bot.name)
+      if (handoffRefusal !== undefined) {
+        return { kind: 'deny', reason: handoffRefusal.reason, ...(handoffRefusal.info !== undefined ? { info: handoffRefusal.info } : {}) }
       }
       if (call.kind !== 'observe' && app !== undefined) {
         const held = leases.holderOfApp(app.key)
@@ -1705,14 +1717,31 @@ export function install(rt) {
       exec.signal = combinedSignal
       const decision = await next()
       const afterNext = gateInterruptedReason()
-      if (afterNext !== undefined) return { kind: 'deny', reason: afterNext }
+      const afterNextRefusal = afterNext !== undefined
+        ? { reason: afterNext }
+        : handoffRefusalReason(bot.id, sessionId, call, app, handoffConsent, bot.name)
+      if (afterNextRefusal !== undefined) {
+        if (![...inFlight.values()].some(c => c.botId === bot.id) && ![...approvedGates.values()].some(g => g.botId === bot.id)) {
+          leases.releaseBot(bot.id)
+        }
+        return { kind: 'deny', reason: afterNextRefusal.reason, ...(afterNextRefusal.info !== undefined ? { info: afterNextRefusal.info } : {}) }
+      }
       if (decision?.kind !== 'deny') {
-        noteApprovedGate(exec.callId, { botId: bot.id, stopEpoch: gateStopEpoch, takeoverEpoch: gateTakeoverEpoch })
+        noteApprovedGate(exec.callId, {
+          botId: bot.id,
+          sessionId,
+          stopEpoch: gateStopEpoch,
+          takeoverEpoch: gateTakeoverEpoch,
+          handoffConsent,
+          app,
+          fallbackName: bot.name,
+        })
       }
       return decision
     } finally {
       pendingGates.delete(gate)
       exec.signal = previousSignal
+      settleControl(bot.id)
     }
   })
 
@@ -1737,6 +1766,17 @@ export function install(rt) {
     const botId = rt.selfOf(sessionId)
     if (botId === undefined || !rt.isBotSession(sessionId)) return next()
     const approved = takeApprovedGate(exec.callId)
+    const trackRefuse = (reason, info) => {
+      if (![...inFlight.values()].some(c => c.botId === botId) && ![...approvedGates.values()].some(g => g.botId === botId)) {
+        leases.releaseBot(botId)
+      }
+      settleControl(botId)
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Error: ${reason}` }],
+        error: { message: reason, ...(info === undefined ? {} : { info }) },
+      }
+    }
     if (
       controlOf(botId).state === 'user'
       || exec.signal?.aborted
@@ -1746,9 +1786,22 @@ export function install(rt) {
         || botTakeoverEpochOf(botId) !== approved.takeoverEpoch
       ))
     ) {
-      return { isError: true, error: { message: 'The computer-use action was stopped or cancelled before execution.' } }
+      return trackRefuse('The computer-use action was stopped or cancelled before execution.')
     }
     const app = targetAppOf(exec, call)
+    if (approved !== undefined) {
+      const trackAuthRefusal = handoffRefusalReason(
+        botId,
+        sessionId,
+        call,
+        approved.app ?? app,
+        approved.handoffConsent,
+        approved.fallbackName ?? rt.botOf(botId)?.name ?? 'Bot',
+      )
+      if (trackAuthRefusal !== undefined) {
+        return trackRefuse(trackAuthRefusal.reason, trackAuthRefusal.info)
+      }
+    }
     const abort = new AbortController()
     const flight = { botId, sessionId, callId: exec.callId, appKey: app?.key, abort, kind: call.kind, method: call.method ?? exec.name }
     if (typeof exec.callId === 'string') inFlight.set(exec.callId, flight)
@@ -2295,6 +2348,7 @@ export function install(rt) {
           const ids = new Set([...leases.entries().map(entry => entry.botId),
             ...[...inFlight.values()].map(flight => flight.botId),
             ...[...pendingGates].map(gate => gate.botId),
+            ...[...approvedGates.values()].map(info => info.botId),
             ...[...pendingAsks.values()].map(ask => ask.botId),
             ...[...control.entries()].filter(([, ctl]) => ctl.state === 'bot' || ctl.state === 'waiting').map(([id]) => id)])
           for (const id of ids) cancelBotComputer(id)
@@ -2395,6 +2449,7 @@ export function install(rt) {
     if (typeof sessionId === 'string' && sessionId !== '') {
       for (const call of inFlight.values()) if (call.sessionId === sessionId) return true
       for (const gate of pendingGates) if (gate.sessionId === sessionId) return true
+      for (const info of approvedGates.values()) if (info.sessionId === sessionId) return true
       for (const ask of pendingAsks.values()) if (ask.sessionId === sessionId) return true
     }
     if (typeof botId === 'string' && botId !== '') {
@@ -2402,6 +2457,7 @@ export function install(rt) {
       if (leases.ofBot(botId).length > 0) return true
       for (const call of inFlight.values()) if (call.botId === botId) return true
       for (const gate of pendingGates) if (gate.botId === botId) return true
+      for (const info of approvedGates.values()) if (info.botId === botId) return true
       for (const ask of pendingAsks.values()) if (ask.botId === botId) return true
     }
     return false
