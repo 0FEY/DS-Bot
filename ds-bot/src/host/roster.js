@@ -1108,8 +1108,13 @@ export function install(rt) {
     return bot
   }
 
+  const liveRoom = (id) => {
+    const room = rt.roomOf(id)
+    return room !== undefined && !deletingRooms.has(room.id) ? room : undefined
+  }
+
   async function setFlags(id, { pinned, hidden, sectionId }) {
-    const entry = rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id)
+    const entry = rt.botOf(id) ?? liveRoom(id) ?? rt.own(state.agents, id)
     if (entry === undefined) throw new Error('Unknown conversation')
     if (typeof pinned === 'boolean') entry.pinned = pinned
     if (typeof hidden === 'boolean') entry.hidden = hidden
@@ -1358,7 +1363,7 @@ export function install(rt) {
 
   // `actorId` is the Bot asking, or undefined for the user. Returns what changed, in words.
   async function updateRoom(id, patch, actorId) {
-    const asked = rt.roomOf(id)
+    const asked = liveRoom(id)
     if (asked === undefined) throw new Error('Unknown group chat')
     planRoomChange(asked, patch, actorId)
     const avatar = cleanRoomAvatar(patch.avatar)
@@ -1367,7 +1372,7 @@ export function install(rt) {
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const paths = [...(workDir === undefined ? [] : [workDir]), ...(extraDirs ?? [])]
     const checkFolders = paths.length > 0 ? await rt.prepareRoomFolderCheck(paths) : undefined
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const { members, admin, name, notice, permission } = planRoomChange(room, patch, actorId)
     // The privacy check and the room write must run in the same turn.
@@ -1708,7 +1713,7 @@ export function install(rt) {
   // The shared to-do list of a group lives on the room, so every member reads the same
   // list and deleting the group deletes it with the rest of the room.
   async function addRoomTodo(id, text, by) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
     if (clean === '') throw new Error('Write the to-do first.')
@@ -1724,7 +1729,7 @@ export function install(rt) {
   // Without `done` the item flips; ticking twice is not an error, so two members can
   // act on the same row without a race.
   async function setRoomTodoDone(id, todoId, done, by) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const item = (room.todos ?? []).find(entry => entry.id === todoId)
     if (item === undefined) throw new Error('That to-do is no longer on the list.')
@@ -1744,7 +1749,7 @@ export function install(rt) {
   }
 
   async function removeRoomTodo(id, todoId) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const todos = room.todos ?? []
     const index = todos.findIndex(entry => entry.id === todoId)
@@ -1757,7 +1762,7 @@ export function install(rt) {
   // Open rows stay. A full list is unblocked by dropping the completed ones, or by
   // removing a single row, and nothing is discarded on its own.
   async function clearDoneRoomTodos(id) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const todos = room.todos ?? []
     const removed = []
