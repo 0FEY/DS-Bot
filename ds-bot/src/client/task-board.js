@@ -83,7 +83,7 @@ export function TaskBoard({ room, roster, actions }) {
   const row = task => h(TaskRow, { key: task.id, task, bot: roster.byId?.[task.botId], room, actions })
   return h('div', { className: 'bt-tasks' },
     h('div', { className: 'bt-tasks-head' },
-      h('div', { className: 'bt-section-title' }, t('Tasks')),
+      h('div', { className: 'bt-section-title' }, t('Task board')),
       open.length > 0 ? h('span', { className: 'bt-tasks-count' }, open.length) : null),
     h('div', { className: 'bt-task-list' },
       open.length === 0 ? h('div', { className: 'bt-muted bt-tasks-empty' }, t('No task is running in this group.')) : open.map(row)),

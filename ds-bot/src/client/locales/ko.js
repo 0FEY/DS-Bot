@@ -1623,6 +1623,7 @@ export const KO = {
   'Answering…': '답변 중…',
   Cancelled: '취소됨',
   Tasks: '작업',
+  'Task board': '작업 보드',
   'In progress': '진행 중',
   'Awaiting review': '검토 대기',
   Blocked: '막힘',

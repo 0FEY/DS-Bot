@@ -1597,6 +1597,7 @@ export const JA = {
   "Answering…": "回答中…",
   "Cancelled": "キャンセル済み",
   "Tasks": "タスク",
+  "Task board": "タスクボード",
   "In progress": "進行中",
   "Awaiting review": "レビュー待ち",
   "Blocked": "ブロック中",
