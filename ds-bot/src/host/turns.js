@@ -1400,7 +1400,9 @@ export function install(rt) {
   // Decide whether an outer `run_code` CODE_RUN_FAILED result is an uncaught echo of a
   // non-runaway child tool refusal rather than an independent script failure (e.g. the
   // script caught the refusal and then threw ReferenceError or hit a timeout).
-  const ptcCodeRunEchoesChildRefusal = (content, childMessage) => {
+  const ptcCodeRunEchoesChildRefusal = (content, childEntry) => {
+    const childMessage = typeof childEntry === 'string' ? childEntry : (childEntry?.message ?? '')
+    const childTool = typeof childEntry === 'string' ? '' : (childEntry?.tool ?? '')
     const raw = rawContentText(content).trim().replace(/^error:\s*/i, '')
     // `@deepseek-ai/dsh-tool-executor-ptc` formats program failures as:
     // `code run failed (<kind>): <failureText>[\nCaptured output:...][\nFile sandbox:...]`
@@ -1429,15 +1431,35 @@ export function install(rt) {
     }
     if (headline === '') return false
     const probe = childMessage.slice(0, 80)
+    const matchesPossiblyTruncated = (text) => {
+      if (text === '') return false
+      if (probe === '' || text.startsWith(probe) || text.includes(probe)) return true
+      // Under tight `maxResultChars` (e.g. 256), long MCP tool names can truncate the
+      // rendered ToolCallError body mid-message or mid-tool-name with trailing ellipsis
+      // or `[truncated...]`. Strip truncation suffix and match prefixes.
+      const stripped = text
+        .replace(/\s*(?:…|\.{3})\s*(?:\[truncated[^\]]*\]\s*)?$/i, '')
+        .replace(/\s*\[truncated[^\]]*\]\s*$/i, '')
+        .trim()
+      if (stripped === '') return false
+      if (childMessage.startsWith(stripped)) return true
+      const colonIdx = stripped.indexOf(':')
+      if (colonIdx !== -1) {
+        const afterColon = stripped.slice(colonIdx + 1).trim()
+        if (afterColon.length >= 4 && childMessage.startsWith(afterColon)) return true
+      }
+      if (childTool !== '' && (stripped.includes(childTool) || childTool.startsWith(stripped) || stripped.includes(childTool.slice(0, 24)))) {
+        return true
+      }
+      return false
+    }
     const toolCallErr = /^ToolCallError:\s*([\s\S]*)$/.exec(headline)
     if (toolCallErr) {
-      const body = toolCallErr[1].trim()
-      if (body === '') return false
-      return probe === '' || body.startsWith(probe) || body.includes(probe)
+      return matchesPossiblyTruncated(toolCallErr[1].trim())
     }
     // Without a `ToolCallError:` wrapper, only accept a bare echo whose headline starts
     // with the child refusal message itself (rejecting ReferenceError/TypeError/etc.).
-    return probe !== '' && headline.startsWith(probe)
+    return probe !== '' && (headline.startsWith(probe) || (headline.length < probe.length && childMessage.startsWith(headline.replace(/\s*(?:…|\.{3}).*$/, '').trim())))
   }
   // One concise line describing why a tool call errored: the durable error info's
   // message is not persisted, so the content text is the only source. It goes into the
@@ -1446,13 +1468,15 @@ export function install(rt) {
   const toolErrorReasonOf = (content) => {
     const raw = rawContentText(content)
     if (raw.trim() === '') return undefined
-    // Redact secrets on the raw text BEFORE collapsing whitespace or stripping
-    // prefixes, so secrets containing consecutive spaces or line breaks match
-    // `rt.redactSecrets` verbatim.
+    // Redact secrets BOTH before AND after whitespace collapse: the raw pass catches
+    // secrets with consecutive spaces/line breaks, and the post-collapse pass catches
+    // space-containing secrets split across adjacent text blocks joined by `\n`.
     const cleaned = cleanText(raw, { redact: rt.redactSecrets, maxLength: Infinity })
     const squashed = cleaned.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
     if (squashed === '') return undefined
-    return squashed.length > 100 ? `${squashed.slice(0, 100)}…` : squashed
+    const reRedacted = cleanText(squashed, { redact: rt.redactSecrets, maxLength: Infinity }).trim()
+    if (reRedacted === '') return undefined
+    return reRedacted.length > 100 ? `${reRedacted.slice(0, 100)}…` : reRedacted
   }
   const noteGuardError = (guard, tool, reason) => {
     guard.errorNotes.push({ tool, ...(reason === undefined ? {} : { reason }) })
@@ -1741,7 +1765,7 @@ export function install(rt) {
             children.lastFailingNonRunaway = nonRunaway
             if (nonRunaway) {
               const childMsg = rawContentText(event.data?.content).trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
-              children.nonRunawayMessages.push(childMsg)
+              children.nonRunawayMessages.push({ message: childMsg, tool: meta.name ?? '' })
             }
           }
           if (!nonRunaway) {

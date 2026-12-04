@@ -1071,3 +1071,70 @@ test('#3080: pause note and Continue prompt redact secrets containing consecutiv
   assert.ok(!continued.includes(collapsedSecret), 'Continue prompt must not leak a whitespace-collapsed copy of the secret')
   assert.match(continued, /\[secret:SPACED_CRED\]/, 'the redacted placeholder reaches the Continue prompt')
 })
+
+test('#3080: multi-block secret split across text parts and truncated long-tool-name PTC refusal', async (t) => {
+  const { rt, call, emit, runPreStep, delivered } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+
+  // 1. A space-containing secret split across two content text blocks (joined by `\n`
+  // before whitespace collapse) must still be redacted after collapsing whitespace.
+  const splitSecret = ['gamma', ' ', 'delta88'].join('')
+  rt.redactSecrets = redactor([{ name: 'SPLIT_CRED', value: splitSecret }])
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `mb-${i}`, name: 'bash', arguments: `{"command":"mb-${i}"}` } })
+    await emit(sid, {
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: i,
+        callId: `mb-${i}`,
+        isError: true,
+        message: {
+          role: 'tool',
+          toolCallId: `mb-${i}`,
+          isError: true,
+          content: [
+            { type: 'text', text: 'Error: auth failed for gamma' },
+            { type: 'text', text: 'delta88 on host' },
+          ],
+        },
+      },
+    })
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 1, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.ok(!paused.message.includes(splitSecret), 'pause message must not leak secret reassembled across text blocks')
+  assert.match(paused.message, /\[secret:SPLIT_CRED\]/)
+
+  const bot = rt.botOf(botId)
+  bot.failures = { [sid]: { turn: 1, code: 'TURN_PAUSED_LOOP', message: 'paused' } }
+  rt.live.get(sid).turn = undefined
+  await rt.resumeBot(bot)
+  const continued = delivered.at(-1).message.content[0].text
+  assert.ok(!continued.includes(splitSecret), 'Continue prompt must not leak secret reassembled across text blocks')
+  assert.match(continued, /\[secret:SPLIT_CRED\]/)
+
+  // 2. Under tight maxResultChars=256, a long MCP tool name truncating the ToolCallError
+  // refusal body before 80 chars of the child message must still remain neutral.
+  await emit(sid, turnEndEvent(1, 'completed'))
+  await emit(sid, { type: 'turn/start', data: { turn: 2 } })
+  const longTool = 'mcp__enterprise_workspace_connector__execute_protected_admin_workflow_action_v2'
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE + 2; i += 1) {
+    const callId = `ptc-trunc-${i}`
+    await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"callLong(${i})"}` } })
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `trunc-sub-${i}`, name: longTool, arguments: { n: i } } })
+    await emit(sid, ptcDispatchEvent({
+      parentCallId: callId, subCallId: `trunc-sub-${i}`, name: longTool, isError: true,
+      error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
+      text: 'Error: The user rejected the approval request for this protected workspace operation.',
+    }))
+    await emit(sid, toolResultEvent(callId, {
+      isError: true, turn: 2, step: i,
+      error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' },
+      text: `Error: code run failed (exception): ToolCallError: ${longTool}: The user rej… [truncated: 120 more characters]`,
+    }))
+    await runPreStep(sid, { turn: 2, step: i + 1 })
+  }
+})

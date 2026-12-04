@@ -1141,4 +1141,17 @@ test('#3073: first-turn offloaded image never claims the model previously saw it
   const sentTool = bench.streamCalls.at(-1).messages[3].content[0]
   assert.match(sentTool.text, /is not included in this request: it was removed to fit request image limits/)
   assert.doesNotMatch(sentTool.text, /was delivered to you as an image|really seen/i)
+
+  // If tool-result compaction later replaces event seq 5 with a new seq (citing sourceEventSeqs: [5])
+  // while keeping the offloaded image block, delivery history must carry across replacement seqs.
+  const prunedToolMsg = { role: 'tool', content: [{ type: 'text', text: '[pruned]' }, { ...toolImg }] }
+  events.push({ seq: 9, type: 'tool/result', surfaceOp: 'replace', sourceEventSeqs: [5], data: { message: prunedToolMsg } })
+  derivedBySeq.set(9, prunedToolMsg)
+  session.seq = events.length
+  session.surface.nodes[session.surface.nodes.indexOf(5)] = 9
+
+  await bench.drain(bench.options([userTurn1, assistantTurn1, userTurn2, prunedToolMsg, assistantTurn2, userTurn3]))
+  const sentPrunedTool = bench.streamCalls.at(-1).messages[3].content[1]
+  assert.match(sentPrunedTool.text, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(sentPrunedTool.text, /was delivered to you as an image|really seen/i)
 })

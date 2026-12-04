@@ -132,6 +132,15 @@ export function offloadedImageDeliveryHistory(session) {
   if (typeof session?.eventAt !== 'function' || !Number.isInteger(session.seq)) return undefined
   const baseSeq = Number.isInteger(session.baseSeq) && session.baseSeq >= 0 ? session.baseSeq : 0
   const delivered = new Map()
+  const deliveredBySeq = new Map()
+  const originBySeq = new Map()
+  const recordDelivered = (targetSeq, imageIndex, seenBeforeOffload) => {
+    const key = `${targetSeq}:${imageIndex}`
+    if (!delivered.has(key)) delivered.set(key, seenBeforeOffload)
+    let perSeq = deliveredBySeq.get(targetSeq)
+    if (perSeq === undefined) deliveredBySeq.set(targetSeq, perSeq = new Map())
+    if (!perSeq.has(imageIndex)) perSeq.set(imageIndex, seenBeforeOffload)
+  }
   let lastAssistantSeq = -1
   for (let seq = baseSeq; seq < session.seq; seq += 1) {
     const event = session.eventAt(seq)
@@ -140,14 +149,33 @@ export function offloadedImageDeliveryHistory(session) {
       lastAssistantSeq = seq
       continue
     }
+    // Compaction/pruning replacement events (e.g. tool-result pruner) replace the
+    // original event's seq on the surface while preserving its offloaded image blocks.
+    // Carry forward both the original owning seq and any prior offload-delivery flags
+    // through `sourceEventSeqs` so compacted tool images keep their true delivery history.
+    if (Array.isArray(event.sourceEventSeqs) && event.sourceEventSeqs.length > 0) {
+      let earliestOrigin
+      for (const srcSeq of event.sourceEventSeqs) {
+        if (!Number.isInteger(srcSeq)) continue
+        const srcOrigin = originBySeq.get(srcSeq) ?? srcSeq
+        if (earliestOrigin === undefined || srcOrigin < earliestOrigin) earliestOrigin = srcOrigin
+        const prior = deliveredBySeq.get(srcSeq)
+        if (prior !== undefined) {
+          for (const [imageIndex, seenBeforeOffload] of prior) {
+            recordDelivered(seq, imageIndex, seenBeforeOffload)
+          }
+        }
+      }
+      if (earliestOrigin !== undefined) originBySeq.set(seq, earliestOrigin)
+    }
     if (event.type !== 'image/offload' || !Array.isArray(event.data?.targets)) continue
     for (const target of event.data.targets) {
       if (!Number.isInteger(target?.seq) || !Array.isArray(target.imageIndexes)) continue
-      const seenBeforeOffload = lastAssistantSeq > target.seq
+      const ownerSeq = originBySeq.get(target.seq) ?? target.seq
+      const seenBeforeOffload = lastAssistantSeq > ownerSeq
       for (const imageIndex of target.imageIndexes) {
         if (!Number.isInteger(imageIndex)) continue
-        const key = `${target.seq}:${imageIndex}`
-        if (!delivered.has(key)) delivered.set(key, seenBeforeOffload)
+        recordDelivered(target.seq, imageIndex, seenBeforeOffload)
       }
     }
   }
