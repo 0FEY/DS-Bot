@@ -491,17 +491,31 @@ test('command and group search palettes use light/dark calibrated backdrop and o
 })
 
 test('Windows frameless right panel compacts drawer top and subhead below the caption band', () => {
-  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
-  const selector = 'html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=windows] .bt-panel :is(.bt-drawer-top,.bt-subhead)'
-  assert.match(css, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) body\[data-bt-os=windows\] \.bt-panel :is\(\.bt-drawer-top,\.bt-subhead\)\{min-height:40px;padding:6px 12px 2px\}/)
+  const { module } = bench([])
+  const evalPanelRow = (htmlAttrs, os) => {
+    const { window } = new JSDOM(`<!doctype html><html ${htmlAttrs}><head></head><body data-bt-os="${os}"><aside class="bt-panel"><div class="bt-panel-view"><div class="bt-drawer-top" data-window-drag=""></div><div class="bt-subhead" data-window-drag=""></div></div></aside></body></html>`)
+    const style = window.document.createElement('style')
+    style.textContent = module.exports.SHELL_CSS
+    window.document.head.appendChild(style)
+    const drawerTop = window.getComputedStyle(window.document.querySelector('.bt-drawer-top'))
+    const subhead = window.getComputedStyle(window.document.querySelector('.bt-subhead'))
+    return {
+      drawerTop: { minHeight: drawerTop.minHeight, paddingTop: drawerTop.paddingTop, paddingBottom: drawerTop.paddingBottom },
+      subhead: { minHeight: subhead.minHeight, paddingTop: subhead.paddingTop, paddingBottom: subhead.paddingBottom },
+    }
+  }
 
-  const { window: win } = new JSDOM('<!doctype html><html data-windows-titlebar=""><body data-bt-os="windows"><aside class="bt-panel"><div class="bt-drawer-top"></div><div class="bt-subhead"></div></aside></body></html>')
-  assert.equal(win.document.querySelector('.bt-drawer-top').matches(selector), true)
-  assert.equal(win.document.querySelector('.bt-subhead').matches(selector), true)
+  // Windows frameless: real CSS cascade overrides base 52px / [data-window-drag] 11px padding.
+  const win = evalPanelRow('data-windows-titlebar=""', 'windows')
+  assert.deepEqual(win.drawerTop, { minHeight: '40px', paddingTop: '6px', paddingBottom: '2px' })
+  assert.deepEqual(win.subhead, { minHeight: '40px', paddingTop: '6px', paddingBottom: '2px' })
 
-  const { window: winFs } = new JSDOM('<!doctype html><html data-windows-titlebar="" data-fullscreen=""><body data-bt-os="windows"><aside class="bt-panel"><div class="bt-drawer-top"></div></aside></body></html>')
-  assert.equal(winFs.document.querySelector('.bt-drawer-top').matches(selector), false)
+  // Windows fullscreen and macOS frameless keep the standard 52px / 11px top row.
+  const winFs = evalPanelRow('data-windows-titlebar="" data-fullscreen=""', 'windows')
+  assert.equal(winFs.drawerTop.minHeight, '52px')
+  assert.equal(winFs.drawerTop.paddingTop, '11px')
 
-  const { window: mac } = new JSDOM('<!doctype html><html data-windows-titlebar=""><body data-bt-os="macos"><aside class="bt-panel"><div class="bt-drawer-top"></div></aside></body></html>')
-  assert.equal(mac.document.querySelector('.bt-drawer-top').matches(selector), false)
+  const mac = evalPanelRow('data-windows-titlebar=""', 'macos')
+  assert.equal(mac.drawerTop.minHeight, '52px')
+  assert.equal(mac.drawerTop.paddingTop, '11px')
 })
