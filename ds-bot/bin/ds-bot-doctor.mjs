@@ -143,7 +143,7 @@ function resolveInstallAnchorCandidate(candidate) {
   } catch {
     return undefined
   }
-  for (const rel of ['package.json', join('node_modules', '@deepseek-ai', 'dsh', 'package.json'), join('apps', 'cli', 'package.json')]) {
+  for (const rel of ['package.json', join('node_modules', '@deepseek-ai', 'dsh', 'package.json')]) {
     const file = join(candidate, rel)
     if (existsSync(file)) return file
   }
@@ -171,7 +171,7 @@ function walkUpToDshPackage(startPath) {
  * `dshInstall` path, `DSH_HARNESS`, or the `dsh` executable in PATH. Auto-discovered
  * installations are accepted only when their version matches `dshVersion` (if provided).
  */
-export function findDshInstallAnchor({ bin = process.env.DSH_BIN ?? 'dsh', dshInstall, dshVersion } = {}) {
+export function findDshInstallAnchor({ bin = process.env.DSH_BIN ?? 'dsh', dshInstall, dshVersion, includeHarnessEnv = true } = {}) {
   if (dshInstall !== undefined) return resolveInstallAnchorCandidate(dshInstall)
   const checkVersion = (anchor) => {
     if (anchor === undefined) return undefined
@@ -183,7 +183,7 @@ export function findDshInstallAnchor({ bin = process.env.DSH_BIN ?? 'dsh', dshIn
       return undefined
     }
   }
-  if (process.env.DSH_HARNESS) {
+  if (includeHarnessEnv && process.env.DSH_HARNESS) {
     const fromHarness = checkVersion(resolveInstallAnchorCandidate(process.env.DSH_HARNESS))
     if (fromHarness !== undefined) return fromHarness
   }

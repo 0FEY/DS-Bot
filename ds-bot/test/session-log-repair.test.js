@@ -28,9 +28,10 @@ import {
   parseSessionLogBuffer,
   planSessionLogRepair,
 } from '../src/host/session-log-repair.js'
-import { buildCommands, buildDirectCliPrefix, quoteShellArg } from '../src/host/session-recovery.js'
+import { buildCommands, buildDirectCliPrefix, quoteShellArg, resolveStandaloneNode } from '../src/host/session-recovery.js'
 import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../src/shared/session-corruption.js'
-import { checkSessionLog, loadSessionFormatCatalog, repairSessionDetailed } from '../bin/repair-session.mjs'
+import { checkSessionLog, loadSessionFormatCatalog, repairSessionDetailed, writeExclusiveAtomic } from '../bin/repair-session.mjs'
+import { findDshInstallAnchor } from '../bin/ds-bot-doctor.mjs'
 import { apply } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -1017,7 +1018,7 @@ test('builtin validator rejects relative header cwd and invalid optional header 
   assert.ok(otherCodes.has('header-invalid-agentPreset'))
 })
 
-test('CLI never imports untrusted packages from cwd, never probes DSH private subdirs, and --dsh-install skips default discovery', (t) => {
+test('CLI never imports untrusted packages from cwd, never probes DSH private subdirs, and --dsh-install skips default discovery', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-3093-cwd-sec-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
@@ -1043,11 +1044,15 @@ test('CLI never imports untrusted packages from cwd, never probes DSH private su
     env: { HOME: root, PATH: '' },
     encoding: 'utf8',
   })
-  assert.equal(cwdRes.status, 0, cwdRes.stderr)
+  assert.equal(cwdRes.status, 3, `builtin --check without DSH catalog must exit non-zero (3), stderr: ${cwdRes.stderr}`)
   assert.equal(existsSync(poisonMarker), false, 'CLI must never load packages from untrusted process.cwd()')
   const cwdReport = JSON.parse(cwdRes.stdout)
+  assert.equal(cwdReport.valid, false)
+  assert.equal(cwdReport.builtinValid, true)
+  assert.equal(cwdReport.status, 'unverified')
   assert.equal(cwdReport.validator, 'builtin')
   assert.equal(cwdReport.verifiedByDsh, false)
+  assert.equal(cwdReport.requiresDshValidation, true)
 
   // 2) Passing --dsh-install must NOT first trigger default discovery (e.g. DSH_HARNESS).
   const harnessPoisonDir = join(root, 'poison-harness')
@@ -1089,6 +1094,167 @@ test('CLI never imports untrusted packages from cwd, never probes DSH private su
   })
   assert.equal(privateRes.status, 1)
   assert.match(privateRes.stderr, /Cannot find '@deepseek-ai\/dsh-session-format-catalog'/)
+
+  // 4) NODE_PATH must NEVER allow --dsh-install or default lookup to escape outside the explicit/trusted root.
+  const realHarnessNodeModules = fileURLToPath(new URL('../dev/harness/node_modules', import.meta.url))
+  const nodePathEscapeRes = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', '--json', '--dsh-install', emptyInstall, logPath], {
+    cwd: root,
+    env: { HOME: root, PATH: '', NODE_PATH: realHarnessNodeModules },
+    encoding: 'utf8',
+  })
+  assert.equal(nodePathEscapeRes.status, 1, 'NODE_PATH must not satisfy an empty --dsh-install directory')
+  const nodePathEscapeJson = JSON.parse(nodePathEscapeRes.stdout)
+  assert.equal(nodePathEscapeJson.repaired, false)
+  assert.match(nodePathEscapeJson.error, /Cannot find '@deepseek-ai\/dsh-session-format-catalog'/)
+
+  const defaultNoEscape = await loadSessionFormatCatalog({
+    allowDirectImport: false,
+    env: { PATH: '', NODE_PATH: realHarnessNodeModules },
+    execPath: '',
+  })
+  assert.equal(defaultNoEscape.source, 'builtin')
+  assert.equal(defaultNoEscape.format, null)
+
+  // 5) Doctor anchor fallback must NOT probe private DSH monorepo `apps/cli/package.json`.
+  const appsCliLayout = join(root, 'dsh-apps-cli-private')
+  mkdirSync(join(appsCliLayout, 'apps', 'cli'), { recursive: true })
+  writeFileSync(join(appsCliLayout, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
+  assert.equal(findDshInstallAnchor({ dshInstall: appsCliLayout }), undefined)
+})
+
+test('builtin --check refuses exit 0 on unverified candidate containing unknown event rejected by strict DSH catalog', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-3093-unverified-check-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const header = { type: 'session', version: 4, id: 's-unknown-rec', createdAt: 1000, isSeeded: false, delegationDepth: 0 }
+  const eventsWithGapAndUnknown = [
+    { seq: 0, time: 1001, type: 'turn/start', data: { turn: 1 } },
+    // seq gap (0 -> 2) plus an unknown event type that builtin does not know but strict DSH rejects.
+    { seq: 2, time: 1002, type: 'future/unknown', data: {} },
+    { seq: 3, time: 1003, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const logPath = join(dir, 'corrupt-unknown.v4.jsonl.zstd')
+  writeFileSync(logPath, Buffer.concat([
+    zstdFrame(`${JSON.stringify(header)}\n`),
+    zstdFrame(`${eventsWithGapAndUnknown.map(ev => JSON.stringify(ev)).join('\n')}\n`),
+  ]))
+
+  const pluginEnv = { HOME: dir, PATH: '' }
+  const repairedPath = `${logPath}.repaired`
+  const repairRes = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--json', logPath, repairedPath], {
+    cwd: dir,
+    env: pluginEnv,
+    encoding: 'utf8',
+  })
+  assert.equal(repairRes.status, 0, repairRes.stderr)
+  const repairReport = JSON.parse(repairRes.stdout)
+  assert.equal(repairReport.status, 'unverified-candidate')
+  assert.equal(repairReport.verifiedByDsh, false)
+  assert.equal(repairReport.requiresDshValidation, true)
+
+  // Checking the .repaired copy WITHOUT DSH format catalog must exit non-zero (3), never 0!
+  const builtinCheck = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', repairedPath], {
+    cwd: dir,
+    env: pluginEnv,
+    encoding: 'utf8',
+  })
+  assert.equal(builtinCheck.status, 3, 'builtin --check must not exit 0 without strict DSH validation')
+  assert.match(builtinCheck.stderr, /Do NOT replace the original log yet.*--dsh-install/i)
+
+  const builtinCheckJson = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', '--json', repairedPath], {
+    cwd: dir,
+    env: pluginEnv,
+    encoding: 'utf8',
+  })
+  assert.equal(builtinCheckJson.status, 3)
+  const builtinReport = JSON.parse(builtinCheckJson.stdout)
+  assert.equal(builtinReport.valid, false)
+  assert.equal(builtinReport.builtinValid, true)
+  assert.equal(builtinReport.status, 'unverified')
+  assert.equal(builtinReport.verifiedByDsh, false)
+  assert.equal(builtinReport.requiresDshValidation, true)
+
+  // Checking the same .repaired copy WITH real DSH format catalog rejects the unknown event with exit 1!
+  const harnessDir = fileURLToPath(new URL('../dev/harness', import.meta.url))
+  const strictCheck = spawnSync(process.execPath, [CLI_PATH, 'repair-session', '--check', '--json', '--dsh-install', harnessDir, repairedPath], {
+    cwd: dir,
+    env: pluginEnv,
+    encoding: 'utf8',
+  })
+  assert.equal(strictCheck.status, 1)
+  const strictReport = JSON.parse(strictCheck.stdout)
+  assert.equal(strictReport.valid, false)
+  assert.equal(strictReport.verifiedByDsh, true)
+  assert.ok(strictReport.violations.some(v => /future\/unknown/.test(v.message)))
+})
+
+test('writeExclusiveAtomic never overwrites existing targets (including link race and ENOTSUP fallback) and cleans up on write/fsync failures', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-3093-atomic-write-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  // 1) Concurrent race: target appears between exists() and link() -> EEXIST, target preserved, no .tmp left.
+  const raceTarget = join(dir, 'race.zstd')
+  assert.throws(
+    () => writeExclusiveAtomic(raceTarget, Buffer.from('new-bytes'), {
+      exists: () => false,
+      link: () => {
+        writeFileSync(raceTarget, 'existing-content')
+        throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+      },
+    }),
+    { code: 'EEXIST' },
+  )
+  assert.equal(readFileSync(raceTarget, 'utf8'), 'existing-content')
+  assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false, 'temp file must be removed after EEXIST race')
+
+  // 2) Hard links unsupported (ENOTSUP): falls back to kernel-atomic O_CREAT | O_EXCL, never overwrites existing target.
+  const fallbackTarget = join(dir, 'fallback-ok.zstd')
+  writeExclusiveAtomic(fallbackTarget, Buffer.from('fallback-payload'), {
+    link: () => { throw Object.assign(new Error('ENOTSUP'), { code: 'ENOTSUP' }) },
+  })
+  assert.equal(readFileSync(fallbackTarget, 'utf8'), 'fallback-payload')
+  assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false, 'temp file must be removed after ENOTSUP fallback')
+
+  const fallbackRaceTarget = join(dir, 'fallback-race.zstd')
+  assert.throws(
+    () => writeExclusiveAtomic(fallbackRaceTarget, Buffer.from('overwrite-attempt'), {
+      exists: () => false,
+      link: () => {
+        // Concurrent writer creates the target before fallback O_CREAT|O_EXCL runs.
+        writeFileSync(fallbackRaceTarget, 'concurrent-owner')
+        throw Object.assign(new Error('ENOTSUP'), { code: 'ENOTSUP' })
+      },
+    }),
+    { code: 'EEXIST' },
+  )
+  assert.equal(readFileSync(fallbackRaceTarget, 'utf8'), 'concurrent-owner', 'O_CREAT|O_EXCL fallback must never clobber concurrent target')
+  assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false)
+
+  // 3) Write/fsync error cleans up temp file and partial fallback target cleanly.
+  const writeFailTarget = join(dir, 'write-fail.zstd')
+  assert.throws(
+    () => writeExclusiveAtomic(writeFailTarget, Buffer.from('abc'), {
+      write: () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }) },
+    }),
+    { code: 'ENOSPC' },
+  )
+  assert.equal(existsSync(writeFailTarget), false)
+  assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false, 'write failure must clean up temp file')
+
+  const fsyncFailTarget = join(dir, 'fsync-fail.zstd')
+  let fsyncCalls = 0
+  assert.throws(
+    () => writeExclusiveAtomic(fsyncFailTarget, Buffer.from('abc'), {
+      link: () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) },
+      fsync: () => {
+        fsyncCalls += 1
+        if (fsyncCalls === 2) throw Object.assign(new Error('EIO'), { code: 'EIO' })
+      },
+    }),
+    { code: 'EIO' },
+  )
+  assert.equal(existsSync(fsyncFailTarget), false, 'fsync failure on fallback target must unlink partial target')
+  assert.equal(readdirSync(dir).some(f => f.endsWith('.tmp')), false)
 })
 
 test('recovery commands safely quote special characters for POSIX sh and Windows PowerShell', () => {
@@ -1102,12 +1268,15 @@ test('recovery commands safely quote special characters for POSIX sh and Windows
   assert.equal(posixCmds.shell, 'sh')
   assert.ok(!posixCmds.directRecoveryCommand.startsWith('"'))
   assert.match(posixCmds.directRecoveryCommand, /^'\/Applications\/My App\/node' '\/opt\/Alice O'\\''Neil\/ds-bot\/bin\/ds-bot-cli\.mjs' repair-session /)
+  assert.ok(posixCmds.directVerifyRepairedCommand.endsWith(`${quoteShellArg(`${trickyPath}.repaired`, 'darwin')}`))
 
   const electronPosixPrefix = buildDirectCliPrefix({
     platform: 'darwin',
     isElectron: true,
     execPath: '/Applications/DSH Desktop.app/Contents/MacOS/DSH',
     cliPath: '/tmp/ds-bot/bin/ds-bot-cli.mjs',
+    env: {},
+    exists: () => false,
   })
   assert.equal(electronPosixPrefix, `ELECTRON_RUN_AS_NODE=1 '/Applications/DSH Desktop.app/Contents/MacOS/DSH' '/tmp/ds-bot/bin/ds-bot-cli.mjs'`)
 
@@ -1127,14 +1296,52 @@ test('recovery commands safely quote special characters for POSIX sh and Windows
   assert.equal(winCmds.shell, 'powershell')
   assert.ok(winCmds.directRecoveryCommand.startsWith(`& 'C:\\Program Files\\Node''s\\node.exe' 'C:\\ProgramData\\Alice O''Neil\\ds-bot\\bin\\ds-bot-cli.mjs' repair-session `))
   assert.ok(winCmds.directRecoveryCommand.includes(`'C:\\ProgramData\\Alice O''Neil\\%USERPROFILE%\\$env:TEMP\\\`whoami\`\\中文\\session.v4.jsonl.zstd'`))
+  assert.ok(winCmds.directVerifyRepairedCommand.endsWith(`'C:\\ProgramData\\Alice O''Neil\\%USERPROFILE%\\$env:TEMP\\\`whoami\`\\中文\\session.v4.jsonl.zstd.repaired'`))
 
-  const winElectronPrefix = buildDirectCliPrefix({
+  // Windows Electron with desktop-bundled standalone Node (DS_BOT_OFFICE_NODE / DS_BOT_RUNTIME_DIR)
+  // prefers the bundled Node executable instead of bare PATH `node`.
+  const winBundledNode = `C:\\Program Files\\DS Bot\\resources\\primary-runtime\\dependencies\\node\\bin\\node.exe`
+  assert.equal(
+    resolveStandaloneNode({
+      platform: 'win32',
+      env: { DS_BOT_RUNTIME_DIR: `C:\\Program Files\\DS Bot\\resources` },
+      execPath: `C:\\Program Files\\DS Bot\\DS Bot.exe`,
+      exists: p => p === winBundledNode,
+    }),
+    winBundledNode,
+  )
+  const winElectronBundled = buildDirectCliPrefix({
+    platform: 'win32',
+    isElectron: true,
+    execPath: `C:\\Program Files\\DS Bot\\DS Bot.exe`,
+    cliPath: `C:\\ProgramData\\Alice O'Neil\\ds-bot\\bin\\ds-bot-cli.mjs`,
+    env: { DS_BOT_OFFICE_NODE: winBundledNode },
+    exists: p => p === winBundledNode,
+  })
+  assert.equal(winElectronBundled, `& 'C:\\Program Files\\DS Bot\\resources\\primary-runtime\\dependencies\\node\\bin\\node.exe' 'C:\\ProgramData\\Alice O''Neil\\ds-bot\\bin\\ds-bot-cli.mjs'`)
+
+  // When the CLI lives inside Electron's app.asar on Windows, plain standalone node.exe cannot
+  // read through .asar, so it uses ELECTRON_RUN_AS_NODE=1 with the Electron binary instead of bare `node`.
+  const winElectronAsar = buildDirectCliPrefix({
+    platform: 'win32',
+    isElectron: true,
+    execPath: `C:\\Program Files\\DS Bot\\DS Bot.exe`,
+    cliPath: `C:\\Program Files\\DS Bot\\resources\\app.asar\\node_modules\\ds-bot\\bin\\ds-bot-cli.mjs`,
+    env: { DS_BOT_OFFICE_NODE: winBundledNode },
+    exists: p => p === winBundledNode,
+  })
+  assert.equal(winElectronAsar, `$env:ELECTRON_RUN_AS_NODE='1'; & 'C:\\Program Files\\DS Bot\\DS Bot.exe' 'C:\\Program Files\\DS Bot\\resources\\app.asar\\node_modules\\ds-bot\\bin\\ds-bot-cli.mjs'`)
+
+  // Windows Electron without bundled Node still avoids system PATH `node` via ELECTRON_RUN_AS_NODE=1.
+  const winElectronNoBundled = buildDirectCliPrefix({
     platform: 'win32',
     isElectron: true,
     execPath: 'C:\\Program Files\\DSH\\DSH.exe',
     cliPath: `C:\\ProgramData\\Alice O'Neil\\ds-bot\\bin\\ds-bot-cli.mjs`,
+    env: {},
+    exists: () => false,
   })
-  assert.equal(winElectronPrefix, `node 'C:\\ProgramData\\Alice O''Neil\\ds-bot\\bin\\ds-bot-cli.mjs'`)
+  assert.equal(winElectronNoBundled, `$env:ELECTRON_RUN_AS_NODE='1'; & 'C:\\Program Files\\DSH\\DSH.exe' 'C:\\ProgramData\\Alice O''Neil\\ds-bot\\bin\\ds-bot-cli.mjs'`)
 })
 
 test('#3093 host session-recovery endpoint, live corruptSessions, remote redaction, and session-follow corrupt event', async (t) => {

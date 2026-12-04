@@ -12,6 +12,7 @@ import { ActionCard } from './ui/card.js'
 // gives the user an immediately runnable offline `repair-session` command.
 
 const FALLBACK_CHECK_CMD = 'ds-bot repair-session --check <session.v4.jsonl.zstd>'
+const FALLBACK_VERIFY_CMD = 'ds-bot repair-session --check <session.v4.jsonl.zstd>.repaired'
 const FALLBACK_REPAIR_CMD = 'ds-bot repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired'
 
 export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
@@ -86,6 +87,7 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
 
   const repairable = record?.repairable === true
   const checkCmd = record?.directCheckCommand || record?.checkCommand || FALLBACK_CHECK_CMD
+  const verifyCmd = record?.directVerifyRepairedCommand || record?.verifyRepairedCommand || FALLBACK_VERIFY_CMD
   const repairCmd = record?.directRecoveryCommand || record?.recoveryCommand || FALLBACK_REPAIR_CMD
   const primaryCmd = repairable ? repairCmd : checkCmd
 
@@ -95,7 +97,7 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
   const detail = loading
     ? t('Checking whether this conversation log can be repaired…')
     : repairable
-      ? t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify it with --check, then back up the original log and replace it with the .repaired file before reopening.')
+      ? t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check (pass --dsh-install <path> if needed so strict DSH validation exits 0), then back up the original log and replace it with the verified .repaired file before reopening.')
       : t('The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.')
 
   const metaParts = []
@@ -111,11 +113,11 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
     : repairable
       ? [
           {
-            key: 'check',
-            label: copied === 'check' ? t('Copied') : t('Copy check command'),
-            icon: copied === 'check' ? h(CheckIcon) : h(CopyIcon),
+            key: 'verify',
+            label: copied === 'verify' ? t('Copied') : t('Copy verify command'),
+            icon: copied === 'verify' ? h(CheckIcon) : h(CopyIcon),
             variant: 'secondary',
-            onClick: () => copyCommand('check', checkCmd),
+            onClick: () => copyCommand('verify', verifyCmd),
           },
           {
             key: 'repair',

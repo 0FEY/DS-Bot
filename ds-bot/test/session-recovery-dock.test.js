@@ -51,8 +51,10 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
       logPath: '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd',
       violationSummary: '4x tool-result-outside-turn',
       checkCommand: "ds-bot repair-session --check '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd'",
+      verifyRepairedCommand: "ds-bot repair-session --check '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired'",
       recoveryCommand: "ds-bot repair-session '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd' '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired'",
       directCheckCommand: "'/Applications/DSH/node' '/tmp/plugin/bin/ds-bot-cli.mjs' repair-session --check '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd'",
+      directVerifyRepairedCommand: "'/Applications/DSH/node' '/tmp/plugin/bin/ds-bot-cli.mjs' repair-session --check '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired'",
       directRecoveryCommand: "'/Applications/DSH/node' '/tmp/plugin/bin/ds-bot-cli.mjs' repair-session '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd' '/tmp/dsh/sessions/main-bot.v4.jsonl.zstd.repaired'",
     }
     const deferred = Promise.withResolvers()
@@ -91,7 +93,7 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
     const readyTree = render(props)
     assert.equal(inspectCalls.length, 1, 'same session error must not loop inspection calls')
     assert.match(textOf(readyTree), /This conversation log needs offline repair/)
-    assert.match(textOf(readyTree), /\.repaired copy.*--check.*back up the original log.*replace it/i)
+    assert.match(textOf(readyTree), /\.repaired copy.*--check.*--dsh-install.*exits 0.*back up the original log.*replace it/i)
     assert.match(textOf(readyTree), /4x tool-result-outside-turn/)
     assert.match(textOf(readyTree), /\/tmp\/dsh\/sessions\/main-bot\.v4\.jsonl\.zstd/)
     const codeNodes = findAll(readyTree, n => n.type === 'code')
@@ -99,12 +101,13 @@ test('SessionRecoveryDock inspects corrupt Main Bot session on DSH plugin openEr
     assert.equal(textOf(codeNodes[0]), record.directRecoveryCommand)
 
     const repairBtn = findAll(readyTree, n => n.type === 'button' && textOf(n).includes('Copy repair command'))[0]
-    const checkBtn = findAll(readyTree, n => n.type === 'button' && textOf(n).includes('Copy check command'))[0]
-    assert.ok(repairBtn && checkBtn)
+    const verifyBtn = findAll(readyTree, n => n.type === 'button' && textOf(n).includes('Copy verify command'))[0]
+    assert.ok(repairBtn && verifyBtn)
     repairBtn.props.onClick()
-    checkBtn.props.onClick()
+    verifyBtn.props.onClick()
     await Promise.resolve()
-    assert.deepEqual(copiedTexts, [record.directRecoveryCommand, record.directCheckCommand])
+    assert.deepEqual(copiedTexts, [record.directRecoveryCommand, record.directVerifyRepairedCommand])
+    assert.match(copiedTexts[1], /\.repaired'$/, 'verify button must target the .repaired copy, not the original log')
   } finally {
     if (origNav) Object.defineProperty(globalThis, 'navigator', origNav)
     else delete globalThis.navigator

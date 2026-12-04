@@ -367,11 +367,11 @@ export async function main(argv) {
         const report = checkSessionLog(positional[0], formatOptions)
         if (asJson) {
           console.log(JSON.stringify(report, null, 2))
-        } else if (report.valid) {
-          console.log(`Session is valid (${report.eventCount} event(s)).`)
-          if (report.validator === 'builtin') {
-            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; built-in check is not a substitute for strict DSH validation (pass --dsh-install <path> to validate with DSH).')
-          }
+        } else if (report.valid && report.verifiedByDsh) {
+          console.log(`Session is valid (${report.eventCount} event(s), verified by DSH).`)
+        } else if (report.status === 'unverified') {
+          console.error(`Built-in structural checks found no violations (${report.eventCount} event(s)), but strict DSH validation did not run because '@deepseek-ai/dsh-session-format-catalog' was not found.`)
+          console.error('Do NOT replace the original log yet. Re-run with --dsh-install <path> pointing at your DeepSeek Harness install and require exit code 0 before replacing the original log.')
         } else {
           console.error(`Session log has ${report.violations.length} violation(s): ${summarizeViolations(report.violations)}`)
           for (const v of report.violations) {
@@ -394,15 +394,17 @@ export async function main(argv) {
             console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; --in-place is disabled until validated with --dsh-install <path>.')
           }
         }
-        return report.valid ? 0 : 1
+        return report.valid && report.verifiedByDsh ? 0 : (report.status === 'unverified' ? 3 : 1)
       }
       const details = repairSessionDetailed(positional[0], positional[1], { inPlace, ...formatOptions })
       if (asJson) {
         console.log(JSON.stringify(details, null, 2))
       } else if (!details.repaired) {
-        console.log('Session already loads. No file written.')
-        if (details.validator === 'builtin') {
-          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; built-in check is not a substitute for strict DSH validation.')
+        if (details.verifiedByDsh) {
+          console.log('Session already loads. No file written.')
+        } else {
+          console.error('Built-in checks found no repairable violations, so no file was written, but strict DSH validation did not run.')
+          console.error('Re-run with --dsh-install <path> pointing at your DeepSeek Harness install to validate strictly with DSH.')
         }
       } else {
         const actions = []
@@ -415,7 +417,7 @@ export async function main(argv) {
         }
         if (details.status === 'unverified-candidate') {
           console.log(`Wrote unverified candidate copy to ${details.outputPath} (${actions.join(' ')}). Original log unchanged.`)
-          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; verify this candidate copy with --check --dsh-install <path> and keep a backup before replacing the original log.')
+          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; verify this candidate copy with --check --dsh-install <path> (must exit 0) and back up the original log before replacing it.')
         } else {
           const suffix = inPlace
             ? `Original backup saved at ${details.backupPath}.`
@@ -423,7 +425,7 @@ export async function main(argv) {
           console.log(`${actions.join(' ')}. ${suffix}`)
         }
       }
-      return 0
+      return !details.repaired && !details.verifiedByDsh ? 3 : 0
     } catch (error) {
       if (asJson) {
         console.log(JSON.stringify({ repaired: false, error: error.message, violations: error.violations ?? [] }, null, 2))

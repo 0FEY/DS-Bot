@@ -6,6 +6,8 @@
 // DSH error annotations, never client-supplied error strings) and performs read-only
 // fail-all inspection via `session-log-repair.js`.
 // Never mutates, deletes, or overwrites DSH-owned session files or private caches.
+import { existsSync } from 'node:fs'
+import { posix, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../shared/session-corruption.js'
 import {
@@ -34,18 +36,70 @@ export function quoteShellArg(value, platform = process.platform) {
   return `'${str.replaceAll("'", "'\\''")}'`
 }
 
+/**
+ * Locate a bundled standalone Node binary shipped with the desktop app (or passed via
+ * host runtime env) so recovery commands do not depend on a system PATH `node` install.
+ */
+export function resolveStandaloneNode({
+  bundledNode,
+  env = process.env,
+  execPath = process.execPath,
+  platform = process.platform,
+  exists = existsSync,
+} = {}) {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const nodeName = platform === 'win32' ? 'node.exe' : 'node'
+  const candidates = []
+  if (typeof bundledNode === 'string' && bundledNode.length > 0) candidates.push(bundledNode)
+  for (const key of ['DS_BOT_OFFICE_NODE', 'DSH_NODE_PATH', 'DS_BOT_NODE_PATH']) {
+    const value = env?.[key]
+    if (typeof value === 'string' && value.length > 0) candidates.push(value)
+  }
+  const runtimeDir = env?.DS_BOT_RUNTIME_DIR
+  if (typeof runtimeDir === 'string' && runtimeDir.length > 0) {
+    candidates.push(pathApi.join(runtimeDir, 'primary-runtime', 'dependencies', 'node', 'bin', nodeName))
+  }
+  if (typeof execPath === 'string' && execPath.length > 0) {
+    const execDir = pathApi.dirname(execPath)
+    const resourcesDir = platform === 'darwin'
+      ? pathApi.join(execDir, '..', 'Resources')
+      : pathApi.join(execDir, 'resources')
+    candidates.push(pathApi.join(resourcesDir, 'primary-runtime', 'dependencies', 'node', 'bin', nodeName))
+  }
+  for (const candidate of candidates) {
+    const base = pathApi.basename(candidate)
+    if ((platform === 'win32' ? base.toLowerCase() : base) !== nodeName) continue
+    if (exists(candidate)) return candidate
+  }
+  return undefined
+}
+
 export function buildDirectCliPrefix({
   execPath = process.execPath,
   isElectron = Boolean(process.versions?.electron),
   platform = process.platform,
   cliPath = CLI_PATH,
+  bundledNode,
+  env = process.env,
+  exists = existsSync,
 } = {}) {
   const hasExec = typeof execPath === 'string' && execPath.length > 0
+  // Plain standalone Node cannot read files inside an Electron `.asar` archive; when the
+  // CLI lives inside `.asar`, use the Electron executable with ELECTRON_RUN_AS_NODE=1 instead.
+  const cliInAsar = /(?:^|[\\/])[^\\/]+\.asar(?:[\\/]|$)/i.test(String(cliPath))
+  const standaloneNode = cliInAsar
+    ? undefined
+    : resolveStandaloneNode({ bundledNode, env, execPath, platform, exists })
   if (platform === 'win32') {
     if (!isElectron && hasExec) return `& ${quoteShellArg(execPath, platform)} ${quoteShellArg(cliPath, platform)}`
+    if (standaloneNode !== undefined) return `& ${quoteShellArg(standaloneNode, platform)} ${quoteShellArg(cliPath, platform)}`
+    if (isElectron && hasExec) {
+      return `$env:ELECTRON_RUN_AS_NODE='1'; & ${quoteShellArg(execPath, platform)} ${quoteShellArg(cliPath, platform)}`
+    }
     return `node ${quoteShellArg(cliPath, platform)}`
   }
   if (!isElectron && hasExec) return `${quoteShellArg(execPath, platform)} ${quoteShellArg(cliPath, platform)}`
+  if (standaloneNode !== undefined) return `${quoteShellArg(standaloneNode, platform)} ${quoteShellArg(cliPath, platform)}`
   if (isElectron && hasExec) {
     return `ELECTRON_RUN_AS_NODE=1 ${quoteShellArg(execPath, platform)} ${quoteShellArg(cliPath, platform)}`
   }
@@ -60,8 +114,10 @@ export function buildCommands(logPath, cliOptions = {}) {
     return {
       shell,
       checkCommand: 'ds-bot repair-session --check <session.v4.jsonl.zstd>',
+      verifyRepairedCommand: 'ds-bot repair-session --check <session.v4.jsonl.zstd>.repaired',
       recoveryCommand: 'ds-bot repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired',
       directCheckCommand: `${directPrefix} repair-session --check <session.v4.jsonl.zstd>`,
+      directVerifyRepairedCommand: `${directPrefix} repair-session --check <session.v4.jsonl.zstd>.repaired`,
       directRecoveryCommand: `${directPrefix} repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired`,
     }
   }
@@ -70,17 +126,20 @@ export function buildCommands(logPath, cliOptions = {}) {
   return {
     shell,
     checkCommand: `ds-bot repair-session --check ${quoted}`,
+    verifyRepairedCommand: `ds-bot repair-session --check ${quotedRepaired}`,
     recoveryCommand: `ds-bot repair-session ${quoted} ${quotedRepaired}`,
     directCheckCommand: `${directPrefix} repair-session --check ${quoted}`,
+    directVerifyRepairedCommand: `${directPrefix} repair-session --check ${quotedRepaired}`,
     directRecoveryCommand: `${directPrefix} repair-session ${quoted} ${quotedRepaired}`,
   }
 }
 
-function buildGuidance({ logPath, status, repairable, violationSummary, checkCommand, recoveryCommand }) {
+function buildGuidance({ logPath, status, repairable, violationSummary, checkCommand, verifyRepairedCommand, recoveryCommand }) {
   const detail = violationSummary && violationSummary !== 'none' ? ` (${violationSummary})` : ''
   if (repairable) {
     const target = logPath ?? 'the session log'
-    return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Quit DS Bot, run ${recoveryCommand} to write a .repaired copy, verify the copy with --check, then back up ${target} and replace it with the verified .repaired file before reopening (or inspect all violations with: ${checkCommand}).`
+    const verifyCmd = verifyRepairedCommand ?? 'ds-bot repair-session --check <session.v4.jsonl.zstd>.repaired'
+    return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Quit DS Bot, run ${recoveryCommand} to write a .repaired copy, verify that copy passes strict DSH validation with ${verifyCmd} (pass --dsh-install <path> if needed and require exit code 0), then back up ${target} and replace it with the verified .repaired file before reopening (or inspect all violations with: ${checkCommand}).`
   }
   if (status === 'unrepairable' || status === 'parse-error') {
     return `Session log is corrupt${detail} and quarantined read-only; original data was not modified. Inspect all violations with: ${checkCommand}.`
@@ -162,13 +221,22 @@ export function install(rt) {
       const violationSummary = summarizeViolations(violations)
       const repairable = inspection?.status === 'repairable'
       const status = inspection?.status ?? 'unknown'
-      const { shell, checkCommand, recoveryCommand, directCheckCommand, directRecoveryCommand } = buildCommands(logPath)
+      const {
+        shell,
+        checkCommand,
+        verifyRepairedCommand,
+        recoveryCommand,
+        directCheckCommand,
+        directVerifyRepairedCommand,
+        directRecoveryCommand,
+      } = buildCommands(logPath)
       const guidance = buildGuidance({
         logPath,
         status,
         repairable,
         violationSummary,
         checkCommand,
+        verifyRepairedCommand,
         recoveryCommand,
       })
       const record = {
@@ -187,8 +255,10 @@ export function install(rt) {
         violations,
         violationSummary,
         checkCommand,
+        verifyRepairedCommand,
         recoveryCommand,
         directCheckCommand,
+        directVerifyRepairedCommand,
         directRecoveryCommand,
         guidance,
       }

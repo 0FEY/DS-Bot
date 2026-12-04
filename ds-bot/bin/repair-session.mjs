@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as zlib from 'node:zlib'
 import {
@@ -42,44 +42,59 @@ function readJsonSafe(filePath) {
   }
 }
 
-function packageDirFromAnchor(anchorPath, name) {
-  let dir = dirname(anchorPath)
-  for (;;) {
-    const candidate = join(dir, 'node_modules', name)
-    if (existsSync(join(candidate, 'package.json'))) return candidate
-    const parent = dirname(dir)
-    if (parent === dir) return undefined
-    dir = parent
-  }
+const HARDLINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EXDEV', 'ENOSYS', 'EINVAL'])
+
+function isPathWithin(targetPath, rootDir) {
+  const rel = relative(rootDir, targetPath)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
-function resolvePackageEntry(anchorPath, specifier) {
-  try {
-    const req = createRequire(anchorPath)
-    return req.resolve(specifier)
-  } catch {
-    return undefined
-  }
+function isWithinAnyRoot(targetPath, roots) {
+  return roots.some(root => isPathWithin(targetPath, root))
 }
 
-function resolvePackageManifestFromAnchor(anchorPath, pkgName) {
-  const direct = resolvePackageEntry(anchorPath, `${pkgName}/package.json`)
-  if (direct !== undefined) return direct
-  const dir = packageDirFromAnchor(anchorPath, pkgName)
-  return dir === undefined ? undefined : join(dir, 'package.json')
-}
-
-function normalizeAnchorFile(candidate) {
+function normalizeAnchorDir(candidate) {
   if (typeof candidate !== 'string' || candidate.trim() === '') return undefined
   const trimmed = candidate.trim()
   try {
     const stat = statSync(trimmed)
-    if (stat.isFile()) return trimmed
-    if (stat.isDirectory()) return join(trimmed, 'package.json')
+    if (stat.isFile()) return dirname(trimmed)
+    if (stat.isDirectory()) return trimmed
   } catch {
     return undefined
   }
   return undefined
+}
+
+function computeAllowedRealRoots(anchorDir) {
+  const roots = new Set()
+  let realAnchor
+  try {
+    realAnchor = realpathSync(anchorDir)
+    roots.add(realAnchor)
+  } catch {
+    return []
+  }
+  for (const base of new Set([anchorDir, realAnchor])) {
+    const nm = join(base, 'node_modules')
+    if (existsSync(nm)) {
+      try { roots.add(realpathSync(nm)) } catch { /* ignore */ }
+    }
+  }
+  // When an anchor points directly at an installed `@deepseek-ai/dsh*` package inside
+  // `.../node_modules/@deepseek-ai/<pkg>`, allow resolving its sibling dependencies within
+  // that same enclosing `node_modules` directory (never above it and never via NODE_PATH).
+  const anchorManifest = readJsonSafe(join(realAnchor, 'package.json'))
+  if (typeof anchorManifest?.name === 'string' && OFFICIAL_DSH_PKG.test(anchorManifest.name)) {
+    for (const dir of new Set([anchorDir, realAnchor])) {
+      const scopeDir = dirname(dir)
+      const nmDir = dirname(scopeDir)
+      if (basename(scopeDir) === '@deepseek-ai' && basename(nmDir) === 'node_modules') {
+        try { roots.add(realpathSync(nmDir)) } catch { /* ignore */ }
+      }
+    }
+  }
+  return [...roots]
 }
 
 /**
@@ -107,66 +122,139 @@ function verifyFormatCatalogEntry(entryPath) {
   }
 }
 
-function verifiedEntry(entryPath) {
-  return entryPath !== undefined && verifyFormatCatalogEntry(entryPath) ? entryPath : undefined
+function pickManifestExportTarget(target) {
+  if (typeof target === 'string') return target
+  if (target !== null && typeof target === 'object' && !Array.isArray(target)) {
+    for (const key of ['import', 'node', 'default', 'require']) {
+      const hit = pickManifestExportTarget(target[key])
+      if (hit !== undefined) return hit
+    }
+  }
+  return undefined
+}
+
+function resolvePublicPackageEntry(realPkgDir, allowedRealRoots) {
+  const manifestPath = join(realPkgDir, 'package.json')
+  const manifest = readJsonSafe(manifestPath)
+  if (manifest?.name !== FORMAT_CATALOG_PKG) return undefined
+
+  let candidate
+  try {
+    // Resolving relative '.' reads this package's own `exports`/`main` without consulting
+    // NODE_PATH, global module paths, or ancestor `node_modules`.
+    candidate = createRequire(manifestPath).resolve('.')
+  } catch {
+    const rawTarget = manifest?.exports !== undefined
+      ? pickManifestExportTarget(
+          typeof manifest.exports === 'string' || !('.' in manifest.exports)
+            ? manifest.exports
+            : manifest.exports['.'],
+        )
+      : manifest?.main
+    if (typeof rawTarget === 'string' && rawTarget.length > 0) {
+      candidate = resolve(realPkgDir, rawTarget)
+    }
+  }
+  if (typeof candidate !== 'string' || candidate === '') return undefined
+  let realEntry
+  try {
+    realEntry = realpathSync(candidate)
+  } catch {
+    return undefined
+  }
+  if (!isPathWithin(realEntry, realPkgDir)) return undefined
+  if (!isWithinAnyRoot(realEntry, allowedRealRoots)) return undefined
+  return verifyFormatCatalogEntry(realEntry) ? realEntry : undefined
+}
+
+function resolvePackageDirBounded(fromDir, pkgName, allowedRealRoots) {
+  const pkgParts = pkgName.split('/')
+  let dir = fromDir
+  for (;;) {
+    let realDir
+    try {
+      realDir = realpathSync(dir)
+    } catch {
+      return undefined
+    }
+    if (!isWithinAnyRoot(realDir, allowedRealRoots)) return undefined
+    const candidate = basename(dir) === 'node_modules'
+      ? join(dir, ...pkgParts)
+      : join(dir, 'node_modules', ...pkgParts)
+    const manifestFile = join(candidate, 'package.json')
+    if (existsSync(manifestFile)) {
+      try {
+        const realPkgDir = realpathSync(candidate)
+        if (isWithinAnyRoot(realPkgDir, allowedRealRoots)) {
+          const manifest = readJsonSafe(join(realPkgDir, 'package.json'))
+          if (manifest?.name === pkgName) return { realPkgDir, manifest }
+        }
+      } catch { /* ignore */ }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
 }
 
 function findFormatCatalogFromAnchor(candidate) {
-  const anchorFile = normalizeAnchorFile(candidate)
-  if (anchorFile === undefined) return undefined
+  const anchorDir = normalizeAnchorDir(candidate)
+  if (anchorDir === undefined) return undefined
+  const allowedRealRoots = computeAllowedRealRoots(anchorDir)
+  if (allowedRealRoots.length === 0) return undefined
 
-  // Fast path: public package resolution from the anchor (covers hoisted npm/app/harness installs).
-  const direct = verifiedEntry(resolvePackageEntry(anchorFile, FORMAT_CATALOG_PKG))
-  if (direct !== undefined) return direct
+  let realAnchorDir
+  try { realAnchorDir = realpathSync(anchorDir) } catch { return undefined }
 
   // Direct package anchor (e.g. `--dsh-install` pointing at the format-catalog package itself).
-  const anchorManifest = existsSync(anchorFile) ? readJsonSafe(anchorFile) : undefined
+  const anchorManifest = readJsonSafe(join(realAnchorDir, 'package.json'))
   if (anchorManifest?.name === FORMAT_CATALOG_PKG) {
-    const selfEntry = verifiedEntry(resolvePackageEntry(anchorFile, FORMAT_CATALOG_PKG) ?? resolvePackageEntry(anchorFile, '.'))
+    const selfEntry = resolvePublicPackageEntry(realAnchorDir, allowedRealRoots)
     if (selfEntry !== undefined) return selfEntry
   }
 
-  // Bounded BFS over public `@deepseek-ai/dsh*` package manifests so strict pnpm symlink graphs
-  // (`@deepseek-ai/dsh` -> `dsh-session-persistence-jsonl` / `dsh-session-query` -> catalog)
-  // resolve cleanly without probing undocumented DSH internal subdirectories.
-  const queue = []
-  const visited = new Set()
-  const enqueueManifest = (manifestPath) => {
-    if (manifestPath === undefined || !existsSync(manifestPath)) return
-    let real
-    try { real = realpathSync(manifestPath) } catch { real = manifestPath }
-    if (visited.has(real) || visited.size >= MAX_BFS_PACKAGES) return
-    visited.add(real)
-    const manifest = readJsonSafe(real)
-    if (manifest !== undefined) queue.push({ anchor: real, manifest })
+  // Fast path: direct bounded lookup inside the anchor's own `node_modules` tree.
+  const directPkg = resolvePackageDirBounded(anchorDir, FORMAT_CATALOG_PKG, allowedRealRoots)
+  if (directPkg !== undefined) {
+    const directEntry = resolvePublicPackageEntry(directPkg.realPkgDir, allowedRealRoots)
+    if (directEntry !== undefined) return directEntry
   }
 
-  enqueueManifest(anchorFile)
+  // Bounded BFS over public `@deepseek-ai/dsh*` package manifests strictly within `allowedRealRoots`
+  // so strict pnpm symlink graphs (`@deepseek-ai/dsh` -> `dsh-session-persistence-jsonl` -> catalog)
+  // resolve cleanly without consulting NODE_PATH or probing undocumented DSH internal subdirectories.
+  const queue = []
+  const visited = new Set()
+  const enqueuePkg = (realPkgDir, manifest) => {
+    if (realPkgDir === undefined || manifest === undefined) return
+    if (visited.has(realPkgDir) || visited.size >= MAX_BFS_PACKAGES) return
+    if (!isWithinAnyRoot(realPkgDir, allowedRealRoots)) return
+    visited.add(realPkgDir)
+    queue.push({ dir: realPkgDir, manifest })
+  }
+
+  if (anchorManifest !== undefined) enqueuePkg(realAnchorDir, anchorManifest)
   for (const seed of SEED_DSH_PKGS) {
-    enqueueManifest(resolvePackageManifestFromAnchor(anchorFile, seed))
+    const found = resolvePackageDirBounded(anchorDir, seed, allowedRealRoots)
+    if (found !== undefined) enqueuePkg(found.realPkgDir, found.manifest)
   }
 
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-    const viaNext = verifiedEntry(resolvePackageEntry(next.anchor, FORMAT_CATALOG_PKG))
-    if (viaNext !== undefined) return viaNext
+    const directCatalog = resolvePackageDirBounded(next.dir, FORMAT_CATALOG_PKG, allowedRealRoots)
+    if (directCatalog !== undefined) {
+      const hit = resolvePublicPackageEntry(directCatalog.realPkgDir, allowedRealRoots)
+      if (hit !== undefined) return hit
+    }
     const deps = new Set([
       ...Object.keys(next.manifest?.dependencies ?? {}),
       ...Object.keys(next.manifest?.optionalDependencies ?? {}),
       ...Object.keys(next.manifest?.peerDependencies ?? {}),
     ])
     for (const dep of deps) {
-      if (dep === FORMAT_CATALOG_PKG) {
-        const hit = verifiedEntry(resolvePackageEntry(next.anchor, FORMAT_CATALOG_PKG))
-        if (hit !== undefined) return hit
-        const dir = packageDirFromAnchor(next.anchor, FORMAT_CATALOG_PKG)
-        if (dir !== undefined) {
-          const hitFromDir = verifiedEntry(resolvePackageEntry(join(dir, 'package.json'), '.'))
-          if (hitFromDir !== undefined) return hitFromDir
-        }
-        continue
-      }
+      if (dep === FORMAT_CATALOG_PKG) continue
       if (!OFFICIAL_DSH_PKG.test(dep)) continue
-      enqueueManifest(resolvePackageManifestFromAnchor(next.anchor, dep))
+      const found = resolvePackageDirBounded(next.dir, dep, allowedRealRoots)
+      if (found !== undefined) enqueuePkg(found.realPkgDir, found.manifest)
     }
   }
   return undefined
@@ -196,7 +284,7 @@ function addAncestorCandidates(target, startPath) {
 async function discoverDoctorDshAnchor(env) {
   try {
     const { findDshInstallAnchor } = await import('./ds-bot-doctor.mjs')
-    return findDshInstallAnchor({ bin: env?.DSH_BIN ?? 'dsh' })
+    return findDshInstallAnchor({ bin: env?.DSH_BIN ?? 'dsh', includeHarnessEnv: false })
   } catch {
     return undefined
   }
@@ -329,52 +417,59 @@ function backupTimestamp(date = new Date()) {
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
 }
 
-function writeExclusiveSynced(filePath, bytes) {
-  const fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+function writeExclusiveSynced(filePath, bytes, {
+  open = openSync,
+  write = writeFileSync,
+  fsync = fsyncSync,
+  close = closeSync,
+  unlink = unlinkSync,
+} = {}) {
+  const fd = open(filePath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+  let failed = false
   try {
-    writeFileSync(fd, bytes)
-    fsyncSync(fd)
+    write(fd, bytes)
+    fsync(fd)
+  } catch (error) {
+    failed = true
+    throw error
   } finally {
-    closeSync(fd)
+    try { close(fd) } catch { /* ignore */ }
+    if (failed) {
+      try { unlink(filePath) } catch { /* ignore */ }
+    }
   }
 }
 
 /**
- * Atomically create a new file at `targetPath` without overwriting an existing file
- * and without leaving a partial file behind if writing is interrupted.
+ * Atomically create a new file at `targetPath` without ever overwriting an existing file
+ * and without leaving a temp or partial file behind if writing or syncing fails.
+ * Uses `linkSync` (atomic no-clobber on POSIX and Windows NTFS) and falls back to
+ * `O_CREAT | O_EXCL` direct creation when hard links are unsupported — never `renameSync`.
  */
-function writeExclusiveAtomic(targetPath, bytes) {
-  if (existsSync(targetPath)) {
+export function writeExclusiveAtomic(targetPath, bytes, fsOps = {}) {
+  const exists = fsOps.exists ?? existsSync
+  const link = fsOps.link ?? linkSync
+  const unlink = fsOps.unlink ?? unlinkSync
+  if (exists(targetPath)) {
     throw Object.assign(new Error(`EEXIST: file already exists, open '${targetPath}'`), { code: 'EEXIST' })
   }
   const tempPath = join(dirname(targetPath), `.${basename(targetPath)}.repair-${process.pid}-${randomBytes(4).toString('hex')}.tmp`)
-  writeExclusiveSynced(tempPath, bytes)
-  if (process.platform !== 'win32') {
-    try {
-      linkSync(tempPath, targetPath)
-      return
-    } catch (error) {
-      if (error?.code === 'EEXIST') throw error
-      if (error?.code !== 'EPERM' && error?.code !== 'ENOTSUP' && error?.code !== 'EXDEV' && error?.code !== 'ENOSYS') {
-        throw error
-      }
-      if (existsSync(targetPath)) {
-        throw Object.assign(new Error(`EEXIST: file already exists, open '${targetPath}'`), { code: 'EEXIST' })
-      }
-      renameSync(tempPath, targetPath)
-      return
-    } finally {
-      try { unlinkSync(tempPath) } catch { /* already moved or removed */ }
-    }
-  }
+  writeExclusiveSynced(tempPath, bytes, fsOps)
+  let fallbackDirect = false
   try {
-    if (existsSync(targetPath)) {
-      throw Object.assign(new Error(`EEXIST: file already exists, open '${targetPath}'`), { code: 'EEXIST' })
-    }
-    renameSync(tempPath, targetPath)
+    link(tempPath, targetPath)
+    return
   } catch (error) {
-    try { unlinkSync(tempPath) } catch { /* ignore */ }
-    throw error
+    if (error?.code === 'EEXIST') throw error
+    if (!HARDLINK_UNSUPPORTED_CODES.has(error?.code)) throw error
+    fallbackDirect = true
+  } finally {
+    try { unlink(tempPath) } catch { /* already removed */ }
+  }
+  if (fallbackDirect) {
+    // Kernel-atomic O_CREAT | O_EXCL guarantees an existing target is never overwritten,
+    // and writeExclusiveSynced closes + unlinks the partial file if write or fsync fails.
+    writeExclusiveSynced(targetPath, bytes, fsOps)
   }
 }
 
@@ -495,13 +590,29 @@ export function checkSessionLog(input, { format } = {}) {
   }
 
   if (violations.length === 0) {
+    if (!verifiedByDsh) {
+      return {
+        valid: false,
+        builtinValid: true,
+        repairable: false,
+        status: 'unverified',
+        validator,
+        verifiedByDsh: false,
+        requiresDshValidation: true,
+        input,
+        sessionId: parsed.header.id,
+        eventCount: parsed.events.length,
+        violations: [],
+        reason: `Strict DSH validation could not run because '${FORMAT_CATALOG_PKG}' was not found; pass --dsh-install <path> and require exit code 0 before replacing the original log.`,
+      }
+    }
     return {
       valid: true,
       repairable: false,
       status: 'ok',
       validator,
-      verifiedByDsh,
-      requiresDshValidation: !verifiedByDsh,
+      verifiedByDsh: true,
+      requiresDshValidation: false,
       input,
       sessionId: parsed.header.id,
       eventCount: parsed.events.length,
@@ -609,7 +720,7 @@ export function repairSessionDetailed(input, output, { inPlace = false, format }
   if (logValid && parsed.frameIssues.length === 0) {
     return {
       repaired: false,
-      status: 'ok',
+      status: verifiedByDsh ? 'ok' : 'unverified',
       validator,
       verifiedByDsh,
       requiresDshValidation: !verifiedByDsh,
