@@ -940,7 +940,6 @@ export function install(rt) {
     sweepOpens()
     const openId = randomUUID()
     pendingOpens.set(openId, { openId, app, sessionId: id, descriptor, at: Date.now() })
-    rt.cardShown?.(id, app, target.displayPath)
     const name = app === 'canvas' ? 'Canvas' : 'Reader'
     return [
       JSON.stringify(descriptor),
