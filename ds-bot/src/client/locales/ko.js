@@ -561,6 +561,7 @@ export const KO = {
   'Its own chat and {count} group chats each start a new part with a handoff before the next turn.': '다음 차례 전에 개인 대화와 그룹 채팅 {count}개가 각각 인수인계와 함께 새 구간으로 시작됩니다.',
   'Earlier messages stay readable. Its memory and instructions stay the same.': '이전 메시지는 계속 읽을 수 있으며, 메모리와 지침은 그대로 유지됩니다.',
   'Its shared MCP servers and skills do not reach a local agent.': '공유된 MCP 서버와 스킬은 로컬 Agent에 전달되지 않습니다.',
+  'MCP connectors do not reach local agents. Local agents use their own integrations.': 'MCP 커넥터는 로컬 Agent에 전달되지 않습니다. 로컬 Agent는 자체 연동을 사용합니다.',
   '{agent} is not signed in. Sign in first, or its turns fail.': '{agent}에 로그인되어 있지 않습니다. 먼저 로그인하지 않으면 응답에 실패합니다.',
   'The privacy rules of a private Bot do not cover the tools of a local agent.': '비공개 Bot의 개인정보 보호 규칙은 로컬 Agent의 자체 도구에는 적용되지 않습니다.',
   'Change and start a new part': '변경 후 새 구간 시작',

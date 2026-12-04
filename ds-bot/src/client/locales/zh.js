@@ -420,6 +420,7 @@ export const ZH = {
   'Its own chat and {count} group chats each start a new part with a handoff before the next turn.': '下一轮开始前，它的私聊和 {count} 个群聊都会开新的一段并做好交接。',
   'Earlier messages stay readable. Its memory and instructions stay the same.': '之前的内容还能查看，记忆和指令不变。',
   'Its shared MCP servers and skills do not reach a local agent.': '挂给它的共享 MCP 和技能到不了本地 Agent。',
+  'MCP connectors do not reach local agents. Local agents use their own integrations.': 'MCP 连接器到不了本地 Agent，本地 Agent 使用自己的集成。',
   '{agent} is not signed in. Sign in first, or its turns fail.': '{agent} 还没登录。先登录，否则它的回复会失败。',
   'The privacy rules of a private Bot do not cover the tools of a local agent.': '私有 Bot 的隐私规则管不到本地 Agent 自己的工具。',
   'Change and start a new part': '更换并开新的一段',

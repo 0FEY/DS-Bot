@@ -556,6 +556,7 @@ export const JA = {
   "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "次のターンの前に、個別チャットと {count} 件のグループチャットでそれぞれ引き継ぎを行って新しいパートを開始します。",
   "Earlier messages stay readable. Its memory and instructions stay the same.": "以前のメッセージは引き続き閲覧でき、メモリや指示もそのまま維持されます。",
   "Its shared MCP servers and skills do not reach a local agent.": "共有 MCP サーバーやスキルはローカルエージェントには適用されません。",
+  "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP コネクタはローカルエージェントには適用されません。ローカルエージェントは独自の連携を使用します。",
   "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} にサインインしていません。先にサインインしないと応答に失敗します。",
   "The privacy rules of a private Bot do not cover the tools of a local agent.": "プライベート Bot のプライバシー規則は、ローカルエージェント独自のツールには適用されません。",
   "Change and start a new part": "変更して新しいパートを開始",

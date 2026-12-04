@@ -467,6 +467,7 @@ var init_zh = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "下一轮开始前，它的私聊和 {count} 个群聊都会开新的一段并做好交接。",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "之前的内容还能查看，记忆和指令不变。",
       "Its shared MCP servers and skills do not reach a local agent.": "挂给它的共享 MCP 和技能到不了本地 Agent。",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP 连接器到不了本地 Agent，本地 Agent 使用自己的集成。",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} 还没登录。先登录，否则它的回复会失败。",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "私有 Bot 的隐私规则管不到本地 Agent 自己的工具。",
       "Change and start a new part": "更换并开新的一段",
@@ -4386,6 +4387,7 @@ var init_ja = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "次のターンの前に、個別チャットと {count} 件のグループチャットでそれぞれ引き継ぎを行って新しいパートを開始します。",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "以前のメッセージは引き続き閲覧でき、メモリや指示もそのまま維持されます。",
       "Its shared MCP servers and skills do not reach a local agent.": "共有 MCP サーバーやスキルはローカルエージェントには適用されません。",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP コネクタはローカルエージェントには適用されません。ローカルエージェントは独自の連携を使用します。",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} にサインインしていません。先にサインインしないと応答に失敗します。",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "プライベート Bot のプライバシー規則は、ローカルエージェント独自のツールには適用されません。",
       "Change and start a new part": "変更して新しいパートを開始",
@@ -8626,6 +8628,7 @@ var init_ko = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "다음 차례 전에 개인 대화와 그룹 채팅 {count}개가 각각 인수인계와 함께 새 구간으로 시작됩니다.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "이전 메시지는 계속 읽을 수 있으며, 메모리와 지침은 그대로 유지됩니다.",
       "Its shared MCP servers and skills do not reach a local agent.": "공유된 MCP 서버와 스킬은 로컬 Agent에 전달되지 않습니다.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP 커넥터는 로컬 Agent에 전달되지 않습니다. 로컬 Agent는 자체 연동을 사용합니다.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent}에 로그인되어 있지 않습니다. 먼저 로그인하지 않으면 응답에 실패합니다.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "비공개 Bot의 개인정보 보호 규칙은 로컬 Agent의 자체 도구에는 적용되지 않습니다.",
       "Change and start a new part": "변경 후 새 구간 시작",
@@ -12907,6 +12910,7 @@ var init_es = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Su propio chat y {count} chats grupales iniciarán cada uno una nueva sección con traspaso antes del siguiente turno.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Los mensajes anteriores seguirán siendo legibles. Su memoria e instrucciones no cambiarán.",
       "Its shared MCP servers and skills do not reach a local agent.": "Sus servidores MCP y habilidades compartidas no llegan a un agente local.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "Los conectores MCP no llegan a los agentes locales. Los agentes locales usan sus propias integraciones.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} no ha iniciado sesión. Inicia sesión primero o sus turnos fallarán.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Las reglas de privacidad de un Bot privado no cubren las herramientas de un agente local.",
       "Change and start a new part": "Cambiar e iniciar nueva sección",
@@ -17184,6 +17188,7 @@ var init_fr = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Sa discussion privée et {count} discussions de groupe ouvriront chacune une nouvelle partie avec passation avant le prochain tour.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Les messages précédents restent lisibles. Sa mémoire et ses instructions restent inchangées.",
       "Its shared MCP servers and skills do not reach a local agent.": "Ses serveurs MCP et compétences partagés ne sont pas transmis à un agent local.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "Les connecteurs MCP ne sont pas transmis aux agents locaux. Les agents locaux utilisent leurs propres intégrations.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} n’est pas connecté. Connectez-vous d’abord, sinon ses réponses échoueront.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Les règles de confidentialité d’un Bot privé ne couvrent pas les outils d’un agent local.",
       "Change and start a new part": "Modifier et démarrer une nouvelle partie",
@@ -21424,6 +21429,7 @@ var init_de = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Vor der nächsten Antwort beginnen sein Einzelchat und {count} Gruppenchats jeweils einen neuen Abschnitt mit Übergabe.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Frühere Nachrichten bleiben lesbar. Gedächtnis und Anweisungen bleiben unverändert.",
       "Its shared MCP servers and skills do not reach a local agent.": "Zugewiesene MCP-Server und Skills werden nicht an einen lokalen Agenten weitergegeben.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP-Konnektoren werden nicht an lokale Agenten weitergegeben. Lokale Agenten nutzen ihre eigenen Integrationen.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} ist nicht angemeldet. Melde dich zuerst an, sonst schlagen Antworten fehl.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Die Datenschutzregeln eines privaten Bots gelten nicht für die eigenen Werkzeuge eines lokalen Agenten.",
       "Change and start a new part": "Ändern und neuen Abschnitt starten",
@@ -42068,11 +42074,15 @@ var AGENT_BADGES = {
   "iflow": ["IF", "cyan"]
 };
 var CUSTOM = ["AC", "rose"];
-var logoOf = (engine) => cliOf(engine) === void 0 ? void 0 : AGENT_LOGOS[cliOf(engine)];
+var logoOf = (engine) => {
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_LOGOS, cli) ? AGENT_LOGOS[cli] : void 0;
+};
 var badgeOf = (engine) => {
   if (typeof engine !== "string") return void 0;
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM;
-  return cliOf(engine) === void 0 ? void 0 : AGENT_BADGES[cliOf(engine)];
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_BADGES, cli) ? AGENT_BADGES[cli] : void 0;
 };
 var isLocalRoute = (ref) => badgeOf(String(ref ?? "").split("/")[0]) !== void 0;
 var routeOf = (ref) => String(ref ?? "").split("/")[0];
@@ -53035,26 +53045,42 @@ function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
 
 // src/client/bot-connectors.js
 var import_react41 = require("react");
+var isLocalAgentBot = (bot) => typeof bot?.engine === "string" && bot.engine !== "" && bot.engine !== "dsh" || isLocalRoute(bot?.model ?? bot?.appliedModel);
 function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled = false }) {
   const data = roster?.connectors;
   const list = (data?.connectors ?? []).filter((c) => c.state === "ready");
   const mailOn = (data?.mail?.accounts ?? []).length > 0;
   if (list.length === 0 && !mailOn) return null;
-  const rows2 = [...list, ...mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : []];
-  const switches = rows2.map((connector) => {
-    const off = (connector.offFor ?? []).includes(bot.id);
-    return (0, import_react41.createElement)(SwitchRow, { key: connector.id, label: connector.name, on: !off, disabled, onChange: (checked) => {
-      if (disabled) return;
-      const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
-      void run2(actions.connectorSet(connector.id, { offFor: next }));
-    } });
-  });
-  if (Card2) return (0, import_react41.createElement)(Card2, { title: t("Connectors") }, switches);
+  const local = isLocalAgentBot(bot);
+  const mailRow = mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : [];
+  const switchFor = (connector, { blocked = false } = {}) => {
+    const off = blocked || (connector.offFor ?? []).includes(bot.id);
+    const rowDisabled = disabled || blocked;
+    return (0, import_react41.createElement)(SwitchRow, {
+      key: connector.id,
+      label: connector.name,
+      on: !off,
+      disabled: rowDisabled,
+      onChange: (checked) => {
+        if (rowDisabled) return;
+        const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
+        void run2(actions.connectorSet(connector.id, { offFor: next }));
+      }
+    });
+  };
+  const localNote = local && list.length > 0 ? t("MCP connectors do not reach local agents. Local agents use their own integrations.") : null;
+  const note = localNote ? Card2 ? (0, import_react41.createElement)("div", { key: "local-note", className: "bt-set-row" }, (0, import_react41.createElement)("span", { className: "bt-set-hint" }, localNote)) : (0, import_react41.createElement)("div", { key: "local-note", className: "bt-note" }, localNote) : null;
+  const content = local ? [
+    ...mailRow.map((connector) => switchFor(connector)),
+    ...note ? [note] : [],
+    ...list.map((connector) => switchFor(connector, { blocked: true }))
+  ] : [...list, ...mailRow].map((connector) => switchFor(connector));
+  if (Card2) return (0, import_react41.createElement)(Card2, { title: t("Connectors") }, content);
   return (0, import_react41.createElement)(
     "div",
     { className: "bt-drawer-model" },
     (0, import_react41.createElement)("div", { key: "t", className: "bt-section-title" }, t("Connectors")),
-    switches
+    content
   );
 }
 
