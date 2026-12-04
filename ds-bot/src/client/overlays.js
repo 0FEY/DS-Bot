@@ -219,7 +219,7 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
   const groupSearchToken = ui.groupSearch?.token
   return h(Fragment, null,
     h(OverlayBoundary, { key: 'ds-bot:notifications', name: 'notifications', notify: false },
-      h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, actions })),
+      h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions })),
     h(OverlayBoundary, { key: 'ds-bot:side-app-opens', name: 'side-app-opens', notify: false },
       h(SideAppOpens, { useRoster, useSessions, actions })),
     opening ? h(OverlayBoundary, { name: 'opening', reset: opening.id, notify: false },

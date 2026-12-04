@@ -23,6 +23,11 @@ const INTENTS = 1 << 25
 // or from Try again) resumes after them instead of posting them a second time.
 const delivered = new WeakMap()
 
+// QQ hands out the same token until its last minute, so refresh inside that
+// window: half a minute before expiry covers clock drift without receiving the
+// same token again.
+const TOKEN_REFRESH_MARGIN_MS = 30_000
+
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
 
 const attachmentUrl = (raw) => {
@@ -107,7 +112,8 @@ const getToken = async (fields, env) => {
     error.permanent = response.ok || (response.status >= 400 && response.status < 500 && response.status !== 429)
     throw error
   }
-  return { token: body.access_token, expiresAt: Date.now() + Math.max(10, Number(body.expires_in ?? 7200) - 300) * 1000 }
+  const ttl = Number(body.expires_in ?? 7200)
+  return { token: body.access_token, expiresAt: Date.now() + (Number.isFinite(ttl) ? ttl : 7200) * 1000 }
 }
 
 export default {
@@ -131,6 +137,7 @@ export default {
     let socket
     let token
     let expiresAt = 0
+    let tokenFlight
     let refreshTimer
     let refreshAttempt = 0
     let heartbeatTimer
@@ -185,18 +192,52 @@ export default {
       heartbeatTimer.unref?.()
     }
 
-    const refresh = () => {
-      if (stopped || terminal) return
-      clearTimeout(refreshTimer)
-      const wait = refreshAttempt > 0 ? retryDelay(refreshAttempt) : Math.max(5_000, expiresAt - Date.now() - 60_000)
-      refreshTimer = setTimeout(async () => {
-        if (stopped || terminal) return
+    // refresh is hoisted: ensureToken re-arms it after every rotation and the
+    // connect entrypoint arms it once the first token lands.
+    let refresh = () => {}
+
+    // Outbound sends cannot rely on the passive refresh timer alone: the timer
+    // freezes while the OS sleeps although wall-clock time passes expiresAt,
+    // and an early rotation elsewhere supersedes it. Every send therefore goes
+    // through ensureToken, which refreshes proactively inside the margin and
+    // coalesces concurrent callers onto one in-flight platform request. The
+    // failedToken check covers two callers refused with the same old token:
+    // whoever arrives after the rotation is already done reuses the fresh token
+    // instead of forcing a redundant second refresh.
+    const ensureToken = ({ force = false, failedToken } = {}) => {
+      const stale = token === undefined
+        || Date.now() >= expiresAt - TOKEN_REFRESH_MARGIN_MS
+        || (force && (failedToken === undefined || token === failedToken))
+      if (!stale) return Promise.resolve(token)
+      if (stopped) return Promise.reject(new Error('QQ connection stopped before delivery'))
+      if (tokenFlight) return tokenFlight
+      const flight = (async () => {
         try {
+          if (stopped) throw new Error('QQ connection stopped before delivery')
           const next = await getToken(fields, env)
-          if (stopped || terminal) return
+          if (stopped) throw new Error('QQ connection stopped before delivery')
           token = next.token
           expiresAt = next.expiresAt
           refreshAttempt = 0
+          refresh()
+          return token
+        } finally {
+          tokenFlight = undefined
+        }
+      })()
+      tokenFlight = flight
+      return flight
+    }
+
+    refresh = () => {
+      if (stopped || terminal) return
+      clearTimeout(refreshTimer)
+      const wait = refreshAttempt > 0 ? retryDelay(refreshAttempt) : Math.max(5_000, expiresAt - Date.now() - TOKEN_REFRESH_MARGIN_MS)
+      refreshTimer = setTimeout(async () => {
+        if (stopped || terminal) return
+        try {
+          await ensureToken({ force: true })
+          if (stopped || terminal) return
         } catch (error) {
           if (stopped || terminal) return
           env.log?.warn?.('ds-bot im: qq token refresh failed: %s', error?.message ?? error)
@@ -253,15 +294,11 @@ export default {
 
     const reconnect = async (gen, { resume, forceRefresh = false } = {}) => {
       if (stopped || generation !== gen) return
-      const needsRefresh = forceRefresh || Date.now() >= expiresAt
+      const needsRefresh = forceRefresh || Date.now() >= expiresAt - TOKEN_REFRESH_MARGIN_MS
       if (needsRefresh) {
         try {
-          const next = await getToken(fields, env)
+          await ensureToken({ force: forceRefresh })
           if (stopped || generation !== gen) return
-          token = next.token
-          expiresAt = next.expiresAt
-          refreshAttempt = 0
-          refresh()
         } catch (error) {
           if (stopped || generation !== gen) return
           if (error?.permanent === true) {
@@ -366,13 +403,14 @@ export default {
     // is up must connect once it is (#1119). A refused credential stops instead.
     void (async () => {
       let attempt = 0
+      let failedToken
       while (!stopped) {
+        let current
         try {
-          const got = await getToken(fields, env)
+          current = await ensureToken(failedToken === undefined ? {} : { force: true, failedToken })
           if (stopped) return
-          token = got.token
-          expiresAt = got.expiresAt
-          const gateway = await api(env, token, '/gateway', { method: 'GET' })
+          failedToken = undefined
+          const gateway = await api(env, current, '/gateway', { method: 'GET' })
           if (stopped) return
           if (!gateway?.url) {
             // A 200 that names no gateway is the platform refusing this app, the
@@ -390,6 +428,7 @@ export default {
             stopPermanently(error.message)
             return
           }
+          if (error?.status === 401) failedToken = current
           handlers.onStatus({ state: 'retrying', error: error.message })
           await retryWait(retryDelay(attempt))
           attempt += 1
@@ -400,6 +439,23 @@ export default {
       open(false)
     })()
 
+    // Every outbound platform call goes through authedApi: the token is fresh
+    // by construction, and a 401 anyway means the platform dropped or superseded
+    // it early, so the token is force-refreshed once and the exact same request
+    // (same body, same msg_seq) is retried once.
+    const authedApi = async (path, opts) => {
+      const current = await ensureToken()
+      if (stopped) throw new Error('QQ connection stopped before delivery')
+      try {
+        return await api(env, current, path, opts)
+      } catch (error) {
+        if (error?.status !== 401 || stopped) throw error
+        const fresh = await ensureToken({ force: true, failedToken: current })
+        if (stopped) throw new Error('QQ connection stopped before delivery')
+        return api(env, fresh, path, opts)
+      }
+    }
+
     const sendMedia = async (chat, item, { fileType, fallbackName, label }) => {
       const bytes = Buffer.isBuffer(item?.data) ? item.data : Buffer.from(item?.data ?? [])
       if (bytes.length === 0 || bytes.length > DIRECT_UPLOAD_LIMIT) {
@@ -407,12 +463,12 @@ export default {
       }
       const msgId = lastMsgId.get(chat.key)
       const base = chat.kind === 'direct' ? `/v2/users/${chat.key}` : `/v2/groups/${chat.key}`
-      const { file_info: fileInfo } = await api(env, token, `${base}/files`, {
+      const { file_info: fileInfo } = await authedApi(`${base}/files`, {
         method: 'POST',
         body: { file_type: fileType, file_name: item.name || fallbackName, file_data: bytes.toString('base64'), srv_send_msg: false },
       })
       if (typeof fileInfo !== 'string' || fileInfo === '') throw new Error(`QQ ${label} upload returned no file_info`)
-      const sent = await api(env, token, `${base}/messages`, {
+      const sent = await authedApi(`${base}/messages`, {
         method: 'POST',
         body: { msg_type: 7, media: { file_info: fileInfo }, ...nextReply(msgId) },
       })
@@ -432,7 +488,7 @@ export default {
           const reply = nextReply(msgId)
           let sent
           try {
-            sent = await api(env, token, base, {
+            sent = await authedApi(base, {
               method: 'POST',
               body: { markdown: { content: chunk }, msg_type: 2, ...reply },
             })
@@ -440,7 +496,7 @@ export default {
             // 40034090 is the platform refusing the markdown itself (no permission
             // for it). Any other refusal is about this reply and is not retried.
             if (Number(error?.bizCode) !== 40034090) throw error
-            sent = await api(env, token, base, {
+            sent = await authedApi(base, {
               method: 'POST',
               body: { content: toPlain(chunk), msg_type: 0, ...reply },
             })
@@ -505,11 +561,16 @@ async function api(env, token, path, { method = 'GET', body } = {}) {
     const error = new Error(`${reason}${traceId ? ` (trace_id: ${traceId})` : ''}`)
     error.status = response.status
     error.bizCode = bizCode
-    // A refusal outside the reply window or over quota is permanent; 4xx other
-    // than auth problems too. 5xx and timeouts retry.
-    error.permanent = response.ok && bizCode !== undefined
-      || response.status >= 400 && response.status < 500 && response.status !== 429
-      || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
+    // Auth and rate-limit answers are transient regardless of localized reason
+    // text: the caller refreshes a 401 once or backs off a 429. A refusal
+    // outside the reply window or over quota is permanent; other 4xx are too.
+    if (response.status === 401 || response.status === 429) {
+      error.permanent = false
+    } else {
+      error.permanent = response.ok && bizCode !== undefined
+        || response.status >= 400 && response.status < 500
+        || /reply.*window|quota|frequency|超过|过期/i.test(String(reason))
+    }
     if (response.status === 429) {
       const retryAfter = parseRetryAfter(response.headers)
       if (retryAfter !== undefined) error.retryAfter = retryAfter

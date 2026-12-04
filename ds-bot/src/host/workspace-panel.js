@@ -92,13 +92,13 @@ const toPosixRel = (root, target) => {
   return sep === '/' ? rel : rel.split(sep).join('/')
 }
 
-async function readBoundedBytes(filePath, maxBytes) {
+async function readBoundedBytes(filePath, maxBytes, offset = 0) {
   const handle = await open(filePath, 'r')
   try {
     const buf = Buffer.allocUnsafe(maxBytes + 1)
     let total = 0
     while (total < buf.length) {
-      const { bytesRead } = await handle.read(buf, total, buf.length - total, total)
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, offset + total)
       if (bytesRead <= 0) break
       total += bytesRead
     }
@@ -107,6 +107,28 @@ async function readBoundedBytes(filePath, maxBytes) {
   } finally {
     await handle.close()
   }
+}
+
+// Trim an incomplete trailing multi-byte UTF-8 sequence when slicing a file mid-stream
+// so chunked reads decode cleanly without replacement characters (U+FFFD) across boundaries.
+function trimIncompleteUtf8Tail(bytes) {
+  const len = bytes.length
+  if (len === 0) return bytes
+  let back = 0
+  while (back < 3 && back < len && (bytes[len - 1 - back] & 0xc0) === 0x80) {
+    back += 1
+  }
+  if (back >= len) return bytes
+  const leadIndex = len - 1 - back
+  const lead = bytes[leadIndex]
+  let expected = 1
+  if ((lead & 0x80) === 0x00) expected = 1
+  else if ((lead & 0xe0) === 0xc0) expected = 2
+  else if ((lead & 0xf0) === 0xe0) expected = 3
+  else if ((lead & 0xf8) === 0xf0) expected = 4
+  else return bytes
+  const actual = back + 1
+  return actual < expected && leadIndex > 0 ? bytes.subarray(0, leadIndex) : bytes
 }
 
 function hasNullByte(bytes) {
@@ -1403,23 +1425,34 @@ export function install(rt) {
         }
       }
 
-      const { bytes, truncated } = await readBoundedBytes(target, MAX_TEXT_BYTES)
-      if (hasNullByte(bytes)) {
+      const rawOffset = body.offset === undefined ? 0 : Number(body.offset)
+      if (!Number.isSafeInteger(rawOffset) || rawOffset < 0) throw invalid('offset must be a non-negative integer')
+      const rawLimit = body.byteLimit === undefined ? MAX_TEXT_BYTES : Number(body.byteLimit)
+      if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) throw invalid('byteLimit must be a positive integer')
+      const byteLimit = Math.min(rawLimit, MAX_TEXT_BYTES)
+
+      const { bytes: rawBytes, truncated: rawTruncated } = await readBoundedBytes(target, byteLimit, rawOffset)
+      if (rawOffset === 0 && hasNullByte(rawBytes)) {
         return withRoot({ kind: 'binary', name: fileName, path: relPath, size: info.size, ext })
       }
+      const bytes = rawTruncated ? trimIncompleteUtf8Tail(rawBytes) : rawBytes
+      const nextOffset = rawOffset + bytes.length
+      const hasMore = rawTruncated || nextOffset < info.size
+      const truncated = hasMore
+      const paging = { offset: rawOffset, nextOffset, totalBytes: info.size, hasMore }
       const text = bytes.toString('utf8')
       if (ext === '.svg') {
-        const base64 = info.size <= MAX_BINARY_BYTES && !truncated ? bytes.toString('base64') : null
-        return withRoot({ kind: 'svg', name: fileName, path: relPath, size: info.size, text, truncated, base64, mime: 'image/svg+xml' })
+        const base64 = rawOffset === 0 && info.size <= MAX_BINARY_BYTES && !truncated ? bytes.toString('base64') : null
+        return withRoot({ kind: 'svg', name: fileName, path: relPath, size: info.size, text, truncated, ...paging, base64, mime: 'image/svg+xml' })
       }
       if (MARKDOWN_EXTS.has(ext)) {
-        return withRoot({ kind: 'markdown', name: fileName, path: relPath, size: info.size, text, truncated })
+        return withRoot({ kind: 'markdown', name: fileName, path: relPath, size: info.size, text, truncated, ...paging })
       }
       if (HTML_EXTS.has(ext)) {
-        return withRoot({ kind: 'html', name: fileName, path: relPath, size: info.size, text, truncated })
+        return withRoot({ kind: 'html', name: fileName, path: relPath, size: info.size, text, truncated, ...paging })
       }
       if (TABLE_DELIMITERS.has(ext)) {
-        return withRoot({ kind: 'table', name: fileName, path: relPath, size: info.size, delimiter: TABLE_DELIMITERS.get(ext), text, truncated })
+        return withRoot({ kind: 'table', name: fileName, path: relPath, size: info.size, delimiter: TABLE_DELIMITERS.get(ext), text, truncated, ...paging })
       }
       const language = CODE_LANGUAGES.get(ext) ?? (fileName.toLowerCase() === 'dockerfile' ? 'dockerfile' : fileName.toLowerCase() === 'makefile' ? 'makefile' : null)
       return withRoot({
@@ -1430,6 +1463,7 @@ export function install(rt) {
         size: info.size,
         text,
         truncated,
+        ...paging,
       })
     }
 
@@ -1583,6 +1617,7 @@ export function install(rt) {
   const terminalListEntry = (term, positions) => {
     const base = {
       id: term.id,
+      ...(term.sessionId ? { sessionId: term.sessionId } : {}),
       cwd: term.cwd,
       title: term.title,
       customTitle: term.customTitle === true,
@@ -1597,7 +1632,7 @@ export function install(rt) {
     if (positions === undefined) return { ...base, snapshot: term.buffer }
     const after = Object.hasOwn(positions, term.id) ? positions[term.id] : undefined
     const { chunk, ...catchup } = readScrollback(term, after ?? 0)
-    return { ...base, ...catchup, cwd: term.cwd, title: term.title, customTitle: term.customTitle === true, ...(term.shell ? { shell: term.shell } : {}), pty: term.pty }
+    return { ...base, ...catchup, ...(term.sessionId ? { sessionId: term.sessionId } : {}), cwd: term.cwd, title: term.title, customTitle: term.customTitle === true, ...(term.shell ? { shell: term.shell } : {}), pty: term.pty }
   }
 
   async function openTerminal(body = {}, signal) {
@@ -1611,6 +1646,7 @@ export function install(rt) {
     const spawnDone = new Promise((done) => { releaseSpawn = done })
     inFlightSpawns.add(spawnDone)
     try {
+      const termSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : null
       const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
       const { root: cwd } = await resolveSelectedRoot(body.sessionId, requestedRoot)
       if (disposed) throw refused('Host is shutting down')
@@ -1701,6 +1737,7 @@ export function install(rt) {
         const decoder = new StringDecoder('utf8')
         record = {
           id,
+          sessionId: termSessionId,
           cwd,
           title,
           customTitle: false,
@@ -1761,6 +1798,7 @@ export function install(rt) {
         }
         record = {
           id,
+          sessionId: termSessionId,
           cwd,
           title,
           customTitle: false,
@@ -1832,7 +1870,7 @@ export function install(rt) {
         })
       }
 
-      return { id, cwd, title, customTitle: false, ...(shellName ? { shell: shellName } : {}), cols, rows, pty: record.pty }
+      return { id, ...(termSessionId ? { sessionId: termSessionId } : {}), cwd, title, customTitle: false, ...(shellName ? { shell: shellName } : {}), cols, rows, pty: record.pty }
     } finally {
       reservedSlots = Math.max(0, reservedSlots - 1)
       inFlightSpawns.delete(spawnDone)
@@ -1851,7 +1889,10 @@ export function install(rt) {
           if (!Number.isSafeInteger(value) || value < 0) throw invalid('Terminal positions must be non-negative whole numbers')
         }
       }
-      return [...terminals.values()].map(term => terminalListEntry(term, positions))
+      const filterSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : null
+      return [...terminals.values()]
+        .filter(term => filterSessionId === null || !term.sessionId || term.sessionId === filterSessionId)
+        .map(term => terminalListEntry(term, positions))
     }
     if (name === 'open') return openTerminal(body, signal)
     const id = typeof body.id === 'string' ? body.id : ''

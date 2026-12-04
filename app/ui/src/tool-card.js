@@ -186,6 +186,65 @@ function ToolCardFallbackView({ render }) {
   return render()
 }
 
+function normalizeAutoReviewReason(block) {
+  const candidates = [
+    block?.error?.reason,
+    block?.error?.message,
+    formatResult(block),
+  ]
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    let text = raw.trim()
+    if (text === '') continue
+    if (text.startsWith('{') && text.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(text)
+        const inner = parsed?.reason ?? parsed?.message ?? parsed?.error?.reason ?? parsed?.error?.message
+        if (typeof inner === 'string' && inner.trim() !== '') text = inner.trim()
+      } catch { /* keep text */ }
+    }
+    text = text
+      .replace(/^Error:\s*/i, '')
+      .replace(/^AUTO_REVIEW_DENIED\s*(?:[:·—-]\s*)?/i, '')
+      .trim()
+    if (text !== '') return text
+  }
+  return ''
+}
+
+export function AutoReviewDeniedCard({ callId, toolName, phase, block, useDisclosure }) {
+  const reason = useMemo(() => normalizeAutoReviewReason(block), [block])
+  const disclosure = useDisclosure(reason !== '')
+  const summary = useMemo(() => argSummary(block?.args), [block?.args])
+  const title = toolName || (callId ? `${t('Tool call')} · ${callId}` : t('Tool call'))
+  const duration = formatToolDuration(block, phase)
+  const hasBody = reason !== ''
+
+  return h('div', {
+    className: 'dsb-tool',
+    'data-phase': phase,
+    'data-error': true,
+    'data-auto-review-denied': '',
+    'data-open': disclosure.expanded || undefined,
+  },
+  h('button', {
+    type: 'button',
+    className: 'dsb-tool-head',
+    disabled: !hasBody,
+    'aria-expanded': hasBody ? disclosure.expanded : undefined,
+    onClick: hasBody ? disclosure.toggle : undefined,
+  },
+  h('span', { className: 'dsb-tool-dot', 'aria-hidden': true }),
+  h('span', { className: 'dsb-tool-name' }, title),
+  summary ? h('span', { className: 'dsb-tool-summary', title: summary }, summary) : null,
+  h('span', { className: 'dsb-tool-meta' },
+    h('span', { className: 'dsb-tool-pill', 'data-tone': 'danger' }, t('Auto review rejected')),
+    duration ? h('span', { className: 'dsb-tool-time' }, duration) : null,
+    hasBody ? h('span', { className: 'dsb-tool-chev', 'aria-hidden': true }, h(ChevronRightIcon)) : null)),
+  disclosure.expanded && hasBody ? h('div', { className: 'dsb-tool-body' },
+    h('div', { className: 'dsb-tool-errline', role: 'status' }, reason)) : null)
+}
+
 function ToolCallBranch({
   block, cwd, openFile, loadImage, registry, fallback,
   sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
@@ -213,10 +272,19 @@ function ToolCallBranch({
     onOpenSubagent,
   }
   const subCalls = Array.isArray(block?.subCalls) ? block.subCalls : []
+  const autoReviewDenied = phase === 'result' && block?.error?.code === 'AUTO_REVIEW_DENIED'
   const renderFallback = () => (typeof fallback === 'function' ? fallback(ownerProps) : h(GenericToolCard, ownerProps))
+  // Intercept AUTO_REVIEW_DENIED across all tool types so rejected calls display a concise
+  // localized badge and single normalized reason instead of dumping raw args/error JSON.
   // Orphan tool/result with no toolName bypasses slot lookup so it never matches an unkeyed slot,
   // while still isolating render errors to this card alone.
-  const card = toolName === ''
+  const card = autoReviewDenied
+    ? h(CardErrorBoundary, {
+      name: 'tool-card',
+      resetKey: `${callId}:${phase}`,
+      actions,
+    }, h(AutoReviewDeniedCard, ownerProps))
+    : toolName === ''
     ? h(CardErrorBoundary, {
       name: 'tool-card',
       resetKey: `${callId}:${phase}`,

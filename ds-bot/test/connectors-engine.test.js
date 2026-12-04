@@ -99,6 +99,60 @@ test('discovery follows WWW-Authenticate, well-known, and the MCP origin fallbac
   assert.equal(found3.metadata.issuer, 'https://mcp.test')
 })
 
+test('rediscover keeps the issuer-mismatch fallback that initial discovery uses', async () => {
+  const mismatched = { ...AS, issuer: 'https://login.test' }
+  const asCalls = []
+  const request = async (url) => {
+    url = String(url?.url ?? url)
+    if (url === 'https://mcp.test/mcp') {
+      return new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer resource_metadata="https://mcp.test/.well-known/oauth-protected-resource/mcp"' } })
+    }
+    if (url === 'https://mcp.test/.well-known/oauth-protected-resource/mcp') {
+      return json({ resource: 'https://mcp.test/mcp', authorization_servers: ['https://as.test'], scopes_supported: ['mcp:all'] })
+    }
+    if (url === 'https://as.test/.well-known/oauth-authorization-server') {
+      asCalls.push(url)
+      return json(mismatched)
+    }
+    throw new Error(`unfaked ${url}`)
+  }
+  const initial = await oauth.discover('https://mcp.test/mcp', { fetch: request })
+  assert.equal(initial.metadata?.issuer, 'https://login.test')
+  assert.equal(initial.scope, 'mcp:all')
+  const found = await oauth.rediscover({ authorizationServerUrl: initial.authorizationServerUrl, resource: initial.resource, scope: initial.scope }, { fetch: request })
+  assert.equal(found.metadata?.issuer, 'https://login.test')
+  assert.equal(found.metadata?.token_endpoint, AS.token_endpoint)
+  assert.equal(found.resource, initial.resource)
+  assert.equal(found.scope, initial.scope)
+  assert.deepEqual(asCalls, Array(4).fill('https://as.test/.well-known/oauth-authorization-server'), 'discovery and rediscovery each make one strict attempt and one mismatch fallback')
+})
+
+test('rediscover keeps malformed metadata and other discovery failures outside the issuer fallback', async () => {
+  const wellKnown = 'https://as.test/.well-known/oauth-authorization-server'
+  const stored = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 'mcp:all' }
+  const calls = []
+  const failing = async (url) => {
+    url = String(url?.url ?? url)
+    calls.push(url)
+    if (url === wellKnown) return new Response('broken', { status: 500 })
+    throw new Error(`unfaked ${url}`)
+  }
+  const failed = await oauth.rediscover(stored, { fetch: failing })
+  assert.equal(failed.metadata, undefined)
+  assert.deepEqual(calls, [wellKnown], 'a server failure is not retried with the issuer echo check off')
+
+  calls.length = 0
+  const malformed = async (url) => {
+    url = String(url?.url ?? url)
+    calls.push(url)
+    if (url === wellKnown) return json({ issuer: 'https://login.test' })
+    throw new Error(`unfaked ${url}`)
+  }
+  const invalid = await oauth.rediscover(stored, { fetch: malformed })
+  assert.equal(invalid.metadata, undefined)
+  assert.deepEqual(calls, [wellKnown], 'schema validation still runs before the issuer fallback')
+})
+
 test('client resolution: CIMD only on the fixed port, DCR fallback, re-registration, needs-client', async () => {
   const discovery = { authorizationServerUrl: 'https://as.test', metadata: { ...AS, client_id_metadata_document_supported: true }, scope: 's', resource: 'r' }
   const entry = { auth: { kind: 'oauth' } }

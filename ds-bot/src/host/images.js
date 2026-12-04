@@ -10,6 +10,108 @@ import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
 
+const DEFAULT_MAX_LIVE_IMAGES = 4
+const DEFAULT_OFFLOAD_PRESSURE_RATIO = 0.5
+
+// ---------------------------------------------------------------------------
+// Offloaded-image placeholder wording (#2976).
+//
+// DSH routes project an offloaded image block through offloadedImageText(), whose
+// "image omitted to fit request image limits" reads as if the image was never
+// seen at all: on a follow-up turn the model denies having received it and
+// retracts its own accurate earlier description. The replacements below are
+// emitted here instead — before any route's projection — so the block the model
+// reads says what actually happened, and never uses the word "omitted".
+//
+// Prompt-cache contract: the wording for one message is a pure function of the
+// durable block plus whether an assistant message follows that message in the
+// request history. An offload decision is durable, and once a turn completes the
+// assistant reply after the image-bearing message is durable too, so the wording
+// for that position never changes again on later turns. The one mutating case is
+// the in-turn IMAGE_OFFLOAD_REQUIRED retry, where an image offloaded before its
+// turn's reply flips wording once when that reply lands — the honest cost of
+// telling those two situations apart.
+
+// Null prototype: a media type is attacker-controlled input, so the lookup
+// must never resolve prototype members like 'toString'.
+const offloadImageExtensions = Object.assign(Object.create(null), {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+})
+
+function offloadedImageIdentity(attachment) {
+  const id = String(attachment?.attachmentId ?? 'unknown')
+  return typeof attachment?.name === 'string' && attachment.name !== '' ? `${JSON.stringify(attachment.name)} (${id})` : id
+}
+
+function offloadedImageMeta(attachment) {
+  const width = attachment?.width
+  const height = attachment?.height
+  const sized = typeof width === 'number' && Number.isFinite(width) && width > 0
+    && typeof height === 'number' && Number.isFinite(height) && height > 0
+  const mediaType = typeof attachment?.mediaType === 'string' && attachment.mediaType !== '' ? attachment.mediaType : undefined
+  if (!sized || mediaType === undefined) return { detail: '', mediaType }
+  return { detail: ` (${width}x${height}px, ${mediaType})`, mediaType }
+}
+
+function offloadedImageAccessText(attachment, readonlyPath) {
+  const { detail, mediaType } = offloadedImageMeta(attachment)
+  const copy = mediaType !== undefined && offloadImageExtensions[mediaType] !== undefined
+    ? ` Copy it to a writable path ending in ${offloadImageExtensions[mediaType]} before editing.`
+    : ' Copy it to a writable path before editing.'
+  return ` A normalized copy (read-only; it may have been resized or re-encoded, so its dimensions, format, and byte size may differ from the source) is saved at ${JSON.stringify(readonlyPath)}${detail}.${copy}`
+}
+
+/**
+ * Deterministic replacement text for one offloaded image block. Never says the
+ * image was "omitted": when the conversation already contains a reply to it
+ * (`deliveredEarlier`), the text says it was delivered as an image on its own
+ * turn and was later removed from replays to save context, so earlier
+ * observations stand; otherwise it says only that this request does not include
+ * it. Both forms name the read-only normalized copy and how to inspect it when
+ * a path is available, or say to ask the user for the image again when none is.
+ * @param {object} block - the offloaded image block (never mutated).
+ * @param {{deliveredEarlier: boolean, readonlyPath?: string, inspectTool?: string}} options
+ *   `inspectTool` names how the audience reads images (the read_image tool for
+ *   Bot sessions; local agents read files with their own image tools).
+ * @returns {{type: 'text', text: string}} replacement text block.
+ */
+export function formatOffloadedImageBlock(block, { deliveredEarlier, readonlyPath, inspectTool = 'read_image' } = {}) {
+  const identity = offloadedImageIdentity(block?.attachment)
+  const path = typeof readonlyPath === 'string' && readonlyPath !== '' ? readonlyPath : undefined
+  const access = path === undefined
+    ? ' No readable copy of it is available here, so ask the user to attach the image again if it is needed.'
+    : `${offloadedImageAccessText(block?.attachment, path)} To inspect it again, read that copy with ${inspectTool}.`
+  const text = deliveredEarlier === true
+    ? `[Image ${identity} was delivered to you as an image on its original turn of this conversation — anything you already observed or answered from it was really seen and stays valid. It was later removed from the replayed history to save context, so it is not visible in this request.${access}]`
+    : `[Image ${identity} is not included in this request: it was removed to fit request image limits.${access}]`
+  return { type: 'text', text }
+}
+
+/**
+ * Positions whose messages are followed by at least one assistant message.
+ * Read the result with the message itself: `lookup.get(message) === true` means
+ * the conversation already shows a reply after it, so an offloaded image in it
+ * was part of a turn the model answered. Weak keys keep no extra references.
+ * @param {readonly object[]} messages - request history in model order.
+ * @returns {WeakMap<object, boolean>}
+ */
+export function assistantAnsweredMessages(messages) {
+  const lookup = new WeakMap()
+  let seen = false
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message !== null && typeof message === 'object') lookup.set(message, seen)
+    if (message?.role === 'assistant') seen = true
+  }
+  return lookup
+}
+
+const hasOffloadedImage = message => Array.isArray(message?.content)
+  && message.content.some(block => block?.type === 'image' && block?.offloaded === true)
+
 export function offloadTargets(session, beforeSeq) {
   const targets = []
   for (const seq of session.surface.nodes) {
@@ -29,11 +131,33 @@ export function offloadTargets(session, beforeSeq) {
   return targets
 }
 
+const liveImageCount = targets => targets.reduce((count, target) => count + target.imageIndexes.length, 0)
+
+function oldestOffloadTargets(targets, count) {
+  const selected = []
+  let remaining = count
+  for (const target of targets) {
+    if (remaining <= 0) break
+    const imageIndexes = target.imageIndexes.slice(0, remaining)
+    if (imageIndexes.length > 0) selected.push({ seq: target.seq, imageIndexes })
+    remaining -= imageIndexes.length
+  }
+  return selected
+}
+
 export function install(rt) {
   const { ctx, config, home } = rt
 
   // `textOnlyModels` names models whose provider claims image input but rejects it.
   const textOnlyModels = new Set(config.textOnlyModels ?? [])
+  const maxLiveImages = Number.isInteger(config.imageOffloadMaxLive) && config.imageOffloadMaxLive >= 0
+    ? config.imageOffloadMaxLive
+    : DEFAULT_MAX_LIVE_IMAGES
+  const pressureRatio = typeof config.imageOffloadPressureRatio === 'number'
+    && config.imageOffloadPressureRatio > 0
+    && config.imageOffloadPressureRatio <= 1
+    ? config.imageOffloadPressureRatio
+    : DEFAULT_OFFLOAD_PRESSURE_RATIO
   const ocrPath = join(home, 'ocr.json')
   let ocrCache = null
   let ocrWriting = Promise.resolve()
@@ -167,11 +291,19 @@ export function install(rt) {
     ? `"${attachment.name}"`
     : `sha256:${String(attachment.attachmentId).slice('sha256:'.length, 'sha256:'.length + 8)}`)
 
+  // processPathFromHostPath returns undefined when this execution world cannot
+  // read that host file (a remote or sandboxed backend): that is a refusal, not
+  // a missing hook, so the raw host path must never leak into model-facing text.
+  // Only an fs service without the hook at all falls back to the host path,
+  // because there the harness host and the execution world are the same.
   function imagePath(attachment) {
     try {
       const hostPath = ctx.get?.('attachments')?.imageHostPath?.(attachment)
       if (hostPath === undefined) return undefined
-      return ctx.get?.('fs')?.processPathFromHostPath?.(hostPath) ?? hostPath
+      const fs = ctx.get?.('fs')
+      return typeof fs?.processPathFromHostPath === 'function'
+        ? fs.processPathFromHostPath(hostPath)
+        : hostPath
     } catch {
       return undefined
     }
@@ -278,12 +410,45 @@ export function install(rt) {
       : message))
   }
 
+  // Offloaded image blocks become their deterministic placeholder text before
+  // any route's own projection can label them "omitted". Only Bot sessions are
+  // rewritten: a classic session stays upstream-pure, and its read_image tool
+  // set is not guaranteed. Local-agent routes are skipped here because their
+  // adapter projects the same blocks itself — the CLI has no read_image tool
+  // and reads files with its own tools, so it needs its audience's wording.
+  // The projection never mutates the caller's messages.
+  function withOffloadedImagesAsText(messages) {
+    if (!messages.some(hasOffloadedImage)) return messages
+    const answered = assistantAnsweredMessages(messages)
+    return messages.map(message => (hasOffloadedImage(message)
+      ? {
+          ...message,
+          content: message.content.map(block => (block?.type === 'image' && block.offloaded === true
+            ? formatOffloadedImageBlock(block, {
+              deliveredEarlier: answered.get(message) === true,
+              readonlyPath: imagePath(block.attachment),
+            })
+            : block)),
+        }
+      : message))
+  }
+
   ctx.on('llm/stream', (options, next) => {
     const incoming = options.messages ?? []
-    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options) || !(incoming.some(liveImages) || incoming.some(liveFiles))) return next()
+    // The synchronous fast path must not read isBotSession: session ownership is
+    // populated inside rt.load(), so on a cold start it answers false for a real
+    // Bot session and its offloaded images would fall through to the route's own
+    // "omitted" projection. isLocalAgentRef is load-independent (a pure function
+    // of the provider name), so the offloaded-image case can still be filtered
+    // here; the bot/team checks run after the load below.
+    const notLocalAgent = rt.isLocalAgentRef?.(`${options.provider}/${options.model}`) !== true
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options)
+      || !(incoming.some(liveImages) || incoming.some(liveFiles) || (notLocalAgent && incoming.some(hasOffloadedImage)))) return next()
     return (async function* imagesAsTextOrPass() {
       await rt.load()
-      const hinted = withFileHints(incoming, isTeamSession(options.sessionId))
+      const bot = notLocalAgent && isTeamSession(options.sessionId)
+      const projected = bot ? withOffloadedImagesAsText(incoming) : incoming
+      const hinted = withFileHints(projected, isTeamSession(options.sessionId))
       // `next` cannot take new messages, so a rewritten request starts over. Its
       // file blocks are already followed by their hints and its converted
       // images are text, so this listener lets that request through untouched.
@@ -328,11 +493,52 @@ export function install(rt) {
     return kind === 'error' || kind === 'aborted'
   }
 
+  const pressureTriggered = async (session) => {
+    if (maxLiveImages === 0) return true
+    if (typeof rt.contextRuntime?.linesForSession !== 'function') return false
+    try {
+      const route = session.requestHeader?.()?.config
+      const routeOpt = route?.provider && route?.model ? { route } : undefined
+      // Prefer workingTokens so self-compacted local CLI sessions are not judged by
+      // cumulative DSH log size; fall back to sessionTokens for lightweight harnesses.
+      const tokens = typeof rt.contextRuntime.measure === 'function'
+        ? rt.contextRuntime.measure(session, routeOpt)?.workingTokens
+        : rt.sessionTokens?.(session)
+      if (!Number.isFinite(tokens)) return false
+      const lines = await rt.contextRuntime.linesForSession(session, {
+        ...(routeOpt ?? {}),
+        checkRatio: config.checkRatio,
+        checkTokens: config.checkTokens,
+      })
+      return Number.isFinite(lines?.check) && lines.check > 0 && tokens >= lines.check * pressureRatio
+    } catch {
+      return false
+    }
+  }
+
+  const offloadSelection = (candidates, highPressure) => {
+    const liveCount = liveImageCount(candidates)
+    if (liveCount === 0) return { liveCount, targets: [], keepsLive: false }
+    if (highPressure) return { liveCount, targets: candidates, keepsLive: false }
+    if (liveCount <= maxLiveImages) return { liveCount, targets: [], keepsLive: true }
+    return {
+      liveCount,
+      targets: oldestOffloadTargets(candidates, liveCount - maxLiveImages),
+      keepsLive: maxLiveImages > 0,
+    }
+  }
+
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle' || !agent?.session || !rt.isBotSession(agent.id) || rt.readOnly() !== undefined) return
     const session = agent.session
     const sessionId = session.id ?? agent.id
     if (checkedSessions.has(session) && !sessionsWithImages.has(sessionId)) return
+    const isLiveSession = () => (
+      !closed
+      && rt.readOnly() === undefined
+      && rt.isBotSession(agent.id)
+      && agent.session === session
+    )
     const blockedBeforeLock = () => (
       rt.isSwitchingPart?.(sessionId) === true
       || rt.isCheckingContext?.(sessionId) === true
@@ -353,28 +559,45 @@ export function install(rt) {
         const runOffload = async (signal) => {
           entered = true
           maintenanceSignal = signal
-          if (closed) return
-          if (
+          if (!isLiveSession()) return
+          const blockedInsideLock = () => (
             signal?.aborted
             || rt.isSwitchingPart?.(sessionId) === true
             || rt.isCheckingContext?.(sessionId) === true
             || rt.isCompactingPart?.(sessionId) === true
             || isFailedOrAbortedTurn(session)
-          ) {
+          )
+          if (blockedInsideLock()) {
             sessionsWithImages.add(sessionId)
             return
           }
-          const targets = offloadTargets(session, beforeSeq)
-          if (targets.length === 0) {
+          const initialCandidates = offloadTargets(session, beforeSeq)
+          if (liveImageCount(initialCandidates) === 0) {
             checkedSessions.add(session)
             return
           }
-          session.append('image/offload', { targets })
+          const highPressure = await pressureTriggered(session)
+          if (!isLiveSession()) return
+          if (blockedInsideLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          const selection = offloadSelection(offloadTargets(session, beforeSeq), highPressure)
+          if (selection.liveCount === 0) {
+            checkedSessions.add(session)
+            return
+          }
+          if (selection.targets.length === 0) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          session.append('image/offload', { targets: selection.targets })
           await ctx.sessions.flush(session)
-          checkedSessions.add(session)
+          if (selection.keepsLive) sessionsWithImages.add(sessionId)
+          else checkedSessions.add(session)
         }
         try {
-          if (closed) return
+          if (!isLiveSession()) return
           if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return
           if (blockedBeforeLock()) {
             sessionsWithImages.add(sessionId)
@@ -382,8 +605,20 @@ export function install(rt) {
           }
           // Pre-check read-only before acquiring `runMaintenance` so text-only or
           // already-offloaded sessions never contend with idle context checks.
-          if (offloadTargets(session, beforeSeq).length === 0) {
+          const candidates = offloadTargets(session, beforeSeq)
+          if (liveImageCount(candidates) === 0) {
             checkedSessions.add(session)
+            return
+          }
+          const highPressure = await pressureTriggered(session)
+          if (!isLiveSession()) return
+          if (blockedBeforeLock()) {
+            sessionsWithImages.add(sessionId)
+            return
+          }
+          const selection = offloadSelection(candidates, highPressure)
+          if (selection.targets.length === 0) {
+            sessionsWithImages.add(sessionId)
             return
           }
           if (typeof agent.runMaintenance === 'function') {
@@ -392,7 +627,7 @@ export function install(rt) {
             await runOffload(undefined)
           }
         } catch (error) {
-          if (!closed) sessionsWithImages.add(sessionId)
+          if (isLiveSession()) sessionsWithImages.add(sessionId)
           if (
             typeof agent.runMaintenance === 'function'
             && (!entered || maintenanceSignal?.aborted || error?.code === 'busy' || error?.code === 'cancelled' || error?.name === 'AbortError')

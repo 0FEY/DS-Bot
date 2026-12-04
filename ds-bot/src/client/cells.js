@@ -1857,7 +1857,9 @@ function groupFailureHint(code) {
     case 'STREAM_CLOSED':
     case 'EMPTY_RESPONSE':
     case 'MALFORMED_RESPONSE':
-    case 'INTERRUPTED': return t('Ask it to go on, or switch its model.')
+    case 'INTERRUPTED':
+    case 'LOCAL_AGENT_EXIT':
+    case 'LOCAL_AGENT_ERROR': return t('Ask it to go on, or switch its model.')
     case 'LOCAL_AGENT_MISSING':
     case 'LOCAL_AGENT_SIGNIN':
     case 'LOCAL_AGENT_MODE': return t('Check its local agent settings or switch its model.')
