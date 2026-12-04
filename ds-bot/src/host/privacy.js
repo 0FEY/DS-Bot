@@ -56,10 +56,28 @@ const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
 const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
 
 function referencesApiFile(text) {
-  // Shell expansions and string operations can extend or trim a filename.
-  for (const [, suffix] of text.matchAll(/api-(?=([\w.-]*))/g)) {
-    const name = `api-${suffix}`
-    if (API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))) return true
+  // Shell expansions and string operations can extend or trim a filename. Bare
+  // `api-` alone is not such evidence; shell syntax after it may still continue it.
+  const protectedName = name => API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))
+  for (const match of text.matchAll(/api-/g)) {
+    const at = match.index + match[0].length
+    const direct = /^[\w.-]*/.exec(text.slice(at))[0]
+    if (direct !== '') {
+      if (protectedName(`api-${direct}`)) return true
+      continue
+    }
+    let continued = ''
+    for (let i = at; i < text.length; i += 1) {
+      const ch = text[i]
+      if (ch === '\'' || ch === '"') continue
+      if (/[\w.-]/.test(ch)) {
+        continued += ch
+        continue
+      }
+      if ('*?[{`$\\'.includes(ch)) return true
+      break
+    }
+    if (continued !== '' && protectedName(`api-${continued}`)) return true
   }
   return false
 }
@@ -4141,7 +4159,11 @@ export function install(rt) {
   const expandedShellTexts = async (rawText, effectiveBase, vars, _memo, { initialBases, initialLocalVars, isCode = false } = {}) => {
     const forms = new Set()
     const add = (text) => {
-      if (text) forms.add(fold(normalizeSlashes(text)))
+      if (!text) return
+      forms.add(fold(normalizeSlashes(text)))
+      const raw = fold(text)
+      // Slash normalization erases the difference between a path separator and a shell escape.
+      if (/api-(?![\w.-])/.test(raw)) forms.add(raw)
     }
     const baseList = initialBases !== undefined && initialBases.length > 0
       ? initialBases
@@ -5450,8 +5472,6 @@ export function install(rt) {
     }
     if (SEARCH_TOOLS.includes(name)) {
       const where = expandHome(typeof args.path === 'string' && args.path !== '' ? args.path : '.')
-      const pattern = typeof args.pattern === 'string' ? fold(args.pattern) : ''
-      if (pattern.includes('api-') || pattern.includes('mcp.json') || pattern.includes('coordination.sqlite')) throw closedApi()
       const base = folder()
       const [keys, protectedSet] = await Promise.all([
         spellings(where, memo, base),

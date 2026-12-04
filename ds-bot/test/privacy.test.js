@@ -1775,6 +1775,12 @@ test('shell permits API headers, branch names and project paths', async (t) => {
     'git switch -c feat/api-tokenize',
     'echo "xapi-y"',
     'cat src/api-client.ts',
+    'printf "API-只读\\n"',
+    'printf "Header: X-API- test\\n"',
+    'printf "X-API-: value\\n"',
+    'echo "API-"',
+    'echo api-',
+    'echo "api-/"',
   ]) {
     await t.test(command, async () => {
       assert.deepEqual(await run('bash', { command }, 'b', agent), { ran: true })
@@ -1799,11 +1805,49 @@ test('shell still blocks host API file references', async (t) => {
     'cat ../api-token-u*',
     'cat ../api-*',
     'cat ../api-t*.json',
+    'cat api-$(printf t)okens.json',
+    'cat api-"$(printf t)okens.json"',
+    'cat api-\\tokens.json',
+    'cat api-""tokens.json',
     'ls ../api-uploads',
   ]) {
     const res = await run('bash', { command }, 'b', agent)
     assert.equal(res.ran, false, command)
     assert.match(res.error, /API token/, command)
+  }
+})
+
+test('search tools permit ordinary api- content but still block protected API file globs', async (t) => {
+  const { run, team, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  for (const [name, args] of [
+    ['grep', { pattern: 'api-v2', path: project }],
+    ['grep', { pattern: 'api-', path: project }],
+    ['grep', { pattern: 'x-api-key', path: project }],
+    ['grep', { pattern: 'api-tokens\\.json', path: project }],
+    ['grep', { pattern: 'mcp\\.json', path: project }],
+    ['grep', { pattern: 'coordination\\.sqlite', path: project }],
+    ['glob', { pattern: 'api-v2*', path: project }],
+    ['glob', { pattern: 'api-*', path: project }],
+  ]) {
+    assert.deepEqual(await run(name, args, 'b', agent), { ran: true }, `${name} ${JSON.stringify(args)}`)
+  }
+
+  agent.session.header.cwd = team
+  for (const [name, args] of [
+    ['glob', { pattern: '../api-tokens*', path: team }],
+    ['glob', { pattern: '../api-*', path: team }],
+    ['glob', { pattern: '../api-t*.json', path: team }],
+    ['glob', { pattern: '../mcp.json', path: team }],
+    ['grep', { pattern: 'token', path: team, glob: '../api-tokens*' }],
+    ['grep', { pattern: 'x', path: team, glob: '../coordination.sqlite*' }],
+    ['grep', { pattern: 'token', path: team, glob: '../api-*' }],
+  ]) {
+    const res = await run(name, args, 'b', agent)
+    assert.equal(res.ran, false, `${name} ${JSON.stringify(args)}`)
+    assert.match(res.error, /API token/)
   }
 })
 
@@ -1837,6 +1881,11 @@ test('shell and run_code block partial host API filenames that can continue', as
   }
   await t.test('run_code string concatenation', async () => {
     const res = await run('run_code', { code: 'return "api-tok" + "ens.json"' }, 'b', agent)
+    assert.equal(res.ran, false)
+    assert.match(res.error, /API token/)
+  })
+  await t.test('run_code empty-prefix concatenation', async () => {
+    const res = await run('run_code', { code: 'return "api-" + "tokens.json"' }, 'b', agent)
     assert.equal(res.ran, false)
     assert.match(res.error, /API token/)
   })
