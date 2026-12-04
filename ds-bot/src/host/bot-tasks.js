@@ -555,6 +555,23 @@ export function install(rt) {
     return { admitted: false }
   }
 
+  const isDurableProofStillValid = (sid, requestId, userMessage = false) => {
+    if (userMessage === true) return true
+    if (typeof sid !== 'string' || sid === '') return false
+    if (!isSupersededPart(sid)) return true
+    if (requestId === undefined) return false
+    const session = ctx.get?.('agents')?.get?.(sid)?.session ?? ctx.sessions?.get?.(sid)
+    const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+    if (!Array.isArray(events)) return false
+    return events.some(
+      ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId
+        || ev.data?.message?.id === requestId
+        || ev.data?.source?.rpcId === requestId
+      ),
+    )
+  }
+
   const isAdmittedForSend = async (args) => (await findAdmittedForSend(args)).admitted === true
 
   // Read-only lookup for legacy archived `bot.tasks[]` (e.g. `read_own_chat` archive recall).
@@ -1041,6 +1058,7 @@ export function install(rt) {
     shouldMoveForeground: () => false,
     isLocalCliSession,
     isSupersededPart,
+    isDurableProofStillValid,
     isAdmittedOn,
     findAdmittedForSend,
     isAdmittedForSend,

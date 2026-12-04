@@ -1526,7 +1526,7 @@ export function install(rt) {
                   callerRequestId,
                   body.sessionId,
                 )
-                return confirmed.durable
+                return isConfirmedDurableNow(confirmed)
                   ? ok(true)
                   : fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
               }
@@ -1584,7 +1584,7 @@ export function install(rt) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
           }
           const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId)
-          if (!confirmed.durable) {
+          if (!isConfirmedDurableNow(confirmed)) {
             return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
           }
           return ok(true)
@@ -2406,19 +2406,26 @@ export function install(rt) {
     return { durable: false, requestId: confirmedRequestId }
   }
 
-  // Final synchronous guard around `confirmSendDurable`: if a part switch retired
-  // the inbox-only confirmed part on the microtask hop between resolution and HTTP
-  // ack, re-verify against the replacement part (and fail closed if still superseded).
+  // Synchronous zero-await check called right before returning HTTP `ok(true)` so a
+  // part switch committing on the microtask hop after `confirmSendForHttp` resolves
+  // can never turn a retired inbox-only proof into a false 200 ack.
+  function isConfirmedDurableNow(confirmed) {
+    if (confirmed?.durable !== true) return false
+    if (confirmed.userMessage === true) return true
+    if (typeof confirmed.sessionId !== 'string' || confirmed.sessionId === '') return false
+    if (!isSupersededPart(confirmed.sessionId)) return true
+    return sessionRequestState(confirmed.sessionId, confirmed.requestId).hasUserMessage === true
+  }
+
+  // Final guard around `confirmSendDurable`: if a part switch retired the inbox-only
+  // confirmed part on the microtask hop between resolution and return, re-verify once
+  // against the replacement part (and fail closed if still superseded).
   async function confirmSendForHttp(delivered, fallbackRequestId, ref) {
     let confirmed = await confirmSendDurable(delivered, fallbackRequestId, ref)
-    const staleInboxConfirm = () => confirmed.durable === true
-      && confirmed.userMessage !== true
-      && typeof confirmed.sessionId === 'string'
-      && isSupersededPart(confirmed.sessionId)
-    if (staleInboxConfirm()) {
+    if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
       confirmed = await confirmSendDurable({ ...delivered, durable: false }, fallbackRequestId, ref)
     }
-    if (staleInboxConfirm()) {
+    if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
       return { durable: false, requestId: confirmed.requestId }
     }
     return confirmed

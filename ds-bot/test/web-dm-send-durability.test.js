@@ -1640,3 +1640,64 @@ test('Issue #3078: same-host retry fails closed when part switch commits during 
   const retryOk = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
   assert.deepEqual(retryOk.body, { ok: true, value: true })
 })
+
+test('Issue #3078: HTTP and IM durability guards reject inbox-only proof if part switch commits across the confirmSessionFlushed await boundary', async (t) => {
+  // Reproduces Codex R3 P1s:
+  // 1) HTTP handler must synchronously re-check supersession right before returning ok(true)
+  //    even if a real part switch committed on the microtask hop after confirmSessionFlushed.
+  // 2) IM durability check (`isDurableProofStillValid`) rejects retired inbox-only proofs
+  //    while accepting append-only user/message proofs.
+  const host = await createRealDshWebHost(t)
+  const state1 = await host.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const oldSid = chief.sessionId
+  const reqId = `post-confirm-retire-${randomUUID()}`
+  const body = `POST-CONFIRM-RETIRE-${randomUUID()}`
+
+  const { agent: oldAgent } = await host.root.sessionController.resolveAgent(oldSid)
+  oldAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: body }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  assert.equal(host.rt.isDurableProofStillValid(oldSid, reqId, false), true)
+
+  const origResolveAgent = host.rt.resolveAgent
+  const origConfirmFlushed = host.rt.confirmSessionFlushed
+  let switchedAfterFlush = false
+  host.rt.resolveAgent = async (sid, ...rest) => {
+    if (sid !== oldSid && host.rt.pastOwners.has(oldSid)) {
+      throw new Error('simulated forward failure after flush')
+    }
+    return origResolveAgent.call(host.rt, sid, ...rest)
+  }
+  host.rt.confirmSessionFlushed = async (sid, rId) => {
+    const ok = await origConfirmFlushed(sid, rId)
+    if (!switchedAfterFlush && ok === true && sid === oldSid && rId === reqId) {
+      switchedAfterFlush = true
+      try {
+        await host.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+      } catch {}
+    }
+    return ok
+  }
+
+  let retryFail
+  try {
+    retryFail = await host.postBot('send', { sessionId: chief.id, requestId: reqId, text: body })
+  } finally {
+    host.rt.confirmSessionFlushed = origConfirmFlushed
+    host.rt.resolveAgent = origResolveAgent
+  }
+
+  assert.equal(switchedAfterFlush, true)
+  assert.equal(host.rt.pastOwners.has(oldSid), true)
+  assert.equal(retryFail.status, 200)
+  assert.equal(retryFail.body.ok, false, 'HTTP retry must fail closed when switch commits after confirmSessionFlushed')
+  assert.equal(retryFail.body.error.code, 'bot/unavailable')
+  assert.equal(retryFail.body.error.details.requestId, reqId)
+
+  // Synchronous IM proof validator agrees: retired inbox-only proof is false, userMessage proof is true.
+  assert.equal(host.rt.isDurableProofStillValid(oldSid, reqId, false), false)
+  assert.equal(host.rt.isDurableProofStillValid(oldSid, reqId, true), true)
+})
