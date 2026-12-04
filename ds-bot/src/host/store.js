@@ -1193,7 +1193,7 @@ export function install(rt) {
   )
 
   let queued
-  const save = ({ required = false, stage, commit, lease, beforeCommit } = {}) => {
+  const save = ({ required = false, stage, commit, lease, beforeCommit, syncRename = false } = {}) => {
     if (stopped) return required || lease !== undefined ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
     if (lease !== undefined) {
       try { assertTeamWriteLease(lease) } catch (error) { return Promise.reject(error) }
@@ -1226,6 +1226,7 @@ export function install(rt) {
         stage,
         commit,
         beforeCommit,
+        syncRename,
         expectedEpoch: required ? epoch : undefined,
         expectedSerial: required && !lockBroken ? serial : undefined,
         lease,
@@ -1247,7 +1248,7 @@ export function install(rt) {
       return queued.then(settle)
     })
   }
-  const queueWrite = ({ stage, commit, beforeCommit, expectedEpoch, expectedSerial, lease } = {}) => {
+  const queueWrite = ({ stage, commit, beforeCommit, syncRename = false, expectedEpoch, expectedSerial, lease } = {}) => {
     const run = writing.then(async () => {
       if (queued === job) queued = undefined
       // Re-check writability once the queued write runs: an adopt queued before
@@ -1317,7 +1318,7 @@ export function install(rt) {
         // as an empty team (#2238).
         await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
         ensureLock()
-        await replaceFile(temp, statePath, ensureLock, { sync: lease !== undefined || typeof beforeCommit === 'function' })
+        await replaceFile(temp, statePath, ensureLock, { sync: lease !== undefined || syncRename === true })
         if (typeof stage === 'function' || typeof commit === 'function') {
           state.revision += 1
           if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)

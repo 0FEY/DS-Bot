@@ -1172,6 +1172,88 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
     assert.equal(onDisk.rooms?.r1, undefined)
   }
+
+  // 8. R6 P1-2: A room folder part-switch (`parts.js` `followFolder` -> `moveOn`) whose
+  //    `stage()` ALREADY snapshotted the new part BEFORE `deleteRoom` started must still
+  //    re-check `isGoneOrStale()` synchronously in `beforeCommit()` right before `renameSync`.
+  //    When `deleteRoom` starts during `writeFile` and both archive and later saves fail with
+  //    EIO, disk `state.json` must NEVER advance to the fresh part while memory stays on `r3`.
+  {
+    const { stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const folderA = join(home, 'folder-a')
+    const folderB = join(home, 'folder-b')
+    mkdirSync(folderA, { recursive: true })
+    mkdirSync(folderB, { recursive: true })
+    rt.state.rooms.r1.workDir = folderB
+    ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+    const origResolve = ctx.sessionController.resolveAgent
+    ctx.sessionController.resolveAgent = async (sid) => {
+      const res = await origResolve(sid)
+      if (sid === 'r3' && res?.agent) {
+        res.agent.id = sid
+        res.agent.status = 'idle'
+        res.agent.whenIdle = async () => {}
+        res.agent.runMaintenance = async fn => fn(new AbortController().signal)
+        res.agent.session = { ...res.agent.session, id: sid, header: { ...res.agent.session?.header, cwd: folderA }, snapshotEvents: () => [], deriveMessages: () => [] }
+      }
+      return res
+    }
+    const origWsGet = ctx.workspaceRegistry.get
+    ctx.workspaceRegistry.get = (wsId) => (wsId === 'ws-a' ? { id: 'ws-a', path: folderA } : origWsGet(wsId))
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failArchive = false
+    let releaseArchiveFail
+    const archiveHit = new Promise((resolve) => {
+      ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+        if (failArchive && sid === 'gw1') {
+          resolve()
+          await new Promise(r => { releaseArchiveFail = r })
+          throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
+        }
+        return realArchive(sid, opts)
+      }
+    })
+    const realWriteFile = fsp.writeFile
+    let releaseSwitchWrite
+    let failNextWrites = false
+    const switchWritePaused = new Promise((resolve) => {
+      let pausedSwitch = false
+      fsp.writeFile = async (file, data, ...rest) => {
+        if (String(file).startsWith(join(home, 'state.json'))) {
+          if (failNextWrites) throw Object.assign(new Error('EIO: rollback write failed'), { code: 'EIO' })
+          if (!pausedSwitch && JSON.parse(String(data)).rooms?.r1?.sessionId !== 'r3') {
+            pausedSwitch = true
+            resolve()
+            await new Promise(r => { releaseSwitchWrite = r })
+          }
+        }
+        return realWriteFile(file, data, ...rest)
+      }
+      syncBuiltinESMExports()
+    })
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    await rt.followFolder({ roomId: 'r1' })
+    await switchWritePaused
+    // Delete starts WHILE the folder switch's `state.json` temp write is paused,
+    // and both archive and any subsequent rollback write will hit EIO.
+    failArchive = true
+    const deleting = rt.deleteRoom('r1')
+    await archiveHit
+    failNextWrites = true
+    releaseSwitchWrite()
+    await settle()
+    releaseArchiveFail()
+    await assert.rejects(deleting, /EIO: gw1 archive failed/)
+    await settle()
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(rt.state.rooms.r1?.sessionId, 'r3', 'memory must stay on r3')
+    assert.equal(onDisk.rooms?.r1?.sessionId, 'r3', 'disk state.json must NOT advance to fresh part while deleteRoom is active')
+  }
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {
