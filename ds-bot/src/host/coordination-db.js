@@ -7,7 +7,7 @@
 // file with `{ readonly: true }` and never take write locks or mutate state.
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants, copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { terminalWorkResultText } from './work-result.js'
 
@@ -16,7 +16,19 @@ export const SCHEMA_VERSION = 4
 const IS_WINDOWS = process.platform === 'win32'
 const CRITICAL_CORRUPT_SUFFIXES = ['', '-wal', '-journal']
 const ALL_CORRUPT_SUFFIXES = ['', '-wal', '-shm', '-journal']
-const isCorruptSqliteError = error => /malformed|not a database|corrupt|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(String(error?.message ?? error))
+// Only SQLite's own words mean damage. A `CoordinationError` we raised ourselves is a verdict, not
+// a symptom — its message can carry a file path, and a profile folder called `corrupt-backup` would
+// otherwise read as a damaged database and get the whole file replaced.
+const isCorruptSqliteError = error =>
+  !(error instanceof CoordinationError)
+  && /malformed|not a database|corrupt|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(String(error?.message ?? error))
+// A database written by a newer DS Bot cannot be read by this one: the schema only moves forward.
+// Say so where the reader can act on it — the schema number alone leaves them stuck.
+const schemaNewerMessage = (version, dbPath) => [
+  `Coordination database ${dbPath} was written by a newer DS Bot (schema version ${version}; this one supports ${SCHEMA_VERSION}).`,
+  `Run the DS Bot version that wrote it, or upgrade to the latest one. Otherwise stop DS Bot and move ${basename(dbPath)} aside — together with its -wal, -shm and -journal files if they exist — then start again.`,
+  'Moving them aside loses coordination history (works, calls, queues); Bots, chats and settings stay. Nothing is deleted automatically.',
+].join(' ')
 const isFatalCorruptError = error =>
   error instanceof CoordinationError
   && (error.code === 'coordination/corrupt_backup_failed' || error.code === 'coordination/corrupt_reset_failed')
@@ -626,7 +638,7 @@ export function openCoordinationDb({
         if (version > SCHEMA_VERSION) {
           throw new CoordinationError(
             'coordination/schema_newer',
-            `Coordination database version ${version} is newer than supported version ${SCHEMA_VERSION}`,
+            schemaNewerMessage(version, dbPath),
             { version, supported: SCHEMA_VERSION },
           )
         }
@@ -638,19 +650,21 @@ export function openCoordinationDb({
           )
         }
       } else {
+        // Read the version first: switching to WAL rewrites the header and creates `-wal`/`-shm`,
+        // and a database this host must refuse should be left exactly as the newer one wrote it.
+        const version = conn.prepare('PRAGMA user_version').get()?.user_version ?? 0
+        if (version > SCHEMA_VERSION) {
+          throw new CoordinationError(
+            'coordination/schema_newer',
+            schemaNewerMessage(version, dbPath),
+            { version, supported: SCHEMA_VERSION },
+          )
+        }
         if (!inMemory) {
           if (targetJournalMode === 'WAL') {
             conn.exec('PRAGMA journal_mode = WAL')
           }
           conn.exec('PRAGMA synchronous = FULL')
-        }
-        const version = conn.prepare('PRAGMA user_version').get()?.user_version ?? 0
-        if (version > SCHEMA_VERSION) {
-          throw new CoordinationError(
-            'coordination/schema_newer',
-            `Coordination database version ${version} is newer than supported version ${SCHEMA_VERSION}`,
-            { version, supported: SCHEMA_VERSION },
-          )
         }
         if (version < SCHEMA_VERSION) {
           schemaTransaction(() => {
@@ -4813,6 +4827,9 @@ export function install(rt) {
   let handleLease
   let lastError = null
   let lastErrorIsReadOnly = null
+  // The same failure reaches this host on every claim, hand-off and relay; one line per reason is
+  // enough, and a different reason must still be heard.
+  let lastWarnedReason = null
   let disposed = false
   let overridden = false
   let overrideValue
@@ -4848,6 +4865,10 @@ export function install(rt) {
     }
     closeHandle()
     if (access.readonly && !existsSync(dbPath)) {
+      // The file went away: whatever was reported before is no longer this database's story.
+      lastError = null
+      lastErrorIsReadOnly = null
+      lastWarnedReason = null
       return null
     }
     if (!forceRetry && lastError !== null && lastErrorIsReadOnly === access.readonly && isFatalCorruptError(lastError)) {
@@ -4869,10 +4890,17 @@ export function install(rt) {
       handleLease = access.readonly ? undefined : lease
       lastError = null
       lastErrorIsReadOnly = null
+      // The database opened: a later failure with the same words is a new event, not a repeat.
+      lastWarnedReason = null
     } catch (error) {
       lastError = error
       lastErrorIsReadOnly = access.readonly
-      rt.warn?.('ds-bot: coordination database unavailable: %s', error?.message ?? error)
+      // Two different failures can share a message, so the code is part of what makes a repeat.
+      const reason = `${error?.code ?? ''}: ${error?.message ?? error}`
+      if (reason !== lastWarnedReason) {
+        lastWarnedReason = reason
+        rt.warn?.('ds-bot: coordination database unavailable: %s', error?.message ?? error)
+      }
       handle = null
       handleLease = undefined
       if (propagateFatal && isFatalCorruptError(error)) {
@@ -4892,7 +4920,13 @@ export function install(rt) {
   const existingCoordDb = () => {
     if (overridden) return overrideValue && !overrideValue.isClosed?.() ? overrideValue : null
     if (disposed) return null
-    if (handle === null && !existsSync(dbPath)) return null
+    if (handle === null && !existsSync(dbPath)) {
+      // No file, no failure to remember — a database put here later must be able to report itself.
+      lastError = null
+      lastErrorIsReadOnly = null
+      lastWarnedReason = null
+      return null
+    }
     return openHandle({ propagateFatal: false })
   }
 
@@ -4906,6 +4940,7 @@ export function install(rt) {
     if (handle === null && !existsSync(dbPath)) {
       lastError = null
       lastErrorIsReadOnly = null
+      lastWarnedReason = null
       return null
     }
     if (handle !== null && !handle.isClosed() && handle.readonly === access.readonly && sameLease(handleLease, access.lease)) {
@@ -4939,6 +4974,7 @@ export function install(rt) {
     closeHandle()
     lastError = null
     lastErrorIsReadOnly = null
+    lastWarnedReason = null
     overridden = false
     overrideValue = undefined
   }, 'ds-bot: coordination db')
