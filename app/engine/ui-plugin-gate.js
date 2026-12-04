@@ -15,6 +15,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs'
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { satisfies as semverSatisfies, valid as semverValid, validRange as semverValidRange } from 'semver'
 
 export const UI_PLUGIN_HASH_LIMITS = Object.freeze({
   maxFiles: 5000,
@@ -189,164 +190,16 @@ export function uiPluginConsentFingerprint({ id, version = null, entry, pages, i
   return createHash('sha256').update(canonicalize(canonical), 'utf8').digest('hex')
 }
 
-// --- Lightweight semver range evaluator (node-semver compatible subset for kill-list ranges) ---
-
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
-const PARTIAL_RE = /^v?(\d+|x|X|\*)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
-
-function parseSemver(raw) {
-  if (typeof raw !== 'string') return null
-  const m = SEMVER_RE.exec(raw.trim())
-  if (!m) return null
-  const major = Number(m[1])
-  const minor = Number(m[2])
-  const patch = Number(m[3])
-  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null
-  const prerelease = m[4] ? m[4].split('.').map(p => (/^\d+$/.test(p) ? Number(p) : p)) : []
-  return { major, minor, patch, prerelease }
-}
-
-function compareSemver(a, b) {
-  if (a.major !== b.major) return a.major - b.major
-  if (a.minor !== b.minor) return a.minor - b.minor
-  if (a.patch !== b.patch) return a.patch - b.patch
-  const ap = a.prerelease
-  const bp = b.prerelease
-  if (ap.length === 0 && bp.length === 0) return 0
-  if (ap.length === 0) return 1
-  if (bp.length === 0) return -1
-  const len = Math.max(ap.length, bp.length)
-  for (let i = 0; i < len; i += 1) {
-    if (i >= ap.length) return -1
-    if (i >= bp.length) return 1
-    const ai = ap[i]
-    const bi = bp[i]
-    if (ai === bi) continue
-    const aNum = typeof ai === 'number'
-    const bNum = typeof bi === 'number'
-    if (aNum && bNum) return ai - bi
-    if (aNum) return -1
-    if (bNum) return 1
-    return ai < bi ? -1 : 1
-  }
-  return 0
-}
-
-function isWildcard(part) {
-  return part === undefined || part === '*' || part === 'x' || part === 'X'
-}
-
-function parsePartial(raw) {
-  const m = PARTIAL_RE.exec(raw.trim())
-  if (!m) return null
-  const major = isWildcard(m[1]) ? null : Number(m[1])
-  const minor = isWildcard(m[2]) ? null : Number(m[2])
-  const patch = isWildcard(m[3]) ? null : Number(m[3])
-  const prerelease = m[4] ? m[4].split('.').map(p => (/^\d+$/.test(p) ? Number(p) : p)) : []
-  return { major, minor, patch, prerelease }
-}
-
-function makeVer(major, minor, patch, prerelease = []) {
-  return { major, minor, patch, prerelease }
-}
-
-function expandToken(token) {
-  if (!token || token === '*' || token === 'x' || token === 'X') return []
-  const opMatch = /^(<=|>=|<|>|=|\^|~)\s*(.+)$/.exec(token)
-  const op = opMatch ? opMatch[1] : '='
-  const body = opMatch ? opMatch[2] : token
-  const p = parsePartial(body)
-  if (!p) return null
-  if (p.major === null) return op === '=' || op === '>=' || op === '<=' ? [] : null
-
-  const maj = p.major
-  const min = p.minor ?? 0
-  const pat = p.patch ?? 0
-
-  if (op === '^') {
-    const low = makeVer(maj, min, pat, p.prerelease)
-    let high
-    if (maj > 0) high = makeVer(maj + 1, 0, 0, [0])
-    else if (p.minor === null) high = makeVer(1, 0, 0, [0])
-    else if (min > 0) high = makeVer(0, min + 1, 0, [0])
-    else if (p.patch === null) high = makeVer(0, 1, 0, [0])
-    else high = makeVer(0, 0, pat + 1, [0])
-    return [{ op: '>=', ver: low }, { op: '<', ver: high }]
-  }
-  if (op === '~') {
-    const low = makeVer(maj, min, pat, p.prerelease)
-    const high = p.minor === null ? makeVer(maj + 1, 0, 0, [0]) : makeVer(maj, min + 1, 0, [0])
-    return [{ op: '>=', ver: low }, { op: '<', ver: high }]
-  }
-  if (p.minor === null) {
-    if (op === '=') return [{ op: '>=', ver: makeVer(maj, 0, 0) }, { op: '<', ver: makeVer(maj + 1, 0, 0, [0]) }]
-    if (op === '<=') return [{ op: '<', ver: makeVer(maj + 1, 0, 0, [0]) }]
-    if (op === '>') return [{ op: '>=', ver: makeVer(maj + 1, 0, 0) }]
-    if (op === '<') return [{ op: '<', ver: makeVer(maj, 0, 0, [0]) }]
-    return [{ op: '>=', ver: makeVer(maj, 0, 0) }]
-  }
-  if (p.patch === null) {
-    if (op === '=') return [{ op: '>=', ver: makeVer(maj, min, 0) }, { op: '<', ver: makeVer(maj, min + 1, 0, [0]) }]
-    if (op === '<=') return [{ op: '<', ver: makeVer(maj, min + 1, 0, [0]) }]
-    if (op === '>') return [{ op: '>=', ver: makeVer(maj, min + 1, 0) }]
-    if (op === '<') return [{ op: '<', ver: makeVer(maj, min, 0, [0]) }]
-    return [{ op: '>=', ver: makeVer(maj, min, 0) }]
-  }
-  return [{ op, ver: makeVer(maj, min, pat, p.prerelease) }]
-}
-
-function testComparator(v, comp) {
-  const c = compareSemver(v, comp.ver)
-  if (comp.op === '=') return c === 0
-  if (comp.op === '>') return c > 0
-  if (comp.op === '>=') return c >= 0
-  if (comp.op === '<') return c < 0
-  if (comp.op === '<=') return c <= 0
-  return false
-}
-
-function satisfiesClause(v, clause) {
-  const trimmed = clause.trim()
-  if (trimmed === '' || trimmed === '*') return v.prerelease.length === 0
-  const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(trimmed)
-  let comps
-  if (hyphen) {
-    const low = expandToken(`>=${hyphen[1]}`)
-    const high = expandToken(`<=${hyphen[2]}`)
-    if (!low || !high) return false
-    comps = [...low, ...high]
-  } else {
-    // Normalize spaces after operators (`>= 1.0.0` -> `>=1.0.0`).
-    const normalized = trimmed.replace(/([<>]=?|=|\^|~)\s+/g, '$1')
-    const tokens = normalized.split(/\s+/).filter(Boolean)
-    comps = []
-    for (const token of tokens) {
-      const expanded = expandToken(token)
-      if (expanded === null) return false
-      comps.push(...expanded)
-    }
-  }
-  for (const comp of comps) {
-    if (!testComparator(v, comp)) return false
-  }
-  if (v.prerelease.length > 0) {
-    const sameTupleHasPre = comps.some(comp => (
-      comp.ver.prerelease.length > 0
-      && comp.ver.major === v.major
-      && comp.ver.minor === v.minor
-      && comp.ver.patch === v.patch
-    ))
-    if (!sameTupleHasPre) return false
-  }
-  return true
-}
-
+/**
+ * Evaluate a version against a semver range using the same `semver` package and semantics
+ * as `ds-bot/src/host/plugins/kill-list.js`.
+ */
 export function satisfiesSemverRange(version, range) {
   if (typeof range !== 'string' || range.trim() === '') return false
-  if (range.trim() === '*') return true
-  const parsed = parseSemver(version)
-  if (!parsed) return false
-  return range.split('||').some(clause => satisfiesClause(parsed, clause))
+  const trimmed = range.trim()
+  if (trimmed === '*') return true
+  if (semverValidRange(trimmed) === null) return false
+  return Boolean(version && semverValid(version) && semverSatisfies(version, trimmed))
 }
 
 /**
@@ -463,11 +316,12 @@ export function isBotHomeLockedByOther(botHome) {
   if (!existsSync(lockPath)) return false
   try {
     const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-    if (!lock || typeof lock !== 'object') return true
+    if (!lock || typeof lock !== 'object' || Array.isArray(lock)) return true
+    if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0) return true
     if (typeof lock.host === 'string' && lock.host !== '' && lock.host !== hostname()) {
       return true
     }
-    if (typeof lock.pid === 'number' && lock.pid !== process.pid && pidAlive(lock.pid)) {
+    if (lock.pid !== process.pid && pidAlive(lock.pid)) {
       return true
     }
     return false

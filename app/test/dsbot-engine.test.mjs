@@ -790,6 +790,8 @@ describe('dsbot-engine UI static resource', () => {
       assert.equal(satisfiesSemverRange('1.2.9', '~1.2.3'), true)
       assert.equal(satisfiesSemverRange('1.3.0', '~1.2.3'), false)
       assert.equal(satisfiesSemverRange('2.1.0', '1.0.0 || >=2.0.0 <2.5.0'), true)
+      assert.equal(satisfiesSemverRange('1.2.3', '^*'), true)
+      assert.equal(satisfiesSemverRange('1.0.0', '~1.*.3'), true)
       assert.equal(satisfiesSemverRange(null, '>=1.0.0'), false)
       assert.equal(satisfiesSemverRange(null, '*'), true)
 
@@ -882,8 +884,13 @@ describe('dsbot-engine UI static resource', () => {
       assert.ok(storedConsent['local:conc-a']?.fingerprint, 'concurrent approval A must be preserved')
       assert.ok(storedConsent['local:conc-b']?.fingerprint, 'concurrent approval B must be preserved')
 
-      // 5. Corrupt state.lock fails closed (refuses consent writes).
+      // 5. Corrupt or semantically empty state.lock fails closed (refuses consent writes).
       writeFileSync(join(botHome, 'state.lock'), '{not-valid-json')
+      await assert.rejects(
+        () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:conc-a' }),
+        /read-only/i,
+      )
+      writeFileSync(join(botHome, 'state.lock'), '{}')
       await assert.rejects(
         () => grantLocalUiPluginConsent({ uiPluginsDir: uiDir, botHome, id: 'local:conc-a' }),
         /read-only/i,
