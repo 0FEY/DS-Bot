@@ -216,6 +216,7 @@ export function install(rt) {
   // per connector. A refresh can otherwise interleave its three async writes
   // with disconnect's deletes and resurrect credentials after the row is gone.
   const credentialCommits = new Map()
+  const taintedCredentials = new Set()
   const mutateConnector = (id, task) => {
     const previous = connectorMutations.get(id) ?? Promise.resolve()
     const current = previous.catch(() => {}).then(task)
@@ -225,17 +226,29 @@ export function install(rt) {
     return current
   }
 
-  const updateCredentials = (id, task) => {
+  const updateCredentials = (id, task, { barrier = false } = {}) => {
     // The eager bump invalidates any in-flight refresh right away; the terminal
     // bump in finally closes the gap where a refresh started after the eager
     // bump paired the new epoch with pre-mutation credentials, even if the
-    // mutation throws partway through.
+    // mutation throws partway through. When `barrier` is set, the commit barrier
+    // stays active until AFTER the terminal epoch bump so woken readers observe
+    // the post-bump epoch alongside the committed state.
     bumpEpoch(id)
     return mutateConnector(id, async () => {
+      let releaseCommit
+      let commitDone
+      if (barrier) {
+        commitDone = new Promise(resolve => { releaseCommit = resolve })
+        credentialCommits.set(id, commitDone)
+      }
       try {
         return await task()
       } finally {
         bumpEpoch(id)
+        if (barrier) {
+          if (credentialCommits.get(id) === commitDone) credentialCommits.delete(id)
+          releaseCommit()
+        }
       }
     })
   }
@@ -397,74 +410,79 @@ export function install(rt) {
   const finishTokens = async (id, entry, tokens, extra = {}) => {
     const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
     return updateCredentials(id, async () => {
-      let releaseCommit
-      const commitDone = new Promise(resolve => { releaseCommit = resolve })
-      credentialCommits.set(id, commitDone)
-      try {
-        await rt.loadSecrets()
-        const purpose = `${entry.name} connector`
-        const prevConnector = state.connectors?.[id]
-        const prevSecrets = {
-          access: rt.secretValue(tokenSecretOf(id)),
-          refresh: rt.secretValue(refreshSecretOf(id)),
-          client: rt.secretValue(clientSecretOf(id)),
-        }
-        const restoreSecret = async (name, value) => {
+      if (typeof extra.canCommit === 'function' && !extra.canCommit()) return false
+      await rt.loadSecrets()
+      const purpose = `${entry.name} connector`
+      const prevConnector = state.connectors?.[id]
+      const prevSecrets = {
+        access: rt.secretValue(tokenSecretOf(id)),
+        refresh: rt.secretValue(refreshSecretOf(id)),
+        client: rt.secretValue(clientSecretOf(id)),
+      }
+      let rollbackFailed = false
+      const restoreSecret = async (name, value) => {
+        try {
           if (value === undefined) {
-            if (rt.secretValue(name) !== undefined) await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
+            if (rt.secretValue(name) !== undefined) await rt.secretEndpoint('secret-delete', { name })
           } else if (rt.secretValue(name) !== value) {
-            await writeSecret(name, value, purpose).catch(() => {})
+            await writeSecret(name, value, purpose)
           }
+        } catch {
+          rollbackFailed = true
         }
-        const rollback = async () => {
-          await restoreSecret(tokenSecretOf(id), prevSecrets.access)
-          await restoreSecret(refreshSecretOf(id), prevSecrets.refresh)
-          await restoreSecret(clientSecretOf(id), prevSecrets.client)
+      }
+      const rollback = async () => {
+        await restoreSecret(tokenSecretOf(id), prevSecrets.access)
+        await restoreSecret(refreshSecretOf(id), prevSecrets.refresh)
+        await restoreSecret(clientSecretOf(id), prevSecrets.client)
+        try {
           if (prevConnector === undefined) {
             if (state.connectors?.[id] !== undefined) {
               const next = { ...(state.connectors ?? {}) }
               delete next[id]
               state.connectors = next
-              await rt.save().catch(() => {})
+              await rt.save()
             }
           } else if (state.connectors?.[id] !== prevConnector) {
             state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
-            await rt.save().catch(() => {})
+            await rt.save()
           }
+        } catch {
+          rollbackFailed = true
         }
-        try {
-          await writeSecret(tokenSecretOf(id), tokens.access_token, purpose)
-          if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-            await writeSecret(refreshSecretOf(id), tokens.refresh_token, purpose)
-          } else if (prevSecrets.refresh !== undefined) {
-            await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) })
-          }
-          let clientPatch
-          if (extra.client !== undefined) {
-            const { clientSecret, ...clientRest } = extra.client
-            if (typeof clientSecret === 'string' && clientSecret !== '') {
-              await writeSecret(clientSecretOf(id), clientSecret, purpose)
-            } else if (prevSecrets.client !== undefined) {
-              await rt.secretEndpoint('secret-delete', { name: clientSecretOf(id) })
-            }
-            clientPatch = clientRest
-          }
-          await saveState(id, {
-            account,
-            connectedAt: Date.now(),
-            tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
-            ...(extra.oauth !== undefined ? { oauth: extra.oauth } : {}),
-            ...(clientPatch !== undefined ? { client: clientPatch } : {}),
-          })
-        } catch (error) {
-          await rollback()
-          throw error
-        }
-      } finally {
-        if (credentialCommits.get(id) === commitDone) credentialCommits.delete(id)
-        releaseCommit()
+        if (rollbackFailed) taintedCredentials.add(id)
       }
-    })
+      try {
+        await writeSecret(tokenSecretOf(id), tokens.access_token, purpose)
+        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
+          await writeSecret(refreshSecretOf(id), tokens.refresh_token, purpose)
+        } else if (prevSecrets.refresh !== undefined) {
+          await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) })
+        }
+        let clientPatch
+        if (extra.client !== undefined) {
+          const { clientSecret, ...clientRest } = extra.client
+          if (typeof clientSecret === 'string' && clientSecret !== '') {
+            await writeSecret(clientSecretOf(id), clientSecret, purpose)
+          } else if (prevSecrets.client !== undefined) {
+            await rt.secretEndpoint('secret-delete', { name: clientSecretOf(id) })
+          }
+          clientPatch = clientRest
+        }
+        await saveState(id, {
+          account,
+          connectedAt: Date.now(),
+          tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+          ...(extra.oauth !== undefined ? { oauth: extra.oauth } : {}),
+          ...(clientPatch !== undefined ? { client: clientPatch } : {}),
+        })
+        taintedCredentials.delete(id)
+        return true
+      } catch (error) {
+        await rollback()
+        throw error
+      }
+    }, { barrier: true })
   }
 
   async function readAccount(id, entry, token) {
@@ -490,9 +508,11 @@ export function install(rt) {
     if (expectedPending !== undefined && pending !== expectedPending) return false
     pendings.delete(id)
     if (pending?.timer !== undefined) clearTimeout(pending.timer)
-    await closeListener(pending?.listener)
+    // Update status synchronously before awaiting listener teardown so a newer
+    // attempt started while sockets drain can never have its status clobbered.
     if (status !== undefined) statuses.set(id, status)
     else statuses.delete(id)
+    await closeListener(pending?.listener)
     return true
   }
 
@@ -550,11 +570,21 @@ export function install(rt) {
     const attempt = { ...rest, listener, fixed, redirectUri }
     pendings.set(id, attempt)
     try {
+      // Wait for any in-flight credential+pin commit so we never pair an older
+      // `saved.client` scope with a freshly written `clientSecret`.
+      while (credentialCommits.has(id)) {
+        await credentialCommits.get(id)
+      }
+      if (stopped || pendings.get(id) !== attempt) {
+        if (stopped) await endPending(id, undefined, attempt)
+        return
+      }
       const saved = state.connectors?.[id]
       // Never backfill `saved.oauth` onto a legacy client that lacks its own trust
       // scope: older releases persisted `saved.oauth` during `beginSignIn()` before
       // code exchange, so it may point at a different AS than `clientSecret`.
-      const storedClient = explicitClient ?? (saved?.client ? {
+      // If a prior commit rollback failed, treat stored client credentials as tainted.
+      const storedClient = explicitClient ?? (!taintedCredentials.has(id) && saved?.client ? {
         ...saved.client,
         clientSecret: rt.secretValue(clientSecretOf(id)),
       } : undefined)
@@ -637,12 +667,13 @@ export function install(rt) {
         issuer: typeof pending.discovery.metadata?.issuer === 'string' ? pending.discovery.metadata.issuer : undefined,
         tokenEndpointOrigin: oauth.tokenEndpointOrigin(pending.discovery.authorizationServerUrl, pending.discovery.metadata),
       } : undefined)
-      const ended = await endPending(id, undefined, pending)
-      if (!ended || stopped) return
-      await finishTokens(id, entry, tokens, {
+      const committed = await finishTokens(id, entry, tokens, {
         oauth: oauthPin,
         client: pending.pendingClient,
+        canCommit: () => !stopped && pendings.get(id) === pending,
       })
+      if (!committed) return
+      await endPending(id, undefined, pending)
       await sync(true)
     } catch (error) {
       await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' }, pending)
@@ -738,6 +769,10 @@ export function install(rt) {
       while (credentialCommits.has(id)) {
         await credentialCommits.get(id)
       }
+      if (taintedCredentials.has(id)) {
+        statuses.set(id, { state: 'needs-sign-in', error: reason(oauth.lockError()), owner: 'refresh' })
+        return false
+      }
       const saved = state.connectors?.[id]
       const refresh = rt.secretValue(refreshSecretOf(id))
       const storedClientSecret = rt.secretValue(clientSecretOf(id))
@@ -769,10 +804,13 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh failed (client: %s; no OAuth client)', id, path)
           return false
         }
-        if (saved.client !== undefined && clientVia !== 'cimd' && clientVia !== 'catalog' && !oauth.clientScopeMatches(saved.client, discovery)) {
+        const secret = clientVia !== 'cimd' && clientVia !== 'catalog' ? storedClientSecret : undefined
+        const storedClientForScope = saved.client !== undefined
+          ? { ...saved.client, ...(secret !== undefined ? { clientSecret: secret } : {}) }
+          : undefined
+        if (storedClientForScope !== undefined && clientVia !== 'cimd' && clientVia !== 'catalog' && !oauth.clientScopeMatches(storedClientForScope, discovery)) {
           throw oauth.lockError()
         }
-        const secret = clientVia !== 'cimd' && clientVia !== 'catalog' ? storedClientSecret : undefined
         const client = { client_id: clientId, ...(secret !== undefined ? { client_secret: secret } : {}) }
         const tokens = await oauth.refreshTokens(discovery, client, refresh, {
           scope: saved.oauth.scope,
@@ -1192,6 +1230,7 @@ export function install(rt) {
       await updateCredentials(entry.id, async () => {
         await endPending(entry.id)
         await dropSecrets(entry.id)
+        taintedCredentials.delete(entry.id)
         if (state.connectors?.[entry.id] !== undefined) {
           delete state.connectors[entry.id]
           await rt.save()

@@ -224,9 +224,9 @@ export const clientScopeMatches = (stored, discovery) => {
   const hasIssuer = typeof stored?.issuer === 'string' && stored.issuer !== ''
   const hasTokenOrigin = typeof stored?.tokenEndpointOrigin === 'string' && stored.tokenEndpointOrigin !== ''
   if (!hasAsOrigin && !hasIssuer && !hasTokenOrigin) {
-    // A confidential DCR client without any recorded trust scope cannot prove
-    // it belongs to this authorization server; never reuse its secret blindly.
-    if (stored?.via === 'dcr' && typeof stored?.clientSecret === 'string' && stored.clientSecret !== '') return false
+    // Any confidential client (DCR or manual) without a recorded trust scope
+    // cannot prove its client_secret belongs to this authorization server.
+    if (typeof stored?.clientSecret === 'string' && stored.clientSecret !== '') return false
     return true
   }
   if (hasAsOrigin && stored.authorizationServerOrigin !== current.authorizationServerOrigin) return false

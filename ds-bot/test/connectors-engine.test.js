@@ -286,10 +286,12 @@ test('a refused dynamic registration falls back to asking for a registered clien
 test('a stored manual client keeps its secret for the token request', async () => {
   const discovery = { authorizationServerUrl: 'https://as.test', metadata: { authorization_endpoint: 'https://as.test/auth', token_endpoint: 'https://as.test/token' }, resource: 'r' }
   const entry = { auth: { kind: 'oauth' } }
-  const stored = { via: 'manual', clientId: 'manual-id', clientSecret: 'manual-secret' }
+  const stored = { via: 'manual', clientId: 'manual-id', clientSecret: 'manual-secret', ...oauth.clientTrustScope(discovery) }
   const reused = await oauth.resolveClient(entry, discovery, 'http://127.0.0.1:38517/callback', true, stored)
   assert.equal(reused.via, 'manual')
   assert.deepEqual(reused.clientInformation, { client_id: 'manual-id', client_secret: 'manual-secret' })
+  // An unscoped confidential manual client must NOT be reused blindly.
+  assert.equal(await oauth.resolveClient(entry, discovery, 'http://127.0.0.1:38517/callback', true, { via: 'manual', clientId: 'manual-id', clientSecret: 'manual-secret' }), null)
   let sent
   const request = async (url, init) => {
     url = String(url?.url ?? url)
@@ -837,12 +839,23 @@ test('R2 regressions: cancelled in-flight exchange never commits, rollback preve
   assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET', 'cancelled exchange must not overwrite client secret')
   assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-a.test', 'cancelled exchange must not overwrite pin')
 
-  // 5. Mid-commit failure inside `finishTokens` rolls back written secrets cleanly (R2 P1-1).
+  // 5. Mid-commit failure on final `saveState` (AFTER all 3 secrets were already written)
+  //    rolls back ALL 3 secrets cleanly AND surfaces error status (R3 P1-1 & P2).
   holdExchange = false
   await rt.connectorEndpoint('connector-connect', { id: 'notion' })
   const pendingFail = rt.connectorsInternals.pendings.get('notion')
   const origSave = rt.save
-  rt.save = async () => { throw new Error('disk full during saveState') }
+  let saveStateRejected = false
+  rt.save = async (...args) => {
+    if (!saveStateRejected
+      && rt.secretValue('CONNECTOR_NOTION_TOKEN') === 'AT-B'
+      && rt.secretValue('CONNECTOR_NOTION_REFRESH') === 'RT-B'
+      && rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET') !== 'LEGACY-SECRET') {
+      saveStateRejected = true
+      throw new Error('disk full during saveState')
+    }
+    return origSave.apply(rt, args)
+  }
   try {
     await rt.connectorEndpoint('connector-sign-in-code', {
       id: 'notion',
@@ -851,10 +864,17 @@ test('R2 regressions: cancelled in-flight exchange never commits, rollback preve
   } finally {
     rt.save = origSave
   }
+  assert.equal(saveStateRejected, true, 'fixture check: failure must occur on final saveState after all 3 secrets were written')
   assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-OLD', 'failed commit must roll back access token')
   assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-OLD', 'failed commit must roll back refresh token')
   assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'LEGACY-SECRET', 'failed commit must roll back client secret')
   assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-a.test', 'failed commit must keep original pin')
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'error', 'commit failure after exchange must surface error status')
+
+  // 6. Refresh with an unscoped confidential DCR or manual client fails closed with oauth-lock (R3 P1-3).
+  activeAs = 'A'
+  assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false)
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
 })
 
 test('a refresh succeeds when re-discovery keeps the issuer and origin the sign-in pinned', async (t) => {
