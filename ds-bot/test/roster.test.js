@@ -1381,20 +1381,31 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.equal(rt.roomOf('r1'), undefined)
   }
 
-  // 11. R11 P1 & P2: Concurrent `deleteRoom` (paused before its archive loop) + `deleteBot`
-  //     must still archive the Bot's historical group segment (`gw1`), AND `saveSection`
+  // 11. R11/R12 P1 & P2: Concurrent `deleteRoom` (paused before its archive loop) + `deleteBot`
+  //     with an archive EIO on `gw1` must reject the first `deleteRoom` AND still remember `gw1`
+  //     across retries even after `deleteBot` stripped `room.segments.w1`, AND `saveSection`
   //     must ignore a room that is currently being deleted (`deletingRooms`).
   {
-    const { stop, archived } = start(TEAM_WITH_ROOM_PARTS)
+    const { stop, ctx, archived } = start(TEAM_WITH_ROOM_PARTS)
     t.after(stop)
     await rt.load()
     archived.length = 0
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let failGw1 = true
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      if (sid === 'gw1' && failGw1) throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
+      return realArchive(sid, opts)
+    }
     let releaseReports
+    let pauseReportsOnce = true
     const reportsPaused = new Promise((resolve) => {
       const origReports = rt.forgetRoomReports
       rt.forgetRoomReports = async (roomArg) => {
-        resolve()
-        await new Promise(r => { releaseReports = r })
+        if (pauseReportsOnce) {
+          pauseReportsOnce = false
+          resolve()
+          await new Promise(r => { releaseReports = r })
+        }
         return origReports?.(roomArg)
       }
     })
@@ -1403,13 +1414,18 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     // R11 P2: saveSection must NOT attach `sectionId` onto a deleting room.
     await rt.saveSection({ name: 'ShouldNotAttach', add: ['r1'] })
     assert.equal(rt.state.rooms.r1?.sectionId, undefined, 'saveSection must ignore a room in deletingRooms')
-    // R11 P1: concurrent deleteBot drops `room.segments.w1` while deleteRoom is paused
-    // before its archive loop; `gw1` must STILL be archived with `stopActivity: true`.
+    // R11/R12 P1: concurrent deleteBot drops `room.segments.w1` while `gw1` archive hits EIO.
     await rt.deleteBot('w1')
     releaseReports()
-    await deletingRoom
+    await assert.rejects(deletingRoom, /EIO: gw1 archive failed/)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain intact after gw1 archive EIO')
+    assert.equal(archived.some(([sid]) => sid === 'gw1'), false)
+    // After the transient EIO clears, retrying `deleteRoom('r1')` MUST still archive `gw1`
+    // even though `room.segments.w1` was already stripped by `deleteBot`.
+    failGw1 = false
+    await rt.deleteRoom('r1')
     assert.ok(archived.some(([sid, opts]) => sid === 'gw1' && opts?.stopActivity === true),
-      `historical member segment gw1 must be archived under concurrent deleteRoom + deleteBot: ${JSON.stringify(archived)}`)
+      `historical member segment gw1 must be archived on retry after concurrent deleteBot: ${JSON.stringify(archived)}`)
     assert.equal(rt.roomOf('r1'), undefined)
     assert.equal(rt.botOf('w1'), undefined)
   }

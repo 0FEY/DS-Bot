@@ -1502,6 +1502,23 @@ export function install(rt) {
     }
   }
 
+  // Tracks Session ids discovered for a room across failed/retried `deleteRoom` attempts
+  // (e.g. a historical member segment removed from `room.segments` by a concurrent
+  // `deleteBot` while the first `deleteRoom` failed on an archive EIO). Cleared only
+  // once `deleteRoom` durably commits and finishes archiving every Session.
+  const pendingDeleteRoomSessions = new Map()
+  const rememberDeleteRoomSessions = (roomId, sids) => {
+    let remembered = pendingDeleteRoomSessions.get(roomId)
+    if (remembered === undefined) {
+      remembered = new Set()
+      pendingDeleteRoomSessions.set(roomId, remembered)
+    }
+    for (const sid of sids) {
+      if (typeof sid === 'string' && sid !== '') remembered.add(sid)
+    }
+    return remembered
+  }
+
   async function deleteRoomInner(room) {
     // Fence the deletion with the current team write lease up front: a read-only host
     // or one that lost the state lock must fail before archiving any Session or
@@ -1512,21 +1529,21 @@ export function install(rt) {
       rt.assertTeamWriteLease(writeLease)
     }
     // Snapshot every Session the room currently names synchronously BEFORE the first
-    // `await`: a concurrent `deleteBot` can run `dropGroupSession(room, botId)` while
-    // `forgetRoomReports` / `stopCoordWorks` / `stopRoomTasks` await and remove
-    // `room.segments[botId]`; unioning `initialSessionIds` ensures `deleteRoom` still
-    // explicitly archives (and surfaces archive errors for) those historical segments.
+    // `await`, and persist it in `pendingDeleteRoomSessions` across retries: a concurrent
+    // `deleteBot` can run `dropGroupSession(room, botId)` while `forgetRoomReports`
+    // awaits and strip `room.segments[botId]`; if the first `deleteRoom` then hits an
+    // archive EIO, the retry still knows about and archives every historical segment.
     const collectCurrentRoomSessionIds = () => [
       rt.sessionOfRoom(room),
       ...(room.parts ?? []).map(segment => segment?.sessionId),
       ...Object.values(room.sessions ?? {}),
       ...Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId),
     ].filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
-    const initialSessionIds = new Set(collectCurrentRoomSessionIds())
-    const collectRoomSessionIds = () => new Set([
-      ...initialSessionIds,
-      ...collectCurrentRoomSessionIds(),
-    ])
+    const rememberedSids = rememberDeleteRoomSessions(room.id, collectCurrentRoomSessionIds())
+    const collectRoomSessionIds = () => {
+      for (const sid of collectCurrentRoomSessionIds()) rememberedSids.add(sid)
+      return new Set(rememberedSids)
+    }
     // Settle pending roomReports with their rich deletion notice BEFORE sweeping remaining
     // coordination works so `forgetRoomReports` still finds every open report.
     await rt.forgetRoomReports?.(room).catch(error => rt.warn('ds-bot: settling reports of deleted group %s failed: %s', room.name, error))
@@ -1713,6 +1730,7 @@ export function install(rt) {
       for (const sid of new Set([...roomSessions, ...memberSegments])) {
         rt.releaseSession?.(sid, { reason: 'room-deleted' })
       }
+      pendingDeleteRoomSessions.delete(room.id)
     } finally {
       for (const release of releaseRetains) release?.()
     }
@@ -1873,8 +1891,18 @@ export function install(rt) {
         }
         const touched = []
         for (const room of Object.values(state.rooms)) {
+          const rememberIfDeleting = () => {
+            if (!deletingRooms.has(room.id)) return
+            rememberDeleteRoomSessions(room.id, [
+              room.sessions?.[id],
+              ...(room.segments?.[id] ?? []).map(segment => segment?.sessionId),
+            ])
+          }
           if (!room.members.includes(id)) {
-            if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) noteCleanups.push(rt.dropGroupSession(room, id))
+            if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) {
+              rememberIfDeleting()
+              noteCleanups.push(rt.dropGroupSession(room, id))
+            }
             continue
           }
           const wasAdmin = room.admin === id
@@ -1887,6 +1915,7 @@ export function install(rt) {
           rt.cancelMemberTasks?.(room, id, 'Bot was deleted')
           rt.forgetSessionChanges?.(room.sessions?.[id])
           for (const segment of room.segments?.[id] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
+          rememberIfDeleting()
           noteCleanups.push(rt.dropGroupSession(room, id))
           touched.push(room)
         }
