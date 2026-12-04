@@ -147,3 +147,250 @@ test('Full access and downgrade persist through the real store without speculati
   saved = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
   assert.equal(saved.bots.w1.computer?.level, 'off')
 })
+
+
+const deferred = () => {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve: () => resolve() }
+}
+
+const waitFor = async (check) => {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return
+    await new Promise(resolve => setTimeout(resolve, 1))
+  }
+  throw new Error(`condition did not become true: ${JSON.stringify(check())}`)
+}
+
+test('an Always grant transaction vetoes a cancelled call before commit and never executes it', async (t) => {
+  const { rt, gate } = await boot(t, { level: 'foreground' })
+  const ac = new AbortController()
+  const { pending, ask } = await openAsk(rt, gate, { signal: ac.signal, callId: 'c-always-abort' })
+  const save = controlTransactionalSaves(rt)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await save.started
+  ac.abort()
+  save.release()
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.match(outcome.reason, /cancelled/)
+  assert.equal(rt.botOf('w1').computer?.apps, undefined)
+  assert.deepEqual(save.commits, [])
+  save.restore()
+})
+
+test('an Always grant transaction vetoes a queued downgrade before commit and never executes it', async (t) => {
+  const { rt, gate } = await boot(t, { level: 'foreground' })
+  const { pending, ask } = await openAsk(rt, gate, { callId: 'c-always-downgrade' })
+  const save = controlTransactionalSaves(rt)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await save.started
+  const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+  save.release()
+  assert.equal(await off, true)
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.equal(rt.botOf('w1').computer?.level, 'off')
+  assert.equal(rt.botOf('w1').computer?.apps, undefined)
+  assert.deepEqual(save.commits, ['off'])
+  save.restore()
+})
+
+test('a driver Always grant committed while a downgrade queues is still refused before provider execution', async (t) => {
+  const { rt, gate } = await boot(t, { level: 'foreground' })
+  const { pending, ask } = await openAsk(rt, gate, { callId: 'c-postgrant-downgrade' })
+  const realSave = rt.save
+  const hold = deferred()
+  let delayed = false
+  rt.save = async (options = {}) => {
+    const result = await realSave(options)
+    if (typeof options.stage === 'function' && !delayed) {
+      delayed = true
+      await hold.promise
+    }
+    return result
+  }
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await waitFor(() => rt.botOf('w1').computer?.apps?.['/Applications/Notes.app'] !== undefined)
+  const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+  hold.resolve()
+  assert.equal(await off, true)
+  rt.save = realSave
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.match(outcome.reason, /newer computer-use level|cannot run click/)
+  assert.equal(rt.botOf('w1').computer?.level, 'off')
+})
+
+test('the native macOS ask path rechecks a queued downgrade after its grant commits', async (t) => {
+  const { ctx, rt } = await boot(t, { level: 'foreground' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const subject = { name: 'Notes', id: 'com.apple.Notes' }
+  const answering = consent({
+    agent: { id: 'w1', session: { id: 'w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => assert.fail('computerConsent should answer'))
+  await tick()
+  const ask = Object.values(rt.computerLive().asks)[0]
+  const realSave = rt.save
+  const hold = deferred()
+  let delayed = false
+  rt.save = async (options = {}) => {
+    const result = await realSave(options)
+    if (typeof options.stage === 'function' && !delayed) {
+      delayed = true
+      await hold.promise
+    }
+    return result
+  }
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await waitFor(() => rt.botOf('w1').computer?.apps?.['com.apple.Notes'] !== undefined)
+  const view = rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+  hold.resolve()
+  assert.equal(await view, true)
+  rt.save = realSave
+  assert.deepEqual(await answering, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] })
+  assert.equal(rt.botOf('w1').computer?.level, 'view')
+  assert.notEqual(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined, 'the committed grant may remain, but it cannot authorize this execution')
+})
+
+test('a committed Full answer settles before the real store post-rename stat window, and an aborted call is still refused', async (t) => {
+  const { home, rt, gate } = await boot(t)
+  const bot = rt.botOf('w1')
+  let storedLevel
+  let fullWrites = 0
+  const computer = {}
+  Object.defineProperty(computer, 'level', {
+    enumerable: true,
+    configurable: true,
+    get: () => storedLevel,
+    set: (value) => {
+      storedLevel = value
+      if (value === 'full') {
+        fullWrites += 1
+        if (fullWrites === 2) queueMicrotask(() => {
+          ac.abort()
+          void rt.computerEndpoint('stop', { botId: 'w1' })
+        })
+      }
+    },
+  })
+  bot.computer = computer
+  const ac = new AbortController()
+  const { pending, ask } = await openAsk(rt, gate, { signal: ac.signal, callId: 'c-full-stat-stop' })
+  const answering = rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' })
+  assert.equal(await answering, true)
+  assert.equal(rt.botOf('w1').computer?.level, 'full')
+  assert.equal(JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).bots.w1.computer?.level, 'full')
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.match(outcome.reason, /cancelled/)
+})
+
+test('setLevel full does not resolve old asks when a newer downgrade queues behind its commit', async (t) => {
+  const { rt, gate } = await boot(t)
+  const { pending, ask } = await openAsk(rt, gate, { callId: 'c-settings-full-downgrade' })
+  const realSave = rt.save
+  const hold = deferred()
+  let delayed = false
+  rt.save = async (options = {}) => {
+    const result = await realSave(options)
+    if (typeof options.stage === 'function' && !delayed) {
+      delayed = true
+      await hold.promise
+    }
+    return result
+  }
+  const full = rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' })
+  await waitFor(() => rt.botOf('w1').computer?.level === 'full')
+  const off = rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
+  hold.resolve()
+  assert.equal(await full, true)
+  assert.equal(await off, true)
+  rt.save = realSave
+  assert.equal(Object.keys(rt.computerLive().asks).length, 1, 'the stale card must not be approved as Full behind the downgrade')
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' }), true)
+  assert.equal((await pending).kind, 'deny')
+})
+
+test('a legacy macOS delayed Always grant cannot resurrect an app revoked before getApp returned', async (t) => {
+  const { ctx, rt } = await boot(t, { level: 'background' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const resultGate = deferred()
+  const waitingAtResult = deferred()
+  const pending = track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'g-legacy-revoke' }, async () => {
+    const answer = await consent({ agent: { id: 'w1' }, questions: [{
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: 'Application: /System/Applications/Notes.app/Contents/MacOS/Notes\nTask access applies to the selected application instance, including its launch if needed.',
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }] }, async () => assert.fail('computerConsent should answer'))
+    assert.equal(answer.answers[0].selected[0], 'Allow for this task')
+    waitingAtResult.resolve()
+    await resultGate.promise
+    return { isError: false, value: { appHandle: 'h-revoked', pid: 42, name: 'Notes', bundleId: 'com.apple.Notes' } }
+  })
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await waitingAtResult.promise
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+  resultGate.resolve()
+  const outcome = await pending
+  assert.equal(outcome.isError, true)
+  assert.match(outcome.error.message, /revoked or stopped|cancelled/)
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined)
+})
+
+test('grant and revoke rollback preserve an own __proto__ app entry and the original apps object', async (t) => {
+  const { ctx, rt } = await boot(t, { level: 'foreground' })
+  const originalGrant = { name: 'Proto', id: '__proto__', grantedAt: 1 }
+  const originalApps = {}
+  rt.botOf('w1').computer = { level: 'foreground', apps: originalApps }
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const save = controlTransactionalSaves(rt, { failFirst: true })
+  const answering = consent({
+    agent: { id: 'w1', session: { id: 'w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Proto', id: '__proto__' } }, options: [] }],
+  }, async () => assert.fail('computerConsent should answer'))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  save.release()
+  await assert.rejects(answering, /disk full/)
+  assert.equal(rt.botOf('w1').computer.apps, originalApps)
+  assert.equal(Object.hasOwn(originalApps, '__proto__'), false)
+  assert.equal(originalApps.__proto__, Object.prototype)
+  assert.equal(Object.getPrototypeOf(originalApps), Object.prototype)
+  save.restore()
+
+  Object.defineProperty(originalApps, '__proto__', { value: originalGrant, writable: true, enumerable: true, configurable: true })
+  const failingRevoke = controlTransactionalSaves(rt, { failFirst: true })
+  const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: '__proto__' })
+  await failingRevoke.started
+  failingRevoke.release()
+  await assert.rejects(revoking, /disk full/)
+  assert.equal(rt.botOf('w1').computer.apps, originalApps)
+  assert.equal(Object.hasOwn(originalApps, '__proto__'), true)
+  assert.equal(originalApps.__proto__, originalGrant)
+  assert.equal(Object.getPrototypeOf(originalApps), Object.prototype)
+  failingRevoke.restore()
+})
+
+test('a save that drops the transaction commit is a hard failure and does not mutate memory', async (t) => {
+  const { rt } = await boot(t)
+  const realSave = rt.save
+  rt.save = async (options = {}) => {
+    if (typeof options.stage === 'function') {
+      const undo = options.stage()
+      undo?.()
+    }
+  }
+  await assert.rejects(rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' }), /transaction commit/)
+  assert.equal(rt.botOf('w1').computer?.level, undefined)
+  rt.save = realSave
+  assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' }), true)
+  assert.equal(rt.botOf('w1').computer?.level, 'foreground')
+})

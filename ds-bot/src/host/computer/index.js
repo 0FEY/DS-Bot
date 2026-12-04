@@ -47,7 +47,7 @@ const WINDOWS_INPUT_NOTES = [
   '- On Windows, key combinations can be refused in older Win32 apps. Use the element action or invoke_menu instead of a shortcut.',
   '- When clicking by element_token, also pass pid and window_id from the same window.',
 ]
-const LEVEL_LABEL = { view: 'view only', background: 'background control', foreground: 'foreground control', full: 'full access' }
+const LEVEL_LABEL = { off: 'off', view: 'view only', background: 'background control', foreground: 'foreground control', full: 'full access' }
 
 // Apps no Bot may touch: DS Bot and DSH themselves (a Bot must not click its own
 // approval cards or grant itself powers), the helper that owns the system
@@ -264,7 +264,45 @@ export function install(rt) {
     return false
   }
 
-  const mutateBotComputer = async ({ botId, missing = 'throw', validate, prepare }) => serializeBotMutation(botId, async () => {
+  // Revocation and Stop are monotonic facts, not state writes: a delayed provider
+  // answer may only reach recordGrant after the user already revoked the app or
+  // stopped the Bot. The per-app epoch catches that exact grant; the per-Bot epoch
+  // catches revokes under another alias and stops of calls still waiting in consent.
+  let revokeEpochSeq = 0
+  const botRevokeEpochs = new Map()
+  const appRevokeEpochs = new Map()
+  const botEpochKey = botId => String(botId ?? '')
+  const appEpochKey = (botId, appKey) => `${botEpochKey(botId)}\0${appKey}`
+  const botRevokeEpochOf = botId => botRevokeEpochs.get(botEpochKey(botId)) ?? 0
+  const appRevokeEpochOf = (botId, appKey) => appRevokeEpochs.get(appEpochKey(botId, appKey)) ?? 0
+  const revokeKeysOf = (app) => [...new Set([
+    nonEmpty(app?.key),
+    nonEmpty(app?.id),
+    nonEmpty(app?.path),
+    nonEmpty(app?.executablePath),
+  ].filter(key => key !== undefined))]
+  const captureRevokeEpochs = (botId, app) => {
+    const apps = Object.create(null)
+    for (const key of revokeKeysOf(app)) apps[key] = appRevokeEpochOf(botId, key)
+    return { bot: botRevokeEpochOf(botId), apps }
+  }
+  const revokeEpochAdvanced = (botId, app, captured) => {
+    if (captured === undefined) return false
+    if (botRevokeEpochOf(botId) !== captured.bot) return true
+    const seen = captured.apps ?? {}
+    for (const key of new Set([...revokeKeysOf(app), ...Object.keys(seen)])) {
+      if (appRevokeEpochOf(botId, key) !== (seen[key] ?? 0)) return true
+    }
+    return false
+  }
+  const markRevokeEpoch = (botId, appKey) => {
+    const epoch = ++revokeEpochSeq
+    const botKey = botEpochKey(botId)
+    botRevokeEpochs.set(botKey, epoch)
+    if (typeof appKey === 'string' && appKey !== '') appRevokeEpochs.set(appEpochKey(botId, appKey), epoch)
+  }
+
+  const mutateBotComputer = async ({ botId, missing = 'throw', validate, prepare, onCommit }) => serializeBotMutation(botId, async () => {
     await rt.load()
     const readOnly = rt.readOnly()
     if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
@@ -295,9 +333,9 @@ export function install(rt) {
       undo = mutation.apply()
     }
     // Transactional saves in store.js run stage synchronously, snapshot, revert it,
-    // then commit only after the atomic rename. Plain test doubles that ignore these
-    // options never invoke commit inside rt.save; the fallback below applies the same
-    // commit after their save promise instead.
+    // then commit only after the atomic rename. A save implementation that accepts
+    // the call but drops the transaction contract has already written the old state:
+    // mutating memory afterwards would be a silent split-brain, so it is a hard failure.
     const stage = () => {
       check()
       applyNow()
@@ -307,6 +345,7 @@ export function install(rt) {
     const commit = () => {
       committed = true
       applyNow()
+      onCommit?.()
     }
     try {
       await rt.save({ required: true, stage, beforeCommit, commit, syncRename: true })
@@ -315,8 +354,8 @@ export function install(rt) {
       throw error
     }
     if (!committed) {
-      check()
-      commit()
+      revert()
+      throw Object.assign(new Error('The computer-use permission save did not run its transaction commit'), { code: 'computer/no-transaction-commit' })
     }
     return { bot, changed: true, value: mutation.value }
   })
@@ -874,7 +913,16 @@ export function install(rt) {
         ? (app.id !== undefined && app.id === nonEmpty(result.bundleId))
         : stableKey !== undefined
       if (flightConsent.answer === 'always' && canPersist) {
-        await recordGrant(bot, app, flightConsent.path)
+        const consent = consentForGrant(flightConsent.consent, {
+          signal: exec.signal,
+          kind: 'background',
+          method: 'app access',
+          fallbackName: bot.name,
+        })
+        const granted = await recordGrant(bot, app, flightConsent.path, consent)
+        if (!granted) {
+          return refuse(consentProblem(bot.id, app, consent, consent) ?? 'The computer-use consent was no longer valid when its grant was saved.')
+        }
       } else {
         decisions.set(app.key, 'once')
         if (flightConsent.answer === 'always') {
@@ -1112,6 +1160,16 @@ export function install(rt) {
       bot.computer = previousComputer
     }
   }
+  const defineOwn = (object, key, value) => {
+    Object.defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true })
+  }
+  const cloneApps = (apps) => {
+    const clone = {}
+    if (apps !== null && typeof apps === 'object') {
+      for (const key of Object.keys(apps)) defineOwn(clone, key, apps[key])
+    }
+    return clone
+  }
   const applyGrant = (bot, key, grant) => {
     const hadComputer = Object.hasOwn(bot, 'computer')
     const previousComputer = bot.computer
@@ -1119,11 +1177,10 @@ export function install(rt) {
     const hadApps = computerIsObject && Object.hasOwn(previousComputer, 'apps')
     const previousApps = previousComputer?.apps
     const appsIsObject = previousApps !== null && typeof previousApps === 'object'
-    const hadGrant = hadApps && appsIsObject && Object.hasOwn(previousApps, key)
-    const previousGrant = hadGrant ? previousApps[key] : undefined
     bot.computer = computerIsObject ? previousComputer : {}
-    bot.computer.apps = appsIsObject ? previousApps : {}
-    bot.computer.apps[key] = grant
+    const apps = cloneApps(appsIsObject ? previousApps : undefined)
+    defineOwn(apps, key, grant)
+    bot.computer.apps = apps
     return () => {
       if (!hadComputer) {
         delete bot.computer
@@ -1134,16 +1191,28 @@ export function install(rt) {
         return
       }
       if (!hadApps) delete previousComputer.apps
-      else if (!appsIsObject) previousComputer.apps = previousApps
-      else {
-        if (hadGrant) previousApps[key] = previousGrant
-        else delete previousApps[key]
-        previousComputer.apps = previousApps
-      }
+      else previousComputer.apps = previousApps
       bot.computer = previousComputer
     }
   }
-  const recordGrant = async (botOrId, app, path) => {
+  const levelRefusalReason = (botId, call, fallbackName) => {
+    const freshBot = rt.botOf(botId)
+    const currentLevel = levelOf(freshBot)
+    const kind = call?.kind ?? 'foreground'
+    if (enabled() && freshBot !== undefined && levelAllows(currentLevel, kind)) return undefined
+    const method = call?.method ?? 'the computer action'
+    return `${freshBot?.name ?? fallbackName} is set to "${LEVEL_LABEL[currentLevel]}" for computer use, so it cannot run ${method} (${kind}). The user can change this in the Bot's Control card or in Settings → Computer use.`
+  }
+  const consentProblem = (botId, app, consent, { signal, kind = 'background', method = 'the computer action', fallbackName } = {}) => {
+    if (consent === undefined || signal?.aborted) return 'The computer-use consent was cancelled before it could be used.'
+    if (revokeEpochAdvanced(botId, app, consent.revoke)) return 'The computer-use consent was revoked or stopped before it could be used.'
+    const levelReason = levelRefusalReason(botId, { kind, method }, fallbackName)
+    if (levelReason !== undefined) return levelReason
+    if (hasDowngradeAfter(botId, consent.seq)) return 'A newer computer-use level replaced the consent before it could be used.'
+    return undefined
+  }
+  const consentForGrant = (consent, options) => consent === undefined ? undefined : { ...consent, ...options }
+  const recordGrant = async (botOrId, app, path, consent) => {
     const id = nonEmpty(app?.id)
     const grantPath = nonEmpty(path) ?? nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
     const key = id ?? grantPath
@@ -1155,18 +1224,33 @@ export function install(rt) {
       grantedAt: Date.now(),
     }
     const botId = typeof botOrId === 'object' && botOrId !== null ? botOrId.id : botOrId
-    const { bot } = await mutateBotComputer({
-      botId,
-      missing: 'noop',
-      prepare: freshBot => ({ apply: () => applyGrant(freshBot, key, grant), value: grant }),
-    })
-    return bot !== undefined
+    const stale = Object.assign(new Error('The computer-use consent was no longer valid when its grant was saved'), { code: 'computer/consent-stale' })
+    const validate = consent === undefined ? undefined : () => {
+      const problem = consentProblem(botId, app, consent, consent)
+      if (problem !== undefined) {
+        stale.message = problem
+        throw stale
+      }
+    }
+    let result
+    try {
+      result = await mutateBotComputer({
+        botId,
+        missing: 'noop',
+        validate,
+        prepare: freshBot => ({ apply: () => applyGrant(freshBot, key, grant), value: grant }),
+      })
+    } catch (error) {
+      if (error === stale) return false
+      throw error
+    }
+    return result.bot !== undefined
   }
   // App-access prompt card. Group-session asks carry `roomId` so the group header
   // island and details panel can answer them in place instead of sending the user to
   // the Bot's own chat (#1623). Resolves 'full' | 'always' | 'once' | 'deny'.
   const askAppAccess = ({ botId, sessionId, callId, app, signal }) => new Promise((resolve) => {
-    if (signal?.aborted) { resolve('deny'); return }
+    if (signal?.aborted) { resolve({ answer: 'deny', consent: undefined }); return }
     const id = randomUUID()
     const roomId = rt.groupOwners?.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId
     const onAbort = () => { entry.resolve('deny') }
@@ -1183,7 +1267,13 @@ export function install(rt) {
         if (ctl.waitingFor === 'app-access' && !moreForBot) ctl.waitingFor = undefined
         settleControl(botId)
         rt.inboxChanged?.()
-        resolve(answer)
+        resolve({
+          answer,
+          consent: {
+            seq: nextMutationSeq(),
+            revoke: captureRevokeEpochs(botId, app),
+          },
+        })
       },
     }
     pendingAsks.set(id, entry)
@@ -1211,23 +1301,28 @@ export function install(rt) {
         if (hasDowngradeAfter(entry.botId, answerSeq)) throw superseded
       }
       try {
+        let committed = false
         let result
+        const settleCommitted = () => {
+          committed = true
+          entry.resolve('full')
+          resolvePendingAsksForBot(entry.botId, 'full')
+        }
         try {
           result = await mutateBotComputer({
             botId: entry.botId,
             validate,
             prepare: freshBot => ({ apply: () => applyLevel(freshBot, 'full') }),
+            onCommit: settleCommitted,
           })
         } catch (error) {
           if (error === cancelled || error === superseded) return false
-          throw error
+          if (!committed) throw error
         }
-        if (!pendingAsks.has(key) || hasDowngradeAfter(entry.botId, answerSeq)) return false
-        const bot = result.bot
-        clearBotSessionDenials(bot.id)
+        if (!committed) return false
+        const bot = result?.bot ?? rt.botOf(entry.botId)
+        if (bot !== undefined) clearBotSessionDenials(bot.id)
         refreshComputer()
-        entry.resolve('full')
-        resolvePendingAsksForBot(bot.id, 'full')
         return true
       } finally {
         entry.settling = false
@@ -1298,7 +1393,15 @@ export function install(rt) {
       }
     }
     const call = flight?.sessionId === sessionId ? flight : [...inFlight.values()].find(item => item.sessionId === sessionId)
-    const answer = await askAppAccess({ botId: bot.id, sessionId, callId: call?.callId, app, signal: request.signal })
+    const outcome = await askAppAccess({ botId: bot.id, sessionId, callId: call?.callId, app, signal: request.signal })
+    const answer = outcome.answer
+    const consent = consentForGrant(outcome.consent, {
+      signal: request.signal,
+      kind: call?.kind ?? 'background',
+      method: call?.method ?? 'app access',
+      fallbackName: bot.name,
+    })
+    const stale = consentProblem(bot.id, app, consent, consent)
     if (answer === 'deny') {
       // The user's own refusal (or the ask dying with its abort): remember it by the
       // verified display name and this call's selector so a fresh or cached provider
@@ -1308,26 +1411,28 @@ export function install(rt) {
       if (normName(app.name) !== '') deniedKeys.add(`name:${normName(app.name)}`)
       if (flight?.sessionId === sessionId && typeof flight.appKey === 'string') deniedKeys.add(flight.appKey)
     }
+    if (stale !== undefined) return deny()
     if (answer === 'full') {
-      if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
+      if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true, consent }
       else if (!stable || (flight?.sessionId === sessionId && app.id === undefined)) {
-        if (flight?.sessionId === sessionId) flight.consent = { answer: 'full', path: app.path, legacy: false }
+        if (flight?.sessionId === sessionId) flight.consent = { answer: 'full', path: app.path, legacy: false, consent }
       }
       return allow()
     }
     if (legacy) {
-      flight.consent = { answer, path: app.path, legacy: true }
+      flight.consent = { answer, path: app.path, legacy: true, consent }
       return answer === 'deny' ? deny() : allow()
     }
     if (!stable || (flight?.sessionId === sessionId && app.id === undefined)) {
       // Display name alone is never an authorization identity; when getApp is in
       // flight without a verified platform id yet, defer persistence and session
       // scoping to consentAfterGetApp once getApp returns the real identity/handle.
-      if (flight?.sessionId === sessionId) flight.consent = { answer, path: app.path, legacy: false }
+      if (flight?.sessionId === sessionId) flight.consent = { answer, path: app.path, legacy: false, consent }
       return answer === 'deny' ? deny() : allow()
     }
     if (answer === 'always') {
-      await recordGrant(bot, app)
+      const granted = await recordGrant(bot, app, undefined, consent)
+      if (!granted || consentProblem(bot.id, app, consent, consent) !== undefined) return deny()
       return allow()
     }
     decisionsOf(bot.id, sessionId).set(app.key, answer === 'once' ? 'once' : 'deny')
@@ -1342,21 +1447,28 @@ export function install(rt) {
     const before = decisions.get(app.key)
     if (before === 'once') return { allowed: true }
     if (before === 'deny') return { allowed: false, reason: `The user did not allow ${bot.name} to use ${app.name} in this conversation.` }
-    const answer = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, signal: exec.signal })
+    const outcome = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, signal: exec.signal })
+    const answer = outcome.answer
     // The level may have changed while the card was open. Consent answered under the
     // old level must not reopen a window after a downgrade.
-    const freshBot = rt.botOf(bot.id)
     const currentCall = classify(exec.name, exec.arguments)
-    const currentLevel = levelOf(freshBot)
-    if (!enabled() || freshBot === undefined || !levelAllows(currentLevel, currentCall?.kind ?? 'foreground')) {
-      const method = currentCall?.method ?? exec.name
-      const kind = currentCall?.kind ?? 'foreground'
-      return { allowed: false, reason: `${freshBot?.name ?? bot.name} is set to "${LEVEL_LABEL[currentLevel]}" for computer use, so it cannot run ${method} (${kind}). The user can change this in the Bot's Control card or in Settings → Computer use.` }
-    }
+    const consent = consentForGrant(outcome.consent, {
+      signal: exec.signal,
+      kind: currentCall?.kind ?? 'foreground',
+      method: currentCall?.method ?? exec.name,
+      fallbackName: bot.name,
+    })
+    const staleBefore = consentProblem(bot.id, app, consent, consent)
+    if (staleBefore !== undefined) return { allowed: false, reason: staleBefore }
+    const freshBot = rt.botOf(bot.id)
     if (answer === 'full') return { allowed: true }
     const canPersist = persist && hasStableIdentity(app)
     if (answer === 'always' && canPersist) {
-      await recordGrant(freshBot, app)
+      const granted = await recordGrant(freshBot, app, undefined, consent)
+      const staleAfter = consentProblem(bot.id, app, consent, consent)
+      if (!granted || staleAfter !== undefined) {
+        return { allowed: false, reason: staleAfter ?? 'The computer-use consent was no longer valid when its grant was saved.' }
+      }
       return { allowed: true }
     }
     decisions.set(app.key, answer === 'deny' ? 'deny' : 'once')
@@ -1441,6 +1553,8 @@ export function install(rt) {
       await ensureDriverSession(exec, call)
       await ensureDriverCursorOff(exec, bot.id)
     }
+    const handoffLevelReason = levelRefusalReason(bot.id, call, bot.name)
+    if (handoffLevelReason !== undefined) return { kind: 'deny', reason: handoffLevelReason }
     if (call.kind !== 'observe' && app !== undefined) {
       const held = leases.holderOfApp(app.key)
       if (held !== undefined && held.botId !== bot.id) {
@@ -1486,7 +1600,7 @@ export function install(rt) {
     if (botId === undefined || !rt.isBotSession(sessionId)) return next()
     const app = targetAppOf(exec, call)
     const abort = new AbortController()
-    const flight = { botId, sessionId, callId: exec.callId, appKey: app?.key, abort }
+    const flight = { botId, sessionId, callId: exec.callId, appKey: app?.key, abort, kind: call.kind, method: call.method ?? exec.name }
     if (typeof exec.callId === 'string') inFlight.set(exec.callId, flight)
     const previous = exec.signal
     exec.signal = previous !== undefined ? AbortSignal.any([previous, abort.signal]) : abort.signal
@@ -1803,12 +1917,21 @@ export function install(rt) {
   const setLevel = async (botId, level) => {
     if (!LEVELS.includes(level)) throw new Error(`Level must be one of ${LEVELS.join(', ')}`)
     const ticket = trackLevelMutation(botId, level)
+    const superseded = Object.assign(new Error('A newer computer-use level replaced the Full-access setting'), { code: 'computer/level-superseded' })
     try {
-      const { bot } = await mutateBotComputer({
+      const outcome = await mutateBotComputer({
         botId,
+        validate: level === 'full' ? () => {
+          if (hasDowngradeAfter(botId, ticket.seq)) throw superseded
+        } : undefined,
         prepare: freshBot => ({ apply: () => applyLevel(freshBot, level) }),
+      }).catch(error => {
+        if (error === superseded) return { superseded: true }
+        throw error
       })
-      if (level === 'full') {
+      if (outcome.superseded === true) return false
+      const { bot } = outcome
+      if (level === 'full' && !hasDowngradeAfter(botId, ticket.seq)) {
         clearBotSessionDenials(bot.id)
         resolvePendingAsksForBot(bot.id, 'full')
       }
@@ -1824,6 +1947,7 @@ export function install(rt) {
     }
   }
   const revokeApp = async (botId, appKey) => {
+    markRevokeEpoch(botId, appKey)
     const result = await mutateBotComputer({
       botId,
       prepare: (freshBot) => {
@@ -1833,13 +1957,13 @@ export function install(rt) {
         return {
           value: { grant },
           apply: () => {
-            const apps = freshBot.computer.apps
+            const previousApps = freshBot.computer.apps
+            const apps = cloneApps(previousApps)
             delete apps[appKey]
-            const removeApps = Object.keys(apps).length === 0
-            if (removeApps) delete freshBot.computer.apps
+            if (Object.keys(apps).length === 0) delete freshBot.computer.apps
+            else freshBot.computer.apps = apps
             return () => {
-              apps[appKey] = grant
-              if (removeApps) freshBot.computer.apps = apps
+              freshBot.computer.apps = previousApps
             }
           },
         }
@@ -1917,6 +2041,7 @@ export function install(rt) {
     return true
   }
   const stopBot = async (botId) => {
+    markRevokeEpoch(botId)
     abortCalls(botId)
     leases.releaseBot(botId)
     const ctl = controlOf(botId)
