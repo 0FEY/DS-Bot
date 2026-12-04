@@ -436,16 +436,6 @@ test('P1-1: multi-pass overflow with a failing cursor write is bounded and resum
   assert.equal(r.requests.length, 7, 'success clears both the overflow position and the failure state')
 })
 
-// Poll for a condition with a full macrotask at every step — an explicit
-// condition barrier, never a guess at how long some work takes.
-async function until(condition, what) {
-  for (let tries = 0; tries < 2_000; tries += 1) {
-    if (condition()) return
-    await settle(0)
-  }
-  throw new Error(`timed out waiting for ${what}`)
-}
-
 // P1-3: every reviewed.json mutation — cursor advance and archive-time key
 // deletion — goes through one serialized chain. An archive of bot b3 whose write
 // is slow must never overwrite the newer cursor of bot b2's concurrent review.
@@ -460,10 +450,13 @@ test('P1-3: a slow archive write cannot regress a concurrent cursor advance', as
   //   genuinely overlap inside the one chain.
   let releaseWrite
   let archiveWriteHeld
+  let secondEnqueue
   const held = new Promise(resolve => { archiveWriteHeld = resolve })
   const gate = new Promise(resolve => { releaseWrite = resolve })
+  const cursorEnqueued = new Promise(resolve => { secondEnqueue = resolve })
   const writeOrder = []
   let writes = 0
+  let enqueues = 0
   const writeCursor = async (path, text) => {
     writes += 1
     writeOrder.push(JSON.parse(text))
@@ -479,7 +472,14 @@ test('P1-3: a slow archive write cannot regress a concurrent cursor advance', as
     writeCursor,
     replies: uniqueAdds('Deploy on Fridays only'),
     history: { b2: log },
-    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 3 },
+    config: {
+      memoryReviewRetryMs: RETRY_MS,
+      memoryReviewRetryMax: 3,
+      memoryReviewOnCursorEnqueue: () => {
+        enqueues += 1
+        if (enqueues === 2) secondEnqueue()
+      },
+    },
   })
   t.after(() => r.stop())
   await r.call('state', {})
@@ -492,17 +492,9 @@ test('P1-3: a slow archive write cannot regress a concurrent cursor advance', as
   r.ctx.emit('agent/status', idleOf('b2'))
   r.clock.advance(0)
   await requestsReached(r, 1)
-  // Wait until the review's memory publish is durably done: its row is in the
-  // journal and the pending record is gone. From there the cursor-write enqueue is
-  // microtask work only, so the two macrotask drains below guarantee it is queued
-  // behind the held archive write before the gate opens — the overlap is real, not
-  // hoped for by a timeout.
-  const journalPath = join(r.home, 'memory', 'journal.jsonl')
-  const pendingPath = join(r.home, 'memory', 'pending.json')
-  await until(() => existsSync(journalPath) && readFileSync(journalPath, 'utf8').includes('"add"'), 'the review journal row')
-  await until(() => !existsSync(pendingPath), 'the pending record to clear')
-  await settle(0)
-  await settle(0)
+  // Wait on the explicit enqueue barrier: proves the review's cursor write has
+  // entered cursorChain behind the held archive write before the gate opens.
+  await cursorEnqueued
   releaseWrite()
   await archiving
   await reviewed(r)
@@ -711,4 +703,100 @@ test('R3 P1-2: a timed wake defers to a busy member turn instead of reviewing mi
   const probePrompt = JSON.stringify(r.requests.at(-1))
   assert.match(probePrompt, /rollback plan must cover the database/, 'the deferred probe reads the backlogged user line')
   assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 }, 'cursor advances past everything once reviewed')
+})
+
+// R4 P1-1: when a group is only in its wrap-up phase (`roomActive(roomId) === true`
+// with no active members), wrap-up completion does not guarantee another member
+// `idle` event. A timed retry/probe wake (or a queued review) must therefore keep
+// polling via the normal group wait mechanism instead of dropping the wake.
+test('R4 P1-1: timed wake during group wrap-up polls until wrap-up finishes without requiring another member idle', async (t) => {
+  let wrappingUp = false
+  const replies = [
+    new Error('model is down'),
+    JSON.stringify({ changes: [{ op: 'add', text: 'Wrap-up memory survives without extra idle' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2, memoryReviewGroupWaitMs: 100 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+  r.rt.roomActive = (roomId) => roomId === 'r1' && wrappingUp
+
+  // First attempt fails and arms the backoff retry timer.
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 1)
+  assert.equal(r.requests.length, 1)
+
+  // Group enters wrap-up only (no active member sessions) before the retry fires.
+  wrappingUp = true
+  r.clock.advance(RETRY_MS + 50)
+  await settle(20)
+  assert.equal(r.requests.length, 1, 'must not review while group wrap-up is active')
+
+  // Wrap-up finishes without emitting any member idle event: the group poll must
+  // pick up the wake and complete the review.
+  wrappingUp = false
+  r.clock.advance(500)
+  await requestsReached(r, 2)
+  await reviewed(r)
+  assert.equal(r.requests.length, 2, 'group poll must preserve the timed wake across wrap-up')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 4 })
+  assert.match(r.read('groups', 'r1', 'MEMORY.md'), /Wrap-up memory survives/)
+})
+
+// R4 P1-2: if a group member starts a new turn while `groupLinesAfter` is awaiting,
+// the review must re-check busyness before merging `live.log` so in-flight lines are
+// never read by the model or skipped past in `reviewed.json` before the turn settles.
+test('R4 P1-2: group review aborts before merging live log if a member starts a turn during ledger read', async (t) => {
+  const replies = [
+    JSON.stringify({ changes: [{ op: 'add', text: 'Settled turn line captured cleanly' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+
+  const originalLinesAfter = r.rt.groupLinesAfter
+  let ledgerEntered
+  let releaseLedger
+  const entered = new Promise(resolve => { ledgerEntered = resolve })
+  const gate = new Promise(resolve => { releaseLedger = resolve })
+  let pausedOnce = false
+  r.rt.groupLinesAfter = async (roomId, since) => {
+    const res = await originalLinesAfter(roomId, since)
+    if (!pausedOnce) {
+      pausedOnce = true
+      ledgerEntered()
+      await gate
+    }
+    return res
+  }
+
+  r.ctx.emit('agent/status', idleOf('g3'))
+  r.clock.advance(0)
+  await entered
+
+  // While the ledger read is in flight, g2 begins a new turn and appends a live line.
+  r.ctx.emit('agent/status', { agent: { id: 'g2' }, status: 'running' })
+  r.rt.state.rooms.r1.log.push({ who: 'User', text: 'In-flight turn must not be reviewed mid-turn', seq: 5 })
+  r.rt.state.rooms.r1.seq = 5
+  releaseLedger()
+  await reviewed(r)
+  await settle(20)
+  assert.equal(r.requests.length, 0, 'must not call the model with in-flight turn lines')
+  assert.equal(existsSync(join(r.home, 'memory', 'reviewed.json')), false, 'must not advance cursor while member turn is running')
+
+  // Once g2 finishes its turn and goes idle, the review runs and captures everything.
+  r.ctx.emit('agent/status', idleOf('g2'))
+  r.clock.advance(0)
+  await requestsReached(r, 1)
+  await reviewed(r)
+  assert.equal(r.requests.length, 1)
+  assert.match(JSON.stringify(r.requests[0]), /In-flight turn must not be reviewed mid-turn/)
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 })
 })

@@ -89,6 +89,7 @@ export function installReview(rt, memory) {
   // ahead of the disk.
   let cursorChain = Promise.resolve()
   const updateCursors = (mutate) => {
+    config.memoryReviewOnCursorEnqueue?.()
     const run = cursorChain.then(async () => {
       const map = await cursorsAsync()
       const draft = { ...map }
@@ -511,16 +512,24 @@ export function installReview(rt, memory) {
     ? seen.sessionId !== undefined && activeSessions.has(seen.sessionId)
     : groupBusy(seen.roomId))
 
+  /** @type {((seen: ReturnType<typeof reviewOf>) => void) | undefined} */
+  let pollGroupUntilIdle
+
   // A timed wake — an automatic backoff retry or the one coalesced probe of new
   // messages that arrived during a cooldown. The wake never bypasses the busy
-  // check a normal idle applies: when the conversation is mid-turn the wake is
-  // simply not queued, and the cooldown is still ended (`until` was zeroed before
-  // the call), so the turn's own idle event schedules the review at once when it
-  // finishes. Because nothing is retained, a skipped wake loses nothing: the same
-  // lines are read then, after the turn, not inside it.
+  // check a normal idle applies: when a member is mid-turn, the turn's own idle
+  // event schedules the review at once when it finishes. When a group is only in
+  // its wrap-up phase (`roomActive` with no active members), wrap-up completion
+  // does not guarantee another member idle event, so reuse the normal group poll
+  // so the wake is never dropped.
   function wakeReview(key, seen) {
     if (stopped) return
-    if (reviewBusy(seen)) return
+    if (reviewBusy(seen)) {
+      if (seen.roomId !== undefined && !groupMembersActive(seen.roomId)) {
+        pollGroupUntilIdle?.(seen)
+      }
+      return
+    }
     queueReview(seen)
   }
 
@@ -588,7 +597,7 @@ export function installReview(rt, memory) {
     const since = (await cursorsAsync())[seen.key]
     attempt.since = since
     const batch = await chatBatch(seen.sessionId, bot, since, { taskId: seen.taskId })
-    if (batch === undefined || !canReview()) return
+    if (batch === undefined || !canReview() || reviewBusy(seen)) return
     await reviewBatch({
       key: seen.key, since, batch, attempt,
       keeper: bot, name: bot.name, home: ownScope(bot.id), teamWrites: () => writesTeam(bot.id),
@@ -627,6 +636,14 @@ export function installReview(rt, memory) {
     }
     // Fail closed if the group ledger cannot be read: never advance reviewed.json over a gap.
     const keptLines = await rt.groupLinesAfter(live.id, since)
+    if (signal.aborted || !reviewOn()) return
+    // A member may have started a new turn while the ledger read was in flight:
+    // re-check busyness before merging live.log so in-flight lines are never read
+    // or passed before that turn settles.
+    if (groupBusy(live.id)) {
+      if (!groupMembersActive(live.id)) pollGroupUntilIdle?.(seen)
+      return
+    }
     const room = withKeptLines(joinLogs(seen.room, live), keptLines)
     const members = live.members.map(id => rt.botOf(id)).filter(Boolean).map(bot => `${inlineUntrusted(bot.name)}${live.admin === bot.id ? ' (admin)' : ''}`)
     const updated = { ...seen, room }
@@ -832,7 +849,13 @@ export function installReview(rt, memory) {
       // it was queued: a turn that began while the review waited in the chain must
       // not have its in-flight lines read and passed. The entry stays in the line,
       // so the turn's idle event picks it up at once when the turn finishes.
-      if (reviewBusy(waited)) return
+      if (reviewBusy(waited)) {
+        if (waited.roomId !== undefined && !groupMembersActive(waited.roomId)) {
+          reviewQueue.delete(seen.key)
+          pollGroupUntilIdle?.(waited)
+        }
+        return
+      }
       reviewQueue.delete(seen.key)
       reviewsRunning += 1
       // One execution's failure metadata: `since` is the effective place the review
@@ -940,6 +963,13 @@ export function installReview(rt, memory) {
       }, waitMs)
       timer.unref?.()
       reviewTimers.set(merged.key, { timer, seen: merged })
+    }
+    pollGroupUntilIdle = (seen) => {
+      if (stopped || !reviewOn() || seen?.roomId === undefined) return
+      const live = rt.roomOf(seen.roomId)
+      if (live === undefined) return
+      const refreshed = { ...seen, room: joinLogs(seen.room, live) }
+      scheduleReview(refreshed, groupWaitBase, 1)
     }
     // A turn that starts again before the delay is over is reviewed when it ends;
     // for groups, any member starting work cancels the shared group timer until the
