@@ -26,6 +26,7 @@ import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
 import { WidgetDock } from '../../../ds-bot/src/client/widget-cell.js'
 import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
+import { SessionRecoveryDock } from '../../../ds-bot/src/client/session-recovery-card.js'
 import { CardDock } from '../../../ds-bot/src/client/ui/card.js'
 import { ApprovalDock } from './approval-dock.js'
 import { ClassicControls, ClassicGoalDock, ContextMeter, TodoDock } from './classic-controls.js'
@@ -93,6 +94,7 @@ const MemoSecretDock = memo(SecretDock)
 const MemoConnectorDock = memo(ConnectorDock)
 const MemoMailDock = memo(MailDock)
 const MemoWorkPauseDock = memo(WorkPauseDock)
+const MemoSessionRecoveryDock = memo(SessionRecoveryDock)
 const MemoHandoffDock = memo(HandoffDock)
 const MemoComputerHandoffDock = memo(ComputerHandoffDock)
 const MemoAppAccessDock = memo(AppAccessDock)
@@ -2522,6 +2524,7 @@ export const ComposerArea = memo(function ComposerArea({
   return h('div', { ref: composerRootRef, className: 'dsb-composer-root' },
     !viewingSubagent ? h(CardDock, null,
       dock('member', h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions })),
+      dock('session-recovery', h(MemoSessionRecoveryDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })),
       dock('model-choice', h(MemoModelChoiceDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })),
       dock('question', h(MemoQuestionDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })),
       !isRoom ? dock('widget', h(MemoWidgetDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,

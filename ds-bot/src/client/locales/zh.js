@@ -1,6 +1,15 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'This conversation log looks valid on disk': '磁盘上的对话日志现已有效',
+  'Restart DeepSeek Harness or reload this chat to load the repaired history.': '重启 DeepSeek Harness 或重新打开此对话即可加载修复后的历史记录。',
+  'This conversation log needs offline repair': '此对话日志需要离线修复',
+  'This conversation log could not be read': '无法读取此对话日志',
+  'Checking whether this conversation log can be repaired…': '正在检查此对话日志是否可修复…',
+  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': '原日志已以只读方式保留。退出 DeepSeek Harness、备份原文件后，运行下方命令恢复历史记录。',
+  'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '原日志已以只读方式保留。退出 DeepSeek Harness 后运行下方命令检查损坏详情。',
+  'Copy check command': '复制检查命令',
+  'Copy repair command': '复制修复命令',
   'Recent Bots': '最近的 Bot',
   'Open DS Bot': '打开 DS Bot',
   'Settings…': '设置…',

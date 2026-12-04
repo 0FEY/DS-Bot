@@ -105,6 +105,7 @@ const EAGER_CSS_SPECS = [
   ['widget-cell.js', ['WIDGET_CSS']],
   ['changes-card.js', ['CHANGES_CSS']],
   ['handoff-card.js', ['HANDOFF_CSS']],
+  ['session-recovery-card.js', ['SESSION_RECOVERY_CSS']],
   ['turn-error.js', ['TURN_ERROR_CSS']],
   ['queue-dock.js', ['QUEUE_CSS']],
   ['text-annotation.js', ['ANNOTATION_CSS']],

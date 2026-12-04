@@ -7,6 +7,9 @@
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import * as zlib from 'node:zlib'
+import { extractRawLogPath, isCorruptSessionError } from '../shared/session-corruption.js'
+
+export { extractRawLogPath, isCorruptSessionError }
 
 const ZSTD_MAGIC = 0xfd2fb528
 const ZSTD_SKIPPABLE_MASK = 0xfffffff0
@@ -68,28 +71,6 @@ function isSafeInt(value) {
 
 const INTERRUPTED_STARTED_TEXT = 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.'
 const INTERRUPTED_NOT_STARTED_TEXT = 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
-
-/**
- * Detect DSH persistence / format corruption errors across live Error instances
- * and serialized RemoteError payloads.
- */
-export function isCorruptSessionError(error) {
-  if (error === undefined || error === null) return false
-  if (error.name === 'SessionPersistenceCorruptionError' || error.name === 'SessionFormatError') return true
-  if (error.code === 'session/log_unreadable') return true
-  const message = String(error?.message ?? error)
-  return /\bis corrupt\b|\bcorrupt session log\b|\bcorrupt Zstandard session log\b|\bSessionFormatError\b|\btool\/result is outside an open turn\b|\btool\/result does not match an open turn and step\b|\bleaves unresolved tool call\b|\bhas seq gap\b/i.test(message)
-}
-
-/**
- * Extract the `(raw log: <path>)` annotation DSH includes on persistence corruption errors.
- */
-export function extractRawLogPath(error) {
-  const message = String(error?.message ?? error ?? '')
-  const match = /\(raw log:\s*([^)\r\n]+)\)/.exec(message)
-  const path = match?.[1]?.trim()
-  return path && path.length > 0 ? path : undefined
-}
 
 // Node 22's zlib.zstdDecompressSync stops after the first concatenated frame and
 // does not reject truncated frames, so split and validate RFC 8878 frame bounds
@@ -270,7 +251,7 @@ function decodePhysicalEventRow(raw, rowIndex, issues) {
   return { ...raw, sourceEventSeqs: decoded.values }
 }
 
-function encodePhysicalEventRow(event) {
+export function encodePhysicalEventRow(event) {
   if (event.sourceEventSeqs === undefined) return event
   return { ...event, sourceEventSeqs: encodeSeqRanges(event.sourceEventSeqs) }
 }

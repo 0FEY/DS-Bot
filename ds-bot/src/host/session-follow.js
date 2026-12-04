@@ -343,7 +343,13 @@ export function install(rt) {
     }
     if (groupAddress(request.address)) await rt.loadSecrets()
     // `events` is DSH's name for the page read (`page` stays for its own web client).
-    const page = await controller().events(request, signal ?? AbortSignal.timeout(30_000)).catch((error) => { throw windowError(error) })
+    const page = await controller().events(request, signal ?? AbortSignal.timeout(30_000)).catch(async (error) => {
+      if (rt.isCorruptSessionError?.(error)) {
+        const sid = request.address.kind === 'session' ? request.address.sessionId : request.address.childSessionId
+        await rt.noteCorruptSession?.(sid, error).catch(() => {})
+      }
+      throw windowError(error)
+    })
     return withMentionRecords(request.address, page)
   }
 
@@ -430,6 +436,8 @@ export function install(rt) {
                   : frame?.type === 'event' ? { ...frame, event: projectEvent(address, frame.event) } : projectStream(address, frame, projectText)
                 if (stop.signal.aborted || !write('frame', value, { live })) break
                 if (frame?.type === 'snapshot') {
+                  const sid = address.kind === 'session' ? address.sessionId : address.childSessionId
+                  rt.clearCorruptSession?.(sid)
                   statsFollow?.baseline(frame)
                   live = true
                 }
@@ -438,9 +446,21 @@ export function install(rt) {
             } catch (error) {
               if (!stop.signal.aborted) {
                 const mapped = windowError(error)
-                const code = errorCode(mapped)
-                if (code === 'bot/internal') rt.noteFailure?.({ source: 'api', text: `session follow: ${mapped.message}`, code: error?.code ?? error?.name, stack: error?.stack })
-                write('error', { code, message: mapped.message })
+                if (rt.isCorruptSessionError?.(error)) {
+                  const sid = follow.request.address.kind === 'session'
+                    ? follow.request.address.sessionId
+                    : follow.request.address.childSessionId
+                  const record = await rt.noteCorruptSession?.(sid, error).catch(() => undefined)
+                  write('error', {
+                    code: 'bot/session-corrupt',
+                    message: mapped.message,
+                    ...(record === undefined ? {} : { corruptSession: record }),
+                  })
+                } else {
+                  const code = errorCode(mapped)
+                  if (code === 'bot/internal') rt.noteFailure?.({ source: 'api', text: `session follow: ${mapped.message}`, code: error?.code ?? error?.name, stack: error?.stack })
+                  write('error', { code, message: mapped.message })
+                }
               }
             } finally {
               statsFollow?.close()

@@ -1,6 +1,15 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'This conversation log looks valid on disk': 'El registro de esta conversación ya parece válido en disco',
+  'Restart DeepSeek Harness or reload this chat to load the repaired history.': 'Reinicia DeepSeek Harness o vuelve a abrir este chat para cargar el historial reparado.',
+  'This conversation log needs offline repair': 'El registro de esta conversación necesita reparación sin conexión',
+  'This conversation log could not be read': 'No se pudo leer el registro de esta conversación',
+  'Checking whether this conversation log can be repaired…': 'Comprobando si se puede reparar el registro de esta conversación…',
+  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': 'El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness, guarda una copia de seguridad y ejecuta el comando siguiente para recuperar tu historial.',
+  'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': 'El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness y ejecuta el comando siguiente para inspeccionar el daño.',
+  'Copy check command': 'Copiar comando de comprobación',
+  'Copy repair command': 'Copiar comando de reparación',
   'Recent Bots': 'Bots recientes',
   'Open DS Bot': 'Abrir DS Bot',
   'Settings…': 'Ajustes…',

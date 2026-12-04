@@ -580,6 +580,8 @@ export function install(rt) {
     telemetryPrompt: rt.telemetry?.shouldPromptNotice?.() === true,
     // Release notes state for local windows (excluded from remote/relay payloads).
     releaseNotes: rt.releaseNotesView?.() ?? null,
+    // Quarantined corrupt v4 session recovery records (computer-only; excluded from remote/relay payloads).
+    corruptSessions: rt.corruptSessionsView?.() ?? {},
   })
   // The live fields' sources are spread across the host with no single change
   // counter, so the serialized answer itself is the detector: a poll whose `live`
@@ -601,6 +603,7 @@ export function install(rt) {
   READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
   READS.add('local-agent-quota')
+  READS.add('session-recovery')
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
@@ -863,7 +866,7 @@ export function install(rt) {
           await rt.catalog()
           await rt.loadSecrets()
           const answer = liveAnswer()
-          const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, ...remoteLive } = answer.value
+          const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, corruptSessions: _cs, ...remoteLive } = answer.value
           const liveValue = remote
             ? {
               ...remoteLive,
@@ -962,6 +965,23 @@ export function install(rt) {
         case 'earlier':
           await rt.load()
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+        case 'session-recovery': {
+          if (remote) return fail('Session logs are read on the computer', 'bot/refused')
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+          if (!/^[\w-]{1,128}$/.test(sessionId)) return fail('Expected a valid Session id', 'bot/invalid')
+          await rt.load()
+          const known = rt.selfOf(sessionId) !== undefined
+            || rt.chatOwners.has(sessionId)
+            || rt.roomOwners.has(sessionId)
+            || rt.groupOwners.has(sessionId)
+            || rt.pastOwners.has(sessionId)
+          if (!known) return fail('Unknown Session', 'bot/not-found')
+          const hint = typeof body.errorMessage === 'string' && body.errorMessage.trim() !== ''
+            ? new Error(body.errorMessage.trim())
+            : undefined
+          const record = await rt.inspectCorruptSession?.(sessionId, hint)
+          return ok(record ?? { sessionId, status: 'unknown', repairable: false, violations: [], violationSummary: 'none' })
+        }
         case 'session-trace':
         case 'session-subagents': {
           const deadline = AbortSignal.timeout(30_000)

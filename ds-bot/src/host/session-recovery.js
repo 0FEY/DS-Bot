@@ -1,10 +1,11 @@
 // Host-side read-only detection, quarantine, and recovery guidance for corrupt DSH v4
-// session logs (#2649, #2666).
+// session logs (#2649, #2666, #3093).
 //
 // Strictly respects DSH's documented public APIs: resolves log paths via
 // `ctx.sessionPersistence.stat(sessionId)` (falling back to DSH's own `(raw log: ...)`
 // error annotation) and performs read-only fail-all inspection via `session-log-repair.js`.
 // Never mutates, deletes, or overwrites DSH-owned session files or private caches.
+import { fileURLToPath } from 'node:url'
 import {
   extractRawLogPath,
   inspectSessionLogFile,
@@ -14,21 +15,43 @@ import {
 import { serviceOf } from './services.js'
 
 const GUIDANCE_MARKER = 'ds-bot repair-session'
+const CLI_PATH = fileURLToPath(new URL('../../bin/ds-bot-cli.mjs', import.meta.url))
 
 function quotePath(filePath) {
   return `"${String(filePath).replaceAll('"', '\\"')}"`
 }
 
-function buildCommands(logPath) {
+export function buildDirectCliPrefix({
+  execPath = process.execPath,
+  isElectron = Boolean(process.versions?.electron),
+  platform = process.platform,
+  cliPath = CLI_PATH,
+} = {}) {
+  const hasExec = typeof execPath === 'string' && execPath.length > 0
+  if (!isElectron && hasExec) return `${quotePath(execPath)} ${quotePath(cliPath)}`
+  if (isElectron && platform !== 'win32' && hasExec) {
+    return `ELECTRON_RUN_AS_NODE=1 ${quotePath(execPath)} ${quotePath(cliPath)}`
+  }
+  return `node ${quotePath(cliPath)}`
+}
+
+export function buildCommands(logPath, cliOptions) {
+  const directPrefix = buildDirectCliPrefix(cliOptions)
   if (typeof logPath !== 'string' || logPath.length === 0) {
     return {
       checkCommand: 'ds-bot repair-session --check <session.v4.jsonl.zstd>',
       recoveryCommand: 'ds-bot repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired',
+      directCheckCommand: `${directPrefix} repair-session --check <session.v4.jsonl.zstd>`,
+      directRecoveryCommand: `${directPrefix} repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired`,
     }
   }
+  const quoted = quotePath(logPath)
+  const quotedRepaired = quotePath(`${logPath}.repaired`)
   return {
-    checkCommand: `ds-bot repair-session --check ${quotePath(logPath)}`,
-    recoveryCommand: `ds-bot repair-session ${quotePath(logPath)} ${quotePath(`${logPath}.repaired`)}`,
+    checkCommand: `ds-bot repair-session --check ${quoted}`,
+    recoveryCommand: `ds-bot repair-session ${quoted} ${quotedRepaired}`,
+    directCheckCommand: `${directPrefix} repair-session --check ${quoted}`,
+    directRecoveryCommand: `${directPrefix} repair-session ${quoted} ${quotedRepaired}`,
   }
 }
 
@@ -63,14 +86,15 @@ export function install(rt) {
         if (typeof snapshot?.location?.path === 'string' && snapshot.location.path.length > 0) {
           return snapshot.location.path
         }
-      } catch {
-        // Fall back to the path reported in DSH's own corruption error.
+      } catch (statError) {
+        const fromStat = extractRawLogPath(statError)
+        if (fromStat !== undefined) return fromStat
       }
     }
     return extractRawLogPath(error)
   }
 
-  async function noteCorruptSession(sessionId, error) {
+  async function inspect(sessionId, error, { clearIfHealthy = false } = {}) {
     if (disposed || typeof sessionId !== 'string' || sessionId === '') return undefined
     const existing = inFlight.get(sessionId)
     if (existing !== undefined) return existing
@@ -91,11 +115,22 @@ export function install(rt) {
           }
         }
       }
+      if (clearIfHealthy && inspection?.status === 'ok') {
+        quarantined.delete(sessionId)
+        return {
+          sessionId,
+          status: 'ok',
+          repairable: false,
+          ...(logPath === undefined ? {} : { logPath }),
+          violations: [],
+          violationSummary: 'none',
+        }
+      }
       const violations = Array.isArray(inspection?.violations) ? inspection.violations : []
       const violationSummary = summarizeViolations(violations)
       const repairable = inspection?.status === 'repairable'
       const status = inspection?.status ?? 'unknown'
-      const { checkCommand, recoveryCommand } = buildCommands(logPath)
+      const { checkCommand, recoveryCommand, directCheckCommand, directRecoveryCommand } = buildCommands(logPath)
       const guidance = buildGuidance({
         logPath,
         status,
@@ -120,6 +155,8 @@ export function install(rt) {
         violationSummary,
         checkCommand,
         recoveryCommand,
+        directCheckCommand,
+        directRecoveryCommand,
         guidance,
       }
       quarantined.set(sessionId, record)
@@ -144,6 +181,14 @@ export function install(rt) {
     }
   }
 
+  async function noteCorruptSession(sessionId, error) {
+    return inspect(sessionId, error, { clearIfHealthy: false })
+  }
+
+  async function inspectCorruptSession(sessionId, error) {
+    return inspect(sessionId, error, { clearIfHealthy: true })
+  }
+
   async function decorateCorruptSessionError(sessionId, error) {
     const record = await noteCorruptSession(sessionId, error)
     const rawMessage = String(error?.message ?? 'Session unavailable')
@@ -165,9 +210,11 @@ export function install(rt) {
   Object.assign(rt, {
     isCorruptSessionError,
     noteCorruptSession,
+    inspectCorruptSession,
     decorateCorruptSessionError,
     clearCorruptSession,
     corruptSessionOf: sessionId => quarantined.get(sessionId),
     corruptSessions: () => [...quarantined.values()],
+    corruptSessionsView: () => Object.fromEntries(quarantined.entries()),
   })
 }

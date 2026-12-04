@@ -1,6 +1,15 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'This conversation log looks valid on disk': 'ディスク上の会話ログは正常になりました',
+  'Restart DeepSeek Harness or reload this chat to load the repaired history.': '修復された履歴を読み込むには、DeepSeek Harness を再起動するかこのチャットを開き直してください。',
+  'This conversation log needs offline repair': 'この会話ログはオフライン修復が必要です',
+  'This conversation log could not be read': 'この会話ログを読み込めませんでした',
+  'Checking whether this conversation log can be repaired…': 'この会話ログを修復できるか確認しています…',
+  'The original log was kept read-only. Quit DeepSeek Harness, keep a backup, and run the command below to recover your history.': '元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、バックアップを取った上で下のコマンドを実行して履歴を復旧してください。',
+  'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、下のコマンドを実行して破損内容を確認してください。',
+  'Copy check command': '確認コマンドをコピー',
+  'Copy repair command': '修復コマンドをコピー',
   'Recent Bots': '最近の Bot',
   'Open DS Bot': 'DS Bot を開く',
   'Settings…': '設定…',

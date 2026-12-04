@@ -28,7 +28,8 @@ import {
   parseSessionLogBuffer,
   planSessionLogRepair,
 } from '../src/host/session-log-repair.js'
-import { checkSessionLog, repairSessionDetailed } from '../bin/repair-session.mjs'
+import { checkSessionLog, loadSessionFormatCatalog, repairSessionDetailed } from '../bin/repair-session.mjs'
+import { apply } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 
 const CLI_PATH = fileURLToPath(new URL('../bin/ds-bot-cli.mjs', import.meta.url))
@@ -777,4 +778,270 @@ test('malformed image/offload targets never crash repair planner or host noteCor
   const record = await rt.noteCorruptSession('s-malformed', new Error('SessionFormatError: corrupt'))
   assert.equal(record.status, 'unrepairable')
   assert.ok(record.violations.length >= 2)
+})
+
+test('#3093 plugin CLI without format-catalog repairs 4x out-of-turn compaction/prune replacements and passes strict DSH cold-resume', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-3093-plugin-cli-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const storageRoot = join(home, 'sessions')
+  mkdirSync(storageRoot, { recursive: true })
+
+  const { root, agents, tools } = await bootRealSessionRuntime(t, {
+    storageRoot,
+    workspace: home,
+    onTurn: (step) => {
+      if (step <= 4) return { toolCall: { id: `tc-${step}`, name: 'big_tool', args: { n: step } } }
+      if (step === 5) return { text: 'Turn 1 complete.' }
+      return { text: 'Turn 2 complete.' }
+    },
+  })
+  tools.register(defineTool({
+    name: 'big_tool',
+    description: 'Returns large output',
+    parameters: { n: { type: 'number', required: true } },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    execute: async ({ n }) => `PAYLOAD_${n} ` + 'z'.repeat(300),
+  }))
+
+  const sessionId = SessionId('main-bot-3093')
+  const { agent } = await agents.create({
+    sessionId,
+    agentOptions: { provider: 'mock', model: 'm' },
+    meta: { cwd: home },
+  })
+  const session = agent.session
+
+  // Turn 1: 4 big tool calls so pruning creates 4 consecutive compaction/prune + tool/result(replace) pairs.
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Run four tools' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  const prune = root.toolResultPruner.pruneSession(session)
+  assert.equal(prune.pruned.length, 4, 'must create 4 out-of-turn compaction/prune + tool/result(replace) pairs')
+
+  // Turn 2: runs after the 4 out-of-turn pairs, then compact to exercise seq remapping.
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Follow up turn 2' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+
+  const preCompactSurface = [...session.surface.nodes]
+  const shadowedSeqs = preCompactSurface.slice(1, 11)
+  session.append('compaction/start', { compactionId: 'cmp-3093', turn: null })
+  session.append('compaction/summary', {
+    compactionId: 'cmp-3093',
+    summary: [{ type: 'text', text: 'Compacted earlier turns' }],
+    shadowedRange: { start: shadowedSeqs[0], end: shadowedSeqs.at(-1) },
+    shadowedSeqs,
+    shadowedTokenCount: 400,
+    provider: 'mock',
+    model: 'm',
+  })
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'Compacted earlier turns' }],
+    source: { kind: 'compact-checkpoint', compactionId: 'cmp-3093' },
+  }), {
+    surfaceOp: { op: 'replace', startSeq: shadowedSeqs[0], endSeq: shadowedSeqs.at(-1) },
+    sourceEventSeqs: shadowedSeqs,
+  })
+  session.append('compaction/end', { compactionId: 'cmp-3093', turn: null })
+
+  const expectedMessages = session.deriveMessages()
+  const expectedEventCount = session.snapshotEvents().length
+  await root.sessions.flush(session)
+  const { location } = await root.sessionPersistence.stat(sessionId)
+  const originalBytes = readFileSync(location.path)
+  await root.fiber.dispose()
+
+  // Simulate a DSH Desktop plugin install: invoke ds-bot-cli.mjs directly with NO harness loader,
+  // NO DSH_HARNESS/DSH_INSTALL/NODE_PATH, and an empty PATH so @deepseek-ai/dsh-session-format-catalog
+  // cannot be found anywhere on disk.
+  const pluginEnv = {
+    HOME: home,
+    PATH: '',
+  }
+  const runPluginCli = (...args) => spawnSync(process.execPath, [CLI_PATH, ...args], {
+    cwd: home,
+    env: pluginEnv,
+    encoding: 'utf8',
+  })
+
+  // 1) --check --json must succeed with built-in v4 diagnostics instead of throwing ERR_MODULE_NOT_FOUND.
+  const checkRes = runPluginCli('repair-session', '--check', '--json', location.path)
+  assert.equal(checkRes.status, 1, `expected exit 1 for corrupt log, stderr: ${checkRes.stderr}`)
+  assert.doesNotMatch(checkRes.stderr, /Cannot find package/)
+  const checkReport = JSON.parse(checkRes.stdout)
+  assert.equal(checkReport.valid, false)
+  assert.equal(checkReport.repairable, true)
+  assert.equal(checkReport.validator, 'builtin')
+  assert.equal(checkReport.strategy, 'move-replacements-before-turn-end')
+  assert.equal(checkReport.violations.filter(v => v.code === 'tool-result-outside-turn').length, 4)
+
+  // 2) Repair in catalog-free environment writes a valid lossless copy without mutating original.
+  const repairedPath = join(home, 'repaired-3093.v4.jsonl.zstd')
+  const repairRes = runPluginCli('repair-session', '--json', location.path, repairedPath)
+  assert.equal(repairRes.status, 0, repairRes.stderr)
+  const repairReport = JSON.parse(repairRes.stdout)
+  assert.equal(repairReport.repaired, true)
+  assert.equal(repairReport.validator, 'builtin')
+  assert.equal(repairReport.strategy, 'move-replacements-before-turn-end')
+  assert.equal(repairReport.eventCountAfter, expectedEventCount, 'all events must be preserved losslessly')
+  assert.deepEqual(readFileSync(location.path), originalBytes, '2-arg repair must leave original untouched')
+
+  // 3) Verify the built-in-repaired log passes REAL DSH strict v4 format-catalog validation and cold-resumes!
+  const strictCheck = checkSessionLog(repairedPath)
+  assert.equal(strictCheck.valid, true, `repaired log must pass DSH strict check: ${JSON.stringify(strictCheck)}`)
+  assert.equal(strictCheck.validator, 'dsh-format-catalog')
+
+  renameSync(repairedPath, location.path)
+  const resumed = await bootRealSessionRuntime(t, { storageRoot, workspace: home, onTurn: () => ({ text: 'Back online' }) })
+  const { agent: resumedAgent } = await resumed.agents.resume({
+    resumeSessionId: sessionId,
+    agentOptions: { provider: 'mock', model: 'm' },
+  })
+  assert.deepEqual(resumedAgent.session.deriveMessages(), expectedMessages)
+
+  // 4) Passing --dsh-install <dev/harness> resolves the real DSH format catalog even without harness-resolve.mjs,
+  //    while an empty --dsh-install fails loudly.
+  const harnessDir = fileURLToPath(new URL('../dev/harness', import.meta.url))
+  const withInstall = runPluginCli('repair-session', '--check', '--json', '--dsh-install', harnessDir, location.path)
+  assert.equal(withInstall.status, 0, withInstall.stderr)
+  assert.equal(JSON.parse(withInstall.stdout).validator, 'dsh-format-catalog')
+
+  const badInstall = runPluginCli('repair-session', '--check', '--dsh-install', home, location.path)
+  assert.equal(badInstall.status, 1)
+  assert.match(badInstall.stderr, /Cannot find '@deepseek-ai\/dsh-session-format-catalog'/)
+
+  // 5) Unit check loadSessionFormatCatalog direct discovery & fallback.
+  const loadedFromHarness = await loadSessionFormatCatalog({
+    allowDirectImport: false,
+    env: { DSH_HARNESS: harnessDir, PATH: '' },
+    execPath: '',
+    cwd: home,
+  })
+  assert.equal(loadedFromHarness.source, 'dsh-format-catalog')
+  assert.ok(loadedFromHarness.format)
+
+  const fallbackCatalog = await loadSessionFormatCatalog({
+    allowDirectImport: false,
+    env: { PATH: '' },
+    execPath: '',
+    cwd: home,
+  })
+  assert.equal(fallbackCatalog.source, 'builtin')
+  assert.equal(fallbackCatalog.format, null)
+})
+
+test('#3093 host session-recovery endpoint, live corruptSessions, remote redaction, and session-follow corrupt event', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-3093-host-recovery-'))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const storageRoot = join(home, 'sessions')
+  mkdirSync(storageRoot, { recursive: true })
+  const { root, agents, tools } = await bootRealSessionRuntime(t, {
+    storageRoot,
+    workspace: home,
+    onTurn: (step) => {
+      if (step === 1) return { toolCall: { id: 'tc-h1', name: 'big_tool', args: {} } }
+      return { text: 'Turn complete.' }
+    },
+  })
+  tools.register(defineTool({
+    name: 'big_tool',
+    description: 'Returns large output',
+    parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    execute: async () => 'BIG_PAYLOAD '.repeat(60),
+  }))
+  const { agent } = await agents.create({
+    sessionId: SessionId('m1'),
+    agentOptions: { provider: 'mock', model: 'm' },
+    meta: { cwd: home },
+  })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  root.toolResultPruner.pruneSession(agent.session)
+  await root.sessions.flush(agent.session)
+  const statSnap = await root.sessionPersistence.stat(SessionId('m1'))
+  const logPath = statSnap.location.path
+  const header = statSnap.header
+  await root.fiber.dispose()
+
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['m1'],
+    revision: 1,
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', createdAt: 1 } },
+    rooms: {},
+    exchanges: [],
+    questions: {},
+  }))
+
+  ctx = fakeContext()
+  ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
+  ctx.sessionPersistence = {
+    stat: async (id) => (id === 'm1' ? { header, location: { kind: 'jsonl', path: logPath } } : undefined),
+  }
+  ctx.sessionController = {
+    follow: () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          throw new SessionPersistenceCorruptionError('session "m1": stored log is corrupt: SessionFormatError: tool/result is outside an open turn')
+        },
+      }),
+    }),
+  }
+  const routes = {}
+  const origRegister = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (route) => {
+    routes[route.path] = route
+    return origRegister(route)
+  }
+  const rt = apply(ctx, { home, github: false })
+
+  // 1) Local computer window inspects Main Bot session recovery on demand.
+  const inspected = await rt.channelCall('session-recovery', {
+    sessionId: 'm1',
+    errorMessage: 'stored log is corrupt: SessionFormatError: tool/result is outside an open turn',
+  })
+  assert.equal(inspected.ok, true)
+  assert.equal(inspected.value.status, 'repairable')
+  assert.equal(inspected.value.repairable, true)
+  assert.equal(inspected.value.strategy, 'move-replacements-before-turn-end')
+  assert.equal(inspected.value.logPath, logPath)
+  assert.match(inspected.value.recoveryCommand, /ds-bot repair-session/)
+  assert.match(inspected.value.directRecoveryCommand, /ds-bot-cli\.mjs" repair-session/)
+
+  // 2) Local state poll carries corruptSessions.m1; remote state poll redacts it and refuses session-recovery.
+  const localState = await rt.channelCall('state', {})
+  assert.equal(localState.ok, true)
+  assert.equal(localState.value.corruptSessions?.m1?.repairable, true)
+
+  const remoteState = await rt.channelCall('state', {}, undefined, { remote: true })
+  assert.equal(remoteState.ok, true)
+  assert.equal(Object.hasOwn(remoteState.value, 'corruptSessions'), false, 'corruptSessions must never leak to paired remote devices')
+  assert.equal(JSON.stringify(remoteState.value).includes(logPath), false)
+
+  const remoteInspect = await rt.channelCall('session-recovery', { sessionId: 'm1' }, undefined, { remote: true })
+  assert.equal(remoteInspect.ok, false)
+  assert.equal(remoteInspect.error.code, 'bot/refused')
+
+  // 3) Standalone Desktop session-follow route emits `bot/session-corrupt` with recovery details.
+  const sseRes = await routes['/api/bot/session'].fetch(new Request('http://localhost/api/bot/session?id=m1'))
+  const sseText = await sseRes.text()
+  const errLine = sseText.split('\n\n').find(block => block.startsWith('event: error'))
+  assert.ok(errLine, `expected SSE error event, got: ${sseText}`)
+  const errPayload = JSON.parse(errLine.split('\n')[1].slice(6))
+  assert.equal(errPayload.code, 'bot/session-corrupt')
+  assert.equal(errPayload.corruptSession?.repairable, true)
+  assert.equal(errPayload.corruptSession?.logPath, logPath)
+
+  // 4) After offline repair, re-inspecting via session-recovery returns status 'ok' and clears quarantine.
+  const repaired = repairSessionDetailed(logPath, undefined, { inPlace: true })
+  assert.equal(repaired.repaired, true)
+  const afterRepair = await rt.channelCall('session-recovery', { sessionId: 'm1' })
+  assert.equal(afterRepair.ok, true)
+  assert.equal(afterRepair.value.status, 'ok')
+  assert.equal(afterRepair.value.repairable, false)
+  assert.equal(rt.corruptSessionOf('m1'), undefined)
 })

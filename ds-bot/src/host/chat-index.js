@@ -317,6 +317,9 @@ export function install(rt) {
           if (read !== undefined) read.complete = true
           return
         }
+        if (rt.isCorruptSessionError?.(error)) {
+          void rt.noteCorruptSession?.(sessionId, error)?.catch(() => {})
+        }
         throw error
       }
       const events = page.records.map(record => record.event)

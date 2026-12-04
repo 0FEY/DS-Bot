@@ -316,18 +316,35 @@ export async function main(argv) {
     let checkOnly = false
     let inPlace = false
     let asJson = false
+    let dshInstall
     const positional = []
     const repairUsage = [
       'Usage:',
-      '  ds-bot repair-session <session.v4.jsonl.zstd> <new-output-file> [--json]',
-      '  ds-bot repair-session --check <session.v4.jsonl.zstd> [--json]',
-      '  ds-bot repair-session --in-place <session.v4.jsonl.zstd> [--json]',
+      '  ds-bot repair-session <session.v4.jsonl.zstd> <new-output-file> [--dsh-install <path>] [--json]',
+      '  ds-bot repair-session --check <session.v4.jsonl.zstd> [--dsh-install <path>] [--json]',
+      '  ds-bot repair-session --in-place <session.v4.jsonl.zstd> [--dsh-install <path>] [--json]',
     ].join('\n')
-    for (const arg of rest) {
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i]
       if (arg === '--check' || arg === '--diagnose') checkOnly = true
       else if (arg === '--in-place') inPlace = true
       else if (arg === '--json') asJson = true
-      else if (arg.startsWith('--')) {
+      else if (arg === '--dsh-install') {
+        const next = rest[i + 1]
+        if (next === undefined || next.startsWith('--')) {
+          console.error(`--dsh-install requires a path.\n${repairUsage}`)
+          return 2
+        }
+        dshInstall = next
+        i += 1
+      } else if (arg.startsWith('--dsh-install=')) {
+        const value = arg.slice('--dsh-install='.length)
+        if (!value) {
+          console.error(`--dsh-install requires a path.\n${repairUsage}`)
+          return 2
+        }
+        dshInstall = value
+      } else if (arg.startsWith('--')) {
         console.error(`Unknown option: ${arg}\n${repairUsage}`)
         return 2
       } else {
@@ -343,13 +360,19 @@ export async function main(argv) {
       return 2
     }
     try {
-      const { checkSessionLog, repairSessionDetailed, summarizeViolations } = await import('./repair-session.mjs')
+      const { checkSessionLog, loadSessionFormatCatalog, repairSessionDetailed, summarizeViolations } = await import('./repair-session.mjs')
+      const formatOptions = dshInstall !== undefined
+        ? { format: (await loadSessionFormatCatalog({ dshInstall })).format }
+        : {}
       if (checkOnly) {
-        const report = checkSessionLog(positional[0])
+        const report = checkSessionLog(positional[0], formatOptions)
         if (asJson) {
           console.log(JSON.stringify(report, null, 2))
         } else if (report.valid) {
           console.log(`Session is valid (${report.eventCount} event(s)).`)
+          if (report.validator === 'builtin') {
+            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+          }
         } else {
           console.error(`Session log has ${report.violations.length} violation(s): ${summarizeViolations(report.violations)}`)
           for (const v of report.violations) {
@@ -365,14 +388,20 @@ export async function main(argv) {
           } else {
             console.error(`Not automatically repairable: ${report.reason ?? 'unknown reason'}`)
           }
+          if (report.validator === 'builtin') {
+            console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+          }
         }
         return report.valid ? 0 : 1
       }
-      const details = repairSessionDetailed(positional[0], positional[1], { inPlace })
+      const details = repairSessionDetailed(positional[0], positional[1], { inPlace, ...formatOptions })
       if (asJson) {
         console.log(JSON.stringify(details, null, 2))
       } else if (!details.repaired) {
         console.log('Session already loads. No file written.')
+        if (details.validator === 'builtin') {
+          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+        }
       } else {
         const actions = []
         if (details.movedBlocks > 0) actions.push(`Repaired ${details.movedBlocks} out-of-turn block(s)`)
@@ -386,6 +415,9 @@ export async function main(argv) {
           ? `Original backup saved at ${details.backupPath}.`
           : 'Original log unchanged.'
         console.log(`${actions.join(' ')}. ${suffix}`)
+        if (details.validator === 'builtin') {
+          console.error('Note: @deepseek-ai/dsh-session-format-catalog was not found; used built-in v4 validator.')
+        }
       }
       return 0
     } catch (error) {
