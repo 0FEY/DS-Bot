@@ -898,6 +898,42 @@ test('R2 regressions: cancelled in-flight exchange never commits, rollback preve
   await rt2.load(); await rt2.loadSecrets()
   assert.equal(await rt2.connectorsInternals.refreshConnector('notion'), false, 'persisted credentialsTainted must fail closed after restart')
   assert.equal(rt2.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
+
+  // 8. Concurrent `connector-set({ readOnly: true })` during a failing WAL write is
+  //    serialized on the per-connector mutation queue and never clobbered (R6 P1).
+  delete rt.state.connectors.notion.credentialsTainted
+  await rt.save()
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  const pendingWal = rt.connectorsInternals.pendings.get('notion')
+  const origSaveWal = rt.save
+  let walStarted
+  let releaseWal
+  const walAtSave = new Promise(resolve => { walStarted = resolve })
+  let walInjected = false
+  rt.save = async (...args) => {
+    if (!walInjected && rt.state.connectors?.notion?.credentialsTainted === true) {
+      walInjected = true
+      walStarted()
+      await new Promise(resolve => { releaseWal = resolve })
+      throw new Error('disk full on WAL write')
+    }
+    return origSaveWal.apply(rt, args)
+  }
+  const walSignIn = rt.connectorEndpoint('connector-sign-in-code', {
+    id: 'notion',
+    input: `${pendingWal.redirectUri}?code=C-WAL&state=${pendingWal.expectedState}`,
+  })
+  await walAtSave
+  const settingReadOnly = rt.connectorEndpoint('connector-set', { id: 'notion', readOnly: true })
+  releaseWal()
+  try {
+    await Promise.all([walSignIn, settingReadOnly])
+  } finally {
+    rt.save = origSaveWal
+  }
+  assert.equal(walInjected, true)
+  assert.equal(rt.state.connectors.notion.readOnly, true, 'WAL write failure must never revert concurrent readOnly setting')
+  assert.equal(rt.state.connectors.notion.credentialsTainted, undefined)
 })
 
 test('a refresh succeeds when re-discovery keeps the issuer and origin the sign-in pinned', async (t) => {

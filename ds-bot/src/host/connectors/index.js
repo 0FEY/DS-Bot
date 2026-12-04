@@ -498,8 +498,11 @@ export function install(rt) {
               delete next[id]
               state.connectors = next
             }
-          } else {
-            state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
+          } else if (state.connectors?.[id] !== undefined) {
+            const restored = { ...state.connectors[id] }
+            if (prevConnector.credentialsTainted === true) restored.credentialsTainted = true
+            else delete restored.credentialsTainted
+            state.connectors = { ...(state.connectors ?? {}), [id]: restored }
           }
           throw walError
         }
@@ -1382,7 +1385,9 @@ export function install(rt) {
       const patch = {}
       if (body.readOnly !== undefined) patch.readOnly = body.readOnly === true
       if (Array.isArray(body.offFor)) patch.offFor = [...new Set(body.offFor.filter(id => rt.botOf(id) !== undefined))]
-      await saveState(entry.id, patch)
+      // Share the per-connector mutation queue with credential commits/rollbacks so
+      // a failing WAL write or rollback can never overwrite a concurrent readOnly/offFor update.
+      await mutateConnector(entry.id, () => saveState(entry.id, patch))
       rt.reapplyToolMasks?.()
       return connectorsView()
     },
