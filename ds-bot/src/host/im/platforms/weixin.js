@@ -268,6 +268,16 @@ export default {
     // redelivery never republishes, and a strictly older timestamp is refused
     // even when the redelivery is not recognisable (after a restart). Returns
     // true only when the tier actually advanced to this message's token.
+    //
+    // A message the frame left UNTIMED inherits the confirmed delivery
+    // waterline as its effective time — exactly the value its persistence
+    // contribution later carries. Recording that inherited waterline on the
+    // live tier is what makes the memory monotonicity match the disk merge:
+    // a timed message strictly below the waterline then loses to the untimed
+    // token in BOTH tiers, so an older token redelivered inside the same
+    // retried batch can never overwrite the newer untimed one — neither live
+    // nor, through the forward-fill exception that keys on the live tier, in
+    // the persisted file.
     const publishLive = (userId, token, time, alreadyDelivered) => {
       if (typeof token !== 'string' || token === '') return false
       if (alreadyDelivered) return false
@@ -283,7 +293,8 @@ export default {
         return false
       }
       liveTokens[userId] = token
-      if (time !== undefined) liveTokenTimes[userId] = prevTime !== undefined ? Math.max(prevTime, time) : time
+      const effectiveTime = time ?? deliveredTimes[userId]
+      if (effectiveTime !== undefined) liveTokenTimes[userId] = prevTime !== undefined ? Math.max(prevTime, effectiveTime) : effectiveTime
       return true
     }
     // Persist the batch's tokens — newest in batch order per user — together

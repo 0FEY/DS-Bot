@@ -2,6 +2,7 @@
 // direct chats reach that Bot, platform group chats can be bound to a DS Bot group.
 // The platform adapters (im/platforms/) own the wire; this module owns pairing,
 // routing, cards and the send queues. Only the dsh holding the team lock connects.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -2810,8 +2811,35 @@ export function install(rt) {
     }
     setStatus(conn.id, { state: 'error', error, at: Date.now() })
   }
-  const recoverInterruptedSwap = async (conn) => {
+  // An interrupted-swap intent marker only belongs to the swap the committed
+  // account state came from when both its fields match that state exactly.
+  // Anything else — a later swap that crashed inside its credential window,
+  // or one still in flight — is a FOREIGN intent parked on the connection,
+  // and the recovery pass of the earlier swap must never mistake it for its
+  // own completion marker.
+  const swapMarkerMatches = (conn, marker) => {
+    if (marker === undefined || marker === null) return false
+    const accountId = conn.account?.id
+    const accountKey = accountId === undefined || accountId === null ? null : String(accountId)
+    return (marker.account ?? null) === accountKey
+      && Number.isSafeInteger(marker.accountEpoch)
+      && marker.accountEpoch === (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0)
+  }
+  const recoverInterruptedSwapInner = async (conn) => {
     if (conn.pendingCursorReset === true) {
+      // The reset marker says the committed account swap finished its durable
+      // point. But an intent marker that does NOT match the committed account
+      // and epoch is not part of that completion: it is the intent of a LATER
+      // swap that crashed inside its credential window (or is still being
+      // written). Completing the old recovery would delete that marker and
+      // start the runner with the later swap's half-written credentials on
+      // the old account — the exact mix every gate exists to prevent. The
+      // connection is fenced exactly like the plain credential-window case.
+      const swapMarker = conn.pendingAccountSwap
+      if (swapMarker !== undefined && !swapMarkerMatches(conn, swapMarker)) {
+        fenceSwap(conn, 'an interrupted account swap left the credentials in an unverifiable state; re-enter the credentials in Settings → IM')
+        return false
+      }
       // The swap committed: finish clearing the old account's cursor. The
       // marker is dropped from memory only together with a durable save; if
       // that save fails the marker stays so the next start retries instead of
@@ -2822,15 +2850,13 @@ export function install(rt) {
         fenceSwap(conn, `the interrupted account swap's cursor reset could not be persisted: ${String(error?.message ?? error).slice(0, 160)}`)
         return false
       }
-      const hadSwapMarker = conn.pendingAccountSwap !== undefined
-      const swapMarker = conn.pendingAccountSwap
       delete conn.pendingCursorReset
       delete conn.pendingAccountSwap
       try {
         await rt.save()
       } catch (error) {
         conn.pendingCursorReset = true
-        if (hadSwapMarker) conn.pendingAccountSwap = swapMarker
+        if (swapMarker !== undefined) conn.pendingAccountSwap = swapMarker
         fenceSwap(conn, `the interrupted account swap's completion could not be saved: ${String(error?.message ?? error).slice(0, 160)}`)
         return false
       }
@@ -2849,6 +2875,13 @@ export function install(rt) {
     if (fencedSwaps.has(conn.id)) return false
     return true
   }
+  // Recovery mutates the same markers the swap writes, across several awaits,
+  // so it must run inside the SAME per-connection serialization the swap
+  // itself uses: a recovery pass interleaved between a concurrent swap's
+  // phases would otherwise clear that swap's intent and boot the runner off
+  // half-written credentials. The runner never starts while ANY intent is
+  // still parked — the gate is evaluated strictly inside the mutex.
+  const recoverInterruptedSwap = conn => serializedConnectionOp(conn.id, () => recoverInterruptedSwapInner(conn))
 
   const start = async (conn) => {
     if (removingConnections.has(conn.id) || swappingConnections.has(conn.id)) return
@@ -3086,9 +3119,23 @@ export function install(rt) {
   // behind the other through this promise queue. The map never shrinks
   // (ids are never reused), so a finished tail stays as the chain head.
   const connectionOps = new Map()
+  // The async-local operation context is what makes the per-connection mutex
+  // re-entrant instead of deadlocking: updateConnection ends with a sync(),
+  // and that sync's runner starts pass through the same gate. A nested pass
+  // inside the same operation must run inline (the outer op already owns the
+  // mutex), while every independent caller — a periodic reconcile, a manual
+  // retry, a fresh endpoint — is serialized strictly behind the in-flight op.
+  // A bare reentrancy counter cannot tell the two apart: an independent
+  // concurrent caller would look exactly like a nested one, re-tearing the
+  // very interleaving the mutex exists to prevent.
+  const connOpContext = new AsyncLocalStorage()
   const serializedConnectionOp = (id, op) => {
+    if (connOpContext.getStore()?.id === id) return op()
     const tail = connectionOps.get(id) ?? Promise.resolve()
-    const run = tail.then(op, op)
+    const run = tail.then(
+      () => connOpContext.run({ id }, op),
+      () => connOpContext.run({ id }, op),
+    )
     connectionOps.set(id, run.catch(() => {}))
     return run
   }
@@ -3181,7 +3228,12 @@ export function install(rt) {
             // Best-effort restore of every overwritten or newly created secret,
             // in reverse order. This only ever runs after the swap's own writes
             // already failed, so a rollback failure is logged, not thrown — the
-            // original error must reach the caller either way.
+            // original error must reach the caller either way. Returns true only
+            // when EVERY secret is provably back at its pre-swap value: a single
+            // failed restore leaves the credential store in the exact mixed
+            // state the interrupted-swap gate exists for, so the caller must
+            // keep the intent marker instead of lifting it.
+            let complete = true
             for (const field of platform.fields) {
               if (!field.secret || fields[field.key] === undefined) continue
               const name = conn.secrets[field.key] ?? secretName(conn, field.key)
@@ -3190,10 +3242,12 @@ export function install(rt) {
                 if (prior === undefined) await rt.secretEndpoint('secret-delete', { name })
                 else await rt.secretEndpoint('secret-set', { name, value: prior, purpose: `${platform.name} IM bot`, scope: [] })
               } catch (error) {
+                complete = false
                 rt.warn('ds-bot: im secret %s could not be rolled back after the failed account swap: %s', name, error)
               }
             }
             conn.secrets = { ...previousSecrets }
+            return complete
           }
           // The swap is a two-phase commit across three stores that can each
           // fail independently: the credential store, the connection record
@@ -3224,11 +3278,32 @@ export function install(rt) {
             for (const key of Object.keys(conn)) delete conn[key]
             Object.assign(conn, JSON.parse(JSON.stringify(connSnapshot)))
           }
-          const clearSwapIntent = async () => {
-            delete conn.pendingAccountSwap
-            await rt.save().catch((error) => {
-              rt.warn('ds-bot: im connection %s could not drop the interrupted-swap marker after rollback: %s', conn.id, error)
-            })
+          // The intent marker may only leave memory AND disk when the rollback
+          // is COMPLETE: every credential provably restored to its pre-swap
+          // value AND the marker-free connection durably saved. Anything less —
+          // one unrecoverable secret, or a failed completion save — leaves the
+          // store holding some of the new account's credentials under the old
+          // account, and a runner started in that state would poll the old
+          // account's cursor with mixed credentials. The marker then stays in
+          // memory and on disk, so the start gate fences the connection instead
+          // of ever trusting the unverifiable credentials again.
+          const clearSwapIntent = async ({ rollbackComplete, intentSnapshot } = {}) => {
+            if (rollbackComplete === true) {
+              delete conn.pendingAccountSwap
+              try {
+                await rt.save()
+                return
+              } catch (error) {
+                rt.warn('ds-bot: im connection %s could not drop the interrupted-swap marker after rollback: %s', conn.id, error)
+              }
+            } else {
+              rt.warn('ds-bot: im connection %s keeps the interrupted-swap gate: the credential rollback did not fully complete, so the stored credentials cannot be verified', conn.id)
+            }
+            // The gate stays: restore the intent marker in memory (the snapshot
+            // restore above may have dropped it), so no runner ever starts off
+            // the unverifiable credential state in this process, and the
+            // durable marker fences every later restart exactly the same way.
+            if (intentSnapshot !== undefined) conn.pendingAccountSwap = { ...intentSnapshot }
           }
           // Phase 1 — the intent marker. If even this cannot persist, nothing
           // has mutated yet and the swap is simply rejected.
@@ -3237,6 +3312,7 @@ export function install(rt) {
             accountEpoch: (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1,
             at: Date.now(),
           }
+          const intentSnapshot = { ...conn.pendingAccountSwap }
           try {
             await rt.save()
           } catch (error) {
@@ -3256,8 +3332,8 @@ export function install(rt) {
             await saveSecrets(conn, platform, fields)
           } catch (error) {
             conn.secrets = { ...previousSecrets }
-            await rollbackSecrets()
-            await clearSwapIntent()
+            const rollbackComplete = await rollbackSecrets()
+            await clearSwapIntent({ rollbackComplete, intentSnapshot })
             throw error
           }
           // Phase 3 — the one durable point of the swap. Everything the new
@@ -3301,8 +3377,8 @@ export function install(rt) {
             // credentials back and dropping the intent marker returns memory
             // AND disk to the exact pre-swap state — zero partial mutation.
             restoreConnection()
-            await rollbackSecrets()
-            await clearSwapIntent()
+            const rollbackComplete = await rollbackSecrets()
+            await clearSwapIntent({ rollbackComplete, intentSnapshot })
             throw error
           }
           // Phase 4 — the reset itself. The connection is already committed,
@@ -3519,13 +3595,32 @@ export function install(rt) {
           // corrupt archive among them would throw into (and brick) a chat
           // that never had anything to do with it.
           const removed = Array.isArray(conn.removedChatTargets) ? conn.removedChatTargets : (conn.removedChatTargets = [])
-          for (const ref of removedRefs) {
-            const entry = { chatKey, kind: chat.kind, target: ref }
+          // The removal-time CURRENT target gets a protected flag: it is the
+          // most likely place a late redelivery was admitted to, so trimming
+          // the history must never evict it. Without that protection a chat
+          // with a full past-target history (16 entries) evicted exactly the
+          // first entry pushed — the current target — and the receipt scan of
+          // a redelivered answer afterwards found nothing, reading 'absent'
+          // and acking the cursor past an answer whose durability was never
+          // proven.
+          const dedupedRefs = [...new Set(removedRefs)]
+          dedupedRefs.forEach((ref, index) => {
+            const entry = { chatKey, kind: chat.kind, target: ref, ...(index === 0 ? { current: true } : {}) }
             const at = removed.findIndex(item => item?.chatKey === chatKey && item?.target === ref && item?.kind === chat.kind)
             if (at !== -1) removed.splice(at, 1)
             removed.push(entry)
+          })
+          // The history is capped PER CHAT, not globally: a shared cap lets
+          // one chat's removals evict every other chat's removal records and
+          // silently strands their receipt scans. Within one chat the oldest
+          // unprotected entries go first; the current target of the latest
+          // removal survives every trim.
+          const mine = () => removed.filter(item => item?.chatKey === chatKey && item?.kind === chat.kind).length
+          while (mine() > 16) {
+            const at = removed.findIndex(item => item?.chatKey === chatKey && item?.kind === chat.kind && item?.current !== true)
+            if (at === -1) break
+            removed.splice(at, 1)
           }
-          while (removed.length > 16) removed.shift()
         }
         delete conn.chats[chatKey]
         // The messages kept for quoting belong to that chat only.

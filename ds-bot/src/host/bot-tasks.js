@@ -303,31 +303,70 @@ export function install(rt) {
     return claimed.has(id) && !admitted.has(id)
   }
 
-  // Re-derives whether one id is admitted evidence on a LIVE session right
-  // now: pending in either inbox list, written as a user/message, or claimed
-  // by the in-flight turn. Returns undefined when nothing live can answer —
-  // the session is gone from memory and only a cold-archive read could tell.
-  const liveAdmissionEvidence = (sid, requestId) => {
+  // Re-derives not just WHETHER one id is admitted evidence on a live session
+  // right now, but WHICH KIND of evidence it is: 'userMessage' (the append-only
+  // transcript receipt), 'inbox' (still pending in either replayed inbox list),
+  // or 'claimed' (spliced out by the in-flight turn but not yet written as its
+  // user/message). The kind decides what a re-verified durability proof may
+  // still claim: a claim only proves the message is being processed — the turn
+  // can still die before the user/message write — so it must NEVER back a
+  // `durable: true` verdict, no matter what durability the pre-claim inbox
+  // evidence once earned.
+  const liveAdmissionKind = (sid, requestId) => {
     if (typeof sid !== 'string' || sid === '' || requestId === undefined) return undefined
+    const inspectEvents = (events) => {
+      if (!Array.isArray(events)) return undefined
+      const claimed = new Set()
+      const admitted = collectAdmittedIdsFromEvents(events, claimed)
+      // user/message first: an append-only transcript receipt outranks every
+      // volatile inbox shape the same id may also appear under.
+      const userMessage = events.some(ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId || ev.data?.message?.id === requestId || ev.data?.source?.rpcId === requestId
+      ))
+      if (userMessage) return 'userMessage'
+      // Pending-in-inbox outranks the claim: both are reconstructed from the
+      // same splice history, so an id still pending is the durable shape.
+      const pending = { 'next-turn': [], 'next-step': [] }
+      for (const ev of events) {
+        if (ev?.type !== 'agent/inbox/spliced' || !ev.data) continue
+        const inbox = pending[ev.data.target]
+        if (inbox === undefined) continue
+        const start = ev.data.start
+        const removedCount = ev.data.removedCount ?? 0
+        const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+        if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
+          && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
+          inbox.splice(start, removedCount, ...inserted)
+        }
+      }
+      for (const list of [pending['next-turn'], pending['next-step']]) {
+        if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) return 'inbox'
+      }
+      if (admitted.has(requestId)) return 'inbox'
+      if (claimed.has(requestId)) return 'claimed'
+      return undefined
+    }
     const agent = ctx.get?.('agents')?.get?.(sid)
     if (agent !== undefined) {
       for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
-        if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) return true
+        if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) return 'inbox'
       }
-      const claimed = new Set()
-      const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), claimed)
+      const kind = inspectEvents(agent.session?.snapshotEvents?.())
       // A claim is evidence only while its turn is actually consuming: a turn
       // that died mid-claim — crash or cancel before the user/message write —
       // leaves the claimed marker on the event tail forever, and trusting it
       // would re-create exactly the phantom this re-derivation exists to kill.
-      return admitted.has(requestId) || (agent.status === 'running' && claimed.has(requestId))
+      if (kind === 'claimed' && agent.status !== 'running') return undefined
+      return kind
     }
     const session = ctx.sessions?.get?.(sid)
     if (session !== undefined) {
-      return collectAdmittedIdsFromEvents(session.snapshotEvents?.()).has(requestId)
+      const kind = inspectEvents(session.snapshotEvents?.())
+      return kind === 'claimed' ? undefined : kind
     }
     return undefined
   }
+  const liveAdmissionEvidence = (sid, requestId) => liveAdmissionKind(sid, requestId) !== undefined ? true : undefined
 
   const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest, timeoutMs = 5000) => {
     if (holdsRequest()) return Promise.resolve(true)
@@ -454,17 +493,25 @@ export function install(rt) {
       // before it may report anything. A hit that can no longer be verified
       // is dropped from the cache and the scan falls through to re-deriving
       // the admission honestly instead of repeating a phantom forever.
+      let liveKind = 'userMessage'
       if (hit.userMessage !== true) {
-        const verified = liveAdmissionEvidence(sid, requestId)
-        if (verified !== true) {
+        liveKind = liveAdmissionKind(sid, requestId)
+        if (liveKind === undefined) {
           dropAdmittedRpc(sid, requestId)
           return undefined
         }
       }
-      // A cached inbox-only durability proof is only valid while its owning part
-      // has not been superseded by a part switch; once retired, force re-confirmation
-      // on the replacement part instead of returning a stale `durable: true`.
+      // A cached durability proof is only valid while its owning part has not
+      // been superseded by a part switch — and only while the evidence behind
+      // it is still the durable kind. The proof was earned by an inbox entry
+      // flushed while it sat pending; once the in-flight turn CLAIMED that
+      // entry, the flush no longer proves anything: the turn can still die
+      // before its user/message write, and a cancellation then loses the
+      // message entirely. A claim must therefore always read `durable: false`
+      // — only the append-only user/message receipt and the still-pending
+      // inbox entry may keep reporting the durability they actually have.
       const durable = hit.durable === true
+        && liveKind !== 'claimed'
         && (hit.userMessage === true || (typeof sid === 'string' && !isSupersededPart(sid)))
       return {
         admitted: true,
@@ -620,15 +667,38 @@ export function install(rt) {
       if (hasUserMessageEvidence) return true
       return !isSupersededPart(sid)
     }
-    // A scoped read failure fails closed — but not all failures can ever heal.
-    // Genuine log corruption of an in-scope archive is permanent by nature, so
-    // it is decorated with the same `corruptSession` contract the send path
-    // already uses for a corrupt live session: callers (im/index.js
-    // `markUnretryable`, channel.js) then step past the undecidable message
-    // instead of retrying it forever and head-of-line blocking every later
-    // message behind one archive that can never be read again. Transient I/O
-    // errors stay undecorated and retryable.
-    let readFailureSid
+    // A scoped read failure fails closed — but ONLY a transient one. A
+    // corrupt archive is a fundamentally different failure: corruption does
+    // not heal by re-reading, so the evidence on that archive is already gone
+    // for good, and neither failure mode may ever punish the messages that
+    // have nothing to do with it. Treating the error as permanent stepped the
+    // polling cursor past messages whose own delivery target was perfectly
+    // healthy — every new message behind one damaged historical segment was
+    // silently lost — while treating it as retryable head-of-line blocked
+    // those same new messages behind an archive that can never answer. The
+    // only consistent verdict is what the corruption actually means: the
+    // archive's dedupe evidence no longer exists. The scan continues past it
+    // exactly like evidence beyond the bounded history window it never
+    // scanned either, dedupe falls back to the durable seenInbound store and
+    // the admission-time requestId idempotency, the quarantine records the
+    // damage with its repair guidance — and one corrupt historical segment
+    // can neither drop nor block a single new message of a healthy target.
+    // Genuine corruption of the DELIVERY target itself is unaffected: that
+    // failure comes out of the send path (channel.js / delivery.js), where
+    // the corrupt-session contract correctly stays permanent.
+    const corruptReadsWarned = new Set()
+    const skipCorruptArchive = (sid, error) => {
+      if (!corruptReadsWarned.has(sid)) {
+        corruptReadsWarned.add(sid)
+        rt.warn?.('ds-bot: session archive %s is corrupt; its dedupe evidence is treated as lost and the scan continues past it: %s',
+          sid, String(error?.message ?? error).slice(0, 160))
+      }
+      // Quarantine the damage read-only (with its repair guidance) without
+      // ever letting the bookkeeping fail the scan itself.
+      if (typeof rt.noteCorruptSession === 'function') {
+        void Promise.resolve(rt.noteCorruptSession(sid, error)).catch(() => {})
+      }
+    }
     for (const [sid, meta] of coldCandidates) {
       const cached = inspectedSettledSessionRpcIds.get(sid)
       if (cached !== undefined) {
@@ -644,10 +714,11 @@ export function install(rt) {
       const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (!read || read.status === 'unavailable') return { admitted: false }
       if (read.status === 'error') {
-        if (meta.scoped !== false && readFailure === undefined) {
-          readFailure = read.error
-          readFailureSid = sid
+        if (typeof rt.isCorruptSessionError === 'function' && rt.isCorruptSessionError(read.error)) {
+          skipCorruptArchive(sid, read.error)
+          continue
         }
+        if (meta.scoped !== false && readFailure === undefined) readFailure = read.error
         continue
       }
       const classified = classifyAdmittedEvidence(read.events)
@@ -687,10 +758,10 @@ export function install(rt) {
       }
     }
     if (readFailure !== undefined) {
-      if (typeof rt.isCorruptSessionError === 'function' && typeof rt.decorateCorruptSessionError === 'function'
-        && rt.isCorruptSessionError(readFailure)) {
-        throw await rt.decorateCorruptSessionError(readFailureSid, readFailure)
-      }
+      // Only a transient read failure ever reaches this point — corruption is
+      // skipped as lost evidence above — so it is thrown undecorated and
+      // retryable: the redelivery re-scans once the I/O error heals, and no
+      // message is ever stepped past or blocked by damage it cannot see.
       throw readFailure
     }
     return { admitted: false }
