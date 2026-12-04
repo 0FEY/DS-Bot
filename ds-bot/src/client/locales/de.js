@@ -1,9 +1,9 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
-  "Couldn’t load earlier messages. Please try again.": "Frühere Nachrichten konnten nicht geladen werden. Bitte erneut versuchen.",
-  "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "Die Suche wurde vor dem Ende des Verlaufs angehalten. Scrolle nach oben, um weitere frühere Nachrichten zu laden.",
-  "This message was not found in the chat history.": "Diese Nachricht wurde im Chatverlauf nicht gefunden.",
+  'Could not load earlier messages': 'Frühere Nachrichten konnten nicht geladen werden',
+  'Message is further back; scroll up to load more': 'Die Nachricht liegt weiter zurück; scrolle nach oben, um mehr zu laden',
+  'Message not found in history': 'Nachricht im Verlauf nicht gefunden',
   'Recent Bots': 'Letzte Bots',
   'Open DS Bot': 'DS Bot öffnen',
   'Settings…': 'Einstellungen…',

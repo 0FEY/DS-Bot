@@ -587,9 +587,9 @@ test('built plugin client.js registers all 7 non-English locales synchronously w
 
 test('message jump notices are translated in every supported locale', async () => {
   const keys = [
-    'Couldn’t load earlier messages. Please try again.',
-    'Search paused before reaching the end of history. Scroll up to continue loading earlier messages.',
-    'This message was not found in the chat history.',
+    'Could not load earlier messages',
+    'Message is further back; scroll up to load more',
+    'Message not found in history',
   ]
   const mock = fakeLocale('en')
   const off = installLocale(mock)

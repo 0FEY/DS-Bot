@@ -1,9 +1,9 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
-  "Couldn’t load earlier messages. Please try again.": "以前のメッセージを読み込めませんでした。もう一度お試しください。",
-  "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "履歴の最後に達する前に検索を一時停止しました。上にスクロールして以前のメッセージを読み込んでください。",
-  "This message was not found in the chat history.": "チャット履歴にこのメッセージは見つかりませんでした。",
+  'Could not load earlier messages': '以前のメッセージを読み込めませんでした',
+  'Message is further back; scroll up to load more': 'さらに以前のメッセージです。上にスクロールして読み込んでください',
+  'Message not found in history': '履歴にこのメッセージが見つかりませんでした',
   'Recent Bots': '最近の Bot',
   'Open DS Bot': 'DS Bot を開く',
   'Settings…': '設定…',

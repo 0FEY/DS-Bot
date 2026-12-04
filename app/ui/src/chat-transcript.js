@@ -918,9 +918,10 @@ export const Transcript = memo(function Transcript({
       return undefined
     }
     if (viewChanged) return undefined
+    const failed = isRoom ? roomChat.view.failed : (dmChat.failed || dmChat.pageFailed || dmChat.terminalError)
     if (jumpProgress.current?.target !== messageJump) {
       stopJumpCentering.current?.()
-      jumpProgress.current = { target: messageJump, tried: new Set(), followedTail: follow.current, retryPreviousPage: busy && jumpProgress.current !== null }
+      jumpProgress.current = { target: messageJump, tried: new Set(), followedTail: follow.current, retryPreviousPage: busy || failed }
     }
     pendingRestoreRef.current = null
     follow.current = false
@@ -930,20 +931,21 @@ export const Transcript = memo(function Transcript({
     const roomCursor = roomChat.view.cursor
     const cursor = isRoom
       ? (Number.isInteger(roomCursor?.part) ? `${roomCursor.part}:${roomCursor.beforeSeq ?? 'start'}` : null)
-      : pageBefore(dmChat.log)
-    const failed = isRoom ? roomChat.view.failed : (dmChat.failed || dmChat.pageFailed || dmChat.terminalError)
+      : (pageBefore(dmChat.log) ?? null)
     const tried = jumpProgress.current.tried
-    if (!busy && failed && jumpProgress.current.retryPreviousPage) {
+    if (!busy && !failed) jumpProgress.current.retryPreviousPage = false
+    const willRetry = !busy && failed && jumpProgress.current.retryPreviousPage
+    const reachedTurnStart = !isRoom && dmChat.log.events.some(event => event.type === 'turn/start' && event.data?.turn === messageJump.turn)
+    const unverifiedSyntheticDm = !isRoom && messageJump.synthetic && !messageJump.messageId && (dmChat.log.hasMore || failed)
+    const allowFallback = reachedTurnStart || cursor == null || (failed && !willRetry) || tried.has(cursor)
+    const row = busy || unverifiedSyntheticDm ? undefined : findMessageRow(node, messageJump, allowFallback)
+    if (!row && willRetry) {
       jumpProgress.current.retryPreviousPage = false
       if (cursor !== null) loadEarlierRef.current(false)
       else if (isRoom) void roomChat.load(undefined)
       else dmChat.retry()
       return undefined
     }
-    if (!busy && !failed) jumpProgress.current.retryPreviousPage = false
-    const reachedTurnStart = !isRoom && dmChat.log.events.some(event => event.type === 'turn/start' && event.data?.turn === messageJump.turn)
-    const unverifiedSyntheticDm = !isRoom && messageJump.synthetic && !messageJump.messageId && (dmChat.log.hasMore || failed)
-    const row = busy || unverifiedSyntheticDm ? undefined : findMessageRow(node, messageJump, reachedTurnStart || cursor == null || failed || tried.has(cursor))
     const step = messageJumpStep({ row, waiting: busy, failed, cursor }, tried)
     if (step === 'load' && tried.size < MAX_JUMP_PAGES) {
       tried.add(cursor)
@@ -964,10 +966,10 @@ export const Transcript = memo(function Transcript({
         setFollowing(true)
       }
       const notice = failed || (cursor !== null && tried.has(cursor))
-        ? t('Couldn’t load earlier messages. Please try again.')
+        ? t('Could not load earlier messages')
         : cursor !== null
-          ? t('Search paused before reaching the end of history. Scroll up to continue loading earlier messages.')
-          : t('This message was not found in the chat history.')
+          ? t('Message is further back; scroll up to load more')
+          : t('Message not found in history')
       actions.notice?.(notice)
       actions.finishMessageJump(messageJump)
     }

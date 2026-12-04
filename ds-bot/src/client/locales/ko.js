@@ -1,9 +1,9 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
-  "Couldn’t load earlier messages. Please try again.": "이전 메시지를 불러오지 못했습니다. 다시 시도해 주세요.",
-  "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "기록을 끝까지 검색하기 전에 검색이 일시 중지되었습니다. 위로 스크롤하여 이전 메시지를 계속 불러오세요.",
-  "This message was not found in the chat history.": "대화 기록에서 이 메시지를 찾지 못했습니다.",
+  'Could not load earlier messages': '이전 메시지를 불러올 수 없습니다',
+  'Message is further back; scroll up to load more': '더 이전 기록에 있는 메시지입니다. 위로 스크롤해 더 불러오세요',
+  'Message not found in history': '기록에서 메시지를 찾을 수 없습니다',
   'Recent Bots': '최근 Bot',
   'Open DS Bot': 'DS Bot 열기',
   'Settings…': '설정…',

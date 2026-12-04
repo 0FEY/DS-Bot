@@ -220,13 +220,14 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Mounts a Bot's chat with `prefs` in the roster, types a draft, and returns the
 // send log plus the rendered tree accessor.
-const view = (prefs, ready = true, question, { ui = {} } = {}) => {
+const view = (prefs, ready = true, question, { ui = {}, uiActions = {} } = {}) => {
   const listeners = new Set()
   const sent = []
   const answered = []
   const roster = { ready, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, questions: question ? { b1: question } : {} }
   const team = {
     actions: {
+      ...uiActions,
       noteSent() {},
       send: async (sessionId, text) => { sent.push([sessionId, text]) },
       speech: () => undefined,
@@ -266,6 +267,93 @@ test('with Enter sending on, a plain Enter sends the draft and clears it', async
   assert.equal(event.prevented, true)
   assert.deepEqual(plain(sent), [['b1', 'hi']])
   assert.equal(textarea(tree()).props.value, '')
+})
+
+test('DM jump reopens the session once after its initial load fails', async () => {
+  const ui = { messageJump: null }
+  const notices = []
+  const scrolled = []
+  const highlights = []
+  const fetch = sandbox.fetch
+  let opens = 0
+  sandbox.fetch = (url, ...args) => {
+    if (new URL(url, 'http://localhost').searchParams.get('id') === 'b1') opens += 1
+    return fetch(url, ...args)
+  }
+  field.querySelectorAll = () => []
+  const { tree, pushFrame, unmount } = view({}, true, undefined, {
+    ui,
+    uiActions: {
+      notice: text => notices.push(text),
+      finishMessageJump: jump => {
+        assert.equal(jump, ui.messageJump)
+        ui.messageJump = null
+      },
+    },
+  })
+  try {
+    assert.equal(opens, 1)
+    const first = sse.get('b1')
+    first.close()
+    await tick()
+    const failedTree = tree()
+    assert.ok(all(failedTree, node => node.props?.className === 'dsb-session-error').length)
+    ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
+    tree()
+    await tick()
+    assert.equal(opens, 2, 'the jump must reopen the failed initial session')
+    assert.notEqual(sse.get('b1'), first)
+    pushFrame({
+      type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 2, hasMore: false,
+      records: [
+        { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+        { event: { type: 'assistant/message', seq: 2, time: 110, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Recovered reply' }] } } } },
+      ],
+    })
+    await tick()
+    field.querySelectorAll = () => [{
+      getAttribute: name => ({ 'data-bt-message-session': 'b1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'event:2' })[name],
+      scrollIntoView: ({ block }) => scrolled.push(block),
+      classList: { add: name => highlights.push(name), remove() {} },
+    }]
+    assert.match(JSON.stringify(tree()), /Recovered reply/)
+    await tick()
+    await tick()
+    assert.equal(opens, 2)
+    assert.equal(ui.messageJump, null)
+    assert.deepEqual(scrolled, ['center'])
+    assert.deepEqual(highlights, ['bt-message-jump'])
+    assert.deepEqual(notices, [])
+  } finally {
+    unmount()
+    sandbox.fetch = fetch
+    delete field.querySelectorAll
+  }
+})
+
+test('DM jump reports a missing result when no earlier history remains', async () => {
+  const ui = { messageJump: null }
+  const notices = []
+  field.querySelectorAll = () => []
+  const { tree, pushFrame, unmount } = view({}, true, undefined, {
+    ui,
+    uiActions: { notice: text => notices.push(text), finishMessageJump: () => { ui.messageJump = null } },
+  })
+  try {
+    pushFrame({
+      type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 1, hasMore: false,
+      records: [{ event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } }],
+    })
+    await tick()
+    tree()
+    ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
+    tree()
+    assert.equal(ui.messageJump, null)
+    assert.deepEqual(notices, ['Message not found in history'])
+  } finally {
+    unmount()
+    delete field.querySelectorAll
+  }
 })
 
 test('with Enter sending off, a plain Enter is a newline and the send button sends', async () => {
@@ -573,10 +661,10 @@ test('group jump reports exhausted history, failed pages, and the 20 page limit 
       for (let i = 0; i < 80 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
       assert.equal(ui.messageJump, null, scenario)
       assert.equal(notices.length, 1, scenario)
-      if (scenario === 'missing') assert.match(notices[0], /not found/)
-      if (scenario === 'failed' || scenario === 'stalled') assert.match(notices[0], /load earlier messages/)
+      if (scenario === 'missing') assert.equal(notices[0], 'Message not found in history')
+      if (scenario === 'failed' || scenario === 'stalled') assert.equal(notices[0], 'Could not load earlier messages')
       if (scenario === 'limit') {
-        assert.match(notices[0], /paused before reaching the end/)
+        assert.equal(notices[0], 'Message is further back; scroll up to load more')
         assert.equal(calls.length, 21, 'one initial page and at most 20 automatic earlier pages')
       }
     } finally {
@@ -658,6 +746,84 @@ test('a failed page requested by an older jump does not fail its replacement', a
     delete field.querySelectorAll
   }
 })
+
+for (const scenario of [
+  { name: 'a new jump retries after a previous jump failed', firstJump: true },
+  { name: 'a first jump retries when manual paging fails in flight', jumpDuringLoad: true },
+  { name: 'a mounted result is highlighted without a request after paging failed', mounted: true },
+]) {
+  test(scenario.name, async () => {
+    const cursor = { part: 0, beforeSeq: 10 }
+    const result = { id: '1', kind: 'bot', botId: 'b1', text: 'Result', messageId: 'line:1' }
+    const target = { sessionId: 'r1', group: true, role: 'response', messageId: result.messageId }
+    const requests = []
+    const notices = []
+    const scrolled = []
+    const highlights = []
+    let rejectPage
+    let mounted = scenario.mounted === true
+    const row = {
+      getAttribute: key => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': result.messageId })[key],
+      scrollIntoView: options => scrolled.push(options.block),
+      classList: { add: value => highlights.push(value), remove() {} },
+    }
+    const ui = { messageJump: null }
+    field.querySelectorAll = () => mounted ? [row] : []
+    const room = mountRoom(async (name, body) => {
+      assert.equal(name, 'room-chat')
+      requests.push(body.cursor ?? null)
+      if (!body.cursor) return { roomId: 'r1', items: mounted ? [result] : [], cursor }
+      if (requests.length === 2) return new Promise((_resolve, reject) => { rejectPage = reject })
+      mounted = true
+      return { roomId: 'r1', items: [result], cursor: null }
+    }, ui, {
+      notice: text => notices.push(text),
+      finishMessageJump: jump => {
+        assert.equal(jump, ui.messageJump)
+        ui.messageJump = null
+      },
+    })
+    try {
+      await tick()
+      if (scenario.firstJump) ui.messageJump = { ...target }
+      const { tree } = room.rowsOf()
+      if (!scenario.firstJump) {
+        const [loadEarlier] = all(tree, node => node.type === 'button' && node.props.children.includes('Load earlier'))
+        assert.ok(loadEarlier)
+        void loadEarlier.props.onClick()
+      }
+      assert.deepEqual(plain(requests), [null, cursor])
+      if (scenario.jumpDuringLoad) {
+        ui.messageJump = { ...target }
+        room.rowsOf()
+      }
+      rejectPage(new Error('network'))
+      await tick()
+      room.rowsOf()
+      if (!scenario.jumpDuringLoad) {
+        assert.equal(ui.messageJump, null)
+        assert.deepEqual(notices, scenario.firstJump ? ['Could not load earlier messages'] : [])
+        assert.deepEqual(plain(requests), [null, cursor], 'an idle jump must stop after its own page fails')
+        room.rowsOf()
+        notices.length = 0
+        ui.messageJump = { ...target }
+        room.rowsOf()
+      }
+      await tick()
+      room.rowsOf()
+      await tick()
+      await tick()
+      assert.deepEqual(plain(requests), scenario.mounted ? [null, cursor] : [null, cursor, cursor])
+      assert.deepEqual(notices, [])
+      assert.deepEqual(scrolled, ['center'])
+      assert.deepEqual(highlights, ['bt-message-jump'])
+      assert.equal(ui.messageJump, null)
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  })
+}
 
 test('group chat pending dedup does not drop repeated short messages like "继续" against older history or other copies', async () => {
   let serverItems = [

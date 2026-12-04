@@ -1,9 +1,9 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
-  "Couldn’t load earlier messages. Please try again.": "Impossible de charger les messages précédents. Réessayez.",
-  "Search paused before reaching the end of history. Scroll up to continue loading earlier messages.": "La recherche a été interrompue avant la fin de l’historique. Faites défiler vers le haut pour charger les messages précédents.",
-  "This message was not found in the chat history.": "Ce message est introuvable dans l’historique de la discussion.",
+  'Could not load earlier messages': 'Impossible de charger les messages précédents',
+  'Message is further back; scroll up to load more': 'Le message est plus ancien ; faites défiler vers le haut pour en charger plus',
+  'Message not found in history': 'Message introuvable dans l’historique',
   'Recent Bots': 'Bots récents',
   'Open DS Bot': 'Ouvrir DS Bot',
   'Settings…': 'Réglages…',
