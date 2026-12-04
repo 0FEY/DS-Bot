@@ -256,12 +256,12 @@ test('HostProcess merges a resolved login-shell PATH on macOS when the incoming 
       probes += 1
       assert.equal(env.PATH, sparse)
       assert.equal(signal.aborted, false)
-      return '/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin:/Users/test/.nvm/bin'
+      return '/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin:/opt/example/nvm/bin'
     },
   }, 'darwin')
   try {
     const { injections } = await child.start()
-    assert.equal(injections[0].path, '/opt/homebrew/bin:/usr/bin:/Users/test/.nvm/bin:/bin:/usr/sbin:/sbin:/Library/Apple/usr/bin')
+    assert.equal(injections[0].path, '/opt/homebrew/bin:/usr/bin:/opt/example/nvm/bin:/bin:/usr/sbin:/sbin:/Library/Apple/usr/bin')
     assert.equal(probes, 1)
   } finally {
     await child.stop()
