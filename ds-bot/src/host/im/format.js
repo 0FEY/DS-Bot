@@ -355,7 +355,10 @@ export function chunkMarkdown(markdown, limit, { unit = 'code-point' } = {}) {
     // use CRLF. Skip those whole lines (including their line break) without touching the
     // indentation of the first line that carries content.
     rest = trimBlankLines(next, 'start')
-    if (rest === next && next.startsWith(' ')) rest = next.slice(1)
+    // A cut can also land inside a run of spaces that separates two words of one line.
+    // Only that separator goes: taking a single space left four or more of them at the
+    // start of the next chunk, and CommonMark reads those as an indented code block.
+    if (rest === next && next.startsWith(' ')) rest = next.replace(/^[ \t]+/, '')
   }
   return chunks
 }

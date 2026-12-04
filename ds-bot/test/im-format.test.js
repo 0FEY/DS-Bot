@@ -468,6 +468,15 @@ test('chunkMarkdown drops a CRLF blank run at a cut without eating the next inde
   assert.deepEqual(nested, [intro, '    next'])
 })
 
+test('chunkMarkdown strips a whole space run when a soft wrap lands inside one line', () => {
+  // The cut fell on the run of spaces between two words, not on a line break. Taking a
+  // single space left six of them starting the next chunk, and CommonMark renders four
+  // leading spaces as an indented code block, so the rest of the sentence changed shape.
+  const chunks = chunkMarkdown(`${'a'.repeat(1998)}       ${'b'.repeat(10)}`, 2000)
+  assert.equal(chunks.length, 2)
+  assert.equal(chunks[1], 'b'.repeat(10))
+})
+
 test('chunkMarkdown never cuts an emoji in half', () => {
   // `limit` is counted in code points but the cut index was used as a UTF-16 offset, so
   // every astral character before it moved the cut one unit early -- onto the middle of
