@@ -558,6 +558,7 @@ export const ES = {
   'Its own chat and {count} group chats each start a new part with a handoff before the next turn.': 'Su propio chat y {count} chats grupales iniciarán cada uno una nueva sección con traspaso antes del siguiente turno.',
   'Earlier messages stay readable. Its memory and instructions stay the same.': 'Los mensajes anteriores seguirán siendo legibles. Su memoria e instrucciones no cambiarán.',
   'Its shared MCP servers and skills do not reach a local agent.': 'Sus servidores MCP y habilidades compartidas no llegan a un agente local.',
+  'MCP connectors do not reach local agents. Local agents use their own integrations.': 'Los conectores MCP no llegan a los agentes locales. Los agentes locales usan sus propias integraciones.',
   '{agent} is not signed in. Sign in first, or its turns fail.': '{agent} no ha iniciado sesión. Inicia sesión primero o sus turnos fallarán.',
   'The privacy rules of a private Bot do not cover the tools of a local agent.': 'Las reglas de privacidad de un Bot privado no cubren las herramientas de un agente local.',
   'Change and start a new part': 'Cambiar e iniciar nueva sección',
