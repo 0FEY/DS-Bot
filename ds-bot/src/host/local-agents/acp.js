@@ -80,6 +80,7 @@ export class AcpEngine {
     this.sessionGenerations = new WeakMap()
     this.closingUnloads = new WeakMap()
     this.inFlightCloses = new WeakMap()
+    this.wedgedUnloads = new WeakMap()
     this.caps = {}
     // What the CLI listed: its modes, config options and model variants. None of it
     // is per-process state — every worker of a cwdPerProcess engine runs the same
@@ -114,6 +115,7 @@ export class AcpEngine {
     this.sessionWorkers = new Map()
     this.pendingOpens = new Map()
     this.probeWorkers = new Set()
+    this.recoveryWorkers = new Set()
     // Lifecycle state for a child worker owned by this coordinator:
     // a worker stays alive iff !retired && (inFlight > 0 || committed.size > 0 || keepWarm).
     this.committed = new Map()
@@ -233,6 +235,62 @@ export class AcpEngine {
     return set !== undefined && set.size > 0
   }
 
+  markUnloadWedged(peer, cliSessionId) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return
+    let set = this.wedgedUnloads.get(peer)
+    if (set === undefined) {
+      set = new Set()
+      this.wedgedUnloads.set(peer, set)
+    }
+    set.add(cliSessionId)
+  }
+
+  clearUnloadWedged(peer, cliSessionId) {
+    const set = this.wedgedUnloads.get(peer)
+    if (set === undefined) return
+    set.delete(cliSessionId)
+    if (set.size === 0) this.wedgedUnloads.delete(peer)
+  }
+
+  isUnloadWedged(peer, cliSessionId) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return false
+    return this.wedgedUnloads.get(peer)?.has(cliSessionId) === true && this.hasPendingUnload(peer, cliSessionId)
+  }
+
+  maybeRetireRecoveryWorker(worker, dshSessionId) {
+    if (!this.recoveryWorkers.has(worker)) return undefined
+    if (worker.inFlight > 0 || worker.sessions.size > 0 || worker.retainedMcps.size > 0) return undefined
+    this.recoveryWorkers.delete(worker)
+    worker.retired = true
+    if (dshSessionId !== undefined && this.sessionWorkers.get(dshSessionId) === worker) {
+      this.sessionWorkers.delete(dshSessionId)
+    }
+    for (const [sid, w] of this.sessionWorkers) if (w === worker) this.sessionWorkers.delete(sid)
+    return worker
+  }
+
+  async openInRecoveryWorker(dshSessionId, openArgs) {
+    const key = String(dshSessionId)
+    let worker = this.sessionWorkers.get(key)
+    if (worker === undefined || worker.retired || !this.recoveryWorkers.has(worker)) {
+      worker = this.spawnWorker(openArgs.cwd ? resolve(openArgs.cwd) : undefined)
+      this.recoveryWorkers.add(worker)
+      this.sessionWorkers.set(key, worker)
+    }
+    worker.inFlight += 1
+    try {
+      const session = await worker.open(dshSessionId, openArgs)
+      session._worker = worker
+      this.sessionWorkers.set(key, worker)
+      this.caps.image = worker.caps.image
+      return session
+    } finally {
+      worker.inFlight -= 1
+      const retired = this.maybeRetireRecoveryWorker(worker, key)
+      if (retired !== undefined) await retired.close().catch(() => {})
+    }
+  }
+
   trackUnload(peer, cliSessionId, promise) {
     if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return promise
     let bySession = this.closingUnloads.get(peer)
@@ -282,6 +340,7 @@ export class AcpEngine {
     )
     const tracked = this.trackUnload(peer, cliSessionId, settled).finally(() => {
       if (bySession?.get(cliSessionId) === entry) bySession.delete(cliSessionId)
+      this.clearUnloadWedged(peer, cliSessionId)
     })
     if (bySession === undefined) {
       bySession = new Map()
@@ -460,7 +519,15 @@ export class AcpEngine {
         { code: 'LOCAL_AGENT_EXIT' },
       )
     }
-    const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
+    const peer = this.peer = new JsonRpcPeer((line, onWritten) => {
+      if (child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) {
+        if (onWritten !== undefined) throw new Error(`${this.engine.name} stdin is closed`)
+        return
+      }
+      child.stdin.write(`${JSON.stringify(line)}\n`, (err) => {
+        onWritten?.(err ?? undefined)
+      })
+    })
     wireProcess(child, peer)
     let settledExit = false
     let exitDrainTimer
@@ -978,6 +1045,15 @@ export class AcpEngine {
   async open(dshSessionId, openArgs) {
     if (this.usesWorkers) return this.openInWorker(dshSessionId, openArgs)
     const { cwd, mcp, resumeId, resumeOnly = false, expectedPeer, expectedRetainedEntry, preset, model, onAttach, signal } = openArgs
+    const recoveryKey = String(dshSessionId)
+    const existingRecovery = this.sessionWorkers.get(recoveryKey)
+    if (existingRecovery !== undefined && existingRecovery !== this && !existingRecovery.retired && this.recoveryWorkers.has(existingRecovery)) {
+      const pinnedToRecovery = expectedPeer !== undefined && existingRecovery.peer === expectedPeer
+      const sharedStillBlocked = resumeId !== undefined && this.peer !== undefined && this.peer.closeError === undefined && this.hasPendingUnload(this.peer, resumeId)
+      if (pinnedToRecovery || (expectedPeer === undefined && expectedRetainedEntry === undefined && (sharedStillBlocked || existingRecovery.hasRetainedMcp(recoveryKey, { cliSessionId: resumeId })))) {
+        return this.openInRecoveryWorker(dshSessionId, openArgs)
+      }
+    }
     const checkPinned = () => {
       if ((expectedPeer !== undefined && (this.retired || this.peer !== expectedPeer || expectedPeer.closeError !== undefined))
         || (expectedRetainedEntry !== undefined && !this.isRetainedEntryCurrent(dshSessionId, expectedRetainedEntry))) {
@@ -997,7 +1073,24 @@ export class AcpEngine {
     let session
     try {
       if (resumeId !== undefined) {
-        await this.waitForUnload(peer, resumeId, { signal })
+        if (this.isUnloadWedged(peer, resumeId)) {
+          if (expectedPeer !== undefined || expectedRetainedEntry !== undefined) {
+            throw Object.assign(new Error(`${this.engine.name} expected peer unload timed out`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+          }
+          return this.openInRecoveryWorker(dshSessionId, openArgs)
+        }
+        try {
+          await this.waitForUnload(peer, resumeId, { signal })
+        } catch (error) {
+          if (error?.code === 'LOCAL_AGENT_TIMEOUT') {
+            this.markUnloadWedged(peer, resumeId)
+            if (expectedPeer !== undefined || expectedRetainedEntry !== undefined) {
+              throw Object.assign(new Error(`${this.engine.name} expected peer unload timed out`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+            }
+            return this.openInRecoveryWorker(dshSessionId, openArgs)
+          }
+          throw error
+        }
         signal?.throwIfAborted()
         checkPinned()
         if (this.retired || peer.closeError !== undefined || (this.peer !== undefined && this.peer !== peer)) {
@@ -1464,6 +1557,17 @@ export class AcpEngine {
       }
       return unloaded
     }
+    const recoveryWorker = this.workerOf(session)
+    if (recoveryWorker !== undefined && recoveryWorker !== this) {
+      const unloaded = await recoveryWorker.closeSession(session)
+      if (forget) recoveryWorker.forget(session.dshSessionId, { expectedSession: session })
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, session?.dshSessionId === undefined ? undefined : String(session.dshSessionId))
+      if (retired !== undefined) {
+        await retired.close().catch(() => {})
+        return true
+      }
+      return unloaded
+    }
     if (session?.acpSessionId === undefined) return true
     if (!this.isSessionPeerCurrent(session)) return true
     const peer = session._peer ?? this.peer
@@ -1506,6 +1610,13 @@ export class AcpEngine {
       if (retired !== undefined) void retired.close().catch(() => {})
       return
     }
+    const recoveryWorker = this.sessionWorkers.get(String(dshSessionId))
+    if (recoveryWorker !== undefined && recoveryWorker !== this) {
+      recoveryWorker.forget(dshSessionId, { expectedSession })
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, String(dshSessionId))
+      if (retired !== undefined) void retired.close().catch(() => {})
+      if (expectedSession?._worker === recoveryWorker) return
+    }
     const session = this.sessions.get(dshSessionId)
     if (expectedSession !== undefined && session !== expectedSession) return
     if (session !== undefined) session._aborted = true
@@ -1536,6 +1647,11 @@ export class AcpEngine {
       const worker = this.workerOf(session, dshSessionId)
       if (worker === undefined || worker.retired) return false
       return worker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
+    }
+    const recoveryWorker = this.workerOf(session, key)
+    if (recoveryWorker !== undefined && recoveryWorker !== this) {
+      if (recoveryWorker.retired) return false
+      return recoveryWorker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
     }
     const effectiveCliId = typeof cliSessionId === 'string' && cliSessionId !== ''
       ? cliSessionId
@@ -1569,6 +1685,11 @@ export class AcpEngine {
       if (target === undefined || target.retired) return undefined
       return target.claimRetainedMcp(key, { cliSessionId, signal, canClaim, onClaimed })
     }
+    const recoveryWorker = this.sessionWorkers.get(key)
+    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired) {
+      const claimedFromRecovery = await recoveryWorker.claimRetainedMcp(key, { cliSessionId, signal, canClaim, onClaimed })
+      if (claimedFromRecovery !== undefined || canClaim?.() === false) return claimedFromRecovery
+    }
     if (this.inFlightClaimCloses.has(key)) {
       await this.waitForClaimCloses(key)
       if (canClaim?.() === false) return undefined
@@ -1580,7 +1701,16 @@ export class AcpEngine {
       entry = this.retainedMcps.get(key)
     }
     if (entry !== undefined && (entry.unloadPromise !== undefined || this.hasPendingUnload(entry.peer, entry.cliSessionId))) {
-      await this.waitForUnload(entry.peer, entry.cliSessionId, { signal })
+      if (this.isUnloadWedged(entry.peer, entry.cliSessionId)) return undefined
+      try {
+        await this.waitForUnload(entry.peer, entry.cliSessionId, { signal })
+      } catch (error) {
+        if (error?.code === 'LOCAL_AGENT_TIMEOUT') {
+          this.markUnloadWedged(entry.peer, entry.cliSessionId)
+          return undefined
+        }
+        throw error
+      }
       if (canClaim?.() === false) return undefined
       entry = this.retainedMcps.get(key)
     }
@@ -1651,6 +1781,11 @@ export class AcpEngine {
       const worker = this.workers.get(cwd ? resolve(cwd) : '')
       return worker !== undefined && !worker.retired ? worker.retainedMcpEntry(key, { cliSessionId }) : undefined
     }
+    const recoveryWorker = this.sessionWorkers.get(key)
+    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired) {
+      const recoveryEntry = recoveryWorker.retainedMcpEntry(key, { cliSessionId })
+      if (recoveryEntry !== undefined) return recoveryEntry
+    }
     const entry = this.retainedMcps.get(key)
     if (entry === undefined || entry.closing !== undefined || entry.unloadPromise !== undefined || this.hasPendingUnload(entry.peer, entry.cliSessionId)) return undefined
     if (typeof entry.cliSessionId !== 'string' || entry.cliSessionId === '') return undefined
@@ -1679,11 +1814,18 @@ export class AcpEngine {
       const results = await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key, { alreadyUnloaded })))
       return results.every(Boolean)
     }
+    const recoveryWorker = this.sessionWorkers.get(key)
+    let recoveryClosed = true
+    if (recoveryWorker !== undefined && recoveryWorker !== this) {
+      recoveryClosed = await recoveryWorker.closeRetainedSession(key, { alreadyUnloaded })
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, key)
+      if (retired !== undefined) await retired.close().catch(() => {})
+    }
     if (this.inFlightClaimCloses.has(key)) {
       await this.waitForClaimCloses(key)
     }
     const entry = this.retainedMcps.get(key)
-    if (entry === undefined) return true
+    if (entry === undefined) return recoveryClosed
     if (entry.closing !== undefined) return entry.closing
     if (entry.peer !== this.peer || this.peer === undefined || this.peer.closeError !== undefined) {
       if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
@@ -1737,6 +1879,11 @@ export class AcpEngine {
       toClose.add(worker)
     }
     this.workers.clear()
+    for (const worker of this.recoveryWorkers) {
+      this.detachWorker(worker)
+      toClose.add(worker)
+    }
+    this.recoveryWorkers.clear()
     this.sessionWorkers.clear()
     await Promise.all([...toClose].map(worker => worker.close({ forceKillAfterMs }).catch(() => {})))
     for (const session of this.sessions.values()) {

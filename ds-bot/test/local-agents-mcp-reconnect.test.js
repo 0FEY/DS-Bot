@@ -2887,3 +2887,145 @@ test('R7 P1-1/P1-2/P1-3: failed prompt write sets reachedCli=false, detach() tol
     assert.equal(loads.length, 1, `expected 1 reopen session/load RPC, got ${loads.length}`)
   }
 })
+
+test('R8 P1-1/P1-2: wedged session/close recovers session A on isolated worker without disrupting B, and closed/async-failing stdin reports reachedCli=false', async (t) => {
+  // Part 1: When the CLI never answers session/close for session A, retrying close and
+  // reopening A recovers cleanly via a recovery worker while preserving the unload barrier
+  // on the shared PID and keeping session B alive on the shared PID.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r8-p1-1-')))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'before-wedged-close')
+    const hB1 = await useTool('b', [user('m1', 'call-tool')], 'm2', 'b-initial')
+
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const sharedPid = sharedEngine.child.pid
+    const savedCliId = records.a.cliSessionId
+    const mcpA = liveA.mcp
+
+    // Simulate a CLI that drops/never replies to session/close for session A.
+    const peer = sharedEngine.peer
+    const origRequest = peer.request.bind(peer)
+    peer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((_, reject) => {
+          const checkClosed = () => {
+            if (peer.closeError !== undefined) reject(peer.closeError)
+          }
+          const origClose = peer.close.bind(peer)
+          peer.close = (err) => {
+            origClose(err)
+            checkClosed()
+          }
+        })
+      }
+      return origRequest(method, params, opts)
+    }
+
+    sharedEngine.closeTimeoutMs = 40
+    sharedEngine.unloadWaitTimeoutMs = 60
+    const rpcStart = readRpcs().length
+
+    await adapter.closeSession('a')
+    await adapter.closeSession('a')
+    assert.equal(sharedEngine.hasPendingUnload(peer, savedCliId), true, 'shared peer unload barrier must remain intact')
+
+    // Reopen session A: must recover via a recovery worker instead of failing forever with LOCAL_AGENT_TIMEOUT.
+    await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'recovered-A')
+    const recoveredWorker = adapter.live.get('a')?.engineSession?._worker
+    assert.ok(recoveredWorker !== undefined && recoveredWorker !== sharedEngine, 'session A must recover in a separate worker')
+    assert.notEqual(recoveredWorker.child.pid, sharedPid)
+
+    // No session/load for A was ever sent to the wedged shared PID.
+    const sharedLoadsForA = readRpcs().slice(rpcStart).filter(entry => entry.pid === sharedPid && entry.method === 'session/load' && entry.params?.sessionId === savedCliId)
+    assert.equal(sharedLoadsForA.length, 0, 'wedged shared PID must never receive session/load for session A')
+
+    // Session B continues working undisturbed on the original shared PID.
+    await useTool('b', [...hB1, user('m3', 'call-tool')], 'm4', 'b-still-working')
+    assert.equal(adapter.live.get('b')?.engine.child.pid, sharedPid)
+
+    // Dispose closes both the recovery worker and the old retained MCP cleanly.
+    await adapter.dispose()
+    assert.equal(mcpA.server.listening, false, 'dispose() must close old retained MCP on wedged shared peer')
+  }
+
+  // Part 2: Closed stdin AND async stdin write callback error both report reachedCli === false.
+  for (const failureMode of ['stdin-ended', 'async-write-error']) {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), `dsb-r8-p1-2-${failureMode}-`)))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    await send('a', [user('m1', 'hello')])
+    const engine = adapter.live.get('a').engine
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+    const beforePrompts = readRpcs().filter(entry => entry.method === 'session/prompt').length
+
+    if (failureMode === 'stdin-ended') {
+      engine.child.stdin.end()
+    } else {
+      const origWrite = engine.child.stdin.write.bind(engine.child.stdin)
+      engine.child.stdin.write = (chunk, cb) => {
+        if (String(chunk).includes('"session/prompt"')) {
+          queueMicrotask(() => cb?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })))
+          return false
+        }
+        return origWrite(chunk, cb)
+      }
+    }
+
+    await assert.rejects(
+      adapter.note('a', 'must not reach cli', AbortSignal.timeout(10_000)),
+      (error) => {
+        assert.equal(error?.reachedCli, false, `${failureMode}: unwritten note prompt must report reachedCli=false`)
+        return true
+      },
+    )
+    const afterPrompts = readRpcs().filter(entry => entry.method === 'session/prompt').length
+    assert.equal(afterPrompts, beforePrompts, `${failureMode}: CLI must not receive session/prompt`)
+  }
+})
