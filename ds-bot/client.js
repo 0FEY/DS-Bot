@@ -62846,16 +62846,18 @@ function AboutPage({ useUpdate, actions, run: run2, Section: Section2, Row: Row4
       ownRow !== null && typeof update.ownApp?.channel === "string" && typeof actions.setOwnAppUpdateChannel === "function" ? (0, import_react60.createElement)(
         Row4,
         { label: t("Update channel") },
-        (0, import_react60.createElement)(
-          Segmented,
-          { label: t("Update channel"), value: update.ownApp.channel === "alpha" ? "alpha" : "stable" },
-          [["stable", t("Stable")], ["alpha", t("Alpha")]].map(([id, text]) => (0, import_react60.createElement)("button", {
-            key: id,
-            type: "button",
-            "aria-pressed": (update.ownApp.channel === "alpha" ? "alpha" : "stable") === id,
-            onClick: () => run2(actions.setOwnAppUpdateChannel(id))
-          }, text))
-        )
+        (0, import_react60.createElement)(SelectMenu, {
+          "aria-label": t("Update channel"),
+          value: update.ownApp.channel === "alpha" ? "alpha" : "stable",
+          options: [
+            { value: "stable", label: t("Stable") },
+            { value: "alpha", label: t("Alpha") }
+          ],
+          onChange: (next) => {
+            const currentChannel = update.ownApp.channel === "alpha" ? "alpha" : "stable";
+            if (next && next !== currentChannel) void run2(actions.setOwnAppUpdateChannel(next));
+          }
+        })
       ) : null,
       dsh?.current ? (0, import_react60.createElement)(Row4, { label: "DeepSeek Harness", hint: dshHint(dsh, dshShown) }, dshControl) : null
     ),

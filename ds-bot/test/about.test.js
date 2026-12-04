@@ -48,13 +48,19 @@ function page(update) {
   const [autoRow] = find(tree, node => (node.props?.label === 'Automatic updates' ? [node] : []))
   const [autoSwitch] = find(autoRow?.children ?? [], node => (node.type === 'switch' ? [node] : []))
   const [channelRow] = find(tree, node => (node.props?.label === 'Update channel' ? [node] : []))
-  const channelButtons = find(channelRow?.children ?? [], node => (node.type === 'button' ? [node] : []))
+  const [channelSelect] = find(channelRow?.children ?? [], node => (typeof node.type === 'function' && Array.isArray(node.props?.options) ? [node] : []))
   const buttons = find(row?.children ?? [], node => (node.type === 'button' ? [node] : []))
   return {
     hint: row?.props?.hint,
     buttons: buttons.map(node => ({ text: node.children[0], className: node.props.className, click: () => node.props.onClick() })),
     autoSwitch: autoSwitch ? { on: autoSwitch.props.on, toggle: next => autoSwitch.props.onChange(next) } : null,
-    channelButtons: channelButtons.map(node => ({ text: node.children[0], pressed: node.props['aria-pressed'], click: () => node.props.onClick() })),
+    channelSelect: channelSelect
+      ? {
+          value: channelSelect.props.value,
+          options: Array.from(channelSelect.props.options, opt => ({ value: opt.value, label: opt.label })),
+          select: next => channelSelect.props.onChange(next),
+        }
+      : null,
     calls,
   }
 }
@@ -110,23 +116,26 @@ test('automatic updates switch calls setOwnAppAutoUpdate and stays hidden outsid
   assert.equal(legacyView.autoSwitch, null)
 })
 
-test('update channel selector calls setOwnAppUpdateChannel and stays hidden outside the app', () => {
+test('update channel dropdown calls setOwnAppUpdateChannel and stays hidden outside the app', () => {
   const stableView = page({ source: 'app', ownApp: { phase: 'current', autoUpdate: true, channel: 'stable' } })
-  assert.equal(stableView.channelButtons.length, 2)
-  assert.equal(stableView.channelButtons[0].text, 'Stable')
-  assert.equal(stableView.channelButtons[0].pressed, true)
-  assert.equal(stableView.channelButtons[1].text, 'Alpha')
-  assert.equal(stableView.channelButtons[1].pressed, false)
-  stableView.channelButtons[1].click()
+  assert.ok(stableView.channelSelect)
+  assert.equal(stableView.channelSelect.value, 'stable')
+  assert.deepEqual(stableView.channelSelect.options, [
+    { value: 'stable', label: 'Stable' },
+    { value: 'alpha', label: 'Alpha' },
+  ])
+  stableView.channelSelect.select('stable')
+  assert.deepEqual(stableView.calls, [])
+  stableView.channelSelect.select('alpha')
   assert.deepEqual(stableView.calls, [['setOwnAppUpdateChannel', 'alpha']])
 
   const alphaView = page({ source: 'app', ownApp: { phase: 'current', autoUpdate: true, channel: 'alpha' } })
-  assert.equal(alphaView.channelButtons[1].pressed, true)
-  alphaView.channelButtons[0].click()
+  assert.equal(alphaView.channelSelect?.value, 'alpha')
+  alphaView.channelSelect.select('stable')
   assert.deepEqual(alphaView.calls, [['setOwnAppUpdateChannel', 'stable']])
 
   const webView = page({ source: 'registry', checkedAt: Date.now(), latest: '0.4.6', ownApp: { phase: 'current', channel: 'alpha' } })
-  assert.deepEqual(webView.channelButtons, [])
+  assert.equal(webView.channelSelect, null)
 })
 
 test('without an app update state the row keeps today\'s text and no button', () => {
