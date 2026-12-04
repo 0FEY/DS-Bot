@@ -394,3 +394,124 @@ test('a save that drops the transaction commit is a hard failure and does not mu
   assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'foreground' }), true)
   assert.equal(rt.botOf('w1').computer?.level, 'foreground')
 })
+
+test('driver guard re-verifies Full exemption and cancellation after awaiting driver session init', async (t) => {
+  // 1. Downgrade Full -> background during ensureDriverSession refuses ungranted app before next().
+  {
+    const { ctx, rt, gate } = await boot(t, { level: 'background' })
+    const sessionHold = deferred()
+    const sessionStarted = deferred()
+    ctx.tools = {
+      get: (name) => name === 'cua_driver_native__start_session'
+        ? { execute: async () => { sessionStarted.resolve(); await sessionHold.promise } }
+        : undefined,
+    }
+    const { pending, ask } = await openAsk(rt, gate, { callId: 'c-driver-init-downgrade' })
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), true)
+    await sessionStarted.promise
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' }), true)
+    sessionHold.resolve()
+    const outcome = await pending
+    assert.equal(outcome.kind, 'deny')
+    assert.match(outcome.reason, /no longer has access|replaced the consent/)
+  }
+
+  // 2. Abort during ensureDriverSession refuses before next().
+  {
+    const { ctx, gate } = await boot(t, { level: 'full' })
+    const sessionHold = deferred()
+    const sessionStarted = deferred()
+    ctx.tools = {
+      get: (name) => name === 'cua_driver_native__start_session'
+        ? { execute: async () => { sessionStarted.resolve(); await sessionHold.promise } }
+        : undefined,
+    }
+    const ac = new AbortController()
+    let reachedNext = false
+    const pending = gate(
+      { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-driver-init-abort', signal: ac.signal },
+      async () => { reachedNext = true; return 'allowed' },
+    )
+    await sessionStarted.promise
+    ac.abort()
+    sessionHold.resolve()
+    const outcome = await pending
+    assert.equal(outcome.kind, 'deny')
+    assert.equal(reachedNext, false)
+    assert.match(outcome.reason, /cancelled/)
+  }
+})
+
+test('legacy macOS delayed getApp Once decision is refused when revoked by bundleId before getApp returns', async (t) => {
+  const { ctx, rt } = await boot(t, { level: 'background' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const resultGate = deferred()
+  const waitingAtResult = deferred()
+  const pending = track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'g-legacy-once-revoke' }, async () => {
+    const answer = await consent({ agent: { id: 'w1' }, questions: [{
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: 'Application: /System/Applications/Notes.app/Contents/MacOS/Notes\nTask access applies to the selected application instance, including its launch if needed.',
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }] }, async () => assert.fail('computerConsent should answer'))
+    assert.equal(answer.answers[0].selected[0], 'Allow for this task')
+    waitingAtResult.resolve()
+    await resultGate.promise
+    return { isError: false, value: { appHandle: 'h-once-revoked', pid: 43, name: 'Notes', bundleId: 'com.apple.Notes' } }
+  })
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' }), true)
+  await waitingAtResult.promise
+  assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+  resultGate.resolve()
+  const outcome = await pending
+  assert.equal(outcome.isError, true)
+  assert.match(outcome.error.message, /revoked or stopped|cancelled/)
+})
+
+test('view-level Bot legacy getApp Always grant preserves observe kind and persists', async (t) => {
+  const { ctx, rt } = await boot(t, { level: 'view' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const pending = track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'g-view-observe-always' }, async () => {
+    const answer = await consent({ agent: { id: 'w1' }, questions: [{
+      id: 'cua-app-access',
+      question: 'Allow Computer Use to launch if needed, read, capture, and control Notes?',
+      detail: 'Application: /System/Applications/Notes.app/Contents/MacOS/Notes\nTask access applies to the selected application instance, including its launch if needed.',
+      options: [{ label: 'Allow for this task' }, { label: 'Deny' }],
+    }] }, async () => assert.fail('computerConsent should answer'))
+    assert.equal(answer.answers[0].selected[0], 'Allow for this task')
+    return { isError: false, value: { appHandle: 'h-view-ok', pid: 44, name: 'Notes', bundleId: 'com.apple.Notes' } }
+  })
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  const outcome = await pending
+  assert.equal(outcome.isError, false)
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes']?.id, 'com.apple.Notes')
+})
+
+test('revoking an unrelated app does not cancel another app Always grant in flight', async (t) => {
+  const otherGrant = { name: 'Other', id: 'com.apple.Other', grantedAt: 1 }
+  const { ctx, rt } = await boot(t, { level: 'background', apps: { 'com.apple.Other': otherGrant } })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const save = controlTransactionalSaves(rt)
+  const answering = consent({
+    agent: { id: 'w1', session: { id: 'w1' } },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Notes', id: 'com.apple.Notes' } }, options: [] }],
+  }, async () => assert.fail('computerConsent should answer'))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await save.started
+  const revokingOther = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Other' })
+  save.release()
+  const answer = await answering
+  assert.equal(await revokingOther, true)
+  assert.equal(answer.answers[0].selected[0], 'Allow for this session')
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes']?.id, 'com.apple.Notes')
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Other'], undefined)
+  save.restore()
+})
