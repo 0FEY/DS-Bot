@@ -285,6 +285,27 @@ export class AcpEngine {
     return worker
   }
 
+  retireIdleRecoveryTree(worker, dshSessionId) {
+    if (!this.recoveryWorkers.has(worker)) return false
+    const key = dshSessionId === undefined ? undefined : String(dshSessionId)
+    if (key !== undefined) {
+      const nested = worker.sessionWorkers.get(key)
+      if (nested !== undefined && nested !== worker && worker.recoveryWorkers.has(nested)) {
+        worker.retireIdleRecoveryTree(nested, key)
+      }
+    }
+    if (worker.inFlight > 0 || worker.sessions.size > 0 || worker.retainedMcps.size > 0 || worker.recoveryWorkers.size > 0) {
+      return false
+    }
+    worker.keepWarm = false
+    const retired = this.maybeRetireRecoveryWorker(worker, key)
+    if (retired !== undefined) {
+      void retired.close().catch(() => {})
+      return true
+    }
+    return false
+  }
+
   async openInRecoveryWorker(dshSessionId, openArgs) {
     const key = String(dshSessionId)
     let worker = this.sessionWorkers.get(key)
@@ -1274,13 +1295,7 @@ export class AcpEngine {
       checkPinned()
       const staleRecovery = this.sessionWorkers.get(recoveryKey)
       if (staleRecovery !== undefined && staleRecovery !== this && this.recoveryWorkers.has(staleRecovery)) {
-        this.sessionWorkers.delete(recoveryKey)
-        if (staleRecovery.inFlight === 0 && staleRecovery.sessions.size === 0
-          && staleRecovery.retainedMcps.size === 0 && staleRecovery.recoveryWorkers.size === 0) {
-          staleRecovery.keepWarm = false
-          const retired = this.maybeRetireRecoveryWorker(staleRecovery, recoveryKey)
-          if (retired !== undefined) void retired.close().catch(() => {})
-        }
+        this.retireIdleRecoveryTree(staleRecovery, recoveryKey)
       }
       return session
     } catch (error) {
@@ -1847,12 +1862,12 @@ export class AcpEngine {
     return this.retainedMcpEntry(dshSessionId, opts) !== undefined
   }
 
-  async closeRetainedSession(dshSessionId, { alreadyUnloaded = false, onUnloaded } = {}) {
+  async closeRetainedSession(dshSessionId, { unloadedTarget, onUnloaded } = {}) {
     if (this.engine.sessionPerProcess) return true
     const key = String(dshSessionId)
     if (this.engine.cwdPerProcess) {
       const results = await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key, {
-        alreadyUnloaded,
+        unloadedTarget,
         onUnloaded: () => {
           if (this.maybeRetireWorker(worker)) void worker.close().catch(() => {})
           onUnloaded?.()
@@ -1877,7 +1892,7 @@ export class AcpEngine {
         }
       }
       recoveryClosed = await recoveryWorker.closeRetainedSession(key, {
-        alreadyUnloaded,
+        unloadedTarget,
         onUnloaded: retireRecoveryIfIdle,
       })
       if (recoveryClosed && recoveryWorker.inFlight === 0 && recoveryWorker.sessions.size === 0
@@ -1904,7 +1919,11 @@ export class AcpEngine {
       onUnloaded?.()
       return true
     }
-    if (alreadyUnloaded) {
+    const targetUnloaded = unloadedTarget !== undefined
+      && entry.peer === unloadedTarget.peer
+      && entry.cliSessionId === unloadedTarget.cliSessionId
+      && (unloadedTarget.generation === undefined || entry.generation === unloadedTarget.generation)
+    if (targetUnloaded) {
       if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
       entry.mcp?.close()
       onUnloaded?.()

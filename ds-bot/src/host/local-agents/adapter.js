@@ -1037,11 +1037,26 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.claimedMcpMeta = undefined
 
       let unloaded = sessionClosed
+      let unloadedTarget
       if (isSharedAcp && wantsRelease && !forceCloseMcp && this.engineInUse(live.engine) && !unloaded) {
         if (engineSession !== undefined) {
           unloaded = await live.engine.closeSession?.(engineSession, { forget: true }).catch(() => false) === true
+          if (unloaded && engineSession._peer !== undefined) {
+            unloadedTarget = {
+              peer: engineSession._peer,
+              cliSessionId: engineSession.acpSessionId,
+              generation: engineSession._generation,
+            }
+          }
         } else if (pendingAttachMeta !== undefined) {
           unloaded = await live.engine.closeClaimedSession?.(pendingAttachMeta).catch(() => false) === true
+          if (unloaded && pendingAttachMeta.peer !== undefined) {
+            unloadedTarget = {
+              peer: pendingAttachMeta.peer,
+              cliSessionId: pendingAttachMeta.cliSessionId,
+              generation: pendingAttachMeta.generation,
+            }
+          }
         }
       }
       live.engine.forget?.(live.sessionId, { expectedSession: engineSession })
@@ -1067,7 +1082,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.mcp.close()
         }
       } else if (isSharedAcp && wantsRelease && !forceCloseMcp && stillUsedAfter) {
-        await live.engine.closeRetainedSession?.(live.sessionId, { alreadyUnloaded: unloaded }).catch(() => {})
+        await live.engine.closeRetainedSession?.(live.sessionId, unloadedTarget !== undefined ? { unloadedTarget } : {}).catch(() => {})
       }
 
       if (!stillUsedAfter) {

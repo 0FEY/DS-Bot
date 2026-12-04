@@ -3473,3 +3473,178 @@ test('R10: recovery worker fallback to shared after crash, nested recovery, late
     assert.equal(recWorker.retainedMcps.has('a'), true, 'MCP must remain retained on recovery worker after maintenance')
   }
 })
+
+test('R11: peer-scoped unload never closes another cwd worker MCP, and returning to shared cleans nested recovery subtree', async (t) => {
+  // Part 1 (R11 P1): Unload confirmation on cwd B must NEVER close retained MCP on cwd A whose own unload failed.
+  {
+    const cwdA = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r11-p1-a-')))
+    const cwdB = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r11-p1-b-')))
+    const stateFile = join(cwdA, 'acp-state.json')
+    const records = {}
+    let activeCwd = cwdA
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async (id) => (id === 'keepA' ? cwdA : id === 'keepB' ? cwdB : activeCwd),
+      specPatch: () => ({ cwdPerProcess: true }),
+      acpArgs: ['--keep-loaded-mcp', `--state-file=${stateFile}`],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwdA, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+      rmSync(cwdB, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+
+    // Keep both cwdA and cwdB workers alive via companion sessions.
+    await send('keepA', [user('ka1', 'hello keepA')])
+    await send('keepB', [user('kb1', 'hello keepB')])
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'cwdA-turn1')
+    const coord = adapter.live.get('a').engine
+    const workerA = coord.workers.get(cwdA)
+    const savedCliId = records.a.cliSessionId
+    const mcpA = adapter.live.get('a').mcp
+
+    // Make cwdA's session/close fail for session 'a' so workerA retains mcpA on close/switch.
+    const origReqA = workerA.peer.request.bind(workerA.peer)
+    workerA.peer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return Promise.reject(new Error('cwdA cannot unload'))
+      }
+      return origReqA(method, params, opts)
+    }
+
+    // Idle 'a' on cwdA (retaining mcpA), then switch 'a' to cwdB so workerB owns 'a' (workerA's close fails so workerA keeps mcpA).
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    assert.equal(workerA.retainedMcps.has('a'), true)
+
+    activeCwd = cwdB
+    await send('a', [...hA1, user('mb1', 'warm on cwdB')])
+    assert.equal(mcpA.server.listening, true, 'switching to cwdB while cwdA unload fails must keep mcpA listening')
+    const workerB = coord.workers.get(cwdB)
+    let releasePromptB
+    let promptEnteredB
+    const promptStartedB = new Promise(resolve => { promptEnteredB = resolve })
+    const origReqB = workerB.peer.request.bind(workerB.peer)
+    workerB.peer.request = (method, params, opts) => {
+      if (method === 'session/prompt' && params?.sessionId === savedCliId) {
+        promptEnteredB()
+        return new Promise((resolve, reject) => {
+          releasePromptB = () => { origReqB(method, params, opts).then(resolve, reject) }
+        })
+      }
+      return origReqB(method, params, opts)
+    }
+
+    const notePromise = adapter.note('a', 'note on cwdB', AbortSignal.timeout(10_000)).catch(error => error)
+    await promptStartedB
+    // Unload on cwdB succeeds during closeSession('a'), while cwdA's unload fails.
+    const closing = adapter.closeSession('a')
+    releasePromptB()
+    await closing
+    assert.ok((await notePromise) instanceof Error)
+
+    // Crucial: cwdA's retained MCP listener MUST remain alive because cwdA never confirmed unload!
+    assert.equal(mcpA.server.listening, true, 'cwdB unload confirmation must NOT close cwdA retained MCP listener')
+    assert.equal(workerA.retainedMcps.has('a'), true)
+
+    // Returning to cwdA rebinds mcpA and executes team tools without fetch failed!
+    activeCwd = cwdA
+    await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'cwdA-still-works')
+  }
+
+  // Part 2 (R11 P2): Returning to shared peer after nested recovery (R1 -> R2) cleans up idle R1/R2 subtree instead of orphaning it.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r11-p2-')))
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp'],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'shared-1')
+    await useTool('b', [user('m1', 'call-tool')], 'm2', 'keep-b')
+
+    const sharedEngine = adapter.live.get('a').engine
+    const savedCliId = records.a.cliSessionId
+    const sharedPeer = sharedEngine.peer
+
+    // Delay shared peer's session/close so we can release it later.
+    let releaseSharedClose
+    const origSharedReq = sharedPeer.request.bind(sharedPeer)
+    sharedPeer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((resolve, reject) => {
+          releaseSharedClose = () => { origSharedReq(method, params, opts).then(resolve, reject) }
+        })
+      }
+      return origSharedReq(method, params, opts)
+    }
+    sharedEngine.closeTimeoutMs = 40
+    sharedEngine.unloadWaitTimeoutMs = 60
+    await adapter.closeSession('a')
+
+    // Recover onto R1, then wedge R1 and recover onto nested R2.
+    const hA2 = await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'r1-turn')
+    const r1 = sharedEngine.workerOf(adapter.live.get('a')?.engineSession)
+    assert.ok(r1 !== undefined)
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+
+    const origR1Req = r1.peer.request.bind(r1.peer)
+    r1.peer.request = (method, params, opts) => {
+      if (method === 'session/close' && params?.sessionId === savedCliId) {
+        return new Promise((_, reject) => {
+          const origClose = r1.peer.close.bind(r1.peer)
+          r1.peer.close = (err) => { origClose(err); reject(err) }
+        })
+      }
+      return origR1Req(method, params, opts)
+    }
+    r1.closeTimeoutMs = 40
+    r1.unloadWaitTimeoutMs = 60
+    await sharedEngine.closeRetainedSession('a')
+
+    const hA3 = await useTool('a', [...hA2, user('m5', 'call-tool')], 'm6', 'r2-turn')
+    const r2 = r1.workerOf(adapter.live.get('a')?.engineSession)
+    assert.ok(r2 !== undefined)
+
+    // Idle on R2, then crash R2 (leaving R2 with 0 retainedMcps/sessions but keepWarm=true under R1)
+    // and release shared peer's late close so next turn opens back on shared peer.
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    const r2Exited = new Promise(resolve => r2.child.once('close', resolve))
+    r2.child.kill('SIGKILL')
+    await r2Exited
+    releaseSharedClose()
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // Next turn opens back on shared peer -> nested idle subtree (R2 & R1) must retire cleanly!
+    await useTool('a', [...hA3, user('m7', 'call-tool')], 'm8', 'back-on-shared')
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.equal(r1.recoveryWorkers.size, 0, 'idle nested R2 must retire when returning to shared peer')
+    assert.equal(sharedEngine.recoveryWorkers.size, 0, 'idle outer R1 must retire once R2 retires')
+  }
+})
