@@ -2462,6 +2462,7 @@ export const KO = {
   'Speech recognition': '음성 인식',
   'Dictation provider': '받아쓰기 제공자',
   'Use DeepSeek for dictation': '받아쓰기에 DeepSeek 사용',
+  'Stop using DeepSeek': 'DeepSeek 사용 중지',
   'In use': '사용 중',
   'Stopped by the security kill list': '보안 킬 리스트에 의해 중지됨',
   'Approval needed': '재승인 필요',

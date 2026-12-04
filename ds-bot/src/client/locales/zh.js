@@ -1037,6 +1037,7 @@ export const ZH = {
   'Speech recognition': '语音识别',
   'Dictation provider': '听写提供方',
   'Use DeepSeek for dictation': '用 DeepSeek 听写',
+  'Stop using DeepSeek': '停用 DeepSeek',
   'In use': '使用中',
   'Stopped by the security kill list': '已被安全拦截列表停用',
   'Approval needed': '需要重新批准',

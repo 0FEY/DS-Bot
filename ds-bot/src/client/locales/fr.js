@@ -2428,6 +2428,7 @@ export const FR = {
   "Speech recognition": "Reconnaissance vocale",
   "Dictation provider": "Fournisseur de dictée",
   "Use DeepSeek for dictation": "Utiliser DeepSeek pour la dictée",
+  "Stop using DeepSeek": "Ne plus utiliser DeepSeek",
   "In use": "En cours d’utilisation",
   "Stopped by the security kill list": "Arrêté par la liste de blocage de sécurité",
   "Approval needed": "Approbation requise",
