@@ -59,20 +59,23 @@ const watchStorage = () => {
 }
 
 const entryFor = (storage, { sync = false } = {}) => {
-  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), timer: 0 }
+  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), failedKeys: new Set(), timer: 0 }
   if (storage === globalThis.localStorage) watchStorage()
   let entry = storageCache.get(storage)
   if (entry === undefined) {
     let raw = null
     try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
-    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), timer: 0 }
+    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), failedKeys: new Set(), timer: 0 }
     storageCache.set(storage, entry)
     return entry
   }
   if (sync) {
     let raw = null
     try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
-    if (raw !== entry.raw) mergeIncoming(entry, raw)
+    if (raw !== entry.raw) {
+      mergeIncoming(entry, raw)
+      entry.failedKeys.clear()
+    }
   }
   return entry
 }
@@ -82,7 +85,7 @@ const writeEntry = (storage, entry) => {
     clearTimeout(entry.timer)
     entry.timer = 0
   }
-  if (entry.dirtyKeys.size === 0) return
+  if (entry.dirtyKeys.size === 0) return true
   if (storage && typeof storage.getItem === 'function') {
     try {
       const latestRaw = storage.getItem(STORAGE.drafts) ?? null
@@ -90,12 +93,48 @@ const writeEntry = (storage, entry) => {
     } catch { /* storage unavailable */ }
   }
   const raw = JSON.stringify(entry.texts)
-  try { storage?.setItem(STORAGE.drafts, raw) } catch { /* storage unavailable */ }
-  entry.raw = raw
+  let wrote = false
+  try {
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(STORAGE.drafts, raw)
+      wrote = true
+    }
+  } catch { /* storage unavailable or quota exceeded */ }
+  if (wrote) {
+    entry.raw = raw
+    entry.failedKeys.clear()
+  } else {
+    for (const key of entry.dirtyKeys) entry.failedKeys.add(key)
+    let actualRaw = null
+    try { actualRaw = storage?.getItem?.(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
+    entry.raw = actualRaw
+    entry.texts = parseTexts(actualRaw)
+  }
   entry.dirtyKeys.clear()
+  return wrote
 }
 
 const textEntry = value => value !== null && typeof value === 'object' && typeof value.part === 'string' && typeof value.text === 'string'
+
+const normalizeDraftQuotes = (quotes) => {
+  if (!Array.isArray(quotes) || quotes.length === 0) return []
+  const out = []
+  for (const item of quotes) {
+    const quote = typeof item?.quote === 'string' ? item.quote.trim() : ''
+    if (quote === '') continue
+    const note = typeof item?.note === 'string' ? item.note.trim() : ''
+    out.push({ quote, note })
+  }
+  return out
+}
+
+const draftQuotesEqual = (a, b) => {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
+  }
+  return true
+}
 
 /**
  * Flush any debounced draft writes to browser storage synchronously.
@@ -124,6 +163,18 @@ export function readDraftText(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== 'string' || chatId === '') return ''
   const entry = entryFor(storage, { sync: true }).texts[chatId]
   return textEntry(entry) ? entry.text : ''
+}
+
+/**
+ * Read the saved structured quote/annotation chips for `chatId` from browser storage.
+ * @param {string} chatId
+ * @param {Storage} [storage]
+ * @returns {{ quote: string, note: string }[]}
+ */
+export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return []
+  const entry = entryFor(storage, { sync: true }).texts[chatId]
+  return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : []
 }
 
 /**
@@ -179,14 +230,15 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
   const entry = entryFor(storage, { sync: true })
   const texts = entry.texts
   const before = texts[chatId]
+  const existingQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : []
   let changed = false
-  if (text === '') {
+  if (text === '' && existingQuotes.length === 0) {
     if (before !== undefined) {
       delete texts[chatId]
       changed = true
     }
   } else if (before?.part !== part || before?.text !== text) {
-    texts[chatId] = { part, text }
+    texts[chatId] = existingQuotes.length > 0 ? { part, text, quotes: existingQuotes } : { part, text }
     changed = true
   }
   if (changed) {
@@ -197,28 +249,32 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
 
 /**
  * Keep the draft of a chat's current part. A send or a cleared box leaves nothing.
- * @param {{ chatId: string, part: string, text: string, files: readonly { kind: string, file: File }[] }} draft
+ * @param {{ chatId: string, part: string, text: string, files: readonly { kind: string, file: File }[], quotes?: readonly { quote: string, note?: string }[] }} draft
  * @param {Storage} [storage]
  * @param {{ deferMs?: number }} [options]
  */
-export function keepDraft({ chatId, part, text, files }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
+export function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
   keepDraftFiles({ chatId, part, files })
   const entry = entryFor(storage)
   const texts = entry.texts
   const before = texts[chatId]
+  const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : []
+  // Callers that do not manage structured quote chips (e.g. plugin composer in another tab)
+  // omit `quotes`; preserve any existing quotes rather than silently clearing them.
+  const nextQuotes = quotes === undefined ? prevQuotes : normalizeDraftQuotes(quotes)
   let changed = false
-  if (text === '') {
+  if (text === '' && nextQuotes.length === 0) {
     if (before !== undefined) {
       delete texts[chatId]
       changed = true
     }
-  } else if (before?.part !== part || before?.text !== text) {
-    texts[chatId] = { part, text }
+  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes)) {
+    texts[chatId] = nextQuotes.length > 0 ? { part, text, quotes: nextQuotes } : { part, text }
     changed = true
   }
   if (!changed) {
-    if (deferMs <= 0 && entry.dirtyKeys.size > 0) writeEntry(storage, entry)
-    return
+    if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry)
+    return !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === 'function')
   }
   entry.dirtyKeys.add(chatId)
   if (deferMs > 0 && typeof setTimeout === 'function' && typeof clearTimeout === 'function') {
@@ -227,9 +283,9 @@ export function keepDraft({ chatId, part, text, files }, storage = globalThis.lo
       entry.timer = 0
       if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
     }, deferMs)
-    return
+    return true
   }
-  writeEntry(storage, entry)
+  return writeEntry(storage, entry)
 }
 
 /**
@@ -257,7 +313,7 @@ export function dropPartDraft({ chatId, part }, storage = globalThis.localStorag
  */
 export function hasLivePartDraft({ chatId, part }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true }).texts[chatId]
-  return textEntry(entry) && entry.part === part && entry.text !== ''
+  return textEntry(entry) && entry.part === part && (entry.text !== '' || normalizeDraftQuotes(entry.quotes).length > 0)
 }
 
 /**

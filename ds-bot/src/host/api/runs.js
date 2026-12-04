@@ -639,9 +639,20 @@ export function createRunCoordinator(rt, auth) {
         if (event === 'room' && data?.roomId) {
           tryPendingGroupLaunches(data.roomId)
           for (const tracker of activeGroupTrackers(data.roomId)) {
-            tracker.roomHeardActivity = true
-            syncRoomLines(tracker)
-            scheduleGroupSettleCheck(tracker)
+            // `mobile.js` debounces a `room` feed signal after `user/message`; only
+            // treat the ping as group activity when new non-user room lines arrived.
+            if (syncRoomLines(tracker)) tracker.roomHeardActivity = true
+            if (tracker.roomHeardActivity) scheduleGroupSettleCheck(tracker)
+          }
+        } else if (event === 'live') {
+          // `groups.js` publishes `live` right after `finalizing` clears at the end of
+          // a round. A silent round (a `[PASS]`, or one whose speakers never logged a
+          // line) produces no fresh room lines and no member session events, so the
+          // last settle check ran while the round was still active and the debounced
+          // `room` ping fired long before the round finished: this `live` frame is the
+          // only signal landing after the room goes quiet, and the Run settles here.
+          for (const tracker of active.values()) {
+            if (tracksGroupWork(tracker) && tracker.roomHeardActivity) scheduleGroupSettleCheck(tracker)
           }
         }
       }) ?? null
@@ -976,8 +987,27 @@ export function createRunCoordinator(rt, auth) {
     run.usage.calls += 1
   }
 
-  function isRoomSettled(roomId, priorSecretIds) {
+  function isRoomSettled(roomId, tracker) {
     if (rt.roomActive?.(roomId) === true) return false
+    // The room orchestrator session itself is not a `groupOwners` member, so neither
+    // `rt.roomWorkView` nor `rt.workingInRoom` covers it: while its turn is live (up to
+    // and beyond `group_relay`'s `tool/call`), the round pipeline may not have started
+    // yet. `group_relay` drains `rt.roomInbox` and `startRound` registers
+    // `rt.roomProgress` synchronously inside that same live turn, so the live-turn check
+    // covers the whole pre-round window and unconsumed inbox posts can only be orphans
+    // of a turn that ended without relaying (error, abort, or an unavailable relay) —
+    // holding the Run open for them wedges it forever, since nothing re-reads the inbox.
+    // Treating that live window as settled completed API Runs with empty output before
+    // any reply existed — the same premature-settle shape as the debounced room feed ping.
+    // `tracker.run.sessionId` is checked alongside the room's current orchestrator
+    // session because the room may have rotated parts while the prior part still has a
+    // live turn.
+    const roomObject = rt.roomOf(roomId)
+    const orchestratorSid = rt.sessionOfRoom?.(roomObject)
+    if (orchestratorSid !== undefined && rt.live?.get(orchestratorSid)?.turn !== undefined) return false
+    const dispatchSid = tracker?.run.sessionId
+    if (dispatchSid !== undefined && dispatchSid !== orchestratorSid && rt.live?.get(dispatchSid)?.turn !== undefined) return false
+    if (roomObject !== undefined && (rt.workingInRoom?.(roomObject)?.length ?? 0) > 0) return false
     const working = rt.roomWorkView?.()[roomId] ?? []
     if (working.length > 0) return false
     if (rt.hasRoomTasks?.(roomId) === true) return false
@@ -989,6 +1019,7 @@ export function createRunCoordinator(rt, auth) {
       try {
         const activeRoomWorks = db.listWorks({ roomId, activeOnly: true, limit: 50 })
           .filter(w => w.apiRunId === null && w.originKind !== 'request_dedup' && w.status !== 'idle')
+        const priorSecretIds = tracker?.priorGroupSecretIds
         for (const work of activeRoomWorks) {
           if (work.status !== 'waiting' || !priorSecretIds?.size) return false
           const waits = db.listWaits({ workId: work.workId, status: 'open', limit: 200 })
@@ -1064,7 +1095,7 @@ export function createRunCoordinator(rt, auth) {
       }
       if (awaitsGroupSecretReply(tracker)) return
       if (!tracker.roomHeardActivity) return
-      if (isRoomSettled(roomId, tracker.priorGroupSecretIds)) {
+      if (isRoomSettled(roomId, tracker)) {
         syncRoomLines(tracker)
         finishRun(tracker, 'completed')
       }
@@ -1073,11 +1104,13 @@ export function createRunCoordinator(rt, auth) {
 
   function syncRoomLines(tracker) {
     const room = rt.roomOf(tracker.run.target.id)
-    if (room === undefined) return
+    if (room === undefined) return false
     const rows = Array.isArray(room.log) ? room.log : []
+    let sawActivity = false
     for (const line of rows) {
       if (typeof line?.seq !== 'number' || line.seq <= tracker.lastRoomSeq) continue
       tracker.lastRoomSeq = line.seq
+      if (line.who !== 'User') sawActivity = true
       if (line.kind !== undefined || line.who === 'User' || !line.botId) continue
       const bot = rt.botOf(line.botId)
       const msg = {
@@ -1090,6 +1123,7 @@ export function createRunCoordinator(rt, auth) {
       tracker.run.output.text = tracker.run.output.messages.map(m => `${m.name}: ${m.text}`).join('\n\n')
       emitRunEvent(tracker, 'group.message', { message: msg })
     }
+    return sawActivity
   }
 
   // Hook into DSH session/stream events only while the API server is running so an

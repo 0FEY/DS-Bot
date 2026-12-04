@@ -26774,7 +26774,7 @@ var watchStorage = () => {
   });
 };
 var entryFor = (storage, { sync = false } = {}) => {
-  if (!storage || typeof storage !== "object") return { texts: {}, raw: null, dirtyKeys: /* @__PURE__ */ new Set(), timer: 0 };
+  if (!storage || typeof storage !== "object") return { texts: {}, raw: null, dirtyKeys: /* @__PURE__ */ new Set(), failedKeys: /* @__PURE__ */ new Set(), timer: 0 };
   if (storage === globalThis.localStorage) watchStorage();
   let entry = storageCache.get(storage);
   if (entry === void 0) {
@@ -26783,7 +26783,7 @@ var entryFor = (storage, { sync = false } = {}) => {
       raw = storage.getItem(STORAGE.drafts) ?? null;
     } catch {
     }
-    entry = { texts: parseTexts(raw), raw, dirtyKeys: /* @__PURE__ */ new Set(), timer: 0 };
+    entry = { texts: parseTexts(raw), raw, dirtyKeys: /* @__PURE__ */ new Set(), failedKeys: /* @__PURE__ */ new Set(), timer: 0 };
     storageCache.set(storage, entry);
     return entry;
   }
@@ -26793,7 +26793,10 @@ var entryFor = (storage, { sync = false } = {}) => {
       raw = storage.getItem(STORAGE.drafts) ?? null;
     } catch {
     }
-    if (raw !== entry.raw) mergeIncoming(entry, raw);
+    if (raw !== entry.raw) {
+      mergeIncoming(entry, raw);
+      entry.failedKeys.clear();
+    }
   }
   return entry;
 };
@@ -26802,7 +26805,7 @@ var writeEntry = (storage, entry) => {
     clearTimeout(entry.timer);
     entry.timer = 0;
   }
-  if (entry.dirtyKeys.size === 0) return;
+  if (entry.dirtyKeys.size === 0) return true;
   if (storage && typeof storage.getItem === "function") {
     try {
       const latestRaw = storage.getItem(STORAGE.drafts) ?? null;
@@ -26811,14 +26814,49 @@ var writeEntry = (storage, entry) => {
     }
   }
   const raw = JSON.stringify(entry.texts);
+  let wrote = false;
   try {
-    storage?.setItem(STORAGE.drafts, raw);
+    if (storage && typeof storage.setItem === "function") {
+      storage.setItem(STORAGE.drafts, raw);
+      wrote = true;
+    }
   } catch {
   }
-  entry.raw = raw;
+  if (wrote) {
+    entry.raw = raw;
+    entry.failedKeys.clear();
+  } else {
+    for (const key of entry.dirtyKeys) entry.failedKeys.add(key);
+    let actualRaw = null;
+    try {
+      actualRaw = storage?.getItem?.(STORAGE.drafts) ?? null;
+    } catch {
+    }
+    entry.raw = actualRaw;
+    entry.texts = parseTexts(actualRaw);
+  }
   entry.dirtyKeys.clear();
+  return wrote;
 };
 var textEntry = (value) => value !== null && typeof value === "object" && typeof value.part === "string" && typeof value.text === "string";
+var normalizeDraftQuotes = (quotes) => {
+  if (!Array.isArray(quotes) || quotes.length === 0) return [];
+  const out = [];
+  for (const item of quotes) {
+    const quote = typeof item?.quote === "string" ? item.quote.trim() : "";
+    if (quote === "") continue;
+    const note = typeof item?.note === "string" ? item.note.trim() : "";
+    out.push({ quote, note });
+  }
+  return out;
+};
+var draftQuotesEqual = (a, b2) => {
+  if (a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
+  }
+  return true;
+};
 function flushDrafts(storage = globalThis.localStorage) {
   if (!storage || typeof storage !== "object") return;
   const entry = storageCache.get(storage);
@@ -26833,6 +26871,11 @@ function readDraftText(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== "string" || chatId === "") return "";
   const entry = entryFor(storage, { sync: true }).texts[chatId];
   return textEntry(entry) ? entry.text : "";
+}
+function readDraftQuotes(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return [];
+  const entry = entryFor(storage, { sync: true }).texts[chatId];
+  return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : [];
 }
 function chatOfSession(roster, sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return void 0;
@@ -26861,14 +26904,15 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
   const entry = entryFor(storage, { sync: true });
   const texts2 = entry.texts;
   const before = texts2[chatId];
+  const existingQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
   let changed = false;
-  if (text === "") {
+  if (text === "" && existingQuotes.length === 0) {
     if (before !== void 0) {
       delete texts2[chatId];
       changed = true;
     }
   } else if (before?.part !== part || before?.text !== text) {
-    texts2[chatId] = { part, text };
+    texts2[chatId] = existingQuotes.length > 0 ? { part, text, quotes: existingQuotes } : { part, text };
     changed = true;
   }
   if (changed) {
@@ -26876,24 +26920,26 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
     writeEntry(storage, entry);
   }
 }
-function keepDraft({ chatId, part, text, files }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
+function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
   keepDraftFiles({ chatId, part, files });
   const entry = entryFor(storage);
   const texts2 = entry.texts;
   const before = texts2[chatId];
+  const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
+  const nextQuotes = quotes === void 0 ? prevQuotes : normalizeDraftQuotes(quotes);
   let changed = false;
-  if (text === "") {
+  if (text === "" && nextQuotes.length === 0) {
     if (before !== void 0) {
       delete texts2[chatId];
       changed = true;
     }
-  } else if (before?.part !== part || before?.text !== text) {
-    texts2[chatId] = { part, text };
+  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes)) {
+    texts2[chatId] = nextQuotes.length > 0 ? { part, text, quotes: nextQuotes } : { part, text };
     changed = true;
   }
   if (!changed) {
-    if (deferMs <= 0 && entry.dirtyKeys.size > 0) writeEntry(storage, entry);
-    return;
+    if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry);
+    return !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === "function");
   }
   entry.dirtyKeys.add(chatId);
   if (deferMs > 0 && typeof setTimeout === "function" && typeof clearTimeout === "function") {
@@ -26902,9 +26948,9 @@ function keepDraft({ chatId, part, text, files }, storage = globalThis.localStor
       entry.timer = 0;
       if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
     }, deferMs);
-    return;
+    return true;
   }
-  writeEntry(storage, entry);
+  return writeEntry(storage, entry);
 }
 function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
   if (keptFiles.get(chatId)?.part === part) keptFiles.delete(chatId);
@@ -26916,7 +26962,7 @@ function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
 }
 function hasLivePartDraft({ chatId, part }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true }).texts[chatId];
-  return textEntry(entry) && entry.part === part && entry.text !== "";
+  return textEntry(entry) && entry.part === part && (entry.text !== "" || normalizeDraftQuotes(entry.quotes).length > 0);
 }
 function hasOtherTabPartDraft({ chatId, part, text }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true }).texts[chatId];
@@ -27847,6 +27893,7 @@ var CACHED_PREF_KEYS = [
   "flatWidth",
   "thinking",
   "defaultBotModel",
+  "defaultBotPreset",
   "enterToSend",
   "runningEnter"
 ];
@@ -39310,6 +39357,13 @@ var InfoIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 
 var ShieldIcon = lineIcon(["M10 2.75l6 2.5v4.5c0 3.7-2.55 6.45-6 7.5-3.45-1.05-6-3.8-6-7.5v-4.5z", "M7.5 10.25l1.75 1.75 3.25-3.5"]);
 var StarLineIcon = lineIcon(["M10 3l2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z"]);
 var CopyIcon = lineIcon(["M8.5 7h6A1.5 1.5 0 0 1 16 8.5v6a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 7 14.5v-6A1.5 1.5 0 0 1 8.5 7z", "M4 12.5V5.5A1.5 1.5 0 0 1 5.5 4H13"]);
+function QuoteIcon({ size = 14 } = {}) {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
+    (0, import_react3.createElement)("path", { d: "M8.4 6.2c-2.2 1-3.5 2.7-3.6 5h1.8A1.9 1.9 0 0 1 8.5 13v1.1A1.9 1.9 0 0 1 6.6 16H5.4a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2zm7.2 0c-2.2 1-3.5 2.7-3.6 5h1.8a1.9 1.9 0 0 1 1.9 1.9v1.1a1.9 1.9 0 0 1-1.9 1.9h-1.2a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2z" })
+  );
+}
 var EyeIcon = lineIcon(["M2.5 10s2.8-4.75 7.5-4.75S17.5 10 17.5 10s-2.8 4.75-7.5 4.75S2.5 10 2.5 10z", "M10 8a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"]);
 var HideIcon = lineIcon(["M3 3l14 14", "M8.6 5.2A7.6 7.6 0 0 1 10 5c4.5 0 7 5 7 5a12.6 12.6 0 0 1-2 2.6M12.2 14.5A6.8 6.8 0 0 1 10 15c-4.5 0-7-5-7-5a12.4 12.4 0 0 1 3-3.4", "M8.5 8.5a2 2 0 0 0 3 3"]);
 var ThumbUpIcon = lineIcon(["M6.5 9.25v7.25H4a1 1 0 0 1-1-1v-5.25a1 1 0 0 1 1-1z", "M6.5 9.25l2.8-5.5a1.5 1.5 0 0 1 2.7 1.1l-.65 3.15h4.1a1.5 1.5 0 0 1 1.46 1.84l-1.12 4.75a1.5 1.5 0 0 1-1.46 1.16H6.5"]);
@@ -41378,6 +41432,7 @@ html[data-windows-titlebar] :not([class*="_collapsed"])>[class*="_logoRow"]{heig
    it into the caption area as the standalone desktop app does. */
 html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]){padding-top:var(--bt-lc-clear)}
 html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top{height:52px;padding:0 2px 0 4px;-webkit-app-region:no-drag;app-region:no-drag}
+html[data-platform=darwin] .bt-side-top button{-webkit-app-region:no-drag}
 /* Hide DSH's own sidebar toggles everywhere they mount: logoRow, macOS topStrip, and the
    shell.leading seat (narrow drawers <768px and collapsed macOS frames, which also carries
    DSH's New Session button on desktop). Left visible, the leading opener bleeds through
@@ -42127,25 +42182,12 @@ function detectSecrets(text) {
     return { ...span, raw, masked, key: `${span.start}:${raw}` };
   });
 }
-function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
-  if (typeof shownText !== "string" || shownText === "") return [];
-  const source = typeof fullText === "string" ? fullText : shownText;
-  const spans = Array.isArray(fullSpans) ? fullSpans : detectSecrets(source);
-  if (spans.length === 0) return [];
-  let sliceStart = 0;
-  if (shownText !== source) {
-    const strippedOffset = source.length - source.replace(/^(\s*\n)+/, "").length;
-    if (source.startsWith(shownText, strippedOffset)) {
-      sliceStart = strippedOffset;
-    } else {
-      const idx = source.indexOf(shownText);
-      if (idx === -1) return detectSecrets(shownText);
-      sliceStart = idx;
-    }
+function projectSecretsToRange(source, fullSpans, sliceStart, sliceEnd) {
+  if (typeof source !== "string" || !Array.isArray(fullSpans) || fullSpans.length === 0 || sliceEnd <= sliceStart) {
+    return [];
   }
-  const sliceEnd = sliceStart + shownText.length;
   const projected = [];
-  for (const span of spans) {
+  for (const span of fullSpans) {
     if (span.end <= sliceStart || span.start >= sliceEnd) continue;
     const visStart = Math.max(span.start, sliceStart);
     const visEnd = Math.min(span.end, sliceEnd);
@@ -42177,6 +42219,24 @@ function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
     });
   }
   return projected;
+}
+function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
+  if (typeof shownText !== "string" || shownText === "") return [];
+  const source = typeof fullText === "string" ? fullText : shownText;
+  const spans = Array.isArray(fullSpans) ? fullSpans : detectSecrets(source);
+  if (spans.length === 0) return [];
+  let sliceStart = 0;
+  if (shownText !== source) {
+    const strippedOffset = source.length - source.replace(/^(\s*\n)+/, "").length;
+    if (source.startsWith(shownText, strippedOffset)) {
+      sliceStart = strippedOffset;
+    } else {
+      const idx = source.indexOf(shownText);
+      if (idx === -1) return detectSecrets(shownText);
+      sliceStart = idx;
+    }
+  }
+  return projectSecretsToRange(source, spans, sliceStart, sliceStart + shownText.length);
 }
 function maskSecrets(text, revealedKeys = null) {
   if (typeof text !== "string" || text === "") return "";
@@ -48836,7 +48896,7 @@ function presetRow(row, current2, pick2) {
     (0, import_react32.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, row.id === current2 ? (0, import_react32.createElement)(CheckIcon) : null)
   );
 }
-function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRefresh, onPick, wide = false, disabled = false, portalRef }) {
+function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRefresh, onPick, allowReselect = false, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu();
   const state = presetState(value, presets, dsBotDefault);
   const rows2 = presetRows(value, presets, dsBotDefault);
@@ -48852,7 +48912,7 @@ function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRe
   const pick2 = (id) => {
     close();
     const next = typeof id === "string" && id !== "" ? id : null;
-    if (next !== current2) onPick(next);
+    if (allowReselect || next !== current2) onPick(next);
   };
   const children = [
     error ? (0, import_react32.createElement)("div", { className: "bt-preset-error", role: "alert" }, t("The preset list could not be loaded.")) : null,
@@ -48934,7 +48994,7 @@ function createPayload({ name, look, image, model, effort, brief, agentPreset, o
   if (model) payload.model = model;
   if (effort !== void 0) payload.effort = effort;
   if (brief) payload.brief = brief;
-  if (agentPreset) payload.agentPreset = agentPreset;
+  if (agentPreset !== void 0) payload.agentPreset = agentPreset;
   if (sectionId) payload.sectionId = sectionId;
   return payload;
 }
@@ -65064,8 +65124,11 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const [ownLook, setOwnLook] = (0, import_react64.useState)(false);
   const [effort, setEffort] = (0, import_react64.useState)(void 0);
   const [agentEffort, setAgentEffort] = (0, import_react64.useState)(void 0);
-  const [agentPreset, setAgentPreset] = (0, import_react64.useState)(null);
+  const [pickedPreset, setPickedPreset] = (0, import_react64.useState)(void 0);
   const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
+  const inheritedPreset = presetState(roster.prefs?.defaultBotPreset, presets, dsBotDefault);
+  const usableInheritedPreset = !inheritedPreset.pending && !inheritedPreset.missing && inheritedPreset.broken === void 0;
+  const agentPreset = pickedPreset === void 0 ? usableInheritedPreset ? inheritedPreset.id : null : pickedPreset;
   const [busy, setBusy] = (0, import_react64.useState)(false);
   const [error, setError] = (0, import_react64.useState)("");
   const fileRef = (0, import_react64.useRef)(null);
@@ -65087,7 +65150,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
     setError("");
     setBusy(true);
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? void 0 : agentPreset, ownLook, sectionId: start?.sectionId }));
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? void 0 : pickedPreset, ownLook, sectionId: start?.sectionId }));
       onCreated(bot);
     } catch (failure) {
       setError(failure?.message ?? String(failure));
@@ -65109,7 +65172,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   };
   const defaultInfo = defaultPreset(presets, dsBotDefault);
   const createPresetError = Boolean(presetError) || agentPreset === null && defaultInfo.error;
-  const createPresetNote = presetError ? t("The preset list could not be loaded.") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets, dsBotDefault).name }) : defaultInfo.fallback || defaultInfo.error ? defaultInfo.description : t("The Bot runs on the default agent preset.");
+  const createPresetNote = presetError ? t("The preset list could not be loaded.") : pickedPreset === void 0 && inheritedPreset.pending ? t("Loading…") : agentPreset ? t("The Bot runs on the {name} agent preset.", { name: presetState(agentPreset, presets, dsBotDefault).name }) : defaultInfo.fallback || defaultInfo.error ? defaultInfo.description : t("The Bot runs on the default agent preset.");
   const worn = local && chosen !== "" && !ownLook ? agentAvatar(routeOf(chosen))?.image : void 0;
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look;
   const card = (0, import_react64.createElement)(
@@ -65218,7 +65281,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       "div",
       { className: "bt-field" },
       (0, import_react64.createElement)("span", { className: "bt-field-label" }, t("Agent preset")),
-      (0, import_react64.createElement)(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
+      (0, import_react64.createElement)(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setPickedPreset, onRefresh: refreshPresets, allowReselect: true, wide: true, portalRef }),
       (0, import_react64.createElement)("span", { className: createPresetError ? "bt-note bt-danger" : "bt-note", role: createPresetError ? "alert" : void 0 }, createPresetNote)
     ) : null,
     error ? (0, import_react64.createElement)("div", { className: "bt-error", role: "alert", style: { padding: 0 } }, error) : null,
@@ -74687,6 +74750,7 @@ var SEARCH_ENTRIES = [
   { id: "account", label: "Account", group: "Account", page: "account", icon: "account", keywords: "account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值" },
   { id: "general", label: "General", group: "General", page: "general", icon: "general", keywords: "basics language workspace 语言 工作区" },
   { id: "default-model", label: "Default model", group: "General", page: "general", icon: "general", keywords: "new bots model 默认模型" },
+  { id: "default-agent-preset", label: "Agent preset", group: "General", page: "general", icon: "general", keywords: "new bots team default preset 新建 默认预设" },
   { id: "enter-send", label: "Enter sends message", group: "General", page: "general", icon: "general", keywords: "input keyboard enter 回车 发送" },
   { id: "locations", label: "Locations", group: "General", page: "general", icon: "general", keywords: "team workspace data location folder path 目录 位置 文件夹 总工作区 数据位置" },
   { id: "network", label: "Proxy", group: "General", page: "general", icon: "general", requiresDesktopProxy: true, keywords: "network proxy http https socks socks5 pac system direct custom clash tun 代理 网络 系统代理 直连 自定义" },
@@ -76601,6 +76665,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
   const prefs = roster.prefs ?? {};
   const readOnly = Boolean(roster?.readOnly);
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === "agent");
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions);
   const [advancedOpen, setAdvancedOpen] = (0, import_react85.useState)(() => Boolean(openAdvanced));
   (0, import_react85.useEffect)(() => {
     if (openAdvanced) setAdvancedOpen(true);
@@ -76615,8 +76680,7 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
     ) : null,
     (0, import_react85.createElement)(
       SettingSection,
-      { key: "basics", title: t("Basics") },
-      basicDsh.includes("language") ? dshItem(dsh, "language") : null,
+      { key: "new-bots", title: t("New Bots") },
       (0, import_react85.createElement)(
         SettingRow,
         { label: t("Default model"), className: "bt-set-model", tour: "default-model" },
@@ -76633,6 +76697,26 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
         }),
         prefs.defaultBotModel ? (0, import_react85.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotModel: null })) }, t("Reset")) : null
       ),
+      (0, import_react85.createElement)(
+        SettingRow,
+        { label: t("Agent preset"), className: "bt-set-model" },
+        (0, import_react85.createElement)(AgentPresetMenu, {
+          value: prefs.defaultBotPreset,
+          presets,
+          dsBotDefault,
+          error: presetError,
+          onRefresh: refreshPresets,
+          onPick: (defaultBotPreset) => run2(actions.setPrefs({ defaultBotPreset })),
+          wide: true,
+          disabled: readOnly
+        }),
+        prefs.defaultBotPreset ? (0, import_react85.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotPreset: null })) }, t("Reset")) : null
+      )
+    ),
+    (0, import_react85.createElement)(
+      SettingSection,
+      { key: "basics", title: t("Basics") },
+      basicDsh.includes("language") ? dshItem(dsh, "language") : null,
       (0, import_react85.createElement)(
         SettingRow,
         { label: t("Enter sends message") },
@@ -89481,7 +89565,24 @@ function singleFlight(map, key, run2) {
 var import_react115 = require("react");
 var quoteMarkdown = (text) => text.replace(/\r\n?/gu, "\n").split("\n").map((line) => `> ${line}`).join("\n");
 var annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join("\n\n");
-var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
+var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
+function composeQuotedMessage(quotes, text = "") {
+  const parts = [];
+  for (const item of Array.isArray(quotes) ? quotes : []) {
+    const excerpt = typeof item?.quote === "string" ? item.quote.trim() : "";
+    if (excerpt === "") continue;
+    const note = typeof item?.note === "string" ? item.note : "";
+    parts.push(annotatedMessage(excerpt, note));
+  }
+  const body = typeof text === "string" ? text.trim() : "";
+  if (body !== "") parts.push(body);
+  return parts.join("\n\n");
+}
+function quotePreviewText(text, maxChars = 72) {
+  const compact2 = String(text ?? "").replace(/\s+/gu, " ").trim();
+  if (compact2.length <= maxChars) return compact2;
+  return `${compact2.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
 function insertAnnotation(inputActions, text, annotation) {
   const note = annotation.trim();
   if (typeof inputActions.insertAnnotation === "function") return inputActions.insertAnnotation(text, note);
@@ -89492,27 +89593,57 @@ ${note}
 
 `, inputActions.captureInsertion());
 }
-function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inputActions, useSession, useRoster, actions, t: hostT }) {
-  const enabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
+async function copyFallback(text) {
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return false;
+}
+function TextSelectionAction({
+  sessionId,
+  dismiss,
+  readText,
+  readCopyText,
+  clearSelection,
+  inputActions,
+  useSession,
+  useRoster,
+  actions,
+  t: hostT,
+  onCopy,
+  canQuote = true
+}) {
+  const sessionEnabled = useSession((state) => !state.removed && (state.subagent === null || state.subagent.address.mode === "continuable" && state.subagent.parentAvailable === true));
   const team = useRoster((state) => state.byId[sessionId] !== void 0 || state.roomsById[sessionId] !== void 0);
+  const allowQuote = Boolean(canQuote && sessionEnabled);
+  const allowAnnotate = Boolean(allowQuote && team);
   const [editing, setEditing] = (0, import_react115.useState)(false);
   const [excerpt, setExcerpt] = (0, import_react115.useState)(null);
   const [annotation, setAnnotation] = (0, import_react115.useState)("");
   const [sending, setSending] = (0, import_react115.useState)(false);
   const [closing, setClosing] = (0, import_react115.useState)(false);
+  const [copied, setCopied] = (0, import_react115.useState)(false);
   const field = (0, import_react115.useRef)(null);
   const pending = (0, import_react115.useRef)(false);
   const closeTimer = (0, import_react115.useRef)(null);
+  const mountedRef = (0, import_react115.useRef)(true);
   (0, import_react115.useEffect)(() => {
-    if (!enabled) dismiss();
-  }, [enabled, dismiss]);
+    if (!sessionEnabled && !onCopy) dismiss();
+  }, [sessionEnabled, onCopy, dismiss]);
   (0, import_react115.useEffect)(() => {
-    if (!team || !enabled || !editing) return;
+    if (!allowAnnotate || !editing) return;
     field.current?.focus();
     if (typeof window !== "undefined") window.dispatchEvent(new Event("resize"));
-  }, [team, enabled, editing]);
-  (0, import_react115.useEffect)(() => () => clearTimeout(closeTimer.current), []);
-  if (!enabled) return null;
+  }, [allowAnnotate, editing]);
+  (0, import_react115.useEffect)(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(closeTimer.current);
+    };
+  }, []);
+  if (!sessionEnabled && !onCopy) return null;
   const finish = () => {
     setClosing(true);
     clearTimeout(closeTimer.current);
@@ -89523,11 +89654,32 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     finish();
   };
   const closeNative = () => {
+    clearTimeout(closeTimer.current);
     clearSelection();
     dismiss();
   };
   const quoteText = () => excerpt ?? readText();
+  const copyOnly = async () => {
+    const text = typeof readCopyText === "function" ? readCopyText() : readText();
+    if (text === null || text === "") {
+      dismiss();
+      return;
+    }
+    try {
+      const ok = typeof onCopy === "function" ? await onCopy(text) : await copyFallback(text);
+      if (!mountedRef.current || ok === false) return;
+      setCopied(true);
+      clearTimeout(closeTimer.current);
+      closeTimer.current = setTimeout(() => {
+        if (!mountedRef.current) return;
+        clearSelection();
+        dismiss();
+      }, reducedMotion() ? 0 : 420);
+    } catch {
+    }
+  };
   const quoteOnly = () => {
+    clearTimeout(closeTimer.current);
     const text = readText();
     if (text === null) {
       dismiss();
@@ -89536,11 +89688,13 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     if (inputActions.insertQuote(text)) closeNative();
   };
   const startAnnotate = () => {
+    clearTimeout(closeTimer.current);
     const text = readText();
     if (text === null) {
       dismiss();
       return;
     }
+    setCopied(false);
     setExcerpt(text);
     setEditing(true);
   };
@@ -89564,16 +89718,18 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     setSending(true);
     try {
       await actions.send(sessionId, annotatedMessage(text, annotation));
+      if (!mountedRef.current) return;
       close();
     } catch (error) {
       actions.reportError(error, "text-annotation");
+      if (!mountedRef.current) return;
       setSending(false);
       pending.current = false;
       field.current?.focus();
     }
   };
   const onKeyDown = (event) => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       event.stopPropagation();
       close();
@@ -89586,33 +89742,34 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
     if (action === "add") add();
     else void send();
   };
-  if (!team) {
-    return (0, import_react115.createElement)("button", {
-      type: "button",
-      className: "bt-quote-plain",
-      "aria-label": hostT("quote.add"),
-      onPointerDown: (event) => event.preventDefault(),
-      onClick: quoteOnly
-    }, hostT("quote.add"));
-  }
-  if (!editing) {
+  if (!editing || !allowAnnotate) {
     return (0, import_react115.createElement)(
       "div",
-      { className: "bt-selection-actions" },
+      { className: "bt-selection-actions", role: "toolbar", "aria-label": allowQuote ? t("Quote") : t("Copy") },
       (0, import_react115.createElement)("button", {
         type: "button",
-        className: "bt-selection-action",
+        className: "bt-selection-action bt-selection-copy",
+        "aria-label": copied ? t("Copied") : t("Copy"),
+        "data-copied": copied || void 0,
+        onPointerDown: (event) => event.preventDefault(),
+        onClick: () => {
+          void copyOnly();
+        }
+      }, copied ? (0, import_react115.createElement)(CheckIcon) : (0, import_react115.createElement)(CopyIcon), (0, import_react115.createElement)("span", null, copied ? t("Copied") : t("Copy"))),
+      allowQuote ? (0, import_react115.createElement)("button", {
+        type: "button",
+        className: "bt-selection-action bt-selection-quote",
         "aria-label": hostT("quote.add"),
         onPointerDown: (event) => event.preventDefault(),
         onClick: quoteOnly
-      }, hostT("quote.add")),
-      (0, import_react115.createElement)("button", {
+      }, (0, import_react115.createElement)(QuoteIcon), (0, import_react115.createElement)("span", null, hostT("quote.add"))) : null,
+      allowAnnotate ? (0, import_react115.createElement)("button", {
         type: "button",
         className: "bt-selection-action bt-quote-annotate",
         "aria-label": t("Annotate"),
         onPointerDown: (event) => event.preventDefault(),
         onClick: startAnnotate
-      }, t("Annotate"))
+      }, (0, import_react115.createElement)(PencilIcon), (0, import_react115.createElement)("span", null, t("Annotate"))) : null
     );
   }
   return (0, import_react115.createElement)(
@@ -89630,13 +89787,17 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
         }
       }
     },
-    (0, import_react115.createElement)("label", { className: "bt-annotation-label", htmlFor: "bt-annotation-field" }, t("Annotation")),
-    (0, import_react115.createElement)("blockquote", { className: "bt-annotation-quote" }, quoteText()),
+    (0, import_react115.createElement)(
+      "blockquote",
+      { className: "bt-annotation-quote" },
+      (0, import_react115.createElement)("span", { className: "bt-annotation-mark", "aria-hidden": true }, "“"),
+      (0, import_react115.createElement)("span", { className: "bt-annotation-quote-text" }, quoteText())
+    ),
     (0, import_react115.createElement)("textarea", {
       id: "bt-annotation-field",
       ref: field,
       value: annotation,
-      rows: 3,
+      rows: 2,
       placeholder: t("Add an annotation…"),
       "aria-label": t("Annotation"),
       disabled: sending || closing,
@@ -89655,23 +89816,29 @@ function TextSelectionAction({ sessionId, dismiss, readText, clearSelection, inp
   );
 }
 var ANNOTATION_CSS = `
-.bt-selection-actions{display:inline-flex;align-items:stretch;overflow:hidden;border-radius:10px;background:var(--dsw-alias-button-floating-fill,var(--bt-card));border:1px solid var(--bt-line-2);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .12s ease-out}
-.bt-selection-action{display:inline-flex;align-items:center;gap:5px;height:30px;border:0;border-radius:0;margin:0;padding:0 12px;background:transparent;color:var(--dsw-alias-label-primary,var(--bt-ink));font:500 13px/18px var(--bt-font);cursor:pointer;white-space:nowrap;touch-action:manipulation;transition:background-color .12s ease}
+.bt-selection-actions{display:inline-flex;align-items:stretch;overflow:hidden;border-radius:10px;background:var(--dsw-alias-button-floating-fill,var(--bt-card));border:.5px solid var(--bt-line-2);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .12s ease-out}
+.bt-selection-action{display:inline-flex;align-items:center;gap:5px;height:32px;border:0;border-radius:0;margin:0;padding:0 11px;background:transparent;color:var(--dsw-alias-label-primary,var(--bt-ink));font:500 12.5px/18px var(--bt-font);cursor:pointer;white-space:nowrap;touch-action:manipulation;transition:background-color .12s ease,color .12s ease}
+.bt-selection-action svg{width:13.5px;height:13.5px;flex:none;color:var(--bt-ink-2);transition:color .12s ease}
+.bt-selection-action:hover svg,.bt-selection-action:focus-visible svg{color:var(--bt-ink)}
+.bt-selection-action.bt-selection-quote svg{color:var(--bt-accent)}
+.bt-selection-action[data-copied]{color:var(--bt-green)}
+.bt-selection-action[data-copied] svg{color:var(--bt-green)}
 .bt-selection-action:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
-.bt-selection-action+.bt-selection-action{border-left:1px solid var(--bt-line)}
+.bt-selection-action+.bt-selection-action{border-left:.5px solid var(--bt-line)}
 .bt-selection-action:focus-visible,.bt-selection-action:hover{background:var(--dsw-alias-button-floating-hover,var(--bt-hover))}
-.bt-quote-plain{corner-shape:round;background:var(--dsw-alias-button-floating-fill,var(--bt-card));--dsw-elevation-stroke-color:var(--dsw-alias-border-l3);box-shadow:var(--dsw-elevation-panel,var(--bt-glass-shadow));color:var(--dsw-alias-label-primary,var(--bt-ink));font:var(--dsw-font-xs-13,13px var(--bt-font));cursor:pointer;border:none;border-radius:999px;padding:5px 10px}
-.bt-quote-plain:focus-visible,.bt-quote-plain:hover{background:var(--dsw-alias-button-floating-hover,var(--bt-hover))}
-.bt-annotation{display:flex;flex-direction:column;gap:8px;width:min(360px,calc(100vw - 32px));box-sizing:border-box;padding:12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);border-radius:12px;box-shadow:var(--bt-glass-shadow);color:var(--bt-ink);font:13px/18px var(--bt-font);animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .14s ease-out}
+.bt-annotation{display:flex;flex-direction:column;gap:8px;width:min(368px,calc(100vw - 32px));box-sizing:border-box;padding:10px 12px 12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);border-radius:12px;box-shadow:var(--bt-dialog-shadow,var(--bt-glass-shadow));color:var(--bt-ink);font:13px/18px var(--bt-font);animation:bt-annotation-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-annotation-veil .14s ease-out}
 .bt-annotation[data-leaving]{animation:bt-annotation-out .16s cubic-bezier(.22,1,.36,1) forwards;pointer-events:none}
-.bt-annotation-label{font:500 12px/16px var(--bt-font);color:var(--bt-ink-2)}
-.bt-annotation-quote{margin:0;padding:6px 10px;border-left:2px solid var(--bt-accent);border-radius:6px;background:var(--bt-tag-bg);color:var(--bt-ink-2);font:12px/16px var(--bt-font);white-space:pre-wrap;overflow-wrap:anywhere;max-height:96px;overflow:auto}
-.bt-annotation textarea{display:block;resize:vertical;width:100%;min-height:84px;max-height:180px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;outline:none;background:var(--bt-main);color:var(--bt-ink);font:14px/22px var(--bt-font)}
+.bt-annotation-quote{margin:0;padding:7px 10px;display:flex;align-items:flex-start;gap:6px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 9%,transparent);border:.5px solid color-mix(in srgb,var(--bt-accent) 18%,transparent);color:color-mix(in srgb,var(--bt-accent) 62%,var(--bt-ink));font:12.5px/18px var(--bt-font);max-height:88px;overflow:auto}
+body[data-ds-dark-theme] .bt-annotation-quote{background:color-mix(in srgb,var(--bt-accent) 16%,transparent);border-color:color-mix(in srgb,var(--bt-accent) 26%,transparent);color:color-mix(in srgb,var(--bt-accent) 34%,var(--bt-ink))}
+.bt-annotation-mark{flex:none;font:700 17px/16px Georgia,"Times New Roman",serif;color:var(--bt-accent);margin-top:2px;user-select:none}
+.bt-annotation-quote-text{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.bt-annotation textarea{display:block;resize:vertical;width:100%;min-height:68px;max-height:160px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--bt-line);border-radius:10px;outline:none;background:var(--bt-main);color:var(--bt-ink);font:13.5px/20px var(--bt-font);transition:border-color .12s ease,box-shadow .12s ease}
 .bt-annotation textarea:focus{border-color:var(--bt-accent);box-shadow:0 0 0 2px var(--bt-accent-soft)}
 .bt-annotation textarea::placeholder{color:var(--bt-ink-3)}
-.bt-annotation-actions{display:flex;justify-content:flex-end;gap:8px}
-.bt-annotation-actions button{height:28px;border:1px solid var(--bt-line-2);border-radius:999px;padding:0 12px;background:var(--bt-main);color:var(--bt-ink);font:12px/16px var(--bt-font);cursor:pointer;touch-action:manipulation}
+.bt-annotation-actions{display:flex;justify-content:flex-end;gap:6px}
+.bt-annotation-actions button{height:28px;border:.5px solid var(--bt-line-2);border-radius:999px;padding:0 12px;background:var(--bt-main);color:var(--bt-ink);font:500 12px/16px var(--bt-font);cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,filter .12s ease}
 .bt-annotation-actions button:hover{background:var(--bt-hover)}
+.bt-annotation-actions button:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-annotation-actions .bt-annotation-send{background:var(--bt-accent);border-color:var(--bt-accent);color:var(--bt-accent-ink)}
 .bt-annotation-actions .bt-annotation-send:hover{filter:brightness(1.06)}
 .bt-annotation-actions button:disabled{opacity:.55;cursor:default}

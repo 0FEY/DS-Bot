@@ -2,7 +2,7 @@
 // Each live Session has its own process and resumable thread. Turns stream
 // item notifications back.
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
-import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, probeEnv, spawnAgent, terminateChild } from './discover.js'
+import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutableForLaunch, probeEnv, spawnAgent, terminateChild } from './discover.js'
 import { bareToolName, isMetaToolCall, sortEfforts } from './engines.js'
 import { stdioBridgePath } from './mcp-bridge.js'
 
@@ -64,7 +64,11 @@ export class CodexEngine {
     // A peer exists before its handshake has finished; other callers wait for it.
     if (this.starting !== undefined) return this.starting
     if (this.peer !== undefined) return this.peer
-    const starting = this.startPeer({ probe })
+    const bin = findEngineExecutableForLaunch(this.engine, this.findExecutable)
+    const starting = bin instanceof Promise ? bin.then(path => {
+      if (this.starting !== starting) throw Object.assign(new Error(`${this.engine.name} closed while starting`), { code: 'LOCAL_AGENT_EXIT' })
+      return this.startPeer({ probe, bin: path })
+    }) : this.startPeer({ probe, bin })
     this.starting = starting
     try {
       return await starting
@@ -73,9 +77,9 @@ export class CodexEngine {
     }
   }
 
-  async startPeer({ probe = false } = {}) {
-    const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
+  async startPeer({ probe, bin }) {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.bin = bin
     const child = spawnAgent(bin, this.engine.args ?? [], {
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
       stdio: ['pipe', 'pipe', 'inherit'],
