@@ -1,8 +1,10 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, readFileSync } from 'node:fs'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createRuntime } from '../index.js'
+import { fakeContext } from './fake-ctx.js'
 import { install as installCoordDb } from '../src/host/coordination-db.js'
 import { install as installStore } from '../src/host/store.js'
 import { install as installAdapter, inspectDeliveryStatusFromEvents, createPersistedSessionFileProbe } from '../src/host/dsh-adapter.js'
@@ -1758,5 +1760,130 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
 
     for (const resolve of fillerResolvers) resolve(false)
     await Promise.all(fillers)
+  })
+
+  it('note_bot honors dispatchNote lease refusal and never appends notes or records delivered:true after state.lock token swap', async () => {
+    const startTeam = async ({ resolveWriterAgent } = {}) => {
+      const home = makeHome()
+      writeFileSync(join(home, 'state.json'), JSON.stringify({
+        version: 1,
+        mainBotIds: ['chief'],
+        bots: {
+          chief: { id: 'chief', sessionId: 'chief', name: 'Chief', role: 'Lead', instructions: '', createdAt: 1 },
+          writer: { id: 'writer', sessionId: 'writer', name: 'Writer', role: 'Writer', instructions: '', createdAt: 2 },
+        },
+        rooms: {},
+        exchanges: [],
+        exchangeTurns: {},
+        questions: {},
+      }))
+      const writerAgent = makeFakeAgent('writer', { zeroWakeNote: true })
+      const chiefAgent = makeFakeAgent('chief', { zeroWakeNote: true })
+      const agentsMap = new Map(resolveWriterAgent ? [['chief', chiefAgent]] : [['chief', chiefAgent], ['writer', writerAgent]])
+      const ctx = fakeContext()
+      Object.assign(ctx, {
+        llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+        workspaceRegistry: {
+          get: () => undefined,
+          resolveByPath: async () => undefined,
+          create: async path => ({ id: 'w1', path }),
+          archiveSession: async () => {},
+        },
+        sessionController: {
+          capabilities: { zeroWakeNote: true },
+          create: async () => ({ sessionId: 's1' }),
+          resolveAgent: async (sessionId) => {
+            if (sessionId === 'writer' && resolveWriterAgent) return { agent: await resolveWriterAgent(writerAgent) }
+            return { agent: agentsMap.get(sessionId) ?? makeFakeAgent(sessionId, { zeroWakeNote: true }) }
+          },
+          selectModel: async () => {},
+          page: async () => ({ records: [], hasMore: false }),
+        },
+        sessionTitle: { rename: async () => {} },
+        sessions: { flush: async () => {}, messageProjections: [], get: id => agentsMap.get(id)?.session },
+      })
+      ctx.get = key => (key === 'agents' ? agentsMap : undefined)
+      const rt = createRuntime(ctx, { home })
+      await rt.load()
+      // Seed fg:writer ahead of time so ensureForegroundWorkForBot takes the read-only SELECT path.
+      rt.ensureForegroundWorkForBot('writer')
+      const noteBot = rt.teamTools.find(d => d.name === 'note_bot')
+      return { home, ctx, rt, writerAgent, noteBot }
+    }
+
+    // 1. state.lock token swapped BEFORE note_bot (without refresh -> rt.readOnly() is still undefined).
+    {
+      const { home, ctx, rt, writerAgent, noteBot } = await startTeam()
+      try {
+        writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-writer', since: Date.now() }))
+        assert.equal(rt.readOnly(), undefined, 'cached readOnly() is still undefined right after external lock swap')
+        await assert.rejects(
+          () => noteBot.execute({ to: 'Writer', note: 'Must not be delivered after lock swap' }, { agent: { id: 'chief' } }),
+          err => err?.code === 'ELOCKLOST' && err?.delivered === false,
+        )
+        assert.equal(writerAgent.notes.length, 0, 'appendNote must never be called after lock swap')
+        assert.equal(rt.coordDb.listInbox('fg:writer', { unreadOnly: true }).length, 0, 'SQLite inbox must remain empty')
+        assert.deepEqual(rt.exchangesOf('chief', 'writer'), [], 'pair exchanges must not record an undelivered note')
+        const ledgerDir = join(home, 'ledger')
+        const ledgerFiles = existsSync(ledgerDir) ? readdirSync(ledgerDir).filter(f => f.startsWith('pair-')) : []
+        assert.deepEqual(ledgerFiles, [], 'no pair-*.jsonl delivered record may be written on disk')
+      } finally {
+        await ctx.dispose()
+      }
+    }
+
+    // 2. state.lock token swapped MID-resolveAgent (after SQLite enqueue, before appendNote).
+    {
+      let enteredResolve
+      let releaseResolve
+      const resolveReady = new Promise(resolve => { enteredResolve = resolve })
+      const { home, ctx, rt, writerAgent, noteBot } = await startTeam({
+        resolveWriterAgent: async (agent) => {
+          enteredResolve()
+          await new Promise(resolve => { releaseResolve = resolve })
+          return agent
+        },
+      })
+      try {
+        const pending = noteBot.execute({ to: 'Writer', note: 'Note racing mid-resolveAgent lock swap' }, { agent: { id: 'chief' } })
+        await resolveReady
+        writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'other-writer', since: Date.now() }))
+        releaseResolve()
+        await assert.rejects(
+          () => pending,
+          err => err?.code === 'ELOCKLOST' && err?.delivered === false,
+        )
+        assert.equal(writerAgent.notes.length, 0, 'appendNote must be blocked after mid-resolveAgent lock loss')
+        assert.deepEqual(rt.exchangesOf('chief', 'writer'), [], 'old host must not record delivered:true in pair ledger after losing lease')
+        const ledgerDir = join(home, 'ledger')
+        const pairLines = existsSync(ledgerDir)
+          ? readdirSync(ledgerDir)
+              .filter(f => f.startsWith('pair-'))
+              .flatMap(f => readFileSync(join(ledgerDir, f), 'utf8').trim().split('\n').filter(Boolean))
+          : []
+        assert.deepEqual(pairLines, [], 'no delivered event may be written to pair-*.jsonl after mid-dispatch lock loss')
+      } finally {
+        await ctx.dispose()
+      }
+    }
+
+    // 3. Explicit { delivered: false, queuedInDb: false } refusal from dispatchNote fails honestly without recording delivered.
+    {
+      const { home, ctx, rt, writerAgent, noteBot } = await startTeam()
+      try {
+        rt.dispatchNote = async () => ({ delivered: false, queuedInDb: false, idempotencyKey: 'refused-note' })
+        await assert.rejects(
+          () => noteBot.execute({ to: 'Writer', note: 'Refused silent note' }, { agent: { id: 'chief' } }),
+          err => err?.code === 'bot/note-not-delivered' && err?.delivered === false,
+        )
+        assert.equal(writerAgent.notes.length, 0)
+        assert.deepEqual(rt.exchangesOf('chief', 'writer'), [])
+        const ledgerDir = join(home, 'ledger')
+        const pairFiles = existsSync(ledgerDir) ? readdirSync(ledgerDir).filter(f => f.startsWith('pair-')) : []
+        assert.deepEqual(pairFiles, [])
+      } finally {
+        await ctx.dispose()
+      }
+    }
   })
 })

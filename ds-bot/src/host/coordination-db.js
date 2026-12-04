@@ -868,7 +868,7 @@ export function openCoordinationDb({
         { dbPath, lockPath: recoverLockPath },
       )
     }
-    const lock = homeLock(recoverLockPath, { now, processStart: recoveryProcessStart })
+    const lock = homeLock(recoverLockPath, { now, processStart: recoveryProcessStart, onWarn })
     let conflict
     try {
       conflict = lock.claim()

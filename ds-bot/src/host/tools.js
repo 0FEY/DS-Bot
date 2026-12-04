@@ -467,7 +467,23 @@ export function install(rt) {
         ...(workRef ? { workRef } : {}),
       },
     })
-    const fgWork = writableCoordDb() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
+    const dispatchLease = rt.teamWriteLease?.()
+    const hasLiveWriteLease = () => {
+      if (rt.readOnly?.() !== undefined) return false
+      if (typeof rt.teamWriteLease !== 'function') return true
+      if (dispatchLease === undefined) return false
+      if (typeof rt.assertTeamWriteLease === 'function') {
+        try {
+          rt.assertTeamWriteLease(dispatchLease)
+        } catch {
+          return false
+        }
+      } else if (rt.teamWriteLease() === undefined) {
+        return false
+      }
+      return true
+    }
+    const fgWork = writableCoordDb() && hasLiveWriteLease() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
     const notePayload = {
       role,
       text,
@@ -481,7 +497,7 @@ export function install(rt) {
       exchangeId,
     }
     if (typeof rt.dispatchNote === 'function') {
-      await rt.dispatchNote(targetAddr, message, {
+      const dispatchResult = await rt.dispatchNote(targetAddr, message, {
         ...(fgWork ? { workId: fgWork.workId } : {}),
         ...(resolvedSession ? { sessionId: resolvedSession } : {}),
         senderAddress: senderAddress ?? (senderId ? foregroundAddress(senderId) : 'system:user'),
@@ -491,6 +507,30 @@ export function install(rt) {
         bodyPreview: oneLine(text, 400),
         payload: notePayload,
       })
+      const deliveredNow = dispatchResult === undefined
+        ? true
+        : (dispatchResult === true || dispatchResult?.delivered === true)
+      const queuedInDb = dispatchResult?.queuedInDb === true
+      const leaseStillValid = hasLiveWriteLease()
+      if (!deliveredNow && !queuedInDb) {
+        const readOnlyReason = rt.readOnly?.()
+        const error = new Error(
+          readOnlyReason !== undefined
+            ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+            : !leaseStillValid
+              ? 'Not sent: silent note could not be delivered because this host lost the team write lease.'
+              : 'Not sent: silent note could not be delivered to the target Bot.',
+        )
+        error.code = readOnlyReason !== undefined ? 'bot/read-only' : (!leaseStillValid ? 'ELOCKLOST' : 'bot/note-not-delivered')
+        error.delivered = false
+        throw error
+      }
+      if (!leaseStillValid) {
+        const error = new Error('Not sent: silent note delivery could not be finalized because this host lost the team write lease.')
+        error.code = 'ELOCKLOST'
+        error.delivered = deliveredNow
+        throw error
+      }
       void Promise.resolve(rt.recordPairExchange?.({
         id: exchangeId,
         from: senderId,
@@ -501,8 +541,20 @@ export function install(rt) {
         workRef,
         length,
         files,
+        delivered: deliveredNow || queuedInDb,
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       return exchangeId
+    }
+    if (!hasLiveWriteLease()) {
+      const readOnlyReason = rt.readOnly?.()
+      const error = new Error(
+        readOnlyReason !== undefined
+          ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+          : 'Not sent: silent note could not be delivered because this host lost the team write lease.',
+      )
+      error.code = readOnlyReason !== undefined ? 'bot/read-only' : 'ELOCKLOST'
+      error.delivered = false
+      throw error
     }
     if (fgWork !== undefined) {
       rt.coordDb.receiveMessage({

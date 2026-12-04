@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -1213,6 +1214,78 @@ test('corrupt recovery enforces exclusive recover.lock, writeFence, recovery-loc
     assert.equal(readFileSync(dbPath, 'utf8'), originalPayload, 'file must not be unlinked when inode is 0n')
     assert.equal(readdirSync(dirZeroIno).some(name => name.startsWith('coordination.sqlite.corrupt-')), true, 'backup must still be preserved')
     assert.equal(existsSync(`${dbPath}.recover.lock`), false)
+  }
+})
+
+test('real 2-process concurrent corrupt recovery behind stale recover.lock preserves single recovery and healthy DB', async () => {
+  const dir = tempDir('dsb-coord-2proc-recover-')
+  const dbPath = join(dir, 'coordination.sqlite')
+  const lockPath = `${dbPath}.recover.lock`
+  const coordModule = new URL('../src/host/coordination-db.js', import.meta.url).href
+
+  writeFileSync(dbPath, 'not a valid sqlite file — corrupt payload for 2-proc race!!!')
+  writeFileSync(lockPath, JSON.stringify({
+    pid: 99999999,
+    host: hostname(),
+    token: 'dead-rec',
+    since: Date.now() - 120_000,
+  }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(lockPath, old, old)
+
+  const goAt = Date.now() + 150
+  const runWorker = workerId => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { openCoordinationDb } from ${JSON.stringify(coordModule)}
+      const goAt = ${goAt}
+      while (Date.now() < goAt) {}
+      let warnings = 0
+      try {
+        const db = openCoordinationDb({
+          path: ${JSON.stringify(dbPath)},
+          onWarn: () => { warnings += 1 },
+        })
+        db.createWork({ workId: ${JSON.stringify(`work-from-${workerId}`)}, botId: 'botA', kind: 'task' })
+        db.close()
+        process.stdout.write(JSON.stringify({ ok: true, workerId: ${JSON.stringify(workerId)}, warnings }))
+      } catch (error) {
+        process.stdout.write(JSON.stringify({ ok: false, workerId: ${JSON.stringify(workerId)}, code: error?.code ?? null, message: error?.message ?? String(error) }))
+      }
+    `], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.once('error', reject)
+    child.once('exit', (code) => {
+      if (code !== 0) reject(new Error(`worker ${workerId} exited ${code}: ${stderr}`))
+      else resolve(JSON.parse(stdout))
+    })
+  })
+
+  const results = await Promise.all([runWorker('A'), runWorker('B')])
+  const succeeded = results.filter(r => r.ok)
+  const failed = results.filter(r => !r.ok)
+  assert.ok(succeeded.length >= 1, `at least one process must succeed: ${JSON.stringify(results)}`)
+  for (const f of failed) {
+    assert.equal(f.code, 'coordination/recovery_in_progress', `contending loser must fail cleanly with recovery_in_progress, got ${JSON.stringify(f)}`)
+  }
+  const recoverWarnings = succeeded.reduce((sum, r) => sum + r.warnings, 0)
+  assert.equal(recoverWarnings, 1, `exactly one process may execute corrupt reset (warnings=${recoverWarnings}, results=${JSON.stringify(results)})`)
+
+  const files = readdirSync(dir)
+  const corruptBackups = files.filter(name => name.startsWith('coordination.sqlite.corrupt-'))
+  assert.equal(corruptBackups.length, 1, `expected exactly 1 corrupt backup file, got ${JSON.stringify(corruptBackups)}`)
+  assert.equal(existsSync(lockPath), false, 'recover.lock must be cleaned up')
+  assert.deepEqual(files.filter(name => name.includes('.reclaim')), [], 'no leftover reclaim guard files')
+
+  const verify = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.equal(verify.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    const works = verify.prepare('SELECT work_id FROM works').all().map(r => r.work_id).sort()
+    assert.deepEqual(works, succeeded.map(r => `work-from-${r.workerId}`).sort())
+  } finally {
+    verify.close()
   }
 })
 

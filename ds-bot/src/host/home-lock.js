@@ -20,8 +20,8 @@
 // The token, not the pid, decides ownership: a holder that finds another token has lost
 // the lock.
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, ftruncateSync, openSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { hostname } from 'node:os'
 import { win32 } from 'node:path'
@@ -241,6 +241,24 @@ process.once('exit', () => {
   }
 })
 
+const safeTokenKey = (tokenValue) => {
+  if (typeof tokenValue === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(tokenValue)) {
+    return tokenValue
+  }
+  return createHash('sha256').update(String(tokenValue ?? '')).digest('hex').slice(0, 24)
+}
+
+const reclaimGuardKey = (holder, targetStat) => {
+  if (holder !== null && typeof holder === 'object' && typeof holder.token === 'string' && holder.token !== '') {
+    return `t-${safeTokenKey(holder.token)}`
+  }
+  if (holder === null) {
+    const id = targetStat ? `${targetStat.size}:${Math.trunc(targetStat.mtimeMs)}` : 'raw'
+    return `corrupt-${createHash('sha256').update(id).digest('hex').slice(0, 16)}`
+  }
+  return `legacy-${createHash('sha256').update(JSON.stringify(holder)).digest('hex').slice(0, 16)}`
+}
+
 export function homeLock(path, {
   staleMs = 60_000,
   beatMs = 15_000,
@@ -250,6 +268,7 @@ export function homeLock(path, {
   now = Date.now,
   platform = process.platform,
   processStart = processStartDefault,
+  onWarn = (...args) => console.warn(...args),
 } = {}) {
   const token = randomUUID()
   let timer
@@ -257,15 +276,20 @@ export function homeLock(path, {
   let startKnown = false
 
   // undefined: no lock file; null: a file that does not parse (being written right now).
-  const read = () => {
+  const readAt = (filePath) => {
     try {
-      return JSON.parse(readFileSync(path, 'utf8'))
+      return JSON.parse(readFileSync(filePath, 'utf8'))
     } catch (error) {
       return error?.code === 'ENOENT' ? undefined : null
     }
   }
-  const age = () => {
-    try { return now() - statSync(path).mtimeMs } catch { return Infinity }
+  const read = () => readAt(path)
+  const statAt = (filePath) => {
+    try { return statSync(filePath) } catch { return undefined }
+  }
+  const ageAt = (filePath) => {
+    const st = statAt(filePath)
+    return st === undefined ? Infinity : now() - st.mtimeMs
   }
   const startOf = (target) => {
     try {
@@ -292,13 +316,14 @@ export function homeLock(path, {
     return ownStart
   }
 
-  const live = (holder) => {
+  const liveAt = (filePath, holder) => {
     if (holder === undefined) return false
-    if (holder === null) return age() < staleMs
-    if (holder.host !== host) return age() < staleMs
+    if (holder === null || typeof holder !== 'object') return ageAt(filePath) < staleMs
+    if (holder.released === true) return false
+    if (holder.host !== host) return ageAt(filePath) < staleMs
     if (holder.pid === pid) return false
     if (!isAlive(holder.pid)) return false
-    if (age() < staleMs) return true
+    if (ageAt(filePath) < staleMs) return true
     // The pid is alive but the heartbeat stopped: either the holder is stalled (heavy
     // load, a machine just woken), it is dead and an unrelated process now owns the pid,
     // or it exited and sits unreaped as a zombie (where kill(pid, 0) still succeeds).
@@ -318,7 +343,11 @@ export function homeLock(path, {
     // A lock from before process identities: the heartbeat alone decides, as it always did.
     return false
   }
-  const owns = () => read()?.token === token
+  const live = holder => liveAt(path, holder)
+  const owns = () => {
+    const current = read()
+    return current?.token === token && current?.released !== true
+  }
 
   const beat = () => {
     if (!owns()) {
@@ -333,47 +362,269 @@ export function homeLock(path, {
     timer = undefined
   }
 
+  const makeRecord = () => {
+    // The process identity is read at most once per process — the one fork on macOS
+    // and Windows — when the lock is written, never per heartbeat.
+    const record = { pid, host, token, since: now() }
+    const start = ownProcessStart()
+    if (start !== undefined) record.pidStart = start
+    return record
+  }
+
+  const activateHeld = () => {
+    stop()
+    timer = setInterval(beat, beatMs)
+    timer.unref?.()
+    held.add(release)
+  }
+
+  const tryCreateLock = () => {
+    try {
+      writeFileSync(path, JSON.stringify(makeRecord()), { flag: 'wx' })
+      activateHeld()
+      return true
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      return false
+    }
+  }
+
+  const createExclusiveFile = (filePath, payload) => {
+    let fd
+    try {
+      fd = openSync(filePath, 'wx')
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false
+      throw error
+    }
+    try {
+      writeSync(fd, JSON.stringify(payload), undefined, 'utf8')
+      return true
+    } catch (error) {
+      try { closeSync(fd) } catch {}
+      fd = undefined
+      try { unlinkSync(filePath) } catch {}
+      throw error
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch {}
+      }
+    }
+  }
+
+  const sameLockTarget = (expected, current, expectedStat, currentStat) => {
+    if (current === undefined) return false
+    if (expected === null) {
+      if (current !== null) return false
+      if (expectedStat && currentStat) {
+        if (expectedStat.ino && currentStat.ino && (expectedStat.dev !== currentStat.dev || expectedStat.ino !== currentStat.ino)) {
+          return false
+        }
+        if (expectedStat.mtimeMs !== currentStat.mtimeMs || expectedStat.size !== currentStat.size) {
+          return false
+        }
+      }
+      return true
+    }
+    if (current === null) return false
+    if (typeof expected?.token === 'string' && expected.token !== '') {
+      return current?.token === expected.token
+    }
+    return JSON.stringify(current) === JSON.stringify(expected)
+  }
+
+  const markReleasedAt = (filePath, expectedToken) => {
+    let fd
+    try {
+      fd = openSync(filePath, 'r+')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 'gone'
+      throw error
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(fd, 'utf8'))
+      if (parsed?.token !== expectedToken) return 'replaced'
+      if (parsed.released === true) return 'marked'
+      const payload = Buffer.from(JSON.stringify({ ...parsed, released: true, releasedAt: now() }), 'utf8')
+      ftruncateSync(fd, 0)
+      writeSync(fd, payload, 0, payload.length, 0)
+      return 'marked'
+    } finally {
+      try { closeSync(fd) } catch {}
+    }
+  }
+
+  const cleanupGuardFile = (guardPath, expectedToken) => {
+    if (readAt(guardPath)?.token !== expectedToken) return
+    try {
+      unlinkSync(guardPath)
+    } catch (error) {
+      if (error?.code === 'ENOENT') return
+      try { markReleasedAt(guardPath, expectedToken) } catch {}
+    }
+  }
+
+  const tryRemoveDeadGuard = (guardPath, guardHolder, guardStat) => {
+    const clearKey = reclaimGuardKey(guardHolder, guardStat)
+    const clearPath = `${path}.reclaim-clear.${clearKey}`
+    const clearToken = randomUUID()
+    const clearRecord = {
+      pid,
+      host,
+      token: clearToken,
+      targetToken: guardHolder?.token ?? null,
+      at: now(),
+      ...(ownProcessStart() !== undefined ? { pidStart: ownProcessStart() } : {}),
+    }
+    let acquired = false
+    try {
+      acquired = createExclusiveFile(clearPath, clearRecord)
+    } catch {
+      return false
+    }
+    if (!acquired) {
+      const clearHolder = readAt(clearPath)
+      if (!liveAt(clearPath, clearHolder) && ageAt(clearPath) >= staleMs) {
+        const currentClear = readAt(clearPath)
+        if (!liveAt(clearPath, currentClear) && sameLockTarget(clearHolder, currentClear)) {
+          try { unlinkSync(clearPath) } catch {}
+        }
+      }
+      return false
+    }
+    try {
+      const currentGuard = readAt(guardPath)
+      const currentGuardStat = statAt(guardPath)
+      if (!liveAt(guardPath, currentGuard) && sameLockTarget(guardHolder, currentGuard, guardStat, currentGuardStat)) {
+        try {
+          unlinkSync(guardPath)
+          return true
+        } catch (error) {
+          return error?.code === 'ENOENT'
+        }
+      }
+      return false
+    } finally {
+      cleanupGuardFile(clearPath, clearToken)
+    }
+  }
+
+  // Atomically reclaim a dead/stale/released lock file behind a per-target exclusive
+  // guard (`O_CREAT | O_EXCL`). Only the single process that creates the guard may
+  // re-verify `path` still holds the dead target and unlink it — preventing two
+  // concurrent reclaimers from deleting each other's newly acquired live lock.
+  const tryReclaimStale = (holder, holderStat) => {
+    const guardKey = reclaimGuardKey(holder, holderStat)
+    const guardPath = `${path}.reclaim.${guardKey}`
+    const reclaimToken = randomUUID()
+    const guardRecord = {
+      pid,
+      host,
+      token: reclaimToken,
+      targetToken: holder?.token ?? null,
+      at: now(),
+      ...(ownProcessStart() !== undefined ? { pidStart: ownProcessStart() } : {}),
+    }
+    const acquired = createExclusiveFile(guardPath, guardRecord)
+    if (!acquired) {
+      const guardHolder = readAt(guardPath)
+      if (guardHolder === undefined) return 'retry'
+      if (liveAt(guardPath, guardHolder)) {
+        return guardHolder
+      }
+      const guardStat = statAt(guardPath)
+      if (tryRemoveDeadGuard(guardPath, guardHolder, guardStat)) {
+        return 'retry'
+      }
+      return guardHolder ?? {}
+    }
+    try {
+      const current = read()
+      if (current === undefined) {
+        return tryCreateLock() ? 'claimed' : 'retry'
+      }
+      const currentStat = holder === null ? statAt(path) : undefined
+      if (!live(current) && sameLockTarget(holder, current, holderStat, currentStat)) {
+        try {
+          unlinkSync(path)
+        } catch (error) {
+          if (error?.code !== 'ENOENT') return current ?? {}
+        }
+        return tryCreateLock() ? 'claimed' : 'retry'
+      }
+      return 'retry'
+    } finally {
+      cleanupGuardFile(guardPath, reclaimToken)
+    }
+  }
+
   // Take the lock if it is free or its holder is gone. Returns undefined when this
   // process holds it, else what the lock file says about the holder.
   function claim() {
     if (owns()) return undefined
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        // The process identity is read at most once per process — the one fork on macOS
-        // and Windows — when the lock is written, never per heartbeat.
-        const record = { pid, host, token, since: now() }
-        const start = ownProcessStart()
-        if (start !== undefined) record.pidStart = start
-        writeFileSync(path, JSON.stringify(record), { flag: 'wx' })
-        stop()
-        timer = setInterval(beat, beatMs)
-        timer.unref?.()
-        held.add(release)
-        return undefined
-      } catch (error) {
-        if (error?.code !== 'EEXIST') throw error
-      }
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (tryCreateLock()) return undefined
       const holder = read()
+      if (holder === undefined) continue
       if (live(holder)) return holder ?? {}
-      const current = read()
-      const unchanged = holder === null
-        ? current === null
-        : holder?.token !== undefined
-          ? current?.token === holder.token
-          : JSON.stringify(current) === JSON.stringify(holder)
-      if (unchanged) {
-        try { unlinkSync(path) } catch {}
-      }
+      const holderStat = holder === null ? statAt(path) : undefined
+      const reclaimed = tryReclaimStale(holder, holderStat)
+      if (reclaimed === 'claimed') return undefined
+      if (reclaimed === 'retry') continue
+      const latest = read()
+      return latest !== undefined && live(latest) ? latest : (reclaimed ?? latest ?? {})
     }
     return read() ?? {}
   }
 
   function release() {
     stop()
-    held.delete(release)
-    if (owns()) {
-      try { unlinkSync(path) } catch {}
+    const current = read()
+    if (current?.token !== token) {
+      held.delete(release)
+      return true
     }
+    let unlinkError
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        unlinkSync(path)
+        held.delete(release)
+        return true
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          held.delete(release)
+          return true
+        }
+        unlinkError = error
+        if (read()?.token !== token) {
+          held.delete(release)
+          return true
+        }
+      }
+    }
+    // Unlink failed transiently (e.g. Windows AV holding a handle with EPERM/EBUSY).
+    // Mark our lock file as released in place so other processes can reclaim it
+    // immediately even while this process's PID stays alive.
+    try {
+      const status = markReleasedAt(path, token)
+      if (status === 'gone' || status === 'replaced') {
+        held.delete(release)
+        return true
+      }
+      onWarn?.(
+        'ds-bot: failed to remove lock %s (%s); marked lock released so other processes are not blocked',
+        path,
+        unlinkError?.message ?? unlinkError,
+      )
+    } catch (markError) {
+      onWarn?.(
+        'ds-bot: failed to remove lock %s (%s) and failed to mark it released (%s)',
+        path,
+        unlinkError?.message ?? unlinkError,
+        markError?.message ?? markError,
+      )
+    }
+    return false
   }
 
   return { claim, owns, release, read }
