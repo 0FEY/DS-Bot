@@ -3492,7 +3492,8 @@ export function install(rt) {
       output,
       async execute(args, exec) {
         try {
-          return await rt[name === 'use_pack' ? 'usePack' : 'dropPack'](exec.agent?.session?.id ?? exec.agent?.id, args.name)
+          const runPackAction = name === 'use_pack' ? rt.usePack : rt.dropPack
+          return await runPackAction(exec.agent?.session?.id ?? exec.agent?.id, args.name)
         } catch (error) { return error.message }
       },
     }))
