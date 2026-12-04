@@ -18,8 +18,26 @@ export const DEVICES = [['fit', 'Fit', null], ['phone', 'Phone', 390], ['tablet'
 const SWAP_MS = 400
 const FADE_MS = 140
 
-/** The address the frame loads: the ticketed entry plus the revision that made it new. */
-export const frameSrc = (frameUrl, revision) => (frameUrl ? `${frameUrl}${frameUrl.includes('?') ? '&' : '?'}r=${encodeURIComponent(revision ?? '')}` : '')
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+
+/**
+ * The address the frame loads: the ticketed entry plus the revision that made it new.
+ * Normalizes loopback host URLs (e.g. 127.0.0.1 vs localhost) to a same-origin path
+ * under http(s) pages so strict `frame-src 'self'` CSP never blocks the preview.
+ */
+export const frameSrc = (frameUrl, revision, pageLocation = typeof window === 'undefined' ? undefined : window.location) => {
+  if (!frameUrl) return ''
+  let target = frameUrl
+  if (pageLocation && (pageLocation.protocol === 'http:' || pageLocation.protocol === 'https:') && /^https?:\/\//i.test(frameUrl)) {
+    try {
+      const parsed = new URL(frameUrl)
+      if (parsed.origin !== pageLocation.origin && LOOPBACK_HOSTS.has(parsed.hostname) && parsed.pathname.startsWith('/api/bot-canvas/')) {
+        target = `${parsed.pathname}${parsed.search}`
+      }
+    } catch { /* keep raw frameUrl */ }
+  }
+  return `${target}${target.includes('?') ? '&' : '?'}r=${encodeURIComponent(revision ?? '')}`
+}
 
 // Two frames take turns: the next page loads out of sight and takes over once it has
 // loaded, so a refresh never flashes white. Page state inside the frame is lost.

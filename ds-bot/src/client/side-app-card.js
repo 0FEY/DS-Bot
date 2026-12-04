@@ -3,7 +3,7 @@
 // a card from an earlier part draws the same, and a click reopens it with the host
 // proving the file again.
 import { createElement as h } from 'react'
-import { CanvasIcon, ReaderIcon } from './icons.js'
+import { CanvasIcon, ReaderIcon } from './side-app-icons.js'
 import { descriptorFromResult } from './side-apps.js'
 import { contentText } from './text.js'
 import { t } from './i18n.js'

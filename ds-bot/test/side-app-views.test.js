@@ -30,7 +30,7 @@ async function load(source) {
     forwardRef: component => component,
   }
   runInNewContext(outputFiles[0].text, {
-    module, exports: module.exports, console, setTimeout, clearTimeout,
+    module, exports: module.exports, console, URL, setTimeout, clearTimeout,
     window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
     document: { hidden: false, body: {} }, localStorage: { getItem: () => null, setItem() {} },
     performance: { now: () => 0 }, requestAnimationFrame: () => 0, cancelAnimationFrame() {},
@@ -162,6 +162,16 @@ test('a window claims an open only when it is in front and shows that conversati
 test('the preview frame loads the ticketed address with the revision that made it new, and has no way out', () => {
   const { frameSrc, CANVAS_SANDBOX, DEVICES } = canvas.exports
   assert.equal(frameSrc('http://h/api/bot-canvas/tk/index.html', 'abc'), 'http://h/api/bot-canvas/tk/index.html?r=abc')
+  assert.equal(
+    frameSrc('http://127.0.0.1:14880/api/bot-canvas/tk/index.html', 'abc', { protocol: 'http:', origin: 'http://localhost:14880' }),
+    '/api/bot-canvas/tk/index.html?r=abc',
+    'loopback alias (127.0.0.1 vs localhost) normalizes to same-origin path for frame-src self CSP',
+  )
+  assert.equal(
+    frameSrc('http://127.0.0.1:14880/api/bot-canvas/tk/index.html', 'abc', { protocol: 'file:', origin: 'null' }),
+    'http://127.0.0.1:14880/api/bot-canvas/tk/index.html?r=abc',
+    'file:// pages preserve the full loopback origin',
+  )
   assert.equal(frameSrc('http://h/x?y=1', 'a b'), 'http://h/x?y=1&r=a%20b')
   assert.equal(frameSrc('', 'abc'), '')
   const flags = CANVAS_SANDBOX.split(' ')

@@ -9,7 +9,6 @@ import { noticeApprovals } from '../../../ds-bot/src/client/approval-notices.js'
 import { watchBotCompletions } from '../../../ds-bot/src/client/bot-completions.js'
 import { workPhrase } from '../../../ds-bot/src/client/cells.js'
 import { frameLayout } from '../../../ds-bot/src/client/frame-layout.js'
-import { panelLayoutOf } from '../../../ds-bot/src/client/side-layout-ui.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { messageJumpTarget } from '../../../ds-bot/src/client/message-jump.js'
 import { requestPreparation } from '../../../ds-bot/src/client/speech.js'
@@ -298,7 +297,7 @@ export function createTeam() {
       sidebarWidth: metrics.sidebarWidth,
       pref: metrics.pref,
       drawer: state.leftDrawer === true,
-      panel: { view: view ?? state.view, yielded: state.panelYield === true, layout: panelLayoutOf(roster.getSnapshot(), state.details, view ?? state.view) },
+      panel: { view: view ?? state.view, yielded: state.panelYield === true },
     }).panel === 'folded'
   }
 

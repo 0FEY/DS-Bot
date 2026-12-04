@@ -21,10 +21,13 @@ const ASSET_LIMIT = 16 * 1024 * 1024
 // Render tab is on screen; nobody else may ever learn it.
 const TICKET_TTL_MS = 10 * 60_000
 // The manifest walks the asset tree with bounds: past them it keeps serving but the
-// revision only follows the entry document.
+// revision only follows the entry document. Only small text assets within the per-scan
+// byte budget are hashed by bytes so polling large workspace roots never churns disk I/O.
 const MANIFEST_FILES_MAX = 400
 const MANIFEST_DEPTH_MAX = 4
-const MANIFEST_BYTES_MAX = 2 * 1024 * 1024
+const MANIFEST_TEXT_FILE_MAX = 64 * 1024
+const MANIFEST_TOTAL_BYTES_MAX = 512 * 1024
+const MANIFEST_TEXT_EXTS = new Set(['.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.txt', '.xml'])
 // Diff bases keep whole copies of file text; cap both so a busy turn cannot exhaust the host.
 const DIFF_FILES_MAX = 32
 const DIFF_TEXT_MAX = 2 * 1024 * 1024
@@ -152,9 +155,13 @@ export function install(rt) {
 
   // ---- the working root ------------------------------------------------------
 
-  // The one root a Session's Side Apps may read in V1: the folder its own working
-  // directory resolves to. Plans widen it (extra folders, historical roots) only
-  // with separate authorization evidence.
+  // Normalize one folder path to its real canonical path for containment checks.
+  async function canonicalDir(folder) {
+    if (typeof folder !== 'string' || folder === '') return undefined
+    return (await rt.realBeyond?.(folder).catch(() => undefined)) ?? (await rt.real?.(folder).catch(() => undefined)) ?? resolve(folder)
+  }
+
+  // The Session's primary working root.
   async function workRootOf(session) {
     // A Session's own immutable cwd is authoritative and needs no registry; the
     // session folder may have moved since (working_directory), so it wins when
@@ -166,8 +173,30 @@ export function install(rt) {
       folder = undefined
     }
     if (typeof folder !== 'string' || folder === '') folder = session?.header?.cwd
-    if (typeof folder !== 'string' || folder === '') return undefined
-    return (await rt.realBeyond?.(folder).catch(() => undefined)) ?? (await rt.real?.(folder).catch(() => undefined)) ?? resolve(folder)
+    return canonicalDir(folder)
+  }
+
+  // Every folder this conversation is currently allowed to open Side Apps from:
+  // its primary working root first, followed by any authorized extra project folders.
+  async function allowedRootsOf(session, sessionId) {
+    const roots = []
+    const seen = new Set()
+    const add = async (rawDir) => {
+      const dir = await canonicalDir(rawDir)
+      if (dir === undefined) return
+      const key = foldKey(dir)
+      if (seen.has(key)) return
+      seen.add(key)
+      roots.push(dir)
+    }
+    const primary = await workRootOf(session)
+    if (primary !== undefined) {
+      seen.add(foldKey(primary))
+      roots.push(primary)
+    }
+    const extras = typeof sessionId === 'string' && sessionId !== '' ? (rt.extraDirsOfSession?.(sessionId) ?? []) : []
+    for (const dir of extras) await add(dir)
+    return roots
   }
 
   // Reads stat and bytes through one open handle: what the checks approved is what
@@ -380,17 +409,29 @@ export function install(rt) {
     return pairs
   }
 
+  const resolveInAllowedRoots = async (roots, raw) => {
+    let firstError
+    for (const root of roots) {
+      try {
+        return await resolveInRoot(root, raw)
+      } catch (error) {
+        if (firstError === undefined) firstError = error
+      }
+    }
+    throw firstError ?? forbidden('That path leaves the working folder')
+  }
+
   const rememberDiffBase = async (session, agentId, raw, pair) => {
     if (pair.before.length > DIFF_TEXT_MAX || pair.after.length > DIFF_TEXT_MAX) return
-    const root = await workRootOf(session)
-    if (root === undefined) return
+    const sessionId = agentId ?? session.id
+    const roots = await allowedRootsOf(session, sessionId)
+    if (roots.length === 0) return
     let target
     try {
-      target = await resolveInRoot(root, raw)
+      target = await resolveInAllowedRoots(roots, raw)
     } catch {
       return
     }
-    const sessionId = agentId ?? session.id
     const key = diffKey(sessionId, target.realPath)
     const turn = rt.live?.get(agentId)?.turn
     const entry = {
@@ -485,6 +526,7 @@ export function install(rt) {
   async function previewRevision(ticket) {
     const hash = createHash('sha256')
     let counted = 0
+    let hashedBytes = 0
     let truncated = false
     // The entry is part of the scan's own authorization: gone, mutated into a
     // non-file, sitting inside harness or team data, or grown past the serving
@@ -504,6 +546,8 @@ export function install(rt) {
       } catch {
         return
       }
+      // Stable order prevents spurious refreshes when directory iteration order varies.
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       for (const entry of entries) {
         if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
         const full = resolve(dir, entry.name)
@@ -528,9 +572,21 @@ export function install(rt) {
         }
         hash.update('\0file\0')
         hash.update(real.slice(ticket.root.length))
+        hash.update('\0')
         hash.update(String(info.size))
-        hash.update(String(Math.floor(info.mtimeMs)))
-        if (info.size <= MANIFEST_BYTES_MAX) hash.update((await readVerified(real, { anchor: ticket.root, limit: MANIFEST_BYTES_MAX }).catch(() => ({ bytes: Buffer.alloc(0) }))).bytes)
+        hash.update('\0')
+        hash.update(String(info.mtimeMs))
+        hash.update('\0')
+        hash.update(String(info.ctimeMs))
+        if (
+          MANIFEST_TEXT_EXTS.has(ext)
+          && info.size <= MANIFEST_TEXT_FILE_MAX
+          && hashedBytes + info.size <= MANIFEST_TOTAL_BYTES_MAX
+        ) {
+          const read = await readVerified(real, { anchor: ticket.root, limit: MANIFEST_TEXT_FILE_MAX }).catch(() => ({ bytes: Buffer.alloc(0) }))
+          hashedBytes += read.bytes.length
+          hash.update(read.bytes)
+        }
       }
     }
     await walk(ticket.root, 0)
@@ -661,9 +717,10 @@ export function install(rt) {
     if (authorizingSession === undefined) throw notFound('The conversation that wrote this card is no longer here; open the file again from the current chat')
     const agent = await rt.resolveAgent(authorizingSession).catch(() => undefined)
     if (agent?.session === undefined) throw notFound('The conversation that wrote this card is no longer here; open the file again from the current chat')
-    const root = await workRootOf(agent.session)
-    if (root === undefined) throw invalid('This conversation has no working folder here')
-    if (typeof file.workspaceTag !== 'string' || file.workspaceTag !== rootTag(root)) {
+    const roots = await allowedRootsOf(agent.session, authorizingSession)
+    if (roots.length === 0) throw invalid('This conversation has no working folder here')
+    const root = typeof file.workspaceTag === 'string' ? roots.find(candidate => rootTag(candidate) === file.workspaceTag) : undefined
+    if (root === undefined) {
       throw workspaceChanged('The working folder changed since this card was written; open the file again')
     }
     if (app !== undefined && file.app !== app) throw invalid('That card belongs to another app')
@@ -824,8 +881,8 @@ export function install(rt) {
     if (owner !== undefined) return `A ${label} panel only opens from your own chat with the user. In a group, tell the user the path instead.`
     if (owner === undefined && !rt.chatOwners.has(id)) return `Only Bots on the team can open a ${label} panel.`
     const session = exec.agent?.session
-    const root = await workRootOf(session)
-    if (root === undefined) return 'This conversation has no working folder yet, so no file can be opened. Send a normal message first.'
+    const roots = await allowedRootsOf(session, id)
+    if (roots.length === 0) return 'This conversation has no working folder yet, so no file can be opened. Send a normal message first.'
     const raw = typeof args.path === 'string' ? args.path.trim() : ''
     if (raw === '') return 'Give the path of the file to open.'
     let tab
@@ -836,8 +893,11 @@ export function install(rt) {
     }
     let target
     try {
-      target = await resolveInRoot(root, raw)
-      fileKind(app, target.realPath, root)
+      target = await resolveInAllowedRoots(roots, raw)
+      if ((await rt.privateOwnerOf?.(target.realPath, { self: rt.chatOwners.get(id) })) !== undefined) {
+        throw forbidden('That file belongs to a private Bot and cannot be opened here')
+      }
+      fileKind(app, target.realPath, target.root)
       const info = await statTarget(target.realPath)
       if (app === 'canvas' && info.size > HTML_LIMIT) return `That HTML file is ${(info.size / (1024 * 1024)).toFixed(1)} MiB, larger than the 8 MiB Canvas limit. Open it in an editor instead.`
     } catch (error) {

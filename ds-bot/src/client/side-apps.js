@@ -1,7 +1,7 @@
-// Side Apps: the panel's mount point. Each App the panel can show is a plain entry
-// here (its id doubles as `ui.view`), so the panel, the strip, the widths and the
-// layout rules read one table instead of each spelling the views out. The Canvas and
-// Reader Apps live on workspace files; their tabs are plain data kept per subject.
+// Side Apps: the unified registry for the single right-hand sidebar (`BotPanel`).
+// Built-in views (details, browser, side chat, workspace, Canvas, Reader) and future
+// plugin-provided Side Apps all register through one contract here so the strip,
+// width rules, layout minimums and view dispatch share a single source of truth.
 // Design: docs/plans/2026-11-25-side-app-workbench.md. Everything here is pure.
 
 // The window keeps this many chat columns' worth of room: the panel never takes it.
@@ -11,26 +11,89 @@ export const SOURCE_SHOW_MAX = 512 * 1024
 
 // order: where the App's tabs sit on the strip. width: { min, initial, max } where max
 // is a cap or null for "whatever the window leaves".
-export const SIDE_APPS = {
-  details: { id: 'details', order: 0, width: { min: 320, initial: 320, max: 520 }, files: false },
-  browser: { id: 'browser', order: 1, width: { min: 360, initial: 520, max: null }, files: false },
-  side: { id: 'side', order: 2, width: { min: 320, initial: 320, max: 520 }, files: false },
-  task: { id: 'task', order: 3, width: { min: 320, initial: 320, max: 520 }, files: false },
-  canvas: { id: 'canvas', order: 4, width: { min: 400, initial: 560, max: null }, files: true, extensions: ['.html', '.htm'] },
-  reader: { id: 'reader', order: 5, width: { min: 360, initial: 480, max: 720 }, files: true, extensions: ['.md', '.markdown', '.mdx'] },
+const BUILTIN_SIDE_APPS = {
+  details: { id: 'details', order: 0, width: { min: 320, initial: 320, max: 520 }, files: false, source: 'builtin' },
+  browser: { id: 'browser', order: 1, width: { min: 360, initial: 520, max: null }, files: false, source: 'builtin' },
+  side: { id: 'side', order: 2, width: { min: 320, initial: 320, max: 520 }, files: false, source: 'builtin' },
+  workspace: { id: 'workspace', order: 3, width: { min: 360, initial: 440, max: null }, files: false, source: 'builtin' },
+  canvas: { id: 'canvas', order: 4, width: { min: 400, initial: 560, max: null }, files: true, extensions: ['.html', '.htm'], source: 'builtin' },
+  reader: { id: 'reader', order: 5, width: { min: 360, initial: 480, max: 720 }, files: true, extensions: ['.md', '.markdown', '.mdx'], source: 'builtin' },
 }
 
-export const isSideApp = id => Object.hasOwn(SIDE_APPS, id)
-export const isFileApp = id => SIDE_APPS[id]?.files === true
-// What each App needs besides the chat, as frame-layout.js asks for it.
-export const PANEL_MINIMUMS = Object.fromEntries(Object.entries(SIDE_APPS).map(([id, app]) => [id, app.width.min]))
+const normWidth = (w) => {
+  const min = Number.isFinite(w?.min) && w.min >= 240 ? Math.round(w.min) : 360
+  const max = w?.max === null ? null : (Number.isFinite(w?.max) && w.max >= min ? Math.round(w.max) : null)
+  const raw = Number.isFinite(w?.initial) ? Math.round(w.initial) : Math.max(min, 480)
+  return { min, initial: max === null ? Math.max(min, raw) : Math.max(min, Math.min(max, raw)), max }
+}
+
+const registry = new Map(Object.entries(BUILTIN_SIDE_APPS).map(([id, s]) => [id, { ...s, width: { ...s.width } }]))
+const listeners = new Set()
+let version = 0
+
+export const SIDE_APPS = {}
+export const PANEL_MINIMUMS = {}
+
+const sync = () => {
+  for (const k of Object.keys(SIDE_APPS)) if (!registry.has(k)) { delete SIDE_APPS[k]; delete PANEL_MINIMUMS[k] }
+  for (const [id, e] of registry) { SIDE_APPS[id] = e; PANEL_MINIMUMS[id] = e.width.min }
+}
+sync()
+
+const notify = () => { version += 1; sync(); for (const fn of [...listeners]) fn() }
+
+export function subscribeSideApps(fn) {
+  if (typeof fn !== 'function') return () => {}
+  listeners.add(fn)
+  return () => { listeners.delete(fn) }
+}
+export const sideAppsVersion = () => version
+
+export function registerSideApp(spec) {
+  const id = typeof spec?.id === 'string' ? spec.id.trim() : ''
+  if (!id) throw new Error('Side App id must be non-empty')
+  if (registry.get(id)?.source === 'builtin') throw new Error(`Cannot overwrite built-in Side App "${id}"`)
+  const entry = {
+    id, order: Number.isFinite(spec.order) ? spec.order : 100, width: normWidth(spec.width), files: spec.files === true,
+    ...(Array.isArray(spec.extensions) ? { extensions: spec.extensions.map(e => String(e).toLowerCase()) } : {}),
+    ...(spec.icon !== undefined ? { icon: spec.icon } : {}),
+    ...(spec.label !== undefined ? { label: spec.label } : {}),
+    ...(typeof spec.render === 'function' ? { render: spec.render } : {}),
+    ...(typeof spec.pluginId === 'string' && spec.pluginId ? { pluginId: spec.pluginId } : {}),
+    source: spec.source === 'builtin' ? 'builtin' : 'plugin',
+  }
+  registry.set(id, entry)
+  notify()
+  let active = true
+  return () => {
+    if (!active) return
+    active = false
+    if (registry.get(id) === entry) { registry.delete(id); notify() }
+  }
+}
+
+export function attachSideAppView(id, bindings) {
+  const cur = registry.get(id)
+  if (!cur || !bindings || typeof bindings !== 'object') return undefined
+  const next = { ...cur, ...(bindings.icon !== undefined ? { icon: bindings.icon } : {}), ...(bindings.label !== undefined ? { label: bindings.label } : {}), ...(typeof bindings.render === 'function' ? { render: bindings.render } : {}) }
+  registry.set(id, next)
+  notify()
+  return next
+}
+
+export const getSideApp = id => (typeof id === 'string' ? registry.get(id) : undefined)
+export const listSideApps = () => [...registry.values()].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))
+export const isSideApp = id => typeof id === 'string' && registry.has(id)
+export const isFileApp = id => getSideApp(id)?.files === true
+export const panelMinWidthOf = view => getSideApp(view)?.width.min ?? 320
+export const defaultWidthOf = view => getSideApp(view)?.width.initial ?? 320
 
 /**
  * The width range of an App in a window whose panel-and-chat room is `room`.
  * @returns {[number, number]} the low and high bound; high never drops below low
  */
 export function widthRangeOf(view, room) {
-  const { min, max } = (SIDE_APPS[view] ?? SIDE_APPS.details).width
+  const { min, max } = (getSideApp(view) ?? BUILTIN_SIDE_APPS.details).width
   const fits = room - SIDE_MIN_CHAT
   return [min, Math.max(min, max === null ? fits : Math.min(max, fits))]
 }

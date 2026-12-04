@@ -10,7 +10,6 @@ import { validateViewAnswer } from 'deep-view/core'
 import { validateOnePasswordConfig } from './secret-providers/onepassword.js'
 import { splitRef } from './text.js'
 import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS, ROUTE } from './constants.js'
-import { cleanSideLayout } from '../shared/side-layout.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
@@ -842,13 +841,6 @@ export function install(rt) {
       else delete state.prefs.approvalModel
     }
     rt.appearancePrefs(body)
-    // The layout new conversations start with; each keeps the one it was made with.
-    if (body.sideLayout !== undefined) {
-      const cleaned = cleanSideLayout(body.sideLayout)
-      if (!cleaned.ok) throw invalid('Side App layout must be docked, drawer or centered')
-      if (cleaned.value === null || cleaned.value === 'docked') delete state.prefs.sideLayout
-      else state.prefs.sideLayout = cleaned.value
-    }
     return { secretShellModeChanged, secretProvidersChanged }
   }
 

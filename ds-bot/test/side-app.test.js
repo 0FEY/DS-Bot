@@ -632,3 +632,27 @@ test('canvas refuses hidden and credential entries up front while reader stays u
   const reader = await tool(rt, 'open_reader').execute({ path: '.notes.md' }, execIn('s1', root))
   assert.match(reader, /^Reader opened for /m, 'Reader does not take the Canvas-only hidden-entry rule')
 })
+
+test('authorized extra project folders open and read normally, and cards invalidate once the extra folder is removed', async (t) => {
+  const root = fixture(t)
+  const extra = fixture(t)
+  write(extra, 'docs/spec.md', '# Extra folder spec\n\nBody text.\n')
+  const { rt } = harness({ root })
+  let extras = [extra]
+  rt.extraDirsOfSession = () => extras
+  const raw = await tool(rt, 'open_reader').execute({ path: join(extra, 'docs', 'spec.md') }, execIn('s1', root))
+  assert.match(raw, /^Reader opened for docs\/spec\.md/m)
+  const descriptor = JSON.parse(raw.split('\n', 1)[0])
+  assert.equal(descriptor.displayPath, 'docs/spec.md')
+  assert.notEqual(descriptor.workspaceTag, rt.sideAppInternals.rootTag(await realpath(root)))
+  const read = await rt.sideAppEndpoint('side-app-read', fileBody(descriptor))
+  assert.equal(read.kind, 'text')
+  assert.match(read.text, /Extra folder spec/)
+  // Once the extra folder is revoked, the old card stops working immediately.
+  extras = []
+  await assert.rejects(
+    rt.sideAppEndpoint('side-app-read', fileBody(descriptor)),
+    error => error?.code === 'bot/workspace-changed',
+  )
+})
+

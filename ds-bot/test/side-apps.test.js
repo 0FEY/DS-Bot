@@ -113,10 +113,37 @@ test('each App has its own width range, and the Reader never grows past its read
   assert.deepEqual(plain(apps.widthRangeOf('canvas', 500)), [400, 400])
   assert.equal(apps.clampWidth(5000, [400, 980]), 980)
   assert.equal(apps.clampWidth(10, [400, 980]), 400)
-  assert.deepEqual(plain(apps.PANEL_MINIMUMS), { details: 320, browser: 360, side: 320, task: 320, canvas: 400, reader: 360 })
+  assert.deepEqual(plain(apps.PANEL_MINIMUMS), { details: 320, browser: 360, side: 320, workspace: 360, canvas: 400, reader: 360 })
+  assert.equal(apps.panelMinWidthOf('workspace'), 360)
+  assert.equal(apps.panelMinWidthOf('canvas'), 400)
   assert.equal(apps.isSideApp('canvas'), true)
+  assert.equal(apps.isSideApp('workspace'), true)
   assert.equal(apps.isSideApp('nope'), false)
   assert.equal(apps.isFileApp('browser'), false)
+})
+
+test('plugin Side Apps register and unregister dynamically through the unified registry without overwriting built-ins', () => {
+  assert.throws(() => apps.registerSideApp({ id: 'canvas' }), /built-in/)
+  assert.throws(() => apps.registerSideApp({ id: '' }), /non-empty/)
+  let changes = 0
+  const unsub = apps.subscribeSideApps(() => { changes += 1 })
+  const dispose = apps.registerSideApp({
+    id: 'plugin:notes',
+    pluginId: 'notes-plugin',
+    width: { min: 380, initial: 500, max: 760 },
+    label: 'Notes',
+  })
+  assert.equal(changes, 1)
+  assert.equal(apps.isSideApp('plugin:notes'), true)
+  assert.equal(apps.panelMinWidthOf('plugin:notes'), 380)
+  assert.equal(apps.defaultWidthOf('plugin:notes'), 500)
+  assert.deepEqual(plain(apps.widthRangeOf('plugin:notes', 1400)), [380, 760])
+  assert.ok(apps.listSideApps().some(item => item.id === 'plugin:notes' && item.source === 'plugin'))
+  dispose()
+  dispose() // idempotent
+  assert.equal(changes, 2)
+  assert.equal(apps.isSideApp('plugin:notes'), false)
+  unsub()
 })
 
 test('a selection finds its lines only when it appears once in the file', () => {

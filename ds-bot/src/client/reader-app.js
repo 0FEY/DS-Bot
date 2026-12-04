@@ -75,7 +75,7 @@ function AskCard({ pick, onClose, onAdd, onSend }) {
   const excerpt = pick.quote.length > 240 ? `${pick.quote.slice(0, 240)}…` : pick.quote
   return h('div', {
     ref: box,
-    className: 'bt-sapp-ask', role: 'dialog', 'aria-label': t('Ask Bot about this passage'), 'data-leaving': leaving || undefined,
+    className: 'bt-sapp-ask', role: 'region', 'aria-label': t('Ask Bot about this passage'), 'data-leaving': leaving || undefined,
     style: { left: `${pick.left}px`, top: `${top}px` },
     onMouseDown: event => event.stopPropagation(),
   },
