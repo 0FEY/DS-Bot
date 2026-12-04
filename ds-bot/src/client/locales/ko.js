@@ -3325,6 +3325,8 @@ export const KO = {
   "New folder": "새 폴더",
   "Path": "경로",
   "New folder name": "새 폴더 이름",
+  "Sign in to DS Bot": "DS Bot에 로그인",
+  "Sign out of your DS Bot account?": "DS Bot 계정에서 로그아웃할까요?",
   "Zhihu": "즈후(Zhihu)",
   "Signing in with {provider}": "{provider}(으)로 로그인 중",
   "Copy link": "링크 복사",

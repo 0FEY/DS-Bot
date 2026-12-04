@@ -3699,6 +3699,8 @@ var init_zh = __esm({
       "New folder": "新建文件夹",
       "New folder name": "新文件夹名称",
       // Account
+      "Sign in to DS Bot": "登录 DS Bot",
+      "Sign out of your DS Bot account?": "退出 DS Bot 账号？",
       "Zhihu": "知乎",
       "Signing in with {provider}": "正在使用 {provider} 登录",
       "Copy link": "复制链接",
@@ -7137,6 +7139,8 @@ var init_ja = __esm({
       "New folder": "新しいフォルダー",
       "Path": "パス",
       "New folder name": "新しいフォルダー名",
+      "Sign in to DS Bot": "DS Bot にサインイン",
+      "Sign out of your DS Bot account?": "DS Bot アカウントからサインアウトしますか？",
       "Zhihu": "Zhihu（知乎）",
       "Signing in with {provider}": "{provider} でサインイン中",
       "Copy link": "リンクをコピー",
@@ -11433,6 +11437,8 @@ var init_ko = __esm({
       "New folder": "새 폴더",
       "Path": "경로",
       "New folder name": "새 폴더 이름",
+      "Sign in to DS Bot": "DS Bot에 로그인",
+      "Sign out of your DS Bot account?": "DS Bot 계정에서 로그아웃할까요?",
       "Zhihu": "즈후(Zhihu)",
       "Signing in with {provider}": "{provider}(으)로 로그인 중",
       "Copy link": "링크 복사",
@@ -15730,6 +15736,8 @@ var init_es = __esm({
       "New folder": "Nueva carpeta",
       "Path": "Ruta",
       "New folder name": "Nombre de la nueva carpeta",
+      "Sign in to DS Bot": "Iniciar sesión en DS Bot",
+      "Sign out of your DS Bot account?": "¿Cerrar sesión en tu cuenta de DS Bot?",
       "Zhihu": "Zhihu",
       "Signing in with {provider}": "Iniciando sesión con {provider}",
       "Copy link": "Copiar enlace",
@@ -19983,6 +19991,8 @@ var init_fr = __esm({
       "New folder": "Nouveau dossier",
       "Path": "Chemin",
       "New folder name": "Nom du nouveau dossier",
+      "Sign in to DS Bot": "Se connecter à DS Bot",
+      "Sign out of your DS Bot account?": "Se déconnecter de votre compte DS Bot ?",
       "Zhihu": "Zhihu",
       "Signing in with {provider}": "Connexion avec {provider}",
       "Copy link": "Copier le lien",
@@ -24279,6 +24289,8 @@ var init_de = __esm({
       "New folder": "Neuer Ordner",
       "Path": "Pfad",
       "New folder name": "Name des neuen Ordners",
+      "Sign in to DS Bot": "Bei DS Bot anmelden",
+      "Sign out of your DS Bot account?": "Von deinem DS Bot-Konto abmelden?",
       "Zhihu": "Zhihu",
       "Signing in with {provider}": "Anmeldung mit {provider}",
       "Copy link": "Link kopieren",
@@ -37754,7 +37766,7 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-create-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}
 .bt-create-go{height:36px;padding:0 20px}
 @media (prefers-reduced-motion:reduce){.bt-create-card,.bt-create-pop{animation:none}}
-.bt-send{height:40px;min-width:40px;border-radius:999px;border:0;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);font-size:14px;padding:0 14px;cursor:pointer;flex:none;white-space:nowrap}
+.bt-send{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:40px;min-width:40px;border-radius:999px;border:0;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);font-size:14px;padding:0 14px;text-decoration:none;cursor:pointer;flex:none;white-space:nowrap}
 .bt-send:disabled{opacity:.35;cursor:default}
 .bt-error{padding:0 14px 10px;color:var(--bt-danger);font-size:12px}
 
@@ -38717,6 +38729,7 @@ body[data-ds-dark-theme] .bt-palette{background:color-mix(in srgb,var(--bt-card)
 .bt-gs-foot-side{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}
 @media (prefers-reduced-motion:reduce){.bt-palette{animation:bt-fade .1s ease-out}.bt-palette-layer[data-leaving] .bt-palette{animation:bt-fade .1s ease-in reverse forwards}}
 .bt-account-menu{width:224px}
+.bt-account-menu .bt-menu-hint{max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-account{flex:none;width:36px;height:36px;border:0;padding:0;background:none;border-radius:50%;cursor:pointer;display:inline-flex}
 .bt-account:hover .bt-you,.bt-account[aria-expanded=true] .bt-you{background:color-mix(in srgb,var(--bt-ink) 9%,var(--bt-sidebar))}
 /* Popover keyframes move translate and scale, which compose with a transform the popover
@@ -60527,12 +60540,12 @@ function TeamSidebar(props) {
     main ? (0, import_react55.createElement)(BotRow, { ...rowProps, bot: main, marked: markedUnread[main.id] === true }) : roster.ready ? null : bootFailed ? (0, import_react55.createElement)(BootFailed, { actions }) : (0, import_react55.createElement)("div", { className: "bt-hint" }, t("Setting up your Main Bot…")),
     (0, import_react55.createElement)("span", { className: "bt-rail-sep", "aria-hidden": true })
   );
-  const foot = wideContent ? (0, import_react55.createElement)("div", { className: "bt-leftcol-foot" }, (0, import_react55.createElement)(AccountLauncher, { seat: false, actions }), (0, import_react55.createElement)(PluginsButton, { actions }), props.renderFooterActions?.(wideContent)) : (0, import_react55.createElement)(
+  const foot = wideContent ? (0, import_react55.createElement)("div", { className: "bt-leftcol-foot" }, (0, import_react55.createElement)(AccountLauncher, { seat: false, roster, actions }), (0, import_react55.createElement)(PluginsButton, { actions }), props.renderFooterActions?.(wideContent)) : (0, import_react55.createElement)(
     "div",
     { className: "bt-leftcol-foot bt-leftcol-foot-rail" },
     (0, import_react55.createElement)(InboxEntry, { roster, open: inboxOpen, rail: true, actions: rowActions }),
     (0, import_react55.createElement)("button", { type: "button", className: "bt-round", "aria-label": t("New…"), title: t("New…"), onClick: () => actions.openNewChat("new") }, (0, import_react55.createElement)(PlusIcon)),
-    (0, import_react55.createElement)(AccountLauncher, { seat: false, actions }),
+    (0, import_react55.createElement)(AccountLauncher, { seat: false, roster, actions }),
     (0, import_react55.createElement)(PluginsButton, { actions }),
     props.renderFooterActions?.(wideContent)
   );
@@ -60716,11 +60729,17 @@ function pressesShellShortcut(event, id) {
 var NO_SUBSCRIBE2 = () => () => {
 };
 var NO_SNAPSHOT = () => null;
-function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, roster: rosterProp, hooks, actions: rawActions }) {
   const actions = rawActions && typeof rawActions.openSettings === "function" ? rawActions : {
     ...rawActions,
     ...typeof seatOpenSettings === "function" ? { openSettings: (page) => seatOpenSettings(page) } : {}
   };
+  const rosterSource = hooks?.roster;
+  const syncedRoster = (0, import_react55.useSyncExternalStore)(
+    rosterSource?.subscribe ?? NO_SUBSCRIBE2,
+    rosterSource ? () => rosterSource.getSnapshot() : NO_SNAPSHOT
+  );
+  const activeRoster = rosterProp ?? syncedRoster;
   const [open, setOpen] = (0, import_react55.useState)(false);
   (0, import_react55.useLayoutEffect)(() => {
     if (!seat) return void 0;
@@ -60760,9 +60779,18 @@ function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSett
   const signedIn = signIn !== null && typeof ops.signOut === "function" && account?.view?.status === "credential-stored";
   const signedOut = signIn !== null && typeof actions.signIn === "function" && account?.view?.status === "signed-out";
   const accountT = actions.accountT?.() ?? ((key) => key);
+  const hasCloudAuth = typeof actions.cloudAuthStatus === "function";
+  const cloudAuth = activeRoster?.cloudAuth ?? null;
+  const cloudSignedIn = hasCloudAuth && Boolean(cloudAuth?.signedIn && cloudAuth?.user);
+  const cloudLabel = cloudSignedIn ? cloudAuth.user.displayName || cloudAuth.user.email || "" : "";
+  const cloudReadOnly = Boolean(activeRoster?.readOnly);
   const [confirm, setConfirm] = (0, import_react55.useState)(null);
   const [busy, setBusy] = (0, import_react55.useState)(false);
   const [signOutError, setSignOutError] = (0, import_react55.useState)("");
+  const askCloudSignOut = () => {
+    setSignOutError("");
+    setConfirm("cloud");
+  };
   const askSignOut = async () => {
     setSignOutError("");
     let state = "none";
@@ -60781,7 +60809,8 @@ function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSett
     setBusy(true);
     setSignOutError("");
     try {
-      await ops.signOut();
+      if (confirm === "cloud") await actions.cloudAuthSignOut?.();
+      else await ops.signOut();
       setConfirm(null);
       setOpen(false);
     } catch (error) {
@@ -60819,8 +60848,16 @@ function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSett
     ].filter(Boolean),
     typeof actions.setSurface === "function" ? [[t("Classic Agent mode"), SwitchIcon, () => actions.setSurface("agent")]] : null
   ].filter(Boolean);
-  if (signedIn) groups.push([[accountT("signOut"), SignOutIcon, askSignOut, void 0, true]]);
-  else if (signedOut) groups.push([[t("Sign in to DeepSeek"), SignInIcon, () => actions.signIn()]]);
+  if (hasCloudAuth) {
+    if (cloudSignedIn) groups.push([[t("Sign out"), SignOutIcon, askCloudSignOut, cloudLabel || void 0, true]]);
+    else if (typeof actions.openSettings === "function") groups.push([[t("Sign in to DS Bot"), SignInIcon, () => actions.openSettings("account")]]);
+  } else if (signedIn) {
+    groups.push([[accountT("signOut"), SignOutIcon, askSignOut, void 0, true]]);
+  } else if (signedOut) {
+    groups.push([[t("Sign in to DeepSeek"), SignInIcon, () => actions.signIn()]]);
+  }
+  const confirmLabel = confirm === "cloud" ? t("Sign out") : accountT("signOut");
+  const confirmText = confirm === "cloud" ? t("Sign out of your DS Bot account?") : accountT(confirm === "running" ? "signOutRunningDescription" : confirm === "unknown" ? "signOutUnknownDescription" : "signOutDescription");
   return (0, import_react55.createElement)(
     import_react55.Fragment,
     null,
@@ -60834,16 +60871,16 @@ function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSett
       { ref: menuRef, className: "bt-menu bt-menu-up bt-account-menu", role: "menu", "aria-label": t("Account"), style: box },
       confirm !== null ? (0, import_react55.createElement)(
         "div",
-        { className: "bt-confirm", role: "alertdialog", "aria-label": accountT("signOut") },
-        (0, import_react55.createElement)("p", { className: "bt-confirm-text" }, accountT(confirm === "running" ? "signOutRunningDescription" : confirm === "unknown" ? "signOutUnknownDescription" : "signOutDescription")),
+        { className: "bt-confirm", role: "alertdialog", "aria-label": confirmLabel },
+        (0, import_react55.createElement)("p", { className: "bt-confirm-text" }, confirmText),
         signOutError !== "" ? (0, import_react55.createElement)("p", { className: "bt-confirm-error", role: "alert" }, signOutError) : null,
         (0, import_react55.createElement)(
           "div",
           { className: "bt-confirm-row" },
           (0, import_react55.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: cancelSignOut }, t("Cancel")),
-          (0, import_react55.createElement)("button", { type: "button", className: "bt-confirm-go", disabled: busy, onClick: () => {
+          (0, import_react55.createElement)("button", { type: "button", className: "bt-confirm-go", disabled: busy || confirm === "cloud" && cloudReadOnly, onClick: () => {
             void runSignOut();
-          } }, accountT("signOut"))
+          } }, confirmLabel)
         )
       ) : groups.map((group, index) => (0, import_react55.createElement)(
         import_react55.Fragment,

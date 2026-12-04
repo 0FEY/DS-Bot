@@ -3291,6 +3291,8 @@ export const JA = {
   "New folder": "新しいフォルダー",
   "Path": "パス",
   "New folder name": "新しいフォルダー名",
+  "Sign in to DS Bot": "DS Bot にサインイン",
+  "Sign out of your DS Bot account?": "DS Bot アカウントからサインアウトしますか？",
   "Zhihu": "Zhihu（知乎）",
   "Signing in with {provider}": "{provider} でサインイン中",
   "Copy link": "リンクをコピー",

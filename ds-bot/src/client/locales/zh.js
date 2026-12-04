@@ -3647,6 +3647,8 @@ const HOST_ZH = {
   'New folder': '新建文件夹',
   'New folder name': '新文件夹名称',
   // Account
+  'Sign in to DS Bot': '登录 DS Bot',
+  'Sign out of your DS Bot account?': '退出 DS Bot 账号？',
   'Zhihu': '知乎',
   'Signing in with {provider}': '正在使用 {provider} 登录',
   'Copy link': '复制链接',

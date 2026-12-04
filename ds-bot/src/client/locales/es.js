@@ -3325,6 +3325,8 @@ export const ES = {
   "New folder": "Nueva carpeta",
   "Path": "Ruta",
   "New folder name": "Nombre de la nueva carpeta",
+  "Sign in to DS Bot": "Iniciar sesión en DS Bot",
+  "Sign out of your DS Bot account?": "¿Cerrar sesión en tu cuenta de DS Bot?",
   "Zhihu": "Zhihu",
   "Signing in with {provider}": "Iniciando sesión con {provider}",
   "Copy link": "Copiar enlace",
