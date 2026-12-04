@@ -7,14 +7,14 @@ import { AgentBadge } from './agent-badge.js'
 import { modelLine } from './bot-models-page.js'
 import { settingsOwnsKeyboard, useEscape } from './overlay-hooks.js'
 export { settingsOwnsKeyboard }
-import { Switch } from './bot-settings.js'
-import { Segmented, useGlide } from './motion.js'
+import { Choice, Segmented, SelectMenu, SettingRow as SetRow, SettingSection as SetSection, Switch } from './ui/controls.js'
+import { useGlide } from './motion.js'
 import { KeyIcon } from './secret-card.js'
 import { FeedbackIcon } from './feedback.js'
 import { SettingsTour, canAutoStartTour, hasSectionTour, markTourSeen } from './settings-tour.js'
 import { FolderMenu } from './folder-menu.js'
 import { ModelMenu } from './model-menu.js'
-import { SelectMenu } from './select-menu.js'
+import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { isLocalRoute } from './agent-routes.js'
 import { noteClientError } from './diagnostics.js'
 import { requestWindowReload } from './reload-action.js'
@@ -155,24 +155,6 @@ function SecondsField({ label, value, save, disabled = false }) {
   return h('input', { className: 'bt-input bt-set-number', type: 'number', min: 0, max: 600, step: 1, disabled, 'aria-label': label, value: text, onChange: event => setText(event.target.value), onBlur: commit, onKeyDown: event => { if (event.key === 'Enter') event.target.blur() } })
 }
 
-function SetSection({ title, action = null, className = '', tour = null, children }) {
-  return h('section', { className: `bt-set-section ${className}`.trim(), 'data-tour': tour || undefined },
-    action ? h('div', { className: 'bt-la-sec-head' }, h('h3', null, title), action) : title ? h('h3', null, title) : null,
-    h('div', { className: 'bt-set-card' }, children))
-}
-function SetRow({ label, hint, children, className = '', tour = null }) {
-  return h('div', { className: `bt-set-row ${className}`.trim(), 'data-tour': tour || undefined },
-    h('div', { className: 'bt-set-copy' }, h('span', null, label), hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    children ? h('div', { className: 'bt-set-control' }, children) : null)
-}
-
-function Choice({ label, value, options, pick, className = 'bt-look-seg', disabled = false }) {
-  return h(Segmented, { label, value, className }, options.map(([id, text]) => h('button', {
-    key: id, type: 'button', 'aria-pressed': value === id, disabled,
-    onClick: () => { if (!disabled && value !== id) pick(id) },
-  }, t(text))))
-}
-
 export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
   const items = (dsh?.items ?? []).map(row => row.id).filter(id => id !== '')
   const basicDsh = BASIC_ITEMS.filter(id => items.includes(id))
@@ -180,6 +162,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
   const prefs = roster.prefs ?? {}
   const readOnly = Boolean(roster?.readOnly)
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === 'agent')
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
   const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(openAdvanced))
   useEffect(() => { if (openAdvanced) setAdvancedOpen(true) }, [openAdvanced])
   const advancedSummary = [t('Memory'), t('Background work')].join(' · ')
@@ -187,8 +170,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
     // In Agent mode, keep the way back to Bot mode visible at the top.
     inAgentMode ? h(SetSection, { key: 'mode', title: t('Mode') },
       h(SetRow, { label: t('Bot mode') }, h('button', { type: 'button', className: 'bt-send bt-soft-sm', onClick: () => actions.setSurface('bot') }, t('Switch')))) : null,
-    h(SetSection, { key: 'basics', title: t('Basics') },
-      basicDsh.includes('language') ? dshItem(dsh, 'language') : null,
+    h(SetSection, { key: 'new-bots', title: t('New Bots') },
       h(SetRow, { label: t('Default model'), className: 'bt-set-model', tour: 'default-model' },
         h(ModelMenu, {
           bot: { id: 'new-bots', name: t('New Bots'), model: isLocalRoute(prefs.defaultBotModel) ? undefined : prefs.defaultBotModel },
@@ -197,6 +179,15 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
           onPick: ref => run(actions.setPrefs({ defaultBotModel: ref })),
         }),
         prefs.defaultBotModel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ defaultBotModel: null })) }, t('Reset')) : null),
+      h(SetRow, { label: t('Agent preset'), className: 'bt-set-model' },
+        h(AgentPresetMenu, {
+          value: prefs.defaultBotPreset, presets, dsBotDefault, error: presetError,
+          onRefresh: refreshPresets, onPick: defaultBotPreset => run(actions.setPrefs({ defaultBotPreset })),
+          wide: true, disabled: readOnly,
+        }),
+        prefs.defaultBotPreset ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ defaultBotPreset: null })) }, t('Reset')) : null)),
+    h(SetSection, { key: 'basics', title: t('Basics') },
+      basicDsh.includes('language') ? dshItem(dsh, 'language') : null,
       h(SetRow, { label: t('Enter sends message') },
         h(Switch, { label: t('Enter sends message'), on: prefs.enterToSend !== false, disabled: readOnly, onChange: enterToSend => run(actions.setPrefs({ enterToSend })) })),
       !basicDsh.includes('composer-enter')
@@ -706,7 +697,9 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const back = bot || creatingBot ? t('Back to Bots') : room ? t('Back to group chats') : usageFocus ? t('All usage') : providerRoute ? t('Back to models') : enginePlugins ? t('Back to Plugins') : narrowNav && !atHome ? t('Settings') : null
   const goBack = () => actions.openSettings(depth > 0 || usageFocus ? shown : 'overview')
   const navKey = section ? `dsh:${section.id}` : activeGroup.id
-  const nav = useGlide(navKey, { axis: 'y' })
+  const lookPrefs = roster?.prefs?.appearance
+  const layoutSyncKey = `${lookPrefs?.fontSize ?? ''}:${lookPrefs?.lineHeight ?? ''}:${lookPrefs?.density ?? ''}:${lookPrefs?.font ?? ''}:${t('Appearance')}`
+  const nav = useGlide(navKey, { axis: 'y', syncKey: layoutSyncKey })
   useEffect(() => {
     nav.box.current?.querySelector('[aria-current=page]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [navKey])
@@ -734,7 +727,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const partKeys = parts ? parts.map(([key]) => key) : []
   const [spied, setSpied] = useState(null)
   const activePart = parts ? (partKeys.includes(spied) ? spied : shown) : null
-  const anchors = useGlide(activePart ?? '', { axis: 'x', selector: '[aria-current="location"]' })
+  const anchors = useGlide(activePart ?? '', { axis: 'x', selector: '[aria-current="location"]', syncKey: layoutSyncKey })
   // Phone width: the anchor row scrolls sideways, so the current one stays in view.
   useEffect(() => {
     anchors.box.current?.querySelector?.('[aria-current=location]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })

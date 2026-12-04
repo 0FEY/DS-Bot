@@ -405,22 +405,35 @@ export function install(rt) {
         }
         continue
       }
-      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (!read || read.status === 'unavailable') return { admitted: false }
       if (read.status === 'error') {
         readFailure ??= read.error
         continue
       }
       const foundIds = collectAdmittedIdsFromEvents(read.events)
-      if (meta.immutable && read.status === 'ok') {
+      const isPersisted = read.persisted === true
+      if (meta.immutable && read.status === 'ok' && isPersisted) {
         inspectedSettledSessionRpcIds.set(sid, foundIds)
         while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
           inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
         }
       }
       if (foundIds.has(requestId)) {
-        noteAdmittedRpc(sid, requestId, { durable: true })
-        return { admitted: true, sessionId: sid, durable: true }
+        noteAdmittedRpc(sid, requestId, { durable: isPersisted })
+        return { admitted: true, sessionId: sid, durable: isPersisted }
+      }
+      if (!isPersisted || read.status === 'not_found') {
+        const attachedAgent = agents?.get?.(sid)
+        if (attachedAgent !== undefined && (isAdmittedOn(attachedAgent, requestId) || isClaimedInTurn(attachedAgent, requestId))) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        const attachedSession = ctx.sessions?.get?.(sid)
+        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.()).has(requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
       }
     }
     if (readFailure !== undefined) throw readFailure
@@ -831,7 +844,14 @@ export function install(rt) {
               cascadeChildren: true,
               notifyParents: false,
             })
-            if (res?.settled) retiredCoordWorks += 1
+            if (res?.settled) {
+              retiredCoordWorks += 1
+              for (const call of res.settledCalls ?? []) {
+                if (!call?.parentWorkId) continue
+                const repaired = coordDb.unstarveWaitingWork?.(call.parentWorkId, { reason: 'legacy_task_retired' })
+                if (repaired?.action === 'requeued') shouldKickScheduler = true
+              }
+            }
             continue
           }
 

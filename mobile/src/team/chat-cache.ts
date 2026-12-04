@@ -18,13 +18,15 @@ export function roomHeadPart(cursor: unknown): number | undefined {
     ? cursor.part : cursor.part + 1
 }
 
-export function createChatHistory(cursor: unknown, part: number | undefined) {
-  return { cursor, part, loading: false }
+type HistoryHead = number | string | null | undefined
+
+export function createChatHistory(cursor: unknown, head: HistoryHead) {
+  return { cursor, head, loading: false }
 }
 
-export function refreshChatHistory(history: ReturnType<typeof createChatHistory>, cursor: unknown, part: number | undefined) {
-  if (history.part !== undefined && part !== undefined && history.part !== part) return createChatHistory(cursor, part)
-  history.part = part
+export function refreshChatHistory(history: ReturnType<typeof createChatHistory>, cursor: unknown, head: HistoryHead) {
+  if (history.head !== undefined && head !== undefined && history.head !== head) return createChatHistory(cursor, head)
+  history.head = head
   if (history.cursor === undefined) history.cursor = cursor
   return history
 }

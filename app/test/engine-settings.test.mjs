@@ -30,6 +30,7 @@ const entryCode = `
     PluginsSettingsPage,
     AgentPresetsSettingsPage,
     ArchivedSessionsPage,
+    DefaultPermissionPresetItem,
   } from './ui/src/engine-settings.js'
   export {
     publishDesktopAccountState,
@@ -37,6 +38,7 @@ const entryCode = `
   } from './ui/src/deepseek-account.js'
   export {
     SETTINGS_SECTION_ICON_SLOT,
+    OpenDocumentAction,
     registerEngineSettingsPlugin,
     useDshSettingsBridge,
   } from './ui/src/engine-settings-bridge.js'
@@ -2676,4 +2678,162 @@ test('DesktopDeepSeekSignInModal dismiss cancels an active sign-in attempt', asy
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(completed, 1, 'dismiss completes modal')
   assert.equal(calls.some(([ep, b]) => ep === 'engine-account-cancel' && b?.attemptId === 'att-modal-1'), true, 'dismiss cancels active sign-in attempt')
+})
+
+test('OpenDocumentAction, DefaultPermissionPresetItem, WebSearch empty schema fields, and CredentialRefRow reveal toggle', async () => {
+  const calls = []
+  let permState = { defaultPreset: 'workspace-write' }
+  let permRev = 1
+  const { mod, sandbox } = loadMod(async (endpoint, payload) => {
+    calls.push([endpoint, payload])
+    if (endpoint === 'engine-settings-open-file') return { ok: true }
+    if (endpoint === 'engine-settings-list') {
+      return {
+        available: true,
+        writable: true,
+        documentPath: '/tmp/profile.yaml',
+        namespaces: [
+          {
+            ns: 'permission',
+            autoGenerate: true,
+            revision: permRev,
+            value: { ...permState },
+            base: { defaultPreset: 'workspace-write' },
+            user: permState.defaultPreset !== 'workspace-write' ? { defaultPreset: permState.defaultPreset } : {},
+            secrets: [],
+            schema: { type: 'object', dict: { defaultPreset: { type: 'string' } } },
+          },
+          {
+            ns: 'web',
+            autoGenerate: true,
+            revision: 1,
+            value: { searchProvider: 'deepseek-official', fetchProvider: 'auto' },
+            base: { searchProvider: 'auto', fetchProvider: 'auto' },
+            user: { searchProvider: 'deepseek-official' },
+            secrets: [],
+            schema: { type: 'object', dict: {} },
+          },
+          {
+            ns: 'web-search-deepseek',
+            autoGenerate: true,
+            revision: 1,
+            value: { apiKeyEnv: 'CUSTOM_WEB_KEY', model: '', apiVersion: '', maxTokens: '', maxUses: 5 },
+            base: { apiKeyEnv: 'DEEPSEEK_API_KEY', model: '', apiVersion: '', maxTokens: '', maxUses: 5 },
+            user: { apiKeyEnv: 'CUSTOM_WEB_KEY' },
+            secrets: [],
+            schema: {
+              type: 'object',
+              dict: {
+                apiKeyEnv: { type: 'string' },
+                model: { type: 'string' },
+                apiVersion: { type: 'string' },
+                maxTokens: { type: 'number' },
+                maxUses: { type: 'number' },
+              },
+            },
+          },
+        ],
+      }
+    }
+    if (endpoint === 'engine-settings-mutate' && payload.ns === 'permission') {
+      permRev += 1
+      for (const op of payload.ops ?? []) {
+        if (op.op === 'set' && op.path[0] === 'defaultPreset') permState.defaultPreset = op.value
+        if (op.op === 'unset' && op.path[0] === 'defaultPreset') permState.defaultPreset = 'workspace-write'
+      }
+      return {
+        ns: 'permission',
+        autoGenerate: true,
+        revision: permRev,
+        value: { ...permState },
+        base: { defaultPreset: 'workspace-write' },
+        user: permState.defaultPreset !== 'workspace-write' ? { defaultPreset: permState.defaultPreset } : {},
+        secrets: [],
+        schema: { type: 'object', dict: { defaultPreset: { type: 'string' } } },
+      }
+    }
+    if (endpoint === 'engine-web-providers') {
+      return { available: true, search: [{ id: 'auto' }, { id: 'deepseek-official' }], fetch: [{ id: 'auto' }] }
+    }
+    if (endpoint === 'engine-credentials-describe') {
+      return { available: true, views: { CUSTOM_WEB_KEY: { configured: false, writable: true, source: '' } } }
+    }
+    return {}
+  })
+
+  // 1) OpenDocumentAction renders on loopback when writable and invokes engine-settings-open-file; hides on readOnly or non-loopback.
+  sandbox.location = { hostname: '127.0.0.1' }
+  const openDocHarness = createHarness(mod.OpenDocumentAction, { readOnly: false })
+  openDocHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let openDocTree = openDocHarness.render({ readOnly: false })
+  const openBtn = findAll(openDocTree, n => n.type === 'button' && textOf(n) === 'Open settings file')[0]
+  assert.ok(openBtn, 'Open settings file button renders on loopback')
+  await openBtn.props.onClick()
+  assert.equal(calls.some(([ep]) => ep === 'engine-settings-open-file'), true)
+
+  openDocTree = openDocHarness.render({ readOnly: true })
+  assert.equal(findAll(openDocTree, n => n.type === 'button').length, 0, 'Open settings file hides in readOnly mode')
+
+  sandbox.location = { hostname: 'remote.example.com' }
+  const remoteDocHarness = createHarness(mod.OpenDocumentAction, { readOnly: false })
+  openDocTree = remoteDocHarness.render({ readOnly: false })
+  assert.equal(findAll(openDocTree, n => n.type === 'button').length, 0, 'Open settings file hides on non-loopback host')
+
+  // 2) DefaultPermissionPresetItem saves read-only directly, gates danger-full-access behind Confirm, and supports Reset.
+  const permHarness = createHarness(mod.DefaultPermissionPresetItem, { readOnly: false })
+  permHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let permTree = permHarness.render({ readOnly: false })
+  const pickPerm = (label) => {
+    const trigger = findAll(permTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Default preset')[0]
+    assert.ok(trigger, 'Default preset select trigger renders')
+    if (trigger.props.ref) {
+      trigger.props.ref.current = { getBoundingClientRect: () => ({ left: 400, right: 620, top: 180, bottom: 212, width: 220, height: 32 }), focus() {} }
+    }
+    trigger.props.onClick({ detail: 1 })
+    permTree = permHarness.render({ readOnly: false })
+    permTree = permHarness.render({ readOnly: false })
+    const opt = findAll(permTree, n => n.props?.role === 'option' && textOf(n) === label)[0]
+    assert.ok(opt, `permission option ${label} exists`)
+    opt.props.onClick()
+    permTree = permHarness.render({ readOnly: false })
+  }
+
+  pickPerm('Full access')
+  assert.equal(calls.some(([ep, b]) => ep === 'engine-settings-mutate' && b?.ns === 'permission'), false, 'Full access does not save without confirmation')
+  const confirmBtn = findAll(permTree, n => n.type === 'button' && textOf(n) === 'Confirm')[0]
+  assert.ok(confirmBtn, 'Full access shows Confirm button')
+  await confirmBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  permTree = permHarness.render({ readOnly: false })
+  assert.equal(permState.defaultPreset, 'danger-full-access')
+
+  const resetBtn = findAll(permTree, n => n.type === 'button' && textOf(n) === 'Reset')[0]
+  assert.ok(resetBtn, 'Reset button renders when defaultPreset is overridden')
+  await resetBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(permState.defaultPreset, 'workspace-write')
+
+  // 3) WebSearchDetailForm renders empty schema-declared model & apiVersion fields, and CredentialRefRow toggles secret visibility.
+  const webHarness = createHarness(mod.WebSearchSettingsPage, { readOnly: false })
+  webHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  let webTree = webHarness.render({ readOnly: false })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  webTree = webHarness.render({ readOnly: false })
+
+  assert.equal(findAll(webTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Model').length, 1, 'empty model field renders when declared by schema')
+  assert.equal(findAll(webTree, n => n.type === 'input' && n.props?.['aria-label'] === 'API version').length, 1, 'empty apiVersion field renders when declared by schema')
+
+  const credRow = findAll(webTree, n => n.props?.['data-credential-ref'] === 'CUSTOM_WEB_KEY')[0]
+  assert.ok(credRow, 'CUSTOM_WEB_KEY credential row rendered')
+  const secretInputBefore = findAll(credRow, n => n.type === 'input')[0]
+  assert.equal(secretInputBefore.props.type, 'password')
+  const revealBtn = findAll(credRow, n => n.type === 'button' && n.props?.['data-credential-toggle'] !== undefined)[0]
+  assert.ok(revealBtn, 'Show/Hide secret toggle renders in CredentialRefRow')
+  revealBtn.props.onClick()
+  webTree = webHarness.render({ readOnly: false })
+  const credRowAfter = findAll(webTree, n => n.props?.['data-credential-ref'] === 'CUSTOM_WEB_KEY')[0]
+  assert.equal(findAll(credRowAfter, n => n.type === 'input')[0].props.type, 'text', 'Show/Hide toggle reveals secret input')
 })

@@ -63,4 +63,5 @@ DS Bot 的 Bot 团队具备长期记忆、独立工作区、独立浏览器、�
 ## 变更
 
 - 2026-11-21：初版设计与实现落地。
+- 2026-12-03：补齐多模态图片与附件能力到全部对外入口：OpenAI 兼容层支持 `image_url`（base64 data URL，魔数校验、拒绝远程 URL 防 SSRF）、MCP 支持 `attachments`（`uploadId` 或内联 base64）与 `dsbot_read_file`（图片返回原生 MCP `image` 内容块）、CLI `ds-bot send` 支持可重复 `--attach <path>`（支持 UTF-8 文件名）、REST 群聊历史补齐 `imageRefs`/`fileRefs` → `fileRef` 映射。
 - 2026-11-25：`Run` 状态与 `Idempotency-Key` 迁入 `<home>/coordination.sqlite`（`works` 表），一次性幂等迁移既有 `api-runs.json` 并归档；宿主文件保护同步覆盖 `coordination.sqlite` / `-wal` / `-shm`；审批与交互卡统一走 `waits` 对账。
