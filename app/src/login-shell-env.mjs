@@ -18,8 +18,21 @@ const PROBE_ENV_EXACT_KEYS = new Set([
   'TMPDIR',
   'TERM',
   'ZDOTDIR',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+  'HOMEBREW_PREFIX',
+  'HOMEBREW_CELLAR',
+  'HOMEBREW_REPOSITORY',
+  'NVM_DIR',
+  'FNM_DIR',
   'VOLTA_HOME',
   'PNPM_HOME',
+  'ASDF_DIR',
+  'ASDF_DATA_DIR',
+  'MISE_DATA_DIR',
+  'MISE_CONFIG_DIR',
   'CARGO_HOME',
   'RUSTUP_HOME',
   'GOPATH',
@@ -31,17 +44,9 @@ const PROBE_ENV_EXACT_KEYS = new Set([
   'DENO_INSTALL',
 ])
 
-const PROBE_ENV_PREFIXES = [
-  'LC_',
-  'XDG_',
-  'HOMEBREW_',
-  'NVM_',
-  'FNM_',
-  'ASDF_',
-  'MISE_',
-]
-
-const BLOCKED_PREFIX_SUBSTRING = /(?:TOKEN|SECRET|PASSWORD|PASSWD|AUTH|KEY|CREDENTIAL|PROXY)/iu
+const isAllowedProbeEnvKey = (key) => (
+  PROBE_ENV_EXACT_KEYS.has(key) || /^LC_[A-Z0-9_]+$/u.test(key)
+)
 
 const normalizeMacPathEntry = (entry) => {
   const collapsed = entry.replace(/\/+/gu, '/')
@@ -78,11 +83,6 @@ export const extractSentinelValue = (stdout, startMarker, endMarker) => {
   if (end < 0) return undefined
   const value = stdout.slice(valueStart, end)
   return value.includes('\u0000') ? undefined : value
-}
-
-const isAllowedProbeEnvKey = (key) => {
-  if (PROBE_ENV_EXACT_KEYS.has(key)) return true
-  return PROBE_ENV_PREFIXES.some(prefix => key.startsWith(prefix)) && !BLOCKED_PREFIX_SUBSTRING.test(key)
 }
 
 export const buildProbeEnv = (env = {}) => {
@@ -132,16 +132,25 @@ const isCshFamily = (shell) => {
   return name === 'csh' || name === 'tcsh'
 }
 
+const isFishShell = (shell) => posix.basename(shell) === 'fish'
+
 const shellInvocation = (shell, startMarker, endMarker) => {
   if (isCshFamily(shell)) {
     return {
       args: ['-l'],
       stdio: ['pipe', 'pipe', 'ignore'],
-      stdinScript: `if ($?PATH) then\n\\printf "${startMarker}%s${endMarker}" "$PATH:q"\nendif\nexit\n`,
+      stdinScript: `if ($?PATH) then\n/usr/bin/printf "${startMarker}%s${endMarker}" "$PATH:q"\nendif\nexit\n`,
+    }
+  }
+  if (isFishShell(shell)) {
+    return {
+      args: ['-ilc', `/usr/bin/printf "${startMarker}%s${endMarker}" (string join : -- $PATH)`],
+      stdio: ['ignore', 'pipe', 'ignore'],
+      stdinScript: undefined,
     }
   }
   return {
-    args: ['-ilc', `command printf "${startMarker}%s${endMarker}" "\${PATH-}"`],
+    args: ['-ilc', `/usr/bin/printf "${startMarker}%s${endMarker}" "\${PATH-}"`],
     stdio: ['ignore', 'pipe', 'ignore'],
     stdinScript: undefined,
   }
@@ -261,7 +270,7 @@ const probeCandidateShell = ({
       finish(value === '' ? { status: 'stop' } : { status: 'ok', path: value })
       return
     }
-    if (stdoutEnded) finish({ status: 'stop' })
+    if (stdoutEnded) finish({ status: 'fallback' })
   }
 
   const consumeCapturing = (data) => {
@@ -411,6 +420,7 @@ const attachCaller = (key, entry, signal) => new Promise((resolve) => {
     cleanup()
     entry.waiters -= 1
     if (entry.waiters === 0 && !entry.settled) {
+      entry.cancelled = true
       if (inFlightProbes.get(key) === entry) inFlightProbes.delete(key)
       entry.controller.abort()
     }
@@ -456,9 +466,9 @@ export const resolveLoginShellPath = ({
 
   const key = JSON.stringify([
     candidates[0],
-    typeof env?.HOME === 'string' ? env.HOME : '',
-    typeof env?.ZDOTDIR === 'string' ? env.ZDOTDIR : '',
-    typeof env?.XDG_CONFIG_HOME === 'string' ? env.XDG_CONFIG_HOME : '',
+    env?.HOME === undefined ? null : String(env.HOME),
+    env?.ZDOTDIR === undefined ? null : String(env.ZDOTDIR),
+    env?.XDG_CONFIG_HOME === undefined ? null : String(env.XDG_CONFIG_HOME),
   ])
 
   const cached = resolvedCache.get(key)
@@ -471,12 +481,16 @@ export const resolveLoginShellPath = ({
       controller,
       waiters: 0,
       settled: false,
+      cancelled: false,
       promise: null,
     }
     entry.promise = runProbe(controller.signal).then((path) => {
       entry.settled = true
-      if (inFlightProbes.get(key) === entry) inFlightProbes.delete(key)
-      if (typeof path === 'string' && path !== '') resolvedCache.set(key, path)
+      const stillOwned = inFlightProbes.get(key) === entry
+      if (stillOwned) inFlightProbes.delete(key)
+      if (stillOwned && !entry.cancelled && !controller.signal.aborted && typeof path === 'string' && path !== '') {
+        resolvedCache.set(key, path)
+      }
       return path
     })
     inFlightProbes.set(key, entry)

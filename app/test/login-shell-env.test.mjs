@@ -127,7 +127,9 @@ test('buildProbeEnv uses a strict allow-list and drops proxies, host internals, 
     HOMEBREW_PREFIX: '/opt/homebrew',
     HOMEBREW_GITHUB_API_TOKEN: 'ghp_secret',
     HOMEBREW_HTTP_PROXY: 'http://user:pass@127.0.0.1:8080',
+    HOMEBREW_ARTIFACT_DOMAIN: 'https://user:pass@mirror.example.invalid/bottles',
     NVM_DIR: '/tmp/nvm',
+    NVM_NODEJS_ORG_MIRROR: 'https://user:pass@mirror.example.invalid/node',
     FNM_DIR: '/tmp/fnm',
     VOLTA_HOME: '/tmp/volta',
     PNPM_HOME: '/tmp/pnpm',
@@ -691,10 +693,145 @@ test('resolveLoginShellPath keys cache by shell, HOME, ZDOTDIR, and XDG_CONFIG_H
   }
   const failedOptions = {
     env: { SHELL: '/cache-test-shell', HOME: join(work, 'failure') },
+    userInfoImpl: () => ({ shell: undefined }),
     spawnImpl: failingSpawn,
     killImpl,
   }
   assert.equal(await resolveLoginShellPath(failedOptions), undefined)
+  const afterFirst = failures
+  assert.equal(afterFirst, 3, 'exit 0 without markers must try every fallback candidate')
   assert.equal(await resolveLoginShellPath(failedOptions), undefined)
-  assert.equal(failures, 2, 'failed probes must not be cached')
+  assert.equal(failures, 6, 'failed probes must not be cached')
+})
+
+test('resolveLoginShellPath uses /usr/bin/printf so rc files replacing PATH without /usr/bin still succeed', {
+  skip: process.platform !== 'darwin' || !existsSync('/bin/zsh'),
+}, async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-login-probe-noustbin-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  writeFileSync(join(work, '.zshrc'), 'export PATH="/opt/probe-only"\n')
+  const resolved = await resolveLoginShellPath({
+    env: { SHELL: '/bin/zsh', HOME: work, ZDOTDIR: work, PATH: '/usr/bin:/bin' },
+    useCache: false,
+    timeoutMs: 5000,
+  })
+  assert.equal(resolved, '/opt/probe-only')
+})
+
+test('resolveLoginShellPath does not cache a stale result after the last caller aborts before publication', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-login-probe-cancel-pub-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const { killImpl } = createKillRecorder()
+  const spawned = []
+  const spawnImpl = (_shell, args) => {
+    const child = fakeChild(44_001 + spawned.length)
+    spawned.push({ child, markers: parseMarkers(args[1]) })
+    return child
+  }
+  const env = { SHELL: '/cancel-pub-shell', HOME: work }
+  const controllerA = new AbortController()
+  const promiseA = resolveLoginShellPath({ env, signal: controllerA.signal, spawnImpl, killImpl })
+  assert.equal(spawned.length, 1)
+
+  // Emit complete frame + exit 0 synchronously (queueing entry.promise's .then microtask),
+  // then immediately cancel the last caller and start a brand-new probe before microtasks drain.
+  const first = spawned[0]
+  first.child.stdout.write(`${first.markers.start}/old/bin${first.markers.end}`)
+  first.child.emit('exit', 0, null)
+  controllerA.abort()
+
+  const promiseB = resolveLoginShellPath({ env, spawnImpl, killImpl })
+  assert.equal(spawned.length, 2, 'new caller after cancel must start a fresh probe')
+  assert.equal(await promiseA, undefined)
+
+  // Flush microtasks so old entry.promise's .then has definitely run.
+  await new Promise(resolve => setImmediate(resolve))
+
+  // A third caller must join the still-running second probe, NOT get /old/bin from cache.
+  const promiseC = resolveLoginShellPath({ env, spawnImpl, killImpl })
+  assert.equal(spawned.length, 2)
+
+  answer(spawned[1].child, `${spawned[1].markers.start}/new/bin${spawned[1].markers.end}`)
+  assert.equal(await promiseB, '/new/bin')
+  assert.equal(await promiseC, '/new/bin')
+})
+
+test('resolveLoginShellPath falls back when primary shell exits 0 with no frame (e.g. tcsh stdin EPIPE)', async () => {
+  const { killImpl } = createKillRecorder()
+  const calls = []
+  const resolved = await resolveLoginShellPath({
+    env: { SHELL: '/bin/tcsh', HOME: '/tmp/probe-epipe-fallback' },
+    useCache: false,
+    userInfoImpl: () => ({ shell: undefined }),
+    killImpl,
+    spawnImpl: (shell, args) => {
+      calls.push(shell)
+      const child = fakeChild(44_100 + calls.length)
+      if (shell === '/bin/tcsh') {
+        queueMicrotask(() => {
+          child.stdin.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' }))
+          child.stdout.end()
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        })
+        return child
+      }
+      const { start, end } = parseMarkers(args[1])
+      answer(child, `${start}/opt/fallback/bin${end}`)
+      return child
+    },
+  })
+  assert.equal(resolved, '/opt/fallback/bin')
+  assert.deepEqual(calls, ['/bin/tcsh', '/bin/zsh'])
+})
+
+test('resolveLoginShellPath formats fish invocation with string join and /usr/bin/printf', async () => {
+  const { killImpl } = createKillRecorder()
+  const calls = []
+  const resolved = await resolveLoginShellPath({
+    env: { SHELL: '/opt/homebrew/bin/fish', HOME: '/tmp/probe-fish-unit' },
+    useCache: false,
+    killImpl,
+    spawnImpl: (shell, args) => {
+      calls.push({ shell, args })
+      const child = fakeChild(44_200)
+      const { start, end } = parseMarkers(args[1])
+      assert.equal(args[1].includes('/usr/bin/printf'), true)
+      assert.equal(args[1].includes('(string join : -- $PATH)'), true)
+      assert.equal(args[1].includes('${PATH-}'), false)
+      answer(child, `${start}/opt/fish/bin:/usr/bin${end}`)
+      return child
+    },
+  })
+  assert.equal(resolved, '/opt/fish/bin:/usr/bin')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].args[0], '-ilc')
+})
+
+test('resolveLoginShellPath cache key distinguishes unset ZDOTDIR from empty string', async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-login-probe-zdot-empty-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const { killImpl } = createKillRecorder()
+  let count = 0
+  const spawnImpl = (_shell, args, options) => {
+    count += 1
+    const child = fakeChild(44_300 + count)
+    const { start, end } = parseMarkers(args[1])
+    const label = options.env.ZDOTDIR === undefined ? 'unset' : `set:${options.env.ZDOTDIR}`
+    answer(child, `${start}/zdot/${label}${end}`)
+    return child
+  }
+  const unsetResult = await resolveLoginShellPath({
+    env: { SHELL: '/zdot-distinct-shell', HOME: work },
+    spawnImpl,
+    killImpl,
+  })
+  const emptyResult = await resolveLoginShellPath({
+    env: { SHELL: '/zdot-distinct-shell', HOME: work, ZDOTDIR: '' },
+    spawnImpl,
+    killImpl,
+  })
+  assert.equal(unsetResult, '/zdot/unset')
+  assert.equal(emptyResult, '/zdot/set:')
+  assert.equal(count, 2, 'unset ZDOTDIR and empty ZDOTDIR must not share a cache entry')
 })
