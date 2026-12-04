@@ -1,10 +1,16 @@
-// Regression tests for the unbounded memory-review retry loop: a memory write or
-// cursor write that keeps failing must stay bounded by memoryReviewRetryMax, new
-// messages arriving while the cursor is stuck must neither reset the failure count
-// nor bypass the backoff cooldown, and once the failure heals the review must
-// recover, persist the cursor, and clear the failure state.
+// Regression tests for the unbounded memory-review retry loop: a write that keeps
+// failing must stay bounded by memoryReviewRetryMax, new messages arriving while
+// the cursor is stuck must neither reset the failure count nor bypass the backoff
+// cooldown, one coalesced wake must fire when the cooldown ends, and once the
+// failure heals the review must recover, persist the cursor, and clear the failure
+// state for good — the next batch gets its own fresh retry budget.
+//
+// All fault injection is deterministic and platform-independent: cursor writes go
+// through the memoryReviewWriteText test seam (chmod(0555) does not block writes on
+// Windows or for root), and all retry/backoff timing runs on a fake clock injected
+// through memoryReviewNow/memoryReviewSetTimeout, so no test races wall-clock time.
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -20,6 +26,7 @@ const TEAM = {
   bots: {
     m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief of Staff', model: 'deepseek/v4', instructions: '', createdAt: 1 },
     b2: { id: 'b2', sessionId: 'b2', name: 'Writer', role: 'Writer', model: 'deepseek/v4', instructions: '', createdAt: 2 },
+    b3: { id: 'b3', sessionId: 'b3', name: 'Coder', role: 'Coder', model: 'deepseek/v4', instructions: '', createdAt: 3 },
   },
   rooms: {},
   exchanges: [],
@@ -27,8 +34,68 @@ const TEAM = {
   questions: {},
 }
 
-function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-retry-')), replies = [], history, config = {} } = {}) {
-  if (!existsSync(join(home, 'state.json'))) writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+const TEAM_GROUP = {
+  ...TEAM,
+  rooms: {
+    r1: {
+      id: 'r1', name: 'Launch', named: true, members: ['b2', 'b3'], admin: 'b3', mode: 'everyone', notice: '',
+      sessions: { b2: 'g2', b3: 'g3' },
+      seq: 4,
+      log: [
+        { who: 'User', text: 'Ship Launch v2 on Friday', seq: 1 },
+        { who: 'Writer', botId: 'b2', text: 'Noted.', seq: 2 },
+        { who: 'Coder', botId: 'b3', text: 'Will prepare the build.', seq: 3 },
+        { who: 'User', text: 'The launch needs a rollback plan', seq: 4 },
+      ],
+    },
+  },
+}
+
+// A controllable clock: time only moves when the test says so, so a cooldown is
+// active exactly as long as the test has not advanced past it — no wall-clock races.
+function makeClock(startAt = 1_000_000) {
+  let now = startAt
+  const timers = new Set()
+  return {
+    now: () => now,
+    setTimeout: (fn, ms = 0) => {
+      const timer = { at: now + Math.max(ms, 0), fn }
+      timers.add(timer)
+      return timer
+    },
+    clearTimeout: (timer) => { timers.delete(timer) },
+    pending: () => timers.size,
+    advance(ms) {
+      now += ms
+      for (let round = 0; round < 1_000; round += 1) {
+        let best
+        for (const timer of timers) {
+          if (timer.at <= now && (best === undefined || timer.at < best.at)) best = timer
+        }
+        if (best === undefined) return
+        timers.delete(best)
+        best.fn()
+      }
+      throw new Error('fake clock timers did not quiesce')
+    },
+  }
+}
+
+function start({
+  home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-retry-')),
+  replies = [],
+  history = {},
+  config = {},
+  team = TEAM,
+  clock = makeClock(),
+  cursors,
+  writeCursor,
+} = {}) {
+  if (!existsSync(join(home, 'state.json'))) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  if (cursors !== undefined) {
+    mkdirSync(join(home, 'memory'), { recursive: true })
+    writeFileSync(join(home, 'memory', 'reviewed.json'), JSON.stringify(cursors))
+  }
   const ctx = fakeContext()
   const warnings = []
   ctx.logger.warn = (...args) => warnings.push(format(...args))
@@ -69,29 +136,42 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-retry-')), replie
     route = options
     return register(options)
   }
-  const rt = createRuntime(ctx, { home, memoryReview: true, memoryReviewDelayMs: 0, ...config })
+  // The cursor-write seam: the hook decides whether the write fails (by throwing)
+  // or is held (by awaiting); the file is only written once the hook allows it.
+  const writeTextReal = async (path, text) => {
+    await writeCursor?.(path, text)
+    writeFileSync(path, text)
+  }
+  const rt = createRuntime(ctx, {
+    home,
+    memoryReview: true,
+    memoryReviewDelayMs: 0,
+    memoryReviewCatchupDelayMs: 1e9,
+    memoryReviewNow: clock.now,
+    memoryReviewSetTimeout: clock.setTimeout,
+    memoryReviewClearTimeout: clock.clearTimeout,
+    memoryReviewWriteText: writeTextReal,
+    ...config,
+  })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
   }
   const read = (...path) => readFileSync(join(home, 'memory', ...path), 'utf8')
-  const cleanup = []
   const stop = async () => {
     await ctx.dispose()
-    for (const undo of cleanup.splice(0)) {
-      try { undo() } catch { /* best effort */ }
-    }
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
-  return { ctx, home, rt, call, read, requests, warnings, cleanup, stop }
+  return { ctx, home, rt, call, read, requests, warnings, clock, stop }
 }
 
-const settle = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms))
+const settle = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms))
 
-async function reviewed(call) {
+async function reviewed(r) {
   for (let tries = 0; tries < 200; tries += 1) {
-    await settle(15)
-    if ((await call('state', {})).value.memoryReviews === 0) return
+    r.clock.advance(0)
+    await settle(10)
+    if ((await r.call('state', {})).value.memoryReviews === 0) return
   }
   throw new Error('memory review did not settle')
 }
@@ -101,8 +181,19 @@ async function reviewed(call) {
 // place once it appears.
 async function failuresReached(r, count) {
   const failures = () => r.warnings.filter(line => line.includes('memory review of') && line.includes(' failed: ')).length
-  for (let i = 0; i < 300 && failures() < count; i += 1) await settle(10)
+  for (let i = 0; i < 300 && failures() < count; i += 1) {
+    r.clock.advance(0)
+    await settle(10)
+  }
   assert.equal(failures(), count, `expected ${count} recorded failures, saw ${failures()}: ${r.warnings.join('\n')}`)
+}
+
+async function requestsReached(r, count) {
+  for (let i = 0; i < 300 && r.requests.length < count; i += 1) {
+    r.clock.advance(0)
+    await settle(10)
+  }
+  assert.equal(r.requests.length, count, `expected ${count} model calls, saw ${r.requests.length}`)
 }
 
 function chatLog() {
@@ -123,32 +214,44 @@ const idleOf = (id) => ({ agent: { id }, status: 'idle' })
 
 const RETRY_MS = 250
 
-// A home whose memory root cannot be written: every publish fails at the pending
-// record itself, so no half-written residue is left behind and every single retry
-// attempt reaches the model — the LLM-call count IS the attempt count. The cursor
-// is pre-seeded so no write has to succeed before the injection is in place.
-function unwritableMemoryHome() {
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-retry-'))
-  const memoryDir = join(home, 'memory')
-  mkdirSync(memoryDir, { recursive: true })
-  writeFileSync(join(memoryDir, 'reviewed.json'), JSON.stringify({ 'chat:b2': 9 }))
-  chmodSync(memoryDir, 0o555)
-  return { home, memoryDir }
+// A cursor write failure that is fully deterministic on every platform and for
+// every user: the injected memoryReviewWriteText seam throws until `fault.on`
+// flips off. The memory writes themselves succeed, so every retry reaches the
+// model and the LLM-call count IS the attempt count. The cursor is pre-seeded so
+// no write has to succeed before the injection is in place.
+function cursorFault() {
+  const fault = { on: true }
+  const writeCursor = async () => {
+    if (fault.on) throw new Error('injected cursor write failure')
+  }
+  return { fault, writeCursor }
 }
 
-// A persistently failing memory write must burn at most memoryReviewRetryMax model
-// calls in total: no retry timer re-arming past the cap, however long the failure lasts.
-test('a persistently failing memory write is bounded by memoryReviewRetryMax instead of looping forever', async (t) => {
+const uniqueAdds = (prefix) => {
+  let counter = 0
+  return () => {
+    counter += 1
+    return JSON.stringify({ changes: [{ op: 'add', text: `${prefix} note ${counter}` }] })
+  }
+}
+
+// A persistently failing write must burn at most memoryReviewRetryMax model calls
+// in total. New messages arriving during the cooldown are suppressed, but exactly
+// one coalesced wake fires when the cooldown ends — without any further idle. Once
+// the failure heals, the recovery probe reads the whole backlog (the prompt must
+// contain the backlogged user lines), persists memory and cursor, and clears the
+// failure state so the NEXT failing batch gets a fresh independent retryMax budget.
+test('a persistently failing write is bounded by memoryReviewRetryMax, wakes once after cooldown, and recovers with a fresh budget', async (t) => {
   const log = chatLog()
-  const { home, memoryDir } = unwritableMemoryHome()
+  const { fault, writeCursor } = cursorFault()
   const r = start({
-    home,
-    replies: () => JSON.stringify({ changes: [{ op: 'add', text: 'Deploy on Fridays only' }] }),
+    cursors: { 'chat:b2': 9 },
+    writeCursor,
+    replies: uniqueAdds('Deploy on Fridays only'),
     history: { b2: log },
     config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 3 },
   })
   t.after(() => r.stop())
-  r.cleanup.push(() => chmodSync(memoryDir, 0o755))
 
   await r.call('state', {})
   r.ctx.emit('agent/status', idleOf('b2'))
@@ -157,132 +260,78 @@ test('a persistently failing memory write is bounded by memoryReviewRetryMax ins
   // The failing batch must NOT advance the cursor past the pre-seeded position.
   assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 9 })
 
-  // Automatic backoff retries fire and stop at retryMax = 3 total model calls.
+  // Automatic backoff retries fire once per cooldown and stop at retryMax = 3 total.
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 2)
+  assert.equal(r.requests.length, 2)
+  r.clock.advance(RETRY_MS)
   await failuresReached(r, 3)
   assert.equal(r.requests.length, 3, 'retries must stop at memoryReviewRetryMax; no infinite LLM loop')
 
   // New messages arriving while the cursor is stuck must NOT reset the failure
-  // count or bypass the cooldown: failure 3 just landed, so its cooldown is still
-  // active and idle is suppressed outright.
+  // count or bypass the cooldown: failure 3 just landed (the fake clock has not
+  // moved since), so its cooldown is still active and this ONE idle is suppressed.
   pushMessages(log, 12, 'Also remember I hate Mondays')
   r.ctx.emit('agent/status', idleOf('b2'))
-  await reviewed(r.call)
+  await reviewed(r)
   assert.equal(r.requests.length, 3, 'new messages during the backoff cooldown must not bypass it')
 
-  // After the cooldown expires, a single probe runs for the new messages; it
-  // fails again and does NOT re-arm a fresh retryMax-worth of timers.
-  await settle(RETRY_MS + 100)
-  r.ctx.emit('agent/status', idleOf('b2'))
+  // No further idle is sent: the single coalesced wake fires on its own when the
+  // cooldown ends, and the probe runs exactly once for the new messages.
+  r.clock.advance(RETRY_MS + 100)
   await failuresReached(r, 4)
-  assert.equal(r.requests.length, 4, 'one cooldown-gated probe may run when new messages arrived past the failed batch')
-  await settle(RETRY_MS * 2)
+  assert.equal(r.requests.length, 4, 'the coalesced wake must run one probe when the cooldown ends, with no further idle')
+  // The probe's prompt must carry the backlogged new user lines, not just the old batch.
+  const probePrompt = JSON.stringify(r.requests.at(-1))
+  assert.match(probePrompt, /Also remember I hate Mondays/, 'the probe prompt must contain the backlogged new user line')
+  assert.match(probePrompt, /deployment preference/, 'the probe prompt must still contain the original stuck batch')
+  // The probe failed too: count is past retryMax, so nothing re-arms.
+  r.clock.advance(RETRY_MS * 3)
+  await reviewed(r)
   assert.equal(r.requests.length, 4, 'no retry timer may be re-armed once retryMax is hit')
 
   // An unchanged batch past retryMax does not probe again on its own, even after
   // the cooldown expired.
   r.ctx.emit('agent/status', idleOf('b2'))
-  await reviewed(r.call)
+  await reviewed(r)
   assert.equal(r.requests.length, 4, 'an unchanged batch past retryMax must not probe again on its own')
 
-  // Once the failure heals, the next cooldown-gated probe succeeds, persists both
-  // memory and cursor, and the failure state clears: no more reviews at all.
+  // Once the failure heals, the next probe succeeds, persists both memory and
+  // cursor, and the failure state clears.
   pushMessages(log, 14, 'One more thing: prefer concise answers')
-  chmodSync(memoryDir, 0o755)
-  await settle(RETRY_MS + 100)
+  fault.on = false
   r.ctx.emit('agent/status', idleOf('b2'))
-  for (let i = 0; i < 300 && r.requests.length < 5; i += 1) await settle(15)
-  await reviewed(r.call)
+  await requestsReached(r, 5)
+  await reviewed(r)
   assert.equal(r.requests.length, 5, 'the healed probe reviews the accumulated batch exactly once')
+  const recoveryPrompt = JSON.stringify(r.requests.at(-1))
+  assert.match(recoveryPrompt, /prefer concise answers/, 'the recovery prompt must contain the newest user line')
+  assert.match(recoveryPrompt, /I hate Mondays/, 'the recovery prompt must contain the backlogged user lines')
   assert.match(r.read('bots', 'b2', 'MEMORY.md'), /Deploy on Fridays only/)
   assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 15 }, 'cursor advances past everything once recovered')
-  await settle(RETRY_MS * 2)
+  r.clock.advance(RETRY_MS * 2)
   r.ctx.emit('agent/status', idleOf('b2'))
-  await reviewed(r.call)
+  await reviewed(r)
   assert.equal(r.requests.length, 5, 'success clears the failure state for good')
-})
 
-// A cursor write that never succeeds (applyReview itself works) must fail the same
-// bounded way: clearing the failure state before the cursor is persisted is what
-// used to restart the count from scratch on every pass forever.
-test('a persistently failing cursor write is bounded by memoryReviewRetryMax instead of looping forever', async (t) => {
-  const log = chatLog()
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-mem-retry-'))
-  const memoryDir = join(home, 'memory')
-  mkdirSync(memoryDir, { recursive: true })
-  writeFileSync(join(memoryDir, 'reviewed.json'), JSON.stringify({ 'chat:b2': 9 }))
-  // The first reply is gated: reviewed.json is swapped for a directory only after
-  // the cursor cache has been loaded (the first model call is already in flight),
-  // and before the post-apply cursor write lands.
-  let releaseFirst
-  const firstReplyGate = new Promise(resolve => { releaseFirst = resolve })
-  let calls = 0
-  const r = start({
-    home,
-    replies: async () => {
-      calls += 1
-      if (calls === 1) await firstReplyGate
-      return JSON.stringify({ changes: [{ op: 'add', text: 'Deploy on Fridays only' }] })
-    },
-    history: { b2: log },
-    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 3 },
-  })
-  t.after(() => r.stop())
-  await r.call('state', {})
-
+  // A failure on the NEXT batch after recovery must get a fresh independent
+  // retryMax budget — proof that the old failure state was genuinely cleared, not
+  // carried over at or past the cap.
+  fault.on = true
+  pushMessages(log, 16, 'Remember my editor is vim')
   r.ctx.emit('agent/status', idleOf('b2'))
-  for (let i = 0; i < 300 && r.requests.length < 1; i += 1) await settle(10)
-  assert.equal(r.requests.length, 1, 'the first model call should be in flight')
-  // Every cursor write from here on fails: a file cannot be renamed over a directory.
-  const cursorsPath = join(memoryDir, 'reviewed.json')
-  const savedPath = join(memoryDir, 'reviewed.saved')
-  renameSync(cursorsPath, savedPath)
-  mkdirSync(cursorsPath)
-  let healed = false
-  const healCursors = () => {
-    if (healed) return
-    healed = true
-    rmdirSync(cursorsPath)
-    renameSync(savedPath, cursorsPath)
-  }
-  r.cleanup.push(() => {
-    try { rmdirSync(cursorsPath) } catch { /* already healed */ }
-    if (existsSync(savedPath)) renameSync(savedPath, cursorsPath)
-  })
-  releaseFirst()
-
-  // The in-flight first review applies memory fine, then fails writing the cursor.
-  await failuresReached(r, 1)
-  assert.equal(r.requests.length, 1)
-  // Automatic backoff retries fire and stop at retryMax total, exactly like a
-  // memory-write failure: the failing cursor write keeps the failure count alive.
-  await failuresReached(r, 3)
-  assert.equal(r.requests.length, 3, 'cursor-write retries must stop at memoryReviewRetryMax; no infinite LLM loop')
-
-  // New messages during the still-active cooldown are suppressed; after it a
-  // single probe fails again and re-arms nothing.
-  pushMessages(log, 12, 'Also remember I hate Mondays')
-  r.ctx.emit('agent/status', idleOf('b2'))
-  await reviewed(r.call)
-  assert.equal(r.requests.length, 3, 'new messages during the backoff cooldown must not bypass it')
-  await settle(RETRY_MS + 100)
-  r.ctx.emit('agent/status', idleOf('b2'))
-  await failuresReached(r, 4)
-  assert.equal(r.requests.length, 4, 'one cooldown-gated probe may run for new messages')
-  await settle(RETRY_MS * 2)
-  assert.equal(r.requests.length, 4, 'no retry timer may be re-armed once retryMax is hit')
-
-  // Healing the cursor write lets the next probe persist everything and settle.
-  pushMessages(log, 14, 'One more thing: prefer concise answers')
-  healCursors()
-  await settle(RETRY_MS + 100)
-  r.ctx.emit('agent/status', idleOf('b2'))
-  for (let i = 0; i < 300 && r.requests.length < 5; i += 1) await settle(15)
-  await reviewed(r.call)
-  assert.equal(r.requests.length, 5)
-  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 15 }, 'cursor advances past everything once the write heals')
-  assert.match(r.read('bots', 'b2', 'MEMORY.md'), /Deploy on Fridays only/)
-  await settle(RETRY_MS * 2)
-  assert.equal(r.requests.length, 5, 'success clears the failure state for good')
+  await failuresReached(r, 5)
+  assert.equal(r.requests.length, 6, 'the next batch starts a fresh budget with its first failure')
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 6)
+  assert.equal(r.requests.length, 7, 'fresh budget: first automatic retry')
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 7)
+  assert.equal(r.requests.length, 8, 'fresh budget: the new batch burns its own full retryMax of 3 model calls')
+  r.clock.advance(RETRY_MS * 4)
+  await reviewed(r)
+  assert.equal(r.requests.length, 8, 'the fresh budget is bounded too')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 15 }, 'the cursor never advanced past the recovered position')
 })
 
 // While retries are still below retryMax, new messages must not reset the failure
@@ -290,15 +339,15 @@ test('a persistently failing cursor write is bounded by memoryReviewRetryMax ins
 // unread batch reaches.
 test('new messages during active retries never reset the failure count below retryMax', async (t) => {
   const log = chatLog()
-  const { home, memoryDir } = unwritableMemoryHome()
+  const { writeCursor } = cursorFault()
   const r = start({
-    home,
-    replies: () => JSON.stringify({ changes: [{ op: 'add', text: 'Deploy on Fridays only' }] }),
+    cursors: { 'chat:b2': 9 },
+    writeCursor,
+    replies: uniqueAdds('Deploy on Fridays only'),
     history: { b2: log },
     config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 3 },
   })
   t.after(() => r.stop())
-  r.cleanup.push(() => chmodSync(memoryDir, 0o755))
 
   await r.call('state', {})
   r.ctx.emit('agent/status', idleOf('b2'))
@@ -312,7 +361,175 @@ test('new messages during active retries never reset the failure count below ret
   r.ctx.emit('agent/status', idleOf('b2'))
   pushMessages(log, 14, 'And I prefer concise answers')
   r.ctx.emit('agent/status', idleOf('b2'))
+  await reviewed(r)
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 2)
+  r.clock.advance(RETRY_MS)
   await failuresReached(r, 3)
-  await settle(RETRY_MS * 2)
+  r.clock.advance(RETRY_MS * 3)
+  await reviewed(r)
   assert.equal(r.requests.length, 3, 'new messages must not reset the count: the total stays bounded by retryMax')
+})
+
+// P1-1: a multi-pass overflow review whose final pass keeps failing the cursor
+// write must stay bounded. The passes used to reset the failure count in passes
+// 1..3 (whose "cursor write" never advances past `since`), so pass 4's failing
+// write restarted from pass 1 forever. The overflow position must survive until
+// the final cursor write lands, so retries re-enter directly at the final pass.
+test('P1-1: multi-pass overflow with a failing cursor write is bounded and resumes at the final pass', async (t) => {
+  const log = chatLog()
+  const { fault, writeCursor } = cursorFault()
+  let replyCounter = 0
+  const r = start({
+    cursors: { 'chat:b2': 9 },
+    writeCursor,
+    replies: () => {
+      replyCounter += 1
+      return JSON.stringify({
+        changes: Array.from({ length: 8 }, (_, i) => ({ op: 'add', text: `Overflow fact ${replyCounter}-${i}` })),
+      })
+    },
+    history: { b2: log },
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 3 },
+  })
+  t.after(() => r.stop())
+
+  await r.call('state', {})
+  r.ctx.emit('agent/status', idleOf('b2'))
+  // Passes 1..3 apply 8 changes each and hold the cursor; pass 4 is forced final
+  // by REVIEW_PASSES_MAX, its cursor write fails. That is 4 model calls for the
+  // first failure — not a reset count of 1 per pass.
+  await failuresReached(r, 1)
+  assert.equal(r.requests.length, 4, 'the first failure lands at the forced-final pass 4, after exactly 4 model calls')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 9 }, 'the cursor never moved while writes fail')
+
+  // Each backoff retry re-enters at the FINAL pass (the overflow position was
+  // kept), so each retry costs exactly 1 model call, and the total stays bounded
+  // at 4 + (retryMax - 1) instead of restarting the multi-pass loop forever.
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 2)
+  assert.equal(r.requests.length, 5, 'retry re-enters at the final pass, not pass 1')
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 3)
+  assert.equal(r.requests.length, 6, 'retries stop at retryMax even for overflow reviews')
+  r.clock.advance(RETRY_MS * 4)
+  await reviewed(r)
+  assert.equal(r.requests.length, 6, 'no further model calls once retryMax is hit')
+
+  // Healing plus new messages lets one probe finish the batch: the final cursor
+  // write lands, the overflow position clears, and the failure state is gone.
+  pushMessages(log, 12, 'One more overflow fact')
+  fault.on = false
+  r.ctx.emit('agent/status', idleOf('b2'))
+  await requestsReached(r, 7)
+  await reviewed(r)
+  assert.equal(r.requests.length, 7, 'the healed probe finishes the batch in its final pass')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 13 }, 'cursor advances past everything once the write heals')
+  assert.match(r.read('bots', 'b2', 'MEMORY.md'), /Overflow fact 1-0/)
+  r.clock.advance(RETRY_MS * 2)
+  r.ctx.emit('agent/status', idleOf('b2'))
+  await reviewed(r)
+  assert.equal(r.requests.length, 7, 'success clears both the overflow position and the failure state')
+})
+
+// P1-3: every reviewed.json mutation — cursor advance and archive-time key
+// deletion — goes through one serialized chain. An archive of bot b3 whose write
+// is slow must never overwrite the newer cursor of bot b2's concurrent review.
+test('P1-3: a slow archive write cannot regress a concurrent cursor advance', async (t) => {
+  const log = chatLog()
+  let releaseWrite
+  const gate = new Promise(resolve => { releaseWrite = resolve })
+  let writes = 0
+  const writeCursor = async () => {
+    writes += 1
+    // The archive's delete write is the first one through the chain; holding it
+    // reproduces the race in which it used to land AFTER the review's advance.
+    if (writes === 1) await gate
+  }
+  const r = start({
+    cursors: { 'chat:b2': 9, 'chat:b3': 5 },
+    writeCursor,
+    replies: uniqueAdds('Deploy on Fridays only'),
+    history: { b2: log },
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 3 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+
+  // Archive b3 first: its key deletion enters the serialized chain first, with the
+  // stale snapshot { 'chat:b2': 9 } — and is held inside the write.
+  const archiving = r.rt.archiveBotMemory('b3')
+  // b2's review runs meanwhile and advances 9 -> 11 behind the archive write.
+  r.ctx.emit('agent/status', idleOf('b2'))
+  r.clock.advance(0)
+  await requestsReached(r, 1)
+  // Let the review finish everything up to its own cursor write, which waits
+  // behind the held archive write in the one chain.
+  await settle(100)
+  releaseWrite()
+  await archiving
+  await reviewed(r)
+  // Serialization means the archive's older snapshot can never land after the
+  // review's newer one: the disk must hold the advanced cursor without chat:b3.
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'chat:b2': 11 }, 'the archive write must not regress the concurrent cursor advance')
+  assert.match(r.read('bots', 'b2', 'MEMORY.md'), /Deploy on Fridays only/)
+  assert.equal(existsSync(join(r.home, 'memory', 'bots', 'b3', 'MEMORY.md')), false, 'b3 memory is archived away')
+})
+
+// P1-4: a group review's failure continuity keys on the EFFECTIVE since
+// (max(cursor, memoryReviewBlockedThrough)), and a pre-batch failure — the group
+// ledger unreadable — must neither clobber the model failure's record nor reset
+// its count. With retryMax = 2 the reset would re-arm a fresh retry timer, so a
+// single extra automatic model call proves the bug; none may happen here.
+test('P1-4: a group ledger read failure during cooldown keeps the failure record intact', async (t) => {
+  const replies = [
+    new Error('model is down'),
+    JSON.stringify({ changes: [{ op: 'add', text: 'The launch needs a rollback plan' }] }),
+  ]
+  const r = start({
+    team: TEAM_GROUP,
+    replies,
+    config: { memoryReviewRetryMs: RETRY_MS, memoryReviewRetryMax: 2 },
+  })
+  t.after(() => r.stop())
+  await r.call('state', {})
+  // The group has blocked lines through seq 2, so the effective since is 2 even
+  // though no cursor exists: continuity must key on 2, not on undefined.
+  r.rt.state.rooms.r1.memoryReviewBlockedThrough = 2
+
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await failuresReached(r, 1)
+  assert.equal(r.requests.length, 1, 'the first failure is the model call itself')
+
+  // The retry fires once the backoff passes, but now the group ledger cannot be
+  // read: the review fails BEFORE any batch is read. This must not overwrite the
+  // failure entry with the raw (undefined) cursor — which would reset the count —
+  // and must not clobber the recorded far end either.
+  const originalLinesAfter = r.rt.groupLinesAfter
+  r.rt.groupLinesAfter = async () => { throw new Error('disk ledger read failed') }
+  r.clock.advance(RETRY_MS)
+  await failuresReached(r, 2)
+
+  // count is now 2 = retryMax, so NO further retry timer may exist. Heal the
+  // ledger and advance well past every backoff: nothing may call the model again.
+  r.rt.groupLinesAfter = originalLinesAfter
+  r.clock.advance(RETRY_MS * 10)
+  await reviewed(r)
+  assert.equal(r.requests.length, 1, 'a pre-batch failure must not reset the count: no fresh retry timer may fire')
+
+  // A new user line past the preserved failure horizon may probe once. The probe
+  // only runs because `through` survived the ledger failure — and it succeeds,
+  // advancing the cursor past everything.
+  const room = r.rt.state.rooms.r1
+  room.log.push({ who: 'User', text: 'The rollback plan must cover the database', seq: 5 })
+  room.seq = 5
+  r.ctx.emit('agent/status', idleOf('g3'))
+  await requestsReached(r, 2)
+  await reviewed(r)
+  assert.equal(r.requests.length, 2, 'one probe runs for the genuinely new line past the failed batch')
+  const probePrompt = JSON.stringify(r.requests.at(-1))
+  assert.match(probePrompt, /rollback plan must cover the database/, 'the probe prompt contains the new user line')
+  assert.match(probePrompt, /needs a rollback plan/, 'the probe prompt contains the backlogged user line')
+  assert.deepEqual(JSON.parse(r.read('reviewed.json')), { 'group:r1': 5 }, 'cursor advances past everything once recovered')
+  assert.match(r.read('groups', 'r1', 'MEMORY.md'), /rollback plan/)
 })
