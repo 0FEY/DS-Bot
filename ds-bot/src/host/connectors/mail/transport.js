@@ -23,14 +23,23 @@ export async function connectImap(account, deps = {}) {
   signal?.throwIfAborted()
   const imap = new ImapFlow(imapOptions(account, deps))
   let gone = false
+  let retired = false
   let smtp
   const sockets = new Set()
+  const teardownSmtp = () => {
+    for (const socket of sockets) {
+      try { socket.destroy() } catch { /* dropped */ }
+    }
+    sockets.clear()
+    try { smtp?.close?.() } catch { /* dropped */ }
+  }
   const retire = () => {
-    if (gone) return
+    if (retired) return
+    retired = true
     gone = true
-    imap.close()
-    for (const socket of sockets) socket.destroy()
-    smtp?.close()
+    signal?.removeEventListener('abort', retire)
+    teardownSmtp()
+    try { imap.close() } catch { /* dropped */ }
     deps.onGone?.()
   }
   imap.on('error', retire)
@@ -56,6 +65,11 @@ export async function connectImap(account, deps = {}) {
       // Preserve Nodemailer's documented default connection timeout.
       socket.setTimeout(options.connectionTimeout ?? 120_000, () => socket.destroy(new Error('SMTP connection timeout')))
       socket.connect({ host: options.host, port: options.port }, () => {
+        if (gone) {
+          socket.destroy()
+          fail(new Error('The mail connection is closed'))
+          return
+        }
         if (answered) return
         answered = true
         socket.setTimeout(0)
@@ -64,11 +78,13 @@ export async function connectImap(account, deps = {}) {
     },
   })
   smtp.on('error', retire)
+  // Keep the abort listener attached for the full lifetime of the IMAP/SMTP session;
+  // it is removed only when retired or closed.
   signal?.addEventListener('abort', retire, { once: true })
   try {
     await Promise.all([
       imap.connect().then(() => { if (gone) imap.close() }),
-      smtp.verify().then(() => { if (gone) smtp.close() }),
+      smtp.verify().then(() => { if (gone) teardownSmtp() }),
     ])
     signal?.throwIfAborted()
     if (gone) throw new Error('The mail connection closed during verification')
@@ -76,8 +92,6 @@ export async function connectImap(account, deps = {}) {
     retire()
     signal?.throwIfAborted()
     throw error
-  } finally {
-    signal?.removeEventListener('abort', retire)
   }
 
   const folders = async () => {
@@ -135,7 +149,15 @@ export async function connectImap(account, deps = {}) {
   return {
     kind: 'imap',
     get usable() { return !gone && imap.usable },
-    async close() { try { if (!gone) await imap.logout() } catch { /* dropped */ } finally { retire() } },
+    async close() {
+      const shouldLogout = !gone
+      gone = true
+      signal?.removeEventListener('abort', retire)
+      // Synchronously tear down SMTP and active sockets before awaiting IMAP logout
+      // so an in-flight sendMail() cannot transmit the message body while logout waits.
+      teardownSmtp()
+      try { if (shouldLogout) await imap.logout() } catch { /* dropped */ } finally { retire() }
+    },
     async search({ folder = 'INBOX', from, to, subject, text, since, before, unread, limit = 20 }) {
       const query = {}
       if (from) query.from = from
@@ -263,7 +285,9 @@ export async function connectImap(account, deps = {}) {
       await imap.append(drafts, raw, ['\\Seen'])
       return { folder: drafts }
     },
-    async send({ to, cc, bcc, subject, text, attachments = [], inReplyTo, references }) {
+    async send({ to, cc, bcc, subject, text, attachments = [], inReplyTo, references }, options = {}) {
+      if (gone) throw new Error('The mail connection is closed')
+      options?.assertBeforeDispatch?.()
       if (gone) throw new Error('The mail connection is closed')
       const info = await smtp.sendMail({
         from: account.address, to, cc, bcc, subject, text,
@@ -331,19 +355,22 @@ export function connectGmail(account, deps = {}) {
     }
   }
   const send = async (path, init = {}, retried = false) => {
-    ensureOpen(init.signal)
-    const timeoutSignal = init.signal ?? AbortSignal.timeout(30_000)
+    const { assertBeforeDispatch, ...fetchInit } = init
+    ensureOpen(fetchInit.signal)
+    assertBeforeDispatch?.()
+    ensureOpen(fetchInit.signal)
+    const timeoutSignal = fetchInit.signal ?? AbortSignal.timeout(30_000)
     const signal = AbortSignal.any([timeoutSignal, closeController.signal])
     const response = await (deps.fetch ?? fetch)(`https://gmail.googleapis.com/gmail/v1/users/me${path}`, {
-      ...init,
+      ...fetchInit,
       signal,
-      headers: { Authorization: `Bearer ${deps.token()}`, 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+      headers: { Authorization: `Bearer ${deps.token()}`, 'Content-Type': 'application/json', ...fetchInit.headers },
     })
     if (response.status === 401 && !retried && deps.refresh) {
       await response.body?.cancel?.().catch(() => {})
-      ensureOpen(init.signal)
-      const refreshed = await awaitOpen(Promise.resolve(deps.refresh()), init.signal)
-      ensureOpen(init.signal)
+      ensureOpen(fetchInit.signal)
+      const refreshed = await awaitOpen(Promise.resolve(deps.refresh()), fetchInit.signal)
+      ensureOpen(fetchInit.signal)
       if (refreshed === true) return send(path, init, true)
     }
     if (!response.ok) {
@@ -427,14 +454,18 @@ export function connectGmail(account, deps = {}) {
       })
       return { folder: 'DRAFT', id: draft.id }
     },
-    async send(args) {
+    async send(args, options = {}) {
+      const assertBeforeDispatch = options?.assertBeforeDispatch
       ensureOpen(args?.signal)
+      assertBeforeDispatch?.()
       const raw = await awaitOpen(gmailRaw(account.address, args, deps), args?.signal)
       ensureOpen(args?.signal)
+      assertBeforeDispatch?.()
       const sent = await send('/messages/send', {
         method: 'POST',
         body: JSON.stringify({ raw }),
         ...(args?.signal ? { signal: args.signal } : {}),
+        ...(assertBeforeDispatch ? { assertBeforeDispatch } : {}),
       })
       return { messageId: sent.id }
     },

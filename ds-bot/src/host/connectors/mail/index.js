@@ -19,6 +19,7 @@ const GOOGLE_TOKEN_ORIGIN = new URL(GOOGLE_TOKEN_ENDPOINT).origin
 const GOOGLE_SCOPES = 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify'
 const GMAIL_VERIFY_TIMEOUT_MS = 20_000
 const MAX_REQUESTS = 20
+const MAX_KNOWN_SEND_OUTCOMES = 64
 const STRANDED_SEND_ERROR = 'Sending was interrupted before confirmation. Check your Sent folder before sending again.'
 
 function parseAddresses(raw) {
@@ -54,20 +55,53 @@ export function install(rt, host) {
   const adding = new Map()
   const refreshing = new Map()
   const inFlightSendRequests = new Set()
+  const knownSendOutcomes = new Map()
   const disposeController = new AbortController()
   let disposed = false
   let googleDiscovery
+  let stateGeneration = 0
   let ruleRevokeSeq = 0
   const recipientRevokeEpoch = new Map()
   const noDraftRevokeEpoch = new Map()
 
   const conflictError = (message) => Object.assign(new Error(message), { code: 'bot/conflict', status: 409 })
   const readOnlyError = (reason) => Object.assign(new Error(reason), { code: 'bot/read-only' })
+  const sendOutcomeKey = (id, sendingAt) => `${id}\0${sendingAt}`
+  const rememberSendOutcome = (id, sendingAt, outcome) => {
+    if (id === undefined || sendingAt === undefined) return
+    const key = sendOutcomeKey(id, sendingAt)
+    knownSendOutcomes.delete(key)
+    knownSendOutcomes.set(key, outcome)
+    while (knownSendOutcomes.size > MAX_KNOWN_SEND_OUTCOMES) {
+      const oldest = knownSendOutcomes.keys().next().value
+      knownSendOutcomes.delete(oldest)
+    }
+  }
+  const applyKnownOrStrandedOutcome = (entry, now) => {
+    const key = entry.sendingAt !== undefined ? sendOutcomeKey(entry.id, entry.sendingAt) : undefined
+    const known = key !== undefined ? knownSendOutcomes.get(key) : undefined
+    if (known?.status === 'sent') {
+      entry.status = 'sent'
+      entry.settledAt = known.sentAt ?? now
+      delete entry.sendingAt
+      delete entry.error
+      return key
+    }
+    if (known?.status === 'failed') {
+      entry.status = 'failed'
+      entry.settledAt ??= known.settledAt ?? now
+      entry.error = known.error ?? STRANDED_SEND_ERROR
+      return key
+    }
+    entry.status = 'failed'
+    entry.settledAt ??= now
+    entry.error = STRANDED_SEND_ERROR
+    return undefined
+  }
   const isEvictableRequest = (entry) => (
-    entry.status !== 'pending'
+    !inFlightSendRequests.has(entry.id)
+    && entry.status !== 'pending'
     && entry.status !== 'sending'
-    && entry.sendingAt === undefined
-    && !inFlightSendRequests.has(entry.id)
   )
   const pruneRequests = (list) => {
     while (list.length > MAX_REQUESTS) {
@@ -86,25 +120,35 @@ export function install(rt, host) {
     if (disposed || rt.readOnly?.() !== undefined) return false
     let changed = false
     const now = Date.now()
+    const settledKeys = []
     for (const list of Object.values(state.mailRequests ?? {})) {
       if (!Array.isArray(list)) continue
       for (const entry of list) {
         if (!isStrandedSend(entry)) continue
-        entry.status = 'failed'
-        entry.settledAt ??= now
-        entry.error = STRANDED_SEND_ERROR
+        const settledKey = applyKnownOrStrandedOutcome(entry, now)
+        if (settledKey !== undefined) settledKeys.push(settledKey)
         changed = true
       }
     }
     if (changed && persist && typeof rt.save === 'function') {
+      const genAtSave = stateGeneration
       queueMicrotask(() => {
         if (disposed || rt.readOnly?.() !== undefined) return
-        void rt.save().catch(error => rt.warn('ds-bot: saving reconciled mail sends failed: %s', host.reason(error)))
+        void rt.save()
+          .then(() => {
+            if (stateGeneration === genAtSave) {
+              for (const key of settledKeys) knownSendOutcomes.delete(key)
+            }
+          })
+          .catch(error => rt.warn('ds-bot: saving reconciled mail sends failed: %s', host.reason(error)))
       })
     }
     return changed
   }
-  const offAdopted = rt.onAdopted?.(() => { reconcileStrandedMailSends() })
+  const offAdopted = rt.onAdopted?.(() => {
+    stateGeneration += 1
+    reconcileStrandedMailSends()
+  })
   const closeSession = async (accountId, session) => {
     if (session === undefined) return
     if (sessions.get(accountId) === session) sessions.delete(accountId)
@@ -702,27 +746,75 @@ export function install(rt, host) {
     else target.error = prev.error
   }
 
-  const saveTransactional = async ({ target, check, apply, rulePatch, startRevokeSeq, lease } = {}) => {
+  const isWriteLeaseStillValid = (lease) => {
+    if (lease === undefined) return true
+    if (typeof rt.assertTeamWriteLease === 'function') {
+      try {
+        rt.assertTeamWriteLease(lease)
+      } catch {
+        return false
+      }
+    }
+    if (typeof rt.teamWriteLease === 'function') {
+      const current = rt.teamWriteLease()
+      if (!current || current.epoch !== lease.epoch || current.serial !== lease.serial || current.access !== lease.access) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const assertSendReady = (writeLease) => {
+    if (disposed) throw new Error('Mail connector is closed')
+    const ro = rt.readOnly?.()
+    if (ro !== undefined) throw readOnlyError(ro)
+    if (writeLease !== undefined) {
+      rt.assertTeamWriteLease(writeLease)
+    } else if (rt.hasLoaded?.() === true && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined) {
+      throw Object.assign(new Error('ds-bot lost the state lock to another dsh'), { code: 'ELOCKLOST' })
+    }
+  }
+
+  const saveTransactional = async ({
+    target,
+    check,
+    apply,
+    rulePatch,
+    startRevokeSeq,
+    startStateGeneration,
+    ruleLease,
+    lease,
+  } = {}) => {
     let stagedRulePatch = rulePatch
     let stagedRevokeSeq = ruleRevokeSeq
     let staged = false
-    const computeRulePatch = () => (
-      rulePatch !== undefined && startRevokeSeq !== undefined
+    const canApplyRulePatch = () => (
+      (startStateGeneration === undefined || stateGeneration === startStateGeneration)
+      && isWriteLeaseStillValid(ruleLease)
+    )
+    const computeRulePatch = () => {
+      if (rulePatch === undefined) return undefined
+      if (!canApplyRulePatch()) return undefined
+      return startRevokeSeq !== undefined
         ? filterRulePatchForEpoch(rulePatch, startRevokeSeq)
         : rulePatch
-    )
+    }
     const beforeCommit = () => {
       if (disposed) throw new Error('Mail connector is closed')
       const ro = rt.readOnly?.()
       if (ro !== undefined) throw readOnlyError(ro)
       check?.()
-      if (staged && stagedRulePatch !== undefined && startRevokeSeq !== undefined && ruleRevokeSeq !== stagedRevokeSeq) {
-        const latestRulePatch = computeRulePatch()
-        if (!rulePatchEqual(stagedRulePatch, latestRulePatch)) {
-          throw Object.assign(new Error('Mail rule was concurrently revoked'), {
-            code: 'bot/mail-rule-revoked',
-            retryStage: true,
-          })
+      if (staged && stagedRulePatch !== undefined) {
+        const stateOrLeaseChanged = !canApplyRulePatch()
+        const revokeChanged = startRevokeSeq !== undefined && ruleRevokeSeq !== stagedRevokeSeq
+        if (stateOrLeaseChanged || revokeChanged) {
+          const latestRulePatch = computeRulePatch()
+          if (!rulePatchEqual(stagedRulePatch, latestRulePatch)) {
+            throw Object.assign(new Error('Mail rule was concurrently revoked or superseded'), {
+              code: 'bot/mail-rule-revoked',
+              retryStage: true,
+            })
+          }
         }
       }
     }
@@ -772,17 +864,28 @@ export function install(rt, host) {
     failureReason,
     rulePatch,
     startRevokeSeq,
+    startStateGeneration,
+    ruleLease,
   }) => {
+    const knownKey = sendingAt !== undefined ? sendOutcomeKey(live.id, sendingAt) : undefined
+    const known = knownKey !== undefined ? knownSendOutcomes.get(knownKey) : undefined
+    const effectiveOutcome = known?.status ?? sendOutcome
+    const effectiveSettledAt = known?.status === 'sent'
+      ? (known.sentAt ?? settledAt)
+      : (known?.settledAt ?? settledAt)
+    const effectiveFailureReason = known?.status === 'failed'
+      ? (known.error ?? failureReason)
+      : failureReason
     const applyReconciled = () => {
-      if (sendOutcome === 'sent') {
+      if (effectiveOutcome === 'sent') {
         live.status = 'sent'
-        live.settledAt = settledAt
+        live.settledAt = effectiveSettledAt
         delete live.sendingAt
         delete live.error
       } else {
         live.status = 'failed'
-        live.settledAt = settledAt
-        live.error = failureReason ?? STRANDED_SEND_ERROR
+        live.settledAt = effectiveSettledAt
+        live.error = effectiveFailureReason ?? STRANDED_SEND_ERROR
       }
     }
     const canWrite = rt.readOnly?.() === undefined
@@ -800,8 +903,9 @@ export function install(rt, host) {
               }
             },
             apply: applyReconciled,
-            ...(sendOutcome === 'sent' ? { rulePatch, startRevokeSeq } : {}),
+            ...(effectiveOutcome === 'sent' ? { rulePatch, startRevokeSeq, startStateGeneration, ruleLease } : {}),
           })
+          if (knownKey !== undefined) knownSendOutcomes.delete(knownKey)
           return
         } catch (err) {
           if (err?.code === 'bot/mail-rule-revoked' && attempt < 7) continue
@@ -925,10 +1029,9 @@ export function install(rt, host) {
         inFlightSendRequests.add(request.id)
         try {
           const settledAt = Date.now()
+          const knownKey = request.sendingAt !== undefined ? sendOutcomeKey(request.id, request.sendingAt) : undefined
           const markStranded = () => {
-            request.status = 'failed'
-            request.settledAt ??= settledAt
-            request.error = STRANDED_SEND_ERROR
+            applyKnownOrStrandedOutcome(request, settledAt)
           }
           try {
             await saveTransactional({
@@ -941,6 +1044,7 @@ export function install(rt, host) {
               },
               apply: markStranded,
             })
+            if (knownKey !== undefined) knownSendOutcomes.delete(knownKey)
           } catch (saveError) {
             rt.warn('ds-bot: saving reconciled mail send %s failed: %s', request.id, host.reason(saveError))
             markStranded()
@@ -962,12 +1066,16 @@ export function install(rt, host) {
       let sendFailureReason
       let capturedRulePatch
       let capturedStartRevokeSeq
+      let capturedStartStateGeneration
+      let capturedWriteLease
       try {
         // Capture an immutable snapshot synchronously while holding the per-request
         // lock and before any await so concurrent callers or mutations cannot alter
         // recipients, subject, body, or attachments mid-flight.
         const startRevokeSeq = ruleRevokeSeq
         capturedStartRevokeSeq = startRevokeSeq
+        const startStateGeneration = stateGeneration
+        capturedStartStateGeneration = startStateGeneration
         const rawFields = body.fields && typeof body.fields === 'object' && !Array.isArray(body.fields) ? body.fields : undefined
         const snapshot = Object.freeze({
           to: typeof rawFields?.to === 'string' && rawFields.to.trim() !== '' ? rawFields.to.trim() : String(request.to ?? ''),
@@ -1134,6 +1242,7 @@ export function install(rt, host) {
         let writeLease
         if (leaseAware) {
           writeLease = rt.teamWriteLease()
+          capturedWriteLease = writeLease
           try {
             rt.assertTeamWriteLease(writeLease)
           } catch (leaseError) {
@@ -1163,30 +1272,26 @@ export function install(rt, host) {
           throw error
         }
 
-        if (disposed) {
+        try {
+          assertSendReady(writeLease)
+        } catch (readyError) {
           await closeSession(snapshot.accountId, session)
-          throw new Error('Mail connector is closed')
-        }
-        const readOnlyAfterWrite = rt.readOnly?.()
-        if (readOnlyAfterWrite !== undefined) {
-          await closeSession(snapshot.accountId, session)
-          throw readOnlyError(readOnlyAfterWrite)
-        }
-        if (writeLease !== undefined) {
-          try {
-            rt.assertTeamWriteLease(writeLease)
-          } catch (leaseError) {
-            await closeSession(snapshot.accountId, session)
-            throw leaseError
-          }
-        } else if (rt.hasLoaded?.() === true && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined) {
-          await closeSession(snapshot.accountId, session)
-          throw Object.assign(new Error('ds-bot lost the state lock to another dsh'), { code: 'ELOCKLOST' })
+          throw readyError
         }
 
         // Phase 3: irreversible external side effect using only the immutable snapshot.
+        let preDispatchGuardError
+        const assertBeforeDispatch = () => {
+          try {
+            assertSendReady(writeLease)
+          } catch (guardError) {
+            preDispatchGuardError = guardError
+            throw guardError
+          }
+        }
+        let sendResult
         try {
-          await session.send({
+          sendResult = await session.send({
             to: snapshot.to,
             cc: snapshot.cc || undefined,
             bcc: snapshot.bcc || undefined,
@@ -1194,8 +1299,12 @@ export function install(rt, host) {
             text: snapshot.body,
             attachments,
             ...(snapshot.replyTo ? { inReplyTo: snapshot.replyTo } : {}),
-          })
+          }, { assertBeforeDispatch })
         } catch (error) {
+          if (error === preDispatchGuardError) {
+            await closeSession(snapshot.accountId, session)
+            throw error
+          }
           // Never revert to 'pending' or install allow-rules once session.send() was invoked:
           // the mail server may have accepted the message before throwing (e.g. post-DATA timeout).
           // Keep sendingAt on the failed record so it remains visibly an interrupted/uncertain attempt.
@@ -1204,6 +1313,12 @@ export function install(rt, host) {
           sendOutcome = 'failed'
           sendSettledAt = settledAt
           sendFailureReason = reasonText
+          const outcomeKey = sendOutcomeKey(request.id, sendingAt)
+          rememberSendOutcome(request.id, sendingAt, {
+            status: 'failed',
+            settledAt,
+            error: reasonText,
+          })
           const applyFailedTo = (target) => {
             target.status = 'failed'
             target.settledAt = settledAt
@@ -1217,6 +1332,7 @@ export function install(rt, host) {
                 check: () => assertSettlementTarget(target),
                 apply: () => applyFailedTo(target),
               })
+              knownSendOutcomes.delete(outcomeKey)
             } catch (saveError) {
               rt.warn('ds-bot: mail send %s failed (%s), and saving failed status also failed: %s', request.id, reasonText, host.reason(saveError))
               const current = resolveSettlementTarget()
@@ -1241,6 +1357,12 @@ export function install(rt, host) {
         const settledAt = Date.now()
         sendOutcome = 'sent'
         sendSettledAt = settledAt
+        const outcomeKey = sendOutcomeKey(request.id, sendingAt)
+        rememberSendOutcome(request.id, sendingAt, {
+          status: 'sent',
+          sentAt: settledAt,
+          ...(sendResult?.messageId !== undefined ? { messageId: sendResult.messageId } : {}),
+        })
         const applySentTo = (target) => {
           target.status = 'sent'
           target.settledAt = settledAt
@@ -1248,6 +1370,16 @@ export function install(rt, host) {
           delete target.error
         }
         let attemptedTarget
+        const canRetrySettle = (err) => {
+          if (disposed || rt.readOnly?.() !== undefined) return false
+          if (err?.code === 'bot/mail-rule-revoked') return true
+          if (err?.code === 'ELOCKLOST') {
+            return rt.hasLoaded?.() !== true
+              || typeof rt.teamWriteAccess !== 'function'
+              || rt.teamWriteAccess() !== undefined
+          }
+          return false
+        }
         try {
           for (let attempt = 0; attempt < 8; attempt += 1) {
             const target = resolveSettlementTarget()
@@ -1260,10 +1392,13 @@ export function install(rt, host) {
                 apply: () => applySentTo(target),
                 rulePatch,
                 startRevokeSeq,
+                startStateGeneration,
+                ruleLease: writeLease,
               })
+              knownSendOutcomes.delete(outcomeKey)
               break
             } catch (err) {
-              if (err?.code === 'bot/mail-rule-revoked' && attempt < 7) continue
+              if (canRetrySettle(err) && attempt < 7) continue
               throw err
             }
           }
@@ -1300,6 +1435,8 @@ export function install(rt, host) {
               failureReason: sendFailureReason,
               rulePatch: capturedRulePatch,
               startRevokeSeq: capturedStartRevokeSeq,
+              startStateGeneration: capturedStartStateGeneration,
+              ruleLease: capturedWriteLease,
             })
           }
         }
@@ -1513,7 +1650,7 @@ export function install(rt, host) {
       }
       await Promise.all(live.map(session => session.close?.().catch(() => {})))
     },
-    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests, reconcileStrandedMailSends },
+    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests, knownSendOutcomes, reconcileStrandedMailSends },
   }
 }
 

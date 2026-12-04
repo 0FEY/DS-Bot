@@ -1,9 +1,11 @@
 // Concurrency, transactional write-ahead durability, dispose safety, crash recovery,
 // and public channel contract tests for mail-send-answer.
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -11,7 +13,7 @@ import { test } from 'node:test'
 const { createRuntime } = await import('../index.js')
 const { fakeContext } = await import('./fake-ctx.js')
 const { mailSecretName } = await import('../src/host/connectors/mail/presets.js')
-const { connectGmail } = await import('../src/host/connectors/mail/transport.js')
+const { connectGmail, connectImap } = await import('../src/host/connectors/mail/transport.js')
 
 const ACCOUNT_ADDRESS = 'sender@mail.test'
 const ACCOUNT = {
@@ -1417,7 +1419,9 @@ test('P2-1: onAdopted reloading state.mailRequests mid-send reconciles the adopt
       assert.equal(liveAfter.sendingAt, undefined)
       assert.equal(diskAfter.status, 'sent')
       assert.equal(diskAfter.sendingAt, undefined)
-      assert.deepEqual(rt.mailView().allowedRecipients, ['adopted-sent@example.test'])
+      // External adoption/lease change mid-send must drop stale permission-expanding rules.
+      assert.deepEqual(rt.mailView().allowedRecipients, [])
+      assert.deepEqual(readDiskState(home).connectors?.mail?.allowedRecipients ?? [], [])
     } else {
       assert.equal(liveAfter.status, 'failed')
       assert.equal(typeof liveAfter.sendingAt, 'number')
@@ -1458,4 +1462,538 @@ test('P2-2: transactional rt.save that omits commit throws and aborts before ses
     /Transactional state save did not commit/,
   )
   assert.deepEqual(rt.mailView().allowedRecipients, [])
+})
+
+test('R4 P1-1: external adoption removing an allowed recipient mid-send settles sent without re-adding the revoked rule', async (t) => {
+  const sendStarted = Promise.withResolvers()
+  const releaseSend = Promise.withResolvers()
+  let sendCalls = 0
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {
+        sendCalls += 1
+        sendStarted.resolve()
+        await releaseSend.promise
+        return { messageId: '<r4-p1-1@mail.test>' }
+      },
+    }),
+  })
+
+  // Create card first (so mail_send shows a card), then allow alice & bob on disk.
+  const request = await createPendingCard(rt, { to: 'alice@example.test', subject: 'Revoked Externally' })
+  await rt.connectorEndpoint('mail-rule-set', { addRecipient: 'alice@example.test, bob@example.test' })
+  assert.deepEqual(rt.mailView().allowedRecipients, ['alice@example.test', 'bob@example.test'])
+
+  const sendPromise = rt.connectorEndpoint('mail-send-answer', {
+    requestId: request.id,
+    choice: 'send',
+    rule: 'allow-recipient',
+  })
+  await sendStarted.promise
+
+  // External host edits state.json to revoke alice@example.test (keeping bob@example.test)
+  // while this send is paused, then this host adopts that external state.
+  const onDisk = readDiskState(home)
+  onDisk.connectors.mail.allowedRecipients = ['bob@example.test']
+  writeFileSync(join(home, 'state.json'), JSON.stringify(onDisk))
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+  assert.deepEqual(rt.mailView().allowedRecipients, ['bob@example.test'])
+
+  releaseSend.resolve()
+  assert.equal(await sendPromise, true)
+  assert.equal(sendCalls, 1)
+
+  const liveReq = rt.state.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(liveReq.status, 'sent')
+  assert.equal(liveReq.sendingAt, undefined)
+  assert.deepEqual(rt.mailView().allowedRecipients, ['bob@example.test'])
+
+  const diskAfter = readDiskState(home)
+  assert.equal(diskAfter.mailRequests.m1.find(r => r.id === request.id).status, 'sent')
+  assert.deepEqual(diskAfter.connectors?.mail?.allowedRecipients, ['bob@example.test'])
+})
+
+test('R4 P1-1: lease rotation without external state change drops stale allow-recipient in beforeCommit while still settling sent', async (t) => {
+  let sendCalls = 0
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {
+        sendCalls += 1
+        return { messageId: '<r4-p1-1-lease@mail.test>' }
+      },
+    }),
+  })
+
+  const request = await createPendingCard(rt, { to: 'stale-lease@example.test', subject: 'Lease Rotated' })
+
+  // Pause Phase 4's writeFile between stage() and beforeCommit(), then remove & reclaim
+  // state.lock via rt.refresh() (same state.json stamp -> no adopt, but new lockLeaseSerial).
+  const realWriteFile = fsp.writeFile
+  const phase4Paused = Promise.withResolvers()
+  const releasePhase4 = Promise.withResolvers()
+  let stateWrites = 0
+  fsp.writeFile = async (file, ...rest) => {
+    if (String(file).startsWith(join(home, 'state.json'))) {
+      stateWrites += 1
+      if (stateWrites === 2) {
+        phase4Paused.resolve()
+        await releasePhase4.promise
+      }
+    }
+    return realWriteFile(file, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fsp.writeFile = realWriteFile
+    syncBuiltinESMExports()
+  })
+
+  const sendPromise = rt.connectorEndpoint('mail-send-answer', {
+    requestId: request.id,
+    choice: 'send',
+    rule: 'allow-recipient',
+  })
+  await phase4Paused.promise
+
+  // Rotate the lock lease (same file stamp -> no adopt, only lockLeaseSerial advances).
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+
+  releasePhase4.resolve()
+  assert.equal(await sendPromise, true)
+  assert.equal(sendCalls, 1)
+
+  const liveReq = rt.state.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(liveReq.status, 'sent')
+  assert.equal(liveReq.sendingAt, undefined)
+  assert.deepEqual(rt.mailView().allowedRecipients, [])
+  const diskAfter = readDiskState(home)
+  assert.equal(diskAfter.mailRequests.m1.find(r => r.id === request.id).status, 'sent')
+  assert.equal(diskAfter.mailRequests.m1.find(r => r.id === request.id).sendingAt, undefined)
+  assert.deepEqual(diskAfter.connectors?.mail?.allowedRecipients ?? [], [])
+})
+
+test('R4 P1-2: connectImap close() tears down SMTP synchronously before IMAP logout() and abort listener stays active after verify', { timeout: 10_000 }, async (t) => {
+  const nodemailer = await import('nodemailer')
+  const waitWithTimeout = (promise, ms, message) => {
+    let timer
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms)
+        timer.unref?.()
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+
+  for (const mode of ['close-while-logout-blocked', 'signal-abort-after-verify']) {
+    const dataSeen = Promise.withResolvers()
+    const sendSocketClosed = Promise.withResolvers()
+    let connections = 0
+    let bodyAccepted = false
+    let bodyBytes = 0
+    const openSockets = new Set()
+
+    const server = createServer((socket) => {
+      connections += 1
+      const connNo = connections
+      openSockets.add(socket)
+      socket.on('error', () => {})
+      socket.on('close', () => {
+        openSockets.delete(socket)
+        if (connNo === 2) sendSocketClosed.resolve()
+      })
+      socket.write('220 mock SMTP\r\n')
+      let buf = ''
+      let inBody = false
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let end
+        while ((end = buf.indexOf('\r\n')) !== -1) {
+          const line = buf.slice(0, end)
+          buf = buf.slice(end + 2)
+          if (inBody) {
+            if (line === '.') {
+              inBody = false
+              bodyAccepted = true
+              socket.write('250 queued\r\n')
+            } else {
+              bodyBytes += line.length
+            }
+          } else if (line.toUpperCase() === 'DATA') {
+            // Pause right before sending 354 so abort/close happens before body transmission.
+            dataSeen.resolve({ socket, allow354: () => { if (!socket.destroyed) { inBody = true; socket.write('354 go ahead\r\n') } } })
+          } else if (line.toUpperCase().startsWith('QUIT')) {
+            socket.end('221 bye\r\n')
+          } else {
+            socket.write('250 OK\r\n')
+          }
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const logoutGate = Promise.withResolvers()
+    t.after(() => {
+      logoutGate.resolve()
+      for (const s of openSockets) s.destroy()
+      server.close()
+    })
+
+    let logoutCalled = false
+    class FakeImapFlow extends EventEmitter {
+      usable = false
+      closed = false
+      async connect() { this.usable = true }
+      close() { this.closed = true; this.usable = false; this.emit('close') }
+      async logout() {
+        logoutCalled = true
+        await logoutGate.promise
+        this.close()
+      }
+    }
+
+    const controller = new AbortController()
+    const session = await connectImap(
+      {
+        address: 'sender@mail.test',
+        imap: { host: '127.0.0.1', port: 1, secure: false },
+        smtp: { host: '127.0.0.1', port: server.address().port, secure: false },
+      },
+      {
+        password: 'pw',
+        signal: controller.signal,
+        modules: { ImapFlow: FakeImapFlow, nodemailer },
+      },
+    )
+
+    const sending = session.send({
+      to: 'recipient@example.test',
+      subject: `Abort test ${mode}`,
+      text: 'Secret body that must never be accepted',
+    })
+    // Attach rejection handler immediately so synchronous socket teardown never triggers unhandledRejection.
+    const sendRejected = assert.rejects(sending)
+    const { allow354 } = await dataSeen.promise
+
+    if (mode === 'close-while-logout-blocked') {
+      // close() awaits blocked imap.logout(), yet SMTP socket MUST be torn down synchronously first!
+      const closing = session.close()
+      assert.equal(logoutCalled, true, 'imap.logout() should have started')
+      assert.equal(session.usable, false, 'session must be marked unusable synchronously in close()')
+
+      // SMTP socket MUST close before logoutGate is released!
+      await waitWithTimeout(sendSocketClosed.promise, 2000, 'SMTP socket waited for imap.logout()')
+      allow354()
+      await sendRejected
+      assert.equal(bodyAccepted, false, 'SMTP server must NOT accept message body when close() runs before 354')
+      assert.equal(bodyBytes, 0)
+
+      logoutGate.resolve()
+      await closing
+    } else {
+      // Abort signal AFTER verify() completed must still fire and tear down active SMTP socket immediately.
+      controller.abort(new Error('Connector disposed'))
+      assert.equal(session.usable, false)
+      await waitWithTimeout(sendSocketClosed.promise, 2000, 'SMTP socket did not close on post-verify abort')
+      allow354()
+      await sendRejected
+      assert.equal(bodyAccepted, false, 'SMTP server must NOT accept message body when signal aborts before 354')
+      assert.equal(bodyBytes, 0)
+    }
+  }
+})
+
+test('R4 P1-3: losing state.lock during Gmail MIME build aborts before POST /messages/send and before 401 retry', async (t) => {
+  // Part A: mail-send-answer with Gmail PausedMailComposer, removing state.lock mid-MIME build.
+  const gmailSendRequests = []
+  const mimeStarted = Promise.withResolvers()
+  const releaseMime = Promise.withResolvers()
+
+  class PausedMailComposer {
+    compile() {
+      return {
+        build: async () => {
+          mimeStarted.resolve()
+          return await releaseMime.promise
+        },
+      }
+    }
+  }
+
+  const home = makeHome({
+    connectors: { mail: { accounts: { g1: GMAIL_ACCOUNT } } },
+  })
+  const { rt } = await setupMailRuntime(t, {
+    home,
+    mailModules: { MailComposer: PausedMailComposer },
+    mailFetch: async (url, init) => {
+      if (String(url).includes('/messages/send')) gmailSendRequests.push({ url: String(url), init })
+      return new Response(JSON.stringify({ id: 'gmail-must-not-send' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  })
+  await rt.secretEndpoint('secret-set', {
+    name: mailSecretName(GMAIL_ADDRESS, 'TOKEN'),
+    value: 'GMAIL-ACCESS-TOKEN',
+    label: 'test',
+  })
+
+  const request = await createPendingCard(rt, { account: GMAIL_ADDRESS, subject: 'Lease Loss During MIME' })
+  const pendingSend = rt.connectorEndpoint('mail-send-answer', { requestId: request.id, choice: 'send' })
+
+  await mimeStarted.promise
+  // Remove state.lock while MIME build is paused: write lease is now lost.
+  rmSync(join(home, 'state.lock'), { force: true })
+  releaseMime.resolve(Buffer.from('From: sender@gmail.test\r\nTo: alice@example.test\r\nSubject: Lease Loss\r\n\r\nBody'))
+
+  await assert.rejects(pendingSend, err => err?.code === 'ELOCKLOST')
+  assert.equal(gmailSendRequests.length, 0, '0 POST /messages/send calls when state.lock is lost during MIME build')
+
+  // Part B: Gmail 401 retry checks assertBeforeDispatch right before retry fetch.
+  const retryAttempts = []
+  let leaseValid = true
+  const session = connectGmail(GMAIL_ACCOUNT, {
+    token: () => 'TOKEN',
+    fetch: async (url) => {
+      retryAttempts.push(String(url))
+      return new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 })
+    },
+    refresh: async () => {
+      // Simulate lease loss occurring while OAuth token refresh was in flight.
+      leaseValid = false
+      return true
+    },
+  })
+  await assert.rejects(
+    session.send(
+      { to: 'alice@example.test', subject: '401 Lease Loss', text: 'Body' },
+      {
+        assertBeforeDispatch: () => {
+          if (!leaseValid) throw Object.assign(new Error('lease lost'), { code: 'ELOCKLOST' })
+        },
+      },
+    ),
+    err => err?.code === 'ELOCKLOST',
+  )
+  assert.equal(retryAttempts.length, 1, '401 retry POST /messages/send must not execute after lease loss')
+  await session.close()
+
+  // Part C: connectImap send() checks assertBeforeDispatch right before smtp.sendMail.
+  let sendMailCalls = 0
+  class OkImap extends EventEmitter {
+    usable = false
+    async connect() { this.usable = true }
+    close() { this.usable = false; this.emit('close') }
+    async logout() { this.close() }
+  }
+  const fakeSmtp = new EventEmitter()
+  fakeSmtp.verify = async () => {}
+  fakeSmtp.close = () => {}
+  fakeSmtp.sendMail = async () => { sendMailCalls += 1; return { messageId: '<x>' } }
+  const imapSession = await connectImap(ACCOUNT, {
+    password: 'pw',
+    modules: { ImapFlow: OkImap, nodemailer: { createTransport: () => fakeSmtp } },
+  })
+  await assert.rejects(
+    imapSession.send(
+      { to: 'alice@example.test', subject: 'IMAP Lease Loss', text: 'Body' },
+      {
+        assertBeforeDispatch: () => {
+          throw Object.assign(new Error('lease lost'), { code: 'ELOCKLOST' })
+        },
+      },
+    ),
+    err => err?.code === 'ELOCKLOST',
+  )
+  assert.equal(sendMailCalls, 0, 'smtp.sendMail must not be called when assertBeforeDispatch throws')
+  await imapSession.close()
+})
+
+test('R4 P2-1: external state update arriving during settlement save adopts as sent (not failed) using knownSendOutcomes', async (t) => {
+  let sendCalls = 0
+  const { rt, home } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {
+        sendCalls += 1
+        return { messageId: '<sent-during-adopt@mail.test>' }
+      },
+    }),
+  })
+
+  const request = await createPendingCard(rt, { to: 'settle-adopt@example.test', subject: 'Adopted During Settlement' })
+
+  // Pause Phase 4's writeFile (write #2; write #1 is Phase 2 write-ahead pending+sendingAt).
+  const realWriteFile = fsp.writeFile
+  const phase4WritePaused = Promise.withResolvers()
+  const releasePhase4Write = Promise.withResolvers()
+  let stateWrites = 0
+  fsp.writeFile = async (file, ...rest) => {
+    if (String(file).startsWith(join(home, 'state.json'))) {
+      stateWrites += 1
+      if (stateWrites === 2) {
+        phase4WritePaused.resolve()
+        await releasePhase4Write.promise
+      }
+    }
+    return realWriteFile(file, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fsp.writeFile = realWriteFile
+    syncBuiltinESMExports()
+  })
+
+  const adopted = Promise.withResolvers()
+  const offAdopted = rt.onAdopted(() => adopted.resolve())
+  t.after(() => offAdopted())
+
+  const sendPromise = rt.connectorEndpoint('mail-send-answer', {
+    requestId: request.id,
+    choice: 'send',
+    rule: 'allow-recipient',
+  })
+  await phase4WritePaused.promise
+
+  // Simulate an external edit to state.json arriving while Phase 4's settlement write is
+  // in flight: disk still holds the Phase 2 write-ahead pending+sendingAt copy plus an
+  // external preference change (and external empty allowedRecipients).
+  const externalState = readDiskState(home)
+  assert.equal(externalState.mailRequests.m1.find(r => r.id === request.id).status, 'pending')
+  assert.equal(typeof externalState.mailRequests.m1.find(r => r.id === request.id).sendingAt, 'number')
+  externalState.prefs = { ...externalState.prefs, externalDuringSettlement: true }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(externalState))
+
+  // Release Phase 4's write: store.js detects the external change, triggers adoptAfterReclaim(),
+  // and fails Phase 4's save with ELOCKLOST. mail-send-answer finishes & releases
+  // inFlightSendRequests; then adoptAfterReclaim() fires onAdopted -> reconcileStrandedMailSends().
+  releasePhase4Write.resolve()
+  assert.equal(await sendPromise, true)
+  assert.equal(sendCalls, 1)
+
+  // Wait for store.js's queued adoption and subsequent reconciled save to finish.
+  await adopted.promise
+  await rt.save()
+
+  const liveAfter = rt.state.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(liveAfter.status, 'sent', 'adopted record for an already-succeeded send MUST settle to sent, not failed')
+  assert.equal(liveAfter.sendingAt, undefined)
+  assert.equal(liveAfter.error, undefined)
+  assert.equal(rt.state.prefs?.externalDuringSettlement, true)
+  assert.deepEqual(rt.mailView().allowedRecipients, [], 'stale allow-recipient must not be applied after adoption')
+
+  const diskAfter = readDiskState(home)
+  const diskReq = diskAfter.mailRequests.m1.find(r => r.id === request.id)
+  assert.equal(diskReq.status, 'sent')
+  assert.equal(diskReq.sendingAt, undefined)
+  assert.equal(diskReq.error, undefined)
+  assert.equal(diskAfter.prefs?.externalDuringSettlement, true)
+  assert.deepEqual(diskAfter.connectors?.mail?.allowedRecipients ?? [], [])
+
+  // Part B: Phase 4 settlement save fails (e.g. EIO) so mail-send-answer exits and releases
+  // inFlightSendRequests while disk still holds pending+sendingAt. A subsequent external
+  // adoption fires onAdopted -> reconcileStrandedMailSends(), which MUST settle to 'sent'
+  // (NOT 'failed') via knownSendOutcomes.
+  const request2 = await createPendingCard(rt, { to: 'post-exit-adopt@example.test', subject: 'Adopted After Exit' })
+  let failSettleWrites = 0
+  fsp.writeFile = async (file, ...rest) => {
+    if (String(file).startsWith(join(home, 'state.json'))) {
+      failSettleWrites += 1
+      if (failSettleWrites === 2) {
+        throw Object.assign(new Error('EIO transient settlement write error'), { code: 'EIO' })
+      }
+    }
+    return realWriteFile(file, ...rest)
+  }
+  syncBuiltinESMExports()
+
+  assert.equal(
+    await rt.connectorEndpoint('mail-send-answer', {
+      requestId: request2.id,
+      choice: 'send',
+      rule: 'allow-recipient',
+    }),
+    true,
+  )
+  assert.equal(sendCalls, 2)
+  // Restore writeFile before external adopt.
+  fsp.writeFile = realWriteFile
+  syncBuiltinESMExports()
+
+  // Disk still has request2 as pending+sendingAt; simulate external edit + adoption now that
+  // inFlightSendRequests no longer contains request2.id.
+  const ext2 = readDiskState(home)
+  assert.equal(ext2.mailRequests.m1.find(r => r.id === request2.id).status, 'pending')
+  assert.equal(typeof ext2.mailRequests.m1.find(r => r.id === request2.id).sendingAt, 'number')
+  ext2.prefs = { ...ext2.prefs, externalAfterExit: true }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(ext2))
+  rmSync(join(home, 'state.lock'), { force: true })
+  await rt.refresh()
+  // Allow microtask save queued by reconcileStrandedMailSends() to flush.
+  await rt.save()
+
+  const live2 = rt.state.mailRequests.m1.find(r => r.id === request2.id)
+  assert.equal(live2.status, 'sent', 'reconcileStrandedMailSends must settle already-sent request to sent via knownSendOutcomes')
+  assert.equal(live2.sendingAt, undefined)
+  assert.equal(live2.error, undefined)
+  const disk2 = readDiskState(home)
+  assert.equal(disk2.mailRequests.m1.find(r => r.id === request2.id).status, 'sent')
+  assert.equal(disk2.mailRequests.m1.find(r => r.id === request2.id).sendingAt, undefined)
+  assert.equal(disk2.prefs?.externalAfterExit, true)
+})
+
+test('R4 P2-2: mail_send pruning evicts terminal failed records even when they carry sendingAt', async (t) => {
+  const { rt } = await setupMailRuntime(t, {
+    connect: async () => ({
+      kind: 'imap',
+      usable: true,
+      async close() {},
+      async send() {},
+    }),
+  })
+
+  // Seed 20 terminal 'failed' records that all carry sendingAt (post-dispatch failures / crash reconciliations).
+  rt.state.mailRequests = { m1: [] }
+  for (let i = 0; i < 20; i += 1) {
+    rt.state.mailRequests.m1.push({
+      id: `failed-with-sendingAt-${i}`,
+      sessionId: 'm1',
+      account: 'm1',
+      to: `fail${i}@example.test`,
+      cc: '',
+      bcc: '',
+      subject: `Failed #${i}`,
+      body: 'Body',
+      attachments: [],
+      status: 'failed',
+      askedAt: 1000 + i,
+      sendingAt: 2000 + i,
+      settledAt: 3000 + i,
+      error: '550 connection dropped after DATA',
+    })
+  }
+
+  // Creating a 21st card must evict the oldest terminal failed record (keeping list capped at 20).
+  const card21 = await createPendingCard(rt, { subject: 'Card 21' })
+  const list = rt.state.mailRequests.m1
+  assert.equal(list.length, 20, 'terminal failed records carrying sendingAt must be pruned to MAX_REQUESTS')
+  assert.equal(list.some(r => r.id === 'failed-with-sendingAt-0'), false, 'oldest terminal failed record should be evicted')
+  assert.equal(list.some(r => r.id === card21.id), true)
+
+  // Creating a 22nd card cancels card21 and evicts the next oldest terminal failed record.
+  const card22 = await createPendingCard(rt, { subject: 'Card 22' })
+  assert.equal(list.length, 20)
+  assert.equal(list.some(r => r.id === 'failed-with-sendingAt-1'), false)
+  assert.equal(list.some(r => r.id === card22.id), true)
 })
