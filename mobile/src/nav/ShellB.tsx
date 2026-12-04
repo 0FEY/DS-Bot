@@ -1,7 +1,7 @@
 import { createNativeStackNavigator } from '@react-navigation/native-stack'
 import { useNavigation, type NavigationProp, type ParamListBase } from '@react-navigation/native'
 import { useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, AppState, Dimensions, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, AppState, Dimensions, Image, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as SecureStore from '../storage'
 import { onPrefsChange, readPrefs } from '../store.ts'
@@ -10,7 +10,8 @@ import { Drawer, useDrawer } from './Drawer.tsx'
 import { useTeam } from '../team/context.tsx'
 import { useAppUpdate } from '../team/app-update-store.ts'
 import { clearChatNotifications, deliverSystemNotice } from '../team/notification-bridge.ts'
-import { ALL_NOTICE_KINDS, formatNoticeNotification, readNotifyPrefsFromRecord, type NoticeEntry, type OpenChatLink } from '../team/notifications.ts'
+import { ALL_NOTICE_KINDS, readNotifyPrefsFromRecord, type NoticeEntry, type OpenChatLink } from '../team/notifications.ts'
+import { bannerNotice, dismissNotice, noticeAccessibilityLabel, noticeSender, noticeTarget, type BannerNotice } from './notice-banner.ts'
 import { ErrorBoundary } from '../ui/error-boundary.tsx'
 import { t } from '../ui/i18n.ts'
 import { roomTitle } from '../ui/phrases.ts'
@@ -35,6 +36,7 @@ import { Sheet, SheetHeader } from './sheet.tsx'
 
 const Stack = createNativeStackNavigator()
 const LAST_KEY = 'dsbot.lastChat'
+const NOTICE_AVATAR = 40
 
 // Drawer content = the desktop sidebar as a drawer: "Needs you" row on top when
 // anything is pending, the team list, and a footer with the You mark + gear.
@@ -286,11 +288,17 @@ function SettingsSheet() {
 // it belongs to another chat; while backgrounded on Android it posts a native
 // system notification. Opening a chat clears any system notification for it.
 function NoticeBanner() {
-  const { p } = useTheme()
+  const { p, dark } = useTheme()
   const { team, computer, hello, onFeed } = useTeam()
   const navigation = useNavigation<NavigationProp<ParamListBase>>()
   const insets = useSafeAreaInsets()
-  const [notice, setNotice] = useState<{ text: string; target: ChatTarget; seq: number } | null>(null)
+  const [notice, setNotice] = useState<BannerNotice | null>(null)
+  const noticeSeq = useRef(0)
+  const noticeTimers = useRef(new Set<ReturnType<typeof setTimeout>>())
+  useEffect(() => () => {
+    for (const timer of noticeTimers.current) clearTimeout(timer)
+    noticeTimers.current.clear()
+  }, [])
   const banners = useRef(true)
   const fallbackRef = useRef<string | undefined>(undefined)
   const hostIdRef = useRef<string>('')
@@ -322,14 +330,11 @@ function NoticeBanner() {
   }, [navigation, fallbackId, computer?.hostDeviceId])
   useEffect(() => {
     if (onFeed === undefined) return
-    let seq = 0
     return onFeed((event, data) => {
       if (event !== 'notice' || !ALL_NOTICE_KINDS.has(String(data?.kind ?? ''))) return
       const entry = data as NoticeEntry
-      const target: ChatTarget = entry.roomId !== undefined && entry.roomId !== null && entry.roomId !== ''
-        ? { kind: 'room', id: entry.roomId }
-        : { kind: 'bot', id: entry.botId ?? '' }
-      if (!target.id) return
+      const target = noticeTarget(entry)
+      if (target === null) return
       const active = activeChatTarget(navigation.getState(), fallbackRef.current)
       if (AppState.currentState !== 'active') {
         const entryBoot = typeof (entry as { boot?: unknown }).boot === 'string' && (entry as { boot: string }).boot.length > 0
@@ -348,18 +353,31 @@ function NoticeBanner() {
       if (!banners.current) return
       // The chat on screen already shows its own messages and cards.
       if (active?.kind === target.kind && active.id === target.id) return
-      const copy = formatNoticeNotification(entry, { preview: true })
-      const text = copy.title && copy.title !== 'DS Bot' ? `${copy.title}：${copy.body}` : copy.body
-      const mine = ++seq
-      setNotice({ text, target, seq: mine })
-      setTimeout(() => setNotice(current => (current?.seq === mine ? null : current)), 8000)
+      const mine = ++noticeSeq.current
+      const next = bannerNotice(entry, mine)
+      if (next === null) return
+      setNotice(next)
+      const timer = setTimeout(() => {
+        noticeTimers.current.delete(timer)
+        setNotice(current => dismissNotice(current, mine))
+      }, 8000)
+      noticeTimers.current.add(timer)
     })
   }, [onFeed, navigation])
   if (notice === null) return null
+  const sender = noticeSender(notice, team?.bots ?? [], team?.rooms ?? [])
   return (
-    <Pressable accessibilityRole="button" onPress={() => { openChat(navigation, notice.target); setNotice(null) }}
-      style={[{ position: 'absolute', top: insets.top + 8, left: 12, right: 12, zIndex: 10, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10, backgroundColor: p.card, borderColor: p.accent, borderWidth: 1 }, shadow(2)]}>
-      <Text style={[typeScale.small, { color: p.ink }]} numberOfLines={2}>{notice.text}</Text>
+    <Pressable accessibilityRole="button" accessibilityLabel={noticeAccessibilityLabel(notice.copy)} onPress={() => { openChat(navigation, notice.target); setNotice(null) }}
+      style={[styles.notice, { top: insets.top + 8, backgroundColor: p.card, borderColor: p.line2 }, shadow(2)]}>
+      <Image source={require('../../assets/icon.png')} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.noticeIcon} />
+      <View style={styles.noticeCopy}>
+        <Text style={[typeScale.rowName, { color: p.ink }]} numberOfLines={1}>{notice.copy.title}</Text>
+        {notice.copy.body !== '' ? <Text style={[typeScale.small, { color: p.ink2 }]} numberOfLines={2}>{notice.copy.body}</Text> : null}
+      </View>
+      <View style={styles.noticeSender} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+        {sender.kind === 'bot' ? <Avatar bot={sender.bot} dark={dark} size={NOTICE_AVATAR} ring={p.card} badge={false} />
+          : sender.kind === 'room' ? <RoomAvatar room={sender.room} bots={team?.bots ?? []} dark={dark} size={NOTICE_AVATAR} ring={p.card} /> : null}
+      </View>
     </Pressable>
   )
 }
@@ -457,5 +475,9 @@ const styles = StyleSheet.create({
   newSheet: { marginHorizontal: 12, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },
   newRow: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 56, paddingHorizontal: 14 },
   newIcon: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  notice: { position: 'absolute', left: 12, right: 12, zIndex: 10, flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 64, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, paddingVertical: 12, paddingLeft: 14, paddingRight: 14 },
+  noticeIcon: { width: NOTICE_AVATAR, height: NOTICE_AVATAR, borderRadius: 10 },
+  noticeCopy: { flex: 1, minWidth: 0 },
+  noticeSender: { width: NOTICE_AVATAR, height: NOTICE_AVATAR },
   pill: { flexDirection: 'row', alignItems: 'center', height: 40, borderRadius: 20, paddingHorizontal: 14, borderWidth: 0.5, maxWidth: '100%', ...shadow(1) },
 })
