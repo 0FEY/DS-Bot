@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fsPromises from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { createApiAuth } from '../src/host/api/auth.js'
@@ -308,36 +310,32 @@ test('flushAudit chained right after a post-clear recordAudit waits for the writ
 })
 
 test('dispose awaits in-flight upload writes so no orphan temp file is left mid-write', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'dsb-api-async-dispose-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
-  const routes = createApiRoutes({ home, ctx: {}, state: {} }, { auth: {}, runs: {}, sseClients: new Set() })
-  const chunk = Buffer.alloc(UPLOAD_BODY_LIMIT - 4096, 9)
-  const req = Readable.from([chunk])
-  req.method = 'POST'
-  req.headers = { 'content-type': 'application/octet-stream' }
-  let body = ''
-  const res = {
-    writeHead(status) { this.status = status },
-    write(value) { body += value },
-    end(value) { if (typeof value === 'string') body += value },
-  }
-  let uploadSettled = false
-  const uploadP = routes.handleV1(req, res, new URL('http://localhost/v1/uploads'), { keyId: 'k', hasScope: () => true }, {})
-    .then(() => { uploadSettled = true }, () => { uploadSettled = true })
-  // Wait until the staging write has actually started: the temp file appears on
-  // disk as soon as writeFile opens it, while 8 MiB of copy keeps the op busy.
+  const { home, routes, upload } = uploadHarness(t)
   const dir = join(home, 'api-uploads')
-  const staged = () => { try { return readdirSync(dir).length } catch { return 0 } }
-  for (let i = 0; i < 200 && staged() === 0; i += 1) {
-    await new Promise(resolve => setImmediate(resolve))
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const writeFile = fsPromises.writeFile
+  async function* pausedChunks(bytes) {
+    yield bytes.subarray(0, 1)
+    started.resolve()
+    await resume.promise
+    yield bytes.subarray(1)
   }
-  assert.ok(staged() > 0, 'the staging write actually started before dispose runs')
-  const disposeP = routes.dispose()
-  assert.equal(uploadSettled, false, 'upload write is still in flight when dispose starts')
-  await disposeP
-  assert.equal(uploadSettled, true, 'dispose only resolves after the in-flight upload op settled')
-  await uploadP
+  // Keep the real staging file open between two writes until dispose has started.
+  const write = t.mock.method(fsPromises, 'writeFile', (path, bytes, options) =>
+    writeFile(path, dirname(path) === dir ? pausedChunks(bytes) : bytes, options))
+  syncBuiltinESMExports()
+  t.after(() => { write.mock.restore(); syncBuiltinESMExports() })
+
+  let uploadSettled = false
+  const uploading = upload('k', Buffer.from('ab')).finally(() => { uploadSettled = true })
+  await Promise.race([started.promise, uploading.then(() => assert.fail('upload finished before the write paused'))])
+  const disposing = routes.dispose()
+  resume.resolve()
+  await disposing
+  assert.ok(uploadSettled, 'dispose waits for the in-flight upload to settle')
   assert.deepEqual(readdirSync(dir), [], 'no orphan temp upload file remains on disk')
+  await assert.rejects(uploading, { code: 'api/shutting-down' })
 })
 
 test('queued usage and audit writes abort before touching disk if host becomes read-only', async t => {

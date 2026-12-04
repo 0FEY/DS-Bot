@@ -763,7 +763,7 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
     now: () => clock,
     probeSignIn: async () => {
       calls++
-      if (gates.length > 0) return gates.shift()
+      if (gates.length > 0) return gates.shift()()
       return nextResult
     },
   })
@@ -797,44 +797,47 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
 
   // Concurrent local-agents calls share one in-flight probe; refresh superseding it never causes earlier callers to return null.
   clock += 35_000
-  let releaseFirst
-  let releaseRefresh
-  gates.push(new Promise((resolve) => { releaseFirst = resolve }))
-  gates.push(new Promise((resolve) => { releaseRefresh = resolve }))
+  const holdProbe = () => {
+    const started = Promise.withResolvers()
+    const result = Promise.withResolvers()
+    gates.push(() => { started.resolve(); return result.promise })
+    return { started: started.promise, release: result.resolve }
+  }
+  const first = holdProbe()
+  const refresh = holdProbe()
   const p1 = rt.localAgentsEndpoint('local-agents', {})
   const p2 = rt.localAgentsEndpoint('local-agents', {})
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await first.started
   assert.equal(calls, 3, 'concurrent callers reuse the single in-flight probe')
 
   const refreshPromise = rt.localAgentsEndpoint('local-agent-refresh', {})
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await refresh.started
   assert.equal(calls, 4, 'refresh starts a superseding probe')
 
   // First probe settles BEFORE refresh completes: p1/p2 must wait for the superseding refresh rather than returning null.
-  releaseFirst(false)
+  first.release(false)
   await new Promise(resolve => setTimeout(resolve, 20))
-  releaseRefresh(true)
+  refresh.release(true)
   const [r1, r2, refreshed] = await Promise.all([p1, p2, refreshPromise])
   assert.equal(devinOf(refreshed), true)
   assert.equal(devinOf(r1), true, 'superseded caller waits for refresh result instead of returning null')
   assert.equal(devinOf(r2), true)
 
   // Stale pre-refresh probe resolving AFTER refresh still cannot clobber refreshed state.
-  let releaseSlow
-  gates.push(new Promise((resolve) => { releaseSlow = resolve }))
+  const slow = holdProbe()
   clock += 65_000
   const staleCall = rt.localAgentsEndpoint('local-agents', {})
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await slow.started
   nextResult = true
   const fastRefresh = await rt.localAgentsEndpoint('local-agent-refresh', {})
   assert.equal(devinOf(fastRefresh), true)
-  releaseSlow(false)
+  slow.release(false)
   await staleCall
   const after = await rt.localAgentsEndpoint('local-agents', {})
   assert.equal(devinOf(after), true, 'late pre-refresh probe cannot overwrite refreshed state')
 
   // A probe rejection degrades that entry to null instead of failing the endpoint.
-  gates.push(Promise.reject(new Error('probe crashed')))
+  gates.push(() => { throw new Error('probe crashed') })
   const degraded = await rt.localAgentsEndpoint('local-agent-refresh', {})
   assert.equal(devinOf(degraded), null)
 })

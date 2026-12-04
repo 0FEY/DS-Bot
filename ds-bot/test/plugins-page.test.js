@@ -626,7 +626,7 @@ test('PluginsPage shows consent-required with an Approve action, the reason bann
 })
 
 test('PluginsPage shows oversized content-hash consent reason in detail banner with Approve CTA', async () => {
-  const oversizedError = 'Plugin files exceed the content hash limit (Plugin directory exceeds the 52428800 byte content hash limit.). Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin.'
+  const oversizedError = 'Plugin files exceed the content hash limit (Plugin directory exceeds the 256 MB content hash limit.). Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin.'
   const oversizedView = {
     ...SAMPLE_VIEW,
     plugins: SAMPLE_VIEW.plugins.map(p => (p.id === 'dsh:dsh-ego-browser'
