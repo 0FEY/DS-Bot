@@ -2393,3 +2393,72 @@ test('R23: fallback consentAfterGetApp card matches path-only revoke, driverCons
     assert.equal(resOther.value?.appHandle, 'h-r23-other')
   }
 })
+
+test('R24: fallback card preserves selector path for different-name revoke, and recordGrant validates with revokeApp during Always save', async (t) => {
+  // P1-1: getApp(absolutePath) returns bundleId-only with different display name than old path-only grant ->
+  // revoking that path aborts the fallback card and vetoes Full persistence.
+  {
+    const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'LegacyNotes', path: notesPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app' } }, agent: { id: 'w1' }, callId: 'c-r24-p1-1', token: Symbol('tR24P11') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const task = track(exec, async () => ({ isError: false, value: { appHandle: 'h-r24-path', name: 'Apple Notes', bundleId: 'com.apple.Notes', running: true } }))
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask = Object.values(rt.computerLive().asks)[0]
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath }), true)
+    assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), false, 'selector path must remain in revokeAppSubject so path-only revoke vetoes Full even with different display name')
+    const res = await task
+    assert.equal(res.isError, true)
+    assert.equal(rt.botOf('w1').computer?.level, 'background')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.bots.w1.computer?.level, 'background')
+  }
+
+  // P1-2: Revoking path-only grant while Always save for bundleId-only fallback card is in flight must veto
+  // committing the new bundleId grant in recordGrant's validate() (not just refuse the call after commit).
+  {
+    const notesPath = '/System/Applications/Notes.app/Contents/MacOS/Notes'
+    const pathGrant = { name: 'Notes', path: notesPath, grantedAt: 1 }
+    const { ctx, home, rt, gate } = await boot(t, { level: 'background', apps: { [notesPath]: pathGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'com.apple.Notes' } }, agent: { id: 'w1' }, callId: 'c-r24-p1-2', token: Symbol('tR24P12') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const task = track(exec, async () => ({ isError: false, value: { appHandle: 'h-r24-always', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }))
+    await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+    const ask = Object.values(rt.computerLive().asks)[0]
+
+    const realSave = rt.save
+    const started = deferred()
+    const release = deferred()
+    let pausedFirst = false
+    rt.save = async (opts = {}) => {
+      if (!pausedFirst && typeof opts.stage === 'function') {
+        pausedFirst = true
+        started.resolve()
+        await release.promise
+      }
+      return realSave.call(rt, opts)
+    }
+    try {
+      assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+      await started.promise
+      // Revoke path-only grant while recordGrant is paused before commit (realSave handles revoke-app immediately).
+      const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: notesPath })
+      await tick()
+      release.resolve()
+      assert.equal(await revoking, true)
+      const res = await task
+      assert.equal(res.isError, true)
+      assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Notes'], undefined, 'recordGrant validate() must veto bundleId Always grant using revokeApp')
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.bots.w1.computer?.apps?.['com.apple.Notes'], undefined, 'state.json must not persist bundleId Always grant after path-only revoke')
+    } finally {
+      rt.save = realSave
+    }
+  }
+})

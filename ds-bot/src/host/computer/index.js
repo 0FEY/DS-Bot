@@ -397,6 +397,7 @@ export function install(rt) {
   const revokeKeysOf = (app) => {
     const id = nonEmpty(app?.id)
     const rawPath = nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
+    const selPath = nonEmpty(app?.selectorPath)
     const path = id === undefined ? rawPath : undefined
     const nameKey = !hasStableIdentity(app) ? normName(app?.name) : ''
     const matchNoPathNameKey = app?.matchName === true ? normName(app?.name) : ''
@@ -405,6 +406,9 @@ export function install(rt) {
     const rawPathKey = rawPath !== undefined ? normName(rawPath) : ''
     const rawBundle = rawPath !== undefined ? rawPath.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
     const rawBundleKey = rawBundle !== undefined ? normName(rawBundle) : ''
+    const selPathKey = selPath !== undefined ? normName(selPath) : ''
+    const selBundle = selPath !== undefined ? selPath.match(/^(.*\.app)(?:\/|$)/i)?.[1] : undefined
+    const selBundleKey = selBundle !== undefined ? normName(selBundle) : ''
     return [...new Set([
       nonEmpty(app?.key),
       id,
@@ -412,6 +416,10 @@ export function install(rt) {
       pathKey !== '' ? `selector:${pathKey}` : undefined,
       rawPathKey !== '' ? `pathonly:${rawPathKey}` : undefined,
       rawBundleKey !== '' ? `pathonly:${rawBundleKey}` : undefined,
+      selPathKey !== '' ? `pathonly:${selPathKey}` : undefined,
+      selBundleKey !== '' ? `pathonly:${selBundleKey}` : undefined,
+      (id === undefined && selPathKey !== '') ? `selector:${selPathKey}` : undefined,
+      (id === undefined && selBundleKey !== '') ? `selector:${selBundleKey}` : undefined,
       nameKey !== '' ? `selector:${nameKey}` : undefined,
       matchNoPathNameKey !== '' ? `nopath-name:${matchNoPathNameKey}` : undefined,
       matchNoIdNameKey !== '' ? `noid-name:${matchNoIdNameKey}` : undefined,
@@ -1050,11 +1058,16 @@ export function install(rt) {
       ...(identity.id !== undefined ? { id: identity.id } : {}),
       ...(identity.executablePath !== undefined ? { path: identity.executablePath } : {}),
     }
+    const selectorPath = typeof flight?.selector === 'string' && flight.selector.startsWith('/')
+      ? flight.selector
+      : undefined
     const revokeAppSubject = (app.id !== undefined && app.path === undefined && normName(app.name) !== '')
-      ? { ...app, matchNoIdName: true }
+      ? { ...app, matchNoIdName: true, ...(selectorPath !== undefined ? { selectorPath } : {}) }
       : (app.id === undefined && app.path !== undefined && normName(app.name) !== '')
         ? { ...app, matchName: true }
-        : app
+        : (app.path === undefined && selectorPath !== undefined)
+          ? { ...app, selectorPath }
+          : app
     if (flight !== undefined && hasStableIdentity(revokeAppSubject)) {
       flight.appKeys.clear()
       for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
@@ -1114,7 +1127,7 @@ export function install(rt) {
         ? (app.id !== undefined && app.id === nonEmpty(result.bundleId))
         : stableKey !== undefined
       if (flightConsent.answer === 'always' && canPersist) {
-        const granted = await recordGrant(bot, app, flightConsent.path, consent)
+        const granted = await recordGrant(bot, app, flightConsent.path, consent, revokeAppSubject)
         const staleAfter = consentProblem(bot.id, revokeAppSubject, consent, consent)
         if (!granted || staleAfter !== undefined) {
           return refuse(staleAfter ?? 'The computer-use consent was no longer valid when its grant was saved.')
@@ -1420,7 +1433,7 @@ export function install(rt) {
     return undefined
   }
   const consentForGrant = (consent, options) => consent === undefined ? undefined : { ...consent, ...options }
-  const recordGrant = async (botOrId, app, path, consent) => {
+  const recordGrant = async (botOrId, app, path, consent, revokeApp = app) => {
     const id = nonEmpty(app?.id)
     const grantPath = nonEmpty(path) ?? nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
     const key = id ?? grantPath
@@ -1434,7 +1447,7 @@ export function install(rt) {
     const botId = typeof botOrId === 'object' && botOrId !== null ? botOrId.id : botOrId
     const stale = Object.assign(new Error('The computer-use consent was no longer valid when its grant was saved'), { code: 'computer/consent-stale' })
     const validate = consent === undefined ? undefined : () => {
-      const problem = consentProblem(botId, app, consent, consent)
+      const problem = consentProblem(botId, revokeApp, consent, consent)
       if (problem !== undefined) {
         stale.message = problem
         throw stale
@@ -1626,7 +1639,9 @@ export function install(rt) {
         ? { ...app, id: selectorId, key: selectorId }
         : (legacy && app.id === undefined && normName(app.name) !== '')
           ? { ...app, matchName: true }
-          : app
+          : (app.path === undefined && selectorPath !== undefined)
+            ? { ...app, selectorPath }
+            : app
     if (flight?.sessionId === sessionId) {
       if (hasStableIdentity(revokeAppSubject)) flight.appKeys.clear()
       for (const key of revokeKeysOf(revokeAppSubject)) flight.appKeys.add(key)
@@ -1694,8 +1709,8 @@ export function install(rt) {
       return answer === 'deny' ? deny() : allow()
     }
     if (answer === 'always') {
-      const granted = await recordGrant(bot, app, undefined, consent)
-      const postGrantStale = consentProblem(bot.id, app, consent, consent)
+      const granted = await recordGrant(bot, app, undefined, consent, revokeAppSubject)
+      const postGrantStale = consentProblem(bot.id, revokeAppSubject, consent, consent)
       if (!granted || postGrantStale !== undefined) return cancelConsent(postGrantStale ?? 'The computer-use consent was no longer valid.')
       return allow()
     }
@@ -1737,7 +1752,7 @@ export function install(rt) {
     if (answer === 'full') return { allowed: true, consent }
     const canPersist = persist && hasStableIdentity(app)
     if (answer === 'always' && canPersist) {
-      const granted = await recordGrant(freshBot, app, undefined, consent)
+      const granted = await recordGrant(freshBot, app, undefined, consent, revokeApp)
       const staleAfter = consentProblem(bot.id, revokeApp, consent, consent)
       if (!granted || staleAfter !== undefined) {
         return { allowed: false, userDenied: false, reason: staleAfter ?? 'The computer-use consent was no longer valid when its grant was saved.' }
