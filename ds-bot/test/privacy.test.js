@@ -2001,6 +2001,9 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js function body zero-indent statement before reassignment', 'function f() {\n  let x = "api-"\nconst ok = 0\n  x = 1\n  return x + 2\n}\nreturn f()'],
     ['js callback body independent strings', '[1].map(() => {\n  "api-"\n  "schema.txt"\n})'],
     ['js callback body reassigned arithmetic', '[1].map(() => {\n  let x = "api-"\n  x = 1\n  return x + 2\n})'],
+    ['js for-of parenthesized target with harmless regex stays allowed', 'let x; for ((x) of /"api-"%2/.source) { break }'],
+    ['js for-of dollar binding with harmless regex stays allowed', 'for (const $ of /"api-"%2/.source) { break }'],
+    ['js for-of unicode binding with harmless regex stays allowed', 'for (const 名 of /"api-"%2/.source) { break }'],
   ]) {
     await t.test(label, async () => {
       assert.deepEqual(await run('run_code', { code }, 'b', agent), { ran: true })
@@ -2021,6 +2024,10 @@ test('script api- fragments respect statement boundaries and reassignment', asyn
     ['js division after keyword-named member access is not misread as regex', 'const x = "api-"\nreturn obj.return / (x + "tokens.json").length / 2'],
     ['js division after variable named of is not misread as regex', 'const of = 10\nconst x = "api-"\nreturn of / (x + "tokens.json").length / 2'],
     ['js division after variable named of in classic for loop is not misread as regex', 'const of = 10\nconst x = "api-"\nfor (; of / (x + "tokens.json").length / 2; ) { break }'],
+    ['js division after variable named of on RHS of for-of is not misread as regex', 'const of = 10\nconst x = "api-"\nfor (const y of [of / (x + "tokens.json").length / 2]) { break }'],
+    ['js division after variable named of directly in for-of RHS is not misread as regex', 'const of = 10\nconst x = "api-"\nfor (const y of of / (x + "tokens.json").length / 2) { break }'],
+    ['js division after double-dot numeric property return is not misread as regex', 'const x = "api-"\nreturn 1..return / (x + "tokens.json").length / 2'],
+    ['js division after double-dot numeric method if call is not misread as regex', 'const x = "api-"\nreturn 1..if() / (x + "tokens.json").length / 2'],
     ['js regex after string dot and newline does not swallow later statements', '"."\nif (true) /[/*]/; const s = "api-" + "tokens.json"; /* tail */ return s'],
     ['js regex after string hash and newline does not swallow later statements', 'function f() {\n  "#"\n  return /[/*]/\n}\nconst s = "api-" + "tokens.json"; /* tail */ return [f, s]'],
     ['js regex after spread and typeof does not swallow later statements', 'const x = [...typeof /[/*]/]; const s = "api-" + "tokens.json"; /* tail */ return [x, s]'],

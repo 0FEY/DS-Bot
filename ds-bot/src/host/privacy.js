@@ -1673,9 +1673,12 @@ function joinCodeSegments(segments, isResolve) {
   return acc
 }
 
-const JS_REGEX_PREFIX_CHARS = new Set(['(', '[', '{', '}', ',', ':', '=', ';', '?', '!', '&', '|', '<', '>', '*', '%', '^', '~'])
+const JS_REGEX_PREFIX_CHARS = new Set(['(', '[', '{', '}', ',', ':', '=', ';', '?', '!', '&', '|', '<', '>', '*', '%', '^', '~', '...'])
 const JS_REGEX_PREFIX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'export', 'default'])
+const JS_DECL_KEYWORDS = new Set(['var', 'let', 'const'])
 const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with'])
+const JS_UNICODE_ID_START_RE = /^\p{ID_Start}$/u
+const JS_UNICODE_ID_CONTINUE_RE = /^\p{ID_Continue}$/u
 
 // Single-pass O(n) tokenizer for codePathCandidates — never rescans unclosed delimiters.
 function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}) {
@@ -1693,13 +1696,22 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
   const isMemberPropAt = (idIdx) => {
     const prev = tokens[idIdx - 1]
     if (prev === undefined) return false
-    if (prev.kind === 'punct' && prev.value === '.') {
-      const before = tokens[idIdx - 2]
-      return !(before?.kind === 'punct' && before.value === '.')
-    }
+    if (prev.kind === 'punct' && prev.value === '.') return true
     if (prev.kind === 'other' && prev.value === '#') {
       const before = tokens[idIdx - 2]
       return before?.kind === 'punct' && before.value === '.'
+    }
+    return false
+  }
+  const isForOfLhsEnd = (idx) => {
+    const tok = tokens[idx]
+    if (tok === undefined) return false
+    if (tok.kind === 'punct') {
+      return tok.value === ']' || tok.value === '}' || (tok.value === ')' && !tok._controlClose)
+    }
+    if (tok.kind === 'id') {
+      return isMemberPropAt(idx)
+        || (!JS_REGEX_PREFIX_KEYWORDS.has(tok.value) && !JS_DECL_KEYWORDS.has(tok.value))
     }
     return false
   }
@@ -1720,17 +1732,26 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
           && JS_CONTROL_PAREN_KEYWORDS.has(prev.value)
           && !isMemberPropAt(prevIdx)
         const frameKind = isForAwait ? 'for' : (isDirectControl ? (prev.value === 'for' ? 'for' : 'ctrl') : '')
-        parenControlStack.push({ kind: frameKind, sawSemi: false, sawTopEq: false, nested: 0 })
+        parenControlStack.push({ kind: frameKind, sawSemi: false, sawTopEq: false, sawOf: false, nested: 0 })
       } else if (kind === 'punct' && value === ')') {
         const frame = parenControlStack.pop()
         token._controlClose = Boolean(frame?.kind)
       } else {
         const top = parenControlStack[parenControlStack.length - 1]
         if (top?.kind === 'for') {
-          if (kind === 'punct' && (value === '{' || value === '[')) top.nested += 1
-          else if (kind === 'punct' && (value === '}' || value === ']') && top.nested > 0) top.nested -= 1
-          else if (top.nested === 0 && kind === 'other' && value === ';') top.sawSemi = true
-          else if (top.nested === 0 && kind === 'punct' && value === '=') top.sawTopEq = true
+          if (kind === 'punct' && (value === '{' || value === '[')) {
+            top.nested += 1
+          } else if (kind === 'punct' && (value === '}' || value === ']') && top.nested > 0) {
+            top.nested -= 1
+          } else if (top.nested === 0 && kind === 'other' && value === ';') {
+            top.sawSemi = true
+          } else if (top.nested === 0 && kind === 'punct' && value === '=') {
+            top.sawTopEq = true
+          } else if (top.nested === 0 && !top.sawSemi && !top.sawTopEq && !top.sawOf
+            && kind === 'id' && value === 'of' && !isMemberPropAt(tokens.length) && isForOfLhsEnd(tokens.length - 1)) {
+            token._forOfSep = true
+            top.sawOf = true
+          }
         }
       }
     }
@@ -1742,14 +1763,7 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
     if (prev === undefined) return true
     if (prev.kind === 'id') {
       if (isMemberPropAt(prevIdx)) return false
-      if (prev.value === 'of') {
-        const frame = parenControlStack[parenControlStack.length - 1]
-        if (frame?.kind !== 'for' || frame.sawSemi || frame.sawTopEq || frame.nested !== 0) return false
-        const lhsEnd = tokens[prevIdx - 1]
-        if (lhsEnd === undefined) return false
-        if (lhsEnd.kind === 'punct' && (lhsEnd.value === ']' || lhsEnd.value === '}')) return true
-        return lhsEnd.kind === 'id' && (isMemberPropAt(prevIdx - 1) || !JS_REGEX_PREFIX_KEYWORDS.has(lhsEnd.value))
-      }
+      if (prev.value === 'of') return prev._forOfSep === true
       return JS_REGEX_PREFIX_KEYWORDS.has(prev.value)
     }
     if (prev.kind === 'str') return false
@@ -1899,14 +1913,29 @@ function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}
       }
       noMorePwshBlockClose = true
     }
-    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+    if (jsComments && ch === '.' && text[i + 1] === '.' && text[i + 2] === '.') {
+      push('punct', '...', line)
+      i += 3
+      continue
+    }
+    const isAsciiIdStart = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' || (jsComments && ch === '$')
+    let idStartStep = isAsciiIdStart ? 1 : 0
+    if (idStartStep === 0 && jsComments && ch.charCodeAt(0) > 127) {
+      const cp = text.codePointAt(i)
+      if (JS_UNICODE_ID_START_RE.test(String.fromCodePoint(cp))) idStartStep = cp > 0xffff ? 2 : 1
+    }
+    if (idStartStep > 0) {
       const start = i
       const startLine = line
-      i += 1
+      i += idStartStep
       while (i < len) {
         const ic = text[i]
-        if ((ic >= 'A' && ic <= 'Z') || (ic >= 'a' && ic <= 'z') || (ic >= '0' && ic <= '9') || ic === '_') {
+        if ((ic >= 'A' && ic <= 'Z') || (ic >= 'a' && ic <= 'z') || (ic >= '0' && ic <= '9') || ic === '_' || (jsComments && ic === '$')) {
           i += 1
+        } else if (jsComments && ic.charCodeAt(0) > 127) {
+          const cp = text.codePointAt(i)
+          if (JS_UNICODE_ID_CONTINUE_RE.test(String.fromCodePoint(cp))) i += cp > 0xffff ? 2 : 1
+          else break
         } else {
           break
         }
