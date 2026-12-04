@@ -196,6 +196,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/change',
     'on user-questions/request (prepend)',
     'on tools/pre-execute',
+    'on tools/result',
     'on tools/execute',
     'on session/event',
     'on llm/stream',

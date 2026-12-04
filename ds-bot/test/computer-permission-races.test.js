@@ -1009,3 +1009,88 @@ test('refusing one call preserves a concurrent leased gate, token keys avoid col
     assert.equal(rt.isComputerBusy('w1', 'w1'), false)
   }
 })
+
+test('new call entering during revoke save is refused, same-callId inFlight calls stay isolated, and leased ask/throw releases leases', async (t) => {
+  const { ctx, rt, gate } = await boot(t, {
+    level: 'background',
+    apps: { '/Applications/Notes.app': { name: 'Notes', path: '/Applications/Notes.app', grantedAt: 1 } },
+  })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+
+  // Part 1: new call arriving AFTER revoke-app started saving (with new revoke epoch) is still refused.
+  {
+    const save = controlTransactionalSaves(rt)
+    const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: '/Applications/Notes.app' })
+    await save.started
+    let reached = false
+    const decision = await gate(
+      { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-new-during-revoke', token: Symbol('tRev') },
+      async () => { reached = true; return { kind: 'allow' } },
+    )
+    assert.equal(decision.kind, 'deny')
+    assert.equal(reached, false)
+    assert.match(decision.reason, /no longer has access/)
+    save.release()
+    assert.equal(await revoking, true)
+    save.restore()
+  }
+
+  // Part 2: two concurrent inFlight calls with identical callId (distinct tokens) are both aborted on stop.
+  {
+    assert.equal(await rt.computerEndpoint('set-level', { botId: 'w1', level: 'full' }), true)
+    const f1Entered = deferred()
+    const f1Hold = deferred()
+    const f2Entered = deferred()
+    const f2Hold = deferred()
+    let sig1
+    let sig2
+    const e1 = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'dup-id', token: Symbol('tF1') }
+    const e2 = { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'dup-id', token: Symbol('tF2') }
+    assert.equal((await gate(e1, async () => ({ kind: 'allow' }))).kind, 'allow')
+    assert.equal((await gate(e2, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const r1 = track(e1, async () => { sig1 = e1.signal; f1Entered.resolve(); await f1Hold.promise; return { isError: false, content: [] } })
+    const r2 = track(e2, async () => { sig2 = e2.signal; f2Entered.resolve(); await f2Hold.promise; return { isError: false, content: [] } })
+    await Promise.all([f1Entered.promise, f2Entered.promise])
+    assert.equal(await rt.computerEndpoint('stop', { botId: 'w1' }), true)
+    assert.equal(sig1?.aborted, true, 'first inFlight call must not be clobbered by same callId')
+    assert.equal(sig2?.aborted, true, 'second inFlight call must also be aborted')
+    f1Hold.resolve()
+    f2Hold.resolve()
+    await Promise.all([r1, r2])
+  }
+
+  // Part 3: leased click returning `ask` releases its lease while waiting, refuses if another Bot takes the lease,
+  // and downstream `next()` throwing releases its lease immediately.
+  {
+    rt.state.bots.w2 = { id: 'w2', name: 'Worker2', role: 'worker', computer: { level: 'full' } }
+    const origSelfOf = rt.selfOf
+    const origIsBotSession = rt.isBotSession
+    rt.selfOf = id => (id === 'w2' ? 'w2' : origSelfOf(id))
+    rt.isBotSession = id => (id === 'w2' ? true : origIsBotSession(id))
+
+    const execThrow = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-throw', token: Symbol('tThrow') }
+    await assert.rejects(gate(execThrow, async () => { throw new Error('downstream boom') }), /downstream boom/)
+    assert.equal(rt.computerLive().leases.length, 0, 'downstream throw must release lease immediately')
+    assert.equal(rt.isComputerBusy('w1', 'w1'), false)
+
+    const execAsk = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-ask-click', token: Symbol('tAskClick') }
+    assert.equal((await gate(execAsk, async () => ({ kind: 'ask' }))).kind, 'ask')
+    assert.equal(rt.computerLive().leases.length, 0, 'leased ask must not hold lease while waiting on user')
+    assert.equal(rt.isComputerBusy('w1', 'w1'), false)
+
+    // While w1 waits on ask, w2 takes the app lease on the same app (pid 60 -> Notes).
+    const execW2 = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w2' }, callId: 'c-w2-take', token: Symbol('tW2') }
+    await track(
+      { name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w2' }, callId: 'c-w2-list' },
+      async () => ({ isError: false, structuredContent: { windows: [{ window_id: 1, pid: 60, name: 'Notes', path: '/Applications/Notes.app' }] } }),
+    )
+    assert.equal((await gate(execW2, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+    // Now w1's ask is approved and enters computerTrack: must be refused because w2 holds the lease!
+    let w1Ran = false
+    const w1Res = await track(execAsk, async () => { w1Ran = true; return { isError: false, content: [] } })
+    assert.equal(w1Ran, false)
+    assert.equal(w1Res.isError, true)
+    assert.match(w1Res.content[0]?.text ?? '', /is using/)
+  }
+})

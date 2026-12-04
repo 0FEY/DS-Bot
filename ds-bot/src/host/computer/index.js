@@ -296,6 +296,7 @@ export function install(rt) {
   const botStopEpochs = new Map()
   const botTakeoverEpochs = new Map()
   const appRevokeEpochs = new Map()
+  const pendingRevokes = new Map()
   const botEpochKey = botId => String(botId ?? '')
   const appEpochKey = (botId, appKey) => `${botEpochKey(botId)}\0${appKey}`
   const botStopEpochOf = botId => botStopEpochs.get(botEpochKey(botId)) ?? 0
@@ -304,6 +305,29 @@ export function install(rt) {
     botTakeoverEpochs.set(botEpochKey(botId), ++revokeEpochSeq)
   }
   const appRevokeEpochOf = (botId, appKey) => appRevokeEpochs.get(appEpochKey(botId, appKey)) ?? 0
+  const beginPendingRevoke = (botId, keys) => {
+    const tracked = []
+    for (const key of keys) {
+      if (typeof key !== 'string' || key === '') continue
+      const full = appEpochKey(botId, key)
+      pendingRevokes.set(full, (pendingRevokes.get(full) ?? 0) + 1)
+      tracked.push(full)
+    }
+    return () => {
+      for (const full of tracked) {
+        const next = (pendingRevokes.get(full) ?? 1) - 1
+        if (next <= 0) pendingRevokes.delete(full)
+        else pendingRevokes.set(full, next)
+      }
+    }
+  }
+  const isAppRevoking = (botId, app) => {
+    if (pendingRevokes.size === 0 || app === undefined) return false
+    for (const key of revokeKeysOf(app)) {
+      if ((pendingRevokes.get(appEpochKey(botId, key)) ?? 0) > 0) return true
+    }
+    return false
+  }
   const revokeKeysOf = (app) => {
     const id = nonEmpty(app?.id)
     const path = id === undefined ? (nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)) : undefined
@@ -1569,6 +1593,9 @@ export function install(rt) {
     const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
     if (!requiresAppAuth) return undefined
     const currentBot = rt.botOf(botId)
+    if (isAppRevoking(botId, app)) {
+      return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
+    }
     if (gateRevokeEpochs !== undefined && revokeEpochAdvanced(botId, app, gateRevokeEpochs)) {
       return { reason: `${currentBot?.name ?? fallbackName} no longer has access to ${app.name}.` }
     }
@@ -1639,12 +1666,16 @@ export function install(rt) {
     }
     const runDriverConsent = (persist) => driverConsent(exec, bot, sessionId, app, persist, { gate, postAskSignal: combinedSignal })
     pendingGates.add(gate)
+    let keepLease = false
     try {
       let handoffConsent
       // Every refusal is decided before a lease is taken.
       if (call.provider === 'cua' && app !== undefined && app.tentative !== true) {
         if (app.unknown === true) {
           return { kind: 'deny', reason: `Access to ${app.name} was revoked. Select it again with getApp.` }
+        }
+        if (isAppRevoking(bot.id, app)) {
+          return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         }
         // macOS: DS Bot requires its own Always grant or a "This time" for this
         // Session, so a revoke bites at once. A saved DSH decision can let getApp
@@ -1678,6 +1709,8 @@ export function install(rt) {
           // A listing filtered by a pid not seen yet is window metadata; its result records the app.
         } else if (app.unknown === true) {
           return { kind: 'deny', reason: `${bot.name} does not know ${app.name}. List the windows or apps first.` }
+        } else if (isAppRevoking(bot.id, app)) {
+          return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         } else {
           const verdict = await runDriverConsent(hasStableIdentity(app))
           if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
@@ -1741,14 +1774,12 @@ export function install(rt) {
         ? { reason: afterNext }
         : handoffRefusalReason(bot.id, sessionId, call, freshAfterNextApp, handoffConsent, bot.name, gateRevokeEpochs)
       if (afterNextRefusal !== undefined) {
-        if (gate.leased && !hasOtherActiveLeasedCall(bot.id, gate)) {
-          leases.releaseBot(bot.id)
-        }
         return { kind: 'deny', reason: afterNextRefusal.reason, ...(afterNextRefusal.info !== undefined ? { info: afterNextRefusal.info } : {}) }
       }
       const isApproved = decision === undefined || decision === 'allowed' || decision?.kind === 'allow'
       const isAsk = decision?.kind === 'ask'
-      if (isApproved || isAsk) {
+      if (isApproved) {
+        keepLease = true
         noteApprovedGate(exec, {
           botId: bot.id,
           sessionId,
@@ -1757,15 +1788,29 @@ export function install(rt) {
           handoffConsent,
           revokeEpochs: gateRevokeEpochs,
           fallbackName: bot.name,
-          awaitingAsk: isAsk,
+          awaitingAsk: false,
         })
-      } else if (gate.leased && !hasOtherActiveLeasedCall(bot.id, gate)) {
-        leases.releaseBot(bot.id)
+      } else if (isAsk) {
+        // Do not hold leases while DSH waits on a downstream approval prompt;
+        // computerTrack re-validates and re-acquires leases before execution.
+        noteApprovedGate(exec, {
+          botId: bot.id,
+          sessionId,
+          stopEpoch: gateStopEpoch,
+          takeoverEpoch: gateTakeoverEpoch,
+          handoffConsent,
+          revokeEpochs: gateRevokeEpochs,
+          fallbackName: bot.name,
+          awaitingAsk: true,
+        })
       }
       return decision
     } finally {
       pendingGates.delete(gate)
       exec.signal = previousSignal
+      if (gate.leased && !keepLease && !hasOtherActiveLeasedCall(bot.id, gate)) {
+        leases.releaseBot(bot.id)
+      }
       settleControl(bot.id)
     }
   })
@@ -1836,10 +1881,40 @@ export function install(rt) {
       if (trackAuthRefusal !== undefined) {
         return trackRefuse(trackAuthRefusal.reason, trackAuthRefusal.info)
       }
+      // Re-verify and (re-)acquire leases before executing so an `ask` approval
+      // or a delayed dispatch never runs while another Bot holds the lease.
+      if (call.kind !== 'observe' && app !== undefined) {
+        const held = leases.holderOfApp(app.key)
+        if (held !== undefined && held.botId !== botId) {
+          return trackRefuse(`${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using ${app.name}. Try a different app, or wait until it is done.`)
+        }
+      }
+      const trackCtl = controlOf(botId)
+      if (call.kind === 'foreground') {
+        const held = leases.holderOfForeground()
+        if (held !== undefined && held.botId !== botId) {
+          return trackRefuse(`${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using the foreground. Wait until it is done.`)
+        }
+        if (approved.awaitingAsk === true && Date.now() >= trackCtl.allowForegroundUntil && userBusy()) {
+          trackCtl.state = 'waiting'
+          trackCtl.waitingFor = 'user-idle'
+          return trackRefuse('The user is using the computer right now, so foreground actions wait. Try again later, or wait until they let you continue.')
+        }
+      }
+      if (call.kind !== 'observe' && app !== undefined) {
+        leases.takeApp(app.key, botId, sessionId)
+        trackCtl.app = app.name
+      }
+      if (call.kind === 'foreground') leases.takeForeground(botId, sessionId)
+      if (trackCtl.state === 'idle' || trackCtl.state === 'waiting') {
+        trackCtl.state = 'bot'
+        trackCtl.waitingFor = undefined
+      }
     }
     const abort = new AbortController()
     const flight = { botId, sessionId, callId: exec.callId, appKey: app?.key, abort, kind: call.kind, method: call.method ?? exec.name }
-    if (typeof exec.callId === 'string') inFlight.set(exec.callId, flight)
+    const flightKey = gateKeyOf(exec) ?? Symbol('flight')
+    inFlight.set(flightKey, flight)
     const previous = exec.signal
     exec.signal = previous !== undefined ? AbortSignal.any([previous, abort.signal]) : abort.signal
     const started = Date.now()
@@ -1925,7 +2000,7 @@ export function install(rt) {
       noteStep(botId, { time: started, callId: exec.callId, app: app?.name, action: call.method ?? exec.name, kind: call.kind, ok: false, error: String(error?.message ?? error).slice(0, 200) })
       throw error
     } finally {
-      if (typeof exec.callId === 'string') inFlight.delete(exec.callId)
+      inFlight.delete(flightKey)
       exec.signal = previous
       settleControl(botId)
     }
@@ -2221,61 +2296,73 @@ export function install(rt) {
     const preWanted = normName(initialGrant?.name ?? appKey)
     const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
     markRevokeEpoch(botId, preAliases)
-    const result = await mutateBotComputer({
-      botId,
-      prepare: (freshBot) => {
-        const rawApps = freshBot.computer?.apps
-        const grant = rawApps !== null && typeof rawApps === 'object' && Object.hasOwn(rawApps, appKey) ? rawApps[appKey] : undefined
-        if (grant === undefined) return undefined
-        return {
-          value: { grant },
-          apply: () => {
-            const previousApps = freshBot.computer.apps
-            const apps = cloneApps(previousApps)
-            delete apps[appKey]
-            if (Object.keys(apps).length === 0) delete freshBot.computer.apps
-            else freshBot.computer.apps = apps
-            return () => {
-              freshBot.computer.apps = previousApps
-            }
-          },
-        }
-      },
-    })
-    const grant = result.value?.grant
-    abortCalls(botId, appKey)
-    // The provider's own session decisions are per Session, so a revoked Bot's next
-    // getApp asks again through the card. The provider's persistent store is only
-    // touched when no other Bot holds an Always grant for that app id.
-    // DSH's "Allow for this session" outlives the grant, so a revoke must deny
-    // the provider's decision too or the Bot keeps using the app. Other Bots'
-    // grants are unaffected: their next getApp is answered by DS Bot again.
-    const access = service('cuaAccess')
-    const grantId = nonEmpty(grant?.id)
-    const grantPath = nonEmpty(grant?.path) ?? nonEmpty(grant?.executablePath)
-    const wanted = normName(grant?.name ?? appKey)
-    const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
-    const recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
-    markRevokeEpoch(botId, aliases)
-    // A "This time" must not outlive the revoke, in any of this Bot's Sessions.
-    for (const [key, decisions] of sessionDecisions) {
-      if (!key.startsWith(`${botId}:`)) continue
-      for (const entry of [...decisions.keys()]) {
-        if (aliases.has(entry) || (grantId === undefined && grantPath === undefined && wanted !== '' && normName(entry) === wanted)) {
-          decisions.delete(entry)
+    const endPendingRevoke = beginPendingRevoke(botId, preAliases)
+    let result
+    let grant
+    let access
+    let grantId
+    let grantPath
+    let wanted
+    let recorded
+    try {
+      result = await mutateBotComputer({
+        botId,
+        prepare: (freshBot) => {
+          const rawApps = freshBot.computer?.apps
+          const entry = rawApps !== null && typeof rawApps === 'object' && Object.hasOwn(rawApps, appKey) ? rawApps[appKey] : undefined
+          if (entry === undefined) return undefined
+          return {
+            value: { grant: entry },
+            apply: () => {
+              const previousApps = freshBot.computer.apps
+              const apps = cloneApps(previousApps)
+              delete apps[appKey]
+              if (Object.keys(apps).length === 0) delete freshBot.computer.apps
+              else freshBot.computer.apps = apps
+              return () => {
+                freshBot.computer.apps = previousApps
+              }
+            },
+          }
+        },
+      })
+      grant = result.value?.grant
+      abortCalls(botId, appKey)
+      // The provider's own session decisions are per Session, so a revoked Bot's next
+      // getApp asks again through the card. The provider's persistent store is only
+      // touched when no other Bot holds an Always grant for that app id.
+      // DSH's "Allow for this session" outlives the grant, so a revoke must deny
+      // the provider's decision too or the Bot keeps using the app. Other Bots'
+      // grants are unaffected: their next getApp is answered by DS Bot again.
+      access = service('cuaAccess')
+      grantId = nonEmpty(grant?.id)
+      grantPath = nonEmpty(grant?.path) ?? nonEmpty(grant?.executablePath)
+      wanted = normName(grant?.name ?? appKey)
+      const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
+      recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
+      markRevokeEpoch(botId, aliases)
+      // A "This time" must not outlive the revoke, in any of this Bot's Sessions.
+      for (const [key, decisions] of sessionDecisions) {
+        if (!key.startsWith(`${botId}:`)) continue
+        for (const entry of [...decisions.keys()]) {
+          if (aliases.has(entry) || (grantId === undefined && grantPath === undefined && wanted !== '' && normName(entry) === wanted)) {
+            decisions.delete(entry)
+          }
         }
       }
-    }
-    // A revoked app keeps no recorded cua handles in this Bot's Sessions: the
-    // next call on one refuses "was revoked" and the model has to getApp again,
-    // which asks by card. Other Bots' Sessions keep their handles — their own
-    // grants still cover the app. The driver's pid/window records stay so its
-    // calls ask by card as before.
-    for (const [sessionId, map] of sessionApps) {
-      if (rt.botOf(rt.selfOf(sessionId))?.id !== botId) continue
-      for (const key of aliases) {
-        if (key.startsWith('handle:')) map.delete(key)
+      // A revoked app keeps no recorded cua handles in this Bot's Sessions: the
+      // next call on one refuses "was revoked" and the model has to getApp again,
+      // which asks by card. Other Bots' Sessions keep their handles — their own
+      // grants still cover the app. The driver's pid/window records stay so its
+      // calls ask by card as before.
+      for (const [sessionId, map] of sessionApps) {
+        if (rt.botOf(rt.selfOf(sessionId))?.id !== botId) continue
+        for (const key of aliases) {
+          if (key.startsWith('handle:')) map.delete(key)
+        }
       }
+    } finally {
+      endPendingRevoke()
     }
     // The provider's CuaApplicationId is an opaque hash, so a bundle id cannot be
     // revoked directly; and its per-agent session grants cannot be addressed at
