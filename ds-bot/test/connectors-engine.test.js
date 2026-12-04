@@ -169,14 +169,26 @@ test('rediscover fails closed when the fallback points the token endpoint at ano
     throw new Error(`unfaked ${url}`)
   }
   // A row connected before the pins existed knows only its authorization server:
-  // the legacy narrow acceptance is a same-origin token endpoint, nothing more.
+  // the legacy narrow acceptance is a same-origin token endpoint, nothing more,
+  // even when strict issuer validation passes.
   const legacy = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 'mcp:all' }
-  await assert.rejects(oauth.rediscover(legacy, { fetch: request }), /sign-in server identity/)
+  await assert.rejects(oauth.rediscover(legacy, { fetch: request }), error => error?.code === 'oauth-lock' && /sign-in server identity/.test(error.message))
+  await assert.rejects(oauth.rediscover(legacy, { fetch: async (url) => {
+    url = String(url?.url ?? url)
+    if (url === wellKnown) return json({ ...AS, issuer: 'https://as.test', token_endpoint: 'https://rogue.example/token' })
+    rogueHits.push(url)
+    throw new Error(`unfaked ${url}`)
+  } }), error => error?.code === 'oauth-lock' && !error.message.includes('rogue.example'))
   assert.deepEqual(rogueHits, [], 'nothing is sent to the rogue origin')
   // A row signed in since the lock pins its issuer and token endpoint origin;
-  // the same metadata is refused for it as well.
+  // the same metadata is refused for it as well, and missing metadata fails closed.
   const pinned = { ...legacy, issuer: 'https://as.test', tokenEndpointOrigin: 'https://as.test' }
-  await assert.rejects(oauth.rediscover(pinned, { fetch: request }), /sign-in server identity/)
+  await assert.rejects(oauth.rediscover(pinned, { fetch: request }), error => error?.code === 'oauth-lock')
+  await assert.rejects(oauth.rediscover(pinned, { fetch: async (url) => {
+    url = String(url?.url ?? url)
+    if (url === wellKnown) return new Response('down', { status: 500 })
+    throw new Error(`unfaked ${url}`)
+  } }), error => error?.code === 'oauth-discovery')
   assert.deepEqual(rogueHits, [], 'nothing is sent to the rogue origin')
 })
 
@@ -217,11 +229,31 @@ test('client resolution: CIMD only on the fixed port, DCR fallback, re-registrat
   assert.equal(dcr.via, 'dcr')
   assert.equal(dcr.clientInformation.client_secret, 'sec')
   assert.equal(persisted.clientId, 'dcr-1')
+  assert.equal(persisted.authorizationServerOrigin, 'https://as.test')
+  assert.equal(persisted.issuer, 'https://as.test')
+  assert.equal(persisted.tokenEndpointOrigin, 'https://as.test')
   assert.deepEqual(persisted.redirectUris, ['http://127.0.0.1:9/callback'])
-  // Stored client is reused when the redirect URI matches…
+  // Stored client is reused when the redirect URI and trust scope match…
   const stored = { via: 'dcr', clientId: 'dcr-1', redirectUris: ['http://127.0.0.1:9/callback'] }
   const reused = await oauth.resolveClient(entry, discovery, 'http://127.0.0.1:9/callback', false, stored, { fetch: request })
   assert.equal(reused.clientInformation.client_id, 'dcr-1')
+  // …and a confidential DCR client is never reused across a different issuer,
+  // token endpoint origin, or authorization server origin, or with no trust scope.
+  const scopedStored = { ...persisted, clientSecret: 'sec-old' }
+  const sameScope = await oauth.resolveClient(entry, discovery, 'http://127.0.0.1:9/callback', false, scopedStored, { fetch: request })
+  assert.equal(sameScope.clientInformation.client_id, 'dcr-1')
+  assert.equal(sameScope.clientInformation.client_secret, 'sec-old')
+  for (const [label, otherDiscovery] of [
+    ['different issuer', { ...discovery, metadata: { ...AS, issuer: 'https://other-issuer.test', registration_endpoint: undefined } }],
+    ['different token origin', { ...discovery, metadata: { ...AS, token_endpoint: 'https://rogue.example/token', registration_endpoint: undefined } }],
+    ['different AS origin', { ...discovery, authorizationServerUrl: 'https://as-other.test', metadata: { ...AS, registration_endpoint: undefined } }],
+  ]) {
+    const rejected = await oauth.resolveClient(entry, otherDiscovery, 'http://127.0.0.1:9/callback', false, scopedStored, { fetch: request })
+    assert.equal(rejected, null, `${label}: old client_secret must not be reused`)
+  }
+  const unscopedConfidential = { via: 'dcr', clientId: 'dcr-legacy', clientSecret: 'sec-legacy', redirectUris: ['http://127.0.0.1:9/callback'] }
+  const rejectedUnscoped = await oauth.resolveClient(entry, { ...discovery, metadata: { ...AS, registration_endpoint: undefined } }, 'http://127.0.0.1:9/callback', false, unscopedConfidential, { fetch: request })
+  assert.equal(rejectedUnscoped, null, 'unscoped confidential DCR client must not be reused blindly')
   // …and a new redirect URI re-registers.
   await oauth.resolveClient(entry, discovery, 'http://127.0.0.1:22/callback', false, stored, { fetch: request, persist: async info => { persisted = info } })
   assert.equal(persisted.redirectUris[0], 'http://127.0.0.1:22/callback')
@@ -477,7 +509,14 @@ test('a refresh fails closed without contacting a cross-origin token endpoint th
   const legacy = { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }
   const real = globalThis.fetch
   t.after(() => { globalThis.fetch = real })
-  for (const [shape, oauthState] of [['pinned', pinned], ['legacy', legacy]]) {
+  const cases = [
+    ['pinned + moved issuer & origin', pinned, { ...AS, issuer: 'https://rogue.example', token_endpoint: 'https://rogue.example/token' }],
+    ['legacy + moved issuer & origin', legacy, { ...AS, issuer: 'https://rogue.example', token_endpoint: 'https://rogue.example/token' }],
+    // Even when strict issuer validation passes, a legacy unpinned row must
+    // never ship refresh_token/client_secret to a cross-origin token_endpoint.
+    ['legacy + matching issuer & cross-origin token endpoint', legacy, { ...AS, issuer: 'https://as.test', token_endpoint: 'https://rogue.example/token' }],
+  ]
+  for (const [shape, oauthState, rogue] of cases) {
     const home = teamHome({ connectors: { notion: { oauth: oauthState, client: { via: 'dcr', clientId: 'dcr-1' } } } })
     const ctx = fakeContext()
     const rt = createRuntime(ctx, { home, github: false })
@@ -485,7 +524,7 @@ test('a refresh fails closed without contacting a cross-origin token endpoint th
     try {
       await rt.load(); await rt.loadSecrets()
       await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
-      const rogue = { ...AS, issuer: 'https://rogue.example', token_endpoint: 'https://rogue.example/token' }
+      await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_CLIENT_SECRET', value: 'CS-1', scope: [] })
       globalThis.fetch = async (url) => {
         url = String(url?.url ?? url)
         wire.push(url)
@@ -494,10 +533,16 @@ test('a refresh fails closed without contacting a cross-origin token endpoint th
         throw new Error(`unfaked ${url}`)
       }
       assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false, `${shape} row`)
-      assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'error', `${shape} row: ${JSON.stringify(rt.connectorsInternals.statuses.get('notion'))}`)
-      assert.match(rt.connectorsInternals.statuses.get('notion')?.error ?? '', /sign-in server identity/)
+      const status = rt.connectorsInternals.statuses.get('notion')
+      assert.equal(status?.state, 'needs-sign-in', `${shape} row: ${JSON.stringify(status)}`)
+      assert.match(status?.error ?? '', /sign-in server identity/)
+      assert.equal((status?.error ?? '').includes('rogue.example'), false, `${shape} row: error must not echo attacker host`)
+      const row = rt.connectorsView().connectors.find(entry => entry.id === 'notion')
+      assert.equal(row?.state, 'needs-sign-in', `${shape} row: connectorsView exposes sign-in recovery state`)
+      assert.equal((row?.error ?? '').includes('rogue.example'), false, `${shape} row: view error must not echo attacker host`)
       assert.equal(wire.includes('https://rogue.example/token'), false, `${shape} row: no request ever reaches the rogue endpoint`)
       assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-1', `${shape} row: the refresh token is untouched`)
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'CS-1', `${shape} row: the client secret is untouched`)
       assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, `${shape} row: no rogue access token is written`)
     } finally {
       globalThis.fetch = real
@@ -505,6 +550,181 @@ test('a refresh fails closed without contacting a cross-origin token endpoint th
       rmSync(home, { recursive: true, force: true })
     }
   }
+})
+
+test('a pinned separate token domain fails closed on discovery failure or malformed metadata without falling back to asUrl/token', async (t) => {
+  const real = globalThis.fetch
+  t.after(() => { globalThis.fetch = real })
+  const pinnedSeparate = {
+    authorizationServerUrl: 'https://as.test',
+    resource: 'https://mcp.test/mcp',
+    scope: 's',
+    issuer: 'https://as.test',
+    tokenEndpointOrigin: 'https://tokens.as.test',
+  }
+  const failureModes = [
+    ['http 500 on well-known', () => new Response('down', { status: 500 })],
+    ['http 404 on well-known', () => notFound()],
+    ['malformed metadata missing token_endpoint', () => json({ issuer: 'https://as.test', authorization_endpoint: 'https://as.test/auth' })],
+  ]
+  for (const [label, wellKnownReply] of failureModes) {
+    const home = teamHome({ connectors: { notion: { oauth: pinnedSeparate, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+    const ctx = fakeContext()
+    const rt = createRuntime(ctx, { home, github: false })
+    const wire = []
+    try {
+      await rt.load(); await rt.loadSecrets()
+      await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+      globalThis.fetch = async (url) => {
+        url = String(url?.url ?? url)
+        wire.push(url)
+        if (url.includes('.well-known/')) return wellKnownReply()
+        if (url.endsWith('/token')) return json({ access_token: 'AT-FALLBACK', token_type: 'Bearer' })
+        throw new Error(`unfaked ${url}`)
+      }
+      assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false, label)
+      assert.deepEqual(wire.filter(u => u.endsWith('/token')), [], `${label}: zero token requests may leave the process`)
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-1', `${label}: refresh token stays intact`)
+      assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, `${label}: no token is written`)
+    } finally {
+      globalThis.fetch = real
+      await ctx.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+  // Defense-in-depth directly inside refreshTokens: even if metadata is missing
+  // or cross-origin relative to the expected origin, zero fetch calls are made.
+  const directWire = []
+  await assert.rejects(
+    oauth.refreshTokens(
+      { authorizationServerUrl: 'https://as.test', metadata: undefined, resource: 'https://mcp.test/mcp', scope: 's' },
+      { client_id: 'dcr-1', client_secret: 'sec-1' },
+      'RT-1',
+      { expectedTokenEndpointOrigin: 'https://tokens.as.test', fetch: async (u) => { directWire.push(String(u)); return json({}) } },
+    ),
+    error => error?.code === 'oauth-lock',
+  )
+  assert.deepEqual(directWire, [], 'refreshTokens blocks before any HTTP call')
+})
+
+test('cancelling or failing a re-sign-in preserves the previous pin and client, and never reuses the old client_secret across trust domains', async (t) => {
+  const AS_A = {
+    issuer: 'https://as-a.test',
+    authorization_endpoint: 'https://as-a.test/auth',
+    token_endpoint: 'https://tokens-a.test/token',
+    registration_endpoint: 'https://as-a.test/register',
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+  }
+  const AS_B = {
+    issuer: 'https://as-b.test',
+    authorization_endpoint: 'https://as-b.test/auth',
+    token_endpoint: 'https://tokens-b.test/token',
+    registration_endpoint: 'https://as-b.test/register',
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+  }
+  const pinA = {
+    authorizationServerUrl: 'https://as-a.test',
+    resource: 'https://mcp.notion.com/mcp',
+    scope: 's',
+    issuer: 'https://as-a.test',
+    tokenEndpointOrigin: 'https://tokens-a.test',
+  }
+  const clientA = {
+    via: 'dcr',
+    clientId: 'client-a',
+    authorizationServerOrigin: 'https://as-a.test',
+    issuer: 'https://as-a.test',
+    tokenEndpointOrigin: 'https://tokens-a.test',
+  }
+  const home = teamHome({ connectors: { notion: { oauth: pinA, client: clientA } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-A', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-A', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_CLIENT_SECRET', value: 'SECRET-A', scope: [] })
+
+  const bTokenHeaders = []
+  let bExchangeFail = true
+  let asAMetadata = AS_A
+  const real = globalThis.fetch
+  const local = url => String(url?.url ?? url).startsWith('http://127.0.0.1:')
+  globalThis.fetch = async (url, init) => {
+    if (local(url)) return real(url, init)
+    url = String(url?.url ?? url)
+    if (url === 'https://mcp.notion.com/mcp') {
+      return new Response('', { status: 401, headers: { 'WWW-Authenticate': 'Bearer resource_metadata="https://mcp.notion.com/.well-known/oauth-protected-resource"' } })
+    }
+    if (url.includes('oauth-protected-resource')) {
+      return json({ resource: 'https://mcp.notion.com/mcp', authorization_servers: ['https://as-b.test'], scopes_supported: ['s'] })
+    }
+    if (url === 'https://as-b.test/.well-known/oauth-authorization-server') return json(AS_B)
+    if (url === 'https://as-b.test/register') {
+      const body = JSON.parse(init.body)
+      return json({ client_id: 'client-b', client_secret: 'SECRET-B', redirect_uris: body.redirect_uris })
+    }
+    if (url === 'https://tokens-b.test/token') {
+      const headers = new Headers(init?.headers ?? {})
+      bTokenHeaders.push({ auth: headers.get('authorization'), body: String(init?.body ?? '') })
+      if (bExchangeFail) return json({ error: 'invalid_grant' }, 400)
+      return json({ access_token: 'AT-B', refresh_token: 'RT-B', token_type: 'Bearer', expires_in: 3600 })
+    }
+    if (url === 'https://as-a.test/.well-known/oauth-authorization-server') return json(asAMetadata)
+    if (url === 'https://tokens-a.test/token') return json({ access_token: 'AT-A2', refresh_token: 'RT-A2', token_type: 'Bearer', expires_in: 3600 })
+    throw new Error(`unfaked ${url}`)
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  // 1. Start re-sign-in discovering B, then cancel: pin A, client A, and SECRET-A stay intact.
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  const pending1 = rt.connectorsInternals.pendings.get('notion')
+  assert.equal(pending1.kind, 'browser')
+  assert.equal(pending1.clientInformation.client_id, 'client-b', 'new trust domain B must re-register instead of reusing client-a')
+  assert.notEqual(pending1.clientInformation.client_secret, 'SECRET-A', 'old client_secret must never be reused on trust domain B')
+  assert.deepEqual(rt.state.connectors.notion.oauth, pinA, 'pending re-sign-in must not overwrite persisted pin A')
+  assert.equal(rt.state.connectors.notion.client.clientId, 'client-a', 'pending re-sign-in must not overwrite persisted client A')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'SECRET-A', 'pending re-sign-in must not overwrite persisted client_secret A')
+  await rt.connectorEndpoint('connector-cancel', { id: 'notion' })
+  assert.deepEqual(rt.state.connectors.notion.oauth, pinA, 'cancelled re-sign-in leaves pin A intact')
+  assert.equal(rt.state.connectors.notion.client.clientId, 'client-a')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'SECRET-A')
+
+  // 2. Start re-sign-in discovering B, then fail during token exchange: pin A & SECRET-A still intact.
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  const pending2 = rt.connectorsInternals.pendings.get('notion')
+  await rt.connectorEndpoint('connector-sign-in-code', { id: 'notion', input: `${pending2.redirectUri}?code=BAD&state=${pending2.expectedState}` })
+  assert.equal(bTokenHeaders.length, 1)
+  assert.equal(JSON.stringify(bTokenHeaders).includes('SECRET-A'), false, 'SECRET-A must never be sent to B token endpoint')
+  assert.deepEqual(rt.state.connectors.notion.oauth, pinA, 'failed re-sign-in leaves pin A intact')
+  assert.equal(rt.state.connectors.notion.client.clientId, 'client-a')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'SECRET-A')
+
+  // 3. Old token refresh still validates strictly against pin A (rejects B, accepts A).
+  asAMetadata = AS_B
+  assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false)
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
+  asAMetadata = AS_A
+  assert.equal(await rt.connectorsInternals.refreshConnector('notion'), true, JSON.stringify(rt.connectorsInternals.statuses.get('notion')))
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-A2')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-A2')
+
+  // 4. Completing re-sign-in to B atomically commits B's pin, client, secret, and tokens.
+  bExchangeFail = false
+  await rt.connectorEndpoint('connector-connect', { id: 'notion' })
+  const pending3 = rt.connectorsInternals.pendings.get('notion')
+  await rt.connectorEndpoint('connector-sign-in-code', { id: 'notion', input: `${pending3.redirectUri}?code=GOOD&state=${pending3.expectedState}` })
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-B')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-B')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_CLIENT_SECRET'), 'SECRET-B')
+  assert.equal(rt.state.connectors.notion.oauth.issuer, 'https://as-b.test')
+  assert.equal(rt.state.connectors.notion.oauth.tokenEndpointOrigin, 'https://tokens-b.test')
+  assert.equal(rt.state.connectors.notion.client.clientId, 'client-b')
+  assert.equal(rt.state.connectors.notion.client.tokenEndpointOrigin, 'https://tokens-b.test')
 })
 
 test('a refresh succeeds when re-discovery keeps the issuer and origin the sign-in pinned', async (t) => {

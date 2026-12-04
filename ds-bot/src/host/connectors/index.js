@@ -393,15 +393,31 @@ export function install(rt) {
 
   // --- OAuth sign-in ----------------------------------------------------
 
-  const finishTokens = (id, entry, tokens) => updateCredentials(id, async () => {
+  const finishTokens = (id, entry, tokens, extra = {}) => updateCredentials(id, async () => {
     await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
     if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
       await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
     } else if (await keptSecret(refreshSecretOf(id))) {
       await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) }).catch(() => {})
     }
+    let clientPatch
+    if (extra.client !== undefined) {
+      const { clientSecret, ...clientRest } = extra.client
+      if (typeof clientSecret === 'string' && clientSecret !== '') {
+        await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
+      } else if (await keptSecret(clientSecretOf(id))) {
+        await rt.secretEndpoint('secret-delete', { name: clientSecretOf(id) }).catch(() => {})
+      }
+      clientPatch = clientRest
+    }
     const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
-    await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
+    await saveState(id, {
+      account,
+      connectedAt: Date.now(),
+      tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+      ...(extra.oauth !== undefined ? { oauth: extra.oauth } : {}),
+      ...(clientPatch !== undefined ? { client: clientPatch } : {}),
+    })
   })
 
   async function readAccount(id, entry, token) {
@@ -476,7 +492,7 @@ export function install(rt) {
     const { listener, fixed, redirectUri } = bound
     // A reused listener arrives with the replaced attempt's timeout, which would
     // otherwise end this one when it fires.
-    const { timer: previousTimer, ...rest } = pending
+    const { timer: previousTimer, pendingClient: explicitClient, ...rest } = pending
     if (previousTimer !== undefined) clearTimeout(previousTimer)
     if (stopped) {
       await closeListener(listener)
@@ -485,12 +501,24 @@ export function install(rt) {
     pendings.set(id, { ...rest, listener, fixed, redirectUri })
     try {
       const saved = state.connectors?.[id]
-      const persist = (client) => updateCredentials(id, async () => {
-        const { clientSecret, ...clientRest } = client
-        if (clientSecret !== undefined) await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
-        await saveState(id, { client: clientRest })
-      })
-      const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, saved?.client ? { ...saved.client, clientSecret: rt.secretValue(clientSecretOf(id)) } : undefined, { persist })
+      const savedAsOrigin = oauth.originOf(saved?.oauth?.authorizationServerUrl)
+      const storedClient = explicitClient ?? (saved?.client ? {
+        ...(savedAsOrigin !== undefined ? { authorizationServerOrigin: savedAsOrigin } : {}),
+        ...(typeof saved.oauth?.issuer === 'string' ? { issuer: saved.oauth.issuer } : {}),
+        ...(typeof saved.oauth?.tokenEndpointOrigin === 'string'
+          ? { tokenEndpointOrigin: saved.oauth.tokenEndpointOrigin }
+          : savedAsOrigin !== undefined
+            ? { tokenEndpointOrigin: savedAsOrigin }
+            : {}),
+        ...saved.client,
+        clientSecret: rt.secretValue(clientSecretOf(id)),
+      } : undefined)
+      // Hold any newly registered or selected client in memory until token
+      // exchange succeeds so a cancelled or failed re-sign-in never overwrites
+      // the active connection's client or secret.
+      let registeredClient
+      const persist = async (client) => { registeredClient = client }
+      const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, storedClient, { persist })
       if (stopped) {
         await endPending(id)
         return
@@ -502,8 +530,21 @@ export function install(rt) {
         statuses.set(id, { state: 'needs-client', owner: 'sign-in' })
         return
       }
-      // Refresh needs to know which client signed in; DCR already persisted its result.
-      if (resolved.via !== 'dcr') await updateCredentials(id, () => saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } }))
+      const trustScope = oauth.clientTrustScope(pending.discovery)
+      const pendingClient = registeredClient ?? (resolved.via === 'dcr' && storedClient !== undefined
+        ? {
+          ...storedClient,
+          ...trustScope,
+          via: 'dcr',
+          clientId: resolved.clientInformation.client_id,
+          ...(resolved.clientInformation.client_secret !== undefined ? { clientSecret: resolved.clientInformation.client_secret } : {}),
+        }
+        : {
+          via: resolved.via,
+          clientId: resolved.clientInformation.client_id,
+          ...(resolved.via !== 'cimd' && resolved.via !== 'catalog' && resolved.clientInformation.client_secret !== undefined ? { clientSecret: resolved.clientInformation.client_secret } : {}),
+          ...trustScope,
+        })
       const stateParam = randomBytes(16).toString('base64url')
       const { url, codeVerifier } = await oauth.beginBrowser(pending.discovery, resolved.clientInformation, redirectUri, { state: stateParam })
       if (stopped) {
@@ -515,6 +556,7 @@ export function install(rt) {
       pendings.set(id, {
         ...rest, kind: 'browser', listener, fixed, redirectUri, codeVerifier, expectedState: stateParam,
         clientInformation: resolved.clientInformation,
+        pendingClient,
         row: { kind: 'browser', url },
         timer,
       })
@@ -537,8 +579,18 @@ export function install(rt) {
       if (result.state !== pending.expectedState) throw new Error('The sign-in answer did not match this attempt (state mismatch). Try again.')
       const entry = entryFor(id)
       const tokens = await oauth.exchange(pending.discovery, pending.clientInformation, { code: result.code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: result.iss ?? undefined })
+      const oauthPin = pending.pendingOauth ?? (pending.discovery ? {
+        authorizationServerUrl: pending.discovery.authorizationServerUrl,
+        resource: pending.discovery.resource,
+        scope: pending.discovery.scope,
+        issuer: typeof pending.discovery.metadata?.issuer === 'string' ? pending.discovery.metadata.issuer : undefined,
+        tokenEndpointOrigin: oauth.tokenEndpointOrigin(pending.discovery.authorizationServerUrl, pending.discovery.metadata),
+      } : undefined)
       await endPending(id)
-      await finishTokens(id, entry, tokens)
+      await finishTokens(id, entry, tokens, {
+        oauth: oauthPin,
+        client: pending.pendingClient,
+      })
       await sync(true)
     } catch (error) {
       await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
@@ -584,12 +636,14 @@ export function install(rt) {
     if (entry.auth.kind !== 'oauth') throw new Error('This connector does not sign in')
     if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
     await rt.loadSecrets()
+    const currentStatus = statuses.get(id)
+    const previousStatus = currentStatus?.owner === 'refresh' ? currentStatus : undefined
     if (pendings.has(id)) await endPending(id)
     statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     try {
       // GitHub's own flow: device code through github.com, no discovery.
       if (entry.auth.client?.deviceFlow === true) {
-        await startDeviceFlow(id, entry, {})
+        await startDeviceFlow(id, entry, { previousStatus })
         return
       }
       const remote = entry.remote?.url
@@ -598,17 +652,17 @@ export function install(rt) {
       const discovery = await oauth.discover(remote)
       if (stopped) return
       if (discovery.metadata === undefined) throw new Error('This service does not publish OAuth sign-in metadata')
-      // Pin the authorization server identity this sign-in establishes: a later
-      // refresh must prove continuity against these before any token travels.
-      await updateCredentials(id, () => saveState(id, { oauth: {
+      // Hold the prospective pin on the pending sign-in session in memory; it
+      // is committed atomically with the new tokens once authorization finishes,
+      // so a cancelled or failed re-sign-in leaves the existing pin untouched.
+      const pendingOauth = {
         authorizationServerUrl: discovery.authorizationServerUrl,
         resource: discovery.resource,
         scope: discovery.scope,
         issuer: typeof discovery.metadata.issuer === 'string' ? discovery.metadata.issuer : undefined,
         tokenEndpointOrigin: oauth.tokenEndpointOrigin(discovery.authorizationServerUrl, discovery.metadata),
-      } }))
-      if (stopped) return
-      await startBrowserFlow(id, entry, { discovery })
+      }
+      await startBrowserFlow(id, entry, { discovery, pendingOauth, previousStatus })
     } catch (error) {
       await endPending(id)
       statuses.set(id, { state: 'error', error: reason(error), owner: 'sign-in' })
@@ -656,9 +710,15 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh failed (client: %s; no OAuth client)', id, path)
           return false
         }
-        const secret = rt.secretValue(clientSecretOf(id))
+        if (saved.client !== undefined && clientVia !== 'cimd' && clientVia !== 'catalog' && !oauth.clientScopeMatches(saved.client, discovery)) {
+          throw oauth.lockError()
+        }
+        const secret = clientVia !== 'cimd' && clientVia !== 'catalog' ? rt.secretValue(clientSecretOf(id)) : undefined
         const client = { client_id: clientId, ...(secret !== undefined ? { client_secret: secret } : {}) }
-        const tokens = await oauth.refreshTokens(discovery, client, refresh, { scope: saved.oauth.scope })
+        const tokens = await oauth.refreshTokens(discovery, client, refresh, {
+          scope: saved.oauth.scope,
+          expectedTokenEndpointOrigin: saved.oauth.tokenEndpointOrigin ?? oauth.originOf(saved.oauth.authorizationServerUrl),
+        })
         if (epochOf(id) !== epoch) {
           rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
           return false
@@ -718,9 +778,14 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
           return false
         }
-        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
-        else statuses.set(id, { state: 'error', error: reason(error), owner: 'refresh' })
-        rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
+        if (error?.code === 'oauth-lock') {
+          statuses.set(id, { state: 'needs-sign-in', error: reason(error), owner: 'refresh' })
+        } else if (oauth.invalidGrant(error)) {
+          statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
+        } else {
+          statuses.set(id, { state: 'error', error: reason(error), owner: 'refresh' })
+        }
+        rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, error?.code === 'oauth-lock' ? 'oauth-lock' : oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
         return false
       }
     })().finally(() => refreshes.delete(id))
@@ -1086,14 +1151,17 @@ export function install(rt) {
     },
     async 'connector-cancel'(body) {
       const entry = known(body.id)
+      const previous = pendings.get(entry.id)?.previousStatus
       const mount = mounts.get(entry.id)
       const next = !hasCredential(entry.id)
         ? { state: 'off' }
-        : mount !== undefined && mount.fiber === undefined
-          ? { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' }
-          : mount?.connecting === true
-            ? { state: 'connecting', owner: 'mount' }
-            : undefined
+        : previous?.owner === 'refresh'
+          ? previous
+          : mount !== undefined && mount.fiber === undefined
+            ? { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' }
+            : mount?.connecting === true
+              ? { state: 'connecting', owner: 'mount' }
+              : undefined
       await endPending(entry.id, next)
       return connectorsView()
     },
@@ -1123,13 +1191,20 @@ export function install(rt) {
       const secretRefInput = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.clientSecretRef === 'string' ? body.clientSecretRef.trim() : ''
       const rawClientSecret = typeof body.clientSecret === 'string' && body.clientSecret.trim() !== '' ? body.clientSecret.trim() : undefined
       if (secretRefInput !== '' || (rawClientSecret !== undefined && matchSecretRefs(rawClientSecret).length > 0)) throw new Error(HTTP_SECRET_REF_ERROR)
-      await updateCredentials(entry.id, async () => {
-        if (rawClientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), rawClientSecret, `${entry.name} connector`)
-        await saveState(entry.id, { client: { via: 'manual', clientId } })
-      })
       const pending = pendings.get(entry.id)
       if (pending !== undefined && pending.discovery !== undefined) {
-        await startBrowserFlow(entry.id, entry, pending)
+        const pendingClient = {
+          via: 'manual',
+          clientId,
+          ...(rawClientSecret !== undefined ? { clientSecret: rawClientSecret } : {}),
+          ...oauth.clientTrustScope(pending.discovery),
+        }
+        await startBrowserFlow(entry.id, entry, { ...pending, pendingClient })
+      } else {
+        await updateCredentials(entry.id, async () => {
+          if (rawClientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), rawClientSecret, `${entry.name} connector`)
+          await saveState(entry.id, { client: { via: 'manual', clientId } })
+        })
       }
       return connectorsView()
     },
