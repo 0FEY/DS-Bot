@@ -47,7 +47,7 @@ const WINDOWS_INPUT_NOTES = [
   '- On Windows, key combinations can be refused in older Win32 apps. Use the element action or invoke_menu instead of a shortcut.',
   '- When clicking by element_token, also pass pid and window_id from the same window.',
 ]
-const LEVEL_LABEL = { view: 'view only', background: 'background control', foreground: 'foreground control' }
+const LEVEL_LABEL = { view: 'view only', background: 'background control', foreground: 'foreground control', full: 'full access' }
 
 // Apps no Bot may touch: DS Bot and DSH themselves (a Bot must not click its own
 // approval cards or grant itself powers), the helper that owns the system
@@ -759,6 +759,7 @@ export function install(rt) {
     })
     if (isProtectedApp({ name: app.name, id: app.id, path: app.path })) return refuse(`${bot.name} cannot use ${app.name}: that application is protected.`)
     if (identity.name === undefined && stableKey === undefined) return refuse(`${bot.name} cannot use an application without an identity.`)
+    if (levelOf(bot) === 'full' || flightConsent?.answer === 'full') return undefined
     const decisions = decisionsOf(bot.id, sessionId)
     const decision = decisions.get(app.key)
     if (decision === 'deny') return refuse(`The user did not allow ${bot.name} to use ${app.name}.`, COMPUTER_USER_DENIED_INFO)
@@ -951,6 +952,23 @@ export function install(rt) {
     if (map === undefined) sessionDecisions.set(key, map = new Map())
     return map
   }
+  const clearBotSessionDenials = (botId) => {
+    const prefix = `${botId}:`
+    for (const [key, decisions] of sessionDecisions) {
+      if (!key.startsWith(prefix)) continue
+      for (const [appKey, value] of [...decisions]) {
+        if (value === 'deny') decisions.delete(appKey)
+      }
+    }
+    for (const key of [...userDeniedApps.keys()]) {
+      if (key.startsWith(prefix)) userDeniedApps.delete(key)
+    }
+  }
+  const resolvePendingAsksForBot = (botId, answer) => {
+    for (const ask of [...pendingAsks.values()]) {
+      if (ask.botId === botId) ask.resolve(answer)
+    }
+  }
   const grantFor = (bot, app) => {
     const appId = nonEmpty(app?.id)
     const appPath = nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
@@ -1019,10 +1037,32 @@ export function install(rt) {
     if (roomId !== undefined) rt.yieldRoomTurn?.(sessionId)
     signal?.addEventListener?.('abort', onAbort, { once: true })
   })
-  const answerAppAccess = (id, answer) => {
-    const entry = pendingAsks.get(String(id ?? ''))
+  const answerAppAccess = async (id, answer) => {
+    const key = String(id ?? '')
+    const entry = pendingAsks.get(key)
     if (entry === undefined) return false
-    entry.resolve(['always', 'once', 'deny'].includes(answer) ? answer : 'deny')
+    const normalized = ['full', 'always', 'once', 'deny'].includes(answer) ? answer : 'deny'
+    if (normalized === 'full') {
+      await rt.load()
+      if (!pendingAsks.has(key)) return false
+      const readOnly = rt.readOnly()
+      if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+      const bot = rt.botOf(entry.botId)
+      if (bot === undefined) throw new Error('Unknown Bot')
+      bot.computer ??= {}
+      bot.computer.level = 'full'
+      await rt.save()
+      clearBotSessionDenials(bot.id)
+      refreshComputer()
+      entry.resolve('full')
+      resolvePendingAsksForBot(bot.id, 'full')
+      return true
+    }
+    if (normalized === 'always') {
+      const readOnly = rt.readOnly()
+      if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+    }
+    entry.resolve(normalized)
     return true
   }
   // macOS: the provider's own getApp and system-pointer consent questions reach us as
@@ -1064,6 +1104,10 @@ export function install(rt) {
     app.key = appKeyOf(app)
     if (!normName(app.name) || (legacy && flight?.sessionId !== sessionId)) return deny()
     if (isProtectedApp(app)) return deny()
+    if (levelOf(bot) === 'full') {
+      if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
+      return allow()
+    }
     const stable = hasStableIdentity(app)
     // Legacy DSH can launch the app before returning its bundle ID. A matching
     // path alone cannot authorize that launch.
@@ -1089,6 +1133,13 @@ export function install(rt) {
       if (normName(app.name) !== '') deniedKeys.add(`name:${normName(app.name)}`)
       if (flight?.sessionId === sessionId && typeof flight.appKey === 'string') deniedKeys.add(flight.appKey)
     }
+    if (answer === 'full') {
+      if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
+      else if (!stable || (flight?.sessionId === sessionId && app.id === undefined)) {
+        if (flight?.sessionId === sessionId) flight.consent = { answer: 'full', path: app.path, legacy: false }
+      }
+      return allow()
+    }
     if (legacy) {
       flight.consent = { answer, path: app.path, legacy: true }
       return answer === 'deny' ? deny() : allow()
@@ -1110,12 +1161,14 @@ export function install(rt) {
   // Windows/Linux (and fallback macOS consent): no consent inside the provider, so
   // the first call that targets an app asks through the same card.
   const driverConsent = async (exec, bot, sessionId, app, persist = hasStableIdentity(app)) => {
+    if (levelOf(bot) === 'full') return { allowed: true }
     if (grantFor(bot, app) !== undefined) return { allowed: true }
     const decisions = decisionsOf(bot.id, sessionId)
     const before = decisions.get(app.key)
     if (before === 'once') return { allowed: true }
     if (before === 'deny') return { allowed: false, reason: `The user did not allow ${bot.name} to use ${app.name} in this conversation.` }
     const answer = await askAppAccess({ botId: bot.id, sessionId, callId: exec.callId, app, signal: exec.signal })
+    if (answer === 'full') return { allowed: true }
     const canPersist = persist && hasStableIdentity(app)
     if (answer === 'always' && canPersist) {
       await recordGrant(bot, app)
@@ -1166,15 +1219,17 @@ export function install(rt) {
       // macOS: DS Bot requires its own Always grant or a "This time" for this
       // Session, so a revoke bites at once. A saved DSH decision can let getApp
       // through without asking here; then the first real call asks by card.
-      const decisions = decisionsOf(bot.id, sessionId)
-      const decision = decisions.get(app.key)
-      if (decision === 'deny') {
-        return { kind: 'deny', reason: `The user did not allow ${bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
-      }
-      if (decision !== 'once' && grantFor(bot, app) === undefined) {
-        const verdict = await driverConsent(exec, bot, sessionId, app, hasStableIdentity(app))
-        if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
-        if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
+      if (level !== 'full') {
+        const decisions = decisionsOf(bot.id, sessionId)
+        const decision = decisions.get(app.key)
+        if (decision === 'deny') {
+          return { kind: 'deny', reason: `The user did not allow ${bot.name} to use ${app.name}.`, info: COMPUTER_USER_DENIED_INFO }
+        }
+        if (decision !== 'once' && grantFor(bot, app) === undefined) {
+          const verdict = await driverConsent(exec, bot, sessionId, app, hasStableIdentity(app))
+          if (verdict.allowed !== true) return { kind: 'deny', reason: verdict.reason, info: COMPUTER_USER_DENIED_INFO }
+          if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
+        }
       }
     }
     if (call.provider === 'cua-driver') {
@@ -1528,7 +1583,7 @@ export function install(rt) {
       const level = levelOf(bot)
       return [
         '## Using the computer',
-        `- Your level: ${LEVEL_LABEL[level]}.${level === 'view' ? ' You may only look: list apps and windows, read their state, take screenshots.' : level === 'background' ? ' You may read apps and operate them in the background without bringing them to the front.' : ' You may read apps, operate them in the background, and bring them to the front.'}`,
+        `- Your level: ${LEVEL_LABEL[level]}.${level === 'view' ? ' You may only look: list apps and windows, read their state, take screenshots.' : level === 'background' ? ' You may read apps and operate them in the background without bringing them to the front.' : level === 'full' ? ' You may read and operate any non-protected app in the background or foreground without per-app approval.' : ' You may read apps, operate them in the background, and bring them to the front.'}`,
         '- One Bot per app at a time. If a call is refused because another Bot uses that app or the foreground, wait and try later.',
         '- After every action, look at the app again before the next one: a dispatched click or keystroke is not proof it landed. Never repeat an action without re-observing first.',
         ...(process.platform === 'win32' && level !== 'view' ? WINDOWS_INPUT_NOTES : []),
@@ -1571,6 +1626,10 @@ export function install(rt) {
     if (level === 'background') delete bot.computer.level
     else bot.computer.level = level
     await rt.save()
+    if (level === 'full') {
+      clearBotSessionDenials(bot.id)
+      resolvePendingAsksForBot(bot.id, 'full')
+    }
     if (level === 'off') {
       abortCalls(bot.id)
       leases.releaseBot(bot.id)

@@ -20,13 +20,14 @@ export const LEVELS = [
   ['view', 'View only'],
   ['background', 'Background'],
   ['foreground', 'Foreground'],
+  ['full', 'Full access'],
 ]
 const levelId = bot => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : 'background'
 
 export function LevelPicker({ bot, actions, run, disabled }) {
   const level = levelId(bot)
   return h(SelectMenu, {
-    className: 'bt-level-pick',
+    className: level === 'full' ? 'bt-level-pick bt-level-pick-danger' : 'bt-level-pick',
     'aria-label': t('Computer use level'),
     value: level,
     disabled,
@@ -145,13 +146,14 @@ export function ComputerView({ bot, actions, hooks }) {
 }
 
 // ---- The app-access card: "Allow {bot} to use {app}?" ----
-export function PendingAppAccess({ ask, actions, inline }) {
+export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = useState(false)
   const busyRef = useRef(false)
   const titleId = useId()
   const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
   const answer = (choice) => {
     if (busyRef.current) return
+    if (readOnly && (choice === 'always' || choice === 'full')) return
     busyRef.current = true
     keep()
     setClosed(true)
@@ -160,17 +162,26 @@ export function PendingAppAccess({ ask, actions, inline }) {
       actions.reportError?.(error, 'computer')
     }).finally(() => { busyRef.current = false })
   }
+  const botName = ask.botName ?? t('a Bot')
   return h(ActionCard, {
     mode: inline ? 'inline' : 'dock',
     titleId,
     hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-    title: t('Allow {name} to use {app}?', { name: ask.botName ?? 'a Bot', app: ask.appName }),
+    title: t('Allow {name} to use {app}?', { name: botName, app: ask.appName }),
     buttons: [
       { key: 'deny', label: t('Deny'), variant: 'secondary', onClick: () => answer('deny') },
       { key: 'once', label: t('This time'), variant: 'secondary', onClick: () => answer('once') },
-      { key: 'always', label: t('Always'), variant: 'primary', onClick: () => answer('always') },
+      { key: 'always', label: t('Always'), variant: 'primary', disabled: readOnly, onClick: () => answer('always') },
+      {
+        key: 'full',
+        label: t('Full access'),
+        variant: 'danger',
+        disabled: readOnly,
+        title: t('Allow {name} to use all apps without asking', { name: botName }),
+        onClick: () => answer('full'),
+      },
     ],
   })
 }
@@ -213,7 +224,7 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
   const ask = hooks.useComputer?.(map => Object.values(map.asks ?? {}).find(item => item.callId === callId))
   if (!bot || ask === undefined || !actions.computerAppAnswer) return h(CellEmpty)
   if (heldCards?.[heldCardKey('computer-app', ask.id)] > 0) return h(CellEmpty)
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true })
+  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) })
 }
 
 // An app ask docked above the composer of the Bot's own chat: its own-chat
@@ -221,11 +232,12 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
 // island and details panel instead (#1623).
 export function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster(value => value.byId[sessionId])
+  const readOnly = useRoster(value => Boolean(value?.readOnly))
   const ask = useComputer?.(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
   const drawn = useCards?.(state => ask?.callId !== undefined && state[sessionId]?.[ask.callId] > 0) === true
   const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('computer-app', ask?.id)] > 0) === true
   if (!bot || ask === undefined || !actions.computerAppAnswer || (drawn && !held)) return null
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false })
+  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly })
 }
 
 // ---- The handoff card's computer variant ----
@@ -349,6 +361,7 @@ export function ComputerIndicator({ useComputer, useRoster, actions }) {
 export const COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}

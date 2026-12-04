@@ -87,6 +87,9 @@ test('levels admit their kinds and nothing above', () => {
   assert.equal(levelAllows('background', 'background'), true)
   assert.equal(levelAllows('background', 'foreground'), false)
   assert.equal(levelAllows('foreground', 'foreground'), true)
+  assert.equal(levelAllows('full', 'observe'), true)
+  assert.equal(levelAllows('full', 'background'), true)
+  assert.equal(levelAllows('full', 'foreground'), true)
 })
 
 test('leases: one Bot per app, release on turn end, idle and release', async () => {
@@ -2268,4 +2271,105 @@ test('#3003: macOS getApp user Deny and its cached replay carry CUA_USER_DENIED;
   const cachedPolicy = await protectedGetApp('policy-cached')
   assert.equal(cachedPolicy.isError, true)
   assert.equal(cachedPolicy.error.info, undefined, 'the cached replay of a policy refusal stays unmarked')
+})
+
+test('computer app-access Full access grants all non-protected apps and foreground while keeping protected apps blocked', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const execute = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const allow = async () => 'allowed'
+  const call = (sessionId, name, args = {}, callId = `c-${sessionId}`) => gate({ name, arguments: args, agent: { id: sessionId }, callId }, allow)
+
+  await execute({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-1' },
+    async () => ({
+      windows: [
+        { pid: 41, name: 'rust-app.exe', path: 'C:\\app\\rust-app.exe' },
+        { pid: 42, name: 'OtherApp', path: 'C:\\app\\other.exe' },
+        { pid: 43, name: 'NoStableId' },
+        { pid: 44, name: 'Credential Manager', path: 'C:\\Windows\\System32\\credwiz.exe' },
+      ],
+    }))
+
+  // First deny OtherApp in this session so we verify Full access clears prior denials.
+  const deniedFirst = call('w1', 'cua_driver_native__click', { pid: 42 }, 'c-deny')
+  await new Promise(resolve => setImmediate(resolve))
+  const denyAsk = Object.values(rt.computerLive().asks)[0]
+  await rt.computerEndpoint('app-answer', { id: denyAsk.id, answer: 'deny' })
+  assert.equal((await deniedFirst).kind, 'deny')
+
+  // Open two pending asks on w1 (rust-app.exe and NoStableId), then answer the first with Full access.
+  const firstPending = call('w1', 'cua_driver_native__get_window_state', { pid: 41 }, 'c-rust')
+  await new Promise(resolve => setImmediate(resolve))
+  const secondPending = call('w1', 'cua_driver_native__click', { pid: 43 }, 'c-nostable')
+  await new Promise(resolve => setImmediate(resolve))
+  const openAsks = Object.values(rt.computerLive().asks)
+  assert.equal(openAsks.length, 2)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: openAsks[0].id, answer: 'full' }), true)
+  assert.equal(await firstPending, 'allowed')
+  assert.equal(await secondPending, 'allowed')
+  assert.equal(rt.botOf('w1').computer?.level, 'full')
+  assert.deepEqual(rt.computerLive().asks, {})
+
+  // Previously denied app, foreground calls, and macOS cua consent now pass without prompting.
+  assert.equal(await call('w1', 'cua_driver_native__click', { pid: 42 }, 'c-other-after'), 'allowed')
+  assert.equal(await call('w1', 'cua_driver_native__bring_to_front', { pid: 41 }, 'c-fg'), 'allowed')
+  const macConsent = await consent({
+    agent: { id: 'w1' },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Safari', id: 'com.apple.Safari' } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.deepEqual(macConsent, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
+  const mouseConsent = await consent({
+    agent: { id: 'w1' },
+    questions: [{ id: 'cua-mouse-control', intent: { approve: 'Allow for this session', reject: 'Deny' }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.deepEqual(mouseConsent, { answers: [{ id: 'cua-mouse-control', selected: ['Allow for this session'] }] })
+
+  // Hard security boundaries stay enforced even at Full access: protected apps, whole desktop capture, refused methods.
+  const protectedCall = await call('w1', 'cua_driver_native__click', { pid: 44 }, 'c-prot')
+  assert.equal(protectedCall.kind, 'deny')
+  assert.match(protectedCall.reason, /protected/)
+  const protectedMac = await consent({
+    agent: { id: 'w1' },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Keychain Access', id: 'com.apple.keychainaccess' } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.deepEqual(protectedMac, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] })
+  assert.equal((await call('w1', 'cua_driver_native__get_desktop_state', {}, 'c-desk')).kind, 'deny')
+  assert.equal((await call('w1', 'cua_driver_native__start_recording', {}, 'c-rec')).kind, 'deny')
+
+  // Downgrading back to background immediately requires per-app consent again.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  assert.equal(rt.botOf('w1').computer?.level, undefined)
+  const afterDowngrade = call('w1', 'cua_driver_native__click', { pid: 41 }, 'c-down')
+  await new Promise(resolve => setImmediate(resolve))
+  const downgradeAsk = Object.values(rt.computerLive().asks)[0]
+  assert.notEqual(downgradeAsk, undefined)
+  await rt.computerEndpoint('app-answer', { id: downgradeAsk.id, answer: 'deny' })
+  assert.equal((await afterDowngrade).kind, 'deny')
+})
+
+test('computer app-access Full access refuses read-only hosts without resolving the card', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const execute = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  await execute({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-ro' },
+    async () => ({ windows: [{ pid: 50, name: 'Notes', path: '/Applications/Notes.app' }] }))
+  const pending = gate({ name: 'cua_driver_native__click', arguments: { pid: 50 }, agent: { id: 'w1' }, callId: 'c-ro' }, async () => 'allowed')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask = Object.values(rt.computerLive().asks)[0]
+  rt.readOnly = () => 'Read-only window'
+  await assert.rejects(() => rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), /Read-only window/)
+  assert.equal(rt.botOf('w1').computer?.level, undefined)
+  assert.equal(Object.keys(rt.computerLive().asks).length, 1, 'card stays open on read-only refusal')
+  rt.readOnly = () => undefined
+  await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' })
+  assert.equal(await pending, 'allowed')
 })
