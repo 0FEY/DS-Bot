@@ -906,6 +906,7 @@ export const DE = {
   'Delete {name}?': '{name} löschen?',
   'Delete Bot': 'Bot löschen',
   'Click again to delete. Its chats are archived.': 'Zum Löschen erneut klicken. Seine Chats werden archiviert.',
+  '{names} will have no admin.': 'Danach ohne Admin: {names}.',
   'Removes the Bot from the team.': 'Entfernt den Bot aus dem Team.',
   'Pick a model and {name} can start.': 'Wähle ein Modell, damit {name} starten kann.',
   'Permissions': 'Berechtigungen',

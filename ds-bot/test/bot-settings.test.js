@@ -23,7 +23,7 @@ runInNewContext(outputFiles[0].text, {
   module, exports: module.exports, setTimeout, clearTimeout,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, registerShape } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, deleteConsequences, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -352,4 +352,17 @@ test('CharacterGrid stays a flat 20-button grid for legacy and aliased Bot shape
   }
   const afterUnregister = walk(CharacterGrid({ look: { shape: 'ring', color: 'blue' }, onShape() {}, onColor() {} })).filter(node => node.props?.className === 'bt-shape')
   assert.equal(afterUnregister.length, 20)
+})
+
+test('deleting a Bot lists the groups it leaves without an admin', () => {
+  const rooms = [
+    { id: 'r1', name: 'Research', admin: 'b', members: ['b', 'c'] },
+    { id: 'r2', name: 'Ops', admin: 'b', members: ['c'] },
+    { id: 'r3', name: 'Docs', admin: 'c', members: ['b', 'c'] },
+    { id: 'r4', name: 'Design', admin: 'b', members: ['b'] },
+  ]
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms: rooms.slice(0, 3) })), JSON.stringify(['Research will have no admin.']))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms })), JSON.stringify(['Research, Design will have no admin.']))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms: rooms.slice(1, 3) })), JSON.stringify([]))
+  assert.equal(JSON.stringify(deleteConsequences(bot, {})), JSON.stringify([]))
 })
