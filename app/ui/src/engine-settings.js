@@ -4352,7 +4352,7 @@ export function ArchivedSessionsPage({ readOnly = false, close, onRestoredSessio
 
 /**
  * Default permission preset (`permission.defaultPreset` / `dsh-permission-presets`)
- * rendered inside `Settings → General → Advanced` for Classic Agent sessions.
+ * rendered inside `Settings → General → New Bots`.
  */
 export function DefaultPermissionPresetItem({ readOnly = false }) {
   const { settingsData, busyKey, error, mutateField } = useEngineSettingsState({ active: true, readOnly })

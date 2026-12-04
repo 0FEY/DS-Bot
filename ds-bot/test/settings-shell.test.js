@@ -715,7 +715,7 @@ test('DSH\'s Plugins page is Plugins → Engine plugins, with a way back', () =>
   assert.ok(legacy.drawn.some(([name, only]) => name === 'settings.section' && only === 'plugins'))
 })
 
-test('DSH\'s General rows join Appearance (look), General Basics (language), and Advanced (rest)', () => {
+test('DSH\'s General rows join Appearance (look), New Bots (permission), Basics (language), and Advanced (rest)', () => {
   const items = [{ id: 'permission', order: -20 }, { id: 'language', order: 0 }, { id: 'appearance', order: 10 }, { id: 'font-size', order: 11 }, { id: 'developer-tools', order: 15 }]
   const [appearance] = walk(dialog({ page: 'appearance', items }).tree, node => typeof node.type === 'function' && node.type.name === 'AppearancePage')
   const only = node => walk(node, item => item.type === 'slot').map(item => item.props.only)
@@ -725,8 +725,9 @@ test('DSH\'s General rows join Appearance (look), General Basics (language), and
 
   const [general] = walk(dialog({ page: 'general', items }).tree, node => typeof node.type === 'function' && node.type.name === 'GeneralPage')
   const generalSections = general.type({ ...general.props, openAdvanced: true }).filter(Boolean)
+  assert.deepEqual(only(generalSections.find(node => node.props.key === 'new-bots')), ['permission'])
   assert.deepEqual(only(generalSections.find(node => node.props.key === 'basics')), ['language'])
-  assert.deepEqual(only(generalSections.find(node => node.props.key === 'more')), ['permission', 'developer-tools'])
+  assert.deepEqual(only(generalSections.find(node => node.props.key === 'more')), ['developer-tools'])
 })
 
 test('DS Bot draws known General selectors, while unrelated DSH rows keep their public slots', () => {

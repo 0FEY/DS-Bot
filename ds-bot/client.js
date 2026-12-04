@@ -75231,7 +75231,7 @@ var SEARCH_ENTRIES = [
   { id: "memory-review", label: "Automatic memory review", group: "General", page: "general", icon: "general", expandAdvanced: true, requiresMemoryReview: true, keywords: "model memory review provider 自动审查 记忆 模型" },
   { id: "background", label: "Background work", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "background commands after seconds timeout 后台 命令 超时 秒" },
   { id: "notifications", label: "Notifications", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "notify alert desktop badge mute system notifications 通知 提醒 桌面通知 角标 静音" },
-  { id: "permission", label: "Default permissions", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "permission permissions default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
+  { id: "permission", label: "Default permissions", group: "General", page: "general", icon: "general", keywords: "permission permissions default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
   { id: "mode", label: "Classic Agent mode", group: "General", page: "general", icon: "general", requiresSurface: true, keywords: "bot mode agent mode surface 经典模式 切换" },
   { id: "shortcuts", label: "Keyboard shortcuts", group: "General", page: "shortcuts", icon: "shortcuts", keywords: "shortcut hotkey keybind keyboard browser inbox switch bot mode 快捷键 热键 按键 绑定 浏览器 经典模式 收件箱 切换" },
   { id: "appearance", label: "Appearance", group: "Appearance", page: "appearance", icon: "appearance", keywords: "theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表" },
@@ -77045,7 +77045,7 @@ var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(n
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
   { id: "account", label: "Account", icon: "account", pages: [["account", "Account"]], section: "main" },
-  { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], section: "main" },
+  { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], tabbed: true, section: "main" },
   { id: "appearance", label: "Appearance", icon: "appearance", pages: [["appearance", "Appearance"]], section: "main" },
   {
     id: "models",
@@ -77089,6 +77089,7 @@ var GROUP_ALIASES = { team: "bots", connect: "connectors", tools: "computer", gu
 var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
 var DIAGNOSTIC_TARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 var LOOK_ITEMS = ["appearance", "font-size"];
+var NEW_BOT_ITEMS = ["permission"];
 var BASIC_ITEMS = ["language", "composer-enter"];
 var PRIVACY_ITEMS = ["session-log-deepseek"];
 var lookRows = (dsh) => LOOK_ITEMS.filter((id) => (dsh?.items ?? []).some((row) => row.id === id)).map((id) => dshItem(dsh, id));
@@ -77135,8 +77136,9 @@ function SecondsField({ label, value, save, disabled = false }) {
 }
 function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
   const items = (dsh?.items ?? []).map((row) => row.id).filter((id) => id !== "");
+  const newBotDsh = NEW_BOT_ITEMS.filter((id) => items.includes(id));
   const basicDsh = BASIC_ITEMS.filter((id) => items.includes(id));
-  const more = items.filter((id) => !LOOK_ITEMS.includes(id) && !BASIC_ITEMS.includes(id) && !PRIVACY_ITEMS.includes(id));
+  const more = items.filter((id) => !LOOK_ITEMS.includes(id) && !NEW_BOT_ITEMS.includes(id) && !BASIC_ITEMS.includes(id) && !PRIVACY_ITEMS.includes(id));
   const prefs = roster.prefs ?? {};
   const readOnly = Boolean(roster?.readOnly);
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === "agent");
@@ -77186,7 +77188,8 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
           disabled: readOnly
         }),
         prefs.defaultBotPreset ? (0, import_react87.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotPreset: null })) }, t("Reset")) : null
-      )
+      ),
+      ...newBotDsh.map((id) => dshItem(dsh, id))
     ),
     (0, import_react87.createElement)(
       SettingSection,
@@ -77793,13 +77796,15 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     if (hit.page === "dsh") go("dsh", hit.dshId);
     else go(hit.page, hit.target);
   };
-  const parts = !section && depth === 0 && activeGroup.pages.length > 1 ? activeGroup.pages : null;
-  const partKeys = parts ? parts.map(([key]) => key) : [];
+  const domainPages = !section && depth === 0 && activeGroup.pages.length > 1 ? activeGroup.pages : null;
+  const tabbed = Boolean(domainPages && activeGroup.tabbed);
+  const parts = domainPages && !tabbed ? domainPages : null;
+  const partKeys = domainPages ? domainPages.map(([key]) => key) : [];
   const [spied, setSpied] = (0, import_react87.useState)(null);
-  const activePart = parts ? partKeys.includes(spied) ? spied : shown : null;
-  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-current="location"]', syncKey: layoutSyncKey });
+  const activePart = parts ? partKeys.includes(spied) ? spied : shown : tabbed ? shown : null;
+  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-selected="true"], [aria-current="location"]', syncKey: layoutSyncKey });
   (0, import_react87.useEffect)(() => {
-    anchors.box.current?.querySelector?.("[aria-current=location]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    anchors.box.current?.querySelector?.('[aria-selected="true"], [aria-current=location]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [activePart]);
   const pageKey = parts ? `group:${activeGroup.id}` : `${shown}:${bot?.id ?? (creatingBot ? "new" : null) ?? room2?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? "dsh" : shown === "schedules" ? id ?? "" : "")}`;
   const anchored = (0, import_react87.useRef)(null);
@@ -77988,6 +77993,12 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   };
   const goPart = (key) => {
     if (tourRef.current) dismissTour();
+    if (tabbed) {
+      userScrolled.current = false;
+      pendingAdvancedScroll.current = false;
+      if (key !== shown) actions.openSettings(key);
+      return;
+    }
     userScrolled.current = true;
     pendingAdvancedScroll.current = false;
     heading.current = key;
@@ -78003,7 +78014,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     }
   };
   const onAnchorKeyDown = (event) => {
-    if (!parts) return;
+    if (!domainPages) return;
     const currentIndex = partKeys.indexOf(activePart ?? shown);
     if (currentIndex < 0) return;
     let nextIndex = -1;
@@ -78025,7 +78036,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   if (shown === "usage" && !usageOpened) setUsageOpened(true);
   const errorLine = error ? (0, import_react87.createElement)(
     "div",
-    { className: parts ? "bt-error bt-set-error-pin" : "bt-error", role: "alert", style: parts ? void 0 : { padding: 0 } },
+    { className: domainPages ? "bt-error bt-set-error-pin" : "bt-error", role: "alert", style: domainPages ? void 0 : { padding: 0 } },
     (0, import_react87.createElement)("span", null, error),
     paletteFailures >= 2 ? (0, import_react87.createElement)("button", {
       type: "button",
@@ -78184,7 +78195,24 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     }
     return (0, import_react87.createElement)(
       "div",
-      { key: pageKey, className: "bt-settings-scroll bt-settings-page", "data-move": depthRef.current.move, "data-page": shown },
+      {
+        key: pageKey,
+        ref: scrollRef,
+        role: tabbed ? "tabpanel" : void 0,
+        id: tabbed ? `bt-tabpanel-${shown}` : void 0,
+        "aria-labelledby": tabbed ? `bt-anchor-${shown}` : void 0,
+        className: tabbed ? "bt-settings-scroll bt-settings-page bt-settings-parts" : "bt-settings-scroll bt-settings-page",
+        "data-move": depthRef.current.move,
+        "data-page": shown,
+        onWheel: takeOver,
+        onTouchMove: takeOver,
+        onKeyDown: (event) => {
+          if (SCROLL_KEYS.has(event.key)) takeOver();
+        },
+        onPointerDown: (event) => {
+          if (event.target === event.currentTarget) takeOver();
+        }
+      },
       errorLine,
       (0, import_react87.createElement)(
         PageBoundary,
@@ -78269,7 +78297,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         { className: "bt-settings-main" },
         (0, import_react87.createElement)(
           "div",
-          { className: "bt-settings-head", "data-parts": parts ? "" : void 0 },
+          { className: "bt-settings-head", "data-parts": domainPages ? "" : void 0 },
           back ? (0, import_react87.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": back, title: back, onClick: goBack }, (0, import_react87.createElement)(ChevronLeftIcon)) : null,
           (0, import_react87.createElement)("h2", { key: bot?.id ?? (creatingBot ? "new" : null) ?? room2?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? "dsh" : activeGroup.id) }, bot?.name ?? room2?.name ?? label),
           (0, import_react87.createElement)(
@@ -78283,21 +78311,25 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
             }, (0, import_react87.createElement)(CompassIcon), t("Guide")) : null
           )
         ),
-        parts ? (0, import_react87.createElement)(
-          "nav",
+        domainPages ? (0, import_react87.createElement)(
+          tabbed ? "div" : "nav",
           {
             ref: anchors.box,
+            role: tabbed ? "tablist" : void 0,
             className: "bt-settings-anchors",
-            "aria-label": t("On this page"),
+            "aria-label": tabbed ? t(activeGroup.label) : t("On this page"),
             onKeyDown: onAnchorKeyDown
           },
           (0, import_react87.createElement)("span", { ref: anchors.thumb, className: "bt-thumb", "aria-hidden": true }),
-          parts.map(([key, partLabel2]) => (0, import_react87.createElement)("button", {
+          domainPages.map(([key, partLabel2]) => (0, import_react87.createElement)("button", {
             key,
             id: `bt-anchor-${key}`,
             type: "button",
+            role: tabbed ? "tab" : void 0,
             className: "bt-anchor",
-            "aria-current": activePart === key ? "location" : void 0,
+            "aria-selected": tabbed ? activePart === key : void 0,
+            "aria-controls": tabbed ? `bt-tabpanel-${key}` : void 0,
+            "aria-current": !tabbed && activePart === key ? "location" : void 0,
             onClick: () => goPart(key)
           }, t(partLabel2), beta(key)))
         ) : null,
