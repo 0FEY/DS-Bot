@@ -4,6 +4,10 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import remarkGfm from 'remark-gfm'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
+import { remarkCjkAutolink } from '../ui/src/cjk-autolink.js'
 import { DICTIONARY, installLocale, loadAllLocales, t } from '../../ds-bot/src/client/i18n.js'
 import { installMiniDom } from './mini-dom.mjs'
 
@@ -1962,5 +1966,79 @@ test('desktop GFM bare URL boundaries preserve links, code, and other GFM syntax
     assert.ok(view.host.querySelector('[data-footnotes]'))
   } finally {
     view.unmount()
+  }
+})
+
+test('desktop fallback scans later bare URLs after an early token end or rejected match', () => {
+  for (const [source, expected] of [
+    ['[见 https://a.com<https://b.com，说明]', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://a.com<https://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['（www.a.com<www.b.com，说明）', ['http://www.a.com', 'http://www.b.com']],
+    ['&#119;ww.a.com<www.b.com，说明', ['http://www.a.com', 'http://www.b.com']],
+    ['&#104;ttps://a.com](&#104;ttps://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://a.com](https://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://_a.com<&#104;ttps://b.com，说明', ['https://b.com']],
+  ]) {
+    const rendered = renderAutolinkSample(source)
+    assert.deepEqual(rendered.links, expected, source)
+    const plain = source.replaceAll('&#104;', 'h').replaceAll('&#119;', 'w')
+    assert.equal(rendered.text, plain, source)
+  }
+})
+
+test('desktop fallback keeps bracket and emphasis syntax from decoding as Markdown again', () => {
+  const url = 'https://example.com/a/*b*/c?x=&copy;&y=*literal*/end'
+  const source = '&#104;ttps://example.com/a/&#42;b&#42;/c?x=&#38;copy;&#38;y=&#42;literal&#42;/end，说明'
+  const view = renderAutolinkSample(source)
+  assert.deepEqual(view.links, [url])
+  assert.equal(view.text, url + '，说明')
+
+  // An invalid first candidate can expose a second URL in decoded bracket text.
+  const second = '[&#104;ttps://_a.com<&#104;ttps://example.com/a&#42;b&#42;&#38;copy;?x=1，说明]'
+  const expected = 'https://example.com/a*b*&copy;?x=1'
+  assert.deepEqual(renderAutolinkSample(second).links, [expected])
+  assert.equal(renderAutolinkSample(second).text, '[https://_a.com<' + expected + '，说明]')
+})
+
+test('desktop GFM finds its syntax and AST extensions with another plugin in between', () => {
+  for (const shape of ['nested', 'flat']) {
+    let originalText
+    let originalAst
+    let originalTransforms
+    let unrelatedSyntax
+    let unrelatedAst
+    function between() {
+      const data = this.data()
+      originalText = data.micromarkExtensions[0].text[104]
+      const gfm = data.fromMarkdownExtensions[0]
+      originalAst = gfm.find(extension => extension.enter?.literalAutolink)
+      originalTransforms = originalAst.transforms
+      unrelatedSyntax = { text: {} }
+      unrelatedAst = { transforms: [tree => tree] }
+      data.micromarkExtensions.push(unrelatedSyntax)
+      data.fromMarkdownExtensions = shape === 'nested' ? [[gfm], unrelatedAst] : [...gfm, unrelatedAst]
+    }
+    const processor = unified().use(remarkParse).use(remarkGfm).use(between).use(remarkCjkAutolink)
+    const [paragraph] = processor.parse('https://a.com（甲） &#119;ww.b.com，乙').children
+    assert.deepEqual(paragraph.children.filter(node => node.type === 'link').map(node => node.url), [
+      'https://a.com', 'http://www.b.com',
+    ])
+    const data = processor.data()
+    assert.equal(data.micromarkExtensions.at(-1), unrelatedSyntax)
+    assert.equal(data.fromMarkdownExtensions.at(-1), unrelatedAst)
+    assert.equal(originalText.find(construct => construct.name === 'protocolAutolink').tokenize.name, 'tokenizeProtocolAutolink')
+    assert.equal(originalAst.transforms, originalTransforms)
+    assert.equal(originalTransforms[0].name, 'transformGfmAutolinkLiterals')
+  }
+})
+
+test('desktop GFM terminates URL tokens and fallback links at full-width punctuation variants', () => {
+  for (const char of '［］｛｝＂＇｀〝〟〘〙〚〛') {
+    for (const prefix of ['https://example.com', '&#104;ttps://example.com']) {
+      const source = prefix + '/a.' + char + '说明'
+      const rendered = renderAutolinkSample(source)
+      assert.deepEqual(rendered.links, ['https://example.com/a'], source)
+      assert.equal(rendered.text, 'https://example.com/a.' + char + '说明', source)
+    }
   }
 })

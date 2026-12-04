@@ -1,9 +1,10 @@
 import { parse } from 'micromark'
 import { SKIP, visit } from 'unist-util-visit'
 
-const URL_BOUNDARIES = '`"（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗'
+const URL_BOUNDARIES = '`"（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗［］｛｝＂＇｀〝〟〘〙〚〛'
 const boundaryCodes = new Set(Array.from(URL_BOUNDARIES, char => char.charCodeAt(0)))
-const boundedUrl = new RegExp('(?<![^\\p{P}\\p{S}\\s])(?:https?://|www\\.)[^\\s' + URL_BOUNDARIES + ']*(?=[' + URL_BOUNDARIES + '])', 'giu')
+// A following lexical link can leave its preceding `](` at the end of the text node.
+const boundedUrl = new RegExp('(?<![^\\p{P}\\p{S}\\s])(?:https?://|www\\.)[^\\s' + URL_BOUNDARIES + ']*(?=[' + URL_BOUNDARIES + ']|(?<=\\]\\()$)', 'giu')
 const urlConstructNames = new Set(['protocolAutolink', 'wwwAutolink'])
 const urlCodes = [72, 104, 87, 119] // H, h, W, w
 
@@ -68,8 +69,22 @@ function withUrlBoundaries(construct) {
   }
 }
 
-function withBoundedFallback(extension, urlSyntax) {
-  if (!extension.enter?.literalAutolink) return extension
+// The AST already contains decoded text. Only the URL constructs should run here.
+const decodedTextSyntax = {
+  disable: {
+    null: [
+      'characterEscape', 'characterReference', 'attention', 'codeText', 'autolink',
+      'htmlText', 'labelStartImage', 'labelStartLink', 'labelEnd', 'hardBreakEscape',
+    ],
+  },
+}
+
+function withBoundedFallback(extension, parser) {
+  if (Array.isArray(extension)) {
+    const children = extension.map(child => withBoundedFallback(child, parser))
+    return children.some((child, index) => child !== extension[index]) ? children : extension
+  }
+  if (!extension?.enter?.literalAutolink || !extension.transforms) return extension
   return {
     ...extension,
     transforms: extension.transforms.map(transform => tree => {
@@ -82,13 +97,12 @@ function withBoundedFallback(extension, urlSyntax) {
 
         const pieces = []
         let start = 0
-        for (const match of node.value.matchAll(boundedUrl)) {
-          const events = parse({ extensions: [urlSyntax] }).text().write([match[0], null])
+        const re = new RegExp(boundedUrl)
+        for (let match; (match = re.exec(node.value)) !== null;) {
+          const events = parser.text().write([match[0], null])
           const event = events.find(([phase, token]) => phase === 'exit' && token.type === 'literalAutolink')
-          if (!event || event[1].start.offset !== 0) {
-            const end = match.index + match[0].length
-            pieces.push({ type: 'text', value: node.value.slice(start, end) })
-            start = end
+          if (!event || event[1].start.offset !== 0 || event[1].end.offset <= 0) {
+            re.lastIndex = match.index + 1
             continue
           }
           const value = match[0].slice(0, event[1].end.offset)
@@ -100,10 +114,12 @@ function withBoundedFallback(extension, urlSyntax) {
             children: [{ type: 'text', value }],
           })
           start = match.index + value.length
+          // Revisit any remainder after a URL that ended before the regex match.
+          re.lastIndex = start
         }
         if (pieces.length === 0) return
 
-        pieces.push({ type: 'text', value: node.value.slice(start) })
+        if (start < node.value.length) pieces.push({ type: 'text', value: node.value.slice(start) })
         parent.children.splice(index, 1, ...pieces)
         return index + pieces.length
       })
@@ -113,21 +129,23 @@ function withBoundedFallback(extension, urlSyntax) {
 }
 
 export function remarkCjkAutolink() {
-  // This plugin runs immediately after remarkGfm. Replace its registered copies
-  // so no unbounded URL construct remains available as a fallback.
+  // Replace GFM's registered copies while leaving other extensions intact.
   const data = this.data()
-  const syntax = data.micromarkExtensions.at(-1)
+  const syntaxIndex = data.micromarkExtensions?.findIndex(extension =>
+    urlCodes.some(code => [extension.text?.[code]].flat().some(item => urlConstructNames.has(item?.name))))
+  if (!(syntaxIndex >= 0)) return
+  const syntax = data.micromarkExtensions[syntaxIndex]
   const text = { ...syntax.text }
   const urlText = {}
   for (const code of urlCodes) {
-    text[code] = text[code].map(construct => {
-      if (!urlConstructNames.has(construct.name)) return construct
+    if (!text[code]) continue
+    text[code] = [text[code]].flat().map(construct => {
+      if (!urlConstructNames.has(construct?.name)) return construct
       return urlText[code] = withUrlBoundaries(construct)
     })
   }
-  data.micromarkExtensions[data.micromarkExtensions.length - 1] = { ...syntax, text }
+  data.micromarkExtensions = data.micromarkExtensions.with(syntaxIndex, { ...syntax, text })
 
-  const ast = data.fromMarkdownExtensions.at(-1)
-  data.fromMarkdownExtensions[data.fromMarkdownExtensions.length - 1] =
-    ast.map(extension => withBoundedFallback(extension, { text: urlText }))
+  const parser = parse({ extensions: [{ text: urlText }, decodedTextSyntax] })
+  data.fromMarkdownExtensions = data.fromMarkdownExtensions?.map(extension => withBoundedFallback(extension, parser))
 }
