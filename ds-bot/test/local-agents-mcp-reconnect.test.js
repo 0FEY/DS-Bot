@@ -3551,6 +3551,7 @@ test('R11: peer-scoped unload never closes another cwd worker MCP, and returning
     const closing = adapter.closeSession('a')
     releasePromptB()
     await closing
+    workerB.peer.request = origReqB
     assert.ok((await notePromise) instanceof Error)
 
     // Crucial: cwdA's retained MCP listener MUST remain alive because cwdA never confirmed unload!
