@@ -79,6 +79,7 @@ export class AcpEngine {
     this.inFlightClaimCloses = new Map()
     this.sessionGenerations = new WeakMap()
     this.closingUnloads = new WeakMap()
+    this.inFlightCloses = new WeakMap()
     this.caps = {}
     // What the CLI listed: its modes, config options and model variants. None of it
     // is per-process state — every worker of a cwdPerProcess engine runs the same
@@ -252,10 +253,22 @@ export class AcpEngine {
   }
 
   startSessionClose(peer, cliSessionId, generation, { onSettled } = {}) {
+    // Deduplicate in-flight `session/close` per `(peer, cliSessionId, generation)`
+    // so a retry after local timeout reuses the first RPC instead of queuing a
+    // second `session/close` that could outlive the first and block reopen.
+    let bySession = this.inFlightCloses.get(peer)
+    const existing = bySession?.get(cliSessionId)
+    if (existing !== undefined && existing.generation === generation) {
+      if (onSettled !== undefined) {
+        void existing.promise.then((unloaded) => { onSettled(unloaded) })
+      }
+      return existing.promise
+    }
     // Keep the underlying JSON-RPC entry alive until the CLI actually answers or
     // the peer exits so the unload barrier never lifts while a delayed
     // `session/close` can still race with a subsequent `session/load`.
     const rpc = peer.request('session/close', { sessionId: cliSessionId }, { timeout: 0 })
+    let entry
     const settled = rpc.then(
       () => {
         if (peer === this.peer && this.isSessionGenerationCurrent(peer, cliSessionId, generation)) {
@@ -263,16 +276,23 @@ export class AcpEngine {
           this.sessionEfforts.delete(cliSessionId)
           this.retireRetainedForSession(peer, cliSessionId, generation)
         }
-        onSettled?.(true)
         return true
       },
-      () => {
-        const dead = peer !== this.peer || peer.closeError !== undefined
-        onSettled?.(dead)
-        return dead
-      },
+      () => peer !== this.peer || peer.closeError !== undefined,
     )
-    return this.trackUnload(peer, cliSessionId, settled)
+    const tracked = this.trackUnload(peer, cliSessionId, settled).finally(() => {
+      if (bySession?.get(cliSessionId) === entry) bySession.delete(cliSessionId)
+    })
+    if (bySession === undefined) {
+      bySession = new Map()
+      this.inFlightCloses.set(peer, bySession)
+    }
+    entry = { generation, promise: tracked }
+    bySession.set(cliSessionId, entry)
+    if (onSettled !== undefined) {
+      void tracked.then((unloaded) => { onSettled(unloaded) })
+    }
+    return tracked
   }
 
   awaitSessionClose(promise, timeout = this.closeTimeoutMs) {
@@ -1367,8 +1387,7 @@ export class AcpEngine {
     const onAbort = () => { turn.cancelled = true }
     signal?.addEventListener('abort', onAbort, { once: true })
     session.running = true
-    const reply = session.pendingPrompt = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: acpPrompt(blocks) }, { signal: turn.controller.signal, timeout: 0, onReply: () => { turn.replied = true } })
-    onDispatch?.()
+    const reply = session.pendingPrompt = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: acpPrompt(blocks) }, { signal: turn.controller.signal, timeout: 0, onReply: () => { turn.replied = true }, onSent: onDispatch })
     reply.then(
       (result) => {
         if (turn.cancelled) return

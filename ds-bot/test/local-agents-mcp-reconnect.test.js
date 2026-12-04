@@ -2519,16 +2519,18 @@ for (const claimMode of ['sync-handoff', 'deferred-without-callback']) {
   })
 }
 
-test('R6 P1-2: toolsFor throw during claimRetainedMcp keeps retained MCP owned for retry and dispose cleanup', async (t) => {
+test('R6 P1-2: toolsFor throw inside claimRetainedMcp onClaimed keeps retained MCP owned for retry and dispose cleanup', async (t) => {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r6-p1-2-')))
   const records = {}
-  let failToolsOnce = false
+  let failOnToolsCallNumber = 0
+  let toolsCalls = 0
   const adapter = makeAdapter({
     records,
     cwdFor: async () => cwd,
     toolsFor: () => {
-      if (failToolsOnce) {
-        failToolsOnce = false
+      toolsCalls += 1
+      if (failOnToolsCallNumber > 0 && toolsCalls === failOnToolsCallNumber) {
+        failOnToolsCallNumber = 0
         throw new Error('transient tool catalog failure')
       }
       return [{ name: 'message_bot', description: 'Message another Bot', parameters: { type: 'object', properties: { to: { type: 'string' }, message: { type: 'string' } } } }]
@@ -2562,12 +2564,24 @@ test('R6 P1-2: toolsFor throw during claimRetainedMcp keeps retained MCP owned f
   assert.equal(sharedEngine.retainedMcps.has('a'), true)
   assert.equal(mcpA.server.listening, true)
 
-  // First reopen throws inside live.tools() during onClaimed: retained entry must stay owned in retainedMcps.
-  failToolsOnce = true
+  // Spy claimRetainedMcp to prove onClaimed actually ran and threw on the 2nd toolsFor read (inside attachClaimed).
+  const origClaim = sharedEngine.claimRetainedMcp.bind(sharedEngine)
+  let onClaimedEntered = 0
+  sharedEngine.claimRetainedMcp = (dshSessionId, opts) => origClaim(dshSessionId, {
+    ...opts,
+    onClaimed: opts?.onClaimed === undefined ? undefined : (claimed) => {
+      onClaimedEntered += 1
+      return opts.onClaimed(claimed)
+    },
+  })
+
+  // 1st toolsFor call is in ensureMcp() preamble; 2nd toolsFor call is inside attachClaimed() (onClaimed).
+  failOnToolsCallNumber = toolsCalls + 2
   await assert.rejects(
     send('a', [...hA1, user('m3', 'call-tool')]),
     /transient tool catalog failure/,
   )
+  assert.equal(onClaimedEntered, 1, 'throw must occur inside onClaimed, not ensureMcp preamble')
   assert.equal(sharedEngine.retainedMcps.has('a'), true, 'retained entry must remain owned when onClaimed throws')
   assert.equal(sharedEngine.retainedMcps.get('a')?.mcp, mcpA)
   assert.equal(mcpA.server.listening, true)
@@ -2577,14 +2591,15 @@ test('R6 P1-2: toolsFor throw during claimRetainedMcp keeps retained MCP owned f
   assert.equal(adapter.live.get('a')?.mcp, mcpA, 'retry must reclaim the retained MCP rather than detaching or leaking it')
   assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
 
-  // Repeat failure without retry: dispose() must close the retained MCP listener cleanly.
+  // Repeat onClaimed failure without retry: dispose() must close the retained MCP listener cleanly.
   await adapter.closeLive(adapter.live.get('a'), { idle: true })
   assert.equal(sharedEngine.retainedMcps.has('a'), true)
-  failToolsOnce = true
+  failOnToolsCallNumber = toolsCalls + 2
   await assert.rejects(
     send('a', [...hA2, user('m6', 'call-tool')]),
     /transient tool catalog failure/,
   )
+  assert.equal(onClaimedEntered, 3)
   assert.equal(sharedEngine.retainedMcps.has('a'), true)
   await adapter.dispose()
   assert.equal(mcpA.server.listening, false, 'dispose() must close retained MCP after failed claim')
@@ -2728,4 +2743,147 @@ test('R6 P2: cancelling note() aborts in-flight open() config RPC and releases m
   assert.equal(sharedEngine.retainedMcps.has('a'), true)
   await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'after-aborted-note')
   assert.equal(adapter.live.get('a')?.mcp, mcpA)
+})
+
+test('R7 P1-1/P1-2/P1-3: failed prompt write sets reachedCli=false, detach() tolerates toolsFor throw, and close retry deduplicates session/close', async (t) => {
+  // Part 1: Synchronous peer.write throw on session/prompt leaves reachedCli === false.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r7-p1-1-')))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    await send('a', [user('m1', 'hello')])
+    const peer = adapter.live.get('a').engine.peer
+    const origWrite = peer.write
+    peer.write = (msg) => {
+      if (msg?.method === 'session/prompt') throw new Error('EPIPE simulated')
+      return origWrite(msg)
+    }
+
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+    const beforeCount = readRpcs().filter(entry => entry.method === 'session/prompt').length
+    await assert.rejects(
+      adapter.note('a', 'must not count as reachedCli', AbortSignal.timeout(10_000)),
+      (error) => {
+        assert.match(String(error?.message ?? error), /EPIPE simulated/)
+        assert.equal(error?.reachedCli, false, 'unwritten session/prompt must report reachedCli=false')
+        return true
+      },
+    )
+    const afterCount = readRpcs().filter(entry => entry.method === 'session/prompt').length
+    assert.equal(afterCount, beforeCount)
+  }
+
+  // Part 2: toolsFor throwing during idle detach() keeps MCP retained and closes on dispose().
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r7-p1-2-')))
+    const records = {}
+    let failTools = false
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      toolsFor: () => {
+        if (failTools) throw new Error('tools unavailable during detach')
+        return [{ name: 'message_bot', description: 'Message another Bot', parameters: { type: 'object', properties: { to: { type: 'string' }, message: { type: 'string' } } } }]
+      },
+      acpArgs: ['--keep-loaded-mcp'],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    await send('a', [user('m1', 'hello')])
+    await send('b', [user('m1', 'keep warm B')])
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const mcpA = liveA.mcp
+
+    failTools = true
+    await adapter.closeLive(liveA, { idle: true })
+    failTools = false
+
+    assert.equal(sharedEngine.retainedMcps.has('a'), true, 'idle MCP must stay owned in retainedMcps even if live.tools() threw in detach()')
+    assert.equal(mcpA.server.listening, true)
+    await adapter.dispose()
+    assert.equal(mcpA.server.listening, false, 'dispose() must close the retained MCP listener')
+  }
+
+  // Part 3: Retrying closeSession() after a local timeout reuses the in-flight session/close
+  // instead of sending a duplicate RPC, so reopen proceeds immediately once the first close replies.
+  {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r7-p1-3-')))
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', '--delay-session-close=220', '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    const hA1 = await useTool('a', [user('m1', 'call-tool')], 'm2', 'before-retry-close')
+    await send('b', [user('m1', 'keep warm B')])
+
+    const liveA = adapter.live.get('a')
+    const sharedEngine = liveA.engine
+    const sharedPid = sharedEngine.child.pid
+    const savedCliId = records.a.cliSessionId
+    const mcpA = liveA.mcp
+
+    sharedEngine.closeTimeoutMs = 40
+    const rpcStart = readRpcs().length
+    // First closeSession on active live times out locally at 40ms, retaining MCP while first session/close is still in flight.
+    await adapter.closeSession('a')
+    assert.equal(sharedEngine.retainedMcps.has('a'), true)
+    // Second closeSession retries on the retained entry while first session/close is still in flight.
+    await adapter.closeSession('a')
+
+    // Reopen waits for the single in-flight session/close, then loads cleanly.
+    await useTool('a', [...hA1, user('m3', 'call-tool')], 'm4', 'after-dedup-close')
+    assert.equal(mcpA.server.listening, false)
+
+    const sessionRpcs = readRpcs().slice(rpcStart).filter(entry => entry.pid === sharedPid && entry.params?.sessionId === savedCliId)
+    const closes = sessionRpcs.filter(entry => entry.method === 'session/close')
+    const loads = sessionRpcs.filter(entry => entry.method === 'session/load')
+    assert.equal(closes.length, 1, `expected exactly 1 deduplicated session/close RPC, got ${closes.length}`)
+    assert.equal(loads.length, 1, `expected 1 reopen session/load RPC, got ${loads.length}`)
+  }
 })

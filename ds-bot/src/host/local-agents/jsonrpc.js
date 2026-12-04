@@ -51,7 +51,7 @@ export class JsonRpcPeer {
     try { this.notificationHandler?.(message.method, message.params, message) } catch { /* one bad notice is dropped */ }
   }
 
-  request(method, params, { signal, timeout = 120_000, onReply } = {}) {
+  request(method, params, { signal, timeout = 120_000, onReply, onSent } = {}) {
     if (this.closeError !== undefined) return Promise.reject(this.closeError)
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
     const id = ++this.nextId
@@ -74,7 +74,9 @@ export class JsonRpcPeer {
       } catch (error) {
         this.pending.delete(id)
         call.reject(error)
+        return
       }
+      onSent?.()
     })
   }
 

@@ -266,7 +266,12 @@ export class LoopbackMcp {
   // listener, bearer token, and open SSE streams alive for a shared CLI process.
   detach() {
     if (this.closed) return
-    const snapshot = [...this.liveTools()]
+    let snapshot = []
+    try {
+      snapshot = [...this.liveTools()]
+    } catch {
+      snapshot = []
+    }
     this.bindingEpoch += 1
     this.detached = true
     this.onToolsListed = undefined
