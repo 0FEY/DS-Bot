@@ -91319,6 +91319,7 @@ ${rules.join("\n")}` : rules.join("\n");
       surface.set((state) => ({ ...state, mode }));
       if (mode === "agent" && window.innerWidth >= DSH_NARROW && frame3.getSnapshot().collapsed) ctx.layout.toggleSidebar();
       if (mode !== "bot") return;
+      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
       ensureBotHome();
     }
   };
