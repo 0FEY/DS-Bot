@@ -1,6 +1,9 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Could not load earlier messages': '无法加载更早的消息',
+  'Message is further back; scroll up to load more': '消息在更早的历史中，向上滚动可继续加载',
+  'Message not found in history': '历史记录中未找到该消息',
   'Recent Bots': '最近的 Bot',
   'Open DS Bot': '打开 DS Bot',
   'Settings…': '设置…',

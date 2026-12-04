@@ -49,6 +49,9 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
+      "Could not load earlier messages": "无法加载更早的消息",
+      "Message is further back; scroll up to load more": "消息在更早的历史中，向上滚动可继续加载",
+      "Message not found in history": "历史记录中未找到该消息",
       "Recent Bots": "最近的 Bot",
       "Open DS Bot": "打开 DS Bot",
       "Settings…": "设置…",
@@ -3828,6 +3831,9 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
+      "Could not load earlier messages": "以前のメッセージを読み込めませんでした",
+      "Message is further back; scroll up to load more": "さらに以前のメッセージです。上にスクロールして読み込んでください",
+      "Message not found in history": "履歴にこのメッセージが見つかりませんでした",
       "Recent Bots": "最近の Bot",
       "Open DS Bot": "DS Bot を開く",
       "Settings…": "設定…",
@@ -8061,6 +8067,9 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
+      "Could not load earlier messages": "이전 메시지를 불러올 수 없습니다",
+      "Message is further back; scroll up to load more": "더 이전 기록에 있는 메시지입니다. 위로 스크롤해 더 불러오세요",
+      "Message not found in history": "기록에서 메시지를 찾을 수 없습니다",
       "Recent Bots": "최근 Bot",
       "Open DS Bot": "DS Bot 열기",
       "Settings…": "설정…",
@@ -12339,6 +12348,9 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
+      "Could not load earlier messages": "No se pudieron cargar los mensajes anteriores",
+      "Message is further back; scroll up to load more": "El mensaje está más atrás; desplázate hacia arriba para cargar más",
+      "Message not found in history": "No se encontró el mensaje en el historial",
       "Recent Bots": "Bots recientes",
       "Open DS Bot": "Abrir DS Bot",
       "Settings…": "Ajustes…",
@@ -16617,6 +16629,9 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
+      "Could not load earlier messages": "Impossible de charger les messages précédents",
+      "Message is further back; scroll up to load more": "Le message est plus ancien ; faites défiler vers le haut pour en charger plus",
+      "Message not found in history": "Message introuvable dans l’historique",
       "Recent Bots": "Bots récents",
       "Open DS Bot": "Ouvrir DS Bot",
       "Settings…": "Réglages…",
@@ -20850,6 +20865,9 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
+      "Could not load earlier messages": "Frühere Nachrichten konnten nicht geladen werden",
+      "Message is further back; scroll up to load more": "Die Nachricht liegt weiter zurück; scrolle nach oben, um mehr zu laden",
+      "Message not found in history": "Nachricht im Verlauf nicht gefunden",
       "Recent Bots": "Letzte Bots",
       "Open DS Bot": "DS Bot öffnen",
       "Settings…": "Einstellungen…",
@@ -83907,7 +83925,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
       title: bot?.name ?? room2?.name ?? t("Bot"),
       subtitle: snippet,
       avatar: bot ? (0, import_react101.createElement)(BotAvatar, { bot, size: 24, badge: false, live: false }) : (0, import_react101.createElement)(RoomAvatar, { room: room2, roster, size: 24 }),
-      run: () => actions.openSession(id, { turn, snippet, role, ...synthetic ? { synthetic } : {}, ...room2 ? { group: true } : {}, ...messageId ? { messageId } : {} })
+      run: () => actions.openSession(id, { turn, snippet, role, ...synthetic ? { synthetic } : {}, ...room2 ? { group: true, sessionIds: [...new Set([room2.sessionId, room2.id, ...room2.ownParts ?? []].filter(Boolean))] } : {}, ...messageId ? { messageId } : {} })
     };
   });
   if (messages.length) sections.push([t("Messages"), messages]);
@@ -86486,6 +86504,9 @@ function GroupDelegations({ room: room2, roster, actions, useWork }) {
     });
     if (typeof document !== "undefined" && document.querySelector("[data-rightbar-fullscreen]")) {
       actions.closeOverlay?.();
+    }
+    if (typeof document !== "undefined" && document.querySelector(".bt-panel[data-overlay]")) {
+      actions.closePanel?.();
     }
   };
   return (0, import_react110.createElement)(

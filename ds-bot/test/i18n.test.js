@@ -584,3 +584,22 @@ test('built plugin client.js registers all 7 non-English locales synchronously w
     for (const off of cleanups.reverse()) { try { off() } catch { /* ignore */ } }
   }
 })
+
+test('message jump notices are translated in every supported locale', async () => {
+  const keys = [
+    'Could not load earlier messages',
+    'Message is further back; scroll up to load more',
+    'Message not found in history',
+  ]
+  const mock = fakeLocale('en')
+  const off = installLocale(mock)
+  try {
+    for (const locale of ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']) {
+      mock.setActive(locale)
+      await ensureLocale(locale)
+      for (const key of keys) assert.notEqual(t(key), key, `${locale}: ${key}`)
+    }
+  } finally {
+    off()
+  }
+})
