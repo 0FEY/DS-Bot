@@ -13,6 +13,7 @@ import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS,
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
+import { errorCode } from './errors.js'
 import { windowError } from './session-follow.js'
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
@@ -109,18 +110,11 @@ export function runStatsValues(values, localContext) {
 }
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
-// Programming and file system errors are DS Bot's own faults, logged with their stack;
-// any other error is a refusal whose message is meant for the user.
-const isInternal = error => error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError
-  || error instanceof SyntaxError || (typeof error?.code === 'string' && /^E[A-Z_]+$/.test(error.code))
 const MEMORY_LIMIT_SCOPES = new Set(['group', 'bot', 'team'])
 const MEMORY_LIMIT_MIN = 1_000
 const MEMORY_LIMIT_MAX = 200_000
 
-export function errorCode(error) {
-  if (typeof error?.code === 'string' && error.code.startsWith('bot/')) return error.code
-  return isInternal(error) ? 'bot/internal' : 'bot/refused'
-}
+export { errorCode }
 
 export function install(rt) {
   installBtw(rt)
