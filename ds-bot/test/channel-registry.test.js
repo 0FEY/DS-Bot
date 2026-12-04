@@ -74,20 +74,46 @@ function findFunctionBody(ast, name) {
   return found
 }
 
-function switchStringCases(node, discriminantName) {
+function switchStringCases(node, discriminantName, context = discriminantName) {
   const out = []
   walk.simple(node, {
     SwitchStatement(sw) {
       if (sw.discriminant?.type === 'Identifier' && sw.discriminant.name === discriminantName) {
         for (const branch of sw.cases) {
-          if (branch.test?.type === 'Literal' && typeof branch.test.value === 'string') {
+          if (branch.test === null) continue
+          if (branch.test.type === 'Literal' && typeof branch.test.value === 'string') {
             out.push(branch.test.value)
+          } else {
+            assert.fail(
+              `Non-literal switch case (${branch.test.type}) found in switch (${context}); every route case must be a plain string literal so it cannot bypass the route audit`,
+            )
           }
         }
       }
     },
   })
   return out
+}
+
+function extractOrderedStartsWithPrefixes(node, identName) {
+  const prefixes = []
+  walk.simple(node, {
+    CallExpression(call) {
+      if (call.callee?.type === 'MemberExpression' && !call.callee.computed
+        && call.callee.object?.type === 'Identifier' && call.callee.object.name === identName
+        && call.callee.property?.type === 'Identifier' && call.callee.property.name === 'startsWith') {
+        const arg = call.arguments[0]
+        if (arg?.type === 'Literal' && typeof arg.value === 'string') {
+          prefixes.push(arg.value)
+        } else {
+          assert.fail(
+            `Non-literal ${identName}.startsWith(${arg?.type ?? 'missing'}) found in channel.js; prefix dispatchers must use plain string literals`,
+          )
+        }
+      }
+    },
+  })
+  return prefixes
 }
 
 function comparedStringNames(node, identName, operators = ['===']) {
@@ -213,24 +239,75 @@ test('channel.js inline switch cases match INLINE_CHANNEL_ROUTES and never excee
     'INLINE_CHANNEL_ROUTES in src/host/channel.js drifted from the actual switch (endpoint) cases',
   )
 
-  // Every `endpoint.startsWith('<prefix>')` fallback branch in handle() must be declared in PREFIX_CHANNEL_ROUTES.
-  const astPrefixes = new Set()
-  walk.simple(handleBody, {
-    CallExpression(node) {
-      if (node.callee?.type === 'MemberExpression' && !node.callee.computed
-        && node.callee.object?.type === 'Identifier' && node.callee.object.name === 'endpoint'
-        && node.callee.property?.type === 'Identifier' && node.callee.property.name === 'startsWith'
-        && node.arguments[0]?.type === 'Literal' && typeof node.arguments[0].value === 'string') {
-        astPrefixes.add(node.arguments[0].value)
-      }
-    },
-  })
+  // Every `endpoint.startsWith('<prefix>')` fallback branch in handle() must be declared
+  // in PREFIX_CHANNEL_ROUTES, and any longer overlapping prefix (e.g. `engine-feedback-`
+  // vs `engine-`) must appear before its shorter prefix in source dispatch order.
+  const astPrefixOrder = extractOrderedStartsWithPrefixes(handleBody, 'endpoint')
+  const astPrefixes = new Set(astPrefixOrder)
   const declaredPrefixes = new Set(PREFIX_CHANNEL_ROUTES.map(entry => entry.prefix))
   assert.deepEqual(
     [...astPrefixes].sort((a, b) => a.localeCompare(b)),
     [...declaredPrefixes].sort((a, b) => a.localeCompare(b)),
     'PREFIX_CHANNEL_ROUTES drifted from endpoint.startsWith(...) branches in src/host/channel.js',
   )
+  for (const longer of astPrefixes) {
+    for (const shorter of astPrefixes) {
+      if (longer !== shorter && longer.startsWith(shorter)) {
+        assert.ok(
+          astPrefixOrder.indexOf(longer) < astPrefixOrder.indexOf(shorter),
+          `Overlapping prefix "${longer}" must be dispatched before "${shorter}" in channel.js`,
+        )
+      }
+    }
+  }
+})
+
+test('AST route scanner fails closed on non-literal switch cases and dynamic startsWith prefixes', () => {
+  const templateCaseAst = acorn.parse('function handle(endpoint) { switch (endpoint) { case `sneaky`: return 1; default: return 0 } }', {
+    ecmaVersion: 'latest',
+    sourceType: 'module',
+  })
+  assert.throws(
+    () => switchStringCases(findFunctionBody(templateCaseAst, 'handle'), 'endpoint'),
+    /Non-literal switch case \(TemplateLiteral\)/,
+  )
+
+  const dynamicPrefixAst = acorn.parse('function handle(endpoint, p) { if (endpoint.startsWith(p)) return 1 }', {
+    ecmaVersion: 'latest',
+    sourceType: 'module',
+  })
+  assert.throws(
+    () => extractOrderedStartsWithPrefixes(findFunctionBody(dynamicPrefixAst, 'handle'), 'endpoint'),
+    /Non-literal endpoint\.startsWith/,
+  )
+})
+
+test('overlapping prefix routes dispatch to the more specific handler at runtime', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-registry-prefix-order-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const { ctx, rt, call } = openRuntime(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  const hits = []
+  rt.feedbackEndpoint = async (name) => {
+    hits.push(['engine-feedback', name])
+    return { handler: 'feedback', name }
+  }
+  rt.engineEndpoint = async (name) => {
+    hits.push(['engine', name])
+    return { handler: 'engine', name }
+  }
+
+  const fbRes = await call('engine-feedback-list', {})
+  assert.deepEqual(fbRes, { ok: true, value: { handler: 'feedback', name: 'list' } })
+
+  const engRes = await call('engine-diagnostics', {})
+  assert.deepEqual(engRes, { ok: true, value: { handler: 'engine', name: 'diagnostics' } })
+
+  assert.deepEqual(hits, [
+    ['engine-feedback', 'list'],
+    ['engine', 'diagnostics'],
+  ])
 })
 
 test('PREFIX_CHANNEL_ROUTES and live runtime route enumeration match every prefix dispatcher AST 1-for-1', async (t) => {
