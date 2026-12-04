@@ -400,8 +400,50 @@ const scanPersistedSessionFileOnDisk = async (sessionId, roots) => {
   return false
 }
 
-export function createPersistedSessionFileProbe(resolveRoots) {
+export function createPersistedSessionFileProbe(resolveRoots, { scan = scanPersistedSessionFileOnDisk } = {}) {
   const inFlight = new Map()
+
+  const startScan = (key, sessionId, roots, { replaceEntry } = {}) => {
+    const canTrack = replaceEntry !== undefined || inFlight.size < PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT
+    const entry = {
+      waiters: 0,
+      followUp: null,
+      promise: null,
+    }
+    let run
+    try {
+      run = Promise.resolve(scan(sessionId, roots))
+    } catch (error) {
+      run = Promise.reject(error)
+    }
+    if (!canTrack) {
+      entry.promise = run
+      return entry
+    }
+    if (replaceEntry === undefined || inFlight.get(key) === replaceEntry) {
+      inFlight.set(key, entry)
+    }
+    entry.promise = run.then(
+      (found) => {
+        if (!found && entry.waiters > 0) {
+          // Atomically replace this key's slot BEFORE releasing it so concurrent waiters
+          // always coalesce onto ONE shared follow-up probe even at the 512-entry cap.
+          const followUp = startScan(key, sessionId, roots, { replaceEntry: entry })
+          followUp.promise.catch(() => {})
+          entry.followUp = followUp
+          return false
+        }
+        if (inFlight.get(key) === entry) inFlight.delete(key)
+        return found
+      },
+      (error) => {
+        if (inFlight.get(key) === entry) inFlight.delete(key)
+        throw error
+      },
+    )
+    return entry
+  }
+
   return (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId === '') return Promise.resolve(false)
     const roots = []
@@ -410,15 +452,14 @@ export function createPersistedSessionFileProbe(resolveRoots) {
     }
     const key = JSON.stringify([sessionId, roots])
     const existing = inFlight.get(key)
-    if (existing !== undefined) return existing
-    const scan = scanPersistedSessionFileOnDisk(sessionId, roots)
-    if (inFlight.size >= PERSISTED_SESSION_PROBE_MAX_IN_FLIGHT) return scan
-    let tracked
-    tracked = scan.finally(() => {
-      if (inFlight.get(key) === tracked) inFlight.delete(key)
+    if (existing === undefined) {
+      return startScan(key, sessionId, roots).promise
+    }
+    existing.waiters += 1
+    return existing.promise.then((found) => {
+      if (found) return true
+      return existing.followUp ? existing.followUp.promise : startScan(key, sessionId, roots).promise
     })
-    inFlight.set(key, tracked)
-    return tracked
   }
 }
 
@@ -751,9 +792,40 @@ export function install(rt) {
   })
 
   // D1: Zero-wake silent note delivery.
+  const hasNoteWriteLease = (coordDb, dispatchLease) => {
+    if (disposed || rt.readOnly?.() !== undefined) return false
+    if (coordDb) return hasDispatchLease(coordDb, dispatchLease)
+    if (typeof rt.teamWriteLease === 'function') {
+      if (dispatchLease === undefined) return false
+      if (typeof rt.assertTeamWriteLease === 'function') {
+        try {
+          rt.assertTeamWriteLease(dispatchLease)
+        } catch (error) {
+          if (isWriteLeaseLossError(error)) return false
+          throw error
+        }
+      }
+    }
+    return true
+  }
+
   async function dispatchNote(target, msgSpec, opts = {}) {
-    const coordDb = rt.coordDb
     const idempotencyKey = opts.idempotencyKey ?? opts.dedupKey ?? msgSpec?.source?.idempotencyKey ?? msgSpec?.source?.exchangeId ?? `note_${randomUUID()}`
+    if (disposed || rt.readOnly?.() !== undefined) {
+      return { delivered: false, queuedInDb: false, idempotencyKey }
+    }
+    const dispatchLease = rt.teamWriteLease?.()
+    let coordDb
+    try {
+      coordDb = rt.coordDb
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return { delivered: false, queuedInDb: false, idempotencyKey }
+      throw error
+    }
+    if (!hasNoteWriteLease(coordDb, dispatchLease)) {
+      return { delivered: false, queuedInDb: false, idempotencyKey }
+    }
+
     let workId = opts.workId
     let sessionId = opts.sessionId
     let work = workId && coordDb && !coordDb.isClosed() ? coordDb.getWork(workId) : undefined
@@ -769,13 +841,18 @@ export function install(rt) {
             : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : undefined)
           const fgBot = fgBotId ? rt.botOf?.(fgBotId) : undefined
           if (fgBot !== undefined) {
-            work = coordDb.ensureForegroundWork({
-              botId: fgBot.id,
-              sessionId: sessionId ?? rt.chatOf?.(fgBot.id) ?? fgBot.sessionId ?? null,
-              privacyScoped: fgBot.private === true,
-              visibility: fgBot.private === true ? 'private' : 'private',
-            }).work
-            workId = work.workId
+            try {
+              work = coordDb.ensureForegroundWork({
+                botId: fgBot.id,
+                sessionId: sessionId ?? rt.chatOf?.(fgBot.id) ?? fgBot.sessionId ?? null,
+                privacyScoped: fgBot.private === true,
+                visibility: fgBot.private === true ? 'private' : 'private',
+              }).work
+              workId = work.workId
+            } catch (error) {
+              if (isWriteLeaseLossError(error)) return { delivered: false, queuedInDb: false, idempotencyKey }
+              throw error
+            }
           }
         }
       }
@@ -792,24 +869,32 @@ export function install(rt) {
       const renderedText = typeof msgSpec === 'string'
         ? msgSpec
         : (typeof msgSpec?.text === 'string' ? msgSpec.text : textOf(msgSpec?.content))
-      const recv = coordDb.receiveMessage({
-        workId,
-        kind: 'note',
-        dedupKey: opts.dedupKey ?? idempotencyKey,
-        senderAddress: opts.senderAddress,
-        senderBotId: opts.senderBotId,
-        bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
-        payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
-        dshIdempotencyKey: idempotencyKey,
-        wake: false,
-      })
-      note = recv?.message
-      queuedInDb = recv?.archived !== true
+      try {
+        const recv = coordDb.receiveMessage({
+          workId,
+          kind: 'note',
+          dedupKey: opts.dedupKey ?? idempotencyKey,
+          senderAddress: opts.senderAddress,
+          senderBotId: opts.senderBotId,
+          bodyPreview: opts.bodyPreview ?? renderedText.slice(0, 400),
+          payload: { ...(opts.payload ?? {}), renderedText, ...(generation !== undefined ? { foregroundGeneration: generation } : {}) },
+          dshIdempotencyKey: idempotencyKey,
+          wake: false,
+        })
+        note = recv?.message
+        queuedInDb = recv?.archived !== true
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return { delivered: false, queuedInDb: false, idempotencyKey }
+        throw error
+      }
     }
 
     if (sessionId) {
       const liveAgent = ctx.get?.('agents')?.get?.(sessionId)
       const agent = liveAgent ?? (dshCapabilities().zeroWakeNote ? await rt.resolveAgent?.(sessionId).catch(() => undefined) : undefined)
+      if (!hasNoteWriteLease(coordDb, dispatchLease)) {
+        return { delivered: false, queuedInDb, idempotencyKey }
+      }
       if (agent && typeof agent.appendNote === 'function' && (note === undefined || currentNote(work, note))) {
         const baseMsg = typeof msgSpec === 'string'
           ? createUserMessage({
@@ -1035,9 +1120,47 @@ export function install(rt) {
   /** @type {ReturnType<typeof setInterval> | null} */
   let reconcileTimer = null
   const idleWatchers = new Set()
+  const isCurrentCoordHandle = (db) => {
+    if (!db) return false
+    if (typeof rt.existingCoordDb === 'function') {
+      try {
+        return rt.existingCoordDb() === db
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return false
+        throw error
+      }
+    }
+    try {
+      return rt.coordDb === undefined || rt.coordDb === db
+    } catch (error) {
+      if (isWriteLeaseLossError(error)) return false
+      throw error
+    }
+  }
   const isStopped = (db) => {
     if (db) hookCoordDbTimerCleanup(db)
-    return disposed || !db || db.readonly || db.isClosed()
+    if (disposed || !db || db.readonly || db.isClosed?.() || rt.readOnly?.() !== undefined) return true
+    if (typeof db.assertWritable === 'function') {
+      try {
+        db.assertWritable()
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return true
+        throw error
+      }
+    }
+    return false
+  }
+  const hasDispatchLease = (db, dispatchLease) => {
+    if (isStopped(db)) return false
+    if (dispatchLease !== undefined && typeof rt.assertTeamWriteLease === 'function') {
+      try {
+        rt.assertTeamWriteLease(dispatchLease)
+      } catch (error) {
+        if (isWriteLeaseLossError(error)) return false
+        throw error
+      }
+    }
+    return isCurrentCoordHandle(db)
   }
 
   /** @type {Map<string, {retryId:string, timer:NodeJS.Timeout}>} workId -> bounded transient retry timer */
@@ -1096,6 +1219,7 @@ export function install(rt) {
     if (typeof coordDb.close === 'function') {
       const original = coordDb.close
       coordDb.close = function wrappedClose(...args) {
+        if (!disposed) transientRetryRestoreNeeded = true
         for (const workId of [...transientRetryTimers.keys()]) clearTransientRetryTimer(workId)
         return original.apply(this, args)
       }
@@ -1144,10 +1268,16 @@ export function install(rt) {
       try {
         coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
       } catch (error) {
-        if (isWriteLeaseLossError(error)) return
+        if (isWriteLeaseLossError(error)) {
+          transientRetryRestoreNeeded = true
+          return
+        }
         throw error
       }
-      if (isStopped(coordDb)) return
+      if (isStopped(coordDb)) {
+        transientRetryRestoreNeeded = true
+        return
+      }
       try {
         const latest = coordDb.getWork(workId)
         if (latest?.status !== 'paused'
@@ -1158,7 +1288,11 @@ export function install(rt) {
           queueMicrotask(() => void kickScheduler({ workId }))
         }
       } catch (error) {
-        if (!isStopped(coordDb) && !isWriteLeaseLossError(error)) rt.warn?.('ds-bot: transient retry for work %s failed: %s', workId, error?.message ?? error)
+        if (isStopped(coordDb) || isWriteLeaseLossError(error)) {
+          transientRetryRestoreNeeded = true
+        } else {
+          rt.warn?.('ds-bot: transient retry for work %s failed: %s', workId, error?.message ?? error)
+        }
       }
     }, boundedDelay)
     timer.unref?.()
@@ -1242,6 +1376,11 @@ export function install(rt) {
     }
   }
   queueMicrotask(restoreTransientRetries)
+  const offAdopted = rt.onAdopted?.(() => {
+    if (disposed) return
+    transientRetryRestoreNeeded = true
+    queueMicrotask(restoreTransientRetries)
+  })
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {
@@ -1466,6 +1605,8 @@ export function install(rt) {
     if (typeof workId !== 'string' || workId === ''
       || typeof idempotencyKey !== 'string' || idempotencyKey === ''
       || typeof continuationToken !== 'string' || continuationToken === '') return
+    const dispatchLease = rt.teamWriteLease?.()
+    if (!hasDispatchLease(coordDb, dispatchLease)) return
     const flushKey = preStepContinuationKey(sessionId, source)
     if (pendingContinuationFlushes.has(flushKey)) return
     const run = (async () => {
@@ -1474,12 +1615,12 @@ export function install(rt) {
       // this very event. Yielding first makes the flush observe the complete live batch.
       await Promise.resolve()
       try {
-        if (isStopped(coordDb)) return
+        if (!hasDispatchLease(coordDb, dispatchLease)) return
         const session = liveSessionForFlush(sessionId)
         if (session === undefined) return
         const flushed = await ctx.sessions?.flush?.(session)
         if (flushed === false) return
-        if (!isStopped(coordDb)) {
+        if (hasDispatchLease(coordDb, dispatchLease)) {
           dropPendingContinuation(coordDb, workId, idempotencyKey, continuationToken)
           preStepAcceptedContinuations.delete(flushKey)
         }
@@ -1518,7 +1659,8 @@ export function install(rt) {
   const continuationPumps = new Map()
   async function pumpDirectContinuation(workId, wantedKey) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    if (isStopped(coordDb)) return { sent: false, held: false, stopped: true }
+    const dispatchLease = rt.teamWriteLease?.()
+    if (!hasDispatchLease(coordDb, dispatchLease)) return { sent: false, held: false, stopped: true }
     const pumpKey = `${workId}:${wantedKey ?? '*'}`
     const existing = continuationPumps.get(pumpKey)
     if (existing !== undefined) return existing
@@ -1554,7 +1696,15 @@ export function install(rt) {
       beginWorkDispatch(workId)
       try {
         await rt.ensureCapabilities?.(item.sessionId)
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseUncommittedClaim(coordDb, claim)
+          return { sent: false, held: false, stopped: true }
+        }
         const agent = await rt.resolveAgent(item.sessionId)
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseUncommittedClaim(coordDb, claim)
+          return { sent: false, held: false, stopped: true }
+        }
         const latest = coordDb.getWork(workId)
         if (!latest || latest.status !== 'running' || latest.claimToken !== claim.claimToken || latest.activeDeliveryKey !== claim.deliveryKey) {
           if (activeClaims.get(item.sessionId)?.claimToken === claim.claimToken) {
@@ -1563,20 +1713,48 @@ export function install(rt) {
           }
           return { sent: false, held: true, status: latest?.status }
         }
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseUncommittedClaim(coordDb, claim)
+          return { sent: false, held: false, stopped: true }
+        }
         agent.followup(createUserMessage({
           content: item.content,
           source: { ...source, coordClaimToken: claim.claimToken, coordDeliveryKey: claim.deliveryKey },
         }), { idempotencyKey: item.idempotencyKey })
         enqueued = true
         await ctx.sessions?.flush?.(agent.session)
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseClaimRecord(item.sessionId, claim)
+          return { sent: false, held: false, stopped: true }
+        }
       } catch (error) {
-        if (!enqueued) releaseUncommittedClaim(coordDb, claim)
-        else markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
+        if (!enqueued) {
+          releaseUncommittedClaim(coordDb, claim)
+          if (isStopped(coordDb) || isWriteLeaseLossError(error)) return { sent: false, held: false, stopped: true }
+        } else {
+          if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
+            releaseClaimRecord(item.sessionId, claim)
+            return { sent: false, held: false, stopped: true }
+          }
+          try {
+            markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
+          } catch (markError) {
+            if (!isWriteLeaseLossError(markError)) throw markError
+          }
+        }
         return { sent: false, held: true, error }
       } finally {
         endWorkDispatch(workId)
       }
-      markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
+        releaseClaimRecord(item.sessionId, claim)
+        return { sent: false, held: false, stopped: true }
+      }
+      try {
+        markPendingContinuationEnqueued(coordDb, workId, item.idempotencyKey, item.continuationToken, claim)
+      } catch (markError) {
+        if (!isWriteLeaseLossError(markError)) throw markError
+      }
       return { sent: true, held: false }
     })().finally(() => {
       if (continuationPumps.get(pumpKey) === run) continuationPumps.delete(pumpKey)
@@ -2083,6 +2261,7 @@ export function install(rt) {
       throw error
     }
     if (isStopped(coordDb)) return { swept: 0, kicked: false }
+    restoreTransientRetries()
     let recoveredRunning = 0
     if (pumping === null) {
       try {
@@ -2174,7 +2353,7 @@ export function install(rt) {
   const markWorkDeliveredPairs = (workOrId, throughSeq, sessionId, { consumesInbox } = {}) => {
     if (typeof rt.markPairExchangeDelivered !== 'function') return
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
-    if (!coordDb || coordDb.isClosed?.()) return
+    if (!coordDb || coordDb.isClosed?.() || isStopped(coordDb)) return
     const work = typeof workOrId === 'string' ? coordDb.getWork(workOrId) : workOrId
     if (!work) return
     if (consumesInbox === false) return
@@ -2195,7 +2374,8 @@ export function install(rt) {
 
   async function dispatchClaimedWork(claim, { onError, syncCallerWaiting = false } = {}) {
     const coordDb = rt.coordDb
-    if (isStopped(coordDb)) return 'stopped'
+    const dispatchLease = rt.teamWriteLease?.()
+    if (!hasDispatchLease(coordDb, dispatchLease)) return 'stopped'
     const { work, claimToken, claimedRevision, claimedInboxSeq, unreadMessages, notes } = claim
     // Group-relay-managed room_call / room_caller works are orchestrated by `groups.js`, never raw-dispatched.
     if (work.kind === 'room_work' && work.originKind === 'group') {
@@ -2295,12 +2475,12 @@ export function install(rt) {
     let sendAttempted = false
     try {
       await rt.ensureCapabilities?.(sessionId)
-      if (isStopped(coordDb)) {
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
       const agent = await rt.resolveAgent(sessionId)
-      if (isStopped(coordDb)) {
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return 'stopped'
       }
@@ -2404,6 +2584,10 @@ export function install(rt) {
         return latestBeforeSend === undefined || ['done', 'failed', 'stopped'].includes(latestBeforeSend.status) ? 'stopped' : 'deferred'
       }
 
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
+        releaseClaimRecord(sessionId, claimRecord)
+        return 'stopped'
+      }
       const useSteer = msgPayload.steer === true && cliCap?.supportsSteer !== false
       sendAttempted = true
       if (useSteer && typeof agent.steer === 'function') {
@@ -2413,10 +2597,18 @@ export function install(rt) {
       }
       enqueued = true
       await ctx.sessions?.flush?.(agent.session)
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
+        releaseClaimRecord(sessionId, claimRecord)
+        return 'stopped'
+      }
       markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
       return 'dispatched'
     } catch (error) {
       if (enqueued) {
+        if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return 'stopped'
+        }
         // Message was already enqueued into DSH live inbox before flush threw:
         // keep activeClaims & coordDb delivery intact (never drop or double-deliver).
         markBatchPairExchangesDelivered(work, unreadMessages, sessionId)
@@ -2427,23 +2619,29 @@ export function install(rt) {
       }
       if (sendAttempted && error && typeof error === 'object') error.sendAttempted = true
       releaseClaimRecord(sessionId, claimRecord)
-      if (isStopped(coordDb) || isWriteLeaseLossError(error)) {
+      if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
         return 'stopped'
       }
       rt.warn?.('ds-bot: dispatching work %s to %s failed: %s', work.workId, sessionId, error?.message ?? error)
       onError?.(work.workId, error)
 
       if (work.kind !== 'foreground' && (isNotFoundSessionError(error) || error?.code === 'bot/unknown')) {
-        if (isStopped(coordDb)) return 'stopped'
+        if (!hasDispatchLease(coordDb, dispatchLease)) return 'stopped'
         const notifyParents = !syncCallerWaiting
-        const res = coordDb.settleWork({
-          workId: work.workId,
-          outcome: 'failed',
-          force: true,
-          notifyParents,
-          summary: String(error?.message ?? error),
-          error: { code: error.code, message: error.message },
-        })
+        let res
+        try {
+          res = coordDb.settleWork({
+            workId: work.workId,
+            outcome: 'failed',
+            force: true,
+            notifyParents,
+            summary: String(error?.message ?? error),
+            error: { code: error.code, message: error.message },
+          })
+        } catch (settleError) {
+          if (isStopped(coordDb) || isWriteLeaseLossError(settleError)) return 'stopped'
+          throw settleError
+        }
         if (res.settled) {
           emitWorkSettled({ outcome: 'failed', notifyParents, ...res })
           for (const wId of [...(res.wokenParents ?? []), ...(res.wokenAskers ?? [])]) pendingWorkIds.add(wId)
@@ -2455,22 +2653,27 @@ export function install(rt) {
       try {
         status = await queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })
       } catch (statusError) {
-        if (isStopped(coordDb) || isWriteLeaseLossError(statusError)) return 'stopped'
+        if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)
-        coordDb.pauseWork(work.workId, {
-          status: 'needs_verification',
-          reason: 'delivery_status_unreadable',
-          detail: {
-            sessionId,
-            deliveryKey,
-            dispatchError: String(error?.message ?? error),
-            statusError: String(statusError?.message ?? statusError),
-          },
-        })
+        try {
+          coordDb.pauseWork(work.workId, {
+            status: 'needs_verification',
+            reason: 'delivery_status_unreadable',
+            detail: {
+              sessionId,
+              deliveryKey,
+              dispatchError: String(error?.message ?? error),
+              statusError: String(statusError?.message ?? statusError),
+            },
+          })
+        } catch (pauseError) {
+          if (isStopped(coordDb) || isWriteLeaseLossError(pauseError)) return 'stopped'
+          throw pauseError
+        }
         return 'paused'
       }
 
-      if (isStopped(coordDb)) return 'stopped'
+      if (!hasDispatchLease(coordDb, dispatchLease)) return 'stopped'
       if (status.status === 'running' || status.status === 'queued') {
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
@@ -2480,7 +2683,12 @@ export function install(rt) {
           error.adoptedLive = true
         }
       } else {
-        coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+        try {
+          coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus: status })
+        } catch (reconcileError) {
+          if (isStopped(coordDb) || isWriteLeaseLossError(reconcileError)) return 'stopped'
+          throw reconcileError
+        }
       }
       return 'reconciled'
     }
@@ -3339,7 +3547,8 @@ export function install(rt) {
       if (isWriteLeaseLossError(error)) return { adopted: false, woken: false }
       throw error
     }
-    if (!coordDb || coordDb.readonly || coordDb.isClosed()) return { adopted: false, woken: false }
+    const dispatchLease = rt.teamWriteLease?.()
+    if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
 
     const key = work.activeDeliveryKey
     const snapshotStillMatches = () => {
@@ -3375,8 +3584,12 @@ export function install(rt) {
     beginWorkDispatch(work.workId)
     try {
       await rt.ensureCapabilities?.(sessionId)
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
+        releaseClaimRecord(sessionId, claimRecord)
+        return { adopted: false, woken: false }
+      }
       const agent = await rt.resolveAgent(sessionId)
-      if (disposed || isStopped(coordDb)) {
+      if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
         return { adopted: false, woken: false }
       }
@@ -3399,6 +3612,10 @@ export function install(rt) {
           releaseClaimRecord(sessionId, claimRecord)
           return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
         }
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return { adopted: false, woken: false }
+        }
         const msg = createUserMessage({ content: parked.content, source: parked.source })
         const caps = dshCapabilities(agent)
         if (caps.idempotency && typeof agent.send === 'function') {
@@ -3409,15 +3626,19 @@ export function install(rt) {
           else agent.followup(msg)
         }
         await ctx.sessions?.flush?.(agent.session)
+        if (!hasDispatchLease(coordDb, dispatchLease)) {
+          releaseClaimRecord(sessionId, claimRecord)
+          return { adopted: false, woken: false }
+        }
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
         return { adopted: true, woken: true }
       }
 
       // Message already left the inbox between cold read and hydration: re-query D2 and reconcile.
       releaseClaimRecord(sessionId, claimRecord)
-      if (isStopped(coordDb)) return { adopted: false, woken: false }
+      if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
       const rechecked = await queryDeliveryStatus(sessionId, { idempotencyKey: key })
-      if (isStopped(coordDb)) return { adopted: false, woken: false }
+      if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
       // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
       // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
       // and never mint a fresh delivery key while the original parked entry may still replay
@@ -3469,30 +3690,38 @@ export function install(rt) {
       return { adopted: reconciled.action === 'adopt_live', woken: false, reconciled }
     } catch (error) {
       releaseClaimRecord(sessionId, claimRecord)
-      if (isStopped(coordDb) || isWriteLeaseLossError(error)) {
+      if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
         return { adopted: false, woken: false }
       }
       rt.warn?.('ds-bot: adopting queued delivery for %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
-      const outcome = coordDb.transaction(() => {
-        if (!snapshotStillMatches()) return undefined
-        if (work.kind !== 'foreground' && isNotFoundSessionError(error)) {
-          return {
-            kind: 'settled',
-            result: coordDb.settleWork({
-              workId: work.workId,
-              outcome: 'failed',
-              force: true,
-              error: { code: error.code ?? 'session/not-found', message: String(error?.message ?? error) },
-            }),
+      let outcome
+      try {
+        outcome = coordDb.transaction(() => {
+          if (!snapshotStillMatches()) return undefined
+          if (work.kind !== 'foreground' && isNotFoundSessionError(error)) {
+            return {
+              kind: 'settled',
+              result: coordDb.settleWork({
+                workId: work.workId,
+                outcome: 'failed',
+                force: true,
+                error: { code: error.code ?? 'session/not-found', message: String(error?.message ?? error) },
+              }),
+            }
           }
-        }
-        coordDb.pauseWork(work.workId, {
-          status: 'needs_verification',
-          reason: 'queued_delivery_adopt_failed',
-          detail: { sessionId, deliveryKey: work.activeDeliveryKey, message: String(error?.message ?? error) },
+          coordDb.pauseWork(work.workId, {
+            status: 'needs_verification',
+            reason: 'queued_delivery_adopt_failed',
+            detail: { sessionId, deliveryKey: work.activeDeliveryKey, message: String(error?.message ?? error) },
+          })
+          return { kind: 'paused' }
         })
-        return { kind: 'paused' }
-      })
+      } catch (fallbackError) {
+        if (isStopped(coordDb) || isWriteLeaseLossError(fallbackError)) {
+          return { adopted: false, woken: false }
+        }
+        throw fallbackError
+      }
       if (outcome?.kind === 'settled' && outcome.result.settled) {
         emitWorkSettled({ outcome: 'failed', ...outcome.result })
       }
@@ -3657,6 +3886,7 @@ export function install(rt) {
 
   ctx.effect?.(() => () => {
     disposed = true
+    offAdopted?.()
     clearRetryTimer()
     clearReconcileTimer()
     idleWatchers.clear()
