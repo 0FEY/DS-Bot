@@ -34,6 +34,8 @@ function lazyPage(load, exportName, { chunkPattern, styles = [], boundary = true
     }, content)
   }
   LazySettingsPage.reset = () => { Lazy.reset() }
+  LazySettingsPage.preload = () => Lazy.preload?.()
+  LazySettingsPage.isLoaded = () => Lazy.isLoaded?.() === true
   return LazySettingsPage
 }
 

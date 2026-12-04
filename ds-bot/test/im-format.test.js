@@ -500,6 +500,39 @@ test('chunkMarkdown trims the edges of a message cut into several chunks', () =>
   for (const chunk of chunks) assert.ok(Array.from(chunk).length <= 60)
 })
 
+test('chunkMarkdown keeps the indentation that starts a chunk', () => {
+  // The cut dropped every leading space of the next chunk, so a line of an indented code
+  // block arrived as prose and a nested list item became a top-level one. Only the
+  // separator the cut landed on -- and the blank lines after it -- belong to the boundary.
+  const intro = 'x'.repeat(90)
+  const code = chunkMarkdown(`${intro}\n    const a = 1;\n    const b = 2;`, 100)
+  assert.deepEqual(code, [intro, '    const a = 1;\n    const b = 2;'])
+  const list = chunkMarkdown(`${intro}\n   - nested a\n   - nested b`, 100)
+  assert.deepEqual(list, [intro, '   - nested a\n   - nested b'])
+})
+
+test('chunkMarkdown drops a CRLF blank run at a cut without eating the next indent', () => {
+  // The cut landed on the first CRLF of a long blank run. Only LF runs were stripped, so
+  // the next chunk started with CRLFs alone and the transport posted a blank message.
+  const intro = 'x'.repeat(1990)
+  const chunks = chunkMarkdown(intro + '\r\n'.repeat(1011) + 'next', 2000)
+  assert.equal(chunks.length, 2)
+  assert.deepEqual(chunks, [intro, 'next'])
+  for (const chunk of chunks) assert.ok(chunk.trim().length > 0, 'a chunk must carry content')
+  // An indented line after a CRLF run keeps its four spaces.
+  const nested = chunkMarkdown(intro + '\r\n'.repeat(1011) + '    next', 2000)
+  assert.deepEqual(nested, [intro, '    next'])
+})
+
+test('chunkMarkdown strips a whole space run when a soft wrap lands inside one line', () => {
+  // The cut fell on the run of spaces between two words, not on a line break. Taking a
+  // single space left six of them starting the next chunk, and CommonMark renders four
+  // leading spaces as an indented code block, so the rest of the sentence changed shape.
+  const chunks = chunkMarkdown(`${'a'.repeat(1998)}       ${'b'.repeat(10)}`, 2000)
+  assert.equal(chunks.length, 2)
+  assert.equal(chunks[1], 'b'.repeat(10))
+})
+
 test('chunkMarkdown never cuts an emoji in half', () => {
   // `limit` is counted in code points but the cut index was used as a UTF-16 offset, so
   // every astral character before it moved the cut one unit early -- onto the middle of
@@ -556,4 +589,29 @@ test('chunkMarkdown measures the halfway separator in the unit the platform coun
   assert.equal(chunks[0], '\u{1F600}'.repeat(600))
   assert.ok(chunks[1].startsWith(link), 'the link is not cut in half')
   for (const chunk of chunks) assert.ok(chunk.length <= 2000, `chunk of ${chunk.length} units exceeds the limit`)
+})
+
+test('chunkMarkdown never posts a message that holds only blanks', () => {
+  // Blank lines written with a full-width space do not match `[ \t]`, so they stayed at
+  // the start of the next chunk and were cut again as a chunk of their own: a transport
+  // that posts every chunk sends an empty message, and Discord rejects it. A cut that
+  // leaves nothing but spaces behind reached the same place.
+  const intro = 'x'.repeat(1990)
+  const full = chunkMarkdown(`${intro}${'\u3000\n'.repeat(1011)}next`, 2000)
+  assert.deepEqual(full, [`${intro}\u3000`, 'next'])
+  const spaces = chunkMarkdown(`${'x'.repeat(1996)}${' '.repeat(10)}`, 2000)
+  assert.equal(spaces.length, 1)
+  assert.ok(spaces[0].trim().length > 0, 'a chunk must carry content')
+  for (const chunk of [...full, ...spaces]) assert.ok(chunk.trim().length > 0)
+})
+
+test('chunkMarkdown drops a very long blank run line by line', () => {
+  // The strip is a backward walk over whole lines rather than `(?:...)+$`: the expression
+  // had to reconsider every split of the run, and a chunk that is nothing but blanks and
+  // spaces made that quadratic in the length of the run.
+  const body = `${'x'.repeat(2990)}${'\r\n'.repeat(30000)}next`
+  assert.deepEqual(chunkMarkdown(body, 3000), ['x'.repeat(2990), 'next'])
+  const blanks = chunkMarkdown(`${'x'.repeat(2990)}${'\n'.repeat(30000)}${' '.repeat(40)}next`, 3000)
+  // The 40 spaces sit on the same line as the content, so they are that line's indent.
+  assert.deepEqual(blanks, ['x'.repeat(2990), `${' '.repeat(40)}next`])
 })

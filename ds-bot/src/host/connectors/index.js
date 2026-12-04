@@ -215,6 +215,8 @@ export function install(rt) {
   // Credential write-back and connection teardown are one serialized mutation
   // per connector. A refresh can otherwise interleave its three async writes
   // with disconnect's deletes and resurrect credentials after the row is gone.
+  const credentialCommits = new Map()
+  const taintedCredentials = new Set()
   const mutateConnector = (id, task) => {
     const previous = connectorMutations.get(id) ?? Promise.resolve()
     const current = previous.catch(() => {}).then(task)
@@ -224,17 +226,29 @@ export function install(rt) {
     return current
   }
 
-  const updateCredentials = (id, task) => {
+  const updateCredentials = (id, task, { barrier = false } = {}) => {
     // The eager bump invalidates any in-flight refresh right away; the terminal
     // bump in finally closes the gap where a refresh started after the eager
     // bump paired the new epoch with pre-mutation credentials, even if the
-    // mutation throws partway through.
+    // mutation throws partway through. When `barrier` is set, the commit barrier
+    // stays active until AFTER the terminal epoch bump so woken readers observe
+    // the post-bump epoch alongside the committed state.
     bumpEpoch(id)
     return mutateConnector(id, async () => {
+      let releaseCommit
+      let commitDone
+      if (barrier) {
+        commitDone = new Promise(resolve => { releaseCommit = resolve })
+        credentialCommits.set(id, commitDone)
+      }
       try {
         return await task()
       } finally {
         bumpEpoch(id)
+        if (barrier) {
+          if (credentialCommits.get(id) === commitDone) credentialCommits.delete(id)
+          releaseCommit()
+        }
       }
     })
   }
@@ -393,16 +407,150 @@ export function install(rt) {
 
   // --- OAuth sign-in ----------------------------------------------------
 
-  const finishTokens = (id, entry, tokens) => updateCredentials(id, async () => {
-    await writeSecret(tokenSecretOf(id), tokens.access_token, `${entry.name} connector`)
-    if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-      await writeSecret(refreshSecretOf(id), tokens.refresh_token, `${entry.name} connector`).catch(() => {})
-    } else if (await keptSecret(refreshSecretOf(id))) {
-      await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) }).catch(() => {})
-    }
+  const finishTokens = async (id, entry, tokens, extra = {}) => {
     const account = await readAccount(id, entry, tokens.access_token).catch(() => undefined)
-    await saveState(id, { account, connectedAt: Date.now(), tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined })
-  })
+    return updateCredentials(id, async () => {
+      if (typeof extra.canCommit === 'function' && !extra.canCommit()) return false
+      await rt.loadSecrets()
+      // Re-verify attempt ownership AFTER `await rt.loadSecrets()` with zero awaits
+      // before our first mutation so a cancel/replacement during loadSecrets aborts cleanly.
+      if (typeof extra.canCommit === 'function' && !extra.canCommit()) return false
+      const purpose = `${entry.name} connector`
+      const prevConnector = state.connectors?.[id]
+      const prevSecrets = {
+        access: rt.secretValue(tokenSecretOf(id)),
+        refresh: rt.secretValue(refreshSecretOf(id)),
+        client: rt.secretValue(clientSecretOf(id)),
+      }
+      const needsWalMarker = extra.oauth !== undefined || extra.client !== undefined
+      const writeSecretDirect = (name, value, hadSecret) => rt.secretEndpoint('secret-set', {
+        name,
+        value,
+        purpose,
+        ...(hadSecret ? {} : { scope: [] }),
+      })
+      let rollbackFailed = false
+      const restoreSecret = async (name, value) => {
+        try {
+          if (value === undefined) {
+            if (rt.secretValue(name) !== undefined) await rt.secretEndpoint('secret-delete', { name })
+          } else if (rt.secretValue(name) !== value) {
+            await writeSecretDirect(name, value, rt.secretValue(name) !== undefined)
+          }
+        } catch {
+          rollbackFailed = true
+        }
+      }
+      const rollback = async () => {
+        // Keep `credentialsTainted: true` in memory BEFORE restoring any secret so
+        // `secrets.js`'s internal `rt.save()` never persists an untainted state row
+        // alongside partially restored secrets. Only clear taint after ALL secrets
+        // have been restored cleanly.
+        if (needsWalMarker) {
+          state.connectors = {
+            ...(state.connectors ?? {}),
+            [id]: { ...(prevConnector ?? {}), credentialsTainted: true },
+          }
+        }
+        await restoreSecret(tokenSecretOf(id), prevSecrets.access)
+        await restoreSecret(refreshSecretOf(id), prevSecrets.refresh)
+        await restoreSecret(clientSecretOf(id), prevSecrets.client)
+        if (!rollbackFailed) {
+          try {
+            if (prevConnector === undefined) {
+              if (state.connectors?.[id] !== undefined) {
+                const next = { ...(state.connectors ?? {}) }
+                delete next[id]
+                state.connectors = next
+                await rt.save()
+              }
+            } else {
+              state.connectors = { ...(state.connectors ?? {}), [id]: prevConnector }
+              await rt.save()
+            }
+          } catch {
+            rollbackFailed = true
+          }
+        }
+        if (rollbackFailed) {
+          taintedCredentials.add(id)
+          if (state.connectors?.[id] !== undefined) {
+            state.connectors = {
+              ...(state.connectors ?? {}),
+              [id]: { ...(prevConnector ?? state.connectors[id]), credentialsTainted: true },
+            }
+            await rt.save().catch(() => {})
+          }
+        }
+      }
+      // Write-ahead taint marker before mutating secrets when pin/client changes:
+      // if the process crashes or rollback fails mid-commit, a cold restart still
+      // sees `credentialsTainted: true` on disk and refuses to send mixed credentials.
+      // If writing the WAL marker itself fails (before any secret changed), restore
+      // in-memory state cleanly without tainting the untouched connection.
+      if (needsWalMarker) {
+        try {
+          await saveState(id, { credentialsTainted: true })
+        } catch (walError) {
+          if (prevConnector === undefined) {
+            if (state.connectors?.[id] !== undefined) {
+              const next = { ...(state.connectors ?? {}) }
+              delete next[id]
+              state.connectors = next
+            }
+          } else if (state.connectors?.[id] !== undefined) {
+            const restored = { ...state.connectors[id] }
+            if (prevConnector.credentialsTainted === true) restored.credentialsTainted = true
+            else delete restored.credentialsTainted
+            state.connectors = { ...(state.connectors ?? {}), [id]: restored }
+          }
+          throw walError
+        }
+        if (typeof extra.canCommit === 'function' && !extra.canCommit()) {
+          await rollback()
+          return false
+        }
+      }
+      // Point of no return: claim exclusive commit phase synchronously (zero awaits
+      // before the first secret write) so external cancel/re-sign-in waits for this
+      // commit barrier instead of interleaving inside the secrets queue.
+      extra.onCommitStart?.()
+      try {
+        await writeSecretDirect(tokenSecretOf(id), tokens.access_token, prevSecrets.access !== undefined)
+        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
+          await writeSecretDirect(refreshSecretOf(id), tokens.refresh_token, prevSecrets.refresh !== undefined)
+        } else if (prevSecrets.refresh !== undefined) {
+          await rt.secretEndpoint('secret-delete', { name: refreshSecretOf(id) })
+        }
+        let clientPatch
+        if (extra.client !== undefined) {
+          const { clientSecret, ...clientRest } = extra.client
+          if (typeof clientSecret === 'string' && clientSecret !== '') {
+            await writeSecretDirect(clientSecretOf(id), clientSecret, prevSecrets.client !== undefined)
+          } else if (prevSecrets.client !== undefined) {
+            await rt.secretEndpoint('secret-delete', { name: clientSecretOf(id) })
+          }
+          clientPatch = clientRest
+        }
+        const nextRow = {
+          ...state.connectors?.[id],
+          account,
+          connectedAt: Date.now(),
+          tokenExpiresAt: Number.isFinite(tokens.expires_in) ? Date.now() + tokens.expires_in * 1000 : undefined,
+          ...(extra.oauth !== undefined ? { oauth: extra.oauth } : {}),
+          ...(clientPatch !== undefined ? { client: clientPatch } : {}),
+        }
+        delete nextRow.credentialsTainted
+        state.connectors = { ...(state.connectors ?? {}), [id]: nextRow }
+        await rt.save()
+        taintedCredentials.delete(id)
+        return true
+      } catch (error) {
+        await rollback()
+        throw error
+      }
+    }, { barrier: true })
+  }
 
   async function readAccount(id, entry, token) {
     if (entry.whoami === undefined) return undefined
@@ -422,13 +570,25 @@ export function install(rt) {
     try { listener.close(() => resolve()) } catch { resolve() }
   })
 
-  async function endPending(id, status) {
+  async function endPending(id, status, expectedPending) {
+    // If an external cancel/re-sign-in arrives after `finishTokens` already crossed
+    // its point of no return into secret writes, wait for the commit barrier to
+    // settle before tearing down so it cannot interleave with the secrets queue.
+    if (expectedPending === undefined) {
+      while (pendings.get(id)?.committing === true && credentialCommits.has(id)) {
+        await credentialCommits.get(id)
+      }
+    }
     const pending = pendings.get(id)
+    if (expectedPending !== undefined && pending !== expectedPending) return false
     pendings.delete(id)
     if (pending?.timer !== undefined) clearTimeout(pending.timer)
-    await closeListener(pending?.listener)
+    // Update status synchronously before awaiting listener teardown so a newer
+    // attempt started while sockets drain can never have its status clobbered.
     if (status !== undefined) statuses.set(id, status)
     else statuses.delete(id)
+    await closeListener(pending?.listener)
+    return true
   }
 
   // The loopback server for the browser flow: fixed port first, else a random one.
@@ -469,64 +629,100 @@ export function install(rt) {
     }
   }
 
-  async function startBrowserFlow(id, entry, pending) {
+  async function startBrowserFlow(id, entry, pending, expectedPending) {
     const bound = pending.listener === undefined
       ? await loopback(({ code, state, iss, error, errorDescription }) => completeBrowser(id, { code, state, iss, error, errorDescription }))
       : pending
     const { listener, fixed, redirectUri } = bound
     // A reused listener arrives with the replaced attempt's timeout, which would
     // otherwise end this one when it fires.
-    const { timer: previousTimer, ...rest } = pending
+    const { timer: previousTimer, pendingClient: explicitClient, ...rest } = pending
     if (previousTimer !== undefined) clearTimeout(previousTimer)
-    if (stopped) {
-      await closeListener(listener)
+    if (stopped || (expectedPending !== undefined && pendings.get(id) !== expectedPending)) {
+      if (pending.listener === undefined) await closeListener(listener)
       return
     }
-    pendings.set(id, { ...rest, listener, fixed, redirectUri })
+    const attempt = { ...rest, listener, fixed, redirectUri }
+    pendings.set(id, attempt)
     try {
+      // Wait for any in-flight credential+pin commit so we never pair an older
+      // `saved.client` scope with a freshly written `clientSecret`.
+      while (credentialCommits.has(id)) {
+        await credentialCommits.get(id)
+      }
+      if (stopped || pendings.get(id) !== attempt) {
+        if (stopped) await endPending(id, undefined, attempt)
+        return
+      }
       const saved = state.connectors?.[id]
-      const persist = (client) => updateCredentials(id, async () => {
-        const { clientSecret, ...clientRest } = client
-        if (clientSecret !== undefined) await writeSecret(clientSecretOf(id), clientSecret, `${entry.name} connector`)
-        await saveState(id, { client: clientRest })
-      })
-      const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, saved?.client ? { ...saved.client, clientSecret: rt.secretValue(clientSecretOf(id)) } : undefined, { persist })
-      if (stopped) {
-        await endPending(id)
+      // Never backfill `saved.oauth` onto a legacy client that lacks its own trust
+      // scope: older releases persisted `saved.oauth` during `beginSignIn()` before
+      // code exchange, so it may point at a different AS than `clientSecret`.
+      // If a prior commit crashed or failed rollback (in memory or persisted on disk),
+      // treat stored client credentials as tainted.
+      const tainted = taintedCredentials.has(id) || saved?.credentialsTainted === true
+      const storedClient = explicitClient ?? (!tainted && saved?.client ? {
+        ...saved.client,
+        clientSecret: rt.secretValue(clientSecretOf(id)),
+      } : undefined)
+      // Hold any newly registered or selected client in memory until token
+      // exchange succeeds so a cancelled or failed re-sign-in never overwrites
+      // the active connection's client or secret.
+      let registeredClient
+      const persist = async (client) => { registeredClient = client }
+      const resolved = await oauth.resolveClient(entry, pending.discovery, redirectUri, fixed, storedClient, { persist })
+      if (stopped || pendings.get(id) !== attempt) {
+        if (stopped) await endPending(id, undefined, attempt)
         return
       }
       if (resolved === null) {
-        const timer = setTimeout(() => void expire(id), SIGN_IN_TIMEOUT_MS)
+        const timer = setTimeout(() => void expire(id, attempt), SIGN_IN_TIMEOUT_MS)
         timer.unref?.()
-        pendings.set(id, { ...rest, listener, fixed, redirectUri, timer })
+        attempt.timer = timer
         statuses.set(id, { state: 'needs-client', owner: 'sign-in' })
         return
       }
-      // Refresh needs to know which client signed in; DCR already persisted its result.
-      if (resolved.via !== 'dcr') await updateCredentials(id, () => saveState(id, { client: { via: resolved.via, clientId: resolved.clientInformation.client_id } }))
+      const trustScope = oauth.clientTrustScope(pending.discovery)
+      const pendingClient = registeredClient ?? (resolved.via === 'dcr' && storedClient !== undefined
+        ? {
+          ...storedClient,
+          ...trustScope,
+          via: 'dcr',
+          clientId: resolved.clientInformation.client_id,
+          ...(resolved.clientInformation.client_secret !== undefined ? { clientSecret: resolved.clientInformation.client_secret } : {}),
+        }
+        : {
+          via: resolved.via,
+          clientId: resolved.clientInformation.client_id,
+          ...(resolved.via !== 'cimd' && resolved.via !== 'catalog' && resolved.clientInformation.client_secret !== undefined ? { clientSecret: resolved.clientInformation.client_secret } : {}),
+          ...trustScope,
+        })
       const stateParam = randomBytes(16).toString('base64url')
       const { url, codeVerifier } = await oauth.beginBrowser(pending.discovery, resolved.clientInformation, redirectUri, { state: stateParam })
-      if (stopped) {
-        await endPending(id)
+      if (stopped || pendings.get(id) !== attempt) {
+        if (stopped) await endPending(id, undefined, attempt)
         return
       }
-      const timer = setTimeout(() => void expire(id), SIGN_IN_TIMEOUT_MS)
+      const timer = setTimeout(() => void expire(id, attempt), SIGN_IN_TIMEOUT_MS)
       timer.unref?.()
-      pendings.set(id, {
-        ...rest, kind: 'browser', listener, fixed, redirectUri, codeVerifier, expectedState: stateParam,
+      Object.assign(attempt, {
+        kind: 'browser',
+        codeVerifier,
+        expectedState: stateParam,
         clientInformation: resolved.clientInformation,
+        pendingClient,
         row: { kind: 'browser', url },
         timer,
       })
       statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     } catch (error) {
-      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' }, attempt)
       throw error
     }
   }
 
-  async function expire(id) {
-    await endPending(id, { state: 'off', error: 'Sign-in timed out', owner: 'sign-in' })
+  async function expire(id, expectedPending) {
+    await endPending(id, { state: 'off', error: 'Sign-in timed out', owner: 'sign-in' }, expectedPending)
   }
 
   async function completeBrowser(id, result) {
@@ -537,11 +733,28 @@ export function install(rt) {
       if (result.state !== pending.expectedState) throw new Error('The sign-in answer did not match this attempt (state mismatch). Try again.')
       const entry = entryFor(id)
       const tokens = await oauth.exchange(pending.discovery, pending.clientInformation, { code: result.code, codeVerifier: pending.codeVerifier, redirectUri: pending.redirectUri, iss: result.iss ?? undefined })
-      await endPending(id)
-      await finishTokens(id, entry, tokens)
+      // Re-confirm this attempt was not cancelled or superseded while `exchange()`
+      // was in flight so a late callback can never overwrite credentials or wipe a
+      // newer sign-in attempt.
+      if (stopped || pendings.get(id) !== pending) return
+      const oauthPin = pending.pendingOauth ?? (pending.discovery ? {
+        authorizationServerUrl: pending.discovery.authorizationServerUrl,
+        resource: pending.discovery.resource,
+        scope: pending.discovery.scope,
+        issuer: typeof pending.discovery.metadata?.issuer === 'string' ? pending.discovery.metadata.issuer : undefined,
+        tokenEndpointOrigin: oauth.tokenEndpointOrigin(pending.discovery.authorizationServerUrl, pending.discovery.metadata),
+      } : undefined)
+      const committed = await finishTokens(id, entry, tokens, {
+        oauth: oauthPin,
+        client: pending.pendingClient,
+        canCommit: () => !stopped && pendings.get(id) === pending,
+        onCommitStart: () => { pending.committing = true },
+      })
+      if (!committed) return
+      await endPending(id, undefined, pending)
       await sync(true)
     } catch (error) {
-      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' }, pending)
     }
   }
 
@@ -584,26 +797,38 @@ export function install(rt) {
     if (entry.auth.kind !== 'oauth') throw new Error('This connector does not sign in')
     if (rt.readOnly() !== undefined) throw new Error(rt.readOnly())
     await rt.loadSecrets()
+    const currentStatus = statuses.get(id)
+    const previousStatus = pendings.get(id)?.previousStatus
+      ?? (currentStatus?.owner === 'refresh' ? currentStatus : undefined)
     if (pendings.has(id)) await endPending(id)
+    const marker = { previousStatus }
+    pendings.set(id, marker)
     statuses.set(id, { state: 'connecting', owner: 'sign-in' })
     try {
       // GitHub's own flow: device code through github.com, no discovery.
       if (entry.auth.client?.deviceFlow === true) {
-        await startDeviceFlow(id, entry, {})
+        await startDeviceFlow(id, entry, { previousStatus })
         return
       }
       const remote = entry.remote?.url
       if (remote === undefined) throw new Error('This connector has no server address')
       if (insecure(remote)) throw new Error('Connector addresses must start with https://')
       const discovery = await oauth.discover(remote)
-      if (stopped) return
+      if (stopped || pendings.get(id) !== marker) return
       if (discovery.metadata === undefined) throw new Error('This service does not publish OAuth sign-in metadata')
-      await updateCredentials(id, () => saveState(id, { oauth: { authorizationServerUrl: discovery.authorizationServerUrl, resource: discovery.resource, scope: discovery.scope } }))
-      if (stopped) return
-      await startBrowserFlow(id, entry, { discovery })
+      // Hold the prospective pin on the pending sign-in session in memory; it
+      // is committed atomically with the new tokens once authorization finishes,
+      // so a cancelled or failed re-sign-in leaves the existing pin untouched.
+      const pendingOauth = {
+        authorizationServerUrl: discovery.authorizationServerUrl,
+        resource: discovery.resource,
+        scope: discovery.scope,
+        issuer: typeof discovery.metadata.issuer === 'string' ? discovery.metadata.issuer : undefined,
+        tokenEndpointOrigin: oauth.tokenEndpointOrigin(discovery.authorizationServerUrl, discovery.metadata),
+      }
+      await startBrowserFlow(id, entry, { discovery, pendingOauth, previousStatus }, marker)
     } catch (error) {
-      await endPending(id)
-      statuses.set(id, { state: 'error', error: reason(error), owner: 'sign-in' })
+      await endPending(id, { state: 'error', error: reason(error), owner: 'sign-in' }, marker)
     }
   }
 
@@ -611,22 +836,31 @@ export function install(rt) {
   function refreshConnector(id) {
     if (refreshes.has(id)) return refreshes.get(id)
     const job = (async () => {
-      const saved = state.connectors?.[id]
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         await rt.loadSecrets()
         return false
       }
+      // Wait for any in-flight `finishTokens()` credential+pin commit to finish
+      // (or roll back) so a refresh can never mix newly written secrets with an
+      // older OAuth pin.
+      while (credentialCommits.has(id)) {
+        await credentialCommits.get(id)
+      }
+      const saved = state.connectors?.[id]
+      if (taintedCredentials.has(id) || saved?.credentialsTainted === true) {
+        statuses.set(id, { state: 'needs-sign-in', error: reason(oauth.lockError()), owner: 'refresh' })
+        return false
+      }
       const refresh = rt.secretValue(refreshSecretOf(id))
+      const storedClientSecret = rt.secretValue(clientSecretOf(id))
+      const epoch = epochOf(id)
       let path = saved?.client?.via ?? 'inferred'
       if (refresh === undefined || saved?.oauth === undefined) {
         statuses.set(id, { state: 'needs-sign-in', owner: 'refresh' })
         rt.warn('ds-bot: connector %s token refresh failed (client: %s; missing refresh token or OAuth metadata)', id, path)
         return false
       }
-      // A credential mutation while the token request is in flight must make
-      // the whole refresh stale before any rotated credential is written back.
-      const epoch = epochOf(id)
       try {
         const discovery = await oauth.rediscover(saved.oauth)
         if (epochOf(id) !== epoch) {
@@ -648,9 +882,18 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh failed (client: %s; no OAuth client)', id, path)
           return false
         }
-        const secret = rt.secretValue(clientSecretOf(id))
+        const secret = clientVia !== 'cimd' && clientVia !== 'catalog' ? storedClientSecret : undefined
+        const storedClientForScope = saved.client !== undefined
+          ? { ...saved.client, ...(secret !== undefined ? { clientSecret: secret } : {}) }
+          : undefined
+        if (storedClientForScope !== undefined && clientVia !== 'cimd' && clientVia !== 'catalog' && !oauth.clientScopeMatches(storedClientForScope, discovery)) {
+          throw oauth.lockError()
+        }
         const client = { client_id: clientId, ...(secret !== undefined ? { client_secret: secret } : {}) }
-        const tokens = await oauth.refreshTokens(discovery, client, refresh, { scope: saved.oauth.scope })
+        const tokens = await oauth.refreshTokens(discovery, client, refresh, {
+          scope: saved.oauth.scope,
+          expectedTokenEndpointOrigin: saved.oauth.tokenEndpointOrigin ?? oauth.originOf(saved.oauth.authorizationServerUrl),
+        })
         if (epochOf(id) !== epoch) {
           rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
           return false
@@ -710,9 +953,14 @@ export function install(rt) {
           rt.warn('ds-bot: connector %s token refresh discarded: the connection changed while it was in flight', id)
           return false
         }
-        if (oauth.invalidGrant(error)) statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
-        else statuses.set(id, { state: 'error', error: reason(error), owner: 'refresh' })
-        rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
+        if (error?.code === 'oauth-lock') {
+          statuses.set(id, { state: 'needs-sign-in', error: reason(error), owner: 'refresh' })
+        } else if (oauth.invalidGrant(error)) {
+          statuses.set(id, { state: 'needs-sign-in', error: 'Sign in again', owner: 'refresh' })
+        } else {
+          statuses.set(id, { state: 'error', error: reason(error), owner: 'refresh' })
+        }
+        rt.warn('ds-bot: connector %s token refresh failed (client: %s; %s)', id, path, error?.code === 'oauth-lock' ? 'oauth-lock' : oauth.invalidGrant(error) ? 'invalid_grant' : 'refresh error')
         return false
       }
     })().finally(() => refreshes.delete(id))
@@ -1060,6 +1308,7 @@ export function install(rt) {
       await updateCredentials(entry.id, async () => {
         await endPending(entry.id)
         await dropSecrets(entry.id)
+        taintedCredentials.delete(entry.id)
         if (state.connectors?.[entry.id] !== undefined) {
           delete state.connectors[entry.id]
           await rt.save()
@@ -1078,14 +1327,17 @@ export function install(rt) {
     },
     async 'connector-cancel'(body) {
       const entry = known(body.id)
+      const previous = pendings.get(entry.id)?.previousStatus
       const mount = mounts.get(entry.id)
       const next = !hasCredential(entry.id)
         ? { state: 'off' }
-        : mount !== undefined && mount.fiber === undefined
-          ? { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' }
-          : mount?.connecting === true
-            ? { state: 'connecting', owner: 'mount' }
-            : undefined
+        : previous?.owner === 'refresh'
+          ? previous
+          : mount !== undefined && mount.fiber === undefined
+            ? { state: 'error', error: mount.error ?? 'Could not connect', owner: 'mount' }
+            : mount?.connecting === true
+              ? { state: 'connecting', owner: 'mount' }
+              : undefined
       await endPending(entry.id, next)
       return connectorsView()
     },
@@ -1115,14 +1367,17 @@ export function install(rt) {
       const secretRefInput = typeof body.secretRef === 'string' ? body.secretRef.trim() : typeof body.clientSecretRef === 'string' ? body.clientSecretRef.trim() : ''
       const rawClientSecret = typeof body.clientSecret === 'string' && body.clientSecret.trim() !== '' ? body.clientSecret.trim() : undefined
       if (secretRefInput !== '' || (rawClientSecret !== undefined && matchSecretRefs(rawClientSecret).length > 0)) throw new Error(HTTP_SECRET_REF_ERROR)
-      await updateCredentials(entry.id, async () => {
-        if (rawClientSecret !== undefined) await writeSecret(clientSecretOf(entry.id), rawClientSecret, `${entry.name} connector`)
-        await saveState(entry.id, { client: { via: 'manual', clientId } })
-      })
       const pending = pendings.get(entry.id)
-      if (pending !== undefined && pending.discovery !== undefined) {
-        await startBrowserFlow(entry.id, entry, pending)
+      if (pending === undefined || pending.discovery === undefined) {
+        throw new Error('Start sign-in before entering a client ID')
       }
+      const pendingClient = {
+        via: 'manual',
+        clientId,
+        ...(rawClientSecret !== undefined ? { clientSecret: rawClientSecret } : {}),
+        ...oauth.clientTrustScope(pending.discovery),
+      }
+      await startBrowserFlow(entry.id, entry, { ...pending, pendingClient }, pending)
       return connectorsView()
     },
     async 'connector-set'(body) {
@@ -1130,7 +1385,9 @@ export function install(rt) {
       const patch = {}
       if (body.readOnly !== undefined) patch.readOnly = body.readOnly === true
       if (Array.isArray(body.offFor)) patch.offFor = [...new Set(body.offFor.filter(id => rt.botOf(id) !== undefined))]
-      await saveState(entry.id, patch)
+      // Share the per-connector mutation queue with credential commits/rollbacks so
+      // a failing WAL write or rollback can never overwrite a concurrent readOnly/offFor update.
+      await mutateConnector(entry.id, () => saveState(entry.id, patch))
       rt.reapplyToolMasks?.()
       return connectorsView()
     },

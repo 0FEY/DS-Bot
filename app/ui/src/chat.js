@@ -4,6 +4,7 @@ import { chatOfSession } from '../../../ds-bot/src/client/draft-keep.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { TextSelectionAction } from '../../../ds-bot/src/client/text-annotation.js'
+import { writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { Transcript, adaptRoomItem, adaptRoomItems, mergeIncrementalItems, mergeLatestPage } from './chat-transcript.js'
 import {
   ComposerArea,
@@ -84,16 +85,39 @@ const selectionHostT = key => (key === 'quote.add' ? t('Quote') : t(key))
 
 function selectionElementOf(node) {
   if (!node) return null
-  return node.nodeType === 1 ? node : node.parentElement ?? null
+  if (node.nodeType === 1) return node
+  if (node.parentElement) return node.parentElement
+  return node.parentNode?.nodeType === 1 ? node.parentNode : null
 }
 
-const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, containerRef, insertQuoteRef, disabled, actions, useRoster }) {
+function isMacPlatform() {
+  return typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+}
+
+async function copySelectedText(text) {
+  if (!text) return false
+  try {
+    const ok = await writeClipboard(text)
+    if (ok !== false) return true
+  } catch { /* fall through to navigator.clipboard */ }
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* ignore */ }
+  return false
+}
+
+export const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, containerRef, insertQuoteRef, canQuote = true, actions, useRoster }) {
   const [selection, setSelection] = useState(null)
   const [box, setBox] = useState(null)
   const hostRef = useRef(null)
   const seqRef = useRef(0)
+  const interactingRef = useRef(false)
 
   const dismiss = useCallback(() => {
+    interactingRef.current = false
     setSelection(null)
     setBox(null)
   }, [])
@@ -108,6 +132,12 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     return selection?.text ?? null
   }, [selection])
 
+  const readCopyText = useCallback(() => {
+    const raw = window.getSelection?.()?.toString?.() ?? ''
+    if (raw.trim() !== '') return raw
+    return selection?.rawText ?? selection?.text ?? null
+  }, [selection])
+
   const inputActions = useMemo(() => {
     const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
     return { insertQuote, insertAnnotation: insertQuote }
@@ -118,7 +148,7 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     const pad = 12
     const vw = window.innerWidth || 1280
     const vh = window.innerHeight || 800
-    const measuredW = hostRef.current?.offsetWidth || 160
+    const measuredW = hostRef.current?.offsetWidth || 210
     const measuredH = hostRef.current?.offsetHeight || 36
     const centerX = rect.left + rect.width / 2
     const left = Math.max(pad, Math.min(vw - measuredW - pad, Math.round(centerX - measuredW / 2)))
@@ -127,65 +157,81 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     return { left, top }
   }, [])
 
-  const interactingRef = useRef(false)
   const hasSelection = selection !== null
 
   useEffect(() => {
     interactingRef.current = false
     dismiss()
-  }, [sessionId, disabled, dismiss])
+  }, [sessionId, dismiss])
+
+  const readContainerSelection = useCallback(() => {
+    const container = containerRef.current
+    const sel = window.getSelection?.()
+    if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) return null
+    const rawText = sel.toString()
+    const text = rawText.trim()
+    if (text === '') return null
+    const range = sel.getRangeAt(0)
+    const anchorEl = selectionElementOf(range.startContainer)
+    const focusEl = selectionElementOf(range.endContainer)
+    if (!anchorEl || !focusEl || !container.contains(anchorEl) || !container.contains(focusEl)) return null
+    if (anchorEl.closest?.('input, textarea, [contenteditable="true"]') || focusEl.closest?.('input, textarea, [contenteditable="true"]')) return null
+    const rect = range.getBoundingClientRect()
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null
+    const quotable = Boolean(anchorEl.closest?.('[data-text-interaction-source]') && focusEl.closest?.('[data-text-interaction-source]'))
+    return {
+      text,
+      rawText,
+      quotable,
+      rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height },
+    }
+  }, [containerRef])
 
   useEffect(() => {
-    if (disabled || typeof document === 'undefined' || typeof window === 'undefined') return undefined
+    if (typeof document === 'undefined' || typeof window === 'undefined') return undefined
     const isInHost = (node) => Boolean(hostRef.current && node && hostRef.current.contains(node))
     const capture = (event) => {
+      if (event?.type === 'mouseup' && (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform()))) return
       if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
-      const container = containerRef.current
-      const sel = window.getSelection?.()
-      if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) {
+      const found = readContainerSelection()
+      if (!found) {
         dismiss()
         return
       }
-      const text = sel.toString().trim()
-      if (text === '') {
-        dismiss()
-        return
-      }
-      const range = sel.getRangeAt(0)
-      const anchorEl = selectionElementOf(range.startContainer)
-      const focusEl = selectionElementOf(range.endContainer)
-      if (!anchorEl || !focusEl || !container.contains(anchorEl) || !container.contains(focusEl)) {
-        dismiss()
-        return
-      }
-      if (!anchorEl.closest?.('[data-text-interaction-source]') || !focusEl.closest?.('[data-text-interaction-source]')) {
-        dismiss()
-        return
-      }
-      const rect = range.getBoundingClientRect()
-      if (!rect || (rect.width === 0 && rect.height === 0)) {
-        dismiss()
-        return
-      }
-      const nextRect = { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height }
       setSelection((prev) => {
-        if (prev && prev.text === text && Math.abs(prev.rect.top - nextRect.top) < 2 && Math.abs(prev.rect.left - nextRect.left) < 2) {
+        if (event?.type !== 'mouseup'
+          && prev
+          && prev.text === found.text
+          && prev.rawText === found.rawText
+          && prev.quotable === found.quotable
+          && Math.abs(prev.rect.top - found.rect.top) < 2
+          && Math.abs(prev.rect.left - found.rect.left) < 2) {
           return prev
         }
         seqRef.current += 1
-        return { key: seqRef.current, text, rect: nextRect }
+        return { key: seqRef.current, text: found.text, rawText: found.rawText, rect: found.rect, quotable: found.quotable }
       })
+    }
+    // Never preventDefault on contextmenu so the OS/browser native right-click menu
+    // opens with full system actions (Look Up, Copy, Speech, Services, etc.). Hide
+    // the floating pill bar so it does not overlap the native menu.
+    const onContextMenu = (event) => {
+      if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
+      setSelection(prev => (prev ? null : prev))
+      setBox(prev => (prev ? null : prev))
     }
     document.addEventListener('mouseup', capture)
     document.addEventListener('keyup', capture)
+    document.addEventListener('contextmenu', onContextMenu)
     return () => {
       document.removeEventListener('mouseup', capture)
       document.removeEventListener('keyup', capture)
+      document.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [disabled, containerRef, dismiss])
+  }, [containerRef, dismiss, readContainerSelection])
 
   useEffect(() => {
-    if (!hasSelection || disabled || typeof document === 'undefined' || typeof window === 'undefined') {
+    if (!hasSelection || typeof document === 'undefined' || typeof window === 'undefined') {
       interactingRef.current = false
       return undefined
     }
@@ -195,6 +241,8 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
         interactingRef.current = true
         return
       }
+      // Keep selection intact on right-click so the native OS context menu receives it.
+      if (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform())) return
       interactingRef.current = false
       setSelection(prev => (prev ? null : prev))
       setBox(prev => (prev ? null : prev))
@@ -222,7 +270,7 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
       document.removeEventListener('focusin', onFocusIn, true)
       scroller?.removeEventListener('scroll', onScroll)
     }
-  }, [hasSelection, disabled, containerRef, dismiss])
+  }, [hasSelection, containerRef, dismiss])
 
   useLayoutEffect(() => {
     if (!selection) { setBox(null); return undefined }
@@ -232,7 +280,7 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
     return () => window.removeEventListener('resize', reposition)
   }, [selection, place])
 
-  if (!selection || disabled || typeof document === 'undefined' || !document.body) return null
+  if (!selection || typeof document === 'undefined' || !document.body) return null
   const style = box ? { left: `${box.left}px`, top: `${box.top}px` } : { left: `${Math.max(12, Math.round(selection.rect.left))}px`, top: `${Math.max(12, Math.round(selection.rect.top - 44))}px`, visibility: 'hidden' }
   return createPortal(
     h('div', { ref: hostRef, className: 'dsb-selection-host', style },
@@ -241,12 +289,15 @@ const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, con
         sessionId,
         dismiss,
         readText,
+        readCopyText,
         clearSelection,
         inputActions,
         useSession: useSelectionSession,
         useRoster,
         actions,
         t: selectionHostT,
+        onCopy: copySelectedText,
+        canQuote: Boolean(canQuote && selection.quotable !== false),
       })),
     document.body,
   )
@@ -748,11 +799,11 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     })) : transcript,
   classicData ? null : composer,
   classicData && !viewingSubagent ? h(ClassicStatsFooter, { data: classicData }) : null,
-  !subagentReadOnly && !readOnly && !traceActive ? h(TextSelectionOverlay, {
+  !traceActive ? h(TextSelectionOverlay, {
     sessionId: composerSessionId,
     containerRef: scroller,
     insertQuoteRef,
-    disabled: locked,
+    canQuote: !subagentReadOnly && !readOnly && !locked,
     actions,
     useRoster: hooks.useRoster,
   }) : null)

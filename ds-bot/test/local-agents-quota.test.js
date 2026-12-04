@@ -68,6 +68,46 @@ test('Antigravity quota puts weekly and five-hour windows in the same model grou
   })
 })
 
+test('Antigravity quota keeps nested groups separate from each other and flat entries', async t => {
+  const reset = '2030-06-01T12:00:00Z'
+  const groups = [
+    { name: 'Example', description: 'First plan', buckets: [
+      { window: 'weekly', remaining_fraction: 0, reset_time: reset },
+      { window: '5h', disabled: true, remaining_fraction: 0.5 },
+    ] },
+    { label: 'Example', window: 'weekly', remaining_fraction: 1 },
+    { name: 'Example', description: 'Second plan', buckets: [
+      { window: '5h', remaining_fraction: 0.25, reset_time: '1970-01-01T00:00:00Z' },
+    ] },
+    { label: 'Example', description: 'Legacy plan', window: '5h' },
+  ]
+  const { path } = fakeAgy(t, `console.log(JSON.stringify(${JSON.stringify({ command: { data: { groups } } })}))`)
+  assert.deepEqual(await probeAntigravityQuota(path), {
+    status: 'ok',
+    groups: [
+      { label: 'Example', description: 'First plan', windows: [
+        { window: 'weekly', remainingFraction: 0, resetAt: Date.parse(reset), disabled: false },
+        { window: '5h', remainingFraction: null, resetAt: null, disabled: true },
+      ] },
+      { label: 'Example', description: 'Legacy plan', windows: [
+        { window: 'weekly', remainingFraction: 1, resetAt: null, disabled: false },
+        { window: '5h', remainingFraction: null, resetAt: null, disabled: false },
+      ] },
+      { label: 'Example', description: 'Second plan', windows: [
+        { window: '5h', remainingFraction: 0.25, resetAt: null, disabled: false },
+      ] },
+    ],
+  })
+})
+
+test('Antigravity quota rejects malformed buckets even when the group has a window', async t => {
+  for (const buckets of [null, {}, [{ window: 'weekly' }, { window: ' ' }]]) {
+    const groups = [{ name: 'Example', window: '5h', buckets }]
+    const { path } = fakeAgy(t, `console.log(JSON.stringify(${JSON.stringify({ command: { data: { groups } } })}))`)
+    assert.deepEqual(await probeAntigravityQuota(path), { status: 'error', error: 'invalid-response' })
+  }
+})
+
 test('Antigravity quota does not return raw CLI output on failure', async t => {
   const invalid = fakeAgy(t, 'console.log("not a quota response")')
   const failed = fakeAgy(t, 'console.error("raw CLI error"); process.exit(1)')
@@ -81,5 +121,9 @@ process.on('SIGTERM', () => {})
 setInterval(() => {}, 1000)`)
   assert.deepEqual(await probeAntigravityQuota(path, { timeoutMs: 2000 }), { status: 'error', error: 'timeout' })
   const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
-  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  // On Windows the timeout can return while taskkill is still reaping the CLI.
+  await t.waitFor(
+    () => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `CLI PID ${pid} should have exited`),
+    { timeout: 5_000 },
+  )
 })

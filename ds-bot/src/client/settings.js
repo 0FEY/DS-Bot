@@ -3,7 +3,9 @@ import { isMainOf } from './sources.js'
 import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CloseIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PersonIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
 import { IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium } from './dsh-primitives.js'
 import { AdminStar, BotAvatar, RoomAvatar } from './mark.js'
-import { settingsOwnsKeyboard, useEscape } from './overlay-hooks.js'
+import { AgentBadge } from './agent-badge.js'
+import { modelLine } from './bot-models-page.js'
+import { settingsOwnsKeyboard, useCloseLayer, useEscape } from './overlay-hooks.js'
 export { settingsOwnsKeyboard }
 import { Choice, Segmented, SelectMenu, SettingRow as SetRow, SettingSection as SetSection, Switch } from './ui/controls.js'
 import { useGlide } from './motion.js'
@@ -12,6 +14,7 @@ import { FeedbackIcon } from './feedback.js'
 import { SettingsTour, canAutoStartTour, hasSectionTour, markTourSeen } from './settings-tour.js'
 import { FolderMenu } from './folder-menu.js'
 import { ModelMenu } from './model-menu.js'
+import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { isLocalRoute } from './agent-routes.js'
 import { noteClientError } from './diagnostics.js'
 import { requestWindowReload } from './reload-action.js'
@@ -159,6 +162,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
   const prefs = roster.prefs ?? {}
   const readOnly = Boolean(roster?.readOnly)
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === 'agent')
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
   const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(openAdvanced))
   useEffect(() => { if (openAdvanced) setAdvancedOpen(true) }, [openAdvanced])
   const advancedSummary = [t('Memory'), t('Background work')].join(' · ')
@@ -166,8 +170,7 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
     // In Agent mode, keep the way back to Bot mode visible at the top.
     inAgentMode ? h(SetSection, { key: 'mode', title: t('Mode') },
       h(SetRow, { label: t('Bot mode') }, h('button', { type: 'button', className: 'bt-send bt-soft-sm', onClick: () => actions.setSurface('bot') }, t('Switch')))) : null,
-    h(SetSection, { key: 'basics', title: t('Basics') },
-      basicDsh.includes('language') ? dshItem(dsh, 'language') : null,
+    h(SetSection, { key: 'new-bots', title: t('New Bots') },
       h(SetRow, { label: t('Default model'), className: 'bt-set-model', tour: 'default-model' },
         h(ModelMenu, {
           bot: { id: 'new-bots', name: t('New Bots'), model: isLocalRoute(prefs.defaultBotModel) ? undefined : prefs.defaultBotModel },
@@ -176,6 +179,15 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
           onPick: ref => run(actions.setPrefs({ defaultBotModel: ref })),
         }),
         prefs.defaultBotModel ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ defaultBotModel: null })) }, t('Reset')) : null),
+      h(SetRow, { label: t('Agent preset'), className: 'bt-set-model' },
+        h(AgentPresetMenu, {
+          value: prefs.defaultBotPreset, presets, dsBotDefault, error: presetError,
+          onRefresh: refreshPresets, onPick: defaultBotPreset => run(actions.setPrefs({ defaultBotPreset })),
+          wide: true, disabled: readOnly,
+        }),
+        prefs.defaultBotPreset ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly, onClick: () => run(actions.setPrefs({ defaultBotPreset: null })) }, t('Reset')) : null)),
+    h(SetSection, { key: 'basics', title: t('Basics') },
+      basicDsh.includes('language') ? dshItem(dsh, 'language') : null,
       h(SetRow, { label: t('Enter sends message') },
         h(Switch, { label: t('Enter sends message'), on: prefs.enterToSend !== false, disabled: readOnly, onChange: enterToSend => run(actions.setPrefs({ enterToSend })) })),
       !basicDsh.includes('composer-enter')
@@ -459,9 +471,13 @@ function BotsPage({ roster, actions, run }) {
         h('span', { className: 'bt-set-bot' },
           h(BotAvatar, { bot, size: 28, badge: false, live: false }),
           h('span', { className: 'bt-row-title' }, bot.name),
+          bot.engine ? h(AgentBadge, { engine: bot.engine }) : null,
           bot.role ? h('span', { className: 'bt-tag' }, bot.role) : null,
           isMainOf(roster, bot.id) ? h('span', { className: 'bt-tag' }, t('Main Bot')) : null,
-          bot.hidden && !isMainOf(roster, bot.id) ? h('span', { className: 'bt-tag' }, t('Hidden')) : null),
+          bot.hidden && !isMainOf(roster, bot.id) ? h('span', { className: 'bt-tag' }, t('Hidden')) : null,
+          bot.private === true ? h('span', { className: 'bt-tag' }, t('Private')) : null,
+          bot.blocked !== undefined ? h('span', { className: 'bt-tag', 'data-tone': 'warn' }, t('Needs fix')) : null),
+        h('span', { className: 'bt-set-hint bt-set-bot-model' }, modelLine(bot, roster)),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon))))),
     h(KeptPrivateSection, { key: 'kept', roster, actions, run, Section: SetSection, Row: SetRow }),
   ]
@@ -558,6 +574,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     close()
   }, [palette, close])
   useEscape(onEscape, !leaving)
+  useCloseLayer(onEscape, !leaving)
   // Search sits over the page; a walkthrough under way ends when the user opens it, since
   // the walkthrough keeps the keyboard to its own card.
   const paletteRef = useRef(palette)

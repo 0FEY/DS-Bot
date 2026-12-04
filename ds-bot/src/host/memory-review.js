@@ -529,10 +529,14 @@ export function installReview(rt, memory) {
     const blockedThrough = live.memoryReviewBlockedThrough
     const cursor = (await cursorsAsync())[seen.key]
     const since = blockedThrough === undefined ? cursor : Math.max(cursor ?? 0, blockedThrough)
+    // Lines that could not be recovered now are not passed over: the place stays, and
+    // the next review tries again.
     if (since !== undefined) {
-      await rt.backfillGroupLog?.(live.id, since).catch((error) => {
+      const recovered = await rt.backfillGroupLog?.(live.id, since).then(() => true, (error) => {
         rt.warn('ds-bot: the log of group "%s" could not be recovered: %s', live.name, error?.message ?? error)
+        return false
       })
+      if (recovered === false) return
     }
     // Fail closed if the group ledger cannot be read: never advance reviewed.json over a gap.
     const keptLines = await rt.groupLinesAfter(live.id, since)

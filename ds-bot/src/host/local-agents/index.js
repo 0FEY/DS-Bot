@@ -163,8 +163,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (splitProfileRoute(route)?.baseRoute === baseRoute) clearProfileProbe(route)
     }
   }
-  async function scan() {
-    await refreshSearchDirs()
+  async function scan(options) {
+    await refreshSearchDirs(options)
     if (disposed) return []
     for (const route of Object.keys(ENGINES)) {
       const spec = ENGINES[route]
@@ -691,7 +691,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
       case 'local-agent-refresh': {
         adapter.dropModelCache()
-        await scan()
+        await scan({ force: true })
         await rt.catalog?.({ fresh: true })
         return freshList({ forceSignIn: true, forceVersion: true })
       }

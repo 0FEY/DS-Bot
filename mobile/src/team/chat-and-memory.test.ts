@@ -29,7 +29,7 @@ test('room rollover makes history reachable after an exhausted first part', () =
   const cursor = { part: 0 }
   const rolled = refreshChatHistory(first, cursor, roomHeadPart(cursor))
   assert.notEqual(rolled, first)
-  assert.deepEqual(rolled, { cursor, part: 1, loading: false })
+  assert.deepEqual(rolled, { cursor, head: 1, loading: false })
 })
 
 test('room refresh preserves paging progress within a part but replaces it on rollover', () => {
@@ -44,7 +44,19 @@ test('room refresh preserves paging progress within a part but replaces it on ro
   const newerPart = { part: 1 }
   const rolled = refreshChatHistory(history, newerPart, roomHeadPart(newerPart))
   assert.notEqual(rolled, history)
-  assert.deepEqual(rolled, { cursor: newerPart, part: 2, loading: false })
+  assert.deepEqual(rolled, { cursor: newerPart, head: 2, loading: false })
+})
+
+test('bot handoff replaces an exhausted cursor with the previous-part cursor', () => {
+  const first = createChatHistory(null, 'session-1')
+  const previousPart = { part: 0 }
+  const rolled = refreshChatHistory(first, previousPart, 'session-2')
+  assert.notEqual(rolled, first)
+  assert.equal(rolled.cursor, previousPart)
+
+  rolled.cursor = null
+  assert.equal(refreshChatHistory(rolled, previousPart, 'session-2'), rolled)
+  assert.equal(rolled.cursor, null)
 })
 
 test('memorySummaryText extracts string text from real host { text, at } summary objects', () => {

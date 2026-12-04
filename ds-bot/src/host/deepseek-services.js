@@ -53,6 +53,9 @@ export function normalizeServices(input) {
   if (input?.ocr === true) out.ocr = true
   if (input?.tts === 'deepseek' || input?.tts === 'system') out.tts = input.tts
   if (VOICES.includes(input?.voice)) out.voice = input.voice
+  // `asr` is a boolean flag, not a service default: absent reads as enabled so an
+  // upgrade never silences a dictation selection the user already made.
+  if (input?.asr === true || input?.asr === false) out.asr = input.asr
   return out
 }
 const servicePrefs = rt => ({ ...defaultServices(), ...normalizeServices(rt.state?.prefs?.deepseekServices) })
@@ -346,6 +349,14 @@ export function install(rt) {
       async cancel() {},
     },
     async transcribe(input, signal) {
+      // Fail closed even when the speech Remote still selects this provider: the
+      // UI saves `off` first and only then tries to move the selection, so a failed
+      // or never-attempted move — or a direct configure — must not spend the key.
+      // Cold start loads first, the same guarantee the status and config endpoints carry.
+      await rt.load?.()
+      if (servicePrefs(rt).asr === false) {
+        throw new Error('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.')
+      }
       if (asrReady !== true) {
         const key = await refreshAsrKey()
         if (asrReady !== true && key.configured !== true) {
@@ -684,6 +695,10 @@ export function install(rt) {
       speech: {
         registered: asrRegistration === 'registered',
         providerId: ASR_PROVIDER_ID,
+        // Absent preference reads as enabled: dictation only ever runs after the
+        // user selects this recognizer, so nothing is silently on — and nothing
+        // an upgrade writes turns an existing selection off.
+        enabled: prefs.asr !== false,
         configured: key.configured,
         ready: asrRegistration === 'registered' && key.configured === true && asrReady === true,
         reason: speechService === false ? 'This DSH has no speech-to-text service (voice input is not mounted)'
@@ -717,6 +732,11 @@ export function install(rt) {
       if (body.voice === null) delete next.voice
       else if (TTS_VOICES.includes(body.voice)) next.voice = body.voice
       else throw invalid(`voice must be ${TTS_VOICES.join(' or ')} or null`)
+    }
+    if (Object.hasOwn(body, 'asr')) {
+      if (body.asr === null) delete next.asr
+      else if (body.asr === true || body.asr === false) next.asr = body.asr
+      else throw invalid('asr must be true, false or null')
     }
     const cleaned = normalizeServices(next)
     if (Object.keys(cleaned).length === 0) delete rt.state.prefs.deepseekServices
