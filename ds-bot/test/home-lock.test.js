@@ -894,8 +894,9 @@ test('real 2-process concurrent stale-lock reclaim race never produces two holde
     return {
       ready,
       claimed,
-      go: () => child.stdin.write('GO\n'),
+      go: () => { if (!child.stdin.destroyed) child.stdin.write('GO\n') },
       release: () => { if (isLocked && !child.stdin.destroyed) child.stdin.end('RELEASE\n') },
+      kill: () => { if (child.exitCode === null && child.signalCode === null) try { child.kill() } catch {} },
       done,
     }
   }
@@ -911,15 +912,21 @@ test('real 2-process concurrent stale-lock reclaim race never produces two holde
     utimesSync(lockPath, old, old)
     const r1 = startRacer()
     const r2 = startRacer()
-    await Promise.all([r1.ready, r2.ready])
-    r1.go()
-    r2.go()
-    // Keep any winner holding the lock until BOTH racers have finished `claim()`,
-    // so a slower Windows child can never observe an already-released lock and falsely win.
-    await Promise.all([r1.claimed, r2.claimed])
-    r1.release()
-    r2.release()
-    const results = await Promise.all([r1.done, r2.done])
+    let results
+    try {
+      await Promise.all([r1.ready, r2.ready])
+      r1.go()
+      r2.go()
+      // Keep any winner holding the lock until BOTH racers have finished `claim()`,
+      // so a slower Windows child can never observe an already-released lock and falsely win.
+      await Promise.all([r1.claimed, r2.claimed])
+      r1.release()
+      r2.release()
+      results = await Promise.all([r1.done, r2.done])
+    } finally {
+      r1.kill()
+      r2.kill()
+    }
     const winners = results.filter(r => r.won)
     const losers = results.filter(r => !r.won)
     assert.equal(winners.length, 1, `round ${round}: expected exactly 1 winner, got ${JSON.stringify(results)}`)

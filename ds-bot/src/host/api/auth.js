@@ -42,7 +42,7 @@ function readJson(path, fallback) {
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
 
-function renameSyncWithRetry(temp, target, { attempts = 5 } = {}) {
+function renameSyncWithRetry(temp, target, { attempts = 8 } = {}) {
   let lastError
   for (let i = 0; i < attempts; i += 1) {
     try {
@@ -59,24 +59,11 @@ function renameSyncWithRetry(temp, target, { attempts = 5 } = {}) {
 
 function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
-  const payload = `${JSON.stringify(data, null, 2)}\n`
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
   try {
-    writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temp, 0o600) } catch { /* windows */ }
-    try {
-      renameSyncWithRetry(temp, path)
-    } catch (error) {
-      // On Windows, a concurrent in-process async read (from fs.watch reload) or
-      // AV scanner holds a share-read handle that blocks MoveFileExW (EPERM/EACCES/EBUSY)
-      // while the main thread is busy inside this synchronous writer; writing in place
-      // succeeds without deadlocking the event loop.
-      if (process.platform === 'win32' && RENAME_RETRY_CODES.has(error?.code)) {
-        writeFileSync(path, payload, { encoding: 'utf8', mode: 0o600 })
-      } else {
-        throw error
-      }
-    }
+    renameSyncWithRetry(temp, path)
   } finally {
     // Never strand a temp file next to the token store when the rename fails.
     try { if (existsSync(temp)) rmSync(temp, { force: true }) } catch { /* best-effort */ }
@@ -429,21 +416,23 @@ export function createApiAuth(rt) {
   // error (Windows file locks) or a torn parse must NEVER wipe the in-memory
   // token set: it is the last good snapshot and dropping it would revoke every
   // token and kill active SSE streams.
-  const loadTokensSync = () => {
+  const readTokensSyncResult = () => {
     try {
-      return JSON.parse(readFileSync(tokensPath, 'utf8'))
+      return { ok: true, raw: JSON.parse(readFileSync(tokensPath, 'utf8')) }
     } catch (error) {
-      return error?.code === 'ENOENT' ? [] : tokens
+      return error?.code === 'ENOENT' ? { ok: true, raw: [] } : { ok: false, raw: tokens }
     }
   }
 
-  const loadTokensAsync = async () => {
+  const readTokensAsyncResult = async () => {
     try {
-      return JSON.parse(await readFile(tokensPath, 'utf8'))
+      return { ok: true, raw: JSON.parse(await readFile(tokensPath, 'utf8')) }
     } catch (error) {
-      return error?.code === 'ENOENT' ? [] : tokens
+      return error?.code === 'ENOENT' ? { ok: true, raw: [] } : { ok: false, raw: tokens }
     }
   }
+
+  const loadTokensSync = () => readTokensSyncResult().raw
 
   const loadUsageSync = () => {
     try {
@@ -495,7 +484,8 @@ export function createApiAuth(rt) {
     if (currentStat === null || sameTokensStat(currentStat, lastTokensStat)) return
     syncingTokens = true
     try {
-      const raw = loadTokensSync()
+      const { ok, raw } = readTokensSyncResult()
+      if (!ok) return
       appliedReloadGen = ++tokenReloadGen
       lastTokensStat = currentStat
       applyLoadedTokens(raw)
@@ -507,7 +497,8 @@ export function createApiAuth(rt) {
   const reloadTokens = () => {
     loadUsageSync()
     const statBefore = statTokensSync()
-    const raw = loadTokensSync()
+    const { ok, raw } = readTokensSyncResult()
+    if (!ok) return tokens
     appliedReloadGen = ++tokenReloadGen
     if (statBefore !== null) lastTokensStat = statBefore
     return applyLoadedTokens(raw)
@@ -519,8 +510,8 @@ export function createApiAuth(rt) {
     const seqBefore = tokenMutationSeq
     const gen = ++tokenReloadGen
     const statBefore = await statTokensAsync()
-    const raw = await loadTokensAsync()
-    if (seqBefore !== tokenMutationSeq || gen < appliedReloadGen) return tokens
+    const { ok, raw } = await readTokensAsyncResult()
+    if (!ok || seqBefore !== tokenMutationSeq || gen < appliedReloadGen) return tokens
     appliedReloadGen = gen
     if (statBefore !== null) lastTokensStat = statBefore
     return applyLoadedTokens(raw)
