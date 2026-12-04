@@ -29,6 +29,8 @@ function start(config = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   const workspaces = new Map()
   Object.assign(ctx, {
     llm: {
@@ -50,7 +52,20 @@ function start(config = {}) {
       create: async () => ({ sessionId: `s${++sessions}` }),
       resolveAgent: async sessionId => ({ agent: { session: { id: sessionId, seq: (history[sessionId]?.at(-1)?.seq ?? 0) + 1 }, followup: message => sent.push({ sessionId, message }) } }),
       selectModel: async () => {},
-      prompt: async request => sent.push({ sessionId: request.sessionId, prompt: request }),
+      prompt: async (request) => {
+        sent.push({ sessionId: request.sessionId, prompt: request })
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'user/message',
+          seq: events.length + 1,
+          data: { id: `m-${events.length + 1}`, content: request.content, source: { kind: 'user', rpcId: request.requestId } },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
+        return { accepted: true }
+      },
       page: async ({ address, beforeSeq, maxMessages }) => {
         const all = (history[address.sessionId] ?? []).filter(event => beforeSeq === undefined || event.seq < beforeSeq)
         const events = maxMessages === undefined ? all : all.slice(-maxMessages)
@@ -58,7 +73,7 @@ function start(config = {}) {
       },
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   const routes = {}
   const register = ctx.connection.fetch.register

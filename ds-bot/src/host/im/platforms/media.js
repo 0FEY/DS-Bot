@@ -35,6 +35,40 @@ export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args),
   }
 }
 
+// boundedFetch above leaves every call that already carries a signal — the
+// adapters' `stopping.signal` — with no timeout at all, so a hung send or a
+// hung handshake stalled a chat's queue or a reconnect loop forever. timedFetch
+// is the same head wait bounded on top of any caller signal: the timeout fires
+// on its own clock and a caller abort (the adapter stopping) still lands at
+// once, and the caller tells them apart by its own signal being aborted — a
+// timeout surfaces as a retryable TimeoutError while a stop surfaces as stopped.
+// The timer is a plain setTimeout (not AbortSignal.timeout) so tests with
+// mocked timers can drive it, and it is disarmed as soon as the head arrives.
+//
+// The signal handed to fetch is an AbortSignal.any composite, not the
+// controller's own signal: fetch ties the caller-visible signal to the response
+// body too, so the parent must stay connected past the head — a stalled body
+// read has to keep honoring the caller's own deadline (mediaSignal's) and the
+// adapter's stop. Forwarding the parent into the controller by hand did the
+// opposite: the `finally` below disconnected the listener the moment the head
+// arrived, and a body that never finished ignored both. The composite is
+// already aborted when the parent is, keeps the parent's exact reason, and
+// registers nothing to clean up — the `finally` only disarms the timer, which
+// bounds the head wait alone because the composite of an aborted controller
+// never fires again once the timer is cleared.
+export async function timedFetch(fetchImpl, url, init, timeoutMs = FETCH_TIMEOUT_MS) {
+  const parent = init?.signal ?? undefined
+  const controller = new AbortController()
+  const signal = parent === undefined ? controller.signal : AbortSignal.any([parent, controller.signal])
+  const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
+  timer.unref?.()
+  try {
+    return await fetchImpl(url, { ...init, signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function isHttpUrl(raw) {
   try {
     const { protocol } = new URL(String(raw ?? ''))

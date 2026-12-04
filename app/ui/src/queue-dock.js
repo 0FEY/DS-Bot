@@ -58,6 +58,7 @@ export function DesktopQueueDock({
     return h(UserMessageText, {
       text: normalized,
       interactive: false,
+      parseQuotes: !props?.facts?.collapseWhitespace && !props?.ellipsis,
     })
   }, [])
 
