@@ -515,3 +515,84 @@ test('revoking an unrelated app does not cancel another app Always grant in flig
   assert.equal(rt.botOf('w1').computer?.apps?.['com.apple.Other'], undefined)
   save.restore()
 })
+
+test('takeover during driver session init aborts gate, keeps user control, and never calls next()', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const sessionHold = deferred()
+  const sessionStarted = deferred()
+  let observedSignal
+  ctx.tools = {
+    get: (name) => name === 'cua_driver_native__start_session'
+      ? { execute: async (_args, exec) => { observedSignal = exec.signal; sessionStarted.resolve(); await sessionHold.promise } }
+      : undefined,
+  }
+  let reachedNext = false
+  const pending = gate(
+    { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-driver-takeover' },
+    async () => { reachedNext = true; return 'allowed' },
+  )
+  await sessionStarted.promise
+  assert.equal(await rt.computerEndpoint('takeover', { botId: 'w1' }), true)
+  assert.equal(observedSignal?.aborted, true)
+  sessionHold.resolve()
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.equal(reachedNext, false)
+  assert.equal(rt.computerLive().bots.w1.state, 'user')
+  assert.equal(rt.computerLive().leases.length, 0)
+})
+
+test('stop all cancels an idle Bot awaiting driver session init before it reaches next()', async (t) => {
+  const { ctx, rt, gate } = await boot(t, { level: 'full' })
+  const sessionHold = deferred()
+  const sessionStarted = deferred()
+  let observedSignal
+  ctx.tools = {
+    get: (name) => name === 'cua_driver_native__start_session'
+      ? { execute: async (_args, exec) => { observedSignal = exec.signal; sessionStarted.resolve(); await sessionHold.promise } }
+      : undefined,
+  }
+  let reachedNext = false
+  const pending = gate(
+    { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-driver-stop-all' },
+    async () => { reachedNext = true; return 'allowed' },
+  )
+  await sessionStarted.promise
+  assert.equal(rt.computerLive().bots.w1?.state ?? 'idle', 'idle')
+  assert.equal(rt.computerLive().leases.length, 0)
+  assert.equal(await rt.computerEndpoint('stop', { all: true }), true)
+  assert.equal(observedSignal?.aborted, true)
+  sessionHold.resolve()
+  const outcome = await pending
+  assert.equal(outcome.kind, 'deny')
+  assert.equal(reachedNext, false)
+  assert.equal(rt.computerLive().leases.length, 0)
+})
+
+test('revoking app B with a shared executable path does not cancel distinct-ID app A Always grant in flight', async (t) => {
+  const sharedPath = '/usr/local/bin/shared-runtime'
+  const grantB = { name: 'AppB', id: 'com.example.appB', path: sharedPath, grantedAt: 1 }
+  const { ctx, rt } = await boot(t, { level: 'background', apps: { 'com.example.appB': grantB } })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const save = controlTransactionalSaves(rt)
+  const answering = consent({
+    agent: { id: 'w1', session: { id: 'w1' } },
+    questions: [{
+      id: 'cua-app-access',
+      intent: { subject: { name: 'AppA', id: 'com.example.appA', executablePath: sharedPath } },
+      options: [],
+    }],
+  }, async () => assert.fail('computerConsent should answer'))
+  await waitFor(() => Object.keys(rt.computerLive().asks).length === 1)
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'always' }), true)
+  await save.started
+  const revokingB = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.example.appB' })
+  save.release()
+  const answer = await answering
+  assert.equal(await revokingB, true)
+  assert.equal(answer.answers[0].selected[0], 'Allow for this session')
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.example.appA']?.id, 'com.example.appA')
+  assert.equal(rt.botOf('w1').computer?.apps?.['com.example.appB'], undefined)
+  save.restore()
+})

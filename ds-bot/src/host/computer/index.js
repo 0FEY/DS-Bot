@@ -178,6 +178,8 @@ export function install(rt) {
   const holds = new Map()
   /** @type {Map<string, {botId:string, sessionId:string, appKey?:string, abort:AbortController}>} callId -> in-flight call */
   const inFlight = new Map()
+  /** @type {Set<{botId:string, sessionId:string, callId?:string, appKey?:string, abort:AbortController}>} calls awaiting pre-execute consent or driver setup */
+  const pendingGates = new Set()
   /** @type {Map<string, string>} callId -> unsaved-always notice from pre-execute consent */
   const pendingNotices = new Map()
   const PENDING_NOTICES_MAX = 100
@@ -275,12 +277,15 @@ export function install(rt) {
   const appEpochKey = (botId, appKey) => `${botEpochKey(botId)}\0${appKey}`
   const botStopEpochOf = botId => botStopEpochs.get(botEpochKey(botId)) ?? 0
   const appRevokeEpochOf = (botId, appKey) => appRevokeEpochs.get(appEpochKey(botId, appKey)) ?? 0
-  const revokeKeysOf = (app) => [...new Set([
-    nonEmpty(app?.key),
-    nonEmpty(app?.id),
-    nonEmpty(app?.path),
-    nonEmpty(app?.executablePath),
-  ].filter(key => key !== undefined))]
+  const revokeKeysOf = (app) => {
+    const id = nonEmpty(app?.id)
+    const path = id === undefined ? (nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)) : undefined
+    return [...new Set([
+      nonEmpty(app?.key),
+      id,
+      path,
+    ].filter(key => key !== undefined))]
+  }
   const captureRevokeEpochs = (botId, app) => {
     const apps = Object.create(null)
     for (const key of revokeKeysOf(app)) apps[key] = appRevokeEpochOf(botId, key)
@@ -479,6 +484,7 @@ export function install(rt) {
     }
     leases.releaseAll()
     for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
+    for (const { abort } of pendingGates) abort.abort(new Error('Computer use was turned off'))
     refreshComputer()
   }
   async function teardownProvider() {
@@ -1534,6 +1540,20 @@ export function install(rt) {
     if (app !== undefined && isProtectedApp({ name: app.name, id: app.id ?? (app.tentative === true ? app.name : undefined), path: app.path ?? (app.tentative === true ? app.name : undefined) })) {
       return { kind: 'deny', reason: `${bot.name} cannot use ${app.name}: that application is protected.` }
     }
+    const gateStopEpoch = botStopEpochOf(bot.id)
+    const gateInterruptedReason = (gateSignal) => {
+      const currentBot = rt.botOf(bot.id)
+      if (controlOf(bot.id).state === 'user') {
+        return `The user is operating the computer for ${currentBot?.name ?? bot.name}. Wait until they hand it back.`
+      }
+      if (botStopEpochOf(bot.id) !== gateStopEpoch) {
+        return 'The computer-use action was stopped before it could start.'
+      }
+      if (gateSignal?.aborted || exec.signal?.aborted) {
+        return 'The computer-use action was cancelled before it could start.'
+      }
+      return undefined
+    }
     let handoffConsent
     // Every refusal is decided before a lease is taken.
     if (call.provider === 'cua' && app !== undefined && app.tentative !== true) {
@@ -1578,13 +1598,28 @@ export function install(rt) {
         handoffConsent = verdict.consent
         if (verdict.notice !== undefined) notePendingNotice(exec.callId, verdict.notice)
       }
-      injectDriverSession(exec, call, bot.id)
-      await ensureDriverSession(exec, call)
-      await ensureDriverCursorOff(exec, bot.id)
+      const beforeDriverSetup = gateInterruptedReason()
+      if (beforeDriverSetup !== undefined) return { kind: 'deny', reason: beforeDriverSetup }
+      const gateAbort = new AbortController()
+      const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort }
+      const previousSignal = exec.signal
+      exec.signal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
+      pendingGates.add(gate)
+      try {
+        injectDriverSession(exec, call, bot.id)
+        await ensureDriverSession(exec, call)
+        const afterDriverSession = gateInterruptedReason(gateAbort.signal)
+        if (afterDriverSession !== undefined) return { kind: 'deny', reason: afterDriverSession }
+        await ensureDriverCursorOff(exec, bot.id)
+        const afterCursorOff = gateInterruptedReason(gateAbort.signal)
+        if (afterCursorOff !== undefined) return { kind: 'deny', reason: afterCursorOff }
+      } finally {
+        pendingGates.delete(gate)
+        exec.signal = previousSignal
+      }
     }
-    if (exec.signal?.aborted) {
-      return { kind: 'deny', reason: 'The computer-use action was cancelled before it could start.' }
-    }
+    const interrupted = gateInterruptedReason()
+    if (interrupted !== undefined) return { kind: 'deny', reason: interrupted }
     const handoffLevelReason = levelRefusalReason(bot.id, call, bot.name)
     if (handoffLevelReason !== undefined) return { kind: 'deny', reason: handoffLevelReason }
     const requiresAppAuth = app !== undefined && app.unknown !== true && (call.provider !== 'cua' || app.tentative !== true)
@@ -1612,25 +1647,26 @@ export function install(rt) {
         return { kind: 'deny', reason: `${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using ${app.name}. Try a different app, or wait until it is done.` }
       }
     }
+    const currentCtl = controlOf(bot.id)
     if (call.kind === 'foreground') {
       const held = leases.holderOfForeground()
       if (held !== undefined && held.botId !== bot.id) {
         return { kind: 'deny', reason: `${rt.botOf(held.botId)?.name ?? 'Another Bot'} is using the foreground. Wait until it is done.` }
       }
-      if (Date.now() >= ctl.allowForegroundUntil && userBusy()) {
-        ctl.state = 'waiting'
-        ctl.waitingFor = 'user-idle'
+      if (Date.now() >= currentCtl.allowForegroundUntil && userBusy()) {
+        currentCtl.state = 'waiting'
+        currentCtl.waitingFor = 'user-idle'
         return { kind: 'deny', reason: 'The user is using the computer right now, so foreground actions wait. Try again later, or wait until they let you continue.' }
       }
     }
     if (call.kind !== 'observe' && app !== undefined) {
       leases.takeApp(app.key, bot.id, sessionId)
-      ctl.app = app.name
+      currentCtl.app = app.name
     }
     if (call.kind === 'foreground') leases.takeForeground(bot.id, sessionId)
-    if (ctl.state === 'idle' || ctl.state === 'waiting') {
-      ctl.state = 'bot'
-      ctl.waitingFor = undefined
+    if (currentCtl.state === 'idle' || currentCtl.state === 'waiting') {
+      currentCtl.state = 'bot'
+      currentCtl.waitingFor = undefined
     }
     return next()
   })
@@ -1641,6 +1677,11 @@ export function install(rt) {
       if (call.botId !== botId) continue
       if (appKey !== undefined && call.appKey !== appKey) continue
       call.abort.abort(new Error('Stopped'))
+    }
+    for (const gate of pendingGates) {
+      if (gate.botId !== botId) continue
+      if (appKey !== undefined && gate.appKey !== appKey) continue
+      gate.abort.abort(new Error('Stopped'))
     }
   }
   ctx.on('tools/execute', async function computerTrack(exec, next) {
@@ -1998,25 +2039,40 @@ export function install(rt) {
     }
   }
   const revokeApp = async (botId, appKey) => {
+    const collectRevokeAliases = (grantId, grantPath, wantedName) => {
+      const aliases = new Set([appKey])
+      if (grantId !== undefined) aliases.add(grantId)
+      else if (grantPath !== undefined) aliases.add(grantPath)
+      const matchesApp = (app) => {
+        if (app.key === appKey) return true
+        const appId = nonEmpty(app?.id)
+        const appPath = nonEmpty(app?.path) ?? nonEmpty(app?.executablePath)
+        if (appId !== undefined) {
+          if (appId === appKey) return true
+          if (grantId !== undefined) return appId === grantId
+          return false
+        }
+        if (grantId !== undefined) return false
+        if (appPath !== undefined && (appPath === appKey || (grantPath !== undefined && appPath === grantPath))) return true
+        if (grantPath === undefined && !hasStableIdentity(app) && wantedName !== '' && normName(app.name) === wantedName) return true
+        return false
+      }
+      for (const map of sessionApps.values()) {
+        for (const [key, app] of map) {
+          if (!matchesApp(app)) continue
+          aliases.add(key)
+          for (const revokeKey of revokeKeysOf(app)) aliases.add(revokeKey)
+        }
+      }
+      return { aliases, matchesApp }
+    }
     const initialBot = rt.botOf(botId)
     const initialRaw = initialBot?.computer?.apps
     const initialGrant = initialRaw !== null && typeof initialRaw === 'object' && Object.hasOwn(initialRaw, appKey) ? initialRaw[appKey] : undefined
-    const preAliases = new Set([appKey])
     const preId = nonEmpty(initialGrant?.id)
     const prePath = nonEmpty(initialGrant?.path) ?? nonEmpty(initialGrant?.executablePath)
-    if (preId !== undefined) preAliases.add(preId)
-    if (prePath !== undefined) preAliases.add(prePath)
-    for (const map of sessionApps.values()) {
-      for (const [key, app] of map) {
-        if (app.key === appKey || (app.id !== undefined && (app.id === appKey || (preId !== undefined && app.id === preId)))
-          || (app.path !== undefined && (app.path === appKey || (prePath !== undefined && app.path === prePath)))) {
-          preAliases.add(key)
-          if (typeof app.key === 'string' && app.key !== '') preAliases.add(app.key)
-          if (typeof app.id === 'string' && app.id !== '') preAliases.add(app.id)
-          if (typeof app.path === 'string' && app.path !== '') preAliases.add(app.path)
-        }
-      }
-    }
+    const preWanted = normName(initialGrant?.name ?? appKey)
+    const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
     markRevokeEpoch(botId, preAliases)
     const result = await mutateBotComputer({
       botId,
@@ -2051,27 +2107,8 @@ export function install(rt) {
     const grantId = nonEmpty(grant?.id)
     const grantPath = nonEmpty(grant?.path) ?? nonEmpty(grant?.executablePath)
     const wanted = normName(grant?.name ?? appKey)
-    const matchesApp = (app) => {
-      if (app.key === appKey) return true
-      if (app.id !== undefined && (app.id === appKey || (grantId !== undefined && app.id === grantId))) return true
-      if (app.path !== undefined && (app.path === appKey || (grantPath !== undefined && app.path === grantPath))) return true
-      if (grantId === undefined && grantPath === undefined && !hasStableIdentity(app) && wanted !== '' && normName(app.name) === wanted) return true
-      return false
-    }
+    const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
     const recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
-    const aliases = new Set([appKey])
-    if (grantId !== undefined) aliases.add(grantId)
-    if (grantPath !== undefined) aliases.add(grantPath)
-    for (const map of sessionApps.values()) {
-      for (const [key, app] of map) {
-        if (matchesApp(app)) {
-          aliases.add(key)
-          if (typeof app.key === 'string' && app.key !== '') aliases.add(app.key)
-          if (typeof app.id === 'string' && app.id !== '') aliases.add(app.id)
-          if (typeof app.path === 'string' && app.path !== '') aliases.add(app.path)
-        }
-      }
-    }
     markRevokeEpoch(botId, aliases)
     // A "This time" must not outlive the revoke, in any of this Bot's Sessions.
     for (const [key, decisions] of sessionDecisions) {
@@ -2192,6 +2229,8 @@ export function install(rt) {
         if (body.all === true) {
           const ids = new Set([...leases.entries().map(entry => entry.botId),
             ...[...inFlight.values()].map(flight => flight.botId),
+            ...[...pendingGates].map(gate => gate.botId),
+            ...[...pendingAsks.values()].map(ask => ask.botId),
             ...[...control.entries()].filter(([, ctl]) => ctl.state === 'bot' || ctl.state === 'waiting').map(([id]) => id)])
           for (const id of ids) await stopBot(id)
           return true
@@ -2289,12 +2328,14 @@ export function install(rt) {
   rt.isComputerBusy = (botId, sessionId) => {
     if (typeof sessionId === 'string' && sessionId !== '') {
       for (const call of inFlight.values()) if (call.sessionId === sessionId) return true
+      for (const gate of pendingGates) if (gate.sessionId === sessionId) return true
       for (const ask of pendingAsks.values()) if (ask.sessionId === sessionId) return true
     }
     if (typeof botId === 'string' && botId !== '') {
       if (holds.has(botId)) return true
       if (leases.ofBot(botId).length > 0) return true
       for (const call of inFlight.values()) if (call.botId === botId) return true
+      for (const gate of pendingGates) if (gate.botId === botId) return true
       for (const ask of pendingAsks.values()) if (ask.botId === botId) return true
     }
     return false
@@ -2350,6 +2391,7 @@ export function install(rt) {
     pendingAsks.clear()
     pendingNotices.clear()
     for (const { abort } of inFlight.values()) abort.abort(new Error('DS Bot stopped'))
+    for (const { abort } of pendingGates) abort.abort(new Error('DS Bot stopped'))
     for (const held of applied.values()) liftHeld(held)
     applied.clear()
     return teardownProvider()
