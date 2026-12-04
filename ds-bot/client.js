@@ -2597,6 +2597,7 @@ var init_zh = __esm({
       "File truncated for preview": "文件较大，仅展示预览片段",
       "Office preview is unavailable on this host": "当前宿主暂不支持 Office 预览",
       "Binary file cannot be previewed as text": "二进制文件不支持文本预览",
+      "Media format cannot be played in preview": "当前预览器不支持播放此媒体格式",
       "No line differences": "没有行级改动",
       "No changes selected": "未选择改动记录",
       "Changed files": "改动的文件",
@@ -2908,6 +2909,7 @@ var init_zh = __esm({
       "1 issue": "1 个问题",
       "Earlier output was dropped": "较早的输出已被截断",
       "Always allow is available on the computer": "“总是允许”仅支持在电脑端操作",
+      "Full access is available on the computer": "“完全权限”仅支持在电脑端操作",
       "Render document": "渲染文档",
       "Convert document": "转换文档",
       "Recalculate spreadsheet": "重算表格",
@@ -3493,6 +3495,7 @@ var init_zh = __esm({
       "Recent steps": "最近的操作",
       "failed": "失败",
       "Allow {name} to use {app}?": "允许 {name} 使用 {app} 吗？",
+      "Allow {name} to use all apps without asking": "允许 {name} 使用所有应用，不再逐个询问",
       "This time": "这一次",
       "Always": "一直允许",
       "Needs your confirmation": "需要你确认",
@@ -6202,6 +6205,7 @@ var init_ja = __esm({
       "Recent steps": "最近の操作",
       "failed": "失敗",
       "Allow {name} to use {app}?": "{name} に {app} の使用を許可しますか？",
+      "Allow {name} to use all apps without asking": "{name} にすべてのアプリの使用を確認なしで許可",
       "This time": "今回のみ",
       "Always": "常に許可",
       "Needs your confirmation": "確認が必要です",
@@ -6554,6 +6558,7 @@ var init_ja = __esm({
       "File truncated for preview": "プレビュー用に一部のみ表示しています",
       "Office preview is unavailable on this host": "このホストでは Office プレビューを利用できません",
       "Binary file cannot be previewed as text": "バイナリファイルはテキスト表示できません",
+      "Media format cannot be played in preview": "このメディア形式はプレビューで再生できません",
       "No line differences": "行の差分はありません",
       "No changes selected": "変更が選択されていません",
       "Changed files": "変更されたファイル",
@@ -6865,6 +6870,7 @@ var init_ja = __esm({
       "1 issue": "1 件の問題",
       "Earlier output was dropped": "以前の出力は省略されました",
       "Always allow is available on the computer": "「常に許可」はパソコン側でのみ使用できます",
+      "Full access is available on the computer": "「フルアクセス」はパソコン側でのみ使用できます",
       "Render document": "ドキュメントを描画",
       "Convert document": "ドキュメントを変換",
       "Recalculate spreadsheet": "スプレッドシートを再計算",
@@ -10493,6 +10499,7 @@ var init_ko = __esm({
       "Recent steps": "최근 조작",
       "failed": "실패",
       "Allow {name} to use {app}?": "{name}이(가) {app}을(를) 사용하도록 허용하시겠습니까?",
+      "Allow {name} to use all apps without asking": "{name}이(가) 묻지 않고 모든 앱을 사용하도록 허용",
       "This time": "이번에만",
       "Always": "항상 허용",
       "Needs your confirmation": "사용자 확인 필요",
@@ -10845,6 +10852,7 @@ var init_ko = __esm({
       "File truncated for preview": "미리 보기를 위해 파일 일부만 표시됩니다",
       "Office preview is unavailable on this host": "이 호스트에서는 Office 미리 보기를 사용할 수 없습니다",
       "Binary file cannot be previewed as text": "바이너리 파일은 텍스트로 미리 볼 수 없습니다",
+      "Media format cannot be played in preview": "미리 보기에서 이 미디어 형식을 재생할 수 없습니다",
       "No line differences": "변경된 줄이 없습니다",
       "No changes selected": "선택된 변경 사항이 없습니다",
       "Changed files": "변경된 파일",
@@ -11156,6 +11164,7 @@ var init_ko = __esm({
       "1 issue": "문제 1개",
       "Earlier output was dropped": "이전 출력이 생략되었습니다",
       "Always allow is available on the computer": "'항상 허용'은 컴퓨터에서만 사용할 수 있습니다",
+      "Full access is available on the computer": "'전체 권한'은 컴퓨터에서만 사용할 수 있습니다",
       "Render document": "문서 렌더링",
       "Convert document": "문서 변환",
       "Recalculate spreadsheet": "스프레드시트 다시 계산",
@@ -14785,6 +14794,7 @@ var init_es = __esm({
       "Recent steps": "Pasos recientes",
       "failed": "falló",
       "Allow {name} to use {app}?": "¿Permitir que {name} use {app}?",
+      "Allow {name} to use all apps without asking": "Permitir que {name} use todas las aplicaciones sin preguntar",
       "This time": "Esta vez",
       "Always": "Siempre",
       "Needs your confirmation": "Requiere tu confirmación",
@@ -15137,6 +15147,7 @@ var init_es = __esm({
       "File truncated for preview": "Archivo truncado para la vista previa",
       "Office preview is unavailable on this host": "Vista previa de Office no disponible en este host",
       "Binary file cannot be previewed as text": "El archivo binario no se puede previsualizar como texto",
+      "Media format cannot be played in preview": "Este formato multimedia no se puede reproducir en la vista previa",
       "No line differences": "Sin diferencias de líneas",
       "No changes selected": "Ningún cambio seleccionado",
       "Changed files": "Archivos modificados",
@@ -15448,6 +15459,7 @@ var init_es = __esm({
       "1 issue": "1 problema",
       "Earlier output was dropped": "Se descartó la salida anterior",
       "Always allow is available on the computer": "«Permitir siempre» solo está disponible en el equipo",
+      "Full access is available on the computer": "«Acceso total» solo está disponible en el equipo",
       "Render document": "Renderizar documento",
       "Convert document": "Convertir documento",
       "Recalculate spreadsheet": "Recalcular hoja de cálculo",
@@ -19033,6 +19045,7 @@ var init_fr = __esm({
       "Recent steps": "Actions récentes",
       "failed": "échec",
       "Allow {name} to use {app}?": "Autoriser {name} à utiliser {app} ?",
+      "Allow {name} to use all apps without asking": "Autoriser {name} à utiliser toutes les applications sans demander",
       "This time": "Cette fois-ci",
       "Always": "Toujours",
       "Needs your confirmation": "Nécessite votre confirmation",
@@ -19385,6 +19398,7 @@ var init_fr = __esm({
       "File truncated for preview": "Fichier tronqué pour l'aperçu",
       "Office preview is unavailable on this host": "L'aperçu Office n'est pas disponible sur cet hôte",
       "Binary file cannot be previewed as text": "Le fichier binaire ne peut pas être affiché en texte",
+      "Media format cannot be played in preview": "Ce format multimédia ne peut pas être lu dans l’aperçu",
       "No line differences": "Aucune différence de ligne",
       "No changes selected": "Aucune modification sélectionnée",
       "Changed files": "Fichiers modifiés",
@@ -19696,6 +19710,7 @@ var init_fr = __esm({
       "1 issue": "1 problème",
       "Earlier output was dropped": "La sortie précédente a été tronquée",
       "Always allow is available on the computer": "« Toujours autoriser » est uniquement disponible sur l’ordinateur",
+      "Full access is available on the computer": "« Accès complet » est uniquement disponible sur l’ordinateur",
       "Render document": "Afficher le document",
       "Convert document": "Convertir le document",
       "Recalculate spreadsheet": "Recalculer la feuille de calcul",
@@ -23324,6 +23339,7 @@ var init_de = __esm({
       "Recent steps": "Letzte Schritte",
       "failed": "fehlgeschlagen",
       "Allow {name} to use {app}?": "{name} die Nutzung von {app} erlauben?",
+      "Allow {name} to use all apps without asking": "{name} erlauben, alle Apps ohne Rückfrage zu nutzen",
       "This time": "Diesmal",
       "Always": "Immer erlauben",
       "Needs your confirmation": "Bestätigung erforderlich",
@@ -23676,6 +23692,7 @@ var init_de = __esm({
       "File truncated for preview": "Datei für Vorschau gekürzt",
       "Office preview is unavailable on this host": "Office-Vorschau auf diesem Host nicht verfügbar",
       "Binary file cannot be previewed as text": "Binärdatei kann nicht als Text angezeigt werden",
+      "Media format cannot be played in preview": "Dieses Medienformat kann in der Vorschau nicht wiedergegeben werden",
       "No line differences": "Keine Zeilenunterschiede",
       "No changes selected": "Keine Änderungen ausgewählt",
       "Changed files": "Geänderte Dateien",
@@ -23987,6 +24004,7 @@ var init_de = __esm({
       "1 issue": "1 Problem",
       "Earlier output was dropped": "Frühere Ausgabe wurde verworfen",
       "Always allow is available on the computer": "„Immer erlauben“ ist nur auf dem Computer verfügbar",
+      "Full access is available on the computer": "„Vollzugriff“ ist nur auf dem Computer verfügbar",
       "Render document": "Dokument rendern",
       "Convert document": "Dokument konvertieren",
       "Recalculate spreadsheet": "Tabelle neu berechnen",
@@ -25957,7 +25975,7 @@ function bodyOf(def, paint, flat = false) {
     return "";
   }
 }
-var eyeMarkup = ([cx, cy, w, h108, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h108 / 2}" width="${w}" height="${h108}" rx="${w / 2}"/></g>`;
+var eyeMarkup = ([cx, cy, w, h109, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h109 / 2}" width="${w}" height="${h109}" rx="${w / 2}"/></g>`;
 var maskBox = (size) => `maskUnits="userSpaceOnUse" x="${-size}" y="${-size}" width="${size * 3}" height="${size * 3}"`;
 var holes = (def, eyes) => `<rect x="${-def.size}" y="${-def.size}" width="${def.size * 3}" height="${def.size * 3}" fill="#fff"/>${eyes}`;
 var MASK_ID = "%MASK%";
@@ -28596,9 +28614,9 @@ var mirror = (made, s) => {
 };
 var at = (keys, k) => keys.map(([t2, v, e]) => [t2 * k, v, e]);
 var HOP = 0.84;
-function hopTracks(h108, pace = 1) {
+function hopTracks(h109, pace = 1) {
   return {
-    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h108, "out"], [0.36, -h108, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
+    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h109, "out"], [0.36, -h109, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
     sq: at([[0, 0], [0.1, 0.09, "out"], [0.2, -0.09, "out"], [0.36, 0, "inOut"], [0.54, 0, "linear"], [0.6, 0.12, "out"], [0.72, -0.035, "inOut"], [0.84, 0, "inOut"]], pace),
     pitch: at([[0, 0], [0.1, 3], [0.3, -4], [0.56, 2.5], [0.76, 0]], pace)
   };
@@ -28991,13 +29009,13 @@ function capsule(W, H) {
 }
 var LID_ROUND = 0.6;
 var EYE_POINTS = 56;
-function liddedEye(w, h108, top, bottom) {
+function liddedEye(w, h109, top, bottom) {
   const r = w / 2;
-  const a = Math.max(0, h108 / 2 - r);
-  const ry2 = Math.min(r, h108 / 2);
+  const a = Math.max(0, h109 / 2 - r);
+  const ry2 = Math.min(r, h109 / 2);
   const deepest = (lid) => [-r, 0, r].map((x) => lid.at(x));
-  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h108 / 2)) : 0;
-  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h108 / 2 - Math.min(...deepest(bottom)))) : 0;
+  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h109 / 2)) : 0;
+  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h109 / 2 - Math.min(...deepest(bottom)))) : 0;
   const body = (x, y) => a > 0 ? Math.hypot(x, Math.max(Math.abs(y) - a, 0)) - r : (Math.hypot(x / r, y / ry2) - 1) * ry2;
   const inside = (x, y) => {
     let d = body(x, y);
@@ -29005,10 +29023,10 @@ function liddedEye(w, h108, top, bottom) {
     if (bottom) d = smoothMax(d, bottom.distance(x, y, -1), kBottom);
     return d;
   };
-  const upper = top ? Math.max(-h108 / 2, top.at(0)) : -h108 / 2;
-  const lower = bottom ? Math.min(h108 / 2, bottom.at(0)) : h108 / 2;
+  const upper = top ? Math.max(-h109 / 2, top.at(0)) : -h109 / 2;
+  const lower = bottom ? Math.min(h109 / 2, bottom.at(0)) : h109 / 2;
   const cy = (upper + lower) / 2;
-  const reach = Math.hypot(w, h108);
+  const reach = Math.hypot(w, h109);
   const points = [];
   for (let i = 0; i < EYE_POINTS; i += 1) {
     const angle = Math.PI + 2 * Math.PI * i / EYE_POINTS;
@@ -29056,8 +29074,8 @@ function lidOf(y0, slope, bow, width) {
 }
 function smoothMax(a, b2, k) {
   if (k <= 0) return Math.max(a, b2);
-  const h108 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.max(a, b2) + h108 * h108 * k / 4;
+  const h109 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.max(a, b2) + h109 * h109 * k / 4;
 }
 function stroke(centerline, width, out) {
   const n = centerline.length / 2;
@@ -29104,11 +29122,11 @@ function eyePolygons(shape, W, H, side2, closed = 0) {
   const out = [];
   if (shape.kind === "capsule") {
     const w = W * shape.w;
-    const h108 = H * shape.h;
+    const h109 = H * shape.h;
     const inner = -side2;
-    const top = shape.top > 0 ? lidOf(-h108 / 2 + shape.top * h108, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
-    const bottom = shape.bottom > 0 ? lidOf(h108 / 2 - shape.bottom * h108, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h108, w) : null;
-    const points = top || bottom ? liddedEye(w, h108, top, bottom) : capsule(w, h108);
+    const top = shape.top > 0 ? lidOf(-h109 / 2 + shape.top * h109, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
+    const bottom = shape.bottom > 0 ? lidOf(h109 / 2 - shape.bottom * h109, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h109, w) : null;
+    const points = top || bottom ? liddedEye(w, h109, top, bottom) : capsule(w, h109);
     for (let i = 0; i < points.length; i += 2) {
       points[i] += shape.dx * W;
       points[i + 1] += shape.dy * H;
@@ -29467,11 +29485,11 @@ var Avatar = class {
       const w = w0 * settle;
       let rest = dt;
       while (rest > 0) {
-        const h108 = Math.min(rest, 1 / 240);
+        const h109 = Math.min(rest, 1 / 240);
         const a = w * w * (spring2.target - spring2.x) - 2 * zeta * w * spring2.v;
-        spring2.v += a * h108;
-        spring2.x += spring2.v * h108;
-        rest -= h108;
+        spring2.v += a * h109;
+        spring2.x += spring2.v * h109;
+        rest -= h109;
       }
       if (Math.abs(spring2.target - spring2.x) > 1e-3 || Math.abs(spring2.v) > 1e-3) moving = true;
       else {
@@ -29809,8 +29827,8 @@ function capsule2(a, b2, r) {
   const ba = sub(b2, a);
   return (p) => {
     const pa = sub(p, a);
-    const h108 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
-    return len(sub(pa, ba.map((v) => v * h108))) - r;
+    const h109 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
+    return len(sub(pa, ba.map((v) => v * h109))) - r;
   };
 }
 function roundCone(a, b2, r1, r2) {
@@ -29850,8 +29868,8 @@ var box2 = (cx, cy, hx, hy) => (x, y) => {
 };
 var circle2 = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) - r;
 var smin = (k, ...parts) => (p) => parts.map((f) => f(p)).reduce((a, b2) => {
-  const h108 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.min(a, b2) - h108 * h108 * k / 4;
+  const h109 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.min(a, b2) - h109 * h109 * k / 4;
 });
 var clipBelow = (f, y) => (p) => Math.max(f(p), y - p[1]);
 function flatten(d) {
@@ -29992,8 +30010,8 @@ function polygonDistance(loops, x, y) {
       const [x2, y2] = loop2[a];
       const dx = x2 - x1;
       const dy = y2 - y1;
-      const h108 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
-      best = Math.min(best, Math.hypot(x - x1 - dx * h108, y - y1 - dy * h108));
+      const h109 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
+      best = Math.min(best, Math.hypot(x - x1 - dx * h109, y - y1 - dy * h109));
       if (y1 > y !== y2 > y && x < x1 + (y - y1) * dx / dy) inside = !inside;
     }
   }
@@ -30118,8 +30136,8 @@ function createModels({ grid = 260 } = {}) {
         const outer = circle2(0.06, 0, 0.88)(x, y);
         const inner = circle2(-0.52, 0.24, 0.69)(x, y);
         const k = 0.14;
-        const h108 = Math.max(k - Math.abs(outer + inner), 0) / k;
-        return Math.max(outer, -inner) + h108 * h108 * k / 4;
+        const h109 = Math.max(k - Math.abs(outer + inner), 0) / k;
+        return Math.max(outer, -inner) + h109 * h109 * k / 4;
       }, 0.14, 0.22),
       eyes: [[0.14, -0.1], [0.48, -0.1]],
       eye: 0.82
@@ -34126,7 +34144,7 @@ function pollDelay(base, unchanged) {
   return Math.min(base * 2 ** steps, Math.max(base, POLL_MAX_MS));
 }
 function needsIdleSample(computer, settings) {
-  return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground");
+  return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground" || bot?.level === "full");
 }
 
 // src/client/team-core/actions.js
@@ -35658,14 +35676,14 @@ var hslOf = (hex) => {
   if (hi === lo) return [0, 0, l];
   const d = hi - lo;
   const s = d / (1 - Math.abs(2 * l - 1));
-  const h108 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
-  return [h108 < 0 ? h108 + 360 : h108, s, l];
+  const h109 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
+  return [h109 < 0 ? h109 + 360 : h109, s, l];
 };
-var hexOfHsl = (h108, s, l) => {
+var hexOfHsl = (h109, s, l) => {
   const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(h108 / 60 % 2 - 1));
+  const x = c * (1 - Math.abs(h109 / 60 % 2 - 1));
   const m = l - c / 2;
-  const rgb = h108 < 60 ? [c, x, 0] : h108 < 120 ? [x, c, 0] : h108 < 180 ? [0, c, x] : h108 < 240 ? [0, x, c] : h108 < 300 ? [x, 0, c] : [c, 0, x];
+  const rgb = h109 < 60 ? [c, x, 0] : h109 < 120 ? [x, c, 0] : h109 < 180 ? [0, c, x] : h109 < 240 ? [0, x, c] : h109 < 300 ? [x, 0, c] : [c, 0, x];
   return toHex(rgb.map((value) => (value + m) * 255));
 };
 var toward = (from, to, ratio) => toHex(channels(from).map((value, index) => value + (channels(to)[index] - value) * ratio));
@@ -36788,12 +36806,12 @@ function liveSprings(apply2) {
     fresh = false;
     last = stamp;
     const steps = Math.ceil(dt * 240);
-    const h108 = dt / steps;
+    const h109 = dt / steps;
     let moving = false;
     for (const [key, value] of values) {
       for (let index = 0; index < steps; index += 1) {
-        value.v += (-value.k * (value.x - value.to) - value.c * value.v) * h108;
-        value.x += value.v * h108;
+        value.v += (-value.k * (value.x - value.to) - value.c * value.v) * h109;
+        value.x += value.v * h109;
       }
       if (Math.abs(value.x - value.to) < 0.05 && Math.abs(value.v) < 1) {
         value.x = value.to;
@@ -37197,7 +37215,7 @@ function useLinger(value, ms) {
 }
 function stepMenuFocus(menu, event, trigger) {
   if (!menu || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return false;
-  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled)'));
+  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled), a[role^="menuitem"]:not([aria-disabled="true"]), button[role="switch"]:not(:disabled)'));
   if (items.length === 0) return false;
   const target = document.activeElement;
   const current2 = items.indexOf(target);
@@ -37658,9 +37676,9 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-submit{background:var(--bt-accent);color:var(--bt-accent-ink,#fff);animation:bt-q-submit-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards,bt-veil-in .16s ease-out backwards}
 @keyframes bt-q-submit-in{from{transform:translateX(8px) scale(.9)}}
 .bt-q-submit:hover:not(:disabled){opacity:.86}
-.bt-q-submit:disabled{opacity:.4;cursor:default}
+.bt-q-submit:disabled,.bt-q-btn:disabled{opacity:.4;cursor:default}
 .bt-q-btn{background:var(--bt-hover);color:var(--bt-ink)}
-.bt-q-btn:hover{background:var(--bt-active)}
+.bt-q-btn:hover:not(:disabled){background:var(--bt-active)}
 .bt-q-submit:focus-visible,.bt-q-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-q-foot{display:flex;justify-content:flex-end;gap:8px}
 .bt-q-raised{width:calc(var(--bt-chat-w,748px) - 32px);max-width:calc(100% - 32px);gap:0;padding:0;box-shadow:0 2px 8px rgba(20,20,20,.035),inset 0 0 0 .5px color-mix(in srgb,var(--bt-ink) 5%,transparent)}
@@ -39825,8 +39843,8 @@ var CARD_CSS = `
 :where(.bt-card-dot[data-tone=green]){background:var(--bt-green)}
 :where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
-:where(.bt-card-btn-danger){color:var(--bt-danger)}
-:where(.bt-card-btn-danger:hover:not(:disabled)){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
 @media (prefers-reduced-motion:reduce){:where(.bt-q-foot>button){transition:none}}
@@ -46268,13 +46286,14 @@ var LEVELS = [
   ["off", "Off"],
   ["view", "View only"],
   ["background", "Background"],
-  ["foreground", "Foreground"]
+  ["foreground", "Foreground"],
+  ["full", "Full access"]
 ];
 var levelId = (bot) => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : "background";
 function LevelPicker({ bot, actions, run: run2, disabled }) {
   const level = levelId(bot);
   return (0, import_react27.createElement)(SelectMenu, {
-    className: "bt-level-pick",
+    className: level === "full" ? "bt-level-pick bt-level-pick-danger" : "bt-level-pick",
     "aria-label": t("Computer use level"),
     value: level,
     disabled,
@@ -46439,13 +46458,13 @@ function ComputerView({ bot, actions, hooks }) {
     ) : null
   );
 }
-function PendingAppAccess({ ask, actions, inline }) {
+function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = (0, import_react27.useState)(false);
   const busyRef = (0, import_react27.useRef)(false);
   const titleId = (0, import_react27.useId)();
   const keep = useDockHold(ask.sessionId, "computer-app", ask.id, actions, inline);
   const answer = (choice) => {
-    if (busyRef.current) return;
+    if (busyRef.current || readOnly) return;
     busyRef.current = true;
     keep();
     setClosed(true);
@@ -46456,17 +46475,26 @@ function PendingAppAccess({ ask, actions, inline }) {
       busyRef.current = false;
     });
   };
+  const botName = ask.botName ?? t("a Bot");
   return (0, import_react27.createElement)(ActionCard, {
     mode: inline ? "inline" : "dock",
     titleId,
     hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-    title: t("Allow {name} to use {app}?", { name: ask.botName ?? "a Bot", app: ask.appName }),
+    title: t("Allow {name} to use {app}?", { name: botName, app: ask.appName }),
     buttons: [
-      { key: "deny", label: t("Deny"), variant: "secondary", onClick: () => answer("deny") },
-      { key: "once", label: t("This time"), variant: "secondary", onClick: () => answer("once") },
-      { key: "always", label: t("Always"), variant: "primary", onClick: () => answer("always") }
+      { key: "deny", label: t("Deny"), variant: "secondary", disabled: readOnly, onClick: () => answer("deny") },
+      { key: "once", label: t("This time"), variant: "secondary", disabled: readOnly, onClick: () => answer("once") },
+      { key: "always", label: t("Always"), variant: "primary", disabled: readOnly, onClick: () => answer("always") },
+      {
+        key: "full",
+        label: t("Full access"),
+        variant: "danger",
+        disabled: readOnly,
+        title: t("Allow {name} to use all apps without asking", { name: botName }),
+        onClick: () => answer("full")
+      }
     ]
   });
 }
@@ -46517,15 +46545,16 @@ function AppAccessCall({ sessionId, callId, roster, actions, heldCards, hooks })
   const ask = hooks.useComputer?.((map) => Object.values(map.asks ?? {}).find((item) => item.callId === callId));
   if (!bot || ask === void 0 || !actions.computerAppAnswer) return (0, import_react27.createElement)(CellEmpty);
   if (heldCards?.[heldCardKey("computer-app", ask.id)] > 0) return (0, import_react27.createElement)(CellEmpty);
-  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true });
+  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) });
 }
 function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster((value) => value.byId[sessionId]);
+  const readOnly = useRoster((value) => Boolean(value?.readOnly));
   const ask = useComputer?.((map) => bot ? Object.values(map.asks ?? {}).find((item) => item.botId === bot.id && item.roomId === void 0) : void 0);
   const drawn = useCards?.((state) => ask?.callId !== void 0 && state[sessionId]?.[ask.callId] > 0) === true;
   const held = useHeldCards?.((state) => state[sessionId]?.[heldCardKey("computer-app", ask?.id)] > 0) === true;
   if (!bot || ask === void 0 || !actions.computerAppAnswer || drawn && !held) return null;
-  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false });
+  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly });
 }
 var HANDOFF_TITLES = {
   login: "Sign-in needed",
@@ -46654,6 +46683,7 @@ function ComputerIndicator({ useComputer, useRoster, actions }) {
 var COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}
@@ -51976,14 +52006,14 @@ var hslOf2 = (hex) => {
   if (hi === lo) return [0, 0, l];
   const d = hi - lo;
   const s = d / (1 - Math.abs(2 * l - 1));
-  const h108 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
-  return [h108 < 0 ? h108 + 360 : h108, s, l];
+  const h109 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
+  return [h109 < 0 ? h109 + 360 : h109, s, l];
 };
-var hexOfHsl2 = (h108, s, l) => {
+var hexOfHsl2 = (h109, s, l) => {
   const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(h108 / 60 % 2 - 1));
+  const x = c * (1 - Math.abs(h109 / 60 % 2 - 1));
   const m = l - c / 2;
-  const rgb = h108 < 60 ? [c, x, 0] : h108 < 120 ? [x, c, 0] : h108 < 180 ? [0, c, x] : h108 < 240 ? [0, x, c] : h108 < 300 ? [x, 0, c] : [c, 0, x];
+  const rgb = h109 < 60 ? [c, x, 0] : h109 < 120 ? [x, c, 0] : h109 < 180 ? [0, c, x] : h109 < 240 ? [0, x, c] : h109 < 300 ? [x, 0, c] : [c, 0, x];
   return toHex2(rgb.map((value) => (value + m) * 255));
 };
 var MAP = {
@@ -52064,8 +52094,8 @@ function parseVscodeTheme(text, fallbackLabel = "VS Code theme") {
     else if (textReplaced && contrast(mode.text, mode[key]) < READABLE) mode[key] = canvas;
   }
   const flipped = hexOfHsl2(...(() => {
-    const [h108, s, l] = hslOf2(canvas);
-    return [h108, s, 1 - l];
+    const [h109, s, l] = hslOf2(canvas);
+    return [h109, s, 1 - l];
   })());
   const other = deriveThemeMode(flipped, mode.accent, dark ? "light" : "dark");
   const label = typeof parsed.name === "string" && parsed.name.trim() !== "" ? parsed.name.trim() : fallbackLabel;
@@ -56840,7 +56870,7 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
   const linked = (0, import_react51.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
-  const openFile = (0, import_react51.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
+  const openFile = (0, import_react51.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
   const revealFolder = (0, import_react51.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const mediaSessionId = imageSessionId ?? sessionId;
   const body = (0, import_react51.useMemo)(
@@ -60658,12 +60688,16 @@ function pressesShellShortcut(event, id) {
 var NO_SUBSCRIBE2 = () => () => {
 };
 var NO_SNAPSHOT = () => null;
-function AccountLauncher({ seat = true, settingsOpen, actions }) {
+function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+  const actions = rawActions && typeof rawActions.openSettings === "function" ? rawActions : {
+    ...rawActions,
+    ...typeof seatOpenSettings === "function" ? { openSettings: (page) => seatOpenSettings(page) } : {}
+  };
   const [open, setOpen] = (0, import_react55.useState)(false);
   (0, import_react55.useLayoutEffect)(() => {
     if (!seat) return void 0;
-    actions.seatAccount(true);
-    return () => actions.seatAccount(false);
+    actions.seatAccount?.(true);
+    return () => actions.seatAccount?.(false);
   }, [seat]);
   const [box, setBox] = (0, import_react55.useState)(null);
   const button = (0, import_react55.useRef)(null);
@@ -60923,25 +60957,30 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : "";
   });
   const lastChat = (0, import_react55.useRef)(null);
-  const plan = landingPlan({ mainView, roster, isAgentSession: actions.isAgentSession, last: lastChat.current });
+  const actionsRef = (0, import_react55.useRef)(actions);
+  actionsRef.current = actions;
+  const plan = landingPlan({ mainView, roster, isAgentSession: actions?.isAgentSession, last: lastChat.current });
   const planRef = (0, import_react55.useRef)(plan);
   planRef.current = plan;
+  const canLand = typeof actions?.landOn === "function";
+  const canOpenSession = typeof actions?.openSession === "function";
   (0, import_react55.useEffect)(() => {
     const current2 = planRef.current;
     lastChat.current = current2.nextLast;
     if (current2.kind === "follow-bot") {
-      actions.landOn(current2.id);
+      actionsRef.current?.landOn?.(current2.id);
       return void 0;
     }
     if (current2.kind === "follow-room") {
-      actions.openSession(current2.id);
+      actionsRef.current?.openSession?.(current2.id);
       return void 0;
     }
     if (current2.kind !== "home") return void 0;
-    const armedSeq = actions.navSeq?.();
-    const timer3 = setTimeout(() => actions.landOn(current2.id, current2.last, armedSeq), current2.delay);
+    if (typeof actionsRef.current?.landOn !== "function") return void 0;
+    const armedSeq = actionsRef.current?.navSeq?.();
+    const timer3 = setTimeout(() => actionsRef.current?.landOn?.(current2.id, current2.last, armedSeq), current2.delay);
     return () => clearTimeout(timer3);
-  }, [plan.key]);
+  }, [plan.key, canLand, canOpenSession]);
 }
 function PluginsButton({ actions }) {
   if (!actions.hasPlugins?.()) return null;
@@ -63931,11 +63970,11 @@ var FileIcon2 = icon(["M6 3.5h5.2a1 1 0 0 1 .7.3l2.3 2.3a1 1 0 0 1 .3.7V15a1.5 1
 var PasteIcon = icon(["M7.5 3.75h5a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-1a1 1 0 0 1 1-1z", "M6.5 5.25H6A1.5 1.5 0 0 0 4.5 6.75v8A1.5 1.5 0 0 0 6 16.25h8a1.5 1.5 0 0 0 1.5-1.5v-8A1.5 1.5 0 0 0 14 5.25h-.5"]);
 function siteMatchesHost(site, host) {
   const s = String(site ?? "").replace(/^\.+/, "").toLowerCase();
-  const h108 = String(host ?? "").replace(/^\.+/, "").toLowerCase();
-  if (!s || !h108) return false;
-  if (s === h108) return true;
-  if (s.includes(".") && h108.endsWith(`.${s}`)) return true;
-  if (h108.includes(".") && s.endsWith(`.${h108}`)) return true;
+  const h109 = String(host ?? "").replace(/^\.+/, "").toLowerCase();
+  if (!s || !h109) return false;
+  if (s === h109) return true;
+  if (s.includes(".") && h109.endsWith(`.${s}`)) return true;
+  if (h109.includes(".") && s.endsWith(`.${h109}`)) return true;
   return false;
 }
 var hostOfUrl = (url) => {
@@ -79587,10 +79626,10 @@ function rasterizeToPng(img, { circular = false, side: side2 = 32, inset = 2 } =
     ctx.closePath();
     ctx.clip();
     const w = img.naturalWidth || img.width || side2;
-    const h108 = img.naturalHeight || img.height || side2;
-    const crop = Math.min(w, h108);
+    const h109 = img.naturalHeight || img.height || side2;
+    const crop = Math.min(w, h109);
     const draw = side2 - inset * 2;
-    ctx.drawImage(img, (w - crop) / 2, (h108 - crop) / 2, crop, crop, inset, inset, draw, draw);
+    ctx.drawImage(img, (w - crop) / 2, (h109 - crop) / 2, crop, crop, inset, inset, draw, draw);
     ctx.restore();
   } else {
     const draw = side2 - inset * 2;
@@ -80261,7 +80300,7 @@ function SettingsShell(props) {
   (0, import_react92.useEffect)(() => {
     const appeared = seen.current === void 0 && step !== void 0;
     seen.current = step;
-    if (appeared && settings) actions.closeSettings();
+    if (appeared && settings) actions?.closeSettings?.();
   }, [step, settings]);
   const complete = (id) => {
     finishOnboarding();
@@ -80275,7 +80314,7 @@ function SettingsShell(props) {
   (0, import_react92.useEffect)(() => showing ? actions.holdSettingsLook?.() : void 0, [showing]);
   (0, import_react92.useLayoutEffect)(() => holdSeat?.(), []);
   const open = settings !== null && settings !== void 0;
-  const openSettings = () => actions.openSettings("overview");
+  const openSettings = () => actions?.openSettings?.("overview");
   return (0, import_react92.createElement)(
     import_react92.Fragment,
     null,
@@ -80350,7 +80389,7 @@ function SettingsShell(props) {
       complete: () => complete(step.id),
       openSection: (id) => {
         finishOnboarding();
-        actions.openSettings(...settingsPlace(id));
+        actions?.openSettings?.(...settingsPlace(id));
       }
     }, { only: step.id }) : null
   );
@@ -80624,10 +80663,17 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
   const items = ledgerSource(slots, locale, "settings.general.item", itemRows);
   const steps = ledgerSource(slots, locale, "settings.onboarding", stepRows);
   const seat = seatHold(held);
+  const resolveActions = (incoming) => {
+    const faceActions = face()?.actions;
+    if (typeof faceActions?.openSettings === "function") return faceActions;
+    if (typeof actions?.openSettings === "function") return actions;
+    return incoming ?? faceActions ?? actions;
+  };
   const shellFace = () => {
     const base = face();
     return {
       ...base,
+      actions: resolveActions(base?.actions),
       preferences: settingsPreferences(ctx),
       reconnect: () => callServiceMethod(ctx, "connection", "reconnect"),
       openDesktopUpdate: () => update.open(),
@@ -80646,6 +80692,8 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
       }
     };
   };
+  const BoundSettingsShell = (props) => (0, import_react92.createElement)(SettingsShell, { ...props, actions: resolveActions(props.actions) });
+  BoundSettingsShell.displayName = "DsBot(SettingsShell)";
   const disposers = [
     () => update.dispose(),
     // A profile that turned DSH's shell back on keeps it: the seat's child slots are then
@@ -80660,7 +80708,7 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
           inject: shellFace,
           children: SETTINGS_CHILDREN,
           store: { create: () => mirror2 }
-        }, SettingsShell);
+        }, BoundSettingsShell);
       } catch (error) {
         mirror2.dispose();
         console.warn("[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only", error);
@@ -81699,11 +81747,17 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
     )
   );
 }
-function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
+function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
   const [busy, setBusy] = (0, import_react95.useState)(false);
+  const busyRef = (0, import_react95.useRef)(false);
   const answer = (choice) => {
+    if (busyRef.current || readOnly) return;
+    busyRef.current = true;
     setBusy(true);
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => setBusy(false));
+    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => {
+      busyRef.current = false;
+      setBusy(false);
+    });
   };
   const title = t("Allow {name} to use {app}?", { name: bot.name, app: ask.appName });
   return (0, import_react95.createElement)(
@@ -81714,9 +81768,16 @@ function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
     (0, import_react95.createElement)(
       "div",
       { className: "bt-mw-actions" },
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("deny") }, t("Deny")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("once") }, t("This time")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy, onClick: () => answer("always") }, t("Always"))
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("deny") }, t("Deny")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("once") }, t("This time")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy || readOnly, onClick: () => answer("always") }, t("Always")),
+      (0, import_react95.createElement)("button", {
+        type: "button",
+        className: "bt-q-btn bt-card-btn-danger",
+        disabled: busy || readOnly,
+        title: t("Allow {name} to use all apps without asking", { name: bot.name }),
+        onClick: () => answer("full")
+      }, t("Full access"))
     )
   );
 }
@@ -81771,7 +81832,7 @@ function MemberApprovals({ entry, bot, actions, readOnly = false }) {
     "div",
     { className: "bt-member-cards" },
     (entry.approvals ?? []).map((approval) => (0, import_react95.createElement)(ApprovalCard, { key: `t:${approval.id}`, approval, bot, actions, readOnly })),
-    (entry.computerAsks ?? []).map((ask) => (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions }))
+    (entry.computerAsks ?? []).map((ask) => (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions, readOnly }))
   );
 }
 function approvalSummary(approvals) {
@@ -81817,7 +81878,7 @@ function ApprovalIslandPod({ approvals, open, room: room2, targetId = room2?.id,
     open ? (0, import_react95.createElement)(
       "div",
       { className: "bt-apv-panel", role: "region", "aria-label": t("Waiting for your approval") },
-      approvals.map((item) => item.kind === "computer-app" ? (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true }) : (0, import_react95.createElement)(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))
+      approvals.map((item) => item.kind === "computer-app" ? (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true, readOnly }) : (0, import_react95.createElement)(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))
     ) : null
   );
 }
@@ -81881,7 +81942,7 @@ var MEMBER_CSS = `
 .bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-mw-scope{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:11.5px;line-height:16px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
+.bt-mw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:4px}
 .bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
 .bt-mw-actions>button:disabled{opacity:.5;cursor:default}
 @media (prefers-reduced-motion:reduce){.bt-mw-pill,.bt-mw-dock[data-leaving] .bt-mw-pill,.bt-mw-face,.bt-mw-label,.bt-member,.bt-mw-card{animation:none}.bt-mw-pill{transition:background-color .12s ease}.bt-member-stop{transition:opacity .12s ease,background-color .12s ease,color .12s ease}}
@@ -85221,7 +85282,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     }
     case "computer": {
       const ask = hooks.asks[item.ref];
-      return ask && bot ? (0, import_react106.createElement)(ComputerAppApprovalCard, { ask, bot, actions: guardedActions }) : compact2("Open in chat", open);
+      return ask && bot ? (0, import_react106.createElement)(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) }) : compact2("Open in chat", open);
     }
     case "question": {
       const question = roster.questions?.[item.sessionId];
@@ -90745,6 +90806,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
 }
 
 // src/client/index.js
+var import_react119 = require("react");
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
 function apply(ctx) {
@@ -91426,15 +91488,6 @@ ${rules.join("\n")}` : rules.join("\n");
       }
     }), "ds-bot: bot shortcuts");
   });
-  ctx.effect(() => {
-    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, "settings-shell");
-    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld });
-    return () => {
-      settingsShell?.dispose();
-      settingsShell = null;
-      offStyles();
-    };
-  }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
     hooks: { roster, sessionQueues },
@@ -91625,13 +91678,35 @@ ${rules.join("\n")}` : rules.join("\n");
       };
     }, "ds-bot: one right panel");
   });
+  const pinnedComponents = /* @__PURE__ */ new WeakMap();
+  const pinActions = (Comp) => {
+    let Bound = pinnedComponents.get(Comp);
+    if (Bound === void 0) {
+      Bound = (props) => (0, import_react119.createElement)(Comp, { ...props, actions });
+      Bound.displayName = `DsBot(${Comp.displayName || Comp.name || "Slot"})`;
+      pinnedComponents.set(Comp, Bound);
+    }
+    return Bound;
+  };
+  let sidebarMounts = 0;
+  const SidebarSeat = (props) => {
+    (0, import_react119.useLayoutEffect)(() => {
+      sidebarMounts += 1;
+      return () => {
+        sidebarMounts -= 1;
+      };
+    }, []);
+    return (0, import_react119.createElement)(TeamSidebar, { ...props, actions });
+  };
+  SidebarSeat.displayName = "DsBot(TeamSidebar)";
+  pinnedComponents.set(SidebarSeat, SidebarSeat);
   const BOT_PRIORITY = -100;
   const shadow = (name, options, component) => ctx.slots.inject(name, () => ctx.slots.register({
     name,
     ...options,
     ...options.priority === void 0 ? {} : { priority: freePriority(ctx.slots.entries(name), options) }
-  }, component));
-  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), HeaderPill, BOT_PRIORITY));
+  }, options.inject === void 0 ? component : pinActions(component)));
+  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), pinActions(HeaderPill), BOT_PRIORITY));
   let atMenu = null;
   const installAtMenu = () => {
     const fiber = ctx.inject(["inputTriggers"], (scope) => {
@@ -91736,6 +91811,16 @@ ${rules.join("\n")}` : rules.join("\n");
       for (const off of offs) off();
     };
   };
+  ctx.effect(() => {
+    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, "settings-shell");
+    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld });
+    return () => {
+      settingsShell?.dispose();
+      settingsShell = null;
+      offStyles();
+    };
+  }, "ds-bot: settings shell");
+  const sidebarInject = () => ({ actions, hooks: { ...face().hooks, botCompletions } });
   const installShell = () => [
     () => {
       shellSheets += 1;
@@ -91752,7 +91837,7 @@ ${rules.join("\n")}` : rules.join("\n");
     () => installFrameWatch(frame3),
     () => installFrameSync(),
     () => installTheme(),
-    () => shadow("sidebar.workspaces", { priority: BOT_PRIORITY, inject: () => ({ actions, hooks: { ...face().hooks, botCompletions } }) }, TeamSidebar),
+    () => shadow("sidebar.workspaces", { priority: BOT_PRIORITY, inject: sidebarInject }, SidebarSeat),
     () => shadow("sidebar.brand.mark", { priority: BOT_PRIORITY }, BrandMark),
     () => shadow("sidebar.brand.name", { priority: BOT_PRIORITY }, BrandName),
     () => shadow("sidebar.footer.action", { id: "bot-account", order: -200, inject: face }, FooterAccount),
@@ -91968,10 +92053,11 @@ ${rules.join("\n")}` : rules.join("\n");
     let verifyAttempts = 0;
     const verifySidebar = () => {
       if (!groupsFor(surface.getSnapshot()).shell) return;
+      if (sidebarMounts > 0) return;
       let landed = false;
       let declared = true;
       try {
-        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === TeamSidebar);
+        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === SidebarSeat || entry.component === TeamSidebar || entry.inject === sidebarInject || entry.options?.inject === sidebarInject);
         declared = ctx.slots.spec?.("sidebar.workspaces") !== void 0;
       } catch {
         declared = false;

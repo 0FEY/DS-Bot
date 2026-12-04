@@ -42,8 +42,8 @@ const patchReaddirUnknown = (t, root) => {
 
 const workspace = (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-ws-dtu-'))
-  t.after(() => { rmSync(dir, { recursive: true, force: true }) })
-  return realpathSync(dir)
+  t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) })
+  return realpathSync.native(dir)
 }
 
 const createSearcher = () => createWorkspaceSearcher({

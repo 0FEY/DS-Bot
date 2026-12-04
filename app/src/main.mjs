@@ -1494,6 +1494,7 @@ function handleIpc() {
     if (target !== null && typeof target === 'object') {
       return {
         sessionId: typeof target.sessionId === 'string' ? target.sessionId : '',
+        botId: typeof target.botId === 'string' ? target.botId : '',
         path: typeof target.path === 'string' ? target.path : '',
         dirPath: typeof target.dirPath === 'string' ? target.dirPath : (typeof dirPath === 'string' ? dirPath : ''),
         expectedRoot: typeof target.expectedRoot === 'string' ? target.expectedRoot : '',
@@ -1501,6 +1502,7 @@ function handleIpc() {
     }
     return {
       sessionId: '',
+      botId: '',
       path: typeof target === 'string' ? target : '',
       dirPath: typeof dirPath === 'string' ? dirPath : '',
       expectedRoot: '',

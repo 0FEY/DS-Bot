@@ -210,7 +210,7 @@ test('ACP prompts omit the DSH skill catalog and runtime context on replay and d
   const adapter = makeAdapter({ acpArgs: ['--record', recordPath], cwdFor: async () => dir })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const context = (id, kind, text) => ({ ...user(id, text), source: { kind, form: 'snapshot' } })
   const privateContext = suffix => [
@@ -299,7 +299,7 @@ test('Devin idle resume reconnects team tools without interrupting a session in 
   const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--keep-loaded-mcp'] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   const send = (sessionId, messages) => collect(adapter.stream(options(sessionId, messages, { provider: 'local-devin-cli' })))
@@ -1811,14 +1811,16 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
     const record = join(mkdtempSync(join(tmpdir(), 'dsb-codex-params-')), 'params.jsonl')
     const records = {}
     const messages = [system('sys', 'You are Kai, a coder.'), user('m1', 'hello')]
-    const first = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    // A Session's folder is stable; the helper's default makes a new one on every call.
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-codex-cwd-'))
+    const first = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(first.stream(options('s1', messages, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
       await first.dispose()
     }
     // A new host resumes the thread the first one saved.
-    const second = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    const second = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(second.stream(options('s1', [...messages, user('m2', 'again')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
@@ -2902,7 +2904,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
   const first = [user('m1', 'call-tool')]
@@ -3345,7 +3347,7 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const provider = 'local-opencode'
   await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
@@ -4897,7 +4899,7 @@ test('acp: mid-turn exit(1) drains and scrubs stderr without replaying confirmed
   })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   // Unterminated final stdout JSON-RPC line written right before exit(1) flushes on
@@ -4998,7 +5000,7 @@ test('acp: warm Antigravity worker exit(1) before turn confirmation or after bri
   })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   // 1) Warm worker dies immediately on receiving the second prompt before any confirming event.

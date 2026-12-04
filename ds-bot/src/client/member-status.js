@@ -201,22 +201,32 @@ export function ApprovalCard({ approval, bot, actions, showBot = false, readOnly
         h('button', { type: 'button', className: 'bt-q-btn', onClick: () => actions.openSession(bot.id) }, t("Open {name}'s chat", { name: bot.name }))))
 }
 
-export function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
+export function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
   const answer = (choice) => {
+    if (busyRef.current || readOnly) return
+    busyRef.current = true
     setBusy(true)
     void Promise.resolve(actions.computerAppAnswer(ask.id, choice))
       .catch(error => actions.reportError?.(error, 'computer'))
-      .finally(() => setBusy(false))
+      .finally(() => { busyRef.current = false; setBusy(false) })
   }
   const title = t('Allow {name} to use {app}?', { name: bot.name, app: ask.appName })
   return h('div', { className: 'bt-mw-card', role: 'group', 'aria-label': title },
     showBot ? cardHead(bot, ask.at) : null,
     h('div', { className: 'bt-mw-text' }, title),
     h('div', { className: 'bt-mw-actions' },
-      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, onClick: () => answer('deny') }, t('Deny')),
-      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, onClick: () => answer('once') }, t('This time')),
-      h('button', { type: 'button', className: 'bt-q-submit', disabled: busy, onClick: () => answer('always') }, t('Always'))))
+      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('deny') }, t('Deny')),
+      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('once') }, t('This time')),
+      h('button', { type: 'button', className: 'bt-q-submit', disabled: busy || readOnly, onClick: () => answer('always') }, t('Always')),
+      h('button', {
+        type: 'button',
+        className: 'bt-q-btn bt-card-btn-danger',
+        disabled: busy || readOnly,
+        title: t('Allow {name} to use all apps without asking', { name: bot.name }),
+        onClick: () => answer('full'),
+      }, t('Full access'))))
 }
 
 // A block the Bot reported itself has no task.blocked; updatedAt is not used, since
@@ -287,7 +297,7 @@ export function MemberApprovals({ entry, bot, actions, readOnly = false }) {
   if (entry?.state !== 'ask') return null
   return h('div', { className: 'bt-member-cards' },
     (entry.approvals ?? []).map(approval => h(ApprovalCard, { key: `t:${approval.id}`, approval, bot, actions, readOnly })),
-    (entry.computerAsks ?? []).map(ask => h(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions })))
+    (entry.computerAsks ?? []).map(ask => h(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions, readOnly })))
 }
 
 function approvalSummary(approvals) {
@@ -325,7 +335,7 @@ export function ApprovalIslandPod({ approvals, open, room, targetId = room?.id, 
     h('span', { className: 'bt-goal-chev', 'aria-hidden': true }, h(ChevronDownIcon))),
     open ? h('div', { className: 'bt-apv-panel', role: 'region', 'aria-label': t('Waiting for your approval') },
       approvals.map(item => (item.kind === 'computer-app'
-        ? h(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true })
+        ? h(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true, readOnly })
         : h(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly })))) : null)
 }
 
@@ -390,7 +400,7 @@ export const MEMBER_CSS = `
 .bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-mw-scope{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:11.5px;line-height:16px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
+.bt-mw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:4px}
 .bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
 .bt-mw-actions>button:disabled{opacity:.5;cursor:default}
 @media (prefers-reduced-motion:reduce){.bt-mw-pill,.bt-mw-dock[data-leaving] .bt-mw-pill,.bt-mw-face,.bt-mw-label,.bt-member,.bt-mw-card{animation:none}.bt-mw-pill{transition:background-color .12s ease}.bt-member-stop{transition:opacity .12s ease,background-color .12s ease,color .12s ease}}
