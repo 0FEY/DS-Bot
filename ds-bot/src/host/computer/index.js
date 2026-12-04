@@ -598,6 +598,7 @@ export function install(rt) {
     unexecutedLeases.clear()
     for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
     for (const { abort } of pendingGates) abort.abort(new Error('Computer use was turned off'))
+    for (const ask of [...pendingAsks.values()]) ask.resolve('deny')
     refreshComputer()
   }
   async function teardownProvider() {
@@ -1040,10 +1041,10 @@ export function install(rt) {
     const levelReason = levelRefusalReason(bot.id, { kind: callKind, method: callMethod }, bot.name)
     if (levelReason !== undefined) return refuse(levelReason)
     const revokedInFlight = isAppRevoking(bot.id, app)
-      || (flight?.anyRevokeEpoch !== undefined && botAnyRevokeEpochOf(bot.id) !== flight.anyRevokeEpoch)
+      || revokeEpochAdvanced(bot.id, app, flight?.revokeEpochs)
     if (revokedInFlight) {
       sessionApps.get(sessionId)?.delete(`handle:${handle}`)
-      return refuse(`${bot.name} no longer has access to ${app.name}.`)
+      return refuse(`${bot.name} no longer has access to ${app.name}: access was revoked or stopped.`)
     }
     if (levelOf(bot) === 'full') return undefined
     const decisions = decisionsOf(bot.id, sessionId)
@@ -1368,6 +1369,7 @@ export function install(rt) {
   }
   const consentProblem = (botId, app, consent, { signal, kind = 'background', method = 'the computer action', fallbackName } = {}) => {
     if (consent === undefined || signal?.aborted) return 'The computer-use consent was cancelled before it could be used.'
+    if (consent.globalOffEpoch !== undefined && globalOffEpoch !== consent.globalOffEpoch) return 'Computer use was turned off before the consent could be used.'
     if (isAppRevoking(botId, app) || revokeEpochAdvanced(botId, app, consent.revoke)) return 'The computer-use consent was revoked or stopped before it could be used.'
     const levelReason = levelRefusalReason(botId, { kind, method }, fallbackName)
     if (levelReason !== undefined) return levelReason
@@ -1435,6 +1437,7 @@ export function install(rt) {
           consent: {
             seq: nextMutationSeq(),
             revoke: captureRevokeEpochs(botId, app),
+            globalOffEpoch,
           },
         })
       },
@@ -1457,10 +1460,12 @@ export function install(rt) {
     if (normalized === 'full') {
       entry.settling = true
       const answerSeq = nextMutationSeq()
+      const answerGlobalOffEpoch = globalOffEpoch
       const cancelled = new Error('The app-access answer was cancelled before it could be saved')
       const superseded = new Error('A newer computer-use level replaced the Full-access answer')
       const validate = () => {
         if (!pendingAsks.has(key)) throw cancelled
+        if (!enabled() || pendingGlobalDisableCount > 0 || globalOffEpoch !== answerGlobalOffEpoch) throw cancelled
         if (hasDowngradeAfter(entry.botId, answerSeq)) throw superseded
       }
       try {
@@ -1539,7 +1544,7 @@ export function install(rt) {
     if (!normName(app.name) || (legacy && flight?.sessionId !== sessionId)) return deny()
     if (isProtectedApp(app)) return deny()
     if (isAppRevoking(bot.id, app)) return deny()
-    if (flight?.sessionId === sessionId && flight.anyRevokeEpoch !== undefined && botAnyRevokeEpochOf(bot.id) !== flight.anyRevokeEpoch) return deny()
+    if (flight?.sessionId === sessionId && revokeEpochAdvanced(bot.id, app, flight.revokeEpochs)) return deny()
     if (levelOf(bot) === 'full') {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
@@ -1922,16 +1927,22 @@ export function install(rt) {
   })
 
   // ---- In-flight calls: steps, app records, screenshots, abort ----
-  const abortCalls = (botId, appKey) => {
+  const abortCalls = (botId, appKeys, { inFlightOnly = false } = {}) => {
+    const matchesKey = (key) => {
+      if (appKeys === undefined) return true
+      if (typeof appKeys === 'string') return key === appKeys
+      return appKeys.has(key)
+    }
     for (const call of inFlight.values()) {
       if (call.botId !== botId) continue
-      if (appKey !== undefined && call.appKey !== appKey && call.getApp !== true) continue
+      if (!matchesKey(call.appKey)) continue
       call.abort.abort(new Error('Stopped'))
     }
+    if (inFlightOnly) return
     for (const gate of pendingGates) {
       if (gate.botId !== botId) continue
       if (gate.waitingAsk) continue
-      if (appKey !== undefined && gate.appKey !== appKey && gate.getApp !== true) continue
+      if (!matchesKey(gate.appKey)) continue
       gate.abort.abort(new Error('Stopped'))
     }
   }
@@ -2033,7 +2044,7 @@ export function install(rt) {
       callId: exec.callId,
       appKey: app?.key,
       getApp,
-      anyRevokeEpoch: approved?.anyRevokeEpoch ?? botAnyRevokeEpochOf(botId),
+      revokeEpochs: approved?.revokeEpochs ?? captureRevokeEpochs(botId, app),
       abort,
       kind: call.kind,
       method: call.method ?? exec.name,
@@ -2500,6 +2511,7 @@ export function install(rt) {
     const { aliases: preAliases } = collectRevokeAliases(preId, prePath, preWanted)
     markAnyRevokeEpoch(botId)
     markRevokeEpoch(botId, preAliases)
+    if (rt.readOnly() === undefined) abortCalls(botId, preAliases, { inFlightOnly: true })
     const endPendingRevoke = beginPendingRevoke(botId, preAliases)
     let endPostPendingRevoke
     let result
@@ -2532,7 +2544,6 @@ export function install(rt) {
         },
       })
       grant = result.value?.grant
-      abortCalls(botId, appKey)
       // The provider's own session decisions are per Session, so a revoked Bot's next
       // getApp asks again through the card. The provider's persistent store is only
       // touched when no other Bot holds an Always grant for that app id.
@@ -2544,6 +2555,7 @@ export function install(rt) {
       grantPath = nonEmpty(grant?.path) ?? nonEmpty(grant?.executablePath)
       wanted = normName(grant?.name ?? appKey)
       const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
+      abortCalls(botId, aliases)
       recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
       endPostPendingRevoke = beginPendingRevoke(botId, aliases)
       markRevokeEpoch(botId, aliases)
