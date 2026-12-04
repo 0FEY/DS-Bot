@@ -71,6 +71,7 @@ const entryCode = `
   export { createSlotRegistry, RIGHT_PANE_TAB_SLOT } from './ui/src/slots.js'
   export { createTeam } from './ui/src/team.js'
   export { FolderMenu } from '../ds-bot/src/client/folder-menu.js'
+  export { stepMenuFocus } from '../ds-bot/src/client/motion.js'
 `
 
 const { outputFiles } = await build({
@@ -255,6 +256,7 @@ const {
   RIGHT_PANE_TAB_SLOT,
   createTeam,
   FolderMenu,
+  stepMenuFocus,
 } = mod.exports
 
 const makeHostEl = (tag) => {
@@ -4987,5 +4989,162 @@ test('VideoPreview switches cleanly from errored clip without stale fallback fla
     uiProbe.unmount()
     sandbox.__testCall = prevCall
     sandbox.window.dsBotApp = prevDsBotApp
+  }
+})
+
+test('FilePreview More popover keeps HTML Open in browser alongside openApps, blocks truncated text download, supports PDF/text blob downloads, steps keyboard focus across button/anchor/switch, avoids switch double-toggle, and closes on logical file switch', async () => {
+  // 1. HTML preview with both openApps and onOpenInDefaultApp keeps Open in browser AND editor list.
+  const openedApps = []
+  let browserOpens = 0
+  const htmlView = mount(FilePreview, {
+    file: { kind: 'html', name: 'demo.html', path: 'demo.html', root: '/proj-a', size: 64, text: '<p>Hi</p>' },
+    openApps: [
+      { id: 'cursor', name: 'Cursor' },
+      { id: 'vscode', name: 'VS Code' },
+    ],
+    defaultAppId: 'cursor',
+    onOpenInApp: appId => openedApps.push(appId),
+    onOpenInDefaultApp: () => { browserOpens += 1 },
+  })
+  try {
+    let tree = htmlView.render()
+    tree = openPreviewMore(htmlView, tree)
+    const browserBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Open in browser/.test(textOf(n)))[0]
+    const cursorBtn = all(tree, n => n.type === 'button' && n.props?.['data-app-id'] === 'cursor')[0]
+    const vscodeBtn = all(tree, n => n.type === 'button' && n.props?.['data-app-id'] === 'vscode')[0]
+    assert.ok(browserBtn, 'Open in browser must still appear for HTML preview when openApps is non-empty')
+    assert.ok(cursorBtn && vscodeBtn, 'editor list must also appear alongside Open in browser')
+    browserBtn.props.onClick()
+    assert.equal(browserOpens, 1)
+    tree = openPreviewMore(htmlView, htmlView.render())
+    all(tree, n => n.type === 'button' && n.props?.['data-app-id'] === 'vscode')[0].props.onClick()
+    assert.deepEqual(openedApps, ['vscode'])
+  } finally {
+    htmlView.unmount()
+  }
+
+  // 2. Truncated large text files must NOT offer lossy Download; complete text files download & revoke Blob URL.
+  const truncView = mount(FilePreview, {
+    file: { kind: 'code', language: 'text', name: 'huge.log', path: 'huge.log', size: 5_000_000, text: 'partial', truncated: true, hasMore: true },
+    onOpenInDefaultApp: () => {},
+  })
+  try {
+    let tree = truncView.render()
+    tree = openPreviewMore(truncView, tree)
+    assert.equal(all(tree, n => n.props?.role === 'menuitem' && /Download/.test(textOf(n))).length, 0, 'truncated text preview must hide Download')
+  } finally {
+    truncView.unmount()
+  }
+
+  // 3. PDF convertedFrom download uses .pdf extension and revokes temporary Blob URL on timer.
+  const prevCreateEl = sandbox.document.createElement
+  const prevSetTimeout = sandbox.setTimeout
+  const clickedLinks = []
+  const timers = []
+  createdUrls.length = 0
+  revokedUrls.length = 0
+  sandbox.document.createElement = (tag) => {
+    if (tag === 'a') {
+      const link = { href: '', download: '', click() { clickedLinks.push({ href: this.href, download: this.download }) } }
+      return link
+    }
+    return prevCreateEl?.(tag)
+  }
+  sandbox.setTimeout = (fn) => { timers.push(fn); return timers.length }
+  const pdfView = mount(FilePreview, {
+    file: { kind: 'pdf', convertedFrom: '.docx', name: 'report.docx', path: 'docs/report.docx', size: 1024, mime: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64') },
+  })
+  try {
+    pdfView.render()
+    let tree = pdfView.render()
+    tree = openPreviewMore(pdfView, tree)
+    const dlBtn = all(tree, n => n.type === 'button' && n.props?.role === 'menuitem' && /Download/.test(textOf(n)))[0]
+    assert.ok(dlBtn)
+    dlBtn.props.onClick()
+    await tick()
+    assert.equal(clickedLinks.length, 1)
+    assert.equal(clickedLinks[0].download, 'report.pdf')
+    assert.ok(clickedLinks[0].href.startsWith('blob:test/'))
+    for (const fn of timers.splice(0)) fn()
+    assert.ok(revokedUrls.includes(clickedLinks[0].href), 'temporary download Blob URL must be revoked')
+  } finally {
+    pdfView.unmount()
+    sandbox.document.createElement = prevCreateEl
+    sandbox.setTimeout = prevSetTimeout
+  }
+
+  // 4. Switch row click vs inner Switch button click never double-toggles.
+  const toggleCalls = []
+  const swView = mount(FilePreview, {
+    file: { kind: 'video', name: 'clip.mp4', path: 'clip.mp4', root: '/proj-a', ext: '.mp4', size: 100, mediaUrl: 'api/bot/workspace-media?token=t1' },
+    sessionId: 's1',
+    botId: 'b1',
+    autoRefresh: false,
+    onToggleAutoRefresh: next => toggleCalls.push(next),
+  })
+  try {
+    let tree = swView.render()
+    tree = openPreviewMore(swView, tree)
+    const row = all(tree, n => n.props?.className === 'dsb-pv-menu-switch')[0]
+    const swBtn = all(tree, n => n.type === 'button' && n.props?.role === 'switch')[0]
+    assert.ok(row && swBtn)
+    // Clicking the switch button itself triggers onChange once and row ignores clicks originating from button.
+    swBtn.props.onClick()
+    row.props.onClick({ target: { closest: sel => (sel === 'button' ? swBtn : null) } })
+    assert.deepEqual(toggleCalls, [true], 'clicking Switch button must not double-toggle via row handler')
+    // Clicking row text outside button toggles cleanly.
+    row.props.onClick({ target: { closest: () => null } })
+    assert.deepEqual(toggleCalls, [true, true])
+
+    // 5. Switching to the same relative path under a different root/session/bot closes the More menu.
+    tree = swView.render({
+      file: { kind: 'video', name: 'clip.mp4', path: 'clip.mp4', root: '/proj-b', ext: '.mp4', size: 100, mediaUrl: 'api/bot/workspace-media?token=t2' },
+      sessionId: 's1',
+      botId: 'b1',
+      autoRefresh: false,
+      onToggleAutoRefresh: next => toggleCalls.push(next),
+    })
+    tree = swView.render({
+      file: { kind: 'video', name: 'clip.mp4', path: 'clip.mp4', root: '/proj-b', ext: '.mp4', size: 100, mediaUrl: 'api/bot/workspace-media?token=t2' },
+      sessionId: 's1',
+      botId: 'b1',
+      autoRefresh: false,
+      onToggleAutoRefresh: next => toggleCalls.push(next),
+    })
+    const moreBtnAfter = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'More')[0]
+    assert.equal(moreBtnAfter.props['aria-expanded'], false, 'More popover must close when logical file root changes even for identical relative path')
+  } finally {
+    swView.unmount()
+  }
+
+  // 6. stepMenuFocus traverses button menuitems, anchor menuitems, and switch buttons on Arrow/Home/End.
+  const focused = []
+  const mkItem = id => ({ id, focus() { focused.push(id); sandbox.document.activeElement = this } })
+  const itemBtn = mkItem('open-btn')
+  const itemLink = mkItem('download-link')
+  const itemSwitch = mkItem('auto-switch')
+  let lastSelector = ''
+  const fakeMenu = {
+    querySelectorAll(sel) {
+      lastSelector = sel
+      return [itemBtn, itemLink, itemSwitch]
+    },
+  }
+  const fakeTrigger = { id: 'trigger' }
+  const prevActive = sandbox.document.activeElement
+  try {
+    sandbox.document.activeElement = fakeTrigger
+    const keyEvt = key => ({ key, prevented: false, stopped: false, preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true } })
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowDown'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowDown'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowDown'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('Home'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('End'), fakeTrigger), true)
+    assert.equal(stepMenuFocus(fakeMenu, keyEvt('ArrowUp'), fakeTrigger), true)
+    assert.deepEqual(focused, ['open-btn', 'download-link', 'auto-switch', 'open-btn', 'auto-switch', 'download-link'])
+    assert.match(lastSelector, /a\[role\^="menuitem"\]/)
+    assert.match(lastSelector, /button\[role="switch"\]/)
+  } finally {
+    sandbox.document.activeElement = prevActive
   }
 })

@@ -479,7 +479,7 @@ export function useLinger(value, ms) {
 // Moves keyboard focus through enabled menu items on ArrowDown, ArrowUp, Home and End.
 export function stepMenuFocus(menu, event, trigger) {
   if (!menu || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return false
-  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled)'))
+  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled), a[role^="menuitem"]:not([aria-disabled="true"]), button[role="switch"]:not(:disabled)'))
   if (items.length === 0) return false
   const target = document.activeElement
   const current = items.indexOf(target)

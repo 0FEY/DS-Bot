@@ -1520,7 +1520,7 @@ async function downloadPreviewFile(file) {
     if (blobUrl) triggerAnchor(blobUrl, filename, true)
     return
   }
-  if (typeof file.text === 'string' && typeof URL?.createObjectURL === 'function') {
+  if (typeof file.text === 'string' && file.hasMore !== true && file.truncated !== true && typeof URL?.createObjectURL === 'function') {
     try {
       const blobUrl = URL.createObjectURL(new Blob([file.text], { type: file.mime || 'text/plain;charset=utf-8' }))
       triggerAnchor(blobUrl, file.name || 'file.txt', true)
@@ -1572,8 +1572,8 @@ export function FilePreview({
     setMode(Number.isInteger(line) && line > 0 && (file?.kind === 'markdown' || file?.kind === 'html' || file?.kind === 'table' || file?.kind === 'svg') ? 'source' : 'preview')
     setCopied(false)
     closeMoreMenuRef.current()
-  }, [file?.path, file?.kind, line])
-  useEffect(() => { setInteractiveHtml(false) }, [file?.path])
+  }, [file?.root, file?.path, file?.kind, line, sessionId, botId])
+  useEffect(() => { setInteractiveHtml(false) }, [file?.root, file?.path, sessionId, botId])
   useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current) }, [])
 
   const defaultApp = openApps.find(app => app.id === defaultAppId) ?? openApps[0] ?? null
@@ -1621,11 +1621,17 @@ export function FilePreview({
     })
   }
 
+  const hasMoreText = (file.hasMore === true || file.truncated === true) && typeof file.text === 'string'
+  const loadedBytes = Number.isFinite(file.nextOffset) ? file.nextOffset : null
+  const totalBytes = Number.isFinite(file.totalBytes) ? file.totalBytes : (Number.isFinite(file.size) ? file.size : null)
+
+  const canOpenHtmlInBrowser = file.kind === 'html' && mode === 'preview' && typeof onOpenInDefaultApp === 'function'
+  const hasAppListOpen = openApps.length > 0 && typeof onOpenInApp === 'function'
   const isMediaStreamDownload = (file.kind === 'video' || file.kind === 'audio')
     && typeof file.mediaUrl === 'string'
     && file.mediaUrl.length > 0
   const canBlobDownload = ((file.kind === 'image' || file.kind === 'svg' || file.kind === 'pdf') && Boolean(file.base64))
-    || typeof file.text === 'string'
+    || (typeof file.text === 'string' && !hasMoreText)
   const canDownload = isMediaStreamDownload || canBlobDownload
   const hasAutoRefresh = typeof onToggleAutoRefresh === 'function'
   const hasMoreMenu = canOpenApp || canDownload || hasAutoRefresh
@@ -1675,10 +1681,6 @@ export function FilePreview({
         })
       }
     : undefined
-
-  const hasMoreText = (file.hasMore === true || file.truncated === true) && typeof file.text === 'string'
-  const loadedBytes = Number.isFinite(file.nextOffset) ? file.nextOffset : null
-  const totalBytes = Number.isFinite(file.totalBytes) ? file.totalBytes : (Number.isFinite(file.size) ? file.size : null)
 
   return h('div', { className: 'dsb-pv' },
     h('div', { className: 'dsb-pv-bar' },
@@ -1745,7 +1747,6 @@ export function FilePreview({
             'aria-label': t('More'),
             'aria-haspopup': 'menu',
             'aria-expanded': moreMenu.isOpen,
-            'data-active': autoRefresh ? '' : undefined,
             title: t('More'),
             onClick: () => { if (moreMenu.isOpen) moreMenu.close(); else moreMenu.open() },
           },
@@ -1759,8 +1760,16 @@ export function FilePreview({
       label: t('More'),
       className: 'dsb-pv-more-menu',
     },
-    canOpenApp
-      ? (openApps.length > 1 && typeof onOpenInApp === 'function'
+    canOpenHtmlInBrowser ? h('button', {
+      type: 'button',
+      role: 'menuitem',
+      className: 'bt-menu-item',
+      onClick: () => { moreMenu.close(); onOpenInDefaultApp() },
+    },
+    h(OpenExternalSmallIcon),
+    h('span', { className: 'bt-menu-label' }, t('Open in browser'))) : null,
+    hasAppListOpen
+      ? (openApps.length > 1
         ? h('div', { className: 'dsb-pv-menu-group', role: 'group', 'aria-label': t('Open in app') },
           h('div', { className: 'bt-menu-sub-head' }, t('Open in app')),
           openApps.map(app => h('button', {
@@ -1774,7 +1783,7 @@ export function FilePreview({
           h(OpenExternalSmallIcon),
           h('span', { className: 'bt-menu-label' }, app.name),
           app.id === defaultApp?.id ? h('span', { className: 'bt-menu-check', 'aria-hidden': true }, h(CheckIcon)) : null)))
-        : (defaultApp && typeof onOpenInApp === 'function'
+        : (defaultApp
           ? h('button', {
             type: 'button',
             role: 'menuitem',
@@ -1784,15 +1793,17 @@ export function FilePreview({
           },
           h(OpenExternalSmallIcon),
           h('span', { className: 'bt-menu-label' }, t('Open in {app}', { app: defaultApp.name })))
-          : h('button', {
-            type: 'button',
-            role: 'menuitem',
-            className: 'bt-menu-item',
-            onClick: () => { moreMenu.close(); onOpenInDefaultApp?.() },
-          },
-          h(OpenExternalSmallIcon),
-          h('span', { className: 'bt-menu-label' }, file.kind === 'html' && mode === 'preview' ? t('Open in browser') : t('Open in app')))))
-      : null,
+          : null))
+      : (!canOpenHtmlInBrowser && typeof onOpenInDefaultApp === 'function'
+        ? h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'bt-menu-item',
+          onClick: () => { moreMenu.close(); onOpenInDefaultApp() },
+        },
+        h(OpenExternalSmallIcon),
+        h('span', { className: 'bt-menu-label' }, t('Open in app')))
+        : null),
     canDownload
       ? (isMediaStreamDownload
         ? h('a', {
