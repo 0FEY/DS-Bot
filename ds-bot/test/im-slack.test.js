@@ -622,3 +622,61 @@ test('a rate limit without a Retry-After header is still retryable', async (t) =
   assert.equal(error.permanent, false, 'a bare 429 is retryable')
   assert.equal(error.retryAfter, undefined, 'no hint without the header')
 })
+
+test('stop() aborts an in-flight chat.postMessage (headers or stalled body) and never reports success', async (t) => {
+  const stalledSockets = new Set()
+  let postEntered
+  let postHeadersFlushed = new Promise(resolve => { postEntered = resolve })
+  const server = createServer((req, res) => {
+    const method = req.url?.slice(1) ?? ''
+    if (method === 'auth.test') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, user_id: 'U81', user: 'fakebot' }))
+      return
+    }
+    if (method === 'apps.connections.open') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, url: wss.url }))
+      return
+    }
+    if (method === 'chat.postMessage') {
+      stalledSockets.add(res.socket)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.flushHeaders()
+      postEntered()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  const wss = await fakeWsServer({
+    onSocket(ws) { ws.send(JSON.stringify({ type: 'hello' })) },
+  })
+  t.after(() => {
+    for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }
+    wss.close()
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+  const handle = slack.connect(FIELDS, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  await until(() => wss.sockets[0])
+
+  const sending = handle.send({ key: 'D1', kind: 'direct' }, { text: 'abort me' })
+  await postHeadersFlushed
+  const stoppedAt = Date.now()
+  handle.stop()
+  await assert.rejects(sending, error => error?.stopped === true)
+  assert.ok(Date.now() - stoppedAt < 1_000, 'stop() aborted the stalled chat.postMessage immediately')
+
+  // A send invoked after stop() rejects immediately with stopped=true too.
+  await assert.rejects(() => handle.send({ key: 'D1', kind: 'direct' }, { text: 'after stop' }), error => error?.stopped === true)
+})

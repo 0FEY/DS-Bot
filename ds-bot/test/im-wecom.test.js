@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { createServer as createTcpServer } from 'node:net'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { chunkMarkdown } from '../src/host/im/format.js'
@@ -14,7 +16,7 @@ const execFileP = promisify(execFile)
 // exact case, so a lowercase handshake gets a 404. And like the real gateway it
 // refuses an aibot_send_msg without a non-empty string chatid: the conversation
 // id travels in `chatid` for group and direct chats alike, never in `userid`.
-async function fakeWecom({ rejectStatus, subscribeReply } = {}) {
+async function fakeWecom({ rejectStatus, subscribeReply, respondReply } = {}) {
   const packets = []
   const upgrades = []
   const wss = await fakeWsServer({
@@ -34,6 +36,12 @@ async function fakeWecom({ rejectStatus, subscribeReply } = {}) {
         packets.push(packet)
         if (packet.cmd === 'aibot_subscribe') {
           ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, ...(subscribeReply ?? { errcode: 0, errmsg: 'ok' }) }))
+        }
+        if (packet.cmd === 'aibot_respond_msg') {
+          const reply = typeof respondReply === 'function' ? respondReply(packet) : (respondReply ?? { errcode: 0, errmsg: 'ok' })
+          if (reply !== undefined) {
+            ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, ...reply }))
+          }
         }
         if (packet.cmd === 'aibot_send_msg') {
           const chatid = packet.body?.chatid
@@ -894,6 +902,9 @@ test('a missing subscribe receipt times out, reconnects, and never marks ready o
       })
     },
   })
+  // Node HTTP upgrade sockets have allowHalfOpen enabled; apply passive TCP EOF
+  // half-close so server-side close fires when the client terminates the socket.
+  wss.server.on('upgrade', (_req, socket) => socket.on('end', () => socket.end()))
   const statuses = []
   const baseEnv = env({ url: wss.url, close: () => wss.close() })
   const handle = wecom.connect(
@@ -907,4 +918,125 @@ test('a missing subscribe receipt times out, reconnects, and never marks ready o
   await until(() => connectionCount >= 2 && statuses.some(status => status.state === 'ready'), 5000)
   const res = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after reconnect' })
   assert.equal(res.messageId, 'm-sub-ok')
+})
+
+// A raw TCP server that accepts the connection and reads the HTTP Upgrade
+// request but never sends 101 Switching Protocols: the handshake+subscribe
+// deadline must fire BEFORE open, terminate the CONNECTING socket without
+// crashing with an unhandled ws 'error', and reconnect cleanly.
+test('a hung WebSocket Upgrade handshake times out before open, terminates cleanly, and reconnects', async (t) => {
+  const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  const encodeTextFrame = (text) => {
+    const payload = Buffer.from(text, 'utf8')
+    const head = payload.length < 126 ? Buffer.from([0x81, payload.length]) : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff])
+    return Buffer.concat([head, payload])
+  }
+  const sockets = []
+  let attempts = 0
+  let firstSawUpgrade = false
+  let firstClosed = false
+  const server = createTcpServer((socket) => {
+    sockets.push(socket)
+    const idx = ++attempts
+    let rawReq = ''
+    let upgraded = false
+    let frameBuf = Buffer.alloc(0)
+    socket.on('end', () => {
+      if (idx === 1) firstClosed = true
+      socket.end()
+    })
+    socket.on('close', () => { if (idx === 1) firstClosed = true })
+    socket.on('error', () => {})
+    socket.on('data', (chunk) => {
+      if (!upgraded) {
+        rawReq += chunk.toString('latin1')
+        if (!rawReq.includes('\r\n\r\n')) return
+        if (idx === 1) {
+          // Accept TCP + HTTP Upgrade request and deliberately never respond.
+          firstSawUpgrade = rawReq.includes('Upgrade: websocket')
+          return
+        }
+        const keyMatch = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(rawReq)
+        const accept = createHash('sha1').update((keyMatch?.[1]?.trim() ?? '') + GUID).digest('base64')
+        upgraded = true
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+        return
+      }
+      frameBuf = Buffer.concat([frameBuf, chunk])
+      while (frameBuf.length >= 2) {
+        const masked = (frameBuf[1] & 0x80) !== 0
+        let len = frameBuf[1] & 0x7f
+        let at = 2
+        if (len === 126) { if (frameBuf.length < 4) break; len = frameBuf.readUInt16BE(2); at = 4 }
+        const maskAt = at
+        if (masked) at += 4
+        if (frameBuf.length < at + len) break
+        const payload = Buffer.from(frameBuf.subarray(at, at + len))
+        if (masked) {
+          const mask = frameBuf.subarray(maskAt, maskAt + 4)
+          for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
+        }
+        frameBuf = frameBuf.subarray(at + len)
+        const packet = JSON.parse(payload.toString('utf8'))
+        if (packet.cmd === 'aibot_subscribe') {
+          socket.write(encodeTextFrame(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' })))
+        }
+      }
+    })
+  })
+  t.after(() => {
+    for (const sock of sockets) { try { sock.destroy() } catch { /* down */ } }
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const wsUrl = `ws://127.0.0.1:${server.address().port}`
+  const statuses = []
+  const handle = wecom.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      config: { gateway: wsUrl, subscribeTimeoutMs: 120 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn() {} },
+    },
+    { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => firstSawUpgrade, 80), true, 'first connection sent Upgrade request')
+  assert.equal(await until(() => firstClosed, 80), true, 'handshake deadline terminated the hung CONNECTING socket')
+  assert.equal(await until(() => attempts >= 2 && statuses.some(status => status.state === 'ready'), 120), true, 'reconnect completed upgrade + subscribe and reached ready')
+})
+
+test('a passive aibot_respond_msg rate-limit (45009) rejects retryably instead of reporting send success', async (t) => {
+  let passiveAttempt = 0
+  const fake = await fakeWecom({
+    respondReply: () => {
+      passiveAttempt += 1
+      if (passiveAttempt === 1) return { errcode: 45009, errmsg: 'api freq out of limit' }
+      if (passiveAttempt === 2) return { errcode: 0, errmsg: 'ok' }
+      return { errcode: 40058, errmsg: 'invalid passive reply' }
+    },
+  })
+  const messages = []
+  const statuses = []
+  const handle = wecom.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-rate' }, body: { msgid: 'm-rate', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } } })
+  await until(() => messages.length === 1)
+
+  // First passive reply gets 45009 rate limit: must reject as retryable (NOT resolve as success).
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'rate limited reply' }),
+    error => /api freq out of limit/.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  // Retry succeeds on errcode 0.
+  await assert.doesNotReject(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'rate limited reply' }))
+  // Non-transient passive refusal is marked permanent.
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'bad passive' }),
+    error => /invalid passive reply/.test(error.message) && error.permanent === true,
+  )
 })

@@ -5,7 +5,10 @@
 // trigger. Buttons are Block Kit actions; block_actions come back as
 // interactive envelopes. Wire details ported from dsh-im (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, timedFetch } from './media.js'
+import {
+  discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT,
+  mediaSignal, readCappedBytes, readJson,
+} from './media.js'
 import { retryDelay } from './retry.js'
 
 // Loaded on first socket so plugin startup skips `ws` when Slack is unused.
@@ -126,20 +129,18 @@ export default {
     let reconnectAttempt = 0
     let selfId = ''
 
-    const api = (method, params) => call(env, { botToken }, method, params)
-    const openUrl = async () => {
-      // timedFetch pairs the stop signal with a head deadline: before this, the
-      // bare stopping.signal bypassed the boundedFetch timeout, so a hung
-      // apps.connections.open stalled every reconnect forever.
-      const response = await timedFetch(env.fetch, `${apiBase(env)}apps.connections.open`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${appToken}` },
-        signal: stopping.signal,
-      })
-      const body = await response.json().catch(() => ({}))
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const api = (method, params) => call(env, { botToken }, method, params, stopping.signal)
+    const openUrl = async () => fetchWithDeadline(env.fetch, `${apiBase(env)}apps.connections.open`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}` },
+      signal: stopping.signal,
+    }, async (response, signal) => {
+      const { value } = await readJson(response, { allowInvalid: true, signal })
+      const body = value && typeof value === 'object' ? value : {}
       if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
       return body.url
-    }
+    }, fetchTimeoutOf(env))
 
     const onEvent = async (event) => {
       // Bots and message subtypes (joins, edits) are not user messages.
@@ -324,69 +325,89 @@ export default {
       send: async (chat, { text, buttons }) => {
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
         let messageId
-        for (const [index, chunk] of chunks.entries()) {
-          const result = await api('chat.postMessage', {
-            channel: chat.key,
-            text: chunk,
-            blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
-          })
-          messageId = String(result?.ts ?? messageId ?? '')
+        try {
+          for (const [index, chunk] of chunks.entries()) {
+            if (stopped || stopping.signal.aborted) throw stoppedError()
+            const result = await api('chat.postMessage', {
+              channel: chat.key,
+              text: chunk,
+              blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
+            })
+            messageId = String(result?.ts ?? messageId ?? '')
+          }
+          return { messageId }
+        } catch (error) {
+          if (stopped || stopping.signal.aborted) throw stoppedError()
+          throw error
         }
-        return { messageId }
       },
       sendImage: async (chat, image) => {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         const name = image.name || 'image.png'
-        const metaResp = await env.fetch(`${apiBase(env)}files.getUploadURLExternal`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${botToken}`,
-            'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
-          },
-          body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
-          signal: AbortSignal.timeout(30_000),
-        })
-        const meta = await metaResp.json().catch(() => ({}))
-        let uploadUrl
-        try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
-        const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
-        const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
-          && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
-            || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
-              && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
-        if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
-          throw fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`), metaResp.status, metaResp.headers)
-        }
-        const upResp = await env.fetch(uploadUrl, {
-          method: 'POST',
-          headers: { 'content-type': image.mediaType || 'application/octet-stream' },
-          body: bytes,
-          redirect: 'error',
-          signal: AbortSignal.timeout(30_000),
-        })
+        const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
-          if (!upResp.ok) throw fail(`HTTP ${upResp.status}`, upResp.status, upResp.headers)
-        } finally {
-          await discardBody(upResp)
-        }
-        let doneResp
-        try {
-          doneResp = await env.fetch(`${apiBase(env)}files.completeUploadExternal`, {
+          if (stopped || stopping.signal.aborted) throw stoppedError()
+          const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
             method: 'POST',
-            headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
-            body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
-            signal: AbortSignal.timeout(30_000),
-          })
-        } catch (error) {
-          if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-            throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
+            headers: {
+              authorization: `Bearer ${botToken}`,
+              'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+            },
+            body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
+            signal: stopping.signal,
+          }, async (response, signal) => {
+            const { value } = await readJson(response, { allowInvalid: true, signal })
+            return { response, body: value && typeof value === 'object' ? value : {} }
+          }, imageTimeoutMs)
+          let uploadUrl
+          try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
+          const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
+          const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
+            && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
+              || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
+                && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
+          if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
+            throw fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`), metaResp.status, metaResp.headers)
           }
+          await fetchWithDeadline(env.fetch, uploadUrl, {
+            method: 'POST',
+            headers: { 'content-type': image.mediaType || 'application/octet-stream' },
+            body: bytes,
+            redirect: 'error',
+            signal: stopping.signal,
+          }, async (upResp) => {
+            try {
+              if (!upResp.ok) throw fail(`HTTP ${upResp.status}`, upResp.status, upResp.headers)
+            } finally {
+              await discardBody(upResp)
+            }
+          }, imageTimeoutMs)
+          let doneResp
+          let done
+          try {
+            ({ response: doneResp, body: done } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.completeUploadExternal`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
+              body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
+              signal: stopping.signal,
+            }, async (response, signal) => {
+              const { value } = await readJson(response, { allowInvalid: true, signal })
+              return { response, body: value && typeof value === 'object' ? value : {} }
+            }, imageTimeoutMs))
+          } catch (error) {
+            if (stopped || stopping.signal.aborted) throw stoppedError()
+            if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+              throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
+            }
+            throw error
+          }
+          if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
+          return { messageId: String(meta.file_id) }
+        } catch (error) {
+          if (stopped || stopping.signal.aborted) throw stoppedError()
           throw error
         }
-        const done = await doneResp.json().catch(() => ({}))
-        if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
-        return { messageId: String(meta.file_id) }
       },
       edit: async (chat, messageId, { text, buttons, sentLength }) => {
         // `send` spreads a long card over several messages and answers with the last
@@ -402,12 +423,18 @@ export default {
         // of the card alone — which for a settled card is just `— yes`. Its budget also
         // has to be measured against the chunk that was sent, not against the whole card:
         // the offset of the answer inside `head` is not the offset inside the card.
-        await api('chat.update', {
-          channel: chat.key,
-          ts: messageId,
-          text: clipText(toMrkdwn(accessibleText(head, tail)), TEXT_LIMIT),
-          blocks: blocksFor(toMrkdwn(head + tail), buttons),
-        })
+        try {
+          if (stopped || stopping.signal.aborted) throw stoppedError()
+          await api('chat.update', {
+            channel: chat.key,
+            ts: messageId,
+            text: clipText(toMrkdwn(accessibleText(head, tail)), TEXT_LIMIT),
+            blocks: blocksFor(toMrkdwn(head + tail), buttons),
+          })
+        } catch (error) {
+          if (stopped || stopping.signal.aborted) throw stoppedError()
+          throw error
+        }
       },
       stop: () => {
         stopped = true
@@ -424,18 +451,21 @@ export default {
   },
 }
 
-async function call(env, fields, method, params) {
-  const response = await timedFetch(env.fetch, `${apiBase(env)}${method}`, {
+async function call(env, fields, method, params, signal) {
+  return await fetchWithDeadline(env.fetch, `${apiBase(env)}${method}`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${String(fields.botToken ?? fields.appToken ?? '').trim()}`,
       'content-type': 'application/json; charset=utf-8',
     },
     body: JSON.stringify(params),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
-  return body
+    ...(signal !== undefined ? { signal } : {}),
+  }, async (response, deadlineSignal) => {
+    const { value } = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    const body = value && typeof value === 'object' ? value : {}
+    if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
+    return body
+  }, fetchTimeoutOf(env))
 }
 
 async function download(url, token, env, limit, signal) {

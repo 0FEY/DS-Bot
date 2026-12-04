@@ -135,10 +135,40 @@ export default {
       }
       return held.reqId
     }
-    const pending = new Map() // req_id → {resolve, reject, timer}
+    const pending = new Map() // req_id → [{resolve, reject, timer}]
+    const enqueuePending = (reqId, entry) => {
+      let list = pending.get(reqId)
+      if (list === undefined) pending.set(reqId, list = [])
+      list.push(entry)
+    }
+    const shiftPending = (reqId) => {
+      if (reqId === undefined) return undefined
+      const list = pending.get(reqId)
+      if (list === undefined || list.length === 0) return undefined
+      const held = list.shift()
+      if (list.length === 0) pending.delete(reqId)
+      return held
+    }
+    const removePending = (reqId, entry) => {
+      const list = pending.get(reqId)
+      if (list === undefined) return false
+      const index = list.indexOf(entry)
+      if (index === -1) return false
+      list.splice(index, 1)
+      if (list.length === 0) pending.delete(reqId)
+      return true
+    }
     const rejectPending = (error) => {
-      for (const held of pending.values()) held.reject(error)
+      for (const list of pending.values()) {
+        for (const held of list) held.reject(error)
+      }
       pending.clear()
+    }
+    const terminateSocket = (target, code, reason) => {
+      try {
+        if (typeof target?.terminate === 'function') target.terminate()
+        else target?.close?.(code, reason)
+      } catch { /* already gone */ }
     }
     const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
 
@@ -170,19 +200,20 @@ export default {
       // send rejects at once instead of stalling on a 15s answer that never comes.
       transmit({ cmd, headers: { req_id }, body })
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
+        const entry = {
+          timer: undefined,
+          resolve: (value) => { clearTimeout(entry.timer); resolve(value) },
+          reject: (error) => { clearTimeout(entry.timer); reject(error) },
+        }
+        entry.timer = setTimeout(() => {
           // The frame is on the wire but the receipt never came: whether the
           // gateway delivered it is unknown, so the core drops rather than
           // retries and risks the chat reading the answer twice — the same
           // trade-off the REST adapters take on a written-but-unanswered send.
-          if (pending.delete(req_id)) reject(Object.assign(new Error('WeCom did not answer the send'), { unknown: true }))
+          if (removePending(req_id, entry)) reject(Object.assign(new Error('WeCom did not answer the send'), { unknown: true }))
         }, 15_000)
-        timer.unref?.()
-        pending.set(req_id, {
-          timer,
-          resolve: (value) => { clearTimeout(timer); resolve(value) },
-          reject: (error) => { clearTimeout(timer); reject(error) },
-        })
+        entry.timer.unref?.()
+        enqueuePending(req_id, entry)
       })
     }
 
@@ -267,7 +298,7 @@ export default {
       // answer, and a send waiting on it is retried rather than stalled 15s.
       lastReqId.clear()
       rejectPending(new Error('WeCom socket closed before send was acknowledged'))
-      try { previous?.close(4001, 'reconnect') } catch { /* not open */ }
+      terminateSocket(previous, 4001, 'reconnect')
       let next
       try {
         const WebSocket = await loadWs()
@@ -283,17 +314,17 @@ export default {
         return
       }
       let subscribeReqId
+      let timedOut = false
+      // Attach the error handler synchronously before arming the handshake
+      // deadline so terminate() during CONNECTING never emits an unhandled error.
+      next.on('error', (error) => {
+        if (stopped || generation !== gen || socket !== next || timedOut) return
+        fail(`WeCom socket failed: ${socketError(error)}`)
+      })
       next.on('open', () => {
         if (stopped || generation !== gen || socket !== next) return
         subscribeReqId = nextReqId()
         sendFrame({ cmd: 'aibot_subscribe', headers: { req_id: subscribeReqId }, body: { secret, bot_id: botId } })
-        clearTimeout(subscribeTimer)
-        subscribeTimer = setTimeout(() => {
-          subscribeTimer = undefined
-          if (stopped || generation !== gen || socket !== next || subscribed) return
-          try { next.close(1000, 'subscribe timeout') } catch { /* not open */ }
-        }, subscribeTimeoutMs)
-        subscribeTimer.unref?.()
       })
       next.on('message', (data) => {
         if (stopped || generation !== gen || socket !== next) return
@@ -301,9 +332,8 @@ export default {
         try { packet = JSON.parse(String(data)) } catch { return }
         if (packet.errcode !== undefined) {
           if (packet.errcode !== 0) {
-            const held = pending.get(packet.headers?.req_id)
+            const held = shiftPending(packet.headers?.req_id)
             if (held !== undefined) {
-              pending.delete(packet.headers?.req_id)
               const refusal = new Error(String(packet.errmsg ?? 'WeCom refused'))
               // A busy gateway or a rate limit heals on its own, so only those
               // receipts stay retryable; anything else names a message or a
@@ -314,22 +344,21 @@ export default {
             // A refused send is a failed job, not a broken connection: only a
             // subscribe refusal puts the connection itself into error.
             if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) {
+              subscribeReqId = undefined
               clearTimeout(subscribeTimer)
               subscribeTimer = undefined
               fail(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`))
               if (FATAL_SUBSCRIBE_ERRCODES.has(Number(packet.errcode))) fatalAuth = true
               clearInterval(pingTimer)
               pingTimer = undefined
-              try { next.close(1000, fatalAuth ? 'auth refused' : 'subscribe failed') } catch { /* not open */ }
+              terminateSocket(next, 1000, fatalAuth ? 'auth refused' : 'subscribe failed')
             }
             return
           }
-          if (packet.headers?.req_id !== undefined && pending.has(packet.headers.req_id)) {
-            const held = pending.get(packet.headers.req_id)
-            pending.delete(packet.headers.req_id)
-            held.resolve(packet.body)
-          }
+          const held = shiftPending(packet.headers?.req_id)
+          if (held !== undefined) held.resolve(packet.body)
           if (subscribeReqId !== undefined && packet.headers?.req_id === subscribeReqId) {
+            subscribeReqId = undefined
             clearTimeout(subscribeTimer)
             subscribeTimer = undefined
             subscribed = true
@@ -368,10 +397,17 @@ export default {
         reconnectTimer = setTimeout(() => { if (!stopped) void open() }, retryDelay(reconnectAttempt++))
         reconnectTimer.unref?.()
       })
-      next.on('error', (error) => {
-        if (stopped || generation !== gen || socket !== next) return
-        fail(`WeCom socket failed: ${socketError(error)}`)
-      })
+      // Bound the entire WebSocket Upgrade handshake + aibot_subscribe receipt
+      // from socket creation so a stalled Upgrade never hangs connecting forever.
+      clearTimeout(subscribeTimer)
+      subscribeTimer = setTimeout(() => {
+        subscribeTimer = undefined
+        if (stopped || generation !== gen || socket !== next || subscribed) return
+        timedOut = true
+        fail('WeCom did not complete handshake and subscription in time')
+        terminateSocket(next, 1000, 'subscribe timeout')
+      }, subscribeTimeoutMs)
+      subscribeTimer.unref?.()
       pingTimer = setInterval(() => { if (!stopped && generation === gen && socket === next && subscribed && next.readyState === 1) sendFrame({ cmd: 'ping', headers: { req_id: nextReqId() } }) }, 30_000)
       pingTimer.unref?.()
     }
@@ -407,12 +443,11 @@ export default {
           // inside the socket session that issued it.
           const reqId = passiveReqId(chat.key)
           if (reqId !== undefined) {
-            // The passive answer is fire-and-forget: aibot_respond_msg receipts
-            // echo the callback's own req_id, which several parallel chunks can
-            // share, so no receipt could ever be tied back to one send — the
-            // frame is verified on the wire and that is all there is to wait for.
-            transmit({ cmd: 'aibot_respond_msg', headers: { req_id: reqId }, body })
-            messageId = undefined
+            // Await the gateway receipt on the callback req_id (matched in FIFO
+            // order per req_id) so rate-limit (45009) or refusal errcodes reject
+            // and retry instead of being silently reported as send success.
+            const result = await request('aibot_respond_msg', body, reqId)
+            messageId = result?.msgid !== undefined ? String(result.msgid) : undefined
           } else {
             // aibot_send_msg takes the conversation id in `chatid` for group and
             // direct chats alike: a direct chat is addressed by the user's id
@@ -445,7 +480,7 @@ export default {
         subscribed = false
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        terminateSocket(previous, 1000, 'stop')
       },
     }
   },

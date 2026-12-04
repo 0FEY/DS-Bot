@@ -5,8 +5,9 @@ import { setImmediate as flush } from 'node:timers/promises'
 import { test } from 'node:test'
 import dingtalk from '../src/host/im/platforms/dingtalk.js'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
+import qq from '../src/host/im/platforms/qq.js'
 import slack from '../src/host/im/platforms/slack.js'
-import { mediaSignal, timedFetch } from '../src/host/im/platforms/media.js'
+import { fetchWithDeadline, mediaSignal, readJson, timedFetch } from '../src/host/im/platforms/media.js'
 
 const FIELDS = { appId: 'fixture', appSecret: 'fixture', clientId: 'fixture', clientSecret: 'fixture' }
 const adapters = { feishu, dingtalk }
@@ -762,4 +763,103 @@ test('Slack terminates the transport of a socket whose peer blackholes close fra
   t.mock.timers.tick(30_001)
   await flush()
   assert.equal(await untilReal(() => accepted[1]?.closedFully), true, 'the second silent socket is terminated too')
+})
+
+test('fetchWithDeadline and DingTalk/Slack/QQ time out when a local HTTP server flushes headers then stalls the JSON body', async (t) => {
+  // Real local HTTP server that sends 200 OK headers immediately and never
+  // finishes the JSON body on targeted paths: verifies the deadline timer stays
+  // armed past headers through body consumption across media.js, DingTalk,
+  // Slack, and QQ (never hanging forever and never swallowing TimeoutError).
+  const stalledSockets = new Set()
+  const server = createServer((req, res) => {
+    const url = req.url ?? ''
+    if (url.startsWith('/gettoken')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ errcode: 0, access_token: 'dt-tok', expires_in: 7200 }))
+      return
+    }
+    if (url === '/app/getAppAccessToken') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 'qq-tok', expires_in: 7200 }))
+      return
+    }
+    if (url.endsWith('/auth.test')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, user_id: 'U81', user: 'bot' }))
+      return
+    }
+    // Every other path (/stalled, /v1.0/robot/oToMessages/batchSend,
+    // /chat.postMessage, /v2/users/u1/messages, /v1.0/gateway/connections/open,
+    // /apps.connections.open, /gateway): flush HTTP 200 headers immediately
+    // and write an incomplete JSON chunk without ending the response.
+    stalledSockets.add(res.socket)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"partial":')
+    res.flushHeaders()
+  })
+  t.after(() => {
+    for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const TIMEOUT_MS = 120
+
+  // 1. Direct fetchWithDeadline + readJson({ allowInvalid: true }) must still
+  // reject with TimeoutError (never swallow timeout into `{}`).
+  const startedDirect = Date.now()
+  await assert.rejects(
+    () => fetchWithDeadline(
+      globalThis.fetch,
+      `${base}/stalled`,
+      { method: 'POST', body: '{}' },
+      (response, signal) => readJson(response, { allowInvalid: true, signal }),
+      TIMEOUT_MS,
+    ),
+    error => error?.name === 'TimeoutError',
+  )
+  assert.ok(Date.now() - startedDirect < 2_000, 'fetchWithDeadline timed out promptly on stalled body')
+
+  // 2. DingTalk OpenAPI send with stalled JSON body times out as retryable TimeoutError.
+  const dt = dingtalk.connect(
+    { clientId: 'cli-1', clientSecret: 'sec-1' },
+    { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, config: { api: base, gateway: base, oapi: base, fetchTimeoutMs: TIMEOUT_MS }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => dt.stop())
+  const dtStarted = Date.now()
+  await assert.rejects(
+    () => dt.send({ key: 'u1', kind: 'direct' }, { text: 'stalled dt' }),
+    error => error?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
+  )
+  assert.ok(Date.now() - dtStarted < 2_000, 'DingTalk stalled body timed out promptly')
+
+  // 3. Slack chat.postMessage with stalled JSON body times out as retryable TimeoutError.
+  const sl = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, config: { api: base, fetchTimeoutMs: TIMEOUT_MS }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => sl.stop())
+  const slStarted = Date.now()
+  await assert.rejects(
+    () => sl.send({ key: 'D1', kind: 'direct' }, { text: 'stalled slack' }),
+    error => error?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
+  )
+  assert.ok(Date.now() - slStarted < 2_000, 'Slack stalled body timed out promptly')
+
+  // 4. QQ /messages send with stalled JSON body times out as retryable TimeoutError.
+  const q = qq.connect(
+    { appId: '1020', appSecret: 'sekret' },
+    { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket, config: { api: base, token: base, fetchTimeoutMs: TIMEOUT_MS }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => q.stop())
+  const qqStarted = Date.now()
+  await assert.rejects(
+    () => q.send({ key: 'u1', kind: 'direct' }, { text: 'stalled qq' }),
+    error => error?.name === 'TimeoutError' && error?.permanent !== true && error?.stopped !== true,
+  )
+  assert.ok(Date.now() - qqStarted < 2_000, 'QQ stalled body timed out promptly')
 })
