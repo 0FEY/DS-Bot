@@ -22,7 +22,7 @@ import { quietly } from './diagnostics.js'
 import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle } from './frame-layout.js'
 import { chatRoom, dshCollapsed } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
-import { InboxEntry, waitLineOf, waitsOf } from './inbox.js'
+import { InboxEntry, waitLineOf, waitsOf } from './inbox-summary.js'
 
 // Maximum retries to collapse DSH's own sidebar before stopping, so a shell that
 // stays uncollapsed never spins data-bt-collapsing and re-renders forever (#2050).
@@ -92,6 +92,7 @@ const sameBotRow = (a, b) => a.bot === b.bot
   && a.roster.roomsById === b.roster.roomsById
   && a.roster.exchangeTurns === b.roster.exchangeTurns
   && a.roster.botTails?.[a.bot.id]?.preview === b.roster.botTails?.[b.bot.id]?.preview
+  && a.roster.secretRequests?.[a.bot.id] === b.roster.secretRequests?.[b.bot.id]
   && a.roster.inbox === b.roster.inbox
 
 const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, onDragStart }) {
@@ -529,21 +530,41 @@ function useListGlide(listRef, layout, key) {
   const tops = useRef({ layout, map: new Map() })
   useLayoutEffect(() => {
     const list = listRef.current
-    if (!list) return
-    const next = new Map()
-    const still = reducedMotion() || tops.current.layout !== layout
-    for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
-      if (row.closest?.('[aria-hidden="true"]')) continue
-      const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
-      // offsetTop ignores transforms, so a glide in flight does not skew the next one.
-      const top = row.offsetTop
-      next.set(id, top)
-      const before = tops.current.map.get(id)
-      if (!still && before !== undefined && Math.abs(before - top) > 0.5) {
-        row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+    if (!list) return undefined
+    const measure = (animate) => {
+      const next = new Map()
+      for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
+        if (row.closest?.('[aria-hidden="true"]')) continue
+        const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
+        // offsetTop ignores transforms, so a glide in flight does not skew the next one.
+        const top = row.offsetTop
+        next.set(id, top)
+        if (animate) {
+          const before = tops.current.map.get(id)
+          if (before !== undefined && Math.abs(before - top) > 0.5) {
+            row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+          }
+        }
       }
+      tops.current = { layout, map: next }
     }
-    tops.current = { layout, map: next }
+    const still = reducedMotion() || tops.current.layout !== layout || tops.current.map.size === 0
+    if (!still) {
+      measure(true)
+      return undefined
+    }
+    if (reducedMotion()) {
+      tops.current = { layout, map: new Map() }
+      return undefined
+    }
+    // Defer initial/layout-switch baseline capture past first paint so boot never
+    // triggers a forced synchronous layout for rows that have no prior position to glide from.
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => measure(false))
+      return () => cancelAnimationFrame(id)
+    }
+    measure(false)
+    return undefined
   }, [layout, key])
 }
 
@@ -1691,7 +1712,8 @@ export const SIDEBAR_CSS = `
 @keyframes bt-agent-pulse{0%,100%{opacity:1}50%{opacity:.55}}
 .bt-agent-sub{display:grid;grid-template-rows:0fr;transition:grid-template-rows ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-agent-sub[data-open]{grid-template-rows:1fr}
-.bt-agent-sub-in{overflow:hidden;min-height:0;margin-left:44px}
+.bt-agent-sub-in{overflow:hidden;min-height:0;margin-left:44px;display:flex;flex-direction:column;gap:4px}
+.bt-agent-sub[data-open] .bt-agent-sub-in{padding-top:4px;padding-bottom:2px}
 .bt-agent-sub-row{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:5px 10px 5px 8px;border:0;border-radius:8px;background:none;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer}
 .bt-agent-sub-row:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-agent-sub-row[aria-current=page]{background:var(--bt-hover);color:var(--bt-ink);font-weight:500}

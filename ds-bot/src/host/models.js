@@ -8,7 +8,7 @@ import { serviceOf } from './services.js'
 import { isPrefixReusableCompaction, markPrefixReusableCompaction } from './cache-prefix.js'
 import { isMissingSessionError, ownChatSessions, taskOfSession } from './threads.js'
 import { isOverloadFailure } from './turns.js'
-import { INPUT_CONTENT_BLOCKED, normalizeFailureCode } from './overload.js'
+import { INPUT_CONTENT_BLOCKED, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 
 const CATALOG_TTL_MS = 10_000
 const ROUTE_WAIT_MS = 30_000
@@ -32,7 +32,8 @@ const STALL_TIMEOUT_MAX_RETRIES = 1
 const NON_RETRYABLE_ALWAYS_CODES = new Set([
   'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL',
   'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID',
-  'INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'CONTEXT_WINDOW_EXCEEDED',
+  'INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', INPUT_CONTENT_BLOCKED, 'CONTEXT_WINDOW_EXCEEDED',
+  REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID,
   'NO_ADAPTER', 'UNKNOWN_MODEL', 'HOSTED_ENGINE_ROUTE',
   'ABORTED', 'CLIENT_UPGRADE_REQUIRED', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
   'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_CONFIG',
@@ -54,10 +55,10 @@ const GEMINI_MALFORMED = new Set([
 
 function failureCode(failure) {
   const code = failure?.code
+  if (typeof code !== 'string' || code === '') return code
   if (code === 'PI_AI_ERROR' && GEMINI_MALFORMED.has(failure?.message)) return 'MALFORMED_RESPONSE'
   if (code === 'PI_AI_ERROR' && isOverloadFailure(failure)) return 'SERVER'
-  if (code === 'INVALID_REQUEST') return normalizeFailureCode(failure)
-  return code
+  return normalizeFailureCode(failure)
 }
 
 function chunkHasOutput(chunk) {
@@ -828,6 +829,54 @@ export function install(rt) {
     return scoped === undefined ? select() : rt.withLocalAgentWorkspaceModels(provider, scoped, select)
   }
 
+  // Select a Bot Session's model directly through the documented Agent model API
+  // (`agent.model.select`), mirroring DSH's `sessionController.selectModel` validation
+  // without calling `agentDefaultModel.saveSelection` — so a Bot's model never writes
+  // through to the user's profile default model or races with Cordis HMR writes (#606).
+  // Returns `undefined` when the host does not expose `agent.model.select` / `resolveCallConfig`,
+  // letting `selectSessionModel` fall back to `sessionController.selectModel`.
+  async function selectOnAgent(sessionId, route) {
+    const service = llm()
+    if (typeof service?.resolveCallConfig !== 'function') return undefined
+    const run = async () => {
+      const agent = typeof rt.resolveAgent === 'function'
+        ? await rt.resolveAgent(sessionId)
+        : serviceOf(ctx, 'agents')?.get?.(sessionId)
+      if (typeof agent?.model?.select !== 'function') return undefined
+      if (!service.listProviders().some(entry => entry.id === route.provider)) {
+        throw Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      let models
+      try {
+        models = await service.listModels(route.provider)
+      } catch (error) {
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      if (!Array.isArray(models) || !models.some(entry => entry.id === route.model)) {
+        throw Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      const selected = {
+        provider: route.provider,
+        model: route.model,
+        ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+      }
+      try {
+        await service.resolveCallConfig(selected)
+      } catch (error) {
+        if (typeof error?.code === 'string' && error.code.startsWith('session/')) throw error
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'session/model-unavailable', provider: route.provider, model: route.model })
+      }
+      if (llm() === undefined || readOnly()) return { selected: { ...selected } }
+      agent.model.select(selected)
+      const sessions = serviceOf(ctx, 'sessions')
+      if (agent.session !== undefined && typeof sessions?.flush === 'function') {
+        await sessions.flush(agent.session)
+      }
+      return { selected: { ...selected } }
+    }
+    return typeof rt.withSessionLease === 'function' ? rt.withSessionLease(sessionId, run) : run()
+  }
+
   function selectSessionModel(sessionId, { provider, model, reasoningEffort }, { force = false, modelScope } = {}) {
     if (readOnly()) return Promise.resolve()
     const run = selecting.then(async () => {
@@ -852,8 +901,15 @@ export function install(rt) {
       const defaults = ctx.get?.('agentDefaultModel')
       const before = defaults?.currentSelection?.()
       selectedSessions.add(sessionId)
+      let direct = false
       const select = async () => {
         try {
+          const applied = await selectOnAgent(sessionId, route)
+          if (applied !== undefined) {
+            direct = true
+            return applied
+          }
+          if (llm() === undefined || readOnly()) return { selected: route }
           return await ctx.sessionController.selectModel({
             sessionId, provider, model,
             ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
@@ -865,12 +921,13 @@ export function install(rt) {
           throw error
         }
       }
-      // DSH validates the model and level again inside selectModel.
+      // DSH validates the model and level again inside selectModel / selectOnAgent.
       const result = await withSessionModelScope(provider, model, modelScope, select)
+      if (llm() === undefined || readOnly()) return result
       const saved = result?.selected ?? route
       state.sessionModelSelections ??= {}
       state.sessionModelSelections[sessionId] = { requested: { ...route }, resolved: { ...saved } }
-      if (llm() !== undefined && before?.provider && before?.model && !sameSelection(before, saved)) {
+      if (!direct && before?.provider && before?.model && !sameSelection(before, saved)) {
         await defaults.saveSelection(before).catch(error => rt.warn('ds-bot: the default model was not restored: %s', error))
       }
       await rt.save().catch(error => rt.warn?.('ds-bot: the model selection of %s was not saved: %s', sessionId, error))

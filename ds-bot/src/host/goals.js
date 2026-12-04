@@ -440,7 +440,14 @@ export function markTasks(room, botId, from, to, note, now = Date.now()) {
   return true
 }
 
-const DUTY_ACTIVE = 'You run this goal. Hand each task of the current stage to its member with @Name; members you call in one message start together. When they report back, check the results against the stage\'s "done when" yourself or have a reviewing member check them. Then call group_goal pass with the evidence and hand out the next stage in the same reply, or call group_goal rework with what is missing and call the members again. Keep all work inside the objective and the rules. When the user corrects the direction, call group_goal revise first. Ask the user only for decisions you cannot make.'
+const GOAL_FOLLOW_UP = 'When a completed delegation opens this turn, pass its work reference as follow_up_to for a distinct new task.'
+const DUTY_ACTIVE = [
+  'You run this goal. Assign pending tasks in the current stage to their members with delegate_work.',
+  'When they report back, check the results against the stage\'s "done when" yourself or assign the review to a member with delegate_work.',
+  'Call group_goal pass with the evidence, then assign the next stage\'s tasks with delegate_work. To send work back, call group_goal rework and use delegate_work to explain what is missing to the members who need to act.',
+  GOAL_FOLLOW_UP,
+  'Keep all work inside the objective and the rules. When the user corrects the direction, call group_goal revise first. Ask the user only for decisions you cannot make.',
+].join(' ')
 const DUTY_PASSED = 'Every stage passed. Check the overall "done when", then call group_goal complete with the evidence and a summary for the user.'
 const DUTY_PAUSED = 'The user paused this goal. Do not hand out stage work or pass stages. Talk with the user, and write their corrections into the goal with group_goal revise. The user resumes it.'
 const DUTY_PAUSED_SYSTEM = 'DS Bot automatically paused this goal after repeated reworks or missing admin. Do not hand out stage work, pass stages, or resume it yourself. Wait for the user to review and resume it.'
@@ -450,11 +457,11 @@ const dutyOf = goal => (goal.status === 'paused'
 
 const DUTY_DRAFT = [
   'Align with the user before you write it, following the goal-grill skill:',
-  '1. Find the facts yourself (files, code, records) or ask members with @Name. Never ask the user what you can look up.',
+  `1. Find the facts yourself (files, code, records) or use delegate_work for a specific question a member can answer. ${GOAL_FOLLOW_UP} Ask the user only for facts you cannot look up.`,
   '2. List the decisions only the user can make. Ask them in one message, numbered, each with your recommended answer, so the user can reply "as recommended". Skip this when nothing is open.',
   '3. Then call group_goal start: the objective, how to check it is done (commands, tests, files, evidence), the rules to keep, and the stages in order, each with its own check and its tasks for named members.',
 ].join('\n')
-const NUDGE_LINE = 'Goal check from DS Bot: nothing is running in this group and the goal is not finished. Take the next step now: hand out the current stage\'s tasks that are not done, check a stage whose members have reported, or complete the goal if every stage passed. If you are waiting for the user, reply [PASS].'
+const NUDGE_LINE = 'Goal check from DS Bot: nothing is running in this group and the goal is not finished. Use delegate_work to assign pending tasks, check a stage whose members have reported, or complete the goal if every stage passed. If you are waiting for the user, reply [PASS].'
 const RESUME_LINE = 'The user resumed the goal. Take the next step now.'
 
 export function install(rt) {
@@ -854,11 +861,14 @@ export function install(rt) {
     output,
     async execute(args, exec) {
       await rt.load()
-      const self = rt.selfOf(exec.agent?.id)
+      const sessionId = exec.agent?.id
+      const self = rt.selfOf(sessionId)
       const member = rt.botOf(self)
       if (member === undefined) return 'Only Bots on the team can use group_goal.'
       const action = String(args.action ?? '')
-      let room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId ?? rt.taskOwners?.get(exec.agent?.id)?.roomId)
+      const groupRoomId = rt.groupOwners.get(sessionId)?.roomId
+      const taskRoomId = rt.taskOwners?.get(sessionId)?.roomId
+      let room = rt.roomOf(groupRoomId ?? taskRoomId)
       if (room === undefined) {
         if (String(args.group ?? '').trim() === '') return required('group', action)
         const picked = rt.pickRoom(args.group, self)
@@ -877,6 +887,9 @@ export function install(rt) {
       }
       const of = memberOf(room)
       const names = memberNames(room)
+      const dispatchStageWork = groupRoomId === room.id && taskRoomId === undefined
+        ? `Use delegate_work to assign the pending tasks to their members. ${GOAL_FOLLOW_UP}`
+        : `Use post_to_group with intent "request" to send the tasks to "${room.name}". Include @Name in that tool's message for each member who should act.`
       let result
       let next = ''
       let post
@@ -889,7 +902,7 @@ export function install(rt) {
           break
         case 'start':
           result = startGoal(room, args, self, of, names)
-          next = 'Started. Hand out the tasks of stage 1 now, with @Name in your reply.'
+          next = `Started. Hand out the tasks of stage 1 now. ${dispatchStageWork}`
           break
         case 'revise':
           result = reviseGoal(room, args, self, of, names)
@@ -902,14 +915,14 @@ export function install(rt) {
           result = passGoal(room, args, self)
           next = result.goal === undefined ? ''
             : result.goal.stages[result.goal.current] !== undefined
-              ? `Stage ${result.goal.current} passed. Stage ${result.goal.current + 1} "${result.goal.stages[result.goal.current].title}" is current: hand out its tasks with @Name in this reply.`
+              ? `Stage ${result.goal.current} passed. Stage ${result.goal.current + 1} "${result.goal.stages[result.goal.current].title}" is current. ${dispatchStageWork}`
               : 'Every stage passed. Check the overall "done when", then call group_goal complete with the evidence and a summary for the user.'
           break
         case 'rework':
           result = reworkGoal(room, args, self, of, names)
           next = result.autoPaused
             ? 'Paused after repeated reworks on this stage. Wait for the user to review and resume before calling members again.'
-            : 'Sent back. Call the members again with @Name and say what is missing.'
+            : `Sent back. Include what is missing when you reassign the tasks. ${dispatchStageWork}`
           break
         case 'complete':
           result = completeGoal(room, args, self)

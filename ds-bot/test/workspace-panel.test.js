@@ -1836,8 +1836,8 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
   writeFileSync(join(extraDir, 'docs', 'guide.md'), '# Project B Guide\n')
   writeFileSync(join(outsideDir, 'secret.txt'), 'nope')
 
-  const realPrimary = realpathSync(primaryDir)
-  const realExtra = realpathSync(extraDir)
+  const realPrimary = realpathSync.native(primaryDir)
+  const realExtra = realpathSync.native(extraDir)
   const ipc = new EventEmitter()
   const replies = []
   ipc.send = (msg) => { replies.push(msg) }
@@ -1961,4 +1961,81 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
   )
 
   await rt.terminalDispose()
+})
+
+test('workspace-read supports offset/byteLimit chunked paging with UTF-8 boundary safety and terminal-open/list scope terminals by sessionId', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-b5-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-b5-dsh-'))
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+
+  // 1. Chunked workspace-read with multi-byte UTF-8 characters across chunk boundaries.
+  const fullText = '你好世界-line1\n🚀火箭-line2\n第三行-line3\n'
+  const totalBytes = Buffer.byteLength(fullText, 'utf8')
+  writeFileSync(join(workDir, 'notes.txt'), fullText, 'utf8')
+
+  const subprocess = {
+    spawnTerminal: async () => ({
+      pid: 9001,
+      output: new PassThrough(),
+      done: new Promise(() => {}),
+      write: async () => {},
+      resize: async () => {},
+      terminate: async () => {},
+    }),
+  }
+  const { rt } = createRuntime(workDir, { dshHome, subprocess })
+  t.after(() => rt.terminalDispose())
+
+  // Default call without offset remains backward-compatible and includes paging metadata.
+  const fullRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'notes.txt' })
+  assert.equal(fullRead.kind, 'text')
+  assert.equal(fullRead.text, fullText)
+  assert.equal(fullRead.offset, 0)
+  assert.equal(fullRead.nextOffset, totalBytes)
+  assert.equal(fullRead.totalBytes, totalBytes)
+  assert.equal(fullRead.hasMore, false)
+  assert.equal(fullRead.truncated, false)
+
+  // Paging with small byteLimit never splits multi-byte UTF-8 code points and reconstructs fullText exactly.
+  let assembled = ''
+  let offset = 0
+  let pages = 0
+  for (let guard = 0; guard < 20; guard += 1) {
+    const chunk = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'notes.txt', offset, byteLimit: 11 })
+    pages += 1
+    assert.equal(chunk.kind, 'text')
+    assert.equal(chunk.offset, offset)
+    assert.equal(chunk.totalBytes, totalBytes)
+    assert.equal(chunk.text.includes('\uFFFD'), false, 'chunk must not split UTF-8 sequences into replacement chars')
+    assembled += chunk.text
+    assert.ok(chunk.nextOffset > offset, 'offset must advance on each chunk')
+    offset = chunk.nextOffset
+    if (!chunk.hasMore) {
+      assert.equal(chunk.truncated, false)
+      break
+    }
+    assert.equal(chunk.truncated, true)
+  }
+  assert.ok(pages >= 3)
+  assert.equal(assembled, fullText)
+
+  // 2. Terminal sessionId scoping: Bot A terminals do not leak into Bot B, while untagged terminals remain visible.
+  const termA = await rt.terminalEndpoint('open', { sessionId: 'bot-a' })
+  const termB = await rt.terminalEndpoint('open', { sessionId: 'bot-b' })
+  const termUntagged = await rt.terminalEndpoint('open', {})
+  assert.equal(termA.sessionId, 'bot-a')
+  assert.equal(termB.sessionId, 'bot-b')
+  assert.equal(termUntagged.sessionId ?? null, null)
+
+  const listAll = await rt.terminalEndpoint('list', {})
+  assert.equal(listAll.length, 3)
+
+  const listA = await rt.terminalEndpoint('list', { sessionId: 'bot-a' })
+  assert.deepEqual(listA.map(item => item.id).sort(), [termA.id, termUntagged.id].sort())
+
+  const listB = await rt.terminalEndpoint('list', { sessionId: 'bot-b' })
+  assert.deepEqual(listB.map(item => item.id).sort(), [termB.id, termUntagged.id].sort())
 })

@@ -4,6 +4,7 @@
 // reads them and lets the user add a note, which the host posts into the group as the
 // user's message that calls the task's owner.
 import { createElement as h, useEffect, useState } from 'react'
+import { failureLabelWithStatus } from './diagnostics.js'
 import { BotMark } from './mark.js'
 import { clockLabel } from './text.js'
 import { t } from './i18n.js'
@@ -13,7 +14,7 @@ const STATUS_KEY = { active: 'In progress', review: 'Awaiting review', blocked: 
 // A block DS Bot set from how the member's work ended, not one the Bot reported.
 const blockedLine = blocked => blocked.cause === 'stopped' ? t('Stopped by the user')
   : blocked.cause === 'restarted' ? t('Not updated after a restart')
-  : t('Its model call failed ({code})', { code: `${blocked.code}${blocked.status ? ` ${blocked.status}` : ''}` })
+  : t('Its model call failed ({code})', { code: failureLabelWithStatus(blocked.code, blocked.status) })
 
 function TaskRow({ task, bot, room, actions }) {
   const [writing, setWriting] = useState(false)

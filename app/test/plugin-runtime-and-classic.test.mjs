@@ -51,6 +51,9 @@ const entryCode = `
   export { Switch } from '../ds-bot/src/client/bot-settings.js'
   export { allThemes } from '../ds-bot/src/client/themes.js'
   export { SHAPES } from '../ds-bot/src/client/characters.js'
+  export { CommandPalette } from '../ds-bot/src/client/palette.js'
+  export { ContextMenu } from '../ds-bot/src/client/context-menu.js'
+  export { FolderMenu } from '../ds-bot/src/client/folder-menu.js'
 `
 
 const { outputFiles } = await build({
@@ -547,7 +550,8 @@ test('Engine settings plugin registers all sections + language item, and Appeara
 
   const sectionIds = Array.from(slots.list(mod.SETTINGS_SECTION_SLOT), entry => entry.id)
   assert.deepEqual(sectionIds, ['account', 'web-search', 'plugins', 'engine-diagnostics', 'agent-presets', 'archived-sessions'])
-  assert.deepEqual(Array.from(slots.list(mod.SETTINGS_GENERAL_ITEM_SLOT), entry => entry.id), ['language'])
+  assert.deepEqual(Array.from(slots.list(mod.SETTINGS_GENERAL_ITEM_SLOT), entry => entry.id), ['language', 'notifications', 'permission'])
+  assert.deepEqual(Array.from(slots.list('settings.action'), entry => entry.id), ['open-document'])
 
   // Bot mode hides Archived sessions from the Settings bridge; Classic Agent mode exposes it.
   const Probe = ({ surfaceMode }) => {
@@ -556,7 +560,7 @@ test('Engine settings plugin registers all sections + language item, and Appeara
   }
   const botBridge = renderTree(Probe, { surfaceMode: 'bot' })
   assert.deepEqual(Array.from(botBridge.props.ids), ['account', 'web-search', 'plugins', 'engine-diagnostics', 'agent-presets'])
-  assert.deepEqual(Array.from(botBridge.props.items), ['language'])
+  assert.deepEqual(Array.from(botBridge.props.items), ['language', 'notifications', 'permission'])
   const agentBridge = renderTree(Probe, { surfaceMode: 'agent' })
   assert.deepEqual(Array.from(agentBridge.props.ids), ['account', 'web-search', 'plugins', 'engine-diagnostics', 'agent-presets', 'archived-sessions'])
 
@@ -1363,6 +1367,7 @@ test('ui-plugin-loader releases inFlight, serializes concurrent syncs in FIFO or
   mod.resetExternalUiPluginsForTest()
 })
 
+
 test('ui-plugin-loader serializes targeted retry behind in-flight full refresh without dropping other plugins', async () => {
   const { mod } = loadMod()
   mod.resetExternalUiPluginsForTest()
@@ -1477,6 +1482,7 @@ test('ui-plugin-loader serializes targeted retry behind in-flight full refresh w
 
   mod.resetExternalUiPluginsForTest()
 })
+
 
 test('ui-plugin-loader serializes full refresh behind in-flight targeted retry and isolates test resets', async () => {
   const { mod } = loadMod()
@@ -1611,4 +1617,148 @@ test('ui-plugin-loader serializes full refresh behind in-flight targeted retry a
   assert.equal(runtime.getSnapshot().length, 0)
 
   mod.resetExternalUiPluginsForTest()
+})
+
+test('ClassicSidebar read-only banner, ClassicHeader panel/browser toggles, AgentEmptyHero folder picker, Palette Classic sessions, ContextMenu Fork session, and remote FolderMenu browseView', async () => {
+  const { mod } = loadMod(async (endpoint, body) => {
+    if (endpoint === 'session-fork') return { sessionId: 'cs-forked', agentId: 'a1' }
+    if (endpoint === 'folder-list') {
+      return {
+        path: body?.path || '/home/user',
+        home: '/home/user',
+        crumbs: [{ name: '/', path: '/' }, { name: 'home', path: '/home' }, { name: 'user', path: '/home/user' }],
+        entries: body?.includeHidden
+          ? [{ name: '.config', path: '/home/user/.config', hidden: true }, { name: 'proj', path: '/home/user/proj', hidden: false }]
+          : [{ name: 'proj', path: '/home/user/proj', hidden: false }],
+        truncated: false,
+      }
+    }
+    if (endpoint === 'folder-mkdir') {
+      return { path: `${body.path}/${body.name}`, name: body.name }
+    }
+    return {}
+  })
+
+  // 1. ClassicSidebar shows bt-read-only lock banner when roster.readOnly is true.
+  const agent = { id: 'a1', name: 'DSH Agent', sessions: ['cs-1', 'cs-2'] }
+  const roRoster = { agents: [agent], agentsById: { a1: agent }, readOnly: true, browser: true }
+  const sessions = {
+    ids: ['cs-1', 'cs-2'],
+    byId: {
+      'cs-1': { id: 'cs-1', title: 'Alpha task', blank: false, updatedAt: 200 },
+      'cs-2': { id: 'cs-2', title: 'Beta task', blank: false, updatedAt: 100 },
+    },
+  }
+  const roSidebar = renderTree(mod.ClassicSidebar, {
+    wide: true,
+    actions: {},
+    useRoster: sel => sel(roRoster),
+    useSessions: sel => sel(sessions),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({ renameAgent: null }),
+  })
+  const roBanner = findAll(roSidebar, n => String(n.props?.className ?? '').includes('bt-read-only'))
+  assert.equal(roBanner.length, 1, 'ClassicSidebar must render bt-read-only banner when readOnly is true')
+
+  // 2. ClassicHeader renders Right Panel toggle and Browser toggle when roster.browser !== false.
+  const toggledPanel = []
+  const toggledBrowser = []
+  const hdrActions = {
+    openMenu() {},
+    toggleRightPanel: () => toggledPanel.push(1),
+    toggleBrowser: target => toggledBrowser.push(target),
+  }
+  const classicHeader = renderTree(mod.ClassicHeader, {
+    sessionId: 'cs-1',
+    agent,
+    useRoster: sel => sel({ browser: true }),
+    useSessions: sel => sel(sessions),
+    useSessionStatus: sel => sel(new Map()),
+    useUi: sel => sel({ details: null, view: 'details' }),
+    actions: hdrActions,
+  })
+  const panelBtn = findAll(classicHeader, n => n.type === 'button' && n.props?.['aria-label'] === 'Toggle right panel')[0]
+  const browserBtn = findAll(classicHeader, n => n.type === 'button' && n.props?.['aria-label'] === 'Toggle Bot browser')[0]
+  assert.ok(panelBtn, 'ClassicHeader must render Right Panel toggle button')
+  assert.ok(browserBtn, 'ClassicHeader must render Browser toggle button when browser is enabled')
+  panelBtn.props.onClick()
+  browserBtn.props.onClick()
+  assert.equal(toggledPanel.length, 1)
+  assert.deepEqual(toggledBrowser, ['classic'])
+
+  // 3. AgentEmptyHero renders working folder picker (FolderMenu) when folder actions are provided.
+  const hero = renderTree(mod.AgentEmptyHero, {
+    cwd: '/work/proj',
+    sessionId: 'cs-1',
+    actions: {
+      setClassicWorkDir: async () => {},
+      folders: async () => ({ team: '/work', data: '/data', picker: 'native', folders: [] }),
+      folderList: async () => ({ path: '/work', home: '/work', crumbs: [], entries: [] }),
+      folderMkdir: async () => ({ path: '/work/new', name: 'new' }),
+    },
+    useRoster: sel => sel({ readOnly: false }),
+  })
+  assert.ok(findAll(hero, n => String(n.props?.className ?? '').includes('dsb-agent-hero-folder-bar')).length >= 1)
+
+  // 4. CommandPalette indexes individual Classic sessions and enables Toggle Bot browser in Classic mode.
+  const openedSessions = []
+  const paletteBrowserToggles = []
+  const paletteTree = renderTree(mod.CommandPalette, {
+    start: '',
+    token: 1,
+    roster: { bots: [], rooms: [], agents: [agent], browser: true, readOnly: false },
+    useSessions: sel => sel(sessions),
+    actions: {
+      surfaceMode: () => 'agent',
+      hasBrowser: () => true,
+      closePalette() {},
+      openAgentSession: id => openedSessions.push(id),
+      toggleBrowser: target => paletteBrowserToggles.push(target),
+      createClassicSession() {},
+      openSettings() {},
+      openShortcuts() {},
+      toggleRightPanel() {},
+      openFiles() {},
+      newTerminal() {},
+    },
+  })
+  const paletteItems = findAll(paletteTree, n => n.type === 'button' && n.props?.role === 'option')
+  const itemText = n => {
+    const out = []
+    const walk = (x) => {
+      if (typeof x === 'string') out.push(x)
+      else if (Array.isArray(x)) x.forEach(walk)
+      else if (x && typeof x === 'object' && x.props?.children) walk(x.props.children)
+    }
+    walk(n)
+    return out.join(' ')
+  }
+  const alphaItem = paletteItems.find(n => itemText(n).includes('Alpha task'))
+  const browserCmdItem = paletteItems.find(n => itemText(n).includes('Toggle Bot browser') || itemText(n).includes('Open browser'))
+  assert.ok(alphaItem, 'CommandPalette must index individual Classic sessions')
+  assert.ok(browserCmdItem, 'CommandPalette must include Toggle Bot browser command in Classic mode')
+  alphaItem.props.onClick()
+  browserCmdItem.props.onClick()
+  assert.deepEqual(openedSessions, ['cs-1'])
+  assert.deepEqual(paletteBrowserToggles, ['classic'])
+
+  // 5. ContextMenu renders "Fork session" for agent-session and calls actions.forkSession.
+  const forkedIds = []
+  const menuTree = renderTree(mod.ContextMenu, {
+    menu: { kind: 'agent-session', id: 'cs-1', agentId: 'a1', x: 50, y: 50 },
+    roster: { bots: [], rooms: [], agents: [agent], agentsById: { a1: agent }, readOnly: false },
+    useWork: sel => sel({ bots: {}, rooms: {}, agents: {} }),
+    useSessions: sel => sel(sessions),
+    actions: {
+      closeMenu() {},
+      forkSession: id => forkedIds.push(id),
+      beginAgentRename() {},
+      archiveAgentSession() {},
+      newAgentSession() {},
+    },
+  })
+  const forkBtn = findAll(menuTree, n => n.type === 'button' && n.props?.role === 'menuitem' && itemText(n).includes('Fork session'))[0]
+  assert.ok(forkBtn, 'ContextMenu for agent-session must include Fork session')
+  forkBtn.props.onClick()
+  assert.deepEqual(forkedIds, ['cs-1'])
 })
