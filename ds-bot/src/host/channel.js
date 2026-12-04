@@ -2240,7 +2240,14 @@ export function install(rt) {
     // never runs again, so the replacement part is where durability must be shown.
     // A `user/message` on the retired part is different — a turn that started there
     // stays append-only on its transcript and counts as durable history.
+    const hasPersistedRoomLedger = (sid, reqId) => {
+      if (typeof sid !== 'string' || sid === '' || typeof reqId !== 'string' || reqId.trim() === '') return false
+      const roomId = rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId ?? rt.roomOf?.(sid)?.id
+      return roomId !== undefined && rt.findRoomLedgerRpc?.(roomId, reqId)?.persisted === true
+    }
+
     const durableEvidenceOnPart = async (sid) => {
+      if (hasPersistedRoomLedger(sid, confirmedRequestId)) return recordConfirmed(sid, true)
       const st = sessionRequestState(sid, confirmedRequestId)
       if (!isSupersededPart(sid)) return recordConfirmed(sid, st.hasUserMessage === true)
       if (st.live) return st.hasUserMessage === true ? recordConfirmed(sid, true) : false
@@ -2437,6 +2444,12 @@ export function install(rt) {
     if (confirmed?.durable !== true) return false
     if (confirmed.userMessage === true) return true
     if (typeof confirmed.sessionId !== 'string' || confirmed.sessionId === '') return false
+    const roomId = rt.roomOwners?.get?.(confirmed.sessionId)
+      ?? rt.pastOwners?.get?.(confirmed.sessionId)?.roomId
+      ?? rt.roomOf?.(confirmed.sessionId)?.id
+    if (roomId !== undefined && typeof confirmed.requestId === 'string' && confirmed.requestId.trim() !== '') {
+      if (rt.findRoomLedgerRpc?.(roomId, confirmed.requestId)?.persisted === true) return true
+    }
     if (!isSupersededPart(confirmed.sessionId)) return true
     return sessionRequestState(confirmed.sessionId, confirmed.requestId).hasUserMessage === true
   }

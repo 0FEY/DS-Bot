@@ -1882,3 +1882,385 @@ test('PR #3128 R3 P1-1: live /api/bot/session SSE user/message before disk flush
     await postFlush.close()
   }
 })
+
+// Helper that pauses a real ledger disk write for one target `rpcId` while keeping the
+// in-memory row visible to `range()` / `records()`, mirroring a slow disk append mid-drain.
+function interceptRoomLedgerWrite(rt, roomId, targetRpcId) {
+  const book = `group-${roomId}`
+  const origAppend = rt.ledger.append
+  const origWritten = rt.ledger.written
+  const origIsPersisted = rt.ledger.isPersisted
+  const origRange = rt.ledger.range
+  const origRecords = rt.ledger.records
+  const origHasBook = rt.ledger.hasBook
+
+  const pausedEntered = Promise.withResolvers()
+  const releaseGate = Promise.withResolvers()
+  let pausedRecord
+  let pausedWritePromise
+  let failWriteError
+
+  rt.ledger.append = (b, record) => {
+    if (b === book && record?.rpcId === targetRpcId && record?.session !== true && pausedRecord === undefined) {
+      pausedRecord = record
+      pausedWritePromise = releaseGate.promise.then(async () => {
+        if (failWriteError !== undefined) {
+          pausedRecord = undefined
+          throw failWriteError
+        }
+        const rec = pausedRecord
+        pausedRecord = undefined
+        origAppend(b, rec)
+        await origWritten(b)
+      })
+      pausedEntered.resolve(record)
+      return record
+    }
+    return origAppend(b, record)
+  }
+  rt.ledger.written = (b) => {
+    if (b === book && pausedRecord !== undefined && pausedWritePromise !== undefined) return pausedWritePromise
+    return origWritten(b)
+  }
+  rt.ledger.isPersisted = (b, record) => {
+    if (b === book && pausedRecord !== undefined && record === pausedRecord) return false
+    return origIsPersisted(b, record)
+  }
+  rt.ledger.hasBook = (b) => {
+    if (b === book && pausedRecord !== undefined) return true
+    return origHasBook(b)
+  }
+  rt.ledger.records = (b) => {
+    const base = origRecords(b)
+    if (b === book && pausedRecord !== undefined && !base.includes(pausedRecord)) {
+      return [...base, pausedRecord]
+    }
+    return base
+  }
+  rt.ledger.range = (b, from, to) => {
+    const base = origRange(b, from, to)
+    if (
+      b === book
+      && pausedRecord !== undefined
+      && !base.includes(pausedRecord)
+      && Number.isInteger(pausedRecord.seq)
+      && (from === undefined || pausedRecord.seq >= from)
+      && (to === undefined || pausedRecord.seq <= to)
+    ) {
+      return [...base, pausedRecord].sort((a, b2) => a.seq - b2.seq)
+    }
+    return base
+  }
+
+  const restore = () => {
+    rt.ledger.append = origAppend
+    rt.ledger.written = origWritten
+    rt.ledger.isPersisted = origIsPersisted
+    rt.ledger.range = origRange
+    rt.ledger.records = origRecords
+    rt.ledger.hasBook = origHasBook
+  }
+
+  return {
+    pausedEntered: pausedEntered.promise,
+    release: () => releaseGate.resolve(),
+    failWith: (err) => { failWriteError = err; releaseGate.resolve() },
+    restore,
+  }
+}
+
+test('PR #3128 R4 P1: group drainRoomInbox persists ledger before removing inbox and never marks unpersisted ledger rows durable from prior inbox ack', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const openerText = `OPEN-GROUP-P1-${randomUUID()}`
+  const host = await createRealDshWebHost(t, { holdStreamFor: openerText })
+  const state = await host.postBot('state', {})
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  assert.ok(chief)
+  const writerRes = await host.postBot('create-bot', { name: 'WriterP1', role: 'Writer' })
+  assert.equal(writerRes.body.ok, true)
+  const writer = writerRes.body.value
+
+  const roomRes = await host.postBot('create-room', { name: 'DurabilityP1', members: [chief.id, writer.id] })
+  assert.equal(roomRes.body.ok, true)
+  const room = roomRes.body.value
+  const roomSid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  assert.ok(roomSid)
+
+  // Start a real group round whose member turn is held open while `group_relay` already returned its tool/result.
+  const openSent = await host.postBot('send', { sessionId: room.id, requestId: `open-${randomUUID()}`, text: openerText })
+  assert.deepEqual(openSent.body, { ok: true, value: true })
+  await host.holdStarted.promise
+  await settle(
+    () => [...host.rt.roomProgress.values()].some(r => r.roomId === room.id),
+    5000,
+    'running group round did not start',
+  )
+  const runningRound = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  const { agent: roomAgent } = await host.root.sessionController.resolveAgent(roomSid)
+  await settle(
+    () => (roomAgent.session.snapshotEvents?.() ?? []).some(ev => ev?.type === 'tool/result'),
+    5000,
+    'group_relay tool/result did not land in room session',
+  )
+
+  // Pause the ledger write for our follow-up rpcId before inserting it into the room's DSH inbox.
+  const reqId = `r4-p1-room-${randomUUID()}`
+  const followText = `FOLLOWUP-P1-${randomUUID()}`
+  const ledgerGate = interceptRoomLedgerWrite(host.rt, room.id, reqId)
+  t.after(() => {
+    ledgerGate.release()
+    ledgerGate.restore()
+    host.holdGate.resolve()
+  })
+
+  // Queue the follow-up message in the real DSH room inbox and confirm it via `/api/bot/send`
+  // so DSH flushes the inbox entry to disk and records prior inbox durability.
+  roomAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: followText }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  const ackSend = await host.postBot('send', { sessionId: room.id, requestId: reqId, text: followText })
+  assert.deepEqual(ackSend.body, { ok: true, value: true })
+
+  // Trigger the running round's drainRoomInbox and wait until the ledger append is paused mid-write.
+  runningRound.nudge?.()
+  await ledgerGate.pausedEntered
+  await delay(40)
+
+  // 1) While ledger write is pending: DSH inbox MUST STILL hold the message (write-ahead).
+  const stillInInbox = [...(roomAgent.inbox?.nextStep ?? []), ...(roomAgent.inbox?.nextTurn ?? [])]
+    .some(msg => msg?.source?.rpcId === reqId)
+  assert.equal(stillInInbox, true, 'drainRoomInbox must not remove inbox entry before ledger write lands')
+
+  // 2) While ledger write is pending: room-chat may project the in-memory ledger row, but MUST NOT stamp durable:true.
+  const pendingChat = await host.postBot('room-chat', { roomId: room.id })
+  assert.equal(pendingChat.body.ok, true)
+  const pendingRow = pendingChat.body.value.items.find(it => it.kind === 'user' && it.requestId === reqId)
+  assert.ok(pendingRow, 'in-memory ledger row should be projected during pending write')
+  assert.ok(pendingRow.id.includes(':'), 'projected row must come from group_relay ledger range, not user/message')
+  assert.notEqual(pendingRow.durable, true, 'unpersisted ledger row must never inherit durable:true from prior inbox ack')
+
+  // Client failed-send bar with matching requestId must NOT be cleared while ledger write is unpersisted.
+  pendingFailedByChat.set(room.id, [{
+    id: 'fail-p1',
+    requestId: reqId,
+    text: followText,
+    items: [],
+    phase: DELIVERY_PHASE.DELIVERED_UNKNOWN,
+    time: Date.now(),
+  }])
+  assert.equal(reconcileFailedSends(room.id, pendingChat.body.value.items), false)
+  assert.equal(pendingFailedByChat.get(room.id)?.length, 1)
+
+  // 3) Snapshot disk RIGHT NOW (ledger write still pending!) and restart an isolated host:
+  //    the message MUST still survive on disk in the room session inbox (zero double-loss!).
+  await host.root.sessions.flush(roomAgent.session)
+  const midCrashDir = host.snapshotCrashDisk()
+  const midHost = await createRealDshWebHost(t, { baseDir: midCrashDir })
+  const midEvidence = await midHost.rt.readSessionEvidence(roomSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(midEvidence.status, 'ok')
+  const pendingIds = new Set()
+  const inboxLists = { 'next-turn': [], 'next-step': [] }
+  for (const ev of midEvidence.events) {
+    if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+      const box = inboxLists[ev.data.target]
+      if (box) box.splice(ev.data.start, ev.data.removedCount ?? 0, ...(ev.data.inserted ?? []))
+    }
+  }
+  for (const box of Object.values(inboxLists)) {
+    for (const msg of box) if (msg?.source?.rpcId) pendingIds.add(msg.source.rpcId)
+  }
+  assert.equal(pendingIds.has(reqId), true, 'crash snapshot during pending ledger write must still retain message in persisted DSH inbox')
+
+  // 4) Release the ledger write -> ledger lands on disk, inbox entry is removed, and incremental room-chat flips to durable:true!
+  ledgerGate.release()
+  await settle(
+    () => ![...(roomAgent.inbox?.nextStep ?? []), ...(roomAgent.inbox?.nextTurn ?? [])]
+      .some(msg => msg?.source?.rpcId === reqId),
+    5000,
+    'inbox entry should be removed once ledger write lands',
+  )
+  ledgerGate.restore()
+
+  const incrementalChat = await host.postBot('room-chat', { roomId: room.id, after: pendingChat.body.value.tip })
+  assert.equal(incrementalChat.body.ok, true)
+  const durableRow = incrementalChat.body.value.items.find(it => it.kind === 'user' && it.requestId === reqId)
+  assert.ok(durableRow, 'room-chat with prior tip must refresh when ledger persistence completes')
+  assert.equal(durableRow.durable, true, 'persisted ledger row must now carry durable:true')
+  assert.equal(reconcileFailedSends(room.id, incrementalChat.body.value.items), true)
+  assert.equal(pendingFailedByChat.has(room.id), false)
+
+  // 5) Ledger write failure leaves inbox untouched and never deadlocks the round.
+  const failReqId = `r4-p1-write-fail-${randomUUID()}`
+  const failText = `FAIL-LEDGER-${randomUUID()}`
+  const failGate = interceptRoomLedgerWrite(host.rt, room.id, failReqId)
+  roomAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: failText }],
+    source: { kind: 'user', rpcId: failReqId },
+  }))
+  runningRound.nudge?.()
+  await failGate.pausedEntered
+  failGate.failWith(new Error('simulated disk full'))
+  await delay(50)
+  failGate.restore()
+  const failedStillInInbox = [...(roomAgent.inbox?.nextStep ?? []), ...(roomAgent.inbox?.nextTurn ?? [])]
+    .some(msg => msg?.source?.rpcId === failReqId)
+  assert.equal(failedStillInInbox, true, 'failed ledger write must keep message in DSH inbox')
+
+  host.holdGate.resolve()
+  await settle(
+    () => ![...host.rt.roomProgress.values()].some(r => r.roomId === room.id),
+    5000,
+    'group round should finish cleanly even when one inbox line failed ledger write',
+  )
+})
+
+test('PR #3128 R4 P2: group ledger persistence shares durable evidence between room-chat projection and same-requestId retry before and after restart', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const openerText = `OPEN-GROUP-P2-${randomUUID()}`
+  const host = await createRealDshWebHost(t, { holdStreamFor: openerText })
+  const state = await host.postBot('state', {})
+  const chief = state.body.value.bots.find(b => b.id === state.body.value.mainBotId)
+  assert.ok(chief)
+  const writerRes = await host.postBot('create-bot', { name: 'WriterP2', role: 'Writer' })
+  assert.equal(writerRes.body.ok, true)
+  const writer = writerRes.body.value
+
+  const roomRes = await host.postBot('create-room', { name: 'DurabilityP2', members: [chief.id, writer.id] })
+  assert.equal(roomRes.body.ok, true)
+  const room = roomRes.body.value
+  const roomSid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  assert.ok(roomSid)
+
+  // Open an active group round and ensure `group_relay` tool/result is flushed on disk.
+  const openSent = await host.postBot('send', { sessionId: room.id, requestId: `open-p2-${randomUUID()}`, text: openerText })
+  assert.deepEqual(openSent.body, { ok: true, value: true })
+  await host.holdStarted.promise
+  await settle(
+    () => [...host.rt.roomProgress.values()].some(r => r.roomId === room.id),
+    5000,
+    'running group round did not start',
+  )
+  const runningRound = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  const { agent: roomAgent } = await host.root.sessionController.resolveAgent(roomSid)
+  await settle(
+    () => (roomAgent.session.snapshotEvents?.() ?? []).some(ev => ev?.type === 'tool/result'),
+    5000,
+    'group_relay tool/result did not land in room session',
+  )
+  await host.root.sessions.flush(roomAgent.session)
+
+  // Inject DSH flush failure for the follow-up message.
+  const origFlush = host.root.sessions.flush
+  let failFlush = true
+  host.root.sessions.flush = async (session) => {
+    if (failFlush && session?.id === roomSid) return false
+    return await origFlush.call(host.root.sessions, session)
+  }
+  t.after(() => {
+    host.root.sessions.flush = origFlush
+    host.holdGate.resolve()
+  })
+
+  const reqId = `r4-p2-room-${randomUUID()}`
+  const followText = `FOLLOWUP-P2-${randomUUID()}`
+  const ledgerGate = interceptRoomLedgerWrite(host.rt, room.id, reqId)
+  t.after(() => {
+    ledgerGate.release()
+    ledgerGate.restore()
+  })
+
+  // Queue into real DSH inbox and send -> fails with bot/unavailable because DSH flush fails.
+  roomAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: followText }],
+    source: { kind: 'user', rpcId: reqId },
+  }))
+  const firstAttempt = await host.postBot('send', { sessionId: room.id, requestId: reqId, text: followText })
+  assert.equal(firstAttempt.body.ok, false)
+  assert.equal(firstAttempt.body.error.code, 'bot/unavailable')
+  assert.equal(firstAttempt.body.error.details.requestId, reqId)
+
+  // Trigger drainRoomInbox while ledger write is paused.
+  runningRound.nudge?.()
+  await ledgerGate.pausedEntered
+  await delay(30)
+
+  // Before ledger write lands: projection has NO durable:true and retry still returns bot/unavailable (never hangs).
+  const preWriteChat = await host.postBot('room-chat', { roomId: room.id })
+  const preRow = preWriteChat.body.value.items.find(it => it.kind === 'user' && it.requestId === reqId)
+  assert.ok(preRow)
+  assert.notEqual(preRow.durable, true, 'pre-write ledger row must not carry durable:true')
+  const preRetry = await host.postBot('send', { sessionId: room.id, requestId: reqId, text: followText })
+  assert.equal(preRetry.body.ok, false)
+  assert.equal(preRetry.body.error.code, 'bot/unavailable')
+
+  // Release ledger write -> message is now durably persisted in the room ledger!
+  ledgerGate.release()
+  await settle(
+    () => ![...(roomAgent.inbox?.nextStep ?? []), ...(roomAgent.inbox?.nextTurn ?? [])]
+      .some(msg => msg?.source?.rpcId === reqId),
+    5000,
+    'inbox entry should be dequeued after ledger write lands',
+  )
+  ledgerGate.restore()
+
+  // Same host (even while DSH flush STILL fails!):
+  // 1) room-chat projects durable:true;
+  // 2) retrying with the same requestId succeeds idempotently with only 1 ledger row!
+  const postWriteChat = await host.postBot('room-chat', { roomId: room.id })
+  const postRows = postWriteChat.body.value.items.filter(it => it.kind === 'user' && it.requestId === reqId)
+  assert.equal(postRows.length, 1)
+  assert.ok(postRows[0].id.includes(':'), 'post-write row must be projected from group_relay ledger range')
+  assert.equal(postRows[0].durable, true, 'persisted ledger row must project durable:true after earlier DSH flush failure')
+
+  const postWriteRetry = await host.postBot('send', { sessionId: room.id, requestId: reqId, text: followText })
+  assert.deepEqual(postWriteRetry.body, { ok: true, value: true })
+
+  // Let the round finish cleanly and verify settled projection still carries durable:true.
+  host.holdGate.resolve()
+  await settle(
+    () => ![...host.rt.roomProgress.values()].some(r => r.roomId === room.id),
+    5000,
+    'group round did not settle',
+  )
+  await host.rt.ledger.flush()
+  failFlush = false
+  await host.root.sessions.flush(roomAgent.session)
+  await host.rt.save()
+
+  const settledChat = await host.postBot('room-chat', { roomId: room.id })
+  const settledRows = settledChat.body.value.items.filter(it => it.kind === 'user' && it.requestId === reqId)
+  assert.equal(settledRows.length, 1)
+  assert.equal(settledRows[0].durable, true, 'settled room-chat projection must carry durable:true')
+
+  // Snapshot persisted disk and restart an isolated host (even with DSH flush failing on the restarted host):
+  const crashDir = host.snapshotCrashDisk()
+  const restarted = await createRealDshWebHost(t, { baseDir: crashDir })
+  const restartedOrigFlush = restarted.root.sessions.flush
+  restarted.root.sessions.flush = async (session) => {
+    if (session?.id === roomSid) return false
+    return await restartedOrigFlush.call(restarted.root.sessions, session)
+  }
+  t.after(() => { restarted.root.sessions.flush = restartedOrigFlush })
+
+  const restartedChat = await restarted.postBot('room-chat', { roomId: room.id })
+  assert.equal(restartedChat.body.ok, true)
+  const restartedRows = restartedChat.body.value.items.filter(it => it.kind === 'user' && it.requestId === reqId)
+  assert.equal(restartedRows.length, 1)
+  assert.ok(restartedRows[0].id.includes(':'), 'restarted row must come from persisted group_relay ledger')
+  assert.equal(restartedRows[0].durable, true, 'restarted room-chat projection must carry durable:true from disk ledger')
+
+  const restartedRetry = await restarted.postBot('send', { sessionId: room.id, requestId: reqId, text: followText })
+  assert.deepEqual(restartedRetry.body, { ok: true, value: true }, 'same-requestId retry after restart must succeed idempotently from persisted ledger')
+
+  const afterRetryChat = await restarted.postBot('room-chat', { roomId: room.id })
+  assert.equal(
+    afterRetryChat.body.value.items.filter(it => it.kind === 'user' && it.requestId === reqId).length,
+    1,
+    'idempotent retry after restart must not write a second copy to group history',
+  )
+})

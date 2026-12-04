@@ -734,7 +734,7 @@ export function install(rt) {
     return drawLine(room, record)
   }
 
-  function rowOf(record) {
+  function rowOf(record, { persisted } = {}) {
     const botId = record.botId ?? record.about
     const bot = botId === undefined ? undefined : rt.botOf(botId)
     const who = { botId, name: bot?.name ?? (record.kind === 'notice' ? record.names?.[0] : record.who), color: bot?.color }
@@ -743,7 +743,15 @@ export function install(rt) {
       const mentions = record.mentionRefs === undefined ? {} : { mentionRefs: record.mentionRefs }
       if (record.botId === undefined) {
         const requestId = typeof record.rpcId === 'string' && record.rpcId.trim() !== '' ? record.rpcId.trim() : undefined
-        return { kind: 'user', text: record.text, time, ...mentions, ...(record.via ? { via: record.via } : {}), ...(requestId === undefined ? {} : { requestId }) }
+        return {
+          kind: 'user',
+          text: record.text,
+          time,
+          ...mentions,
+          ...(record.via ? { via: record.via } : {}),
+          ...(requestId === undefined ? {} : { requestId }),
+          ...(requestId !== undefined && persisted === true ? { durable: true } : {}),
+        }
       }
       return {
         ...who, text: record.text, time,
@@ -777,12 +785,19 @@ export function install(rt) {
   const rowsView = (roomId, from, to, anchor) => {
     const room = rt.roomOf(roomId)
     if (room !== undefined) ensureRoomLog(room)
+    const book = bookOf(roomId)
     let end = to
     if (end === undefined) {
-      const nextFrom = rt.ledger.nextAnchor(bookOf(roomId), from, anchor)
+      const nextFrom = rt.ledger.nextAnchor(book, from, anchor)
       if (nextFrom !== undefined) end = nextFrom - 1
     }
-    const booked = rt.ledger.range(bookOf(roomId), from, end).filter(record => record.session !== true)
+    const booked = rt.ledger.range(book, from, end).filter(record => record.session !== true)
+    const persistedBooked = new WeakSet()
+    for (const record of booked) {
+      if (typeof rt.ledger.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true) {
+        persistedBooked.add(record)
+      }
+    }
     const known = new Set(booked.map(record => record.seq).filter(Number.isInteger))
     // A line the book refused stays only in room.log; the window must still see the ones the
     // chat itself shows (the unsaved notice and the kind rows). A refused text line never is
@@ -794,10 +809,51 @@ export function install(rt) {
       // A session row is the group Session's own copy of a line, never a row for the client.
       && line.session !== true
       && (line.kind === 'notice' || KIND_RESIDUE.has(line.kind)))
-    const rows = [...booked, ...refused].sort((a, b) => a.seq - b.seq).map(line => rowOf(projectRoomLine(room, line))).filter(Boolean)
+    const rows = [...booked, ...refused]
+      .sort((a, b) => a.seq - b.seq)
+      .map(line => rowOf(projectRoomLine(room, line), { persisted: persistedBooked.has(line) }))
+      .filter(Boolean)
     return { rows, open: end === undefined }
   }
   const groupRows = (roomId, from, to, anchor) => rowsView(roomId, from, to, anchor).rows
+  const isRoomLedgerUserRpcRecord = (record, rpcId) => (
+    record !== null
+    && typeof record === 'object'
+    && record.kind === undefined
+    && record.botId === undefined
+    && record.session !== true
+    && typeof record.rpcId === 'string'
+    && record.rpcId.trim() === rpcId
+  )
+  const findRoomLedgerRpc = (roomId, rpcId) => {
+    if (typeof roomId !== 'string' || roomId === '' || typeof rpcId !== 'string') {
+      return { found: false, persisted: false }
+    }
+    const trimmed = rpcId.trim()
+    if (trimmed === '') return { found: false, persisted: false }
+    const book = bookOf(roomId)
+    if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) {
+      return { found: false, persisted: false }
+    }
+    const records = rt.ledger?.records?.(book) ?? []
+    let pendingMatch
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      const record = records[i]
+      if (!isRoomLedgerUserRpcRecord(record, trimmed)) continue
+      const persisted = typeof rt.ledger.isPersisted === 'function'
+        ? rt.ledger.isPersisted(book, record) === true
+        : true
+      if (persisted) return { found: true, persisted: true, record }
+      pendingMatch ??= record
+    }
+    if (pendingMatch !== undefined) return { found: true, persisted: false, record: pendingMatch }
+    return { found: false, persisted: false }
+  }
+  const roomLedgerGen = roomId => (
+    typeof roomId === 'string' && roomId !== ''
+      ? (rt.ledger?.persistedGen?.(bookOf(roomId)) ?? 0)
+      : 0
+  )
   const jsonText = text => JSON.stringify(text).slice(1, -1)
   const isLegacyReply = record => record.kind === undefined && record.session !== true
     && typeof record.botId === 'string' && typeof record.text === 'string'
@@ -903,6 +959,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     keepGroupLine, dropGroupLines, groupRows, groupRowsView: rowsView, groupRelayReplies, groupSearch, projectRoomLine,
+    findRoomLedgerRpc, roomLedgerGen,
     logRoom: (room, line) => say(room, line),
     roomsMatchingVault: mask => Object.values(rt.state.rooms).filter(room => {
       // The matches may occur only past the preview, in immutable attachment bytes.
@@ -3690,28 +3747,97 @@ export function install(rt) {
     return lines
   }
 
-  function drainRoomInbox(room, round, agent) {
+  const hasInboxLine = (agent, lineId) => {
+    for (const list of ['nextStep', 'nextTurn']) {
+      if ((agent?.inbox?.[list] ?? []).some(message => message?.id === lineId)) return true
+    }
+    return false
+  }
+
+  async function drainRoomInbox(room, round, agent, signal) {
     if (round.kickoff) return
-    const lines = waitingLines(agent).filter(line => agent.inbox.remove(line.id))
-    if (lines.length === 0) return
+    const candidates = waitingLines(agent).filter(line => !round.unwritableInboxIds?.has(line.id))
+    if (candidates.length === 0) return
     const roomSid = rt.sessionOfRoom(room)
-    round.userMessage = true
-    rt.goalUserMessage?.(room.id)
     const members = room.members.map(rt.botOf).filter(Boolean)
-    for (const line of lines) {
+    const book = bookOf(room.id)
+    let drainedAny = false
+    for (const line of candidates) {
+      if (!hasInboxLine(agent, line.id)) continue
+      const rpcId = typeof line.source?.rpcId === 'string' && line.source.rpcId.trim() !== '' ? line.source.rpcId.trim() : undefined
+      // Write-ahead (ledger-before-dequeue): persist the user message to the room ledger
+      // and wait until it is durably on disk BEFORE removing it from DSH's inbox. If the
+      // ledger write fails or the host restarts before landing, the message remains in the
+      // DSH inbox instead of being lost from both stores.
+      const existing = rpcId !== undefined ? findRoomLedgerRpc(room.id, rpcId) : { found: false, persisted: false }
+      let record
+      if (!existing.persisted) {
+        if (existing.found && existing.record !== undefined) {
+          const pendingWrite = Number.isInteger(existing.record.seq)
+            ? (lineWrites.get(lineWriteKey(room, existing.record.seq)) ?? rt.ledger.written?.(book))
+            : rt.ledger.written?.(book)
+          try {
+            if (pendingWrite !== undefined) await pendingWrite
+          } catch (error) {
+            round.unwritableInboxIds ??= new Set()
+            round.unwritableInboxIds.add(line.id)
+            rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+            sayUnsaved(room, error)
+            continue
+          }
+          if (findRoomLedgerRpc(room.id, rpcId).persisted !== true) {
+            round.unwritableInboxIds ??= new Set()
+            round.unwritableInboxIds.add(line.id)
+            continue
+          }
+        } else {
+          record = appendLine(room, {
+            who: 'User',
+            text: line.text,
+            ...(line.via ? { via: line.via } : {}),
+            ...(rpcId === undefined ? {} : { rpcId }),
+            ...(line.eventSeq !== undefined ? { eventSeq: line.eventSeq } : {}),
+            ...(line.eventSession !== undefined ? { eventSession: line.eventSession } : {}),
+            ...(line.messageId !== undefined ? { messageId: line.messageId } : {}),
+          })
+          const write = lineWrites.get(lineWriteKey(room, record.seq)) ?? rt.ledger.written?.(book)
+          try {
+            if (write !== undefined) await write
+          } catch (error) {
+            round.unwritableInboxIds ??= new Set()
+            round.unwritableInboxIds.add(line.id)
+            rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+            sayUnsaved(room, error)
+            continue
+          }
+          if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) {
+            round.unwritableInboxIds ??= new Set()
+            round.unwritableInboxIds.add(line.id)
+            continue
+          }
+        }
+      }
+      // The ledger now durably holds this message on disk; safe to dequeue from DSH inbox.
+      const removed = agent.inbox.remove(line.id)
+      if (record !== undefined) drawLine(room, record)
+      if (rpcId !== undefined) rt.noteRoomLedgerRpcDurable?.(room.id, roomSid, rpcId)
+      if (!removed && record === undefined) continue
+      if (signal?.aborted) break
+      drainedAny = true
+      round.userMessage = true
+      rt.goalUserMessage?.(room.id)
       const classified = rt.classifyRoomUserSource?.(roomSid, line.source)
       if (classified?.ignored !== true) {
         const origin = classified !== undefined ? classified.origin : (viaIsIm(line.via) ? rt.captureImOrigin?.(roomSid) : undefined)
         noteRoomUserOrigin(room, origin)
       }
-      const rpcId = typeof line.source?.rpcId === 'string' && line.source.rpcId.trim() !== '' ? line.source.rpcId.trim() : undefined
-      say(room, { who: 'User', text: line.text, ...(line.via ? { via: line.via } : {}), ...(rpcId === undefined ? {} : { rpcId }), ...(line.eventSeq !== undefined ? { eventSeq: line.eventSeq } : {}), ...(line.eventSession !== undefined ? { eventSession: line.eventSession } : {}), ...(line.messageId !== undefined ? { messageId: line.messageId } : {}) })
       const mentions = mentionsIn(line.text, members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       const speakers = addressedMembers(invite, members)
       const note = mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user'
       callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '', userOriginated: true })
     }
+    if (!drainedAny) return
     resumePausedRoomWorks(room, round, { reason: 'user_message' })
     saveSoon()
   }
@@ -3723,12 +3849,16 @@ export function install(rt) {
     round.nudge = () => { due = true; wake() }
     const onAbort = () => round.nudge?.()
     signal.addEventListener('abort', onAbort, { once: true })
+    const hasDrainableInbox = () => !round.kickoff && waitingLines(agent).some(line => !round.unwritableInboxIds?.has(line.id))
     try {
       while (!signal.aborted) {
         if (!due) await new Promise((resolve) => { wake = resolve })
         due = false
         if (signal.aborted) break
-        drainRoomInbox(room, round, agent)
+        if (hasDrainableInbox()) {
+          await drainRoomInbox(room, round, agent, signal)
+          if (signal.aborted) break
+        }
         for (const slot of round.slots) {
           if (!startable(round, slot)) continue
           const turn = memberTurn(room, round, slot, signal)
@@ -3736,7 +3866,7 @@ export function install(rt) {
             .finally(() => { turns.delete(turn); round.nudge() })
           turns.add(turn)
         }
-        if (turns.size === 0 && !round.slots.some(slot => slot.status === 'waiting') && (round.kickoff || waitingLines(agent).length === 0)) break
+        if (turns.size === 0 && !round.slots.some(slot => slot.status === 'waiting') && !hasDrainableInbox()) break
       }
       round.closed = true
       await Promise.allSettled([...turns])

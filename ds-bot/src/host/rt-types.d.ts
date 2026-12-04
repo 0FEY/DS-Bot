@@ -520,6 +520,8 @@ export interface HostRuntime {
   findAdmittedForSend: any
   /** @owner src/host/store.js */
   findBot: any
+  /** @owner src/host/groups.js */
+  findRoomLedgerRpc: any
   /** @owner src/host/store.js */
   findRooms: any
   /** @owner src/host/groups.js */
@@ -810,6 +812,8 @@ export interface HostRuntime {
   isTeamSession: any
   /** @owner src/host/models.js */
   isUsable: any
+  /** @owner src/host/bot-tasks.js */
+  isUserMessageDurable: any
   /** @owner src/host/jobs.js */
   jobEndpoint: any
   /** @owner src/host/groups.js */
@@ -968,6 +972,8 @@ export interface HostRuntime {
   notePendingDelivery: any
   /** @owner src/host/models.js */
   noteProviderStreamDispatch: any
+  /** @owner src/host/bot-tasks.js */
+  noteRoomLedgerRpcDurable: any
   /** @owner src/host/room-reports.js */
   noteRoomRelayQueued: any
   /** @owner src/host/bot-tasks.js */
@@ -1346,6 +1352,8 @@ export interface HostRuntime {
   roomHasImOrigin: any
   /** @owner src/host/turns.js */
   roomInbox: any
+  /** @owner src/host/groups.js */
+  roomLedgerGen: any
   /** @owner src/host/mobile.js */
   roomLineAdded: any
   /** @owner src/host/threads.js */

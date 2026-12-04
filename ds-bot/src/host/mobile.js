@@ -82,6 +82,10 @@ const ROOM_SIGNAL_MS = 150
 const LIVE_SIGNAL_MS = 50
 const ROUND_EVENTS = new Set(['done', 'stopped', 'working', 'approval', 'failed', 'missed', 'lookup', 'resumed', 'cut'])
 const POST_HEADER = /^\[Group post from [^\r\n]*\]\r?\n/
+// Distinguishes user items projected from DSH session `user/message` events from
+// user rows projected from the group ledger (`rowsOf(range)` -> `replyItem`), without
+// adding private properties to wire payloads.
+const sessionUserItems = new WeakSet()
 
 const flat = text => String(text ?? '').replace(/\s+/g, ' ').trim()
 const noticeText = (text) => {
@@ -194,7 +198,7 @@ export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = (
         const fileBlocks = content.filter(block => block?.type === 'file' && block.attachment !== undefined)
         const fileRefs = fileBlocks.map(block => ({ attachmentId: block.attachment.attachmentId, name: block.attachment.name, bytes: block.attachment.bytes }))
         const requestId = typeof source.rpcId === 'string' && source.rpcId.trim() !== '' ? source.rpcId.trim() : ''
-        items.push({
+        const userItem = {
           id: `${seq}`, kind: 'user', text: textOf(content),
           ...(requestId !== '' ? { requestId } : {}),
           ...(requestId !== '' && event.durable === true ? { durable: true } : {}),
@@ -203,7 +207,9 @@ export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = (
           ...(fileBlocks.length > 0 ? { fileRefs } : {}),
           time: event.time ?? null,
           ...anchor,
-        })
+        }
+        sessionUserItems.add(userItem)
+        items.push(userItem)
       } else if (source?.kind === 'schedule') {
         const text = textOf(content)
         items.push({ id: `${seq}`, kind: 'event', event: 'schedule',
@@ -439,6 +445,7 @@ export function install(rt) {
     const currentSeq = agent && Number.isInteger(Number(agent.session.seq)) ? Number(agent.session.seq) - 1 : -1
     const turnAt = events => openTurnAt(ctx.get?.('sessionProjections'), agent?.session, events[0]?.seq)
     const currentRoomSeq = Number.isInteger(room.seq) ? room.seq : 0
+    const currentLedgerGen = rt.roomLedgerGen?.(room.id) ?? 0
 
     const collectOpenCounts = (entries) => {
       const counts = {}
@@ -454,14 +461,20 @@ export function install(rt) {
         if (item.sessionId === undefined) item.sessionId = part.sessionId
         if (item.kind === 'user') {
           if (item.live === true) {
-            // Running-round ledger rows can project before disk flush; never confirm durability.
+            // Running-round live rows (before relay tool/result settles) never confirm durability.
             delete item.durable
-          } else if (typeof item.requestId === 'string' && item.requestId.trim() !== '' && typeof rt.isUserMessageDurable === 'function') {
-            if (rt.isUserMessageDurable(part.sessionId, item.requestId.trim(), { liveFrame: false }) === true) {
-              item.durable = true
-            } else {
-              delete item.durable
+          } else if (sessionUserItems.has(item)) {
+            if (typeof item.requestId === 'string' && item.requestId.trim() !== '' && typeof rt.isUserMessageDurable === 'function') {
+              if (rt.isUserMessageDurable(part.sessionId, item.requestId.trim(), { liveFrame: false }) === true) {
+                item.durable = true
+              } else {
+                delete item.durable
+              }
             }
+          } else if (item.durable !== true) {
+            // Group ledger rows derive durability strictly from the ledger's own persisted write
+            // state (`rowsView` -> `replyItem`), never from prior DSH inbox confirmation.
+            delete item.durable
           }
         }
         if (typeof item.text === 'string') {
@@ -480,6 +493,7 @@ export function install(rt) {
       part: index,
       seq: currentSeq,
       roomSeq: currentRoomSeq,
+      ledgerGen: currentLedgerGen,
       openCounts,
     })
 
@@ -519,7 +533,8 @@ export function install(rt) {
           break
         }
       }
-      if (openCompatible && currentSeq === after.seq && currentRoomSeq === after.roomSeq) {
+      const ledgerGenMatches = after.ledgerGen === undefined || after.ledgerGen === currentLedgerGen
+      if (openCompatible && ledgerGenMatches && currentSeq === after.seq && currentRoomSeq === after.roomSeq) {
         const unchanged = running.length === prevCallIds.length
           && running.every(([callId]) => nextOpenCounts[callId] === prevOpenCounts[callId])
         if (unchanged) {
