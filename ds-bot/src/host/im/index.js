@@ -1604,9 +1604,30 @@ export function install(rt) {
   // id): the card-answer request derived from it is deterministic, so a
   // redelivered action after a crash answers the card through the same
   // idempotency receipt instead of appending the answer a second time.
-  const cardAnswerRequestId = (conn, actionId) => typeof actionId === 'string' && actionId.trim() !== ''
-    ? `im:${conn.platform}:${conn.id}:action:${conn.account?.id ?? ''}:${actionId.trim()}`
-    : `im:${conn.platform}:${randomUUID()}`
+  const cardAnswerRequestId = (conn, actionId, accountPin) => {
+    const accountId = accountPin !== undefined ? accountPin : conn.account?.id
+    return typeof actionId === 'string' && actionId.trim() !== ''
+      ? `im:${conn.platform}:${conn.id}:action:${accountId ?? ''}:${actionId.trim()}`
+      : `im:${conn.platform}:${randomUUID()}`
+  }
+  // The account segment of a dedupe key. A runner pins its account at start so
+  // that even if `conn.account` is ever mutated underneath it, keys the old
+  // runner derives can never slip into the new account's epoch. The pin follows
+  // the account the runner's own adapter last reported, since that is the
+  // account its credentials actually poll.
+  const accountKeyOf = (conn, accountPin) => {
+    const id = accountPin !== undefined && accountPin !== null ? accountPin : conn.account?.id
+    return id !== undefined && id !== null ? String(id) : ''
+  }
+  // Backward compatibility for connections that never switched accounts since
+  // the epoch-qualified keys were introduced (epoch 0 — including every
+  // connection upgraded from a build that wrote unqualified keys): their
+  // pre-upgrade dedupe evidence and idempotency receipts carry no account
+  // segment at all, so a redelivery of a pre-upgrade message must be matched
+  // against BOTH the qualified and the legacy unqualified form. Once the
+  // account is actually replaced (epoch >= 1) only the qualified form is
+  // consulted, so the new account can never collide with the old one's ids.
+  const hasLegacyKeyCompat = conn => conn.accountEpoch === undefined || conn.accountEpoch === 0
 
   // Same proof-validity rule the inbound message path uses, hoisted so the
   // card-answer durability check shares it exactly.
@@ -1650,22 +1671,88 @@ export function install(rt) {
     return confirmed ? 'confirmed' : 'unconfirmed'
   }
 
-  const answerViewCard = async (conn, chat, cardKey, index, senderId, actionId) => {
+  // A deterministic action whose card is no longer answerable — the question or
+  // view already left the state, the runtime entry was settled or pruned, or
+  // the button index no longer exists — must NEVER be dismissed as a no-op
+  // before its own receipt was interrogated: the card can be gone precisely
+  // BECAUSE this action's answer landed, and when that answer's session flush
+  // silently failed, treating the redelivery as consumed would ack the cursor
+  // past an answer nothing durably holds. The receipt lookup first tries the
+  // route record of the original attempt (kept across retries for exactly this
+  // purpose), then scans the sessions this chat can currently or formerly have
+  // pointed at, so a redelivery after a restart — with every in-memory record
+  // gone — is judged by the same evidence. 'confirmed' means the answer is
+  // durably recorded and the redelivery is a genuine no-op; 'unconfirmed'
+  // throws retryably so the adapter holds its cursor; 'absent' means the
+  // action truly never reached anything and the card is just stale.
+  const confirmStaleActionReceipt = async (conn, chat, actionId, accountPin) => {
+    if (typeof actionId !== 'string' || actionId.trim() === '' || typeof rt.findAdmittedForSend !== 'function') return 'absent'
+    const requestId = cardAnswerRequestId(conn, actionId, accountPin)
+    const known = requests.get(requestId)
+    if (known?.sessionId !== undefined) return confirmActionAdmission(known.sessionId, requestId)
+    const target = resolveTarget(conn, conn.chats?.[chat.key])
+    const targetRef = target?.botId ?? target?.roomId
+    const refs = [
+      targetRef,
+      ...(Array.isArray(conn.chats?.[chat.key]?.pastTargets) ? conn.chats[chat.key].pastTargets : []),
+      ...(Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
+    ].filter(ref => ref !== undefined)
+    if (refs.length === 0) return 'absent'
+    const admitted = await rt.findAdmittedForSend({
+      ref: targetRef,
+      refs,
+      requestId,
+      callerSupplied: true,
+      targetOnly: true,
+    })
+    if (admitted?.admitted !== true) return 'absent'
+    let confirmed = admitted.durable === true
+      && isDurableImProofValid(admitted.sessionId, requestId, admitted.userMessage === true)
+    if (!confirmed && admitted.sessionId !== undefined) {
+      const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, requestId) === true
+      confirmed = flushed && isDurableImProofValid(admitted.sessionId, requestId, false)
+    }
+    return confirmed ? 'confirmed' : 'unconfirmed'
+  }
+  // The verdict for a card action that cannot be answered because its card is
+  // gone or unanswerable: 'answered' when the action's own receipt proves the
+  // answer is durably consumed (nothing more to do, no stale text), undefined
+  // when it is genuinely unknown and the caller falls back to the stale reply.
+  // An unconfirmed receipt throws retryably — the cursor must not advance past
+  // an answer that is not yet durable.
+  const consumedCardAction = async (conn, chat, cardKey, actionId, accountPin) => {
+    const verdict = await confirmStaleActionReceipt(conn, chat, actionId, accountPin)
+    if (verdict === 'unconfirmed') throw undurableActionError()
+    if (verdict !== 'confirmed') return undefined
+    if (cardKey !== undefined) {
+      await settleCard(conn.id, cardKey, text('answered'))
+      await settledEdits(conn)
+    }
+    return 'answered'
+  }
+
+  const answerViewCard = async (conn, chat, cardKey, index, senderId, actionId, accountPin) => {
     if (openCard(conn, chat.key, cardKey) === undefined) return false
     const found = viewById(cardKey.slice(2))
     if (found === undefined) {
+      // The view left the state — possibly BECAUSE this action's answer
+      // landed. Before declaring the card stale, its deterministic receipt
+      // decides: only a durably confirmed answer may no-op, an unconfirmed
+      // one must hold the cursor, and only a truly absent receipt is stale.
+      const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+      if (consumed === 'answered') return 'answered'
       await sendCardReply(conn, chat, text('stale'))
       return 'stale'
     }
     const choice = imViewChoices(found.view.view)[index]
     if (choice === undefined || found.view.issueDraft !== undefined) return false
-    return submitViewCard(conn, chat, cardKey, found, choice, senderId, actionId)
+    return submitViewCard(conn, chat, cardKey, found, choice, senderId, actionId, accountPin)
   }
-  const submitViewCard = async (conn, chat, cardKey, found, choice, senderId, actionId) => {
+  const submitViewCard = async (conn, chat, cardKey, found, choice, senderId, actionId, accountPin) => {
     if (openCard(conn, chat.key, cardKey) === undefined || found.view.issueDraft !== undefined) return false
     if (!canAnswerCard(found.sessionId, found.view, conn, chat)) return false
     const deterministic = typeof actionId === 'string' && actionId.trim() !== ''
-    const requestId = cardAnswerRequestId(conn, actionId)
+    const requestId = cardAnswerRequestId(conn, actionId, accountPin)
     if (deterministic) {
       // Before re-invoking the answer, check whether THIS exact action's
       // receipt already reached the session: a redelivery after a flush error
@@ -1753,25 +1840,20 @@ export function install(rt) {
   // 'answered': the answer continued the turn the chat claimed. 'stale': the card was
   // gone and only the stale text was sent, so this chat claims nothing. false: the pick
   // was not an answer to this card at all.
-  const answerQuestionCard = async (conn, chat, cardKey, labels, senderId, actionId) => {
+  const answerQuestionCard = async (conn, chat, cardKey, labels, senderId, actionId, accountPin) => {
     const held = openCard(conn, chat.key, cardKey)
     if (held === undefined) return false
     const found = questionById(held.cardKey.slice(2))
     if (found === undefined) {
       // The question already left the state. For a redelivered button action
       // this can mean its own answer landed but the runtime file lost the
-      // settlement: confirm through the deterministic receipt (the route
-      // record still names the session) instead of dropping the action or
-      // re-answering blindly. A genuinely unknown card still reads 'stale'.
-      if (typeof actionId === 'string' && actionId.trim() !== '') {
-        const requestId = cardAnswerRequestId(conn, actionId)
-        const known = requests.get(requestId)
-        if (known?.sessionId !== undefined) {
-          const prior = await confirmActionAdmission(known.sessionId, requestId)
-          if (prior === 'confirmed') return 'answered'
-          if (prior === 'unconfirmed') throw undurableActionError()
-        }
-      }
+      // settlement: confirm through the deterministic receipt instead of
+      // dropping the action or re-answering blindly. An admitted answer whose
+      // durability was never proven throws retryably — the cursor must never
+      // advance past it — and only a receipt that is truly absent reads
+      // 'stale'.
+      const consumed = await consumedCardAction(conn, chat, held.cardKey, actionId, accountPin)
+      if (consumed === 'answered') return 'answered'
       await sendCardReply(conn, chat, text('stale'))
       return 'stale'
     }
@@ -1779,7 +1861,7 @@ export function install(rt) {
     if (valid.length === 0) return false
     if (!canAnswerCard(found.sessionId, found.question, conn, chat)) return false
     const deterministic = typeof actionId === 'string' && actionId.trim() !== ''
-    const requestId = cardAnswerRequestId(conn, actionId)
+    const requestId = cardAnswerRequestId(conn, actionId, accountPin)
     if (deterministic) {
       const prior = await confirmActionAdmission(found.sessionId, requestId)
       if (prior === 'confirmed') {
@@ -1884,27 +1966,34 @@ export function install(rt) {
   // Every platform-redelivered message enters through this funnel: dedupe by the
   // key the adapter derives from the platform's own message id, share one
   // in-flight attempt, and only the surviving delivery is processed.
-  const onMessage = (conn) => (msg) => {
+  const onMessage = (conn, accountPin) => (msg) => {
     const platformMsgId = msg.messageId !== undefined && String(msg.messageId).trim() !== '' ? String(msg.messageId).trim() : ''
     // The dedupe key carries the account behind the connection: a swapped-in
     // account reuses the same chat keys and overlapping platform message ids,
     // and its messages must never be mistaken for the old account's
     // redeliveries.
-    const accountKey = conn.account?.id !== undefined && conn.account?.id !== null ? String(conn.account.id) : ''
+    const accountKey = accountKeyOf(conn, accountPin)
     const inboundKey = platformMsgId !== '' ? `${conn.id}:${accountKey}:${msg.chat.key}:${platformMsgId}` : ''
+    const legacyKey = platformMsgId !== '' && hasLegacyKeyCompat(conn) ? `${conn.id}:${msg.chat.key}:${platformMsgId}` : ''
     // Deduplicate platform redeliveries BEFORE card-answer or command handlers so a
     // redelivered ordinary message (e.g. "1") can never answer a newly opened card (#2077).
     if (inboundKey !== '') {
-      if (Array.isArray(conn.seenInbound) && conn.seenInbound.includes(inboundKey)) return Promise.resolve()
+      if (Array.isArray(conn.seenInbound)
+        && (conn.seenInbound.includes(inboundKey) || (legacyKey !== '' && conn.seenInbound.includes(legacyKey)))) return Promise.resolve()
       const inFlight = inboundInFlight.get(inboundKey)
       if (inFlight !== undefined) {
         // The first attempt is still deciding this message's fate; the redelivery
         // must never race ahead of it — it succeeds or fails exactly with it.
         return inFlight
       }
-      if (!markInboundSeen(inboundKey)) return Promise.resolve()
+      // A redelivery is already proven when either the qualified or the legacy
+      // unqualified form of its key is in memory; only the qualified form is
+      // marked, since nothing post-upgrade ever derives the legacy form for a
+      // fresh mark.
+      if (seenInboundIds.has(inboundKey) || (legacyKey !== '' && seenInboundIds.has(legacyKey))) return Promise.resolve()
+      markInboundSeen(inboundKey)
     }
-    const delivery = (async () => processInbound(conn, msg, inboundKey))()
+    const delivery = (async () => processInbound(conn, msg, inboundKey, legacyKey))()
     if (inboundKey !== '') {
       inboundInFlight.set(inboundKey, delivery)
       const cleanup = () => { if (inboundInFlight.get(inboundKey) === delivery) inboundInFlight.delete(inboundKey) }
@@ -1917,15 +2006,15 @@ export function install(rt) {
   // chat-recording save before the inner try/catch even starts — must release
   // the in-memory dedupe key, or a redelivery is mistaken for a confirmed
   // duplicate and dropped without ever reaching DSH.
-  const processInbound = async (conn, msg, inboundKey) => {
+  const processInbound = async (conn, msg, inboundKey, legacyKey = '') => {
     try {
-      return await processInboundInner(conn, msg, inboundKey)
+      return await processInboundInner(conn, msg, inboundKey, legacyKey)
     } catch (error) {
       if (inboundKey !== '') seenInboundIds.delete(inboundKey)
       throw error
     }
   }
-  const processInboundInner = async (conn, msg, inboundKey) => {
+  const processInboundInner = async (conn, msg, inboundKey, legacyKey = '') => {
     if (!paired(conn, msg.sender.id)) {
       if (msg.chat.kind === 'group' && !msg.mentioned) return
       if (!requested(conn, msg)) return
@@ -1962,7 +2051,6 @@ export function install(rt) {
     }
     const checkPriorImAdmission = async () => {
       if (inboundKey === '' || typeof rt.findAdmittedForSend !== 'function') return false
-      const priorRequestId = `im:${conn.platform}:${inboundKey}`
       const targetRef = target?.botId ?? target?.roomId
       // The receipt scan is scoped to this chat's current target AND its
       // recorded former bindings (`chat.pastTargets` and connection-level
@@ -1976,14 +2064,22 @@ export function install(rt) {
         ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
         ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
       ].filter(ref => ref !== undefined)
-      const admitted = await rt.findAdmittedForSend({
-        ref: targetRef,
-        refs: relevantRefs,
-        requestId: priorRequestId,
-        callerSupplied: true,
-        targetOnly: true,
-      })
-      if (admitted?.admitted === true) {
+      // Epoch-0 compatibility: a message first delivered before the account
+      // epoch qualified the keys was receipted under the legacy unqualified
+      // request id, so a redelivery of it is only a duplicate when BOTH forms
+      // are scanned — the qualified one first, the legacy one for the upgrade
+      // path.
+      const candidateIds = [`im:${conn.platform}:${inboundKey}`]
+      if (legacyKey !== '') candidateIds.push(`im:${conn.platform}:${legacyKey}`)
+      for (const priorRequestId of candidateIds) {
+        const admitted = await rt.findAdmittedForSend({
+          ref: targetRef,
+          refs: relevantRefs,
+          requestId: priorRequestId,
+          callerSupplied: true,
+          targetOnly: true,
+        })
+        if (admitted?.admitted !== true) continue
         let confirmed = admitted.durable === true
           && isDurableImProofValid(admitted.sessionId, priorRequestId, admitted.userMessage === true)
         if (!confirmed && admitted.sessionId !== undefined) {
@@ -2199,17 +2295,17 @@ export function install(rt) {
     }
   }
 
-  const onAction = (conn) => (action) => {
+  const onAction = (conn, accountPin) => (action) => {
     const actionId = typeof action.id === 'string' && action.id.trim() !== '' ? action.id.trim() : ''
-    if (actionId === '') return processAction(conn, action, actionId)
-    const accountKey = conn.account?.id !== undefined && conn.account?.id !== null ? String(conn.account.id) : ''
+    if (actionId === '') return processAction(conn, action, actionId, accountPin)
+    const accountKey = accountKeyOf(conn, accountPin)
     const actionKey = `${conn.id}:${accountKey}:${actionId}`
     if (seenActionIds.has(actionKey)) return Promise.resolve()
     const inFlight = actionInFlight.get(actionKey)
     if (inFlight !== undefined) return inFlight
     const delivery = (async () => {
       try {
-        await processAction(conn, action, actionId)
+        await processAction(conn, action, actionId, accountPin)
         // Only a completed handling earns the durable dedupe mark; a failure
         // releases it so the redelivery is processed for real.
         markActionSeen(actionKey)
@@ -2221,7 +2317,7 @@ export function install(rt) {
     return delivery
   }
 
-  const processAction = async (conn, action, actionId) => {
+  const processAction = async (conn, action, actionId, accountPin) => {
     if (!paired(conn, action.sender.id)) return
     const data = String(action.data ?? '')
     const chat = { key: action.chat.key, kind: action.chat.kind, title: action.chat.title }
@@ -2234,16 +2330,28 @@ export function install(rt) {
       const found = questionById(cardKey.slice(2))
       const label = found?.question.options?.[Number(choice)]?.label
       if (label === undefined) {
-        await sendCardReply(conn, chat, text('stale'))
+        // The question (or this button index) is gone. Never dismiss a
+        // deterministic action as stale before its own receipt was checked:
+        // the question can be gone because this very action answered it, and
+        // an answer that was never durably confirmed must keep the cursor
+        // back instead of being acked as consumed.
+        const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
         return
       }
-      const answered = await answerQuestionCard(conn, chat, cardKey, [label], action.sender.id, actionId)
-      if (answered === false) await sendCardReply(conn, chat, text('stale'))
+      const answered = await answerQuestionCard(conn, chat, cardKey, [label], action.sender.id, actionId, accountPin)
+      if (answered === false) {
+        const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
+      }
       return
     }
     if (data.startsWith('v:') && cut > 2) {
-      const answered = /^\d+$/.test(choice) && await answerViewCard(conn, chat, cardKey, Number(choice), action.sender.id, actionId)
-      if (answered === false) await sendCardReply(conn, chat, text('stale'))
+      const answered = /^\d+$/.test(choice) && await answerViewCard(conn, chat, cardKey, Number(choice), action.sender.id, actionId, accountPin)
+      if (answered === false) {
+        const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
+      }
       return
     }
     if (data.startsWith('a:') && cut > 2) {
@@ -2507,9 +2615,15 @@ export function install(rt) {
   // during which a sync() would otherwise revive the runner against a half-deleted
   // connection. Entries stay after the connection is gone; ids are never reused.
   const removingConnections = new Set()
+  // An account swap must be atomic against sync(): the old runner is stopped
+  // before a single secret or field mutates, and until the endpoint finishes,
+  // no sync may start a replacement — a runner booted off half-mutated
+  // credentials would race the very cursor reset and key migration the swap is
+  // performing, and its socket would die with it when the swap completes.
+  const swappingConnections = new Set()
 
   const start = async (conn) => {
-    if (removingConnections.has(conn.id)) return
+    if (removingConnections.has(conn.id) || swappingConnections.has(conn.id)) return
     const adapter = adapters[conn.platform]
     if (adapter === undefined || runners.has(conn.id)) return
     const platform = imPlatform(conn.platform)
@@ -2547,6 +2661,15 @@ export function install(rt) {
         if (current === undefined || !adapterAlive()) return undefined
         return current
       }
+      // The runner pins the account its credentials belong to: keying a
+      // redelivery dedupe entry or a receipt off the live `conn.account`
+      // would let a mutation racing the end of this runner leak receipts
+      // into the next account's epoch, where same-id messages would then be
+      // dropped as phantom duplicates. The pin only advances when this very
+      // runner's adapter reports its own account, never from outside.
+      runner.accountId = conn.account?.id ?? null
+      const accountPin = () => runner.accountId
+      const pinOnStatus = onStatus(conn.id)
       const handle = adapter.connect(fieldsOf(conn), env, {
         // A failed delivery is rethrown without logging here: every adapter
         // already logs at its own boundary (the polling batch loop or the push
@@ -2561,14 +2684,19 @@ export function install(rt) {
         onMessage: (msg) => {
           const current = liveConn()
           if (current === undefined) return Promise.reject(staleRunnerError())
-          return trackOutbound(onMessage(current)(msg).catch(markUnretryable))
+          return trackOutbound(onMessage(current, accountPin())(msg).catch(markUnretryable))
         },
         onAction: (action) => {
           const current = liveConn()
           if (current === undefined) return Promise.reject(staleRunnerError())
-          return trackOutbound(onAction(current)(action).catch(markUnretryable))
+          return trackOutbound(onAction(current, accountPin())(action).catch(markUnretryable))
         },
-        onStatus: onStatus(conn.id),
+        onStatus: (next) => {
+          if (adapterAlive() && next?.account?.id !== undefined && next.account.id !== null) {
+            runner.accountId = next.account.id
+          }
+          pinOnStatus(next)
+        },
       })
       // A stop() during connect took the slot back: undo the just-started
       // adapter instead of leaving it running unreachable.
@@ -2658,7 +2786,7 @@ export function install(rt) {
       if (stopped) return
       const conns = connections()
       for (const conn of Object.values(conns)) {
-        const wants = stopped !== true && !removingConnections.has(conn.id) && adapters[conn.platform] !== undefined && conn.enabled !== false
+        const wants = stopped !== true && !removingConnections.has(conn.id) && !swappingConnections.has(conn.id) && adapters[conn.platform] !== undefined && conn.enabled !== false
           && rt.readOnly() === undefined && hasSecrets(conn)
         if (wants && !runners.has(conn.id)) await start(conn)
         else if (!wants && runners.has(conn.id)) await stop(conn.id)
@@ -2790,43 +2918,62 @@ export function install(rt) {
         const previousAccountId = conn.account?.id
         const { account } = await checkAccount(platform, check, env)
         const accountSwapped = previousAccountId !== undefined && account?.id !== undefined && account.id !== previousAccountId
-        conn.account = account
-        await saveSecrets(conn, platform, fields)
-        for (const field of platform.fields) {
-          if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
-        }
         if (secretSwapped || accountSwapped) {
-          // The account behind this connection changed. Before the cursor
-          // reset is even written, the OLD runner must be stopped: it owns
-          // in-flight polls that would otherwise write the old account's
-          // offset back over the reset while they wind down. `stop` revokes
-          // its runtime writes synchronously (adapterAlive goes false), so no
-          // late write of the old runner can land after this point.
+          // NOTHING may mutate before the old runner is dead and the reset is
+          // durable. While secrets/conn.account are being updated, a callback
+          // of the old runner reading the fresh connection object would key its
+          // receipts and dedupe entries with the NEW account id — the new
+          // account's own same-id messages would then dedupe against them and
+          // be dropped. `stop` revokes the runner's callbacks and runtime
+          // writes synchronously (adapterAlive goes false), so it must happen
+          // FIRST, before a single field of the connection or its secrets
+          // changes. `swappingConnections` keeps any sync triggered inside the
+          // mutation (secret writes save state) from booting a replacement
+          // runner off the half-mutated connection.
+          swappingConnections.add(conn.id)
           try {
-            if (runners.has(conn.id)) await stop(conn.id)
-          } catch (error) {
-            rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
-          }
-          // Dedupe state is keyed by connection id, not by the account behind
-          // it: the new account's messages and callbacks arrive with the same
-          // chat keys and overlapping platform ids, so every piece of
-          // dedupe evidence of the old account — the in-memory id sets and
-          // the persisted `seenInbound` — must go, or the new account's
-          // first messages are silently dropped as phantom redeliveries.
-          for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
-          for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
-          conn.seenInbound = []
-          try {
+            try {
+              if (runners.has(conn.id)) await stop(conn.id)
+            } catch (error) {
+              rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
+            }
+            // The cursor reset must be durable BEFORE anything else mutates and
+            // before the new runner can ever start: if it cannot be persisted,
+            // the update must fail loudly here — starting the new account on top
+            // of the old account's offset would ack the new account's backlog
+            // without ever delivering it, and a crash before the debounced write
+            // would resurrect the same loss.
             const data = await dataOf(conn.id)
             delete data.runtime.offset
             delete data.runtime.cursor
-            // The reset must be durable BEFORE the new runner starts: a
-            // debounce-only write can be lost to a crash, and the resurrected
-            // old offset would ack the new account's backlog without ever
-            // delivering it.
             await writeRuntime(conn.id)
-          } catch (error) {
-            rt.warn('ds-bot: im runtime for %s could not be reset for the new account: %s', conn.id, error)
+            // The reset is durable and the old runner is dead: only now may the
+            // connection turn into the new account. The account epoch counts the
+            // swaps so dedupe compatibility with pre-upgrade unqualified keys
+            // (epoch 0) ends the moment an account is actually replaced.
+            conn.accountEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
+            conn.account = account
+            await saveSecrets(conn, platform, fields)
+            for (const field of platform.fields) {
+              if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
+            }
+            // Dedupe state is keyed by connection id, not by the account behind
+            // it: the new account's messages and callbacks arrive with the same
+            // chat keys and overlapping platform ids, so every piece of
+            // dedupe evidence of the old account — the in-memory id sets and
+            // the persisted `seenInbound` — must go, or the new account's
+            // first messages are silently dropped as phantom redeliveries.
+            for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
+            for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
+            conn.seenInbound = []
+          } finally {
+            swappingConnections.delete(conn.id)
+          }
+        } else {
+          conn.account = account
+          await saveSecrets(conn, platform, fields)
+          for (const field of platform.fields) {
+            if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
           }
         }
       }

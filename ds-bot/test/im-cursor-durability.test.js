@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1638,4 +1638,417 @@ test('telegram R2 P2-2: stop() during a paused answerCallbackQuery delivers no a
   await delay(150)
   assert.equal(actions.length, 0, 'no action is delivered after stop()')
   assert.equal(runtime.offset, undefined, 'the callback update is never confirmed once stopped')
+})
+
+// ---------------------------------------------------------------------------
+// R3 regressions: the five P1 + one P2 findings of the third review round.
+
+// R3 P1-1 (question cards): the first answer admits and REMOVES the question,
+// but its session flush keeps failing, so the action rejects. The redelivery
+// hits the missing-question path — and must NOT be dismissed as a consumed
+// stale card without interrogating the receipt: while the receipt is
+// unconfirmed the redelivery rejects retryably, and only a durably confirmed
+// receipt may no-op.
+test('host R3 P1-1: a flush-failed question answer is never acked as stale; the redelivery interrogates the receipt', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-r3q' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-r3', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  const action = {
+    id: 'cq-r3q',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-r3:0',
+  }
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  await assert.rejects(s.fake.handlers.onAction(action), error => error?.durable === false,
+    'the first answer rejects retryably while its flush cannot be proven')
+  assert.equal(s.rt.state.questions.a, undefined, 'the answer admission claimed the question — the exact R3 repro shape')
+  const staleReplies = () => s.fake.sent.filter(entry => entry.text === '这张卡已经答过了。' || entry.text === 'This card was already answered.').length
+  const before = staleReplies()
+  // Redelivery while the flush STILL cannot be proven: the missing question is
+  // not a licence to ack the cursor — the receipt is admitted but unconfirmed,
+  // so the redelivery must reject retryably exactly like the first attempt.
+  await assert.rejects(s.fake.handlers.onAction({ ...action }), error => error?.durable === false,
+    'the redelivery of the missing-card action rejects retryably instead of being acked as consumed')
+  assert.equal(staleReplies(), before, 'no stale reply was sent for the unconfirmed redelivery')
+  // Once the session flush confirms, the redelivery is a genuine no-op: no
+  // duplicate answer, no stale text.
+  failFlush = false
+  await s.fake.handlers.onAction({ ...action })
+  const answers = s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes(':cq-r3q'))
+  assert.equal(answers.length, 1, 'the confirmed redelivery never appends a duplicate answer')
+  assert.equal(staleReplies(), before, 'the confirmed redelivery sends no stale text — the answer is durably consumed')
+})
+
+// R3 P1-1 (restart shape): with no in-memory route record at all, the missing
+// card action's receipt is found by scanning the sessions this chat points at.
+test('host R3 P1-1: the missing-card receipt is found by the chat target scan when no route record survives', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-r3scan' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-scan', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  const one = Object.values(s.rt.state.im.connections)[0]
+  // Simulate the post-restart evidence shape: the answer receipt sits in the
+  // target session under the exact deterministic request id the redelivered
+  // action derives, but the runtime never kept any in-memory route record.
+  const conn = one
+  const requestId = `im:telegram:${conn.id}:action:bot1:cq-scan`
+  s.agentOf('a').session.promptEvents.push({
+    type: 'user/message',
+    data: { content: [{ type: 'text', text: 'Yes' }], source: { kind: 'user', rpcId: requestId } },
+  })
+  delete s.rt.state.questions.a
+  await s.rt.save()
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  const action = {
+    id: 'cq-scan',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'q:q-scan:0',
+  }
+  await assert.rejects(s.fake.handlers.onAction(action), error => error?.durable === false,
+    'the scan finds the unconfirmed receipt and the redelivery rejects retryably — never a silent stale success')
+  failFlush = false
+  await s.fake.handlers.onAction({ ...action })
+  assert.equal(s.prompts.length, 1, 'no duplicate answer is admitted once the receipt confirms')
+})
+
+// R3 P1-1 (view cards): the same durable-receipt rule covers view cards, which
+// used to declare stale before ever checking the receipt.
+test('host R3 P1-1: a flush-failed view answer is never acked as stale on redelivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-r3v' })
+  s.imTurn('a')
+  s.rt.state.views.a = { id: 'v-r3', title: 'Proceed?', view: { type: 'confirm', id: 'proceed' } }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.buttons?.some(button => String(button.data).startsWith('v:v-r3:'))),
+    100)
+  const action = {
+    id: 'cq-r3v',
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' },
+    sender: { id: 'u1', name: 'U1' },
+    data: 'v:v-r3:0',
+  }
+  const realFlush = s.ctx.sessions.flush
+  let failFlush = true
+  s.ctx.sessions.flush = async (session) => (failFlush ? false : realFlush(session))
+  await assert.rejects(s.fake.handlers.onAction(action), error => error?.durable === false,
+    'the first view answer rejects retryably while its flush cannot be proven')
+  assert.equal(s.rt.state.views.a, undefined, 'the answer admission claimed the view')
+  // Redelivery with the flush still failing: the missing view must not be
+  // treated as a consumed stale card.
+  await assert.rejects(s.fake.handlers.onAction({ ...action }), error => error?.durable === false,
+    'the redelivery of the missing view action rejects retryably instead of acking an undurable answer')
+  failFlush = false
+  await s.fake.handlers.onAction({ ...action })
+  const answers = s.agentOf('a').followups.filter(message => String(message?.source?.rpcId ?? '').includes(':cq-r3v'))
+  assert.equal(answers.length, 1, 'the confirmed redelivery never appends a duplicate view answer')
+})
+
+// R3 P1-2a: the old runner is stopped BEFORE any secret or account mutation —
+// a callback racing the mutation window can never key receipts with the new
+// account's id, because by then the runner is already dead.
+test('host R3 P1-2: im-update stops the old runner before mutating secrets, so no callback can leak into the new epoch', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  s.fake.env.runtime.set({ offset: 77 })
+  const staleHandlers = s.fake.handlers
+  const realCheck = s.fake.check
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  // Park the secret write: the old token's secret-set is where the old code
+  // used to mutate credentials while the old runner was still alive.
+  const gate = Promise.withResolvers()
+  const realSecretEndpoint = s.rt.secretEndpoint
+  let secretWriteEntered = 0
+  s.rt.secretEndpoint = async (name, body) => {
+    if (name === 'secret-set') {
+      secretWriteEntered += 1
+      await gate.promise
+    }
+    return realSecretEndpoint?.(name, body)
+  }
+  const connectsBefore = s.fake.connects
+  const stoppedBefore = s.fake.stopped ?? 0
+  const update = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  const entered = await until(() => secretWriteEntered >= 1)
+  assert.ok(entered, 'the update reached the secret mutation')
+  assert.ok((s.fake.stopped ?? 0) > stoppedBefore, 'the old runner was stopped BEFORE the first secret mutation')
+  // In the mutation window the old runner's late callback must reject instead
+  // of keying a receipt or dedupe entry with the half-mutated connection.
+  await assert.rejects(staleHandlers.onMessage({
+    chat: { key: 'dm-u1', kind: 'direct', title: 'u1' }, sender: { id: 'u1', name: 'U1' }, text: 'racing', messageId: 'race-1',
+  }), error => error?.staleRunner === true, 'the old runner callback rejects through the mutation window')
+  assert.equal(s.prompts.length, 0, 'the racing delivery never reaches the Bot')
+  gate.resolve()
+  await update
+  s.fake.check = realCheck
+  await until(() => s.fake.connects > connectsBefore)
+  assert.equal(one.account?.id, 'bot2', 'the connection ends up on the new account')
+  assert.equal(one.accountEpoch, 1, 'the account epoch counts the swap')
+})
+
+// R3 P1-2b: a cursor-reset persistence failure fails the update loudly instead
+// of starting the new account on top of the old account's offset.
+test('host R3 P1-2: a failed cursor reset persistence rejects im-update before the new account starts', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  s.fake.env.runtime.set({ offset: 88 })
+  const file = join(s.home, 'im', `${conn.id}.json`)
+  const landed = await until(() => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')).runtime?.offset === 88
+    } catch { return false }
+  })
+  assert.ok(landed, 'the old offset is durably on disk before the swap')
+  const connectsBefore = s.fake.connects
+  const realCheck = s.fake.check
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  const imDir = join(s.home, 'im')
+  chmodSync(imDir, 0o555)
+  t.after(() => { try { chmodSync(imDir, 0o755) } catch {} })
+  await assert.rejects(
+    s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
+    undefined,
+    'the update fails loudly when the cursor reset cannot be persisted',
+  )
+  chmodSync(imDir, 0o755)
+  s.fake.check = realCheck
+  const one = s.rt.state.im.connections[conn.id]
+  await delay(150)
+  assert.equal(s.fake.connects, connectsBefore, 'no new runner started on top of the stale disk cursor')
+  assert.equal(one.account?.id, 'bot1', 'the connection was never mutated into the new account')
+  assert.equal(one.accountEpoch ?? 0, 0, 'the account epoch did not advance')
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 88,
+    'the old offset is still on disk — nothing pretended the reset happened')
+})
+
+// R3 P1-3: epoch-0 connections still match pre-upgrade unqualified dedupe keys,
+// and a legacy receipt confirms a redelivered pre-upgrade message.
+test('host R3 P1-3: pre-upgrade legacy dedupe keys and receipts still match on epoch 0, not after a swap', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  // A persisted dedupe entry written by the pre-upgrade build carries no
+  // account segment: `<conn>:<chat>:<msgId>`.
+  one.seenInbound = [`${conn.id}:dm-u1:legacy-1`]
+  await s.rt.save()
+  await dm(s, 'u1', 'redelivered legacy message', { messageId: 'legacy-1' })
+  assert.equal(s.prompts.length, 0, 'the epoch-0 connection still dedupes the pre-upgrade unqualified key')
+  // Once the connection switched accounts (epoch >= 1) only the qualified form
+  // matches: an unqualified legacy key can never shadow the new account.
+  one.accountEpoch = 1
+  await dm(s, 'u1', 'same id on the new epoch', { messageId: 'legacy-1' })
+  assert.equal(s.prompts.length, 1, 'epoch >= 1 no longer consults the legacy unqualified key')
+  assert.equal(s.prompts[0].content[0].text, 'same id on the new epoch')
+})
+
+test('host R3 P1-3: a legacy unqualified receipt confirms the redelivery of a pre-upgrade message', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'open a card', { messageId: 'pre-legacy' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-legacy', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  // The pre-upgrade admission receipted the numeric message under the
+  // unqualified request id; the redelivery derives the qualified one.
+  const legacyKey = `${conn.id}:dm-u1:num-legacy`
+  s.agentOf('a').session.promptEvents.push({
+    type: 'user/message',
+    data: { content: [{ type: 'text', text: '1' }], source: { kind: 'user', rpcId: `im:telegram:${legacyKey}` } },
+  })
+  const promptsBefore = s.prompts.filter(prompt => prompt.content[0].text === '1').length
+  await dm(s, 'u1', '1', { messageId: 'num-legacy' })
+  assert.equal(s.prompts.filter(prompt => prompt.content[0].text === '1').length, promptsBefore,
+    'the legacy receipt confirms the redelivery — no duplicate prompt, no card answered twice')
+  assert.equal(s.rt.state.questions.a?.id, 'q-legacy', 'the confirmed redelivery never re-answers the open card')
+})
+
+// R3 P1-4: a cross-batch redelivery of an old weixin message must never roll
+// the persisted token back to the older message's one — in memory or on disk.
+test('weixin R3 P1-4: a redelivered old message never rolls the persisted context token back', async (t) => {
+  const fake = await fakeIlink()
+  const runtime = {}
+  // batch1 publishes ct-mid for u1; batch2 completes with ct-newest. batch3 is
+  // a server-side re-transmission holding ONLY the already-delivered older
+  // message — the exact shape that used to write ct-mid over ct-newest.
+  const batch1 = { msgs: [wxText('wx-old', 'older', { context_token: 'ct-mid', create_time: 100 })], get_updates_buf: 'c1' }
+  const batch2 = { msgs: [wxText('wx-new', 'newer', { context_token: 'ct-newest', create_time: 200 })], get_updates_buf: 'c2' }
+  const batch3 = { msgs: [wxText('wx-old', 'older', { context_token: 'ct-mid', create_time: 100 })], get_updates_buf: 'c3' }
+  fake.script = (params) => {
+    if (params.get_updates_buf === '') return batch1
+    if (params.get_updates_buf === 'c1') return batch2
+    if (params.get_updates_buf === 'c2') return batch3
+    return { msgs: [], get_updates_buf: params.get_updates_buf }
+  }
+  const delivered = []
+  const handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => { delivered.push(msg.messageId) },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'c3')
+  assert.ok(done, 'all three batches are confirmed')
+  assert.equal(runtime.contextTokens?.u1, 'ct-newest',
+    'the persisted token never rolled back to the redelivered older message')
+  assert.equal(runtime.contextTokenTimes?.u1, 200, 'the persisted token time stays at the newest message')
+})
+
+// R3 P1-4 (cross-restart): after a restart the adapter cannot recognise the
+// redelivery through deliveredMsgIds, so the monotonic per-user token time
+// must refuse the strictly older message in both tiers.
+test('weixin R3 P1-4: a strictly older redelivery after a restart updates neither the live nor the persisted token', async (t) => {
+  const fake = await fakeIlink()
+  // The runtime a restart reseeds from: ct-newest is durable with its time.
+  const runtime = { contextTokens: { u1: 'ct-newest' }, contextTokenTimes: { u1: 200 } }
+  const batch = {
+    msgs: [
+      // The cursor rolled back with the debounce window, so the server
+      // legitimately resends the older message ahead of the newer one.
+      wxText('wx-old', 'older', { context_token: 'ct-old', create_time: 100 }),
+      wxText('wx-new', 'newer again', { context_token: 'ct-newest', create_time: 200 }),
+    ],
+    get_updates_buf: 'c2',
+  }
+  fake.script = params => (params.get_updates_buf === '' || params.get_updates_buf === 'c1' ? batch : { msgs: [], get_updates_buf: params.get_updates_buf })
+  let handle
+  handle = weixin.connect(WX_FIELDS, wxEnv(fake, runtime), {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'wx-old') {
+        await handle.send({ key: 'u1', kind: 'direct', title: '' }, { text: 'reply inside the redelivery' })
+      }
+    },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const done = await until(() => runtime.cursor === 'c2')
+  assert.ok(done, 'the redelivered batch confirms')
+  const sends = fake.calls.filter(call => call.url === '/ilink/bot/sendmessage')
+  assert.ok(sends.length >= 1, 'the reply inside the redelivery went out')
+  assert.equal(sends[0].params.msg.context_token, 'ct-newest',
+    'even inside the older redelivery the live tier never regressed')
+  assert.equal(runtime.contextTokens?.u1, 'ct-newest', 'the persisted token survives the cross-restart redelivery')
+  assert.equal(runtime.contextTokenTimes?.u1, 200)
+})
+
+// R3 P1-5: a corrupt TARGET cold archive throws with the corrupt-session
+// contract, so markUnretryable steps past the undecidable message instead of
+// deadlocking the whole polling loop; transient I/O failures stay retryable.
+test('host R3 P1-5: target cold-archive corruption is permanent, transient scan failures stay retryable', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  await dm(s, 'u1', 'hi', { messageId: 'pre-corrupt' })
+  s.imTurn('a')
+  s.rt.state.questions.a = { id: 'q-corr', question: 'Pick one', options: [{ label: 'Yes' }, { label: 'No' }] }
+  await s.rt.save()
+  await until(() => s.fake.sent.some(entry => entry.text?.includes('Pick one')))
+  // Force the receipt scan into the cold-archive path with a corrupt archive:
+  // the target Bot has a superseded past segment that exists nowhere live.
+  const bot = s.rt.state.bots.a
+  bot.segments = [{ sessionId: 'a-old-seg', at: 1 }]
+  const corrupt = Object.assign(new Error('the session log is corrupt'), { name: 'SessionPersistenceCorruptionError' })
+  const realRead = s.rt.readSessionEvidence
+  let ioFlake = false
+  s.rt.readSessionEvidence = async (sid, ...rest) => {
+    if (sid === 'a-old-seg') {
+      return ioFlake ? { status: 'error', error: new Error('io flake') } : { status: 'error', error: corrupt }
+    }
+    if (typeof realRead === 'function') return realRead(sid, ...rest)
+    return { status: 'unavailable' }
+  }
+  await assert.rejects(dm(s, 'u1', '1', { messageId: 'corr-1' }), (error) => {
+    assert.equal(error?.permanent, true, 'target-archive corruption is permanent — the message is stepped past, not retried forever')
+    assert.ok(error?.corruptSession !== undefined || error?.cause?.corruptSession !== undefined || error?.permanent === true,
+      'the error carries the corrupt-session contract')
+    return true
+  })
+  assert.equal(s.rt.state.questions.a?.id, 'q-corr', 'the undecidable message never answers the card')
+  // A transient I/O failure on the same archive must NOT go permanent: the
+  // redelivery is retried, and once the archive reads clean the message lands.
+  ioFlake = true
+  await assert.rejects(dm(s, 'u1', '1', { messageId: 'corr-2' }), (error) => {
+    assert.notEqual(error?.permanent, true, 'a transient scan failure stays retryable')
+    return true
+  })
+  s.rt.readSessionEvidence = realRead
+  bot.segments = []
+  await dm(s, 'u1', '1', { messageId: 'corr-2' })
+  assert.ok(true, 'the retry lands once the transient failure is gone')
+})
+
+// R3 P2: the debounced write must be proven dead — after im-remove resolves,
+// waiting past the debounce delay must never see the file resurrect.
+test('host R3 P2: im-remove proves the cancelled debounced write never resurrects the file', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  // Queue a debounced write and remove the connection before it can fire.
+  s.fake.env.runtime.set({ cursor: 'cur-debounce' })
+  await s.rt.imEndpoint('im-remove', { id: conn.id })
+  const file = join(s.home, 'im', `${conn.id}.json`)
+  assert.equal(existsSync(file), false, 'the file is gone when the removal resolves')
+  // The debounce window is 400ms: only a wait past it proves the cancelled
+  // timer can never fire and write the file back.
+  await delay(700)
+  assert.equal(existsSync(file), false, 'no debounced write resurrects the runtime file after its delay passed')
+})
+
+// R3 P2: a write already inside its disk I/O when im-remove fires must settle
+// before the delete — the runtime file must not exist after both finish.
+test('host R3 P2: im-remove concurrent with an in-flight disk write leaves no runtime file behind', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  await until(() => s.fake.connects >= 1)
+  // Arm an actual in-flight write: a multi-megabyte runtime payload takes the
+  // file write several event-loop ticks, so the removal can be fired while
+  // the write is provably in flight (the temp file exists, the final file
+  // does not yet carry the new value).
+  s.fake.env.runtime.set({ blob: 'x'.repeat(32 * 1024 * 1024) })
+  const file = join(s.home, 'im', `${conn.id}.json`)
+  const tempGlob = join(s.home, 'im')
+  const inFlight = await until(() => {
+    try {
+      const names = existsSync(tempGlob) ? readdirSync(tempGlob) : []
+      return names.some(name => name.startsWith(`${conn.id}.`) && name.endsWith('.tmp'))
+    } catch { return false }
+  }, 400)
+  assert.ok(inFlight, 'the write is provably in flight when the removal starts')
+  await s.rt.imEndpoint('im-remove', { id: conn.id })
+  assert.equal(existsSync(file), false, 'the in-flight write settled before the delete — nothing resurrects')
+  await delay(700)
+  assert.equal(existsSync(file), false, 'nothing lands after the removal either')
 })

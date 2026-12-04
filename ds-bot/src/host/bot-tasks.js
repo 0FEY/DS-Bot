@@ -517,6 +517,15 @@ export function install(rt) {
       if (hasUserMessageEvidence) return true
       return !isSupersededPart(sid)
     }
+    // A scoped read failure fails closed — but not all failures can ever heal.
+    // Genuine log corruption of an in-scope archive is permanent by nature, so
+    // it is decorated with the same `corruptSession` contract the send path
+    // already uses for a corrupt live session: callers (im/index.js
+    // `markUnretryable`, channel.js) then step past the undecidable message
+    // instead of retrying it forever and head-of-line blocking every later
+    // message behind one archive that can never be read again. Transient I/O
+    // errors stay undecorated and retryable.
+    let readFailureSid
     for (const [sid, meta] of coldCandidates) {
       const cached = inspectedSettledSessionRpcIds.get(sid)
       if (cached !== undefined) {
@@ -532,7 +541,10 @@ export function install(rt) {
       const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (!read || read.status === 'unavailable') return { admitted: false }
       if (read.status === 'error') {
-        if (meta.scoped !== false && readFailure === undefined) readFailure = read.error
+        if (meta.scoped !== false && readFailure === undefined) {
+          readFailure = read.error
+          readFailureSid = sid
+        }
         continue
       }
       const classified = classifyAdmittedEvidence(read.events)
@@ -565,7 +577,13 @@ export function install(rt) {
         }
       }
     }
-    if (readFailure !== undefined) throw readFailure
+    if (readFailure !== undefined) {
+      if (typeof rt.isCorruptSessionError === 'function' && typeof rt.decorateCorruptSessionError === 'function'
+        && rt.isCorruptSessionError(readFailure)) {
+        throw await rt.decorateCorruptSessionError(readFailureSid, readFailure)
+      }
+      throw readFailure
+    }
     return { admitted: false }
   }
 

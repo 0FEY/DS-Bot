@@ -235,29 +235,56 @@ export default {
     // redelivered message's token overwrites a newer persisted one — whatever
     // cursor the file holds, the file's tokens are consistent with it.
     const persistedTokens = () => runtime().contextTokens ?? {}
+    const persistedTokenTimes = () => runtime().contextTokenTimes ?? {}
     const liveTokens = { ...persistedTokens() }
+    // The newest per-user message timestamp whose token each tier holds. Tokens
+    // of messages WITHOUT a timestamp are published unconditionally (nothing
+    // comparable exists); once a timestamp is on record, a strictly older
+    // message can never move either tier back — this is what keeps even a
+    // cross-restart redelivery (where `deliveredMsgIds` is empty and the host's
+    // dedupe silently absorbs the repeat) from rolling the token back.
+    const liveTokenTimes = { ...persistedTokenTimes() }
     const contextTokens = () => liveTokens
-    // Publish a token into the live tier the moment its message is delivered
-    // (strict serial delivery order makes this monotonic per user). Nothing
-    // is written to the runtime here: persistence happens batch-wise below.
-    const publishLive = (userId, token) => {
-      if (typeof token !== 'string' || token === '') return
+    const tokenTimeOf = msg => {
+      const raw = msg?.create_time ?? msg?.timestamp
+      const time = typeof raw === 'number' && Number.isFinite(raw) ? raw : Number(raw)
+      return Number.isFinite(time) && time > 0 ? time : undefined
+    }
+    // Publish a token into the live tier the moment its message is delivered.
+    // Monotonic per user: in-order serial delivery moves it forward, a known
+    // redelivery never republishes, and a strictly older timestamp is refused
+    // even when the redelivery is not recognisable (after a restart). Returns
+    // true only when the tier actually advanced to this message's token.
+    const publishLive = (userId, token, time, alreadyDelivered) => {
+      if (typeof token !== 'string' || token === '') return false
+      if (alreadyDelivered) return false
+      if (time !== undefined && liveTokenTimes[userId] !== undefined && time < liveTokenTimes[userId]) return false
       liveTokens[userId] = token
+      if (time !== undefined) liveTokenTimes[userId] = time
+      return true
     }
     // Persist the batch's tokens — newest in batch order per user — together
-    // with the cursor advance that covers them.
+    // with the cursor advance that covers them. The same monotonic timestamp
+    // rule guards the merge itself, so a batch carrying nothing but stale
+    // redeliveries writes nothing back over the newer persisted tier.
     const persistTokens = (tokens) => {
       const next = { ...persistedTokens() }
-      for (const [userId, token] of tokens) {
+      const nextTimes = { ...persistedTokenTimes() }
+      for (const { userId, token, time } of tokens) {
         if (typeof token !== 'string' || token === '') continue
+        if (time !== undefined && nextTimes[userId] !== undefined && time < nextTimes[userId]) continue
         delete next[userId]
         next[userId] = token
+        if (time !== undefined) nextTimes[userId] = time
       }
       const keys = Object.keys(next)
       if (keys.length > CONTEXT_TOKENS_MAX) {
-        for (const oldKey of keys.slice(0, keys.length - CONTEXT_TOKENS_MAX)) delete next[oldKey]
+        for (const oldKey of keys.slice(0, keys.length - CONTEXT_TOKENS_MAX)) {
+          delete next[oldKey]
+          delete nextTimes[oldKey]
+        }
       }
-      setRuntime({ contextTokens: next })
+      setRuntime({ contextTokens: next, contextTokenTimes: nextTimes })
     }
 
     // Media downloads that can succeed on a second attempt must retry the whole
@@ -351,7 +378,8 @@ export default {
       // re-publish its (older) token over the newer one of a message that
       // landed after it in the meantime.
       const alreadyDelivered = deliveredMsgIds.has(messageId)
-      if (!alreadyDelivered) publishLive(userId, msg.context_token)
+      const tokenTime = tokenTimeOf(msg)
+      const advanced = publishLive(userId, msg.context_token, tokenTime, alreadyDelivered)
       await handlers.onMessage({
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
@@ -361,7 +389,19 @@ export default {
       })
       noteDeliveredMsg(messageId)
       const token = msg.context_token
-      return typeof token === 'string' && token !== '' ? { userId, token } : undefined
+      if (typeof token !== 'string' || token === '') return undefined
+      if (!advanced) {
+        // The live tier never moved backwards for this user, so a redelivered
+        // or strictly older message's token is never newer than the live one —
+        // and must never reach the batch persistence map either: a batch that
+        // carries nothing but this redelivery would otherwise write the OLD
+        // token over the newer persisted one, and a restart would send with
+        // the rolled-back token. Forward-filling the identical live value is
+        // the one exception: it cannot regress anything, only re-persist what
+        // is already newest.
+        return liveTokens[userId] === token ? { userId, token, time: tokenTime } : undefined
+      }
+      return { userId, token, time: tokenTime }
     }
 
     const poll = async () => {
@@ -517,9 +557,12 @@ export default {
           // covers them, so a retried batch can never regress a newer token with
           // an older message's one — and tokens of users whose messages already
           // landed survive in the file even when a later user's delivery fails.
+          // Newest contribution per user wins within the batch; the monotonic
+          // timestamp guard inside persistTokens then refuses anything older
+          // than what the persisted tier already holds.
           const merged = new Map()
-          for (const { userId, token } of batchTokens) merged.set(userId, token)
-          persistTokens(merged)
+          for (const contribution of batchTokens) merged.set(contribution.userId, contribution)
+          persistTokens(merged.values())
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
             setRuntime({ cursor: nextCursor })
